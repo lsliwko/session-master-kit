@@ -7,6 +7,7 @@ import shutil
 import json, os, subprocess, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -48,8 +49,7 @@ def records():
 
 def sizes():
 	"""Size events of the ledger."""
-	with open(ENV["MASTER_LEDGER_FILE"], encoding="utf-8") as f:
-		return [e for e in (json.loads(l) for l in f if l.strip()) if e.get("event") == "size"]
+	return [e for e in lf.facts(ENV["MASTER_LEDGER_FILE"]) if e["event"] == "size"]
 
 
 a, b, c = (os.path.join(PROJ, n) for n in ("a.txt", "b.txt", "c.txt"))

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -44,8 +45,7 @@ TS = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 600))
 LEDGER = [{"time": TS, "agent": "t1-job-a-20261214", "tokens": 100, "model": "opus", "kind": "?", "seconds": 5},
           {"time": TS, "agent": "t2-job-b-20261214", "tokens": 200, "model": "claude-opus-5-5", "kind": "?", "seconds": 5}]
 LEDGER += [{"time": TS, "agent": f"x{i}", "tokens": 10 + i, "model": "sonnet", "kind": f"k{i}", "seconds": 1} for i in range(55)]
-with open(os.path.join(TMP, "state", "token-ledger.jsonl"), "w", encoding="utf-8") as f:
-	f.write("".join(json.dumps(r) + "\n" for r in LEDGER))
+lf.add_runs(os.environ["MASTER_LEDGER_FILE"], LEDGER)
 START = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - 300))
 STATS = [{"file": "agent-a.jsonl", "provider": "claude", "kind": "agent:Do thing:opus", "model": "claude-opus-5-5", "start": START, "fresh": 500},
          {"file": "s.jsonl", "provider": "claude", "kind": "session", "model": "<synthetic>", "start": START, "fresh": 999}]

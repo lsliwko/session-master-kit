@@ -222,8 +222,8 @@ def test_zzz_q_picture():
 	F.cli("q-picture", "Q%d" % qid, "detail one.png", "detail two.gif", "detail one.png", check=True)
 	_, out = F.cli("q-show", qid, check=True)
 	assert "Pictures: A choice.png, detail one.png, detail two.gif" in out, out
-	event = json.loads(ledger.read_bytes()[len(before):])
-	assert (event["kind"], event["id"], event["event"]) == ("q", qid, "picture"), event
+	revision = json.loads(ledger.read_bytes()[len(before):])
+	assert revision["op"] == "picture" and any(key.startswith(f"Q{qid}/picture/") for key in revision["put"]), revision
 	assert (inbox.read_bytes() if inbox.exists() else None) == inbox_before
 	detail = F.api("/questions/%d" % qid)
 	assert (detail["id"], detail["open"], detail["revision"]) == (qid, True, 1), detail
@@ -233,7 +233,7 @@ def test_zzz_q_picture():
 
 
 def test_zzz_legacy_markdown_and_import_keep_pictures():
-	"""An attachment and a multiline text reference survive legacy mode and ledger import."""
+	"""Import the multiline picture reference before attaching a second picture."""
 	project = Path(F.PROJ)
 	(project / "legacy.png").write_bytes(_PNG)
 	(project / "attached.gif").write_bytes(_GIF)
@@ -251,6 +251,7 @@ def test_zzz_legacy_markdown_and_import_keep_pictures():
 		assert result.returncode == 0, result.stderr
 		return result.stdout
 
+	cli("ledger-import")
 	assert "Pictures: legacy.png" in cli("q-show", "1")
 	cli("q-note", "1", "--picture", "attached.gif")
 	assert "Pictures: legacy.png, attached.gif" in cli("q-show", "1")

@@ -27,7 +27,7 @@ def _load_providers():
 P = _load_providers()
 
 KIT_FOLDER = "session-master-kit"	# 10.0.0: installed folder name, <project>/session-master-kit/
-INSTALL_MARKER = "install.pending"	# in <kit folder>/.state/; holds text while an install or rollback changes the kit files
+INSTALL_MARKER = "install.pending"	# in <kit folder>/.state/; holds text while an install changes the kit files
 
 
 def install_pending(kit_dir=None):

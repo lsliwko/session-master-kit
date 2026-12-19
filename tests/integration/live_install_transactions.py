@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real install, validation, rollback, downgrade, partial copy and recovery scenarios."""
+"""Real install, validation, downgrade, partial copy and recovery scenarios."""
 import atexit
 import importlib.util
 import json
@@ -80,8 +80,8 @@ def version(proj):
 
 
 def stores():
-	"""The kept previous versions in the state folder."""
-	return sorted(STATE.glob("kit-previous-*")) if STATE.is_dir() else []
+	"""Temporary recovery copies in the state folder."""
+	return sorted(STATE.glob("kit-recovery-*")) if STATE.is_dir() else []
 
 
 def marker(proj):
@@ -121,44 +121,30 @@ for name, check, change in BROKEN:
 	rc, out = install(kit, P)
 	ok(rc == 1 and ("FAILED " + check) in out and "version 1.0.0 is back" in out, "%s: exit 1 and the failing check is named: %s" % (name, out[-400:].strip()))
 	ok(snap(P) == before and not (P / "session-master-kit" / "newdir").exists(), "%s: the project is as before (files, times, no added file or folder)" % name)
-ok(len(stores()) == 1, "one previous version is kept")
-ok(LEDGER.read_text() == "{}\n" and [p.name for p in STATE.iterdir()] == [stores()[0].name], "the self-test leaves the ledger and the state folder alone")
+ok(not stores(), "successful recovery discards the temporary copy")
+ok(LEDGER.read_text() == "{}\n" and not list(STATE.iterdir()), "the self-test leaves the ledger and state folder alone")
 
-# ---- 3. working upgrade, same version, rollback, downgrade
+# ---- 3. working upgrade, same version, retired option, downgrade
 rc, out = install(V2, P)
-m = json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8"))
-ok(rc == 0 and version(P) == "2.0.0" and m["version"] == "1.0.0" and "added_mod.py" in m["added"], "upgrade: version 1.0.0 is kept: " + out[-200:].strip())
-names = {r.replace(os.sep, "/") for r in m["files"]}
-ok("ledger.py" in names and not {n for n in names if n.startswith(("plugins/", "briefs/", ".state/", "session-master-config", "user-notes"))},
-   "the kept version has the kit files only: no plugin, configuration, state or user file")
+ok(rc == 0 and version(P) == "2.0.0" and not stores(), "upgrade discards recovery files: " + out[-200:].strip())
 (P / "session-master-kit" / "user-notes.txt").write_text("changed later\n")
 rc, out = install(V2, P)
-ok(rc == 0 and "self-test" not in out and json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8")) == m, "same version again: nothing to do, the previous version stays")
-rc, out = install(V2, P, "--rollback", "--dry-run")
-ok(rc == 0 and "would restore version 1.0.0" in out and version(P) == "2.0.0", "--rollback --dry-run only names the version: " + out.strip())
-before_rb = dict(before, **{os.path.join("session-master-kit", "user-notes.txt"): None})
+ok(rc == 0 and "self-test" not in out and not stores(), "same version again: nothing to do")
 upgraded = snap(P)
-guide = os.path.join("session-master-kit", "UPGRADE-1.0.0-2.0.0.md")
-before_rb[guide] = upgraded[guide]  # Project upgrade history survives rollback with its original timestamp.
-skills = {k for k in upgraded if not k.startswith("session-master-kit" + os.sep)}
-rc, out = install(P / "session-master-kit", P, "--rollback")
-now = snap(P)
-ok(rc == 0 and version(P) == "1.0.0" and "2.0.0 -> 1.0.0" in out, "--rollback of the installed kit itself: " + out.strip())
-ok(all(now.get(k) == v for k, v in before_rb.items() if v) and set(now) - skills == set(before_rb) - skills, "--rollback: old files and upgrade notes keep their contents and times, added modules gone")
-ok((P / "session-master-kit" / "user-notes.txt").read_text() == "changed later\n", "--rollback keeps a user file changed after the upgrade")
-rc, out = install(V2, P, "--rollback")
-ok(rc == 0 and snap(P) == now, "--rollback twice changes nothing")
-install(V2, P)
+for src, flags in ((V2, ["--dry-run"]), (P / "session-master-kit", []), (V1, [])):
+	rc, out = install(src, P, "--rollback", *flags)
+	ok(rc == 2 and "usage" in out and snap(P) == upgraded and not stores(), "removed option rejected without changes")
 rc, out = install(V1, P)
-ok(rc == 0 and version(P) == "1.0.0" and json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8"))["version"] == "2.0.0", "downgrade: version 2.0.0 is kept")
+ok(rc == 0 and version(P) == "1.0.0" and not stores(), "downgrade leaves no temporary recovery files")
+ok((P / "session-master-kit" / "user-notes.txt").read_text() == "changed later\n", "user file kept after downgrade")
 
 # ---- 4. --no-self-test, --prune
 bad = T / "src" / "broken-hook-exit" / "session-master-kit"
 rc, out = install(bad, P, "--no-self-test")
 ok(rc == 0 and version(P) == "3.0.0" and not marker(P).exists(), "--no-self-test installs without the test")
 cached = stale_cache(P)
-rc, out = install(V2, P, "--rollback")
-ok(rc == 0 and version(P) == "1.0.0" and not cached.parent.exists(), "--rollback after --no-self-test; the compiled-code cache is empty")
+rc, out = install(V1, P)
+ok(rc == 0 and version(P) == "1.0.0" and not cached.parent.exists(), "install after --no-self-test; the compiled-code cache is empty")
 before = snap(P)
 cached = stale_cache(P)
 rc, out = install(bad, P, "--prune")
@@ -174,8 +160,6 @@ ok(rc == 1 and list(Q.iterdir()) == [] and "the copied files were removed" in ou
 rc, out = install(bad, Q)
 ok(rc == 1 and list(snap(Q)) == [os.path.join("session-master-kit", "plugins", "mine.py")], "failed first install keeps the plugins")
 rc, out = install(V1, Q, "--rollback")
-ok(rc == 2 and "no previous version" in out, "--rollback without a kept version: exit 2")
-rc, out = install(V1, Q, "--rolback")
 ok(rc == 2 and "usage" in out, "an unknown option is a usage error")
 
 # ---- 6. a killed install, and parallel installs (in a child process with a patched replace function)
@@ -219,19 +203,24 @@ ok(rc == 9 and kit_part(P) != old_kit and marker(P).stat().st_size > 0, "killed 
 rc, out = child(BAD4, P, "none")
 ok(rc == 1 and "pending before True" in out and kit_part(P) == old_kit and not marker(P).exists(), "a broken kit after the killed upgrade: the version before both is back: " + out[-300:].strip())
 child(V4, P, "kill")
-rc, out = install(V4, P, "--rollback")
-ok(rc == 0 and kit_part(P) == old_kit and not marker(P).exists(), "--rollback after a killed upgrade")
+manifest = json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8"))
+names = {r.replace(os.sep, "/") for r in manifest["files"]}
+ok(manifest["version"] == "1.0.0" and "ledger.py" in names and not any(n.startswith(("plugins/", "briefs/", ".state/", "session-master-config", "user-notes")) for n in names), "only kit files in recovery copy")
+legacy = stores()[0].with_name(stores()[0].name.replace("kit-recovery-", "kit-previous-"))
+stores()[0].rename(legacy)
+rc, out = install(BAD4, P)
+ok(rc == 1 and kit_part(P) == old_kit and not marker(P).exists() and not stores(), "failure after interrupted older install restores original files")
+ok(json.loads((legacy / "manifest.json").read_text(encoding="utf-8")) == manifest, "preserve previously saved backup")
 child(V4, P, "kill")
 rc, out = install(V4, P)
-ok(rc == 0 and version(P) == "4.0.0" and json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.0.0", "the install again after the kill: complete, 1.0.0 stays the previous version")
-guide = os.path.join("session-master-kit", "UPGRADE-1.0.0-4.0.0.md")
-old_kit[guide] = kit_part(P)[guide]
-install(V4, P, "--rollback")
+ok(rc == 0 and version(P) == "4.0.0" and not stores(), "retry completes the upgrade after a kill")
+install(V1, P)
+old_kit = kit_part(P)
 R1 = project("killed first")
 rc, out = child(V1, R1, "kill")
 n = len(stores())
 rc2, out = install(V1, R1)
-ok(rc == 9 and rc2 == 0 and not marker(R1).exists() and install(V1, R1, "--rollback")[0] == 2 and len(stores()) == n, "killed first install: the next one completes it, the partial copy is not a previous version")
+ok(rc == 9 and rc2 == 0 and not marker(R1).exists() and len(stores()) == n, "killed first install: the next one completes it, the partial copy is not a previous version")
 
 # ---- 7. a file that cannot be replaced (Windows: in use), and a restore that fails too
 rc, out = child(V4, P, "busy")
@@ -240,10 +229,9 @@ ok(rc == 1 and "file in use" in out and "version 1.0.0 is back" in out and kit_p
 old_kit = kit_part(P)
 rc, out = child(V4, P, "stuck")
 ok(rc == 3 and "VERSION" in out, "copy and restore with files in use: exit 3 (%s)" % rc)
-install(V4, P, "--no-self-test")
-(stores()[0] / "files" / "ledger.py").write_text("damaged\n")
-rc, out = install(V4, P, "--rollback")
-ok(rc == 3 and "damaged" in out and "ledger.py" in out and marker(P).stat().st_size > 0, "a restore that fails: exit 3, the files to copy by hand, the marker stays: " + out[-300:].strip())
+(stores()[0] / "files" / "archiver.py").write_text("damaged\n")
+rc, out = install(BAD4, P)
+ok(rc == 3 and "damaged" in out and "archiver.py" in out and marker(P).stat().st_size > 0, "a restore that fails: exit 3, the files to copy by hand, the marker stays: " + out[-300:].strip())
 rc, out = install(V1, P)
 ok(rc == 0 and version(P) == "1.0.0" and not marker(P).exists(), "a later install completes the kit folder: " + out[-200:].strip())
 

@@ -1,30 +1,29 @@
-"""Closed questions in the monthly archives, task waits released by answers, provider bindings of tasks."""
-import os
+"""Archived questions, task waits released by answers, provider bindings of tasks."""
 import re
 import sys
 from smk.ledger import host
 from smk.ledger import places
-from smk.ledger import store
+from smk.ledger import store, records, revisions
 from smk.ledger import item_facts
 from smk.ledger import replay
 
 
 def archived_question_paths():
-	"""Return the monthly ledger archive paths in replay order."""
-	import glob
-	pattern = os.path.join(os.path.dirname(places.ledger_path()), "archive", "ledger-*.jsonl")
-	return sorted(glob.glob(pattern))
+	"""The active ledger also tracks which questions have been archived."""
+	return [places.ledger_path()]
 
 
 def archived_question_events(ids=None):
-	"""Read archived question events, optionally limited to the given IDs."""
-	return [ev for path in archived_question_paths() for _, ev, _ in store.read_jsonl(path, store._is_event)
-	        if ev is not None and ev.get("kind") == "q" and str(ev["id"]).isdigit()
-	        and (ids is None or int(ev["id"]) in ids)]
+	"""Read archived question facts from the same snapshot as the archive markers."""
+	state = revisions.load(places.ledger_path())
+	wanted = {int(k[9:]) for k in state.values if k.startswith("archive/Q")}
+	if ids is not None:
+		wanted.intersection_update(ids)
+	return [ev for ev in records.facts(state) if ev["kind"] == "q" and ev["id"] in wanted] if wanted else []
 
 
 def archived_questions(ids, threads=None):
-	"""Read the requested closed question blocks from the monthly ledger archives."""
+	"""Read the requested closed question blocks from the unified ledger."""
 	if not ids:
 		return {}
 	events = archived_question_events(ids)

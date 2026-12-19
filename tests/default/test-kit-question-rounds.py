@@ -11,6 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import dashfix as F  # noqa: E402
 
 XFAIL = {}
@@ -47,7 +48,7 @@ def _view(n):
 
 def _events(n):
 	"""Ledger events of question N."""
-	rows = [json.loads(line) for line in Path(LEDGER).read_text().splitlines() if line.strip()]
+	rows = lf.facts(LEDGER)
 	return [r for r in rows if r.get("kind") == "q" and str(r.get("id")) == str(n)]
 
 
@@ -159,11 +160,12 @@ def test_legacy_events_fall_back_to_file_time():
 	newer = _pic("r8-new.png", _PNG + b"n")
 	F.cli("q-reopen", n, "--picture", "r8-old.png", "Again?", check=True)
 	rows = [json.loads(line) for line in Path(LEDGER).read_text().splitlines() if line.strip()]
-	for r in rows:
-		if r.get("kind") == "q" and str(r.get("id")) == str(n):
-			r.pop("snap", None)
-			if r["event"] == "reopen":
-				r.pop("pictures", None)
+	for row in rows:
+		for key, turn in row["put"].items():
+			if key.startswith(f"Q{n}/"):
+				turn.pop("snap", None)
+				if turn.get("turn") == "reopen":
+					turn.pop("pictures", None)
 	Path(LEDGER).write_text("".join(json.dumps(r) + "\n" for r in rows))
 	(Path(F.PROJ) / "r8-gone.gif").unlink()
 	_pic("r8-note.png", _PNG + b"later")

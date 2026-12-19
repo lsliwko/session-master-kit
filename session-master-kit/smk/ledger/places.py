@@ -1,5 +1,6 @@
 """Places of the ledger and of its two markdown views."""
 import os
+from smk.base.errors import KitError
 from smk.ledger import host
 
 
@@ -15,8 +16,10 @@ def ledger_path():
 
 
 def ledger_mode():
-	"""True when the ledger is the source of truth: it exists, or neither markdown file exists yet (new project)."""
-	return os.path.exists(ledger_path()) or not (os.path.exists(q_path()) or os.path.exists(t_path()))
+	"""Protect unconverted views until installation has migrated the project."""
+	if not os.path.exists(ledger_path()) and (os.path.exists(q_path()) or os.path.exists(t_path())):
+		raise KitError("Missing project ledger. Run the installer to migrate existing tasks and questions.")
+	return True
 
 
 def q_path():

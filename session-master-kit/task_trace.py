@@ -19,14 +19,9 @@ def _led():
 
 
 def _all_events():
-	"""Ledger events of the live ledger and of its monthly archives (docs/archive/ledger-*.jsonl), oldest first."""
-	led = _led()
-	events = []
-	arch = os.path.join(os.path.dirname(led.ledger_path()) or M.REPO, "archive")
-	for p in sorted(glob.glob(os.path.join(arch, "ledger-*.jsonl"))):
-		events.extend(ev for _i, ev, _raw in led.read_jsonl(p, led._is_event) if ev is not None)
-	events.extend(led.ledger_events(False))
-	return _unique(events)
+	"""Current facts for both active and archived items in revision order."""
+	from smk.ledger import records, revisions
+	return records.facts(revisions.load(_led().ledger_path()))
 
 
 def _unique(events):
@@ -253,8 +248,9 @@ def trace(n, events=None, procs=None):
 		if key not in used:
 			out["agents"].append({"agent": key[0], "model": t.get("model", ""), "started": "", "ended": "", "tokens": t.get("tokens"), "status_file": "",
 			                      "last_line": "", "done_by": "", "run_id": key[1] or ""})
+	push = out["release"] and out["release"]["push"]
 	for e in events:
-		if e.get("kind") == "push" and out["release"] and str(e.get("hash", "")).startswith(str(out["release"]["push"])[:7]):
+		if push and e.get("kind") == "push" and e.get("hash") == push:
 			out["pushes"].append({"time": _when(e), "hash": e.get("hash")})
 	out["batch_notes"] = _batch_notes([c for c in out["checks"] if c.get("batch") is not None])
 	rows.sort(key=lambda r: r["time"])

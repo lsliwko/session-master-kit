@@ -116,11 +116,11 @@ printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"ty
 echo '{"transcript_path":"'"$T"'/tr.jsonl"}' | M stop-hook | grep -q "q-add before asking"; ok $? "stop-hook reminder"
 echo 'garbage' | M stop-hook; ok $? "stop-hook fails open"
 # The Sonnet default and the Fable rule belong to the Claude provider.
-MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>/dev/null | grep -q "skeleton written to session-master-kit/briefs/t1-jobx.md"; ok $? "brief writes the brief file (9.4.0)"
+MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" MASTER_QUESTIONS_FILE="$T/brief-questions.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>/dev/null | grep -q "skeleton written to session-master-kit/briefs/t1-jobx.md"; ok $? "brief writes the brief file (9.4.0)"
 grep -q "STATUS: DONE" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has STATUS: DONE rule"
 grep -q "Edit tool" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has Edit-tool pitfall"
 grep -q "PRODUCT ACCURACY RULE" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief has product accuracy rule (9.4.0)"
-MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
+MASTER_LEDGER_FILE="$T/brief-ledger.jsonl" MASTER_TASKS_FILE="$T/brief-tasks.md" MASTER_QUESTIONS_FILE="$T/brief-questions.md" SESSION_MASTER_PROVIDER=claude M brief jobx 2>&1 | grep -q "NOT overwritten"; ok $? "brief never overwrites an existing brief (9.4.0)"
 M brief-check t1-jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails while placeholders are left (9.4.0)"
 grep -q "MODEL: sonnet" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief uses the default mid model"
 SESSION_MASTER_PROVIDER=claude M brief jobf --no-register --model fable 2>&1 | grep -q "needs --fable-reason"; ok $? "brief --model fable without a reason refused (10.3.0)"

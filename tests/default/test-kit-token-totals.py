@@ -12,6 +12,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -68,7 +69,8 @@ def _ledger(agent, tokens, **extra):
 
 def _totals(ledger, stats, **kw):
 	"""Write the fixture and return the shared function's result for the week."""
-	_write(M.LEDGER, ledger)
+	tkit.write(M.ledger_path(), "")
+	lf.add_runs(M.ledger_path(), ledger)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
 	return DM.token_totals(stats, ledger, lo=NOW - 7 * 86400, hi=NOW + 60, **kw)
 
@@ -126,7 +128,8 @@ def test_dashboard_and_command_line_agree():
 	"""The dashboard windows and the report lines come from the same numbers for the same filters."""
 	led = [_ledger("t7-job-20261214", 1000, from_stats=True, agent_id="a1", transcript="agent-a1"), _ledger("lone", 100, model="haiku")]
 	st = [_stats("agent:T7 do the job:opus", 1100, file="x/subagents/agent-a1.jsonl")]
-	_write(M.LEDGER, led)
+	tkit.write(M.ledger_path(), "")
+	lf.add_runs(M.ledger_path(), led)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), st)
 	weekly = DM._collect_window_breakdowns(st, None, led, now=NOW)["token_totals"]["weekly"]
 	assert REPORTING.token_totals_lines(NOW - 7 * 86400, NOW + 60, None) == DM.token_totals_lines(weekly)
@@ -140,7 +143,8 @@ def test_tokens_and_report_commands_print_the_totals():
 	import contextlib
 	import io
 	led = [_ledger("t7-job-20261214", 1000, from_stats=True, agent_id="a1", transcript="agent-a1")]
-	_write(M.LEDGER, led)
+	tkit.write(M.ledger_path(), "")
+	lf.add_runs(M.ledger_path(), led)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), [_stats("agent:T7 do the job:opus", 1100, file="x/subagents/agent-a1.jsonl")])
 	for call in (lambda: REPORTING.tokens_report(7), lambda: REPORTING.report(days=7)):
 		buf = io.StringIO()

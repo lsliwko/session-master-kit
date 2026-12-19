@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -98,17 +98,16 @@ unread = run("inbox")[1]
 ok(code == 0 and "T1 still open" not in unread and "start T1, T2" in unread and "T10 stalled" in unread and "Keep me unread" in unread,
    "t-done acknowledges the matching task and leaves other notices unread")
 
-# The ledger remains authoritative even when the progress database contains an older active row.
+# The task closure remains authoritative even with a stale active progress record.
 code, out = run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "100")
 ok(code == 1 and "not open for progress updates" in out, "late progress is rejected: " + out)
-db = sqlite3.connect(os.path.join(STATE, "plugins", "task_progress", "task_progress.db"))
-ok(db.execute("SELECT state, progress_pct FROM task_progress WHERE task_id=?", (MIDWAY,)).fetchone() == ("done", 100), "closed SQL row stays done")
-db.execute("UPDATE task_progress SET state='in_progress' WHERE task_id=?", (MIDWAY,))
-db.commit()
+key = f"T{MIDWAY}/progress"
+row = lf.values(LEDGER)[key]
+ok(tuple(lf.values(LEDGER)[key][field] for field in ("state", "progress_pct")) == ("done", 100), "closed progress row stays done")
+lf.put(LEDGER, {key: dict(row, state="in_progress")})
 code, out = run("t-progress", "--repair")
 ok(code == 0 and f"T{MIDWAY}" in out, "repair closed task progress: " + out)
-ok(db.execute("SELECT state, progress_pct FROM task_progress WHERE task_id=?", (MIDWAY,)).fetchone() == ("done", 100), "repair restores SQL closure")
-db.close()
+ok(tuple(lf.values(LEDGER)[key][field] for field in ("state", "progress_pct")) == ("done", 100), "repair restores progress closure")
 code, out = run("t-reopen", str(MIDWAY))
 ok(code == 0, "reopen the task through the ledger: " + out)
 code, out = run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "20")

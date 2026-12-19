@@ -10,7 +10,7 @@ KIT = ROOT / "session-master-kit"
 sys.path.insert(0, str(KIT))
 import dashboard as D  # noqa: E402
 from smk.agents import state  # noqa: E402
-from smk.dashboard import shared, snapshot_live  # noqa: E402
+from smk.dashboard import api_core, api_reads, api_views, questions, shared, snapshot_live, tasks  # noqa: E402
 
 NOW = 1800000000
 APP = (KIT / "assets" / "v2" / "app.js").read_text(encoding="utf-8")
@@ -78,14 +78,14 @@ class RecurringUnavailable(unittest.TestCase):
 
 	def test_failure_sets_fixed_error_without_detail(self):
 		"""The error text is fixed and the exception detail is not exposed."""
-		status = self.status(lambda: (_ for _ in ()).throw(ValueError("secret /path")))
+		status = self.status(lambda **kw: (_ for _ in ()).throw(ValueError("secret /path")))
 		self.assertEqual(status["recurring_error"], "Recurring status unavailable")
 		self.assertNotIn("recurring", status)
 		self.assertNotIn("secret", repr(status))
 
 	def test_success_has_no_error(self):
 		"""A readable list has no error key."""
-		status = self.status(lambda: [])
+		status = self.status(lambda **kw: [])
 		self.assertEqual(status["recurring"], [])
 		self.assertNotIn("recurring_error", status)
 
@@ -102,6 +102,12 @@ class PageSource(unittest.TestCase):
 		self.assertIn("control.signal.aborted", api)	# a body that never finishes is a timeout too
 		self.assertEqual(api.count("new AbortController("), 1)	# the feature check names the class too; only constructor calls count
 
+	def test_timeout_warning_uses_last_data_time(self):
+		"""An aborted refresh has a separate warning from a disconnected server."""
+		self.assertIn('x-show="timedOut && generatedAt"', PAGE)
+		self.assertIn("'Refresh timed out. Some panels may still show data from ' + generatedAt", PAGE)
+		self.assertIn('x-show="!online && generatedAt"', PAGE)
+
 	def test_cold_statistics_phase_has_a_longer_bound(self):
 		"""The live phase keeps the short bound; the statistics phase may take up to 90 s."""
 		self.assertIn("const STATS_TIMEOUT_MS = 90000;", APP)
@@ -109,6 +115,21 @@ class PageSource(unittest.TestCase):
 		self.assertIn("known, seq, READ_TIMEOUT_MS)", refresh)
 		self.assertIn("known, seq, STATS_TIMEOUT_MS);", refresh)
 		self.assertIn("undefined, false, timeoutMs)", APP)
+
+	def test_task_count_waits_for_a_valid_response(self):
+		"""Loading and failed reads preserve the last task list and never manufacture a zero count."""
+		panel = PAGE.split('data-panel="tasks"', 1)[1].split('data-panel="questions"', 1)[0]
+		self.assertIn("d('tasks') ? countTitle('Open tasks', tasksShown().length, d('tasks').open.length) : 'Open tasks'", panel)
+		self.assertIn("'Refreshing tasks…' : 'Loading tasks…'", panel)
+		self.assertIn("Showing the last task list.", panel)
+		self.assertIn('@click="refresh()">Retry</button>', panel)
+		batch = APP[APP.index("async loadBatch("):APP.index("serverChanged(server)")]
+		self.assertIn("s === 'tasks' && (!Array.isArray(p.data.open) || !Array.isArray(p.data.recent_done))", batch)
+		self.assertLess(batch.index("!Array.isArray(p.data.open) || !Array.isArray(p.data.recent_done)"),
+		                batch.index("this.panels[s + query] = p"))
+		self.assertNotIn("throw new ApiFailure(200, 'incomplete', 'The dashboard returned incomplete task data.')", batch)	# malformed tasks fail alone; the healthy panels of the batch are kept
+		self.assertIn("if (tasks) this.taskError = this.error", batch)
+		self.assertIn("if (tasks && seq === this.seq) this.tasksRefreshing = false", batch)
 
 	def test_header_time_is_staged_per_refresh(self):
 		"""The time is published only after every phase of the same refresh succeeded; a restore of an older value is gone."""
@@ -118,8 +139,57 @@ class PageSource(unittest.TestCase):
 		self.assertNotIn("const shown", refresh)
 		batch = APP[APP.index("async loadBatch("):APP.index("serverChanged(server)")]
 		self.assertIn("if (seq !== this.seq) return false;", batch)	# an older sequence never stages or publishes
-		self.assertIn("if (this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;", batch)
-		self.assertNotIn("this.generatedAt = res.generated_at;", batch.replace("if (!this.generatedAt) this.generatedAt = res.generated_at;", ""))
+		self.assertIn("if (!failed.length && this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;", batch)
+		self.assertNotIn("this.generatedAt = res.generated_at;", batch.replace("if (!this.generatedAt && !failed.length) this.generatedAt = res.generated_at;", ""))
+
+	def test_failed_panel_keeps_last_data_and_retries(self):
+		"""One failed panel keeps its stored entry and the header time; healthy panels of the batch are stored; the next refresh retries."""
+		batch = APP[APP.index("async loadBatch("):APP.index("serverChanged(server)")]
+		self.assertLess(batch.index("if (seq !== this.seq) return false;"), batch.index("const failed = specs.filter("))	# a stale answer is dropped first
+		self.assertIn("p.error || p.version === 'error'", batch)
+		self.assertIn("p.unchanged ? !this.panels[s + query] : p.data == null", batch)	# null data never overwrites the stored entry
+		self.assertIn("if (!failed.includes(s) && !p.unchanged) { this.panels[s + query] = p;", batch)
+		self.assertNotIn("Object.keys(res.panels)", batch)	# only requested specs are read
+		self.assertIn("if (!failed.includes('questions') && got.questions", batch)
+		self.assertIn("' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '')", batch)	# "last data" only when there is some
+		self.assertIn("if (!failed.length && !res.generated_at) throw new ApiFailure(200, 'incomplete'", batch)	# a missing time is reported and retried
+		self.assertIn('x-show="online && !generatedAt && !error">Loading data.', PAGE)	# a failed first load is not shown as loading forever
+		self.assertIn("if (failed.includes('tasks')) this.taskError = this.error;", batch)
+		self.assertLess(batch.index("this.error = 'panel '"), batch.index("return true;"))
+		refresh = APP[APP.index("async refresh()"):APP.index("async load(ids")]
+		self.assertIn("if (ok) { this.error = '';", refresh)	# cleared only when every batch succeeded
+		self.assertIn("this.schedule();", refresh)	# the failed panel is asked again at the next refresh
+
+	def test_server_answers_one_broken_panel_with_an_error_entry(self):
+		"""The server shape the client relies on: an error entry for the broken spec, normal entries for the others."""
+		reads = (KIT / "smk" / "dashboard" / "api_reads.py").read_text(encoding="utf-8")
+		self.assertIn('panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}', reads)
+		self.assertIn("except api_core.ApiError:\n\t\t\traise", reads)
+
+	def test_unreadable_ledger_fails_the_panel_and_recovers(self):
+		"""A real read failure is an error entry (the page keeps its last data); the next read answers normally again."""
+		def boom(*_args, **_kw):
+			"""Simulate an unreadable ledger."""
+			raise OSError("unreadable")
+
+		with patch.object(shared, "ledger", SimpleNamespace(t_load=boom, ledger_events=boom, question_snapshot=boom)):
+			with patch.object(tasks.actions_core, "_load_task_priority_overrides", return_value={}), \
+			     patch.object(tasks.actions_core, "_load_task_model_overrides", return_value={}):
+				with self.assertRaises(OSError):
+					tasks._collect_tasks_detail(progress=({}, {}))
+				with self.assertRaises(OSError):
+					tasks._collect_recent_done_tasks(progress=({}, {}))
+			with self.assertRaises(OSError):
+				questions._collect_questions_detail()
+		query = {"ids": ["questions,processes"]}
+		with patch.object(api_core, "_live_snapshot", side_effect=OSError("unreadable")):
+			failed = api_reads.get_panels({"server_id": "s"}, query)["panels"]
+		self.assertEqual({k: v["version"] for k, v in failed.items()}, {"questions": "error", "processes": "error"})
+		self.assertTrue(all("data" not in v for v in failed.values()))
+		with patch.object(api_core, "_live_snapshot", return_value={"generated_at": "t"}), \
+		     patch.object(api_views, "panel_data", side_effect=lambda snap, spec: {"rows": []}):
+			healthy = api_reads.get_panels({"server_id": "s"}, query)["panels"]
+		self.assertEqual({k: "data" in v for k, v in healthy.items()}, {"questions": True, "processes": True})
 
 	def test_progress_needs_a_running_worker(self):
 		"""A percent from the clock is shown only with a RUNNING or FINISHING worker; WAITING-only, registered and absent workers show none."""

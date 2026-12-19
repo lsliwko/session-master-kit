@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -50,10 +51,8 @@ def run(*args):
 
 
 def ledger(*events):
-	"""Append raw ledger events."""
-	with open(LEDGER, "a") as f:
-		for e in events:
-			f.write(json.dumps(e) + "\n")
+	"""Append one revision per command."""
+	lf.append(LEDGER, *events)
 
 
 run("ledger-import")

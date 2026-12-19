@@ -55,10 +55,12 @@ def pulse(root, job, run, kind, **fields):
 			pass
 
 
-def waiting(resource, holder="", retry=1):
+def waiting(resource, holder="", retry=1, lease=None):
 	"""Register a lock or load wait only inside a launcher-assigned run."""
 	job, run = os.environ.get("SMK_AGENT_JOB"), os.environ.get("SMK_AGENT_RUN")
 	if not job or not run:
 		return contextlib.nullcontext()
 	from smk.session import home
-	return pulse(home.STATE, job, run, "wait", resource=resource, holder=holder, since=time.time(), retry=retry)
+	# Only the ownership fields are diagnostic. Never copy a lease token into a wait.
+	fields = {} if lease is None else {"lease": {k: lease.get(k) for k in ("pid", "lstart", "acquired")}}
+	return pulse(home.STATE, job, run, "wait", resource=resource, holder=holder, since=time.time(), retry=retry, **fields)

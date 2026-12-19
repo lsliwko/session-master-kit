@@ -20,3 +20,4 @@ _project_folders # project registry in smk.project
 _project_record # project registry in smk.project
 [signature]
 project_registry # new parameter home=None
+state_dir # installers can ignore the caller's state directory with use_environment=False

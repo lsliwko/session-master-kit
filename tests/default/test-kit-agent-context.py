@@ -4,14 +4,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -59,12 +58,10 @@ class AgentContext(unittest.TestCase):
 		self.config(estimate_per_agent=True, max_agent_tokens=320000)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[1])
 		self.assertIn("CONTEXT: 200,000 tokens (configured default)", targets[1].read_text(encoding="utf-8"))
-		self.state.joinpath("token-ledger.jsonl").write_text(json.dumps({"agent": "peer", "kind": "story", "tasks": [2], "tokens": 120000}) + "\n", encoding="utf-8")
-		db = self.state / "plugins" / "task_progress" / "task_progress.db"
-		db.parent.mkdir(parents=True)
-		with closing(sqlite3.connect(db)) as conn, conn:
-			conn.execute("CREATE TABLE task_progress (task_id INTEGER, est_seconds INTEGER)")
-			conn.executemany("INSERT INTO task_progress VALUES (?, ?)", [(1, 7200), (2, 3600)])
+		path = self.state / "ledger.jsonl"
+		lf.append(path, dict(kind="t", event="add", id=2, category="story", title="Peer"))
+		lf.add_runs(path, [dict(agent="peer", kind="story", tasks=[2], tokens=120000)])
+		lf.put(path, {f"T{i}/progress": dict(state="idle", est_seconds=seconds) for i, seconds in ((1, 7200), (2, 3600))})
 		self.config(max_agent_tokens=320000)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[0])
 		self.assertIn("CONTEXT: 200,000 tokens (configured default)", targets[0].read_text(encoding="utf-8"))

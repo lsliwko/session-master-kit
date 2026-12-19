@@ -24,7 +24,7 @@ def _stub():
 	"""Return a stand-in for the master module with no files: an empty token ledger and the facts the report reads."""
 	ledger = types.SimpleNamespace(read_jsonl=lambda path, valid: [], task_ids=lambda v: [] if v in (None, "", []) else [int(x) for x in (v if isinstance(v, list) else [v])])
 	return types.SimpleNamespace(P=P, CONFIG={}, LEDGER="none", STATE_DIR="none", _num=lambda v, d=0: v if isinstance(v, (int, float)) else d,
-	                             _submod=lambda name: ledger, agent_runs=lambda rows: rows, task_facts=lambda evs: {},
+	                             _submod=lambda name: ledger, agent_runs=lambda: [], task_facts=lambda evs: {},
 	                             fmt_tokens=lambda v: "%dk" % (v // 1000), fmt_dur=lambda s: "%ds" % s)
 
 

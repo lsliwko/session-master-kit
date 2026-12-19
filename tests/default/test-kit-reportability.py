@@ -5,7 +5,6 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -21,6 +20,7 @@ from smk.hooks import agent as hook
 from smk.session import observations, leases
 from smk.upkeep import agent_completion
 sys.path.insert(0, str(ROOT / "tests"))
+import ledger_fixture as lf
 import kit as tkit
 
 tp = tkit.load_path("report_progress", ROOT / "examples/plugins/task_progress.py")
@@ -31,20 +31,17 @@ class Reporting(unittest.TestCase):
 	"""Exercise public rows without a server, child process or provider."""
 
 	def setUp(self):
-		"""Use one temporary project and an actual SQLite database."""
+		"""Use one temporary project and a private ledger."""
 		self.stack = ExitStack()
 		self.addCleanup(self.stack.close)
 		enter = self.stack.enter_context
 		self.root = Path(enter(tempfile.TemporaryDirectory()))
 		self.status = self.root / "docs/agent-status"
 		self.status.mkdir(parents=True)
-		self.db = self.root / "task_progress.db"
-		self.conn = sqlite3.connect(str(self.db), isolation_level=None)
-		self.addCleanup(self.conn.close)
-		tp._init_db(self.conn)
+		self.book = lf.Progress(self, self.root, tp, range(1, 10))
+		enter(patch.object(registry, "LEDGER", str(self.book.path)))
 		self.procs = self.root / "procs.json"
 		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=self.root.joinpath)
-		self.api.sqlite.return_value = self.conn
 		tp.register(self.api)
 		self.commands = {c.args[0]: c.args[1] for c in self.api.command.call_args_list}
 		self.events = {c.args[0]: c.args[1] for c in self.api.on.call_args_list}
@@ -60,7 +57,7 @@ class Reporting(unittest.TestCase):
 		enter(patch.object(shared, "TP", tp))
 		enter(patch.object(shared.reporting, "jsonl", return_value=[]))
 		enter(patch.object(D, "_collect_task_usage_by_id", return_value={}))
-		enter(patch.object(D, "_collect_tasks_detail", return_value=([], [dict(id=i) for i in range(1, 9)])))
+		enter(patch.object(D, "_collect_tasks_detail", return_value=([], [dict(id=i, state="idle", blockers=[]) for i in range(1, 9)])))
 		enter(patch.object(D, "_collect_recent_done_tasks", return_value=[]))
 		enter(patch.object(D, "_collect_questions_detail", return_value=([], [], [])))
 		enter(patch.object(D, "_add_task_question_links"))
@@ -153,7 +150,7 @@ class Reporting(unittest.TestCase):
 			Path(row["status"]).write_text("**STATUS: %s**\n" % label)
 			agents.append(row)
 		for i in range(1, 10):
-			tp.upsert_task_progress(self.conn, i, state="in_progress", now=NOW-5000)
+			self.book.update(i, state="in_progress", now=NOW-5000)
 		with ExitStack() as stack:
 			for i, resource in enumerate(("lock:device", "load:heavy slot")):
 				row = agents[i]
@@ -190,41 +187,41 @@ class Reporting(unittest.TestCase):
 	def test_late_write_and_repair(self):
 		"""Only a guarded repair can change stale progress after closure."""
 		self.procs.write_text("[]")
-		tp.upsert_task_progress(self.conn, 9, state="in_progress", now=10)
-		self.conn.execute("UPDATE task_progress SET revision=NULL WHERE task_id=9")
-		before = list(self.conn.iterdump())
-		with redirect_stderr(StringIO()):
+		self.book.update(9, state="in_progress", now=10)
+		lf.put(self.book.path, {"T9/progress": dict(lf.values(self.book.path)["T9/progress"], revision=None)}, "progress-state")
+		before = self.book.path.read_bytes()
+		with patch.dict(sys.modules, {"__main__": M}), patch.object(M, "master_blocks", return_value=None), redirect_stderr(StringIO()):
 			self.assertEqual(self.commands["t-est"](["9", "--state", "in_progress", "--pct", "100"]), 1)
-		self.events["t_status"](dict(id=9, text="doing"))
-		self.events["ledger_event"](dict(id=9, kind="t", type="resume"))
-		self.assertEqual(before, list(self.conn.iterdump()))
-		self.assertEqual(tp.reconcile_owners(self.conn, self.procs, self.root, self.titles), [9])
-		self.assertEqual(tp._get_row(self.conn, 9)["state"], "done")
-		self.assertFalse(tp.reconcile_owners(self.conn, self.procs, self.root, self.titles))
+		self.assertNotIn("t_status", self.events)
+		self.assertNotIn("ledger_event", self.events)
+		self.assertEqual(before, self.book.path.read_bytes())
+		self.assertEqual(tp.reconcile_owners(self.procs, self.root, self.titles), [9])
+		self.assertEqual(self.book.row(9)["state"], "done")
+		self.assertFalse(tp.reconcile_owners(self.procs, self.root, self.titles))
 
 	def test_batch_state(self):
 		"""One transaction changes all selected tasks and their history; closed or missing tasks leave no partial updates."""
-		tp.upsert_task_progress(self.conn, 1, state="in_progress", est_seconds=300, now=NOW-10)
-		trace = []
-		self.conn.set_trace_callback(trace.append)
+		self.book.update(1, state="in_progress", est_seconds=300, now=NOW-10)
+		start = self.book.progress.load().n
+		self.stack.enter_context(patch.dict(sys.modules, {"__main__": M}))
+		self.stack.enter_context(patch.object(M, "master_blocks", return_value=None))
 		with redirect_stdout(StringIO()) as out:
 			self.assertEqual(self.commands["t-est"](["T1,2,1", "--state", "review", "--note", "ready"]), 0)
 		self.assertIn("T1", out.getvalue())
 		self.assertIn("T2", out.getvalue())
-		self.assertEqual(trace.count("BEGIN IMMEDIATE"), 1)
-		self.assertEqual(trace.count("COMMIT"), 1)
-		self.assertEqual(tp._get_row(self.conn, 1)["est_seconds"], 300)
-		self.assertEqual([tp._get_row(self.conn, n)["state"] for n in (1, 2)], ["review", "review"])
-		before = list(self.conn.iterdump())
+		self.assertEqual(self.book.progress.load().n, start + 1)
+		self.assertEqual([r["task_id"] for r in self.book.progress.history()], [1, 1, 2])
+		self.assertEqual(self.book.row(1)["est_seconds"], 300)
+		self.assertEqual([self.book.row(n)["state"] for n in (1, 2)], ["review", "review"])
+		before = self.book.path.read_bytes()
 		with redirect_stderr(StringIO()):
 			for ids in ("1,9", "1,999"):
 				self.assertEqual(self.commands["t-est"]([ids, "--state", "idle"]), 1)
 			self.assertEqual(self.commands["t-est"](["1,", "--state", "idle"]), 2)
-		self.assertEqual(before, list(self.conn.iterdump()))
-		self.conn.execute("CREATE TRIGGER reject_second BEFORE UPDATE ON task_progress WHEN NEW.task_id=2 BEGIN SELECT RAISE(ABORT, 'reject'); END")
-		with self.assertRaises(sqlite3.IntegrityError):
-			tp.upsert_task_progress_batch(self.conn, [(1, {"state": "idle"}), (2, {"state": "idle"})])
-		self.assertEqual(tp._get_row(self.conn, 1)["state"], "review")
+		self.assertEqual(before, self.book.path.read_bytes())
+		with patch.object(self.book.revisions, "publish", side_effect=OSError("reject")), self.assertRaises(OSError):
+			tp._save_updates([(1, {"state": "idle"}), (2, {"state": "idle"})])
+		self.assertEqual(self.book.row(1)["state"], "review")
 
 	def test_wait_and_heartbeat_expiry(self):
 		"""A lock helper clears on timeout. Stale or foreign signals never suppress alerts."""
@@ -269,19 +266,20 @@ class Reporting(unittest.TestCase):
 		with patch.dict(sys.modules, {"__main__": M}), patch.object(shared.submod("ledger"), "ledger_damaged_lines", return_value=[]):
 			for entry in (first, second):
 				self.events["worker_started"](entry)
-			self.assertEqual(tp._get_row(self.conn, 1)["state"], "in_progress")
+			self.assertEqual(self.book.row(1)["state"], "in_progress")
 			Path(first["status"]).write_text("STATUS: DONE\n")
 			first.update(worker_exit=NOW, worker_rc=0)
 			self.procs.write_text(json.dumps([first, second]))
 			self.events["worker_exited"](first)
-			self.assertEqual(tp._get_row(self.conn, 1)["state"], "in_progress")
+			self.assertEqual(self.book.row(1)["state"], "in_progress")
 			Path(second["status"]).write_text("STATUS: FAILED checks\n")
 			second.update(worker_exit=NOW, worker_rc=1)
 			self.procs.write_text(json.dumps([first, second]))
 			self.events["worker_exited"](second)
-			row = tp._get_row(self.conn, 1)
+			row = self.book.row(1)
 			self.assertEqual(row["state"], "review")
-			self.assertIn("FAILED", row["note"])
+			self.assertEqual(row["note"], "job8 exited")
+			self.assertIn("FAILED", tp._facts(second, self.root)["line"])
 
 	def test_hook_and_registration(self):
 		"""A named bracketed path wins. Ambiguous references and escapes register nothing."""

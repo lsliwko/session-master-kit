@@ -3,13 +3,13 @@
 (q-list, q-show, view, t-show open questions, report counts, dashboard chips), old single-task events, --unassigned for t-list / q-list /
 t-pause / t-resume, t-project / q-project (listed numbers and bulk). Usage: python3 test-kit-question-task-links-and-unassigned-items.py KIT_PROJECT_ROOT"""
 import atexit
-import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -98,7 +98,7 @@ rc, out, _ = run("t-show", "4")
 ok("Open questions" not in out, "t-show no longer lists an answered question")
 
 # old single-task event (task as one number) replays like before
-events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+events = lf.facts(LEDGER)
 q3 = [e for e in events if e.get("kind") == "q" and e.get("id") == 3 and e.get("event") == "add"][0]
 ok(q3.get("task") == 3, "single --task is stored as a number (old format): %r" % (q3.get("task"),))
 q2 = [e for e in events if e.get("kind") == "q" and e.get("id") == 2 and e.get("event") == "add"][0]

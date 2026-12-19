@@ -81,16 +81,21 @@ class file_lock:
 
 	def __enter__(self):
 		"""Open the lock file and wait up to 2 s for the exclusive lock."""
-		held = True
+		sf = PC.state_files()
+		identity = sf.lock_identity()
 		try:
 			os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 			self.f = open(self.path, "a+")
-			held = PC.lock_ex(self.f, timeout=2.0)
-		except Exception:
-			pass
-		if not held:
+		except OSError:
+			return self
+		try:
+			began = time.monotonic()
+			if not PC.lock_ex(self.f, timeout=2.0):
+				raise sf.lock_timeout(self.path, began, self.f)
+			sf.record_lock(self.f, identity)
+		except BaseException:
 			self.__exit__()
-			raise PC.state_files().LockTimeout("%s is locked by another process (waited %s)" % (self.path, PC.format_seconds(2)))
+			raise
 		return self
 
 	def __exit__(self, *exc):

@@ -5,6 +5,7 @@ import collections, glob, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture  # noqa: E402
 sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
@@ -83,8 +84,7 @@ class Concurrency(unittest.TestCase):
 	def test_ledger_ids_unique_and_gapfree(self):
 		"""All question and task adds are present once with unique ids 1..N, and every ledger line is a JSON object."""
 		adds = collections.defaultdict(list)
-		for l in lines(LEDGER):
-			ev = json.loads(l)
+		for ev in ledger_fixture.facts(LEDGER):
 			if ev.get("event") == "add":
 				adds[ev["kind"]].append((ev["id"], ev.get("title")))
 		n = WORKERS * ROUNDS

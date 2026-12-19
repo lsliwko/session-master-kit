@@ -21,6 +21,8 @@ SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.
 if not os.path.isfile(os.path.join(SRC, "INSTRUCTIONS.md")):
 	sys.exit("not a kit checkout (no INSTRUCTIONS.md): " + SRC)
 KIT = os.path.join(SRC, "session-master-kit")
+sys.path.insert(0, KIT)
+from smk.base import platform_compat as PC  # noqa: E402
 T = tempfile.mkdtemp(prefix="kitdashinbox-")
 atexit.register(shutil.rmtree, T, ignore_errors=True)
 P = os.path.join(T, "proj")
@@ -36,8 +38,15 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUD
            MASTER_LEDGER_FILE=os.path.join(T, "docs", "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
 ENV.pop("MASTER_TASK_PROJECT", None)
+ENV.update(HOME=T, USERPROFILE=T, CODEX_HOME=os.path.join(T, ".codex"), SESSION_MASTER_NO_TASK_LOOP="1")
 os.makedirs(os.path.join(T, "docs"))
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark"))
+plugins = os.path.join(P, "session-master-kit", "plugins")
+os.makedirs(plugins, exist_ok=True)
+shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), plugins)
+os.makedirs(os.path.join(P, ".claude"), exist_ok=True)
+with open(os.path.join(P, ".claude", "session-master-config.json"), "w") as config:
+	json.dump({"task_loop": {"recurring": [{"id": "review", "mode": "questions"}]}}, config)
 MASTER, DASH = os.path.join(P, "session-master-kit", "master.py"), os.path.join(P, "session-master-kit", "dashboard.py")
 
 
@@ -53,9 +62,9 @@ with socket.socket() as s:
 assert PORT != 8765
 
 
-def call(path):
+def call(path, timeout=60):
 	"""GET PATH; return (status, parsed JSON or text)."""
-	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
 	try:
 		c.request("GET", path, headers={"Host": "127.0.0.1:%d" % PORT})
 		r = c.getresponse()
@@ -139,6 +148,21 @@ try:
 
 	after = (open(cursor).read(), open(box, "rb").read())
 	ok(before == after, "GET /inbox never moves the cursor and never writes the inbox")
+	state = os.path.dirname(box)
+	with open(os.path.join(state, "recurring-nudges.json"), "w") as f:
+		json.dump({"entries": {"review": {"post": 4}}}, f)
+	ok(cli("t-add", "--title", "Visible during inbox contention", "text")[0] == 0, "add a task and invalidate the cached snapshot")
+	with open(os.path.join(state, "master.json.flock"), "a+") as guard:
+		assert PC.lock_try(guard)
+		panels = call("/api/v2/panels?ids=tasks,context", timeout=10)[1]["data"]["panels"]
+		tasks = panels["tasks"]["data"]
+		ok(tasks["open"][0]["id"] == 1 and call("/api/v2/tasks", timeout=10)[1]["data"]["open"][0]["id"] == 1, "tasks remain visible under an exclusive guard")
+		ok(panels["context"]["data"]["master"]["inbox_unread"] is None, "unavailable inbox count is not zero")
+		ok(tasks["task_loop"].get("recurring_error") == "Recurring status unavailable", "recurring question read respects the busy guard")
+	ok(cli("t-add", "--title", "Next refresh", "text")[0] == 0, "invalidate the busy snapshot")
+	panels = call("/api/v2/panels?ids=tasks,context")[1]["data"]["panels"]
+	ok(panels["context"]["data"]["master"]["inbox_unread"] == 7, "inbox count recovers after release")
+	ok(panels["tasks"]["data"]["task_loop"]["recurring"][0]["post"] == 4, "recurring question recovers after release")
 	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
 	c.request("POST", "/api/v2/inbox", body=b"{}", headers={"Host": "127.0.0.1:%d" % PORT, "Content-Type": "application/json", "Origin": "http://127.0.0.1:%d" % PORT})
 	ok(c.getresponse().status == 405, "POST /inbox is 405 (read-only route)")

@@ -8,6 +8,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -181,7 +182,7 @@ class AnswerHandling(unittest.TestCase):
 			rows += [{"kind": "q", "id": n, "event": "add", "title": f"Title {n}"},
 			         {"kind": "q", "id": n, "event": "answer", "text": "x" * 90 + "\ncontinued",
 			          "answer_id": str(n), "answer_title": f"Title {n}", "answer_tasks": [34]}]
-		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], rows)
+		lf.append(F.ENV["MASTER_LEDGER_FILE"], *rows)
 		warnings = [l for l in self.cli("q-list").splitlines() if l.startswith("ANSWERED, NOT HANDLED")]
 		self.assertEqual(warnings, [f"ANSWERED, NOT HANDLED: Q{n} (T34) Title {n}: " + "x" * 80
 		                            for n in range(12, 2, -1)] + ["ANSWERED, NOT HANDLED: 2 more"])

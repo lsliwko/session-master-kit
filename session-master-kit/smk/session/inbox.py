@@ -157,13 +157,12 @@ def archive_posts(groups, kept, old_cursor, new_cursor):
 	return files
 
 
-def read_inbox(locked=False, dry_run=False):
+def read_inbox(locked=False, dry_run=False, *, wait=None):
 	"""Read posts and their physical cursor together. Keep corrupt lines as numbered placeholders."""
 	if not locked:
 		if not os.path.exists(master_lock.INBOX):
 			return [], 0
-		with open(master_lock.GUARD, "a+") as g:
-			locking.lock_ex(g)
+		with locking.master_guard(master_lock.GUARD, dry_run, wait):
 			return read_inbox(locked=True, dry_run=dry_run)
 	recover_archive(locked=True, dry_run=dry_run)
 	offset = _offset()

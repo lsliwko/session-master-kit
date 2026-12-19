@@ -97,6 +97,23 @@ class TranscriptScan(unittest.TestCase):
 		self.assertEqual(Q._probe_recent_rate_limit_errors("gemini")["source"], "gemini-transcript-error")
 
 
+class NativeRateLimitTime(unittest.TestCase):
+	"""_probe_claude_native must not turn a file time into the time of a rate-limit record."""
+
+	def probe(self, record):
+		"""Write RECORD as the only transcript line (file time = now) and return the native probe result."""
+		shutil.rmtree(os.environ["CLAUDE_CONFIG_DIR"], ignore_errors=True)
+		write_lines(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "p", "s.jsonl"), [record])
+		return Q.P.provider("claude")._probe_claude_native(Q, now=time.time())
+
+	def test_record_without_timestamp_is_not_active(self):
+		"""A rejected record with neither timestamp nor reset time gives no active limit and no invented reset note."""
+		record = {"apiErrorParams": {"rate_limit_info": {"status": "rejected"}}}
+		self.assertIsNone(self.probe(record))
+		stamped = dict(record, timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)))
+		self.assertEqual(self.probe(stamped)["remaining_pct"], 0.0)
+
+
 class ProviderLogin(unittest.TestCase):
 	"""Authentication failures take precedence over all balance estimates."""
 
@@ -442,6 +459,33 @@ class LocalUsage(unittest.TestCase):
 		self.assertEqual(per[prov]["sessions_7d"], 4)
 		self.assertEqual(Q._collect_local_stats_usage(None)[prov]["tokens_7d"], 0)
 		self.assertEqual(Q._collect_local_stats_usage(os.path.join(TMP, "none"))[prov]["tokens_7d"], 0)
+
+	def test_unreadable_stats_are_unknown_not_zero(self):
+		"""An unreadable session-stats file gives status unknown and no usage figures; a readable empty one is a measured 0 (100 % left)."""
+		d = os.path.join(TMP, "stats-unreadable")
+		os.makedirs(d, exist_ok=True)
+		path = os.path.join(d, "session-stats.jsonl")
+		Path(path).write_text("")
+		prov = Q.P.PROVIDERS[0]
+		cfg = {"provider_quotas": {"budgets": {prov: {"weekly_token_budget": 1000}}}}
+		measured = Q.probe_provider_quota(prov, state_dir=d, config=cfg)
+		self.assertEqual((measured["status"], measured["remaining_pct"], measured["used_7d_tokens"]), ("ok", 100.0, 0))
+		os.chmod(path, 0)
+		try:
+			if os.access(path, os.R_OK):
+				self.skipTest("file permissions are not enforced for this user")
+			unknown = Q.probe_provider_quota(prov, state_dir=d, config=cfg)
+		finally:
+			os.chmod(path, 0o600)
+		self.assertEqual((unknown["status"], unknown["remaining_pct"]), ("unknown", None))
+		self.assertIsNone(unknown["used_7d_tokens"])
+		self.assertIsNone(unknown["used_24h_usd"])
+		from smk.dashboard.api_panels import _quota_view
+		self.assertTrue(unknown["budget_unmeasured"])
+		label = _quota_view(dict(unknown, unknown_label=""))["label"]
+		self.assertNotIn("no limit", label.lower())	# a budget exists, only the usage is unknown
+		self.assertIn("usage unknown", label)
+		self.assertEqual(_quota_view(dict(unknown, unknown_label="", budget_unmeasured=False))["label"], "no limit set")	# really no limit
 
 	def test_budget_fallback(self):
 		"""The tightest of the configured budgets wins; no budget gives None."""

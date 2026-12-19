@@ -1,8 +1,8 @@
 """Deterministic checks of shared task dependencies, terminal links and release eligibility."""
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-import sqlite3
+import json
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -73,8 +73,9 @@ class Dependencies(unittest.TestCase):
 			path = Path(folder) / "tasks.md"
 			path.write_text("## Open\n" + "\n".join(blocks), encoding="utf-8")
 			live = SimpleNamespace(t_load=lambda: ("", self.replay("11.10.0")[0], []), t_num=ledger.t_num, q_field=ledger.q_field)
-			with patch.object(progress, "_tasks_md", return_value=path):
-				stale = progress._load_ledger_titles(folder, SimpleNamespace())
+			with patch.dict(os.environ, MASTER_TASKS_FILE=str(path)):
+				self.assertEqual(progress._load_ledger_titles(folder, SimpleNamespace()), {})
+				stale = progress._load_ledger_titles(folder, SimpleNamespace(t_load=lambda: ("", blocks, []), t_num=ledger.t_num, q_field=ledger.q_field))
 				fresh = progress._load_ledger_titles(folder, live)
 			self.assertEqual(progress._loop_tasks(stale, (), 0)["pending"], [232])
 			self.assertEqual(progress._loop_tasks(fresh, (), 0)["pending"], [232, 233])
@@ -172,12 +173,12 @@ class Dependencies(unittest.TestCase):
 			self.assertTrue(all("recheck later" in line for line in messages))
 
 	def test_cli_waits(self):
-		"""Exercise the built-in and plugin handlers on private views, a fake owner and an in-memory progress store."""
+		"""Exercise the built-in and plugin handlers with a private ledger and a fake owner."""
 		from smk.cli import item_commands
-		with TemporaryDirectory() as folder, closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+		with TemporaryDirectory() as folder:
 			root = Path(folder)
 			api = Mock(project_dir=folder, state_dir=folder)
-			api.sqlite.return_value = db
+			loaded = [dict(state="loaded", task_progress=progress)]
 			progress.register(api)
 			estimate = next(c.args[1] for c in api.command.call_args_list if c.args[0] == "t-est")
 			out = StringIO()
@@ -185,10 +186,11 @@ class Dependencies(unittest.TestCase):
 			                MASTER_QUESTIONS_FILE=str(root/"questions.md")), patch.dict(sys.modules, {"__main__": master}), \
 			     patch.multiple(master, GUARD=str(root/"guard"), STATE=folder, session_pid=Mock(return_value=123),
 			                    master_blocks=Mock(return_value=None), read_lock=Mock(return_value={}), current_fence_token=Mock(return_value=0),
-			                    plugin_event=Mock(), load_plugins=Mock(return_value=[])), redirect_stdout(out):
+			                    plugin_event=Mock(), load_plugins=Mock(return_value=loaded)), redirect_stdout(out):
 				item_commands.cmd_t_add("t-add", ["--title", "Draft", "--on", "version 1.0.0, author review Confirm draft", "Text"])
 				ledger.t_list()
 				self.assertIn("waits: author review Confirm draft (open)", out.getvalue())
+				self.assertIn("retry when the action is confirmed with t-dep-done 1 review", out.getvalue())
 				self.assertNotIn("version 1.0.0 (closed)", out.getvalue())
 				with self.assertRaises(master.KitError):
 					item_commands.cmd_t_dep_done("t-dep-done", ["1", "unknown"])
@@ -200,6 +202,7 @@ class Dependencies(unittest.TestCase):
 				ledger.t_list()
 				ledger.t_list(flat=True)
 				self.assertNotIn("waits:", out.getvalue())
+				self.assertNotIn("retry when", out.getvalue())
 				ledger.item_show("t", 1)
 				self.assertIn("waits: version 1.0.0 (closed), author review Confirm draft (closed)", out.getvalue())
 				out.seek(0)
@@ -209,11 +212,13 @@ class Dependencies(unittest.TestCase):
 				ledger.t_resume(1)
 				self.assertEqual(estimate(["1", "--state", "blocked", "--on", "author send Send draft", "--pct", "35"]), 0)
 				self.assertNotIn("hint:", out.getvalue())
-				self.assertEqual(progress._get_row(db, 1)["state"], "idle")
+				last = json.loads((root/"ledger.jsonl").read_bytes().splitlines()[-1])["put"]
+				self.assertIn("T1", last)
+				self.assertEqual(last["T1/progress"]["state"], "idle")
 				self.assertIn("waits for author send", ledger.wait_reason(ledger.t_load()[1][0]))
 				with self.assertRaises(master.KitError):
 					estimate(["1", "--on", "T1", "--pct", "80"])
-				self.assertEqual(progress._get_row(db, 1)["progress_pct"], 35)
+				self.assertEqual(progress._read_progress_rows()[0]["progress_pct"], 35)
 				ledger.t_resume(1)
 				estimate(["1", "--state", "blocked", "--note", "later"])
 				self.assertIn("t-block 1 --on", out.getvalue())
@@ -253,31 +258,91 @@ class Dependencies(unittest.TestCase):
 		"""The read-only task rows keep the ordered chips, independent holds and active worker exclusions."""
 		from smk.dashboard import tasks
 		page = (ROOT / "session-master-kit/assets/v2/index.html").read_text(encoding="utf-8")
-		for binding in ("t.dependencies", "dep.state", "t.ready", "t.untracked_block", "openDependency(dep.ref)"):
+		for binding in ("t.dependencies", "dep.state", "t.ready", "t.untracked_block", "openDependency(dep.ref)",
+		                "t.blockers", 'x-text="b.reason"', 'x-text="b.retry_when"'):
 			self.assertIn(binding, page)
 
 		def load(active, waits):
 			"""Use fixture events for both the task state and the dependency list."""
 			return ("",) + ledger.ledger_replay("t", self.events, active_waits=active, dependencies=waits)
-		def collect(workers=()):
+		def collect(workers=(), progress_rows=None):
 			"""Collect rows without reading live task settings or progress."""
 			with patch.dict(vars(tasks.shared), ledger=ledger.api), patch.object(ledger.api, "t_load", load), \
 			     patch.object(ledger.api, "editable_task_ids", return_value=set()), \
 			     patch.object(tasks.actions_core, "_load_task_priority_overrides", return_value={}), \
 			     patch.object(tasks.actions_core, "_load_task_model_overrides", return_value={}):
-				return {r["id"]: r for r in tasks._collect_tasks_detail(workers=workers, progress=({}, {}))[1]}
+				return {r["id"]: r for r in tasks._collect_tasks_detail(workers=workers, progress=(progress_rows or {}, {}))[1]}
 		self.events[-1]["on"] = ["Q222", "T232", "version 1.0.0"]
 		self.events.extend([dict(kind="q", id=222, event="answer", text="yes"), dict(kind="t", id=232, event="status", text="blocked")])
 		rows = collect()
 		self.assertEqual(rows[233]["dependencies"], [dict(ref="Q222", state="closed"), dict(ref="T232", state="open"), dict(ref="version 1.0.0", state="closed")])
 		self.assertEqual(rows[233]["blocked_by"], ["T232"])
+		self.assertEqual(rows[233]["blockers"], collect()[233]["blockers"])
+		self.assertEqual(rows[233]["blockers"][0]["retry_when"], "T232 closes or reaches pre-release")
+		self.assertIn("no automatic retry", rows[232]["blockers"][0]["retry_when"])
 		self.assertFalse(rows[233]["ready"])
 		self.assertTrue(rows[232]["untracked_block"])
 		self.assertFalse(collect([dict(tasks=[232])])[232]["untracked_block"])
+		held = {233: dict(rows[233], state="blocked", origin="manual", note="Review required")}
+		self.assertEqual([b["kind"] for b in collect(progress_rows=held)[233]["blockers"]], ["dependency", "hold"])
 		self.events.append(dict(kind="t", id=232, event="done"))
+		self.assertEqual([b["reason"] for b in collect(progress_rows=held)[233]["blockers"]], ["Review required"])
+		self.assertFalse(collect(progress_rows=held)[233]["ready"])
 		self.assertTrue(collect()[233]["ready"])
+		self.assertEqual(collect()[233]["blockers"], [])
 		self.events.append(dict(kind="t", id=233, event="pause"))
 		self.assertFalse(collect()[233]["ready"])
+
+	def test_provider_wait_release(self):
+		"""The loop explains a bound provider and drops its refusal on the next successful check."""
+		from smk.base import task_waits
+		self.assertEqual(task_waits.provider("local", "disabled")["retry_when"], "local is usable again")
+		with TemporaryDirectory() as folder:
+			api = SimpleNamespace(project_dir=folder, state_dir=folder, state_path=lambda name: str(Path(folder) / name))
+			policy = SimpleNamespace(saved_settings=lambda *a: {}, context_limits=lambda *a: {"task_loop_enabled": True})
+			owner = dict(provider="local")
+			host = SimpleNamespace(CONFIG={}, P=policy)
+			titles = {1: dict(open=True, ledger_status="open", only_provider="local")}
+			with patch.object(progress, "_load_ledger_titles", return_value=titles), patch.object(progress, "_loop_quota", return_value=True), \
+			     patch.object(progress, "_unusable_providers", side_effect=[{"local": "disabled"}, {}, {}]):
+				reason = progress.loop_status_snapshot(api, host, owner)[2][1]
+				self.assertEqual(reason, task_waits.provider("local", "disabled"))
+				self.assertFalse(progress.loop_status_snapshot(api, host, owner)[2])
+				reason = progress.loop_status_snapshot(api, host, dict(provider="other"))[2][1]
+				self.assertIn("delegated to local", reason["retry_when"])
+
+	def test_cli_progress_hold(self):
+		"""Keep the progress reason visible over an earlier active ledger status, then clear it on release."""
+		from smk.ledger import item_facts, places, views
+		block = "### T9 | Work\n- Task: work\n- Status: doing\n"
+		with patch.object(views, "t_load", return_value=("", [block], [])), patch.object(views, "ledger_hint"), \
+		     patch.object(places, "ledger_mode", return_value=False):
+			for note in ("Review required", "Review required", ""):
+				def progress_state(blocked_notes):
+					"""Return a blocked row until the final read."""
+					if note:
+						blocked_notes[9] = note
+					return {9: "blocked" if note else "in_progress"}
+				with patch.object(item_facts, "progress_states", progress_state), redirect_stdout(StringIO()) as out:
+					ledger.t_list()
+				self.assertEqual(out.getvalue().count("Review required"), int(bool(note)))
+				self.assertEqual("no automatic retry" in out.getvalue(), bool(note))
+
+	def test_retry_conditions(self):
+		"""A dated gate has an exact lower bound. Clearing it leaves only the open question."""
+		from smk.base import task_waits, timefmt
+		self.events[-1]["on"] = ["date 2030-01-01T01:00+01:00", "Q222"]
+		with patch("time.time", return_value=1893455999):
+			before = task_waits.dependency(233, self.replay("unknown")[1][233]["remaining"], "review")
+		self.assertIn(timefmt.format_local(1893456000, offset=True), before["retry_when"])
+		self.assertIn("Q222 is answered or closed", before["retry_when"])
+		self.assertNotIn("retry_at", before)
+		with patch("time.time", return_value=1893456000):
+			after = task_waits.dependency(233, self.replay("unknown")[1][233]["remaining"], "review")
+		self.assertEqual(after["retry_when"], "Q222 is answered or closed")
+		self.events.append(dict(kind="q", id=222, event="answer"))
+		with patch("time.time", return_value=1893456001):
+			self.assertFalse(self.replay("unknown")[1])
 
 	def test_terminal_links(self):
 		"""Only numbered entries receive dashboard links, and plain output keeps their labels."""

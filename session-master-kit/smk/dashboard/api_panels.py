@@ -50,6 +50,8 @@ def _quota_view(q):
 	show_details = bool(units or q.get("store_usage") or q.get("extra_detail"))
 	if rem is None:
 		details = ["24h: %s ($%s)" % (fmt_k(u24), format(usd24, ",.2f")), "7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f"))]
+		if "used_7d_tokens" in q and q["used_7d_tokens"] is None:	# usage unreadable: unknown, not zero
+			details = ["Local usage unknown"]
 		if not q.get("unknown_label") and q.get("source") in (None, "", "none", "local-stats"):
 			details.append("No local quota source (plan limit unknown)")
 		if q.get("recovered_note"):
@@ -58,7 +60,7 @@ def _quota_view(q):
 		if limited and q.get("detail"):
 			details.append(q["detail"])
 		return {"known": False, "used_pct": None, "left_pct": None, "color": "danger" if limited else "secondary",
-		        "label": q.get("unknown_label") or ("7d: " + fmt_k(u7) if u7 > 0 else "no limit set"),
+		        "label": q.get("unknown_label") or ("7d: " + fmt_k(u7) if u7 > 0 else "Budget set · usage unknown" if q.get("budget_unmeasured") else "no limit set"),
 		        "details": details + metadata + units, "show_details": show_details}
 	used = round(max(0.0, min(100.0, 100.0 - float(rem))), 1)
 	label = "%.0f%% used · %.0f%% left" % (used, float(rem))
@@ -310,6 +312,22 @@ def _task_actions(t):
 	return [a for a in acts if not (a == "start" and t.get("only_provider_blocked"))]
 
 
+def _outstanding_work(t):
+	"""Short texts for work still open on task T: open or awaited questions, live workers, a ledger pause or wait. Missing verification is not listed."""
+	linked = {q["id"]: q.get("state") for q in t.get("linked_questions") or [] if isinstance(q, dict) and isinstance(q.get("id"), int)}
+	open_q = {i for i, state in linked.items() if state == "open"}
+	open_q.update(q for q in t.get("waiting_questions") or [] if isinstance(q, int) and linked.get(q, "open") == "open")	# a known non-open state wins over a stale waiting entry
+	found = ["open question Q%s" % q for q in sorted(open_q)]
+	workers = [str(w.get("agent") or "worker") for w in t.get("live_workers") or [] if isinstance(w, dict)]
+	if workers:
+		found.append("worker still registered (%s)" % ", ".join(workers))
+	if t.get("paused"):
+		found.append("paused in ledger")
+	if t.get("waits_for"):
+		found.append("waits for %s" % t["waits_for"])
+	return found
+
+
 def _task_list_item(item, done_at=None):
 	"""A task without its long fields (history, field table, full text), with its display parts under "view" and times under "times"."""
 	return dict({k: v for k, v in item.items() if k not in api_core.TASK_LIST_OMIT}, view=_task_view(item), times=_task_times(item, done_at or {}))
@@ -318,12 +336,13 @@ def _task_list_item(item, done_at=None):
 def _panel_tasks(snap, _args):
 	"""Open tasks and recently completed tasks (list form) plus the projects they belong to."""
 	done_at = _done_epochs()
-	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t)) for t in snap.get("tasks_detail") or []]
+	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t), outstanding=_outstanding_work(t) if t.get("state") == "review" else [])
+	         for t in snap.get("tasks_detail") or []]
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
 	panel = {"open": open_, "recent_done": done, "projects": projects,
 	         "in_review": sum(t.get("state") == "review" for t in open_)}
-	panel["ready_to_merge"] = panel["in_review"]	# legacy key with the same value; merge readiness is not tested
+	panel["ready_to_merge"] = sum(t.get("state") == "review" and not t["outstanding"] for t in open_)	# review rows with no open question, worker, pause or wait
 	if "verification" in snap:
 		panel["verification"] = snap["verification"]
 	if snap.get("task_loop") is not None:

@@ -153,10 +153,10 @@ def _lock_pid(folder):
 		return None
 
 
-def state_dir(project, config=None):
+def state_dir(project, config=None, *, use_environment=True):
 	"""Return the state folder of PROJECT: the environment override, else config "state_dir" (relative to the project), else a folder below
 	state_root(): <project folder name>, or <project_id> when that one belongs to another project of the same name (or is MACHINE_FOLDER). Writes nothing."""
-	env = env_state_dir()
+	env = env_state_dir() if use_environment else None
 	if env:
 		return env
 	cfg_dir = (config or {}).get("state_dir")

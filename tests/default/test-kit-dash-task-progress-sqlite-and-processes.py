@@ -11,6 +11,7 @@ import tempfile
 import time
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -43,38 +44,15 @@ TP = _load("dashfixc_tp", "examples/plugins/task_progress.py")
 
 def test_prerelease_marks_row_done_and_resume_reopens():
 	"""The ledger events prerelease / resume move the progress row to done / idle."""
-	handlers = {}
-	conn = sqlite3.connect(":memory:", isolation_level=None)
-
-	class Api:
-		"""Minimal plugin API: handlers are recorded, the database is one in-memory connection."""
-
-		state_dir = TMP
-		project_dir = TMP
-
-		def sqlite(self, name):
-			"""Return the shared in-memory connection."""
-			return conn
-
-		def on(self, event, fn):
-			"""Record the handler of EVENT."""
-			handlers[event] = fn
-
-		def __getattr__(self, name):
-			"""Return a no-op callable for any other API method."""
-			return lambda *a, **k: None
-
-	TP.register(Api())
-	TP._init_db(conn)
-	TP.upsert_task_progress(conn, 7, state="in_progress", actor="agent")
-	with open(os.environ["MASTER_TASKS_FILE"], "w", encoding="utf-8") as tasks:
-		tasks.write("## Open\n### T7 | task\n- Status: DONE, PRE-RELEASE\n## Done\n")
-	handlers["ledger_event"]({"kind": "t", "id": 7, "type": "prerelease"})
-	assert TP._get_row(conn, 7)["state"] == "done"
-	with open(os.environ["MASTER_TASKS_FILE"], "w", encoding="utf-8") as tasks:
-		tasks.write("## Open\n### T7 | task\n- Status: open\n## Done\n")
-	handlers["ledger_event"]({"kind": "t", "id": 7, "type": "resume"})
-	assert TP._get_row(conn, 7)["state"] == "idle"
+	path = os.environ["MASTER_LEDGER_FILE"]
+	records, revisions = lf.modules()
+	for event, expected in (("add", "idle"), ("status", "in_progress"), ("prerelease", "done"), ("resume", "idle")):
+		state = revisions.load(path)
+		changes = [dict(kind="t", id=7, event=event, text="doing")]
+		row = records.command(state, changes)
+		TP.ledger_changes(state, changes, row["put"])
+		revisions.publish(path, row)
+		assert lf.values(path)["T7/progress"]["state"] == expected
 
 
 def test_sqlite_totals_skip_agent_copies_and_unlisted():

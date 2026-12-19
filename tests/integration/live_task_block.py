@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture  # noqa: E402
 sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -86,9 +87,12 @@ def status(n):
 	return re.sub(r" \(\d{4}-\d\d-\d\d\)$", "", re.search(r"(?m)^- Status: (.*)$", block).group(1))
 
 
+records, revisions = ledger_fixture.modules()
+
+
 def events():
-	"""Return the ledger events."""
-	return [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+	"""Return active facts, excluding archived questions."""
+	return records.active(revisions.load(LEDGER))
 
 
 tp = tkit.load_path("task_progress_block_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
@@ -152,19 +156,20 @@ try:
 	run("q-add", "--title", "Another question", "text?")
 	path = "/tasks/6/block-on-question"
 	new = {"title": "New question", "text": "Which option?\nWhat constraints apply?"}
-	count = len(events())
-	ok(call("POST", path, new, "http://example.invalid")[0] == 403 and len(events()) == count, "foreign origin cannot create a question or a block")
-	ok(call("POST", path, {"question_id": 4})[0] == 409 and len(events()) == count, "a closed question cannot be selected")
-	ok(call("POST", path, {"title": "Incomplete question"})[0] == 400 and len(events()) == count, "new question requires title and text")
+	count = revisions.load(LEDGER).n
+	ok(call("POST", path, new, "http://example.invalid")[0] == 403 and revisions.load(LEDGER).n == count, "foreign origin cannot create a question or a block")
+	ok(call("POST", path, {"question_id": 4})[0] == 409 and revisions.load(LEDGER).n == count, "a closed question cannot be selected")
+	ok(call("POST", path, {"title": "Incomplete question"})[0] == 400 and revisions.load(LEDGER).n == count, "new question requires title and text")
 	ok("block-on-question" in call("GET", "/tasks/6")[1]["actions"], "open task offers Block on question")
 	ok(call("POST", path, {"question_id": 5})[0] == 200 and call("GET", "/tasks/6")[1].get("blocking_questions") == [5]
 	   and events()[-1].get("on") == ["Q5"], "block an open task on an existing question using a block event")
 	ok(call("POST", "/questions/5/close")[0] == 200 and call("GET", "/tasks/6")[1].get("block_kind") == "" and status(6) == "open",
 	   "closing the question without an answer frees the task on the next read")
-	before = len(events())
+	before = revisions.load(LEDGER).n
 	ok(call("POST", path, new)[0] == 200 and call("GET", "/tasks/6")[1].get("blocking_questions") == [6]
 	   and call("GET", "/questions/6")[1].get("question") == new["text"]
-	   and [(e["kind"], e["event"], e["id"]) for e in events()[before:]] == [("q", "add", 6), ("t", "block", 6)]
+	   and revisions.load(LEDGER).n == before + 1
+	   and [(e["kind"], e["event"], e["id"]) for e in events()[-2:]] == [("q", "add", 6), ("t", "block", 6)]
 	   and events()[-1].get("on") == ["Q6"],
 	   "create a question and block the task on it")
 
@@ -209,7 +214,7 @@ try:
 	run("q-answer", "8", "changed")
 	ok(len(release_posts(11)) == 1, "changing an answer does not announce the same wait again")
 	run("t-done", "13", "finished")
-	pending = offered(tp._read_progress_rows(os.path.join(STATE, "plugins", "task_progress", "task_progress.db")))
+	pending = offered(tp._read_progress_rows())
 	ok(len(release_posts(15)) == 1 and "Q7 -> b; progress is blocked" in release_posts(15)[0] and 15 not in pending,
 	   "clearing the last dependency posts the earlier answer and preserves the independent progress block")
 	ok(run("q-done", "10")[0] == 0 and not release_posts(16), "closing the second question first keeps the task waiting")
@@ -248,9 +253,9 @@ try:
 	ok(len(release_posts(19)) == 1 and "progress is done" in release_posts(19)[0],
 	   "closing the final question reports an existing completed state without suggesting a start")
 
-	before = len(events())
+	before = revisions.load(LEDGER).n
 	code, _ = call("POST", "/tasks", {"title": "Invalid wait", "after": "T999"})
-	ok(code == 422 and len(events()) == before, "invalid dependency cannot leave a newly created task behind")
+	ok(code == 422 and revisions.load(LEDGER).n == before, "invalid dependency cannot leave a newly created task behind")
 	code, result = call("POST", "/tasks", {"title": "Release follow-up", "after": "after version 99.0.0, after T7", "est": "20m"})
 	path = "/tasks/" + str(result.get("task_id", 0))
 	task = call("GET", path)[1]

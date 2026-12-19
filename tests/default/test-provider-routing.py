@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -97,13 +98,13 @@ class TestRouting(unittest.TestCase):
         """Check: justification."""
         m = self.m
         m.TOOLING = {"template": str(KIT / "templates/brief-template.md"), "briefs_dir": "briefs"}
-        m.plugin_event = m.agent_add = m.load_warnings = lambda *a, **k: None
+        m.plugin_event = m.load_warnings = lambda *a, **k: None
         m.plugin_lines = lambda *a, **k: []
         m.master_blocks = lambda *a, **k: False
         m.current_fence_token = lambda: 1
         m.session_pid = lambda: None
         path = self.root / "ledger.jsonl"
-        path.write_text('{"kind":"t","id":1,"event":"add"}\n')
+        lf.append(path, dict(kind="t", event="add", id=1))
         reason = "We need to design a new storage contract"
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             m.brief("normal", provider="claude", register=False)
@@ -125,7 +126,7 @@ class TestRouting(unittest.TestCase):
                     m.brief("denied", model=model, provider="gpt", tasks=[1])
             for tier in ("top", "deep"):
                 m.brief("design-" + tier, model=tier, provider="gpt", tasks=[1], reason=reason)
-                event = json.loads(path.read_text().splitlines()[-1])
+                event = lf.facts(path)[-1]
                 self.assertEqual((event["event"], event["model"], event["tier"], event["reason"]),
                                  ("model_reason", "gpt-6.3-astra", tier, reason))
 

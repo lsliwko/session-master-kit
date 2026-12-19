@@ -6,6 +6,7 @@ import re
 import sys
 import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -104,8 +105,8 @@ class QuestionHandledReporting(unittest.TestCase):
 	def test_q_done_writes_explicit_closure_marker_only_for_new_master_closes(self):
 		"""q-done stores closure=master; legacy close text and a normal answer carry no marker, and a reopen clears it."""
 		legacy = 7
-		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], [{"kind": "q", "id": legacy, "event": "add", "title": "Legacy"},
-		                                           {"kind": "q", "id": legacy, "event": "answer", "text": "Closed by the master: looks like a closure"}])
+		lf.append(F.ENV["MASTER_LEDGER_FILE"], {"kind": "q", "id": legacy, "event": "add", "title": "Legacy"},
+		                                           {"kind": "q", "id": legacy, "event": "answer", "text": "Closed by the master: looks like a closure"})
 		closed = int(re.search(r"added Q(\d+)", F.cli("q-add", "--title", "Closing", "Choose", check=True)[1])[1])
 		F.cli("q-done", closed, "obsolete", check=True)
 		answer = [e for e in self.ledger.ledger_events() if e["kind"] == "q" and e["id"] == closed and e["event"] == "answer"]

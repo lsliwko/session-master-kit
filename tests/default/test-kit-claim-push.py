@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -36,6 +37,7 @@ def project():
 	q, t, led = os.path.join(d, "q.md"), os.path.join(d, "t.md"), os.path.join(d, "ledger.jsonl")
 	open(q, "w").write("# Open questions\n\n## Open\n\n## Answered\n\n")
 	open(t, "w").write("# Open tasks\n\n## Open\n\n## Done\n\n")
+	open(led, "w").close()
 	env = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
 	           MASTER_QUESTIONS_FILE=q, MASTER_TASKS_FILE=t, MASTER_LEDGER_FILE=led, SESSION_MASTER_KIT_LEDGER_OK="1",
 	           SESSION_MASTER_CLAUDE_SESSIONS_DIR=os.path.join(T, "sessions"), PYTHONIOENCODING="utf-8")
@@ -149,8 +151,7 @@ try:
 	ok(rc != 0 and "usage" in (out + err), "push-record rejects a bad hash")
 	# yesterday's push is not counted
 	led = ENV["MASTER_LEDGER_FILE"]
-	with open(led, "a") as f:
-		f.write(json.dumps({"ts": "2000-01-01T10:00:00+00:00", "kind": "push", "id": 0, "event": "push", "hash": "deadbeef"}) + "\n")
+	lf.append(led, {"ts": "2000-01-01T10:00:00+00:00", "kind": "push", "id": 0, "event": "push", "hash": "deadbeef"})
 	rc, out, err = run("push-check")
 	ok("3 of 3" in out, "older days are not counted: " + out)
 	rc, out, err = run("t-list")

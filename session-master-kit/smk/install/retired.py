@@ -1,7 +1,7 @@
 """Files that earlier kit versions installed and this one no longer has, with the SHA-256 of their content in the released versions.
 
 An install moves a listed file away only when its content is one of the listed ones (a file the user changed stays and is reported);
-the moved files are kept in the previous version, so a rollback brings them back."""
+failed upgrades restore the moved files automatically."""
 
 # relative path (with "/") -> SHA-256 of the file in the versions that shipped it
 RETIRED = {

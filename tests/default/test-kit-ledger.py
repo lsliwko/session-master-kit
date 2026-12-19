@@ -7,6 +7,7 @@ import atexit
 import json, os, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture as lf  # noqa: E402
 sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,7 +26,7 @@ ok = tkit.ok
 
 
 def project(name, md=True):
-	"""-> env + paths of a fresh project copy; md=True pre-creates empty markdown files (no ledger = legacy mode)."""
+	"""Return a fresh project, optionally with Markdown templates awaiting migration."""
 	p = os.path.join(T, name)
 	shutil.copytree(SRC, os.path.join(p, "proj"), ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
 	P = os.path.join(p, "proj")
@@ -70,22 +71,27 @@ def play(P, env):
 			print("command failed:", a, out, err)
 
 
-# ---- round trip: a legacy (markdown only) project and a ledger project give byte-identical views
+# ---- A converted project and a fresh ledger produce the same views.
 PL, EL, QL, TL, LL = project("legacy")
+rc, out, err = run(PL, EL, *SEQ[0])
+ok(rc != 0 and "installer" in err and not os.path.exists(LL), "writes require migration of Markdown templates")
+ok(run(PL, EL, "ledger-import")[0] == 0, "import the empty templates")
 play(PL, EL)
-ok(not os.path.exists(LL), "legacy mode (markdown present, no ledger) never creates a ledger")
 PN, EN, QN, TN, LN = project("ledger", md=False)
 play(PN, EN)
 ok(os.path.exists(LN), "fresh project: commands write the ledger")
 ql, qn = open(QL, newline="").read(), open(QN, newline="").read()
-ok(ql.split("## Open")[1] == qn.split("## Open")[1], "questions view: same entries and layout as the markdown-only commands")
-ok(open(TL, newline="").read().split("## Open")[1] == open(TN, newline="").read().split("## Open")[1], "tasks view: same entries and layout as the markdown-only commands")
+ok(ql.split("## Open")[1] == qn.split("## Open")[1], "questions view: same entries and layout after migration")
+ok(open(TL, newline="").read().split("## Open")[1] == open(TN, newline="").read().split("## Open")[1], "tasks view: same entries and layout after migration")
 ok("Answer: superseded by Q3" in qn and "Answer: yes, fine" in qn, "--supersedes and q-answer end up in Answered")
 lines = [json.loads(l) for l in open(LN, encoding="utf-8") if l.strip()]
-ok(all({"ts", "session", "kind", "id", "event"} <= set(e) for e in lines) and len(lines) == 10, "ledger: 10 events, each with ts/session/kind/id/event")
-ok([e["event"] for e in lines if e["kind"] == "q" and e["id"] == 1] == ["add", "asked", "superseded"], "Q1 events: add, asked, superseded")
+ok(len(lines) == len(SEQ) and all({"ts", "by", "op", "project", "put"} <= set(e) and e["v"] == 2 and e["n"] == i
+                                 for i, e in enumerate(lines, 1)), "one ordered revision per command")
+ok({"Q1/2", "Q3/1"} <= lines[4]["put"].keys(), "the question and supersession share one revision")
+facts = lf.facts(LN)
+ok([e["event"] for e in facts if e["kind"] == "q" and e["id"] == 1] == ["add", "asked", "superseded"], "Q1 events: add, asked, superseded")
 # ---- project labels on new tasks and reassignment without editing history
-ok([e.get("project") for e in lines if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
+ok([e.get("project") for e in facts if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
    "new tasks record their checkout name")
 rc, out, err = run(PN, EN, "t-set", "2", "--project", "Session Master Kit")
 ok(rc == 0 and "- Project: Session Master Kit" in open(TN).read(), "t-set changes the project of a completed task")
@@ -93,7 +99,7 @@ rc, out, err = run(PN, EN, "t-set", "1", "--project", "bad\n- Status: done")
 ok(rc == 2 and "single line" in err, "multiline project label refused")
 # ---- history, stats, note
 rc, out, err = run(PN, EN, "q-history", "1")
-ok(rc == 0 and out.index(" add ") < out.index(" asked") < out.index(" superseded"), "q-history lists events oldest first")
+ok(rc == 0 and out.index(" add ") < out.index(" asked") < out.index("turn=superseded"), "q-history lists changes oldest first")
 rc, out, err = run(PN, EN, "t-history", "2")
 ok(rc == 0 and " add " in out and " done " in out, "t-history shows add and done")
 rc, out, err = run(PN, EN, "q-note", "3")
@@ -118,18 +124,18 @@ ok("edited by hand" not in err, "no warning after the regeneration")
 with open(LN, "ab") as f:
 	f.write(b'{"ts": "2026-01-09T10:00:00", "kind": "q", "id": 9, "ev')
 rc, out, err = run(PN, EN, "q-list")
-ok(rc == 0 and "WARNING: ledger line" in err and "Q3 [" in out, "partial last line: skipped with a warning, the rest is read")
+ok(rc != 0 and "Unreadable ledger revision" in err and "Q3 [" not in out, "partial last line prevents incomplete reads")
+damaged = open(LN, "rb").read()
 rc, out, err = run(PN, EN, "q-add", "--title", "After", "Next question")
-ok(rc == 0 and "added Q4" in out, "append after a partial line works (new line started)")
-rc, out, err = run(PN, EN, "q-list")
-ok("Q4 [" in out and "Q3 [" in out, "both questions readable after the partial line")
+ok(rc != 0 and "Unreadable ledger revision" in err, "a partial revision blocks the append")
+ok(open(LN, "rb").read() == damaged, "a refused write preserves every byte")
 # ---- concurrent appends get unique ids
 PC, EC, QC, TC, LC = project("conc", md=False)
 procs = [subprocess.Popen([sys.executable, "-I", os.path.join(PC, "session-master-kit", "master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=EC, cwd=PC) for i in range(8)]
 for pr in procs:
 	pr.communicate(timeout=120)
-ids = sorted(json.loads(l)["id"] for l in open(LC, encoding="utf-8") if l.strip())
+ids = sorted(e["id"] for e in lf.facts(LC) if e["event"] == "add")
 ok(ids == list(range(1, 9)), "8 concurrent q-add: ids 1..8, no duplicates, 8 valid lines")
 # ---- import
 PI, EI, QI, TI, LI = project("import")
@@ -137,12 +143,12 @@ shutil.copy(QL, QI)
 shutil.copy(TL, TI)
 before_q, before_t = open(QI, newline="").read(), open(TI, newline="").read()
 rc, out, err = run(PI, EI, "q-list")
-ok("LEDGER:" in err and "ledger-import" in err, "markdown without ledger: q-list prints the import hint")
+ok("Missing project ledger" in err and "installer" in err, "q-list directs an unconverted project to the installer")
 rc, out, err = run(PI, EI, "claim", "tester")
-ok(rc == 0 and "ledger-import" in out + err, "claim prints the import hint")
+ok(rc == 0 and "installer" in out + err, "claim prints the migration hint")
 rc, out, err = run(PI, EI, "ledger-import")
 ok(rc == 0 and "imported" in out and os.path.exists(QI + ".pre-ledger.bak") and os.path.exists(TI + ".pre-ledger.bak"), "ledger-import seeds the ledger and keeps backups")
-imp = [json.loads(l) for l in open(LI, encoding="utf-8") if l.strip()]
+imp = lf.facts(LI)
 ok(imp and all(e.get("imported") for e in imp), 'imported events are marked "imported": true')
 ok(open(QI, newline="").read() == before_q and open(TI, newline="").read() == before_t, "views after the import are identical to the old files")
 if open(QI, newline="").read() != before_q:
@@ -151,9 +157,9 @@ if open(QI, newline="").read() != before_q:
 if open(TI, newline="").read() != before_t:
 	import difflib
 	print("".join(difflib.unified_diff(before_t.splitlines(True), open(TI, newline="").read().splitlines(True))))
-n1 = len(imp)
+initial = open(LI, "rb").read()
 rc, out, err = run(PI, EI, "ledger-import")
-ok(rc == 0 and "nothing imported" in out and len(open(LI, encoding="utf-8").read().splitlines()) == n1, "second import is a no-op")
+ok(rc == 0 and "nothing imported" in out and open(LI, "rb").read() == initial, "second import is a no-op")
 rc, out, err = run(PI, EI, "q-add", "--title", "New", "After import")
 ok(rc == 0 and "added Q4" in out, "numbering continues after the import")
 ok([e.get("project") for e in imp if e["kind"] == "t" and e["event"] == "add"] == ["proj", "proj"],
@@ -164,7 +170,7 @@ for src, dst in ((QL, QW), (TL, TW)):
 	with open(src, "rb") as f, open(dst, "wb") as g:
 		g.write(f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
 rc, out, err = run(PW, EW, "ledger-import")
-crlf = [json.loads(l) for l in open(LW, encoding="utf-8") if l.strip()] if os.path.exists(LW) else []
+crlf = lf.facts(LW)
 ok(rc == 0 and [(e["kind"], e["id"], e["event"]) for e in crlf] == [(e["kind"], e["id"], e["event"]) for e in imp], "ledger-import reads markdown with CRLF line ends")
 ok(open(QW, newline="").read() == before_q and open(TW, newline="").read() == before_t, "views after a CRLF import hold every entry once")
 code = ("import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"

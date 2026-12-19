@@ -64,7 +64,11 @@ def post_task_action(_ctx, body, tid, action):
 	if action == "approve-close":
 		if body:
 			raise api_core.ApiError(400, "bad_request", "approval requires an empty body")
-		return api_core._result(*actions_tasks._close_task(n, outcome="done", result="Approved from dashboard"))
+		outstanding = api_panels._outstanding_work(task)	# advisory: the approval stays a deliberate user decision
+		ok, message = actions_tasks._close_task(n, outcome="done", result="Approved from dashboard")
+		if ok and outstanding:
+			message = "%s Closed with outstanding work: %s." % (message, "; ".join(outstanding))
+		return api_core._result(ok, {"message": message, "outstanding": outstanding} if ok else message)
 	if action == "block-on-question":
 		if set(body) == {"question_id"}:
 			qid = api_core._parse_id(body["question_id"], "Q")

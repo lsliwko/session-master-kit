@@ -13,6 +13,7 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402
 sys.path.pop(0)
 
@@ -59,7 +60,7 @@ def run(*args, timeout=120):
 def token_events(task):
 	"""The "tokens" events of TASK in the tasks ledger, in file order."""
 	try:
-		rows = [json.loads(l) for l in open(LEDGER) if l.strip()]
+		rows = lf.facts(LEDGER)
 	except OSError:
 		rows = []
 	return [r for r in rows if r.get("kind") == "t" and r.get("event") == "tokens" and r.get("id") == task]

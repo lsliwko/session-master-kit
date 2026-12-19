@@ -30,7 +30,7 @@ def _stub(events, tmp):
 	"""Return a stand-in for the master module that serves EVENTS and writes markdown reports into the folder TMP."""
 	ledger = types.SimpleNamespace(read_jsonl=lambda path, valid: [], task_ids=lambda v: [] if v in (None, "", []) else [int(x) for x in (v if isinstance(v, list) else [v])])
 	return types.SimpleNamespace(P=P, CONFIG={"report_dir": tmp}, LEDGER="none", STATE_DIR=tmp, REPO=tmp, PROJECTS=None, _num=lambda v, d=0: v if isinstance(v, (int, float)) else d,
-	                             _submod=lambda name: ledger, agent_runs=lambda rows: rows, task_facts=lambda evs: {}, ledger_events=lambda warn=True: events,
+	                             _submod=lambda name: ledger, agent_runs=lambda: [], task_facts=lambda evs: {}, ledger_events=lambda warn=True: events,
 	                             ledger_path=lambda: tmp, kit_version=lambda: "test", fmt_tokens=lambda v: "%dk" % (v // 1000), fmt_dur=lambda s: "%ds" % s)
 
 

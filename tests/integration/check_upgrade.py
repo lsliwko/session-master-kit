@@ -101,7 +101,6 @@ def _upgrade(version):
 	master(first, "q-add", "--title", "An old question?", "An old question?")
 	skills = [r for r in (os.path.join(".claude", "skills", "session-master-handover", "SKILL.md"),
 	                      os.path.join(".gemini", "skills", "session-master-handover", "SKILL.md")) if os.path.isfile(os.path.join(proj, r))]
-	before = {r: _read(proj, r) for r in skills}
 	if len(skills) == 2:
 		_write(USER_SKILL, proj, skills[1])
 	hooks = os.path.join(proj, ".codex", "hooks.json")
@@ -110,7 +109,7 @@ def _upgrade(version):
 	original = json.dumps({"hooks": {"Stop": [{"hooks": [local, stale]}]}})
 	_write(original, hooks)
 
-	# Use a private machine root for the new installer and its rollback, with no caller state override.
+	# Use a private machine root for the new installer, with no caller state override.
 	env.pop("SESSION_MASTER_DIR")
 	env.pop("CLAUDE_MASTER_DIR")
 	env["SESSION_MASTER_STATE_ROOT"] = os.path.dirname(state)
@@ -159,14 +158,9 @@ def _upgrade(version):
 	if old_layout:
 		return "%s -> %s: install, migrate, state, plugin, configuration, skills, hooks" % (version, own)
 
-	out = master(kit, "install", proj, "--rollback")
-	assert _read(kit, "VERSION").strip() == version, "%s: not back after --rollback: %s" % (version, out[-300:])
-	if skills:
-		assert _read(proj, skills[0]) == before[skills[0]], "%s: --rollback left the newer takeover skill" % version
-		assert not os.path.exists(os.path.join(proj, canonical)), "%s: --rollback left both skills" % version
 	out = master(kit, "t-list")
-	assert "Task after the upgrade" in out and "First old task" not in out, "%s: the older version does not read the state: %s" % (version, out[-400:])
-	return "%s -> %s: install, state, plugin, configuration, skills, hooks, rollback" % (version, own)
+	assert "Task after the upgrade" in out and "First old task" not in out, "%s: post-upgrade task state changed: %s" % (version, out[-400:])
+	return "%s -> %s: install, state, plugin, configuration, skills, hooks" % (version, own)
 
 
 CHECKS = [("upgrade_from_previous", wrap(lambda: _upgrade("")))]

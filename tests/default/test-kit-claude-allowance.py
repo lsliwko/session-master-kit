@@ -2,6 +2,7 @@
 """Claude plan allowance from the status line: statusline.py (line + state file), provider_quota file probe, expiry, staleness, fallback.
 Usage: python3 -I test-kit-claude-allowance.py [KIT_ROOT]"""
 import atexit
+import calendar
 import importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -134,6 +135,16 @@ class ClaudeAllowance(unittest.TestCase):
 			subprocess.run = orig
 		self.assertNotEqual(r["source"], "claude-statusline")
 
+	def test_invalid_resets_at_is_no_reset_time(self):
+		"""A window with a valid used % but an invalid resets_at is kept with an empty reset; no time is invented."""
+		windows = [{"slot": "five_hour", "used_pct": 10, "resets_at": "garbage"},
+		           {"slot": "seven_day", "used_pct": 20, "resets_at": float("nan")},
+		           {"slot": "seven_day", "used_pct": 30, "resets_at": -5}]
+		with open(os.path.join(self.state, "claude-statusline.json"), "w", encoding="utf-8") as f:
+			json.dump({"fetched_at": NOW, "windows": windows}, f)
+		p = CLAUDE._probe_claude_usage(Q, state_dir=self.state, now=NOW)
+		self.assertEqual([(w["used_pct"], w["resets_at"]) for w in p["windows"]], [(10.0, ""), (20.0, ""), (30.0, "")])
+
 	def test_corrupt_file(self):
 		"""A corrupt state file gives None."""
 		with open(os.path.join(self.state, "claude-statusline.json"), "w") as f:
@@ -176,13 +187,48 @@ class ClaudeUsageCli(unittest.TestCase):
 		return Q.probe_provider_quota("claude", state_dir=self.state, config={}, now=self.now + after, **kw)
 
 	def test_windows(self):
-		"""Session and all-models week are read, the per-model week is not; resets are local times."""
+		"""Session and all-models week are read, the per-model week is not; resets are in the zone the text names (Europe/London)."""
+		try:
+			from zoneinfo import ZoneInfo
+			london = ZoneInfo("Europe/London")
+		except Exception:
+			self.skipTest("no Europe/London zone data")
 		r = self.probe()
 		self.assertEqual((r["source"], r["window"], r["remaining_pct"]), ("claude-usage", "5h", 59.0))
 		self.assertEqual([(w["window"], w["used_pct"]) for w in r["windows"]], [("5h", 41.0), ("weekly", 22.0)])
 		with open(os.path.join(self.state, "claude-statusline.json"), encoding="utf-8") as f:
 			epochs = [w["resets_at"] for w in json.load(f)["windows"]]
-		self.assertEqual(epochs, [time.mktime((2026, 12, 15, 15, 59, 0, 0, 0, -1)), time.mktime((2026, 12, 21, 2, 0, 0, 0, 0, -1))])
+		self.assertEqual(time.strftime("%H:%M", time.gmtime(epochs[0])), "15:59")	# London is UTC in December
+		self.assertTrue(self.now < epochs[0] <= self.now + 86400)
+		self.assertEqual(epochs[1], calendar.timegm((2026, 12, 21, 2, 0, 0)))
+
+	def test_reset_zone_beats_host_zone(self):
+		"""A host in America/New_York still reads "(Europe/London)" times in London; an unloadable zone gives 0.0, not a local guess."""
+		if not hasattr(time, "tzset"):
+			self.skipTest("no time.tzset on this platform")
+		try:
+			from zoneinfo import ZoneInfo
+			ZoneInfo("Europe/London")
+		except (ImportError, KeyError):
+			self.assertEqual(CLAUDE._usage_reset_epoch("Dec 21 at 2am (Europe/London)", self.now), 0.0)
+			return
+		old = os.environ.get("TZ")
+		def restore():
+			"""Put the host zone back."""
+			if old is None:
+				os.environ.pop("TZ", None)
+			else:
+				os.environ["TZ"] = old
+			time.tzset()
+		self.addCleanup(restore)
+		os.environ["TZ"] = "America/New_York"
+		time.tzset()
+		epoch = CLAUDE._usage_reset_epoch
+		now = calendar.timegm((2026, 12, 15, 10, 0, 0))
+		self.assertEqual(epoch("Dec 21 at 2am (Europe/London)", now), calendar.timegm((2026, 12, 21, 2, 0, 0)))
+		self.assertEqual(epoch("3:59pm (Europe/London)", now), calendar.timegm((2026, 12, 15, 15, 59, 0)))
+		self.assertEqual(epoch("Dec 21 at 2am (Not/AZone)", now), 0.0)
+		self.assertEqual(epoch("Feb 30 at 2am (Europe/London)", now), 0.0)
 
 	def test_one_call_per_ttl(self):
 		"""Fresh data is reused; old data or force_refresh asks again."""

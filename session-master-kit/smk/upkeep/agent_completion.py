@@ -72,14 +72,13 @@ def reason(entry, rows, closed, now):
 def run(master, dry, now):
 	"""Plan under the registry guard, then release claims and notify once per retired job."""
 	from smk.agents import registry, results, status_files
-	from smk.session import inbox
+	from smk.session import inbox, locking
 	sweep = master._submod("work_sweep")
 	ctx = sweep.Context(now=now)
 	if ctx.keep_error or ctx.task_error or ctx.copy_error:
 		return [], ["agent completion skipped: " + (ctx.keep_error or ctx.task_error or ctx.copy_error)]
 	actions, pending = [], []
-	with open(master.GUARD, "a+") as guard:
-		master.lock_ex(guard)
+	with locking.master_guard(master.GUARD, dry):
 		if not dry and master.master_blocks(master._submod("archiver")._caller_pid(), locked=True):
 			return [], ["agent completion blocked by master lock"]
 		rows = master.read_procs()

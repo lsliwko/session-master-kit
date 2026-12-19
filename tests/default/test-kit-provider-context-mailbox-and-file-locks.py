@@ -19,6 +19,7 @@ import time
 import unittest
 import faulthandler
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -241,18 +242,14 @@ class TestV1050Enhancements(unittest.TestCase):
 
 	def test_idle_pause_and_explicit_zero(self):
 		"""Check: idle pause and explicit zero."""
-		import runpy, sqlite3
-		plugin = runpy.run_path(os.path.join(REPO_ROOT, "examples", "plugins", "task_progress.py"))
-		conn = sqlite3.connect(":memory:", isolation_level=None)
-		self.addCleanup(conn.close)
-		plugin["_init_db"](conn)
-		update = plugin["upsert_task_progress"]
-		update(conn, 1, state="in_progress", est_seconds=100, now=100)
-		paused = update(conn, 1, state="idle", now=140)
+		plugin = tkit.load_path("progress", os.path.join(REPO_ROOT, "examples", "plugins", "task_progress.py"))
+		update = ledger_fixture.Progress(self, self.tmp, plugin, (1,)).update
+		update(1, state="in_progress", est_seconds=100, now=100)
+		paused = update(1, state="idle", now=140)
 		self.assertEqual((paused["progress_pct"], paused["remaining_seconds"], paused["eta_display"]), (40, 60, "paused"))
-		self.assertEqual(update(conn, 1, state="in_progress", now=500)["progress_pct"], 40)
-		update(conn, 1, progress_pct=0, now=505)
-		self.assertEqual(update(conn, 1, now=550)["progress_pct"], 0)
+		self.assertEqual(update(1, state="in_progress", now=500)["progress_pct"], 40)
+		update(1, progress_pct=0, now=505)
+		self.assertEqual(update(1, now=550)["progress_pct"], 0)
 
 	def test_t_done_auto_size(self):
 		"""Check: t done auto size."""
@@ -265,8 +262,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		r_done = self.run_kit("master.py", "t-done", "1", "updated demo", "--auto-size")
 		self.assertEqual(r_done.returncode, 0, r_done.stderr)
 		ledger_p = os.path.join(self.proj, "docs", "ledger.jsonl")
-		with open(ledger_p, encoding="utf-8") as lf:
-			evs = [json.loads(l) for l in lf if l.strip()]
+		evs = ledger_fixture.facts(ledger_p)
 		size_evs = [e for e in evs if e.get("event") == "size"]
 		self.assertEqual(len(size_evs), 1)
 		self.assertEqual(size_evs[0]["files"], 1)
@@ -444,11 +440,16 @@ class TestV1050Enhancements(unittest.TestCase):
 			f.write("# Brief job-old\n")
 
 		# Dry-run leaves everything intact
+		ledger = os.path.join(self.proj, "docs", "ledger.jsonl")
+		with open(ledger, "rb") as f:
+			before = f.readlines()
 		r_dry = self.run_kit("master.py", "archive-state", "--older-than", "0", "--dry-run")
 		self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
 		self.assertIn("[DRY-RUN] inbox: archived 3, kept 2", r_dry.stdout)
 		self.assertIn("[DRY-RUN] ledger: archived 2 closed item(s)", r_dry.stdout)
 		self.assertTrue(os.path.isfile(st_file))
+		with open(ledger, "rb") as f:
+			self.assertEqual(f.readlines(), before)
 
 		# Real archive run
 		r_arch = self.run_kit("master.py", "archive-state", "--older-than", "0")
@@ -464,14 +465,17 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertNotIn("First acked", r_inb.stdout)
 		self.assertNotIn("Second acked", r_inb.stdout)
 
-		# Verify open task/question remain, archived ledger exists, and watermark prevents ID collision (next task is T3!)
+		# A single archive revision preserves all earlier rows and both open items.
+		with open(ledger, "rb") as f:
+			rows = f.readlines()
+		self.assertEqual(rows[:-1], before)
+		self.assertEqual(set(json.loads(rows[-1])["put"]), {"archive/T1", "archive/Q1"})
 		self.assertIn("T2", self.run_kit("master.py", "t-list").stdout)
 		self.assertIn("Q2", self.run_kit("master.py", "q-list").stdout)
 		r_t3 = self.run_kit("master.py", "t-add", "--title", "After Archive", "Must get T3")
 		self.assertEqual(r_t3.returncode, 0, r_t3.stderr)
 		self.assertIn("T3", r_t3.stdout)
-		arch_ledger_files = os.listdir(os.path.join(self.proj, "docs", "archive"))
-		self.assertTrue(any(fn.startswith("ledger-") and fn.endswith(".jsonl") for fn in arch_ledger_files))
+		self.assertIn("All done", self.run_kit("master.py", "t-history", "1").stdout)
 
 		# Verify stats monthly rollup preserves exact sums
 		with open(sf, encoding="utf-8") as f:

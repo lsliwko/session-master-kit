@@ -6,8 +6,9 @@
 3. Session detection: node processes running scripts of an MCP server folder named `.claude-code-*` are not Claude sessions.
 Usage: python3 test-kit-ledger-import-fidelity-and-session-detection.py KIT_FOLDER"""
 import atexit
-import json, os, shutil, subprocess, sys, tempfile
+import os, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf  # noqa: E402
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -80,7 +81,7 @@ ok(rd(Q) == Q_MD, "questions view after the import is byte-identical to the sour
 ok(rd(Tk) == T_MD, "tasks view after the import is byte-identical to the source")
 ok("differs from the old file" not in err, "no 'differs' warning after the import")
 ok("extra sub-bullet line" in rd(Q) and "answer detail line" in rd(Q) and "result detail line" in rd(Tk), "extra lines of open and closed entries are kept")
-evs = [json.loads(l) for l in open(L, encoding="utf-8") if l.strip()]
+evs = lf.facts(L)
 raw_ids = [(e["kind"], e["id"]) for e in evs if e.get("raw")]
 ok(sorted(raw_ids) == [("q", 1), ("t", 1), ("t", 3)],
    "only entries that events cannot rebuild carry the verbatim text: %s" % raw_ids)

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import dashfix as F
 from dash_request import Client
 
@@ -81,7 +82,7 @@ class Routes(unittest.TestCase):
 			self.assertFalse(self.call("GET", path)["open"])
 			self.assertEqual(self.call("GET", "/tasks")["in_review"], 0)
 			self.call("POST", path + "/approve-close", {}, 409)
-		events = [json.loads(line) for line in (Path(F.DOCS) / "l.jsonl").read_text().splitlines()]
+		events = lf.facts(F.ENV["MASTER_LEDGER_FILE"])
 		done = [e for e in events if e.get("kind") == "t" and e.get("id") == tid and e.get("event") == "done"]
 		self.assertEqual([(e["outcome"], e["text"]) for e in done], [("done", "Approved from dashboard")])
 

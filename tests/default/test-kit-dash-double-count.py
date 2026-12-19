@@ -12,6 +12,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -48,13 +49,22 @@ START = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(NOW - 900))
 
 def _rows(ledger, stats):
 	"""Write the ledger fixture and return the by_agent rows for the stats fixture."""
-	_write(M.LEDGER, ledger)
+	_runs(ledger)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
 	return DM._collect_window_breakdowns(stats)["by_agent"]
 
 
+def _runs(rows):
+	"""Begin a fresh project ledger for each reporting scenario."""
+	tkit.write(M.ledger_path(), "")
+	lf.add_runs(M.ledger_path(), rows)
+
+
 def _write(path, rows):
 	"""Write synthetic JSONL state."""
+	if path == M.ledger_path() and rows:
+		lf.append(path, *rows)
+		return
 	with open(path, "w", encoding="utf-8") as f:
 		f.writelines(json.dumps(row) + "\n" for row in rows)
 
@@ -131,7 +141,7 @@ def test_codex_cli_count_reconciled_across_dashboard():
 		 "kind": "?", "tokens": 12000, "seconds": 300, "tasks": [8]},
 	]
 	stats = [main, old, job]
-	_write(M.LEDGER, ledger)
+	_runs(ledger)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
 	_write(M.ledger_path(), [
 		{"ts": TS, "kind": "t", "id": tid, "event": "add", "title": "Build", "category": "code"}
@@ -211,7 +221,7 @@ def test_exact_match_uses_transcript_window_and_splits_task_tokens():
 	sid = "12345678-1234-1234-1234-123456789abc"
 	stats = [_codex("rollout-2026-12-01T01-00-00-" + sid, 5001, start_ago=172800)]
 	ledger = [{"time": TS, "agent": "split-job", "session_id": sid, "tokens": 20000, "tasks": [7, 8]}]
-	_write(M.LEDGER, ledger)
+	_runs(ledger)
 	events = [
 		{"ts": TS, "kind": "t", "id": tid, "event": "add", "title": "Build", "category": category}
 		for tid, category in ((7, "code"), (8, "test"))
@@ -247,7 +257,7 @@ def test_running_session_counts_in_the_windows_it_overlaps():
 
 def test_unnamed_charge_does_not_duplicate_a_description_match():
 	"""A task event lacking an agent name and an equal transcript charge share a single credit."""
-	_write(M.LEDGER, [])
+	_runs([])
 	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="code"),
 	                         dict(ts=TS, kind="t", event="tokens", id=7, tokens=123)])
 	try:
@@ -264,7 +274,7 @@ def test_registry_prefix_description_and_master():
 	events = [dict(ts=TS, kind="t", event="add", id=n, category=c) for n, c in ((7, "code"), (8, "ui"), (9, "master"))]
 	stats = [dict(_stats("session", 500), session="main"), dict(_stats("agent:T8 ignored", 101), file="main/subagents/agent-child.jsonl", session="main"),
 	         dict(_stats("agent:T8 design", 202), agent_id="other"), dict(_stats("agent:see T7", 33), session="main")]
-	_write(M.LEDGER, [dict(time=TS, agent="t7-extra", tokens=55)])
+	_runs([dict(time=TS, agent="t7-extra", tokens=55)])
 	_write(M.ledger_path(), events)
 	try:
 		with patch.object(M, "read_procs", return_value=registry):
@@ -281,7 +291,7 @@ def test_foreground_history_without_task_charges():
 	"""Repeated history entries name one rollout. A simultaneous master and an unlinked session stay separate."""
 	path = os.path.join(M.STATE, "codex-runs.jsonl")
 	_write(path, [dict(job="t7-build", session="worker")] * 2)
-	_write(M.LEDGER, [dict(time=TS, agent="t7-build", provider="gpt", model="gpt-6.3-astra", seconds=300, tasks=[7])])
+	_runs([dict(time=TS, agent="t7-build", provider="gpt", model="gpt-6.3-astra", seconds=300, tasks=[7])])
 	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="code")])
 	try:
 		with patch.object(M, "read_lock", return_value=dict(session_id="main")):
@@ -296,7 +306,7 @@ def test_foreground_history_without_task_charges():
 
 def test_native_session_replaces_ledger_and_keeps_message_windows():
 	"""A linked native session replaces the ledger estimate once. Only the unknown session is unattributed."""
-	_write(M.LEDGER, [dict(time=TS, agent="worker", provider="opencode", tokens=999, tasks=[7])])
+	_runs([dict(time=TS, agent="worker", provider="opencode", tokens=999, tasks=[7])])
 	_write(M.ledger_path(), [dict(ts=TS, kind="t", event="add", id=7, category="test"),
 	                         dict(ts=TS, kind="t", event="tokens", id=7, agent="worker", tokens=999)])
 	native = [("opencode", (i, NOW - ago, sid, TMP, "m", amount, 0, 0, 8, 0.1))

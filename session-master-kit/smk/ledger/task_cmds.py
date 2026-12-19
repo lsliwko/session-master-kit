@@ -5,6 +5,7 @@ import re
 import sys
 from smk.base.errors import KitError
 from smk.base import timefmt
+from smk.base import task_waits
 from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
@@ -47,42 +48,18 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 		raise ValueError("A recurring owner fence can only add a recurring task")
 	owner = entries._named_home_owner(project)
 	project = chat._project_arg(project)
-	use_ledger = places.ledger_mode()
-	if only_provider and not use_ledger:
-		raise KitError("--only-provider needs the ledger: run `master.py ledger-import` once")
-	if after is not None and not places.ledger_mode():
-		raise KitError("--on or --after needs the ledger: run `master.py ledger-import` once")
 	d = added or timefmt.format_local(fmt="%Y-%m-%d")
-	if use_ledger:
-		ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task, **owner}
-		ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
-		if after is not None:
-			ev["on"] = field_cmds._task_wait_refs(after)
-		n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add, recurring_owner=recurring_owner)
-		views.write_view("t")
-	else:
-		path = places.t_path()
-		me = store.master_only_write(places.rel_repo(path)) if recurring_owner is None else None
-		os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-		with open(host.up("GUARD"), "a+") as guard:
-			host.up("lock_ex")(guard)
-			if recurring_owner is None:
-				store.master_only_write(places.rel_repo(path), locked=True, me=me)
-			else:
-				host.up("verify_owner_fence")(recurring_owner)
-			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT):
-				head, opn, done = views._legacy_t_load()
-				match = append._brief_task_number(opn, title, project) if reuse_brief else None
-				n = match if match is not None else max([entries.t_num(e) for e in opn + done] + [0]) + 1
-				if before_add:
-					before_add(n)
-				if match is not None:
-					return match
-				opn.append(entries._with_project(entries._t_block(n, title, d, source, task), project))
-				store._atomic_write_bytes(path, (head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done)).encode("utf-8"))
+	ev = {"kind": "t", "id": None, "event": "add", "title": title, "added": d, "source": source, "project": project, "text": task, **owner}
+	if est:
+		ev["_est"] = est
+	ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
+	if after is not None:
+		ev["on"] = field_cmds._task_wait_refs(after)
+	n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add, recurring_owner=recurring_owner)
+	views.write_view("t")
 	if not reuse_brief:
 		print(f"added T{n}: {title}")
-	if not reuse_brief or not use_ledger or ev.get("id") == n:
+	if not reuse_brief or ev.get("id") == n:
 		host.up("plugin_event")("t_add", id=n, title=title, source=source, added=d, project=project, text=task, **({"est": est} if est else {}), **chat._qt_paths(places.t_path(), "tasks_path"))
 	if not reuse_brief:
 		_print_similar(n, title, task)
@@ -144,9 +121,10 @@ def list_task_waits():
 		n = entries.t_num(e)
 		display = history._display_task_block(e, active_waits.get(n))
 		if display != e:
-			print(f"T{n} [{entries.q_field(display, 'Status')}] {entries.q_title(e)}")
+			retry = task_waits.dependency(n, active_waits[n]["remaining"], replay.wait_reason(e))
+			print(f"T{n} [{entries.q_field(display, 'Status')}] {entries.q_title(e)} | retry when {retry['retry_when']}")
 		elif notes.get(n) and not replay.is_held(e):
-			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)}")
+			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)} | retry when {task_waits.manual(notes[n])['retry_when']}")
 
 
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
@@ -196,7 +174,12 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 			extra = f" (+{entries.amendment_count(e)} extra)" if entries.amendment_count(e) else ""
 			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}{summary}")
 			continue
-		state = prog.get(entries.t_num(e)) if entries.q_field(e, 'Status').lower().startswith('open') and entries.t_num(e) in prog else entries.q_field(e, 'Status')
+		tid = entries.t_num(e)
+		status = entries.q_field(e, "Status")
+		state = prog.get(tid, status) if status.lower().startswith("open") else status
+		# A progress hold can coexist with an earlier "doing" status.
+		if tid in notes and status.lower().startswith(("doing", "working", "in_progress", "in progress", "started", "active")):
+			state = "blocked"
 		block = ""
 		if bound.get(entries.t_num(e)) and not replay.is_held(e) and not state.lower().startswith(("review", "blocked")):
 			why.setdefault((bound[entries.t_num(e)], entries.t_num(e)), archive.task_block_reason(bound[entries.t_num(e)], entries.t_num(e)))
@@ -204,16 +187,31 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		display = history._display_task_block(e, active_waits.get(entries.t_num(e)), links=True)
 		if display != e:
 			state = entries.q_field(display, "Status")
-		elif state == "blocked" and notes.get(entries.t_num(e)):
-			state = "blocked: " + notes[entries.t_num(e)]
+		elif state == "blocked" and tid in notes:
+			hold = task_waits.manual(notes[tid])
+			state = "blocked: " + hold["reason"]
 			if full:
-				block = notes[entries.t_num(e)]
+				block = hold["reason"]
+		# Explain only current holds. Closed dependencies remain visible in the full history.
+		retry = None
+		if tid in active_waits:
+			retry = task_waits.dependency(tid, active_waits[tid]["remaining"], replay.wait_reason(e))
+		elif state.lower().startswith(("blocked", "waiting", "hold", "on hold", "on_hold")):
+			retry = task_waits.manual(notes.get(tid) or state)
+		elif block:
+			retry = task_waits.provider(bound[tid], block)
+		hint = "retry when " + retry["retry_when"] if retry else ""
+		if tid in active_waits and tid in notes and notes[tid] != " ".join(status.split()):
+			hold = task_waits.manual(notes[tid])
+			hint += f" | {hold['reason']} — {hold['retry_when']}"
 		if full:
-			print(display + (f"- BLOCKED: {block}\n" if block else "") + (f"- waits: {refs}\n" if refs else ""))
+			print(display + (f"- BLOCKED: {block}\n" if block else "") + (f"- waits: {refs}\n" if refs else "")
+			      + (f"- {hint}\n" if hint else ""))
 		else:
 			print(f"T{entries.t_num(e)} [{'blocked' if block else state}] {entries.q_title(e)} | {entries.q_field(e, 'Task')[:110]}"
 			      + (f" | +{entries.amendment_count(e)} extra instructions (t-show {entries.t_num(e)})" if entries.amendment_count(e) else "")
-			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e) + summary)
+			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e) + summary
+			      + (" | " + hint if hint else ""))
 	for reason, items in groups.items():
 		print(f"[{reason[:100]}] {len(items)}: " + "; ".join(items))
 	if show_all:
@@ -333,23 +331,44 @@ def t_release(project=None, note="", *, numbers=None, all_projects=False, dry_ru
 		if invalid:
 			raise KitError(f"{entries.tasks_text(invalid)} must be open and {replay.PRERELEASE_STATUS} in the release scope{scope}")
 		hit = [n for n in hit if n in selected]
-	if not dry_run:
-		host.up("plugin_report")()
-		for n in hit:
-			t_done(n, note or "released")
-			if places.ledger_mode():	# T282: link to the pushed commit and kit version for t-trace
-				pushes = [e.get("hash") for e in store.ledger_events(False) if e.get("kind") == "push"]
-				ver = host.up("kit_version")()
-				append.ledger_append([{"kind": "t", "id": n, "event": "release", "push": pushes[-1] if pushes else "", "version": ver, "note": note or "released"}])
-		_, opn, _ = views.t_load()
-	print(f"{'would close' if dry_run else 'released'} {len(hit)} task(s){scope}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
 	post = sorted(entries.t_num(e) for e in opn if replay.is_postrelease(e) and (name is None or (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project")) == name))
 	if not dry_run:
-		for n in post:
-			t_resume(n)
+		host.up("plugin_report")()
+		note = note or "released"
+		resumes = _hold_changes(post, True)
+		if hit:
+			# push-record uses one shared counter, independent of the selected task owners.
+			push = next((e.get("hash", "") for e in reversed(store.ledger_events(False)) if e.get("kind") == "push"), "")
+			release = {"kind": "t", "event": "release", "push": push, "version": host.up("kit_version")(), "note": note}
+			t_done(hit, note, _release=release, _resumes=resumes)
+		elif resumes:
+			append.ledger_append(resumes, operation="release")
+	print(f"{'would close' if dry_run else 'released'} {len(hit)} task(s){scope}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
+	if not dry_run:
+		_holds_saved(resumes)
 	if dry_run or post:
 		print(f"{'would reopen' if dry_run else 'reopened'} {len(post)} PAUSED (POST-RELEASE) task(s){scope}" + (": " + ", ".join(f"T{n}" for n in post) if post else ""))
 	return hit
+
+
+def _hold_changes(numbers, resume, reason=""):
+	"""Prepare all hold transitions for a single project command."""
+	date = timefmt.format_local(fmt="%Y-%m-%d")
+	reason = " ".join(str(reason).split())[:300]
+	fields = {"reason": reason} if reason and not resume else {}
+	return [dict(kind="t", id=n, event="resume" if resume else "pause", date=date, **fields) for n in numbers]
+
+
+def _holds_saved(changes):
+	"""Notify plugins and report each saved transition after publication."""
+	for ev in changes:
+		chat._item_event_saved(ev)
+		n = ev["id"]
+		if ev["event"] == "resume":
+			left = replay.wait_reason(append.t_find(n, views.t_load()[1]))
+			print(f"T{n} resumed" + (f", still BLOCKED: {left}" if left else ""))
+		else:
+			print(f"T{n} paused" + (f": {ev['reason']}" if ev.get("reason") else ""))
 
 
 def t_pause_project(project, reason="", resume=False, unassigned=False):
@@ -358,8 +377,10 @@ def t_pause_project(project, reason="", resume=False, unassigned=False):
 	head, opn, done = views.t_load()
 	name = "(unassigned)" if unassigned else field_cmds._project_scope(project)
 	hit = [entries.t_num(e) for e in sorted(opn, key=entries.t_num) if ((field_cmds.is_unassigned(e)) if unassigned else (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project") or "") == name) and (replay.is_paused(e) if resume else not replay.is_held(e) or replay.wait_reason(e))]
-	for n in hit:
-		t_resume(n) if resume else t_pause(n, reason)
+	if hit:
+		changes = _hold_changes(hit, resume, reason)
+		append.ledger_append(changes)
+		_holds_saved(changes)
 	print(f"{'resumed' if resume else 'paused'} {len(hit)} task(s) of project {name}" + (": " + ", ".join(f"T{n}" for n in hit) if hit else ""))
 	return hit
 
@@ -489,7 +510,7 @@ def _current_session_model_provider():
 	return model, prov
 
 
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note=""):
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, _release=None, _resumes=()):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
 	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
 	numbers = [n] if isinstance(n, int) else list(dict.fromkeys(n))
@@ -499,65 +520,51 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	selected = [append.t_find(n, opn) for n in numbers]
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)
-	# Resolve attribution before ledger_mode: the quality store below also records outcomes in legacy mode.
 	cur_model, cur_prov = _current_session_model_provider()
-	if places.ledger_mode():
-		evs_to_add = []
-		ev = {"kind": "t", "event": "done", "date": d, "text": text}
-		try:
-			mq_path = os.path.join(host.up("KIT_DIR"), "model_quality.py")
-			if os.path.isfile(mq_path):
-				mq = _load_model_quality(mq_path)
-				resolved_models = mq.normalize_models(models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else []))
-			else:
-				resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
-		except Exception:
+	evs_to_add = []
+	ev = {"kind": "t", "event": "done", "date": d, "text": text}
+	try:
+		mq_path = os.path.join(host.up("KIT_DIR"), "model_quality.py")
+		if os.path.isfile(mq_path):
+			mq = _load_model_quality(mq_path)
+			resolved_models = mq.normalize_models(models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else []))
+		else:
 			resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
-		if resolved_models:
-			ev["models"] = resolved_models
-		for key, value in (("complexity", complexity), ("quality", quality), ("confidence", confidence), ("confidence_note", confidence_note)):
-			if value not in (None, ""):
-				ev[key] = value
-		if cur_model:
-			ev["model"] = cur_model
-		if cur_prov:
-			ev["provider"] = cur_prov
-		ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
-		for n in numbers:
-			if auto_size:
-				sz = _write_log_size(n)
-				if sz:
-					evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
-			evs_to_add.append(dict(ev, id=n))
-		append.ledger_append(evs_to_add)
-		views.write_view("t")
-	else:
-		path = places.t_path()
-		me = store.master_only_write(places.rel_repo(path))
-		with open(host.up("GUARD"), "a+") as guard:
-			host.up("lock_ex")(guard)
-			store.master_only_write(places.rel_repo(path), locked=True, me=me)
-			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT):
-				head, opn, done = views._legacy_t_load()
-				selected = [append.t_find(n, opn) for n in numbers]
-				for e in selected:
-					opn.remove(e)
-					done.append(re.sub(r"(?m)^- Status: .*$", f"- Status: done {d}", e).rstrip("\n") + f"\n- Result: {text}\n")
-				store._atomic_write_bytes(path, (head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done)).encode("utf-8"))
-	for n, e in zip(numbers, selected):
+	except Exception:
+		resolved_models = models or ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
+	if resolved_models:
+		ev["models"] = resolved_models
+	for key, value in (("complexity", complexity), ("quality", quality), ("confidence", confidence), ("confidence_note", confidence_note)):
+		if value not in (None, ""):
+			ev[key] = value
+	if cur_model:
+		ev["model"] = cur_model
+	if cur_prov:
+		ev["provider"] = cur_prov
+	ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
+	for n, block in zip(numbers, selected):
+		if auto_size:
+			sz = _write_log_size(n)
+			if sz:
+				evs_to_add.append({"kind": "t", "id": n, "event": "size", "files": sz[0], "plus": sz[1], "minus": sz[2], "date": d})
+		change = dict(ev, id=n)
 		if any(v not in (None, "") for v in (quality, complexity, confidence, confidence_note, models)):
 			try:
 				mq = _load_model_quality(os.path.join(host.up("KIT_DIR"), "model_quality.py"))
-				persist_models = models if models is not None else ([{"provider": cur_prov, "model": cur_model}] if cur_model else [])
-				mq.record_task_outcome(host.up("PROJECT"), n, persist_models, complexity, quality, confidence, confidence_note,
-				                       category="", title=entries.q_title(e), note=text, config=host.up("CONFIG"))
-			except Exception:
-				pass
+				change["_assessment"] = mq.task_outcome(n, resolved_models, complexity, quality, confidence,
+				                                       confidence_note, category="", title=entries.q_title(block), note=text)
+			except ValueError as exc:
+				raise KitError(str(exc)) from exc
+		evs_to_add.append(change)
+		if _release is not None:
+			evs_to_add.append(dict(_release, id=n))
+	evs_to_add.extend(_resumes)
+	append.ledger_append(evs_to_add, operation="release" if _release is not None else None)
+	views.write_view("t")
+	for n, e in zip(numbers, selected):
 		print(f"T{n} done {d} and moved to Done")
 	for line in agent_report_notes(numbers):
 		print(line, file=sys.stderr)
-	if not places.ledger_mode() and host.has("ack_matching"):
-		host.up("ack_matching")("task-loop", f"T{n}")
 	question_cmds._print_freed({entries.t_num(x) for x in opn if replay.wait_reason(x)})
 	for n, e in zip(numbers, selected):
 		host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))

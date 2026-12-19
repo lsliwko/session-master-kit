@@ -32,10 +32,16 @@ def search_indexes():
 	return {os.path.realpath(path): (script, path) for script, path in full}
 
 
-def _meta(path):
+def _meta(path, dry=False):
 	"""Return the `meta` rows {key: value} of the index PATH, or {} when they cannot be read."""
 	import sqlite3
-	uri = M.P.sqlite_ro_uri(path) + ("" if os.path.exists(path + "-wal") else "&immutable=1")
+	wal = path + "-wal"
+	try:
+		# A dry read of an empty WAL must not update the shared index.
+		has_log = os.path.exists(wal) and (not dry or os.path.getsize(wal))
+	except OSError:
+		return {}
+	uri = M.P.sqlite_ro_uri(path) + ("" if has_log else "&immutable=1")
 	try:
 		conn = sqlite3.connect(uri, uri=True, timeout=1.0)
 		try:
@@ -46,11 +52,11 @@ def _meta(path):
 		return {}
 
 
-def _not_ours(path, link, script):
+def _not_ours(path, link, script, dry=False):
 	"""Return why the damaged index PATH must not be replaced, or None when it provably belongs to this project."""
 	if os.path.islink(link):
 		return "it is a symbolic link"
-	meta = _meta(path)
+	meta = _meta(path, dry)
 	root = meta.get("root")
 	if root and script == "code-search.py" and "config" not in meta:	# code-search.py always stores its settings
 		return "it was built by another tool"
@@ -156,11 +162,11 @@ def check_indexes(dry):
 			warnings.append("search index %s cannot be checked (%s); check its permissions" % (path, text))
 		if state in ("error", "unknown") or (state != "damaged" and not left):
 			continue
-		if state == "ok" and "last_index" in _meta(path):
+		if state == "ok" and "last_index" in _meta(path, dry):
 			if dry or _remove_aside(path):
 				actions.append("%s the old damaged copy of the search index %s" % ("would remove" if dry else "removed", path))
 			continue
-		why = _not_ours(path, link, script) if state == "damaged" else None
+		why = _not_ours(path, link, script, dry) if state == "damaged" else None
 		if why:
 			warnings.append("search index %s fails its check (%s) and is not rebuilt: %s" % (path, text, why))
 			continue

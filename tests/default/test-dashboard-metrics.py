@@ -277,7 +277,7 @@ class TaskControls(unittest.TestCase):
         ok, msg = d._edit_task(1, "Edited", desc, changes)
         self.assertTrue(ok, msg)
         self.assertFalse(d._edit_task(1, "Wrong", "Stale", changes)[0])
-        d._save_task_model_override(1, "ollama", "existing")
+        self.cli("t-set", "1", "--pref-provider", "ollama", "--pref-model", "existing")
         with patch.object(d.P, "probe_ollama_models", side_effect=AssertionError("unexpected probe")):
             self.assertTrue(d._edit_task(1, "Again", desc, {"provider": "ollama", "model": "existing"})[0])
         task = d._lookup_open_task(1)[0]
@@ -285,7 +285,7 @@ class TaskControls(unittest.TestCase):
         self.assertEqual((task["state"], task["title"], task["task"]), ("idle", "Again", desc))
         self.assertEqual((task["project"], task["importance"], task["category"], task["est_seconds"]), ("Test", "high", "kit", 1800))
         self.assertEqual(task["override_model"], "existing")
-        self.assertEqual(list(d.TP._load_ledger_titles(str(self.root))), [1])
+        self.assertEqual(list(d.TP._load_ledger_titles(str(self.root), d.M)), [1])
 
     def test_multiline_edit(self):
         """Check: multiline edit."""
@@ -308,7 +308,7 @@ class TaskControls(unittest.TestCase):
         ok, msg = d._reset_task("T1")
         self.assertTrue(ok, msg)
         self.assertTrue(self.ledger.read_bytes().startswith(before))
-        self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])["event"], "reopen")
+        self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])["op"], "reopen")
         self.assertFalse(d._reset_task(1)[0])
         self.assertEqual(d._collect_recent_done_tasks(), [])
         task = d._lookup_open_task(1)[0]
@@ -420,6 +420,53 @@ class Metrics(unittest.TestCase):
                 self.assertEqual(row["reuse_pct"], 33.3)
                 self.assertTrue(row["last_check"] >= row["last_refresh"] > "")
                 self.assertGreaterEqual(row["p95_command_ms"], 0)
+
+    def test_sqlite_errors_match_listed_databases_and_count_failures(self):
+        """Failed queries of an unlisted database are not in the totals; a table that cannot be counted marks its database as an error."""
+        import sqlite3
+        real_connect = sqlite3.connect
+
+        class Flaky:
+            """A connection whose row counts fail like a locked table."""
+            def __init__(self, conn):
+                """Wrap the SQLite connection for simulated count failures."""
+                self.conn = conn
+
+            def execute(self, sql, *args):
+                """Raise a lock error for table counts and delegate other queries."""
+                if sql.startswith('SELECT count(*) FROM "'):
+                    raise sqlite3.OperationalError("database is locked")
+                return self.conn.execute(sql, *args)
+
+            def close(self):
+                """Close the wrapped SQLite connection."""
+                self.conn.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve() / ".cache"
+            state.mkdir()
+            con = sqlite3.connect(str(state / "plain.db"))
+            con.execute("create table t(x)")
+            con.execute("insert into t values (1)")
+            con.commit()
+            con.close()
+            with (state / "sqlite-metrics.jsonl").open("w") as f:
+                for db, ok in (("plain.db", False), ("plain.db", True), ("gone.db", False)):
+                    f.write(json.dumps({"ts": 1, "db": db, "tool": "code-search", "op": "q", "ms": 1, "ok": ok}) + "\n")
+            with patch.object(dashboard.M, "STATE", str(state)):
+                stats = dashboard._collect_sqlite_stats()
+                self.assertEqual((stats["total_queries"], stats["total_errors"]), (2, 1))
+                self.assertEqual(stats["dbs"][0]["error"], "")
+                with patch.object(sqlite3, "connect", lambda *a, **k: Flaky(real_connect(*a, **k))):
+                    dashboard._SQLITE_INSPECT_CACHE.clear()
+                    broken = dashboard._collect_sqlite_stats()["dbs"][0]
+                self.assertNotIn(str(state / "plain.db"), dashboard._SQLITE_INSPECT_CACHE)
+                recovered = dashboard._collect_sqlite_stats()["dbs"][0]	# same unchanged file, the lock is gone
+        self.assertEqual(broken["status"], "error")
+        self.assertIn('cannot count the rows of "t": database is locked', broken["error"])
+        self.assertEqual([t["rows"] for t in broken["tables"]], [None])
+        self.assertEqual((recovered["error"], recovered["total_rows"]), ("", 1))
+        self.assertEqual([t["rows"] for t in recovered["tables"]], [1])
 
 
 class AgentTimeAndShutdown(unittest.TestCase):

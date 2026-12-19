@@ -1,6 +1,6 @@
 """Counts and medians of the ledger (ledger-stats)."""
 from smk.base import timefmt
-from smk.ledger import host
+from smk.ledger import records, revisions
 from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import token_sums
@@ -44,7 +44,7 @@ def ledger_stats():
 		print(line)
 	rows = token_sums.task_token_rows()
 	if rows:	# 10.2.0: only when the ledger has tokens events
-		unl = [r for _, r, _ in store.read_jsonl(host.up("LEDGER"), lambda r: isinstance(r, dict)) if r is not None and not r.get("tasks")]
+		unl = [r for _, r in records.run_rows(revisions.load(places.ledger_path())) if not r.get("tasks")]
 		print(f"tokens: {sum(r[1] for r in rows):,} on {len(rows)} task(s); unlinked agents in the token ledger: {len(unl)} "
 		      f"({sum(r.get('tokens', 0) for r in unl):,} tokens)")
 		print("tokens per task (top 10):")

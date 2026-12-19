@@ -78,10 +78,27 @@ class T(unittest.TestCase):
 			rc, out = self.run_k("brief", "plainjob")
 			self.assertEqual(rc, 0, out)
 		self.assertIn("NOT overwritten", out)
+		with open(os.path.join(self.P, "docs", "ledger.jsonl"), encoding="utf-8") as ledger:
+			rows = [json.loads(line) for line in ledger]
+		self.assertEqual(len(rows), 2, rows)
+		self.assertIn("T2", rows[-1]["put"])
+		self.assertTrue(any(k.startswith("R:") for k in rows[-1]["put"]))
 		self.assertEqual(self.brief_files(), ["t2-plainjob.md"])
 		tasks = self.run_k("t-list")[1]
 		self.assertIn("T2", tasks)
 		self.assertNotIn("T3", tasks)
+
+	def test_justified_registration(self):
+		"""A premium brief records its justification and run in the same revision."""
+		self.add_task("existing")
+		rc, out = self.run_k("brief", "design", "--task", "1", "--provider", "gpt", "--model", "top",
+		                     "--model-reason", "Review the proposed storage design")
+		self.assertEqual(rc, 0, out)
+		with open(os.path.join(self.P, "docs", "ledger.jsonl"), encoding="utf-8") as ledger:
+			rows = [json.loads(line) for line in ledger]
+		self.assertEqual(len(rows), 2)
+		self.assertTrue(any(k.startswith("T1/model_reason/") for k in rows[-1]["put"]))
+		self.assertTrue(any(k.startswith("R:") for k in rows[-1]["put"]))
 
 	def test_numeric_names_require_matching_open_tasks(self):
 		"""A missing or conflicting number cannot reserve a job name or allocate a task."""

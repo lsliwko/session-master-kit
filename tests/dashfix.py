@@ -5,6 +5,7 @@ replaced by a fixed one), a state folder of its own and KNOWN inputs: tasks in e
 questions of two projects, session-stats rows, a token ledger, a process registry, a SQLite database with query metrics.
 `snapshot()` is `dashboard.py --json`, `api(path)` is a GET of `/api/v2` + path through the handler in memory. Imported by tests/default/test-kit-dash-data-*.py."""
 import atexit
+from contextlib import nullcontext
 import datetime
 import json
 import os
@@ -50,7 +51,20 @@ def utc(offset_s):
 
 def cli(*args, check=False):
 	"""Run master.py ARGS in the fixture project; return (exit code, stdout + stderr)."""
-	r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+	# The fixture uses the caller's process identity for the dashboard's simulated live worker.
+	# A master estimate must run outside that worker's process ancestry.
+	scope = nullcontext()
+	path = os.path.join(STATE, "procs.json")
+	if args and args[0] == "t-est" and os.path.isfile(path):
+		with open(path, encoding="utf-8") as f:
+			entries = json.load(f)
+		for entry in entries:
+			if entry.get("agent") == "t9-running-job":
+				entry.pop("worker_pid", None)
+				entry.pop("worker_lstart", None)
+		scope = changed_files({path: json.dumps(entries)})
+	with scope:
+		r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
 	out = (r.stdout + r.stderr).decode("utf-8", "replace")
 	if check and r.returncode:
 		raise RuntimeError("master.py %s failed: %s" % (" ".join(map(str, args)), out))

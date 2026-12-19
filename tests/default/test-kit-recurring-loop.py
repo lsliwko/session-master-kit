@@ -75,7 +75,11 @@ if %(legacy)r:
 			assert not os.path.exists(os.path.join(m.STATE, "recurring-nudges.json"))
 		return step(now)
 	rules.loop_step = legacy_step
-with patch.dict(sys.modules, {"__main__": m}), patch.object(tp.time, "sleep", side_effect=lambda _: ended.append(True)), patch.object(tp.time, "time", lambda: %(now)r):
+# Only the loop's sleep ends the round. Subprocess waits must keep the real clock.
+clock = SimpleNamespace(**vars(tp.time))
+clock.sleep = lambda _: ended.append(True)
+clock.time = lambda: %(now)r
+with patch.dict(sys.modules, {"__main__": m}), patch.object(tp, "time", clock):
 	rc = cmd(["run"])
 print("RC", rc, [a[0] for a, _ in api.log.call_args_list if "recurring" in str(a[0])])
 '''

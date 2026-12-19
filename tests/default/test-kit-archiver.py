@@ -7,6 +7,7 @@ import atexit
 import glob, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -160,26 +161,28 @@ class Archiver(unittest.TestCase):
 		self.assertEqual([p["text"] for p in rlines(os.path.join(ARCH, "master-inbox-2026-01.jsonl"))], ["a"])
 
 	def test_ledger_closed_archived_open_kept_ids_never_collide(self):
-		"""Closed items go to docs-side archive/ledger-YYYY-MM.jsonl, open items stay, a watermark keeps new ids above the archived ones, second run no-op."""
+		"""Archive marks retain full history and prevent ID reuse. Repeating the command is a no-op."""
 		cli("t-add", "--title", "one", "first task")
 		cli("t-add", "--title", "two", "second task")
 		cli("q-add", "--title", "qq", "a question")
 		cli("t-done", "1", "finished one")
 		rows = rlines(LEDGER)
 		for r in rows:
-			for k in ("ts", "date"):
-				if r.get(k) and r.get("id") == 1:
-					r[k] = OLD
+			for key, value in r["put"].items():
+				if key.split("/")[0] == "T1":
+					for k in ("ts", "date"):
+						if value.get(k):
+							value[k] = OLD
 		wlines(LEDGER, rows)
 		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "1")
 		self.assertEqual(rc, 0, err)
 		self.assertIn("archived 1 closed item", out)
-		arch = glob.glob(os.path.join(os.path.dirname(LEDGER), "archive", "ledger-*.jsonl"))
-		self.assertTrue(arch, "no ledger archive written")
-		self.assertTrue(all(r.get("id") == 1 for f in arch for r in rlines(f)))
-		left = rlines(LEDGER)
-		self.assertTrue(any(r.get("event") == "watermark" for r in left))
-		ids_left = {(r.get("kind"), r.get("id")) for r in left if r.get("id")}
+		self.assertEqual(rlines(LEDGER)[:-1], rows)
+		self.assertEqual(set(rlines(LEDGER)[-1]["put"]), {"archive/T1"})
+		records, revisions = lf.modules()
+		left = records.active(revisions.load(LEDGER))
+		self.assertTrue(any(r["event"] == "watermark" for r in left))
+		ids_left = {(r["kind"], r["id"]) for r in left if r["id"]}
 		self.assertIn(("t", 2), ids_left)
 		self.assertIn(("q", 1), ids_left)
 		self.assertNotIn(("t", 1), ids_left)
@@ -193,17 +196,18 @@ class Archiver(unittest.TestCase):
 		self.assertEqual(tree(), snap, "second ledger run changed files")
 
 	def test_ledger_truncated_line_loses_no_other_event(self):
-		"""A ledger with a cut line and a non-UTF-8 byte: valid events still archive or stay, none vanishes."""
+		"""A cut revision prevents archival and leaves all bytes intact."""
 		cli("t-add", "--title", "a", "task a")
 		cli("t-add", "--title", "b", "task b")
 		cli("t-done", "1", "finished one")
 		with open(LEDGER, "ab") as f:
 			f.write(b'{"ts": "2026-01-01T00:00", "event": "ad')
+		before = tkit.read(LEDGER)
 		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "0")
-		self.assertEqual(rc, 0, err)
+		self.assertNotEqual(rc, 0)
+		self.assertIn("ledger revision", err)
 		self.assertNotIn("Traceback", err)
-		left = [(r.get("kind"), r.get("id")) for r in rlines(LEDGER) if r.get("id")]
-		self.assertIn(("t", 2), left)
+		self.assertEqual(tkit.read(LEDGER), before)
 
 	def test_stats_rollup_and_row_appended_during_archive(self):
 		"""Old stats rows leave a monthly rollup with the exact totals; a row appended between the read and the rewrite is kept (unit call)."""

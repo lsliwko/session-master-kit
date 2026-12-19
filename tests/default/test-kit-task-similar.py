@@ -3,13 +3,13 @@
 the dashboard fields of started tasks (progress_source "similar", started, est_source, over_estimate), typed values that win, and
 t-add / agent-add --est.
 Usage: python3 -I tests/default/test-kit-task-similar.py [KIT_ROOT]"""
-import json
 import os
-import sqlite3
+from unittest.mock import patch
 import sys
 import tempfile
 import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -24,10 +24,7 @@ def load_reporting(rows_state=None):
 	"""reporting.py with a stub master module."""
 	m = types.ModuleType("stub_master")
 	m.STATE = rows_state or tempfile.mkdtemp(prefix="smk-sim-")
-	m.P = types.SimpleNamespace(sqlite_ro_uri=lambda p: "file:" + p + "?mode=ro")
-	m.ledger_events = lambda _a: []
-	m.ledger_path = lambda: os.path.join(m.STATE, "none.jsonl")
-	m.task_facts = lambda _e: {}
+	m.ledger_path = lambda: os.path.join(m.STATE, "ledger.jsonl")
 	return tkit.load_path("smk_reporting_sim", tkit.kit_path("reporting", folder=KIT), attrs={'M': m})
 
 
@@ -53,22 +50,19 @@ def test_outlier_cap():
 
 
 def test_active_rows_cached_and_read_only():
-	"""active_rows reads finished tasks with active time from the database, caches per file time, and never writes."""
+	"""active_rows reads finished tasks with active time from the ledger, caches per file time, and never writes."""
 	state = tempfile.mkdtemp(prefix="smk-sim-")
-	d = os.path.join(state, "plugins", "task_progress")
-	os.makedirs(d)
-	db = os.path.join(d, "task_progress.db")
-	conn = sqlite3.connect(db)
-	conn.execute("CREATE TABLE task_progress (task_id INTEGER PRIMARY KEY, state TEXT, accumulated_seconds REAL)")
-	conn.executemany("INSERT INTO task_progress VALUES (?, ?, ?)", [(1, "done", 900), (2, "done", 0), (3, "in_progress", 50), (4, "done", 300)])
-	conn.commit()
-	conn.close()
-	m = load_reporting(state)
-	before = open(db, "rb").read()
-	rows = m.active_rows()
-	assert sorted(r[2] for r in rows) == [300.0, 900.0], rows
-	assert m.active_rows() is rows
-	assert open(db, "rb").read() == before
+	path = os.path.join(state, "ledger.jsonl")
+	for tid, status, active in [(1, "done", 900), (2, "done", 0), (3, "in_progress", 50), (4, "done", 300)]:
+		lf.append(path, dict(kind="t", id=tid, event="add"))
+		lf.put(path, {f"T{tid}/progress": dict(state=status, accumulated_seconds=active)})
+	with patch.dict(os.environ, MASTER_LEDGER_FILE=path):
+		m = load_reporting(state)
+		before = tkit.read(path)
+		rows = m.active_rows()
+		assert sorted(r[2] for r in rows) == [300.0, 900.0], rows
+		assert m.active_rows() is rows
+		assert tkit.read(path) == before
 
 
 def _tasks():
@@ -112,16 +106,13 @@ def test_api_fields_and_view():
 
 
 def test_typed_estimate_wins_and_nothing_written():
-	"""A typed estimate or percentage keeps its source; the fallback writes nothing to the ledger or the database."""
+	"""A typed estimate or percentage keeps its source; the fallback writes nothing to the ledger."""
 	a = _start("Typed A")
 	led = F.ENV["MASTER_LEDGER_FILE"]
-	db = os.path.join(F.STATE, "plugins", "task_progress", "task_progress.db")
-	conn = sqlite3.connect(db)
-	before = (open(led, "rb").read(), conn.execute("SELECT est_seconds, progress_pct FROM task_progress WHERE task_id = ?", (a,)).fetchone())
+	before = tkit.read(led)
 	assert _tasks()[a]["est_source"] == "similar"
-	after = (open(led, "rb").read(), conn.execute("SELECT est_seconds, progress_pct FROM task_progress WHERE task_id = ?", (a,)).fetchone())
-	conn.close()
-	assert before == after and before[1][0] is None, (before, after)
+	assert tkit.read(led) == before
+	assert lf.values(led)[f"T{a}/progress"]["est_seconds"] is None
 	F.cli("t-est", a, "--est", "2h", check=True)
 	t = _tasks()[a]
 	assert t["est_source"] == "typed" and t["progress_source"] == "time" and t["est_seconds"] == 7200, t
@@ -133,10 +124,10 @@ def test_typed_estimate_wins_and_nothing_written():
 def test_over_estimate_flag():
 	"""A task whose elapsed time passed its estimate says so; the percentage stays at most 99."""
 	a = _start("Over A", "--est", "1m")
-	db = sqlite3.connect(os.path.join(F.STATE, "plugins", "task_progress", "task_progress.db"))
-	db.execute("UPDATE task_progress SET accumulated_seconds = accumulated_seconds + 3600 WHERE task_id = ?", (a,))
-	db.commit()
-	db.close()
+	path = F.ENV["MASTER_LEDGER_FILE"]
+	key = f"T{a}/progress"
+	row = lf.values(path)[key]
+	lf.put(path, {key: dict(row, accumulated_seconds=row["accumulated_seconds"] + 3600)})
 	assert _tasks()[a]["over_estimate"] is True and _tasks()[a]["progress_pct"] <= 99
 	assert F.api("/tasks/%d" % a)["view"]["progress"]["over"] is True
 

@@ -11,7 +11,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -112,8 +114,34 @@ ok(rc != 0, "t-resume of an active task is still refused")
 run("t-prerelease", "1", "n1")
 run("t-prerelease", "3", "n3")
 run("t-prerelease", "4", "n4")
+run("push-record", "abc1234")
+run("push-record", "def5678")
+before = Path(LEDGER).read_bytes()
+replace = os.replace
+
+
+def fail_release(src, dst):
+	"""Fail the ledger replacement that would persist the first release event."""
+	if Path(dst) == Path(LEDGER) and any(any("/release/" in key for key in json.loads(line)["put"]) for line in Path(src).read_bytes()[len(before):].splitlines()):
+		raise OSError("simulated release write failure")
+	return replace(src, dst)
+
+
+with patch.object(os, "replace", fail_release):
+	try:
+		rc, out, err = run("t-release", "--project", "Beta")
+	except OSError as exc:
+		rc, out, err = 1, "", str(exc)
+ok(rc != 0 and "simulated release write failure" in out + err and Path(LEDGER).read_bytes() == before,
+   "a failed release write leaves pre-release tasks open for retry")
 rc, out, _ = run("t-release", "--project", "Beta", "shipped", "10.10.0")
 ok(rc == 0 and "released 2 task(s) of project Beta: T3, T4" in out and "T1 DONE, PRE" not in out, "t-release --project closes only that project: " + out)
+saved_rows = Path(LEDGER).read_bytes()[len(before):].splitlines()
+ok(len(saved_rows) == 1, f"one release command produces one revision (got {len(saved_rows)})")
+saved = [e for e in lf.facts(LEDGER) if e["id"] in (3, 4) and e["event"] in ("done", "release")]
+ok([(e["id"], e["event"]) for e in saved] == [(3, "done"), (3, "release"), (4, "done"), (4, "release")]
+   and all(e["push"] == "def5678" and e["version"] == e["kit"] and e["note"] == "shipped 10.10.0" for e in saved[1::2]),
+   "retry records each closure with its release note, kit version and latest shared push")
 done_part = view().partition("## Done")[2]
 ok("### T3" in done_part and "### T4" in done_part and "shipped 10.10.0" in done_part, "released tasks are done with the note as result")
 ok("DONE, PRE-RELEASE: n1" in view().partition("## Done")[0], "the other project's pre-release task stays open")
@@ -140,15 +168,16 @@ before = Path(LEDGER).read_bytes()
 rc, out, err = run("t-done", "6,99", "batch")
 ok(rc != 0 and "T99" in err + out and Path(LEDGER).read_bytes() == before, "t-done refuses an invalid batch without closing any task")
 rc, out, err = run("t-done", "T6,7,6", "batch result", "--date", "2026-01-01", "--outcome", "done")
-batch = [json.loads(line) for line in Path(LEDGER).read_bytes()[len(before):].splitlines()]
-closed = [e for e in batch if e["event"] == "done"]
+batch = Path(LEDGER).read_bytes()[len(before):].splitlines()
+ok(len(batch) == 1, f"one batch completion produces one revision (got {len(batch)})")
+closed = [e for e in lf.facts(LEDGER) if e["event"] == "done" and e["id"] in (6, 7)]
 ok(rc == 0 and [e["id"] for e in closed] == [6, 7] and all(e["text"] == "batch result" and e["date"] == "2026-01-01" and e["outcome"] == "done" for e in closed), "t-done closes each selected task once with the shared fields")
 ok("no longer blocked: T8" in out and "### T6" in view().partition("## Done")[2] and "### T7" in view().partition("## Done")[2], "batch closure refreshes the view and releases the dependent task")
 
 # legacy ledger without the event still reads
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
-old = [e for e in events if e.get("event") != "prerelease"]
-open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in old))
+old = [e for e in events if e.get("op") != "prerelease"]
+open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
 rc, out, _ = run("t-list", "--all")
 ok(rc == 0 and "PRE-RELEASE" not in out, "ledger without prerelease events replays and lists normally")
 open(LEDGER, "a", encoding="utf-8").write("not json\n")

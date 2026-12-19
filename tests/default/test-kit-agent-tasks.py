@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Agents belong to tasks (any OS, Python 3.8+, stdlib only): the link from the job name / the description, unassigned markers and share,
-default kind, late link with agent-done, one ledger row per agent (repeat, parallel appends), orphaned agent that resumes and finishes.
+default kind, late link with agent-done, one measurement per run (repeat, parallel appends), orphaned agent that resumes and finishes.
 Usage: python3 test-kit-agent-tasks.py KIT_PROJECT_ROOT"""
 import atexit
 import json
@@ -43,7 +43,7 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUD
 for _k in ("MASTER_TASK_PROJECT", "CLAUDE_RAG_DIR"):
 	ENV.pop(_k, None)
 M = os.path.join(P, "session-master-kit", "master.py")
-TL = os.path.join(STATE, "token-ledger.jsonl")
+TL = LEDGER
 
 
 def run(*args, timeout=120):
@@ -66,7 +66,11 @@ def entry(job):
 def rows(job=None):
 	"""Token-ledger rows (of agent JOB)."""
 	try:
-		out = [json.loads(l) for l in open(TL) if l.strip()]
+		values = {}
+		for line in open(TL):
+			values.update(json.loads(line)["put"])
+		out = [dict(row, kind=row.get("agent_kind", "?"), **values.get(key + "/usage", {}))
+		       for key, row in values.items() if key.startswith("R:") and "/" not in key and "time" in row]
 	except OSError:
 		out = []
 	return [r for r in out if job is None or r.get("agent") == job]

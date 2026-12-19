@@ -218,11 +218,11 @@ def _ps_env():
 	return env
 
 
-def _rows_ps(pid=None):
+def _rows_ps(pid=None, timeout=15):
 	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text, UTC), age (seconds)}."""
 	args = ["ps", "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else ["ps", "-axo", "pid=,ppid=,etime=,lstart=,command="]
 	try:
-		out = subprocess.run(args, capture_output=True, **text_kwargs(), timeout=15, env=_ps_env()).stdout
+		out = subprocess.run(args, capture_output=True, **text_kwargs(), timeout=timeout, env=_ps_env()).stdout
 	except Exception:
 		return []
 	rows = []
@@ -369,6 +369,16 @@ def fresh_process_row(pid):
 	"""Bypass the Windows listing cache for a decision that may lead to a signal."""
 	_WIN_CACHE[0] = 0.0
 	return process_row(pid)
+
+
+def lock_process_start(pid):
+	"""Read one start token for diagnostics, "" for a missing PID or None if unknown. Bound the ps fallback on short hook paths."""
+	if is_windows():
+		return _win_start(pid)
+	rows = [_row_proc(pid)] if has_proc() else _rows_ps(pid, timeout=0.2)
+	if rows and rows[0] and rows[0].get("pid") == pid:
+		return rows[0].get("start") or None
+	return "" if pid_alive(pid) is False else None
 
 
 def pid_alive(pid):

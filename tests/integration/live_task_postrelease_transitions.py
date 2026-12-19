@@ -1,6 +1,5 @@
 """Post-release CLI transitions, project selection, ledger replay and rebuilding the view."""
 import atexit
-import json
 import os
 import shutil
 import subprocess
@@ -67,6 +66,7 @@ open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
 run("ledger-import")
 for title, proj in (("Alpha post", "Alpha"), ("Alpha pre", "Alpha"), ("Beta post", "Beta"), ("Alpha active", "Alpha")):
 	run("t-add", "--title", title, "Do " + title, project=proj)
+before_postrelease = Path(LEDGER).read_bytes()
 rc, out, _ = run("t-postrelease", "1", "wait", "for", "next", "release")
 ok(rc == 0 and "T1 PAUSED (POST-RELEASE): wait for next release" in out, "t-postrelease N NOTE prints the state: " + out)
 ok("- Status: PAUSED (POST-RELEASE): wait for next release (" in view().partition("## Done")[0], "the tasks view shows the Status line and the task stays open")
@@ -125,11 +125,10 @@ open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
 run("t-add", "--title", "Rebuild trigger", "Do it", project="Alpha")  # a ledger write regenerates the view
 ok("- Status: PAUSED (POST-RELEASE): rebuild (" in view().partition("## Done")[0], "the view rebuilt from the ledger keeps the PAUSED (POST-RELEASE) state")
 # a ledger without the event loads as before
-events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
-open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in events if e.get("event") != "postrelease"))
+Path(LEDGER).write_bytes(before_postrelease)
 open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
 rc, out, _ = run("t-list")
-ok(rc == 0 and "PAUSED (POST-RELEASE)" not in out, "a ledger without postrelease events replays and lists normally")
+ok(rc == 0 and "Alpha post" in out and "PAUSED (POST-RELEASE)" not in out, "a ledger without postrelease events replays and lists normally")
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

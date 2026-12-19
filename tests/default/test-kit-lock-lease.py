@@ -5,7 +5,9 @@ import atexit
 import shutil
 import importlib.util, json, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -48,7 +50,7 @@ class Lease(unittest.TestCase):
 			out, err = p.communicate(timeout=120)
 			self.assertEqual(p.returncode, 0, out + err)
 			self.assertNotIn("Traceback", err)
-		ids = sorted(json.loads(l)["id"] for l in open(env["MASTER_LEDGER_FILE"], encoding="utf-8") if l.strip())
+		ids = sorted(e["id"] for e in lf.facts(env["MASTER_LEDGER_FILE"]) if e["event"] == "add")
 		self.assertEqual(ids, list(range(1, 11)))
 
 	def test_confirmed_death_rechecked_under_guard(self):
@@ -81,6 +83,26 @@ class Lease(unittest.TestCase):
 
 class ShortLocks(unittest.TestCase):
 	"""What runs under the shared locks: no lookup that can be done before, one process lookup per process, and no claim lost to a blind lookup."""
+
+	def test_file_claim_renewal(self):
+		"""Use the PID when a session ID is unavailable and preserve each renewed claim's identity."""
+		from smk.session import file_locks
+		locks = {"one": {"owner": "job", "pid": 10, "session_id": "a"}, "two": {"owner": "job", "pid": 10}}
+		with patch.object(file_locks, "read_file_locks") as read, patch.object(file_locks, "write_file_locks") as write, \
+				patch.object(file_locks, "norm_lock_path", side_effect=str), patch.object(file_locks.home, "PROJECTS", None):
+			for path, pid, sid in (("one", 20, ""), ("two", 20, ""), ("two", 20, "a"), ("one", 10, "b")):
+				read.return_value = locks.copy()
+				with self.subTest(path=path, pid=pid, sid=sid), self.assertRaisesRegex(file_locks.KitError, "file lock conflict"):
+					file_locks._lock_files_locked("job", ["free", path], pid, sid)
+			write.assert_not_called()
+			read.return_value = locks
+			file_locks._lock_files_locked("job", ["one", "two"], 10, "")
+			self.assertEqual(locks["one"]["session_id"], "a")
+			self.assertNotIn("session_id", locks["two"])
+			file_locks._lock_files_locked("job", ["two"], 10, "b")
+			self.assertEqual(locks["two"]["session_id"], "b")
+			file_locks._lock_files_locked("job", ["one"], 20, "a")
+			self.assertEqual(locks["one"]["pid"], 20)
 
 	def run_code(self, name, code):
 		"""Run CODE in a child process with its own state folder; return its last output line as JSON."""

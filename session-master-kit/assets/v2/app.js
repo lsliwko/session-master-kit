@@ -258,12 +258,13 @@ async function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEO
   const timer = control ? setTimeout(function () { control.abort(); }, timeoutMs) : 0;
   if (control) init.signal = control.signal;
   try {
-    let resp;
-    try { resp = await fetch(API + path, init); } catch (e) { throw new ApiFailure(0, 'network', 'dashboard server not reachable'); }
-    let json;
-    try { json = await resp.json(); } catch (e) {
-      if (control && control.signal.aborted) throw new ApiFailure(0, 'timeout', 'dashboard server not reachable');
-      json = null;
+    let resp, json;
+    try {
+      resp = await fetch(API + path, init);
+      json = await resp.json();
+    } catch (e) {
+      if (control && control.signal.aborted) throw new ApiFailure(0, 'timeout', 'Dashboard request timed out');
+      if (!resp) throw new ApiFailure(0, 'network', 'dashboard server not reachable');
     }
     if (!resp.ok || !json || !json.ok) {
       const err = (json && json.error) || {};
@@ -440,10 +441,12 @@ document.addEventListener('alpine:init', function () {
   Alpine.data('dash', function () {
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
+      questionSearch: null, showSearchResults: false,
+      taskError: '', tasksRefreshing: false,
       PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
-      panels: {}, receivedAt: {}, generatedAt: '', stage: { seq: 0, at: '' }, online: true, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
+      panels: {}, receivedAt: {}, generatedAt: '', stage: { seq: 0, at: '' }, online: true, timedOut: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
@@ -637,7 +640,7 @@ document.addEventListener('alpine:init', function () {
       panelClass(id) {
         const p = PANELS.find(p => p.id === id);
         return 'panel-' + this.panelHeight(p).replace('_', '-') + (this.isWide(p) ? ' panel-wide' : '') + (p.chart ? ' panel-chart' : '')
-          + (!this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : '');	// no data yet: app.css shows "Loading…"
+          + (id !== 'tasks' && !this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : '');	// Tasks has its own loading and retry message.
       },
       mountGrid() {
         const grid = document.getElementById('grid');
@@ -680,6 +683,8 @@ document.addEventListener('alpine:init', function () {
         this.machineKey = key === this.meta.machine_home ? '' : key;
         this.machineData = null;
         this.error = this.generatedAt = '';
+        this.timedOut = false;
+        this.online = true;
         this.menuOpen = false;
         this.refresh();
       },
@@ -692,12 +697,13 @@ document.addEventListener('alpine:init', function () {
           this.generatedAt = result.generated_at;
           this.error = '';
           this.online = true;
+          this.timedOut = false;
         } catch (e) {
           if (seq !== this.seq) return;
-          this.machineData = null;
+          this.timedOut = e.status === 0 && e.code === 'timeout';
+          this.online = e.status > 0 || e.code !== 'network';
           this.error = e.message;
-          this.generatedAt = '';
-          this.online = e.status > 0;
+          if (!this.timedOut) { this.machineData = null; this.generatedAt = ''; }
         } finally {
           if (seq === this.seq) this.schedule();
         }
@@ -726,6 +732,9 @@ document.addEventListener('alpine:init', function () {
         const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq, READ_TIMEOUT_MS)
           && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq, STATS_TIMEOUT_MS);
         if (seq !== this.seq) return;
+        // Publish connectivity once per refresh so a successful sibling batch cannot hide a failed read.
+        this.online = !this.stage.offline;
+        this.timedOut = !!this.stage.timedOut;
         if (ok) { this.error = ''; if (this.stage.seq === seq && this.stage.at) this.generatedAt = this.stage.at; }
         this.schedule();
       },
@@ -746,27 +755,43 @@ document.addEventListener('alpine:init', function () {
         return results.every(Boolean);
       },
       async loadBatch(specs, known, seq, query, timeoutMs = READ_TIMEOUT_MS) {
+        const tasks = specs.includes('tasks');
+        if (tasks) { this.tasksRefreshing = true; this.taskError = ''; }
         try {
           const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + query, undefined, false, timeoutMs);
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
+          const got = res?.panels && typeof res.panels === 'object' ? res.panels : {};
+          const failed = specs.filter((s) => {	// a panel with an error entry or no usable answer keeps its last good data
+            const p = got[s];
+            return !p || typeof p !== 'object' || p.error || p.version === 'error' || (p.unchanged ? !this.panels[s + query] : p.data == null || (s === 'tasks' && (!Array.isArray(p.data.open) || !Array.isArray(p.data.recent_done))));
+          });	// null or incomplete task data is a failed panel: it never replaces the stored entry nor discards the healthy panels
+          if (!failed.length && !res.generated_at) throw new ApiFailure(200, 'incomplete', 'The dashboard returned no refresh time.');	// no time to show: report it and retry
           if (this.serverChanged(res)) return false;
           if (res.machine_projects) this.meta.machine_projects = res.machine_projects;
-          Object.keys(res.panels).forEach((s) => {
-            const p = res.panels[s];
-            if (!p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
+          specs.forEach((s) => {	// only the requested specs; healthy ones are stored even when another panel failed
+            const p = got[s];
+            if (!failed.includes(s) && !p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
           });
-          if (res.panels.questions && (!res.panels.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
+          if (!failed.includes('questions') && got.questions && (!got.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
-          if (this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;	// the oldest answer of the refresh
-          if (!this.generatedAt) this.generatedAt = res.generated_at;	// first load: nothing older to mislead
-          this.online = true;
+          if (!failed.length && this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;	// the oldest answer of the refresh
+          if (!this.generatedAt && !failed.length) this.generatedAt = res.generated_at;	// first load: nothing older to mislead
           if (specs.some((s) => s.indexOf('usage') === 0)) this.$nextTick(() => this.drawCharts());
+          if (failed.length) {	// the header badge stays until a later refresh succeeds for every panel (the schedule retries)
+            this.error = 'panel ' + failed.join(', ') + ' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '');
+            if (failed.includes('tasks')) this.taskError = this.error;
+            return false;
+          }
           return true;
         } catch (e) {
           if (seq !== this.seq) return false;
-          this.online = e.status > 0;	// 0 = no answer; an error answer shows its text in the header badge
+          if (e.status === 0 && e.code === 'network') this.stage.offline = true;
+          if (e.status === 0 && e.code === 'timeout') this.stage.timedOut = true;
           this.error = e.message || 'error';
+          if (tasks) this.taskError = this.error;
           return false;
+        } finally {
+          if (tasks && seq === this.seq) this.tasksRefreshing = false;
         }
       },
       serverChanged(server) {
@@ -811,7 +836,7 @@ document.addEventListener('alpine:init', function () {
           inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null,	// ready_to_merge: key of older servers
           running: tasks ? tasks.open.filter(function (t) { return t.live_workers ? t.live_workers.length > 0 : t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return ['RUNNING', 'WAITING', 'FINISHING'].includes(a.state); }).length : null,
-          inbox: ctx ? ctx.master.inbox_unread || 0 : null,
+          inbox: ctx ? ctx.master.inbox_unread : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
         o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers + o.inReview : null;
@@ -836,6 +861,7 @@ document.addEventListener('alpine:init', function () {
       // A counter leads to a list with the same number of rows: filters that hide some of them are cleared.
       goToQuestions() {
         this.showClosed = false;
+        this.showSearchResults = false;
         this.goTo('questions');
       },
       goToTasks(group) {
@@ -947,7 +973,7 @@ document.addEventListener('alpine:init', function () {
       closeModal() { this.skipConfirm = true; bootstrap.Modal.getOrCreateInstance(document.getElementById('dlg')).hide(); },
       // Typed input of the open dialog as one string; the panel-options dialog applies its choices at once and is never "unsaved".
       inputsState() {
-        if (this.modal.kind === 'panel') return '';
+        if (this.modal.kind === 'panel' || this.modal.kind === 'questionSearch') return '';
         if (this.modal.kind === 'question') {
           const m = this.modal;
           return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic]);
@@ -1112,6 +1138,7 @@ document.addEventListener('alpine:init', function () {
       },
       recentOpen() { return this.opt('tasks', 'recentOpen', true); },
       questionsShown() {
+        if (this.inQuestionSearch()) return this.questionSearch.items.filter(q => this.inProject(q, 'questions'));
         const d = this.d('questions');
         if (!d) return [];
         const other = d.other || [], onlyBookmarks = this.opt('questions', 'onlyBookmarks', false);
@@ -1200,9 +1227,9 @@ document.addEventListener('alpine:init', function () {
         const src = sourceText(t.progress_source) || 'none';
         if (t.times) rows.push(['Project', t.times.project], ['Started', t.times.started], ['Completed', t.times.completed], ['Total time', t.times.total]);
         if (src !== 'none' || pct) rows.push(['Progress source', cap(src)]);
-        if (t.waits_for || t.block_reason) rows.push(['Blocked', t.waits_for || t.block_reason]);
+        for (const b of t.blockers || []) rows.push(['Waiting', b.reason + ' · Retry when ' + b.retry_when]);
         if (t.running_models?.length) rows.push(['Running models', t.running_models.join(', ')]);
-        if (t.only_provider) rows.push(['Only provider', this.providerLabel(t.only_provider) + (t.only_provider_blocked ? ' (BLOCKED: ' + t.only_provider_blocked + ')' : ' (no other provider runs this task)')]);
+        if (t.only_provider && !(t.blockers || []).some(b => b.kind === 'provider')) rows.push(['Only provider', this.providerLabel(t.only_provider) + (t.only_provider_blocked ? ' (BLOCKED: ' + t.only_provider_blocked + ')' : ' (no other provider runs this task)')]);
         if (t.override_provider || t.override_model) rows.push(['Model override', [t.override_provider, t.override_model].filter(Boolean).join(' / ') + ' (overrides Providers settings routing)']);
         if (t.completed_model) {
           const meta = [t.completed_provider, t.completed_session, t.completed_tier ? 'tier ' + t.completed_tier : '', t.completed_by === 'agent' ? 'sub-agent' : 'master'].filter(Boolean);
@@ -1276,6 +1303,29 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- questions ----
+      hasQuestionSearch() {
+        return this.questionSearch !== null && this.questionSearch.project === this.projectChoice('questions');
+      },
+      inQuestionSearch() { return this.showSearchResults && this.hasQuestionSearch(); },
+      openQuestionSearch() {
+        const previous = this.hasQuestionSearch() ? this.questionSearch : null;
+        this.openModal('questionSearch', { query: previous?.query || '', result: previous?.items.filter(q => this.inProject(q, 'questions')) ?? null, loading: false });
+      },
+      async searchQuestions() {
+        const m = this.modal, query = m.query.trim(), project = this.projectChoice('questions');
+        if (!query || m.loading) return;
+        m.loading = true;
+        m.error = '';
+        m.result = null;
+        try {
+          const data = await api('GET', '/questions/search?q=' + encodeURIComponent(query) + this.projectParam('questions'));
+          if (this.modal !== m || project !== this.projectChoice('questions')) return;
+          this.questionSearch = { query, project, items: data.items };
+          m.result = data.items.filter(q => this.inProject(q, 'questions'));
+          this.showSearchResults = true;
+        } catch (e) { m.error = e.message; }
+        finally { m.loading = false; }
+      },
       questionProject(q) {
         const project = this.projectOf(q);
         return project === this.UNDECIDED ? this.meta.project + ' (Master decides)' : this.displayProject(project);
@@ -1409,6 +1459,7 @@ document.addEventListener('alpine:init', function () {
         if (m.kind === 'addQuestion') {
           if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined })) {
             this.showClosed = false;
+            this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
             this.closeModal();
           }
@@ -1715,7 +1766,7 @@ document.addEventListener('alpine:init', function () {
       rowLimit(id, key = 'limit', dflt = key === 'limit' && id === 'tasks' ? 0 : 25) { return this.opt(id, key, dflt); },
       limited(rows, id, key, dflt) {
         const n = this.rowLimit(id, key, dflt);
-        if (id === 'questions' && rows) {
+        if (id === 'questions' && rows && !this.inQuestionSearch()) {
           // Every green reply stays above the topic groups, outside the ordinary row limit.
           const answered = [], others = [];
           for (const q of rows) (this.questionHasReply(q) ? answered : others).push(q);

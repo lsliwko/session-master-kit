@@ -10,6 +10,37 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 13.0.0 - 2026-12-19
+
+### Breaking changes and migration
+
+- Stop older dashboard and task-loop processes before upgrading. Run `master.py install PROJECT` from the complete kit or use `update`. Restart those processes with the upgraded kit. Earlier versions cannot read the new ledger.
+- The installer converts existing events, archives, task progress, run usage and model assessments to ordered version 2 revisions. It imports Markdown when no ledger exists. It checks the staged history before replacing the ledger and regenerating the views. Resolve conflicting records before retrying. Update custom readers that expect one question or task event per line.
+- The installer replaces the stock task progress plugin. Resolve any local SQLite progress writer flagged by the installer before retrying.
+- Removed `--rollback` from `install` and `update` and the `rollback` argument from `install_kit`. Successful upgrades discard their temporary recovery files. Failed upgrades still restore automatically. Retry an interrupted install with the original install command. Backups saved by older releases remain untouched.
+
+### Added
+
+- Installer previews and master claims report project plugin drift, skip exact matches and retain proven outdated example hashes across successful installs. Ledger migration continues to replace the recognized stock progress plugin.
+- Codex runs accept `--no-runtime-limit` to remove the runtime cap while keeping startup and cancellation checks.
+- Search question titles, topics, projects, references and conversation history, including archived questions, in the Questions panel or with `GET /api/v2/questions/search?q=...`. Open a result directly or switch between the normal list and the last results for the selected project.
+- Task rows and details show outstanding questions, workers and waits before closure. The dashboard shows retry information for blocked work. Lock diagnostics identify the holder when available.
+
+### Changed
+
+- A command publishes its related changes in one revision. Question waits, supersessions and run reservations take effect with their parent changes. Sealed history and snapshots support replay. A damaged or missing revision stops replay until the history is restored.
+- New user replies return to the master's queue. The Questions dialog offers an editable OK draft alongside other choices and explains when the handling indicator clears.
+- The ledger comparison runs independent reads concurrently on isolated copies and compares results in the original order.
+
+### Fixed
+
+- Preserve the previous Codex log when a job resumes or reuses a name. Protect live file claims when a caller has no session ID.
+- Store task closure and release trace together. Ignore ambiguous push references.
+- Question saves distinguish a busy writer from an unconfirmed result. A confirmed save reports its question number even if the inbox notification fails. Check Questions before resending an unconfirmed submission.
+- Task loading and refresh failures preserve the last list for the selected project and offer Retry. Timed-out reads show the last successful refresh. A busy inbox leaves the unread count unavailable while other panels load.
+- Report panel and task-loop failures separately. Preserve unknown usage and quota values and account for time zones in reset times.
+- Repeated run reports can fill in missing duration without counting tokens twice. A completion retry counts file and line changes once. Device attribution requires the full work path when the launcher PID is unknown.
+
 ## 12.6.2 - 2026-12-19
 
 ### Fixed

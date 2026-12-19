@@ -90,10 +90,12 @@ _utc_epoch = timefmt.parse_utc
 
 
 def _jsonl(path):
-	"""Read the JSON objects of a JSONL file (invalid lines are skipped)."""
+	"""Use durable run records for agent totals, and local JSONL for telemetry."""
+	if path == M.LEDGER:
+		return M.agent_runs()
 	try:
 		rows = [d for _, d, _ in M._submod("ledger").read_jsonl(path, lambda d: isinstance(d, dict)) if d is not None]
-		return M.agent_runs(rows) if path == M.LEDGER else rows
+		return rows
 	except OSError:
 		return []
 
@@ -599,27 +601,21 @@ def size_band(seconds):
 
 def estimate_rows(lo=0):
 	"""[(task id, category, size band, first estimate s, actual s)] of finished tasks (state done) that have both: the FIRST estimate
-	(initial_est_seconds, not the last one) and recorded active time (accumulated_seconds, the time in progress states). Cached per database
-	file modification time and window start."""
-	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
-	if not os.path.isfile(db):
+	(initial_est_seconds) and recorded active time (accumulated_seconds)."""
+	path = M.ledger_path()
+	from smk.ledger import progress
+	if not os.path.isfile(path):
 		return []
-	key = (db, os.path.getmtime(db), lo)
+	key = (path, os.stat(path).st_mtime_ns, lo)
 	if key in _EST_CACHE:
 		return _EST_CACHE[key]
-	import sqlite3
-	from contextlib import closing
-	try:
-		with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
-			got = conn.execute("SELECT task_id, initial_est_seconds, accumulated_seconds FROM task_progress WHERE state = 'done' "
-			                   "AND initial_est_seconds > 0 AND accumulated_seconds > 0 AND COALESCE(completed_at, updated_at, 0) >= ?", (lo,)).fetchall()
-	except sqlite3.Error:
-		return []
-	try:
-		facts = M.task_facts(M.ledger_events(False)) if os.path.exists(M.ledger_path()) else {}
-	except Exception:
-		facts = {}
-	rows = [(int(t), (facts.get(int(t)) or {}).get("category") or "uncategorized", size_band(e), float(e), float(a)) for t, e, a in got]
+	state = progress.load()
+	rows = []
+	for r in progress.rows(state):
+		t = r["task_id"]
+		e, a = r.get("initial_est_seconds"), r.get("accumulated_seconds")
+		if (r["state"] == "done" and (e or 0) > 0 and (a or 0) > 0 and (r.get("completed_at") or r.get("updated_at") or 0) >= lo):
+			rows.append((t, state.values[f"T{t}"].get("category") or "uncategorized", size_band(e), float(e), float(a)))
 	_EST_CACHE.clear()
 	_EST_CACHE[key] = rows
 	return rows
@@ -680,29 +676,20 @@ _ACTIVE_CACHE = {}
 
 
 def active_rows():
-	"""[(project, category, active seconds)] of finished tasks with recorded active time. Cached per database and ledger modification time."""
-	db = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
-	if not os.path.isfile(db):
+	"""[(project, category, active seconds)] of finished tasks with recorded active time."""
+	path = M.ledger_path()
+	from smk.ledger import progress
+	if not os.path.isfile(path):
 		return []
-	try:
-		led = M.ledger_path()
-		key = (db, os.path.getmtime(db), led, os.path.getmtime(led) if os.path.exists(led) else 0)
-	except OSError:
-		return []
+	key = (path, os.stat(path).st_mtime_ns)
 	if key in _ACTIVE_CACHE:
 		return _ACTIVE_CACHE[key]
-	import sqlite3
-	from contextlib import closing
-	try:
-		with closing(sqlite3.connect(M.P.sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
-			got = conn.execute("SELECT task_id, accumulated_seconds FROM task_progress WHERE state = 'done' AND accumulated_seconds > 0").fetchall()
-	except sqlite3.Error:
-		return []
-	try:
-		facts = M.task_facts(M.ledger_events(False)) if os.path.exists(M.ledger_path()) else {}
-	except Exception:
-		facts = {}
-	rows = [((facts.get(int(t)) or {}).get("project") or "", (facts.get(int(t)) or {}).get("category") or "", float(a)) for t, a in got]
+	state = progress.load()
+	rows = []
+	for r in progress.rows(state):
+		if r["state"] == "done" and (r.get("accumulated_seconds") or 0) > 0:
+			task = state.values["T%d" % r["task_id"]]
+			rows.append((task.get("project") or "", task.get("category") or "", float(r["accumulated_seconds"])))
 	_ACTIVE_CACHE.clear()
 	_ACTIVE_CACHE[key] = rows
 	return rows

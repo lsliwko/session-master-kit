@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from contextlib import contextmanager
 
 from smk.session.home import P
 from smk.base import platform_compat as PC
@@ -10,24 +11,42 @@ from smk.base import platform_compat as PC
 LOCK_WAIT = None	# seconds lock_ex waits; None = state_files.COMMAND_WAIT, master.main() sets HOOK_WAIT for the hook commands
 
 
-def lock_ex(f, wait=None):
+def lock_ex(f, wait=None, *, record=True):
 	"""Exclusive lock on the open file F, for at most WAIT seconds (default LOCK_WAIT); raises state_files.LockTimeout when it stays
 	busy, so the code after it never runs without the lock."""
 	sf = PC.state_files()
 	wait = wait if wait is not None else LOCK_WAIT if LOCK_WAIT is not None else sf.COMMAND_WAIT
-	if os.path.basename(str(getattr(f, "name", ""))) == "master.json.flock":
-		end, attempt = time.monotonic() + wait, 0
+	path = str(getattr(f, "name", "lock file"))
+	identity = sf.lock_identity()
+	began = time.monotonic()
+	if os.path.basename(path) == "master.json.flock":
+		end, attempt = began + wait, 0
 		while not PC.lock_try(f):
 			remaining = end - time.monotonic()
 			if remaining <= 0:
-				break
+				raise sf.lock_timeout(path, began, f)
 			time.sleep(min(remaining, PC.backoff(attempt, 0.005, 0.025)))
 			attempt += 1
-		else:
-			return
-	elif PC.lock_ex(f, timeout=wait):
+	elif not PC.lock_ex(f, timeout=wait):
+		raise sf.lock_timeout(path, began, f)
+	# Callers may also lock ordinary files. Only dedicated guards carry owner records.
+	if record and path.endswith((".lock", ".flock", ".guard")):
+		sf.record_lock(f, identity)
+
+
+@contextmanager
+def master_guard(path, dry_run, wait=None):
+	"""Previews wait on an existing guard without creating it or replacing its owner record."""
+	try:
+		guard = open(path, "r" if dry_run else "a+")
+	except FileNotFoundError:
+		if not dry_run:
+			raise
+		yield
 		return
-	raise sf.LockTimeout("%s is locked by another process (waited %s)" % (getattr(f, "name", "lock file"), PC.format_seconds(wait)))
+	with guard:
+		lock_ex(guard, wait=wait, record=not dry_run)
+		yield
 
 
 lock_try = PC.lock_try	# non-blocking; lock_un = release

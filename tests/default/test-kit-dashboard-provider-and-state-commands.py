@@ -11,6 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ledger_fixture as lf
+sys.path.pop(0)
+
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 
 
@@ -25,10 +29,12 @@ def setUpModule():
 	kit = PROJECT / "session-master-kit"
 	shutil.copytree(ROOT / kit.name, kit, ignore=shutil.ignore_patterns(".state", "__pycache__", "plugins", "session-master*.json"))
 	env = patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(PROJECT), CLAUDE_PROJECT_DIR=str(PROJECT),
+	                 MASTER_LEDGER_FILE=str(PROJECT / "ledger.jsonl"),
 	                 SESSION_MASTER_DIR=str(STATE), CLAUDE_MASTER_DIR=str(STATE), CLAUDE_CONFIG_DIR=str(PROJECT / "config"),
-	                 MASTER_NO_PLUGINS="1", SMK_QUOTA_CACHE_ONLY="1", REREAD_GUARD_OFF="0")
+	                 MASTER_NO_PLUGINS="1", MASTER_NO_CAFFEINE="1", SMK_QUOTA_CACHE_ONLY="1", REREAD_GUARD_OFF="0")
 	env.start()
 	unittest.addModuleCleanup(env.stop)
+	lf.append(PROJECT / "ledger.jsonl", dict(kind="t", event="add", id=5, title="work"))
 	with patch.object(sys, "path", [str(kit)] + sys.path):
 		import master as M
 		import dashboard as D
@@ -210,11 +216,13 @@ class DashboardCommands(unittest.TestCase):
 				self.assertEqual(self.run_cmd.call_count, 1)
 				self.run_cmd.side_effect = [OSError("unavailable")]
 				self.assertIn("unavailable", close(*args)[1])
-				self.run_cmd.side_effect = [Mock(returncode=0, stdout="ok"), OSError("no inbox")]
+				self.run_cmd.side_effect = [Mock(returncode=0, stdout="ok", stderr=""), OSError("no inbox")]
 				self.assertTrue(close(*args)[0])
 				write, post = self.run_cmd.call_args_list[-2:]
 				if close is D._close_question:
-					self.assertEqual(json.loads(write.kwargs["input"]), ["close-prompt", 3, expected, None, None])
+					ticket, *payload = json.loads(write.kwargs["input"])
+					self.assertRegex(ticket, r"^[0-9a-f]{32}$")
+					self.assertEqual(payload, ["close-prompt", 3, expected, None, None])
 				else:
 					self.assertEqual(write.args[0][-2:], ["--", expected])
 				self.assertIn("post", post.args[0])
@@ -297,6 +305,7 @@ class ProviderNotices(unittest.TestCase):
 		settings = {"follow_master_only": False, "enabled_providers": ["claude", "gpt", "ollama", "gpt"],
 		            "provider_rules": {"gpt": {"instructions": "review\n  changes"}}, "delegation_instructions": "keep  scope"}
 		(STATE / "general-settings.json").write_text(json.dumps(settings))
+		self.addCleanup((STATE / "master.json").unlink)
 		(STATE / "master.json").write_text('{"provider":"claude"}')
 		quota = Mock()
 		quota.rank_providers_by_quota.side_effect = lambda usable, quotas: usable
@@ -407,7 +416,10 @@ class CompletionRuns(unittest.TestCase):
 		enter = self.stack.enter_context
 		tmp = Path(enter(tempfile.TemporaryDirectory(dir=STATE)))
 		self.addCleanup(running.write_procs, running.read_procs())
-		enter(patch.object(registry, "LEDGER", str(tmp / "tokens.jsonl")))
+		self.path = tmp / "ledger.jsonl"
+		enter(patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path)))
+		enter(patch.object(registry, "LEDGER", str(self.path)))
+		lf.append(self.path, *(dict(kind="t", event="add", id=n, title="work") for n in (5, 6)))
 		enter(patch.object(file_locks, "FILE_LOCKS", str(tmp / "claims.json")))
 		enter(patch.object(file_locks.leases, "lease", return_value=contextlib.nullcontext()))
 		enter(patch.object(results.hints, "build_hint"))
@@ -479,17 +491,12 @@ class CompletionRuns(unittest.TestCase):
 	def test_task_charges(self):
 		"""Charge both distinct runs once, retaining the same task and agent name."""
 		from smk.agents import results
-		from smk.ledger import field_cmds as fields
-		events = [dict(kind="t", event="add", id=5)]
-		with patch.object(fields.places, "ledger_mode", return_value=True), patch.object(fields, "host", up=Mock(return_value=Mock(return_value=None))), \
-		     patch.object(fields.store, "ledger_events", return_value=events), patch.object(fields.append, "ledger_append", side_effect=events.extend), \
-		     patch.object(fields.views, "write_view"), patch.object(fields, "resolve_model_id", return_value=None), \
-		     patch.object(self.ledger, "task_tokens_add", fields.task_tokens_add):
-			for row, count in ((self.old, 11), (self.new, 19)):
-				M.write_procs([row])
-				for _ in range(2):
-					results.agent_done(self.job, task="5", tokens=count, seconds=3, run_id=row["run_id"], stats=False)
-		self.assertEqual([(e.get("run_id"), e["tokens"], e["seconds"]) for e in events[1:]], [("first", 11, 3), ("second", 19, 3)])
+		for row, count in ((self.old, 11), (self.new, 19)):
+			M.write_procs([row])
+			for _ in range(2):
+				results.agent_done(self.job, task="5", tokens=count, seconds=3, run_id=row["run_id"], stats=False)
+		charges = [e for e in lf.facts(self.path) if e["event"] == "tokens"]
+		self.assertEqual([(e.get("run_id"), e["tokens"], e["seconds"]) for e in charges], [("first", 11, 3), ("second", 19, 3)])
 		self.assertEqual([call.kwargs.get("run_id") for call in self.emit.call_args_list], ["first", "second"])
 
 	def test_late_verdict(self):
@@ -505,18 +512,19 @@ class CompletionRuns(unittest.TestCase):
 	def test_missing_tokens_ignore_name_stats(self):
 		"""A run without a receipt must not use a different attempt's name-only stats."""
 		from smk.agents import results
-		with patch.object(results, "run_stats", return_value="99 wrong"), patch.object(results._submod("ledger"), "task_tokens_add") as add:
+		with patch.object(results, "run_stats", return_value="99 wrong"):
 			results.agent_done(self.job, task="5", run_id="first")
-		self.assertIsNone(add.call_args.args[1])
+		self.assertNotIn("tokens", lf.runs(self.path)[0])
+		self.assertEqual(lf.runs(self.path)[0]["tasks"], [5])
 		self.assertIsNone(self.emit.call_args.kwargs["tokens"])
 
 	def test_late_link_ignores_name_stats(self):
 		"""A matching receipt takes precedence over a different attempt's name-only stats."""
 		from smk.agents import registry, results
 		registry.token_ledger_append(self.job, dict(agent=self.job, run_id="first", tokens=11), run_id="first")
-		with patch.object(results, "run_stats", return_value="99 wrong"), patch.object(results._submod("ledger"), "task_tokens_add") as add:
+		with patch.object(results, "run_stats", return_value="99 wrong"):
 			results.agent_done(self.job, task="5", run_id="first")
-		self.assertEqual(add.call_args.args[1], 11)
+		self.assertEqual([(e["id"], e["tokens"]) for e in lf.facts(self.path) if e["event"] == "tokens"], [(5, 11)])
 		self.assertEqual(self.emit.call_args.kwargs["tokens"], 11)
 
 	def test_distinct_dashboard_runs(self):
@@ -555,7 +563,7 @@ class CompletionRuns(unittest.TestCase):
 		results.agent_done(self.job, tokens=19, stats=False)
 		self.assertEqual(file_locks.read_file_locks(False), {})
 		self.assertTrue(M.read_procs()[0]["done"])
-		self.assertEqual([json.loads(line)["tokens"] for line in Path(registry.LEDGER).read_text().splitlines()], [11, 19])
+		self.assertEqual([r["tokens"] for r in registry.agent_runs()], [11, 19])
 		self.cleanup.assert_called_once_with(self.job)
 
 
@@ -574,7 +582,7 @@ class CompletionRuns(unittest.TestCase):
 		with patch.object(results, "_done_tokens", side_effect=replace), self.assertRaises(KitError):
 			results.agent_done(self.job, tokens=11, stats=False)
 		self.assertEqual(M.read_procs(), [self.new])
-		self.assertFalse(Path(registry.LEDGER).exists())
+		self.assertEqual(set(lf.values(self.path)), {"T5", "T6"})
 		self.emit.assert_not_called()
 
 	def test_wait_same_second(self):
@@ -612,7 +620,7 @@ class CompletionRuns(unittest.TestCase):
 		from smk.ledger import field_cmds as fields
 		path = STATE / "run-charges.jsonl"
 		task = dict(kind="t", event="add", id=5, title="work")
-		path.write_text(json.dumps(task) + "\n")
+		lf.append(path, task)
 		append = fields.append.ledger_append
 
 		def concurrent(events, **kwargs):
@@ -626,16 +634,72 @@ class CompletionRuns(unittest.TestCase):
 			fields.task_tokens_add([5], 11, agent=self.job, model="m1", seconds=3, skip_recorded=True, run_id="first")
 			fields.task_tokens_add([5], None, agent=self.job, model="m1", seconds=4, skip_recorded=True, run_id="second")
 			fields.task_tokens_add([5], 19, agent=self.job, model="m1", seconds=4, skip_recorded=True, run_id="second")
-		charges = [json.loads(line) for line in path.read_text().splitlines()[1:]]
-		self.assertEqual([(e.get("tokens"), e.get("seconds")) for e in charges], [(11, 3), (None, 4), (19, None)])
+		charges = [v for row in lf.modules()[1].history(path) for k, v in row["put"].items() if k.endswith("/usage")]
+		self.assertEqual([(e.get("tokens"), e.get("seconds")) for e in charges], [(11, 3), (None, 4), (19, 4)])
+
+	def test_duration_after_token_report(self):
+		"""A retry can fill missing time, including when another writer just recorded the tokens."""
+		from smk.ledger import field_cmds as fields
+		path = STATE / "duration-retry.jsonl"
+		tasks = [5, 6]
+		lf.append(path, *(dict(kind="t", event="add", id=n, title="work") for n in tasks))
+		append = fields.append.ledger_append
+
+		def competing(events, **kwargs):
+			"""Simulate another writer recording tokens before the duration arrives."""
+			append([{k: v for k, v in e.items() if k not in ("seconds", "total_seconds")} for e in events])
+			return append(events, **kwargs)
+
+		with patch.object(fields.places, "ledger_mode", return_value=True), patch.object(fields.places, "ledger_path", return_value=str(path)), \
+		     patch.object(fields.store, "master_only_write"), patch.object(fields.views, "write_view"), \
+		     patch.object(fields, "host", up=Mock(return_value=Mock(return_value=None))):
+			for run_id in ("retry", "race"):
+				with self.subTest(run_id=run_id):
+					kw = dict(agent=self.job, model="m1", skip_recorded=True, run_id=run_id)
+					if run_id == "retry":
+						fields.task_tokens_add(tasks, 11, **kw)
+					with patch.object(fields.append, "ledger_append", competing if run_id == "race" else append):
+						self.assertEqual(fields.task_tokens_add(tasks, 11, seconds=5, **kw), tasks)
+					self.assertIsNone(fields.task_tokens_add(tasks, 11, seconds=5, **kw))
+					rows = [e for e in fields.store.ledger_events(False) if e.get("run_id") == run_id]
+					self.assertEqual([(e.get("tokens"), e.get("seconds")) for e in rows], [(6, 3), (5, 2)])
+					self.assertEqual([(e.get("total"), e.get("total_seconds")) for e in rows], [(11, 5)] * 2)
+					totals = fields.token_sums.task_token_summary(rows)
+					self.assertEqual([(totals[n]["tokens"], totals[n]["seconds"], totals[n]["tokens_missing"]) for n in tasks],
+					                 [(6, 3, 0), (5, 2, 0)])
+
+	def test_size_retries(self):
+		"""One size per completed run, even with a retry. Manual size entries remain additive."""
+		from smk.agents import results
+		from smk.ledger import field_cmds as fields, item_facts
+		path = self.path
+		size = dict(files=2, plus=13, minus=5, assets=1)
+		with patch.object(fields.places, "ledger_mode", return_value=True), patch.object(fields.places, "ledger_path", return_value=str(path)), \
+		     patch.object(fields.store, "master_only_write"), patch.object(fields.views, "write_view"), \
+		     patch.object(fields.chat, "_item_event_saved") as saved, patch.object(fields, "host", up=Mock(return_value=Mock(return_value=None))), \
+		     patch.object(self.ledger, "task_tokens_add", fields.task_tokens_add), patch.object(self.ledger, "item_event", fields.item_event):
+			for row in (self.old, self.new):
+				M.write_procs([row])
+				for _ in range(2):
+					results.agent_done(self.job, task="5", tokens=11, seconds=3, run_id=row["run_id"], stats=False, **size)
+			for _ in range(2):
+				fields.item_event("t", 5, "size", size)
+		events = lf.facts(path)
+		self.assertEqual([e.get("run_id") for e in events if e["event"] == "size"], ["first", "second", None, None])
+		self.assertEqual(item_facts.task_facts(events)[5]["size"], [8, 52, 20, 4])
+		self.assertEqual(saved.call_count, 2)  # Manual size commands notify the item handler.
+		for run in ("first", "second"):
+			charge, = lf.modules()[1].history(path, key=f"R:{run}/usage")
+			self.assertTrue(any(key.startswith("T5/size/") for key in charge["put"]))
+		self.assertEqual([(e["tokens"], e["seconds"]) for e in events if e["event"] == "tokens"], [(11, 3)] * 2)
 
 	def test_retry_keeps_original_tasks(self):
 		"""Retrying a run after its task list changes cannot charge the same tokens to another task."""
 		from smk.agents import results
-		with patch.object(self.ledger, "task_tokens_add") as add:
-			results.agent_done(self.job, task="5", tokens=11, run_id="first", stats=False)
-			results.agent_done(self.job, task="6", tokens=11, run_id="first", stats=False)
-		self.assertEqual([call.args[0] for call in add.call_args_list], [[5], [5]])
+		results.agent_done(self.job, task="5", tokens=11, run_id="first", stats=False)
+		results.agent_done(self.job, task="6", tokens=11, run_id="first", stats=False)
+		self.assertEqual(lf.runs(self.path)[0]["tasks"], [5])
+		self.assertEqual([(e["id"], e["tokens"]) for e in lf.facts(self.path) if e["event"] == "tokens"], [(5, 11)])
 
 
 class StateCommands(unittest.TestCase):
@@ -815,7 +879,7 @@ class StateCommands(unittest.TestCase):
 		status.write_bytes(b"Old report.\r\nSTATUS: DONE\r\n")
 		args = ("owner", "reserved", "worker", report)
 		with patch.object(registry.processes, "proc_start_time", return_value="parent"), \
-		     patch.object(CLI.PC, "process_row", return_value=dict(pid=88, start="birth")), \
+		     patch.object(CLI.PC, "process_row", return_value=dict(pid=88, ppid=1, cmd="worker", start="birth")), \
 		     patch.object(CLI.PC, "pid_alive", return_value=True):
 			registry.agent_add(*args, me=50, run_id="reservation")
 			reserved = M.read_procs()[-1]
@@ -972,7 +1036,7 @@ class StateCommands(unittest.TestCase):
 		with patch.object(results, "_done_finish"):
 			results.agent_done(job, tokens="17", run_id=row["run_id"], stats=False)
 			results.agent_done(job, tokens="17", run_id=row["run_id"], stats=False)
-		rows = [json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()]
+		rows = registry.agent_runs()
 		rows = [r for r in rows if r.get("agent") == job]
 		self.assertEqual([(r.get("run_id"), r.get("tokens")) for r in rows], [("retry-run", 17)])
 		self.assertTrue(next(e for e in M.read_procs() if e.get("agent") == job)["done"])
@@ -989,10 +1053,11 @@ class StateCommands(unittest.TestCase):
 		for run, fields in (("link-previous", dict(tokens=99)), ("link-current", dict(result="good"))):
 			registry.token_ledger_append(job, dict(fields, agent=job, run_id=run, project_id=row["project_id"]), dedupe=False)
 		status.write_text("STATUS: DONE\n")
-		with patch.object(results, "_done_finish"), patch.object(M._submod("ledger"), "task_tokens_add"):
+		with patch.object(results, "_done_finish"):
 			results.agent_done(job, task="5", run_id=row["run_id"], stats=False)
-		rows = [json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()]
-		previous, current = [r for r in rows if r.get("agent") == job]
+		rows = registry.agent_runs()
+		by_run = {r["run_id"]: r for r in rows if r.get("agent") == job}
+		previous, current = by_run["link-previous"], by_run["link-current"]
 		self.assertNotIn("tasks", previous)
 		self.assertEqual(current["tasks"], [5])
 		self.assertNotIn("tokens", current)
@@ -1034,7 +1099,7 @@ class StateCommands(unittest.TestCase):
 	def test_external_recovery(self):
 		"""A crash before replacement leaves recoverable evidence, without free text or automatic closure."""
 		from smk.agents import external, registry
-		row = dict(pid=88, start="start", cmd="worker")
+		row = dict(pid=88, ppid=1, start="start", cmd="worker")
 		with patch.object(registry.processes, "proc_start_time", return_value="parent"), \
 		     patch.object(CLI.PC, "process_row", return_value=row), patch.object(CLI.PC, "pid_alive", return_value=True):
 			with patch.object(registry.running, "write_procs", side_effect=OSError), self.assertRaises(OSError):
@@ -1064,7 +1129,7 @@ class StateCommands(unittest.TestCase):
 		from smk.base.errors import KitError
 		args = ("owner", "conflict", "worker", "docs/agent-status/conflict.md")
 		with patch.object(registry.processes, "proc_start_time", return_value="parent"), \
-		     patch.object(CLI.PC, "process_row", return_value=dict(pid=89, start="birth")), patch.object(CLI.PC, "pid_alive", return_value=True):
+		     patch.object(CLI.PC, "process_row", return_value=dict(pid=89, ppid=1, cmd="worker", start="birth")), patch.object(CLI.PC, "pid_alive", return_value=True):
 			with self.assertRaises(KitError):
 				registry.agent_add(*args, me=50, tasks=[5], run_id="old", worker_pid=89, worker_start="wrong")
 			with patch.object(registry.running, "write_procs", side_effect=OSError), self.assertRaises(OSError):

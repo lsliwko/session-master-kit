@@ -367,18 +367,18 @@ class Helpers(unittest.TestCase):
 		self.assertTrue(H.try_lock(state, 60.0))
 
 	def test_d28_model_with_a_tag_and_the_configured_store(self):
-		"""`qwen3:8b` is one model name; the command line writes to the configured `model_quality.file`."""
+		"""`qwen3:8b` is one model name. Assessments use the configured project ledger."""
 		mq = load("model_quality_t256", tkit.kit_path("model_quality", folder=KIT))
 		self.assertEqual(mq.normalize_models("qwen3:8b, ollama:qwen3:8b, claude:opus"),
 		                 [{"provider": "", "model": "qwen3:8b", "role": ""}, {"provider": "ollama", "model": "qwen3:8b", "role": ""},
 		                  {"provider": "claude", "model": "opus", "role": ""}])
 		proj = fresh("mq-proj")
-		write(os.path.join(proj, "session-master-kit", "session-master-config.json"), json.dumps({"model_quality": {"file": "custom-quality.jsonl"}}))
+		write(os.path.join(proj, "session-master-kit", "session-master-config.json"), json.dumps({"tooling": {"ledger_file": "custom-ledger.jsonl"}}))
 		env = env_for(proj, fresh("mq-state"), fresh("mq-rag"))
 		r = subprocess.run([sys.executable, "-I", tkit.kit_path("model_quality", folder=KIT), "record", "7", "--models", "claude:opus", "--quality", "4"],
 		                   cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
 		self.assertEqual(r.returncode, 0, r.stderr)
-		self.assertTrue(os.path.exists(os.path.join(proj, "custom-quality.jsonl")), os.listdir(proj))
+		self.assertTrue(os.path.exists(os.path.join(proj, "custom-ledger.jsonl")), os.listdir(proj))
 
 	def test_d39_vanished_rollout_file(self):
 		"""A dangling rollout file does not break the Codex probe (the sort by modification time skips it)."""

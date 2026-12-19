@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, token panels: usage windows (24h/7d), tokens and USD by task group, tokens by agent, the hourly
-chart buckets and the activity ranges of a fixture project with known ledger events, session-stats rows and token-ledger rows.
+chart buckets and the activity ranges of a fixture project with known ledger events, session-stats rows and run measurements.
 Asserted: exact values, and the invariants between the panels (groups, agents and windows add up to the same totals).
 T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
 Usage: python3 test-kit-dash-data-tokens.py KIT_PROJECT_ROOT"""
@@ -10,11 +10,12 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import dashfix as F  # noqa: E402
 
 XFAIL = {}	# T145 #4, #6, #7 are fixed: their tests are regular checks now
 STATS = os.path.join(F.STATE, "session-stats.jsonl")
-TLEDGER = os.path.join(F.STATE, "token-ledger.jsonl")
+TLEDGER = F.ENV["MASTER_LEDGER_FILE"]
 
 
 def _groups(s):
@@ -115,13 +116,14 @@ def test_t145_4_agent_rows_add_up_to_the_window():
 
 
 def test_t145_6_alias_models_and_unknown_kind():
-	"""T145 #6 (fixed): token-ledger rows of a job without transcript row, under the aliases `opus` and `claude-opus-5-5` and kind `?`,
+	"""T145 #6 (fixed): run measurements of a job without transcript row, under the aliases `opus` and `claude-opus-5-5` and kind `?`,
 	make ONE row named by the job (no `?` row) with the full model id and all tokens: 700 + 900 in 2 runs."""
 	now = time.strftime("%Y-%m-%d %H:%M:%S")
 	earlier = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 120))
 	led = [{"time": earlier, "agent": "t88-other-job", "tokens": 700, "model": "opus", "kind": "?", "seconds": 10},
 	       {"time": now, "agent": "t88-other-job", "tokens": 900, "model": "claude-opus-5-5", "kind": "?", "seconds": 10}]
-	with F.changed_files({TLEDGER: F.jsonl_text(led)}):
+	with F.changed_files({TLEDGER: open(TLEDGER, encoding="utf-8").read()}):
+		lf.add_runs(TLEDGER, led)
 		rows = F.fresh_snapshot()["tokens_by_agent"]
 	assert not [r for r in rows if r["agent"] == "?"], rows
 	job = [r for r in rows if "t88-other-job" in r["agent"]]

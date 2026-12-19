@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Concurrent file appenders. The mixed command workload runs in live-concurrent-writers."""
 import atexit
-import collections, glob, json, os, shutil, subprocess, sys, tempfile, unittest
+import collections, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -35,13 +35,17 @@ class Concurrency(unittest.TestCase):
 	def test_model_quality_appends(self):
 		"""Parallel `record_task_outcome` writers lose no line and never interleave inside a line."""
 		proj = os.path.join(TMP, "mq")
+		ledger = os.path.join(proj, "ledger.jsonl")
+		env = dict(os.environ, MASTER_LEDGER_FILE=ledger)
 		code = ("import sys,importlib.util,json\nsp=importlib.util.spec_from_file_location('mq',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
 		        "for i in range(40):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
-		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, tkit.kit_path("model_quality", folder=KIT), proj, str(w)], stderr=subprocess.PIPE) for w in range(WORKERS)]
+		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, tkit.kit_path("model_quality", folder=KIT), proj, str(w)], env=env, stderr=subprocess.PIPE) for w in range(WORKERS)]
 		for p in ps:
 			p.communicate(timeout=300)
 			self.assertEqual(p.returncode, 0)
-		rows = [json.loads(l) for l in lines(glob.glob(os.path.join(proj, "**", "*.jsonl"), recursive=True)[0])]
+		revisions = [json.loads(line) for line in lines(ledger)]
+		self.assertEqual([r["n"] for r in revisions], list(range(1, WORKERS * 40 + 1)))
+		rows = [next(iter(r["put"].values())) for r in revisions]
 		self.assertEqual(len(rows), WORKERS * 40)
 		self.assertEqual(len({(r["title"], r["task_id"]) for r in rows}), WORKERS * 40)
 

@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -74,16 +75,17 @@ def status(n):
 
 def events():
 	"""Return the ledger events."""
-	return [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+	return lf.facts(LEDGER)
 
 
 tp = tkit.load_path("task_progress_block_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
 os.environ.update(MASTER_TASKS_FILE=TF, MASTER_LEDGER_FILE=LEDGER)
+master = tkit.load("master")
 
 
 def offered(rows=()):
 	"""Return the task numbers the task loop offers from the current tasks view."""
-	return tp._loop_tasks(tp._load_ledger_titles(P), list(rows), 0)["pending"]
+	return tp._loop_tasks(tp._load_ledger_titles(P, master), list(rows), 0)["pending"]
 
 
 def release_posts(n):

@@ -25,8 +25,8 @@ open = PC.text_open  # text files are UTF-8 on every OS
 def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None, skip_recorded=False, run_id=None):
 	"""Append "tokens" events for TASKS (tokens and seconds split evenly), regenerate the tasks view, fire t_tokens per task. tokens
 	or seconds may be None (not known). strict (t-tokens): refusals raise KitError; not strict (agent-done): a warning line and nothing written.
-	10.8.1: a negative TOKENS is a correction record (needs NOTE; event field "correction"). skip_recorded (agent-done): when any of
-	TASKS already holds a tokens record of the same run (or a legacy record of the same agent), nothing is added again."""
+	10.8.1: a negative TOKENS is a correction record (needs NOTE; event field "correction"). skip_recorded (agent-done): skip tokens
+	already charged to the same run or a legacy record of the same agent. A matching run can still supply missing time."""
 	def refuse(text):
 		"""Raise KitError with TEXT in strict mode, otherwise print it as a warning."""
 		if strict:
@@ -52,7 +52,14 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 		if dup:
 			print("NOTE: %s already hold a tokens record of agent %s (t-tokens/agent-done): %d tokens not added again; correct a wrong "
 			      "record with `master.py t-tokens N -- -TOKENS --note REASON`" % (",".join("T%d" % n for n in dup), agent, tokens))
-			return None
+			if not run_id or seconds is None or correction:
+				return None
+			# A legacy name match alone cannot identify which run lacks a duration.
+			prior = [e for e in evs if e.get("kind") == "t" and e.get("event") == "tokens"
+			         and e.get("run_id") == run_id and not e.get("correction")]
+			if not prior or any(e.get("seconds") is not None for e in prior):
+				return None
+			tokens = None
 	known = {int(e["id"]) for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
 	bad = [n for n in tasks if n not in known]
 	if bad:
@@ -84,6 +91,12 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 		new.append(ev)
 	if append.ledger_append(new) is False:
 		return None
+	return tokens_saved(new, evs, agent, model, model_id, agent_kind, note, run_id)
+
+
+def tokens_saved(new, evs, agent, model, model_id, agent_kind, note, run_id):
+	"""Refresh task totals and notify plugins after the charge has been committed."""
+	k = len(new)
 	views.write_view("t")
 	summ = token_sums.task_token_summary(store.ledger_events(False))
 	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
@@ -121,9 +134,9 @@ def item_event(kind, n, event, fields, must_exist=True, require_question=None):
 	if must_exist and not any(e.get("kind") == kind and e.get("event") in (("add", "ask") if kind == "q" else ("add",)) and str(e.get("id")) == str(n) for e in evs):
 		raise KitError(f"no such {'task' if kind == 't' else 'question'}: {kind.upper()}{n} (see {kind}-list --all)")
 	ev = {"kind": kind, "id": n, "event": event, "date": timefmt.format_local(fmt="%Y-%m-%d")}
-	ev.update({k: v for k, v in fields.items() if k == "on" or (v is not None and v != "" and v != [])})
-	append.ledger_append([ev], require_question=require_question)
-	chat._item_event_saved(ev)
+	ev.update({k: v for k, v in fields.items() if k in ("on", "pref_provider", "pref_model") or (v is not None and v != "" and v != [])})
+	if append.ledger_append([ev], require_question=require_question) is not False:
+		chat._item_event_saved(ev)
 	return ev
 
 
@@ -158,12 +171,9 @@ def _only_provider_arg(value):
 
 
 def _task_override_provider(n):
-	"""Provider of the preferred provider/model override of task N (task-overrides.json in the state folder), or ""."""
-	try:
-		with open(os.path.join(host.up("STATE"), "task-overrides.json"), encoding="utf-8") as f:
-			return str((json.load(f).get(str(n)) or {}).get("provider") or "").strip().lower()
-	except (OSError, ValueError, AttributeError):
-		return ""
+	"""The task's preferred provider, independent of any provider restriction."""
+	from smk.ledger import progress
+	return progress.settings(n).get("pref_provider") or ""
 
 
 def only_provider_conflict(only, override):
@@ -194,7 +204,8 @@ def task_provider_check(n, provider, only=None):
 # command -> (kind, event, positional choices or None, {flag: parser}, required flags, usage tail)
 LEDGER_FIELD_CMDS = {
 	"t-set": ("t", "set", None, {"category": lambda v: format.check_choice(v, format.T_CATEGORIES, "--category"), "project": chat._project_arg,
-	          "title": str, "text": str, "only-provider": _only_provider_arg, "after": str}, (),
+	          "title": str, "text": str, "only-provider": _only_provider_arg, "after": str,
+	          "importance": str, "est": str, "pref-provider": str, "pref-model": str}, (),
 	          "[--category C] [--project NAME] [--title TITLE] [--text TASK] [--only-provider PROVIDER|none] [--after DEPENDENCIES|none]"),
 	"t-redo": ("t", "rework", None, {"reason": lambda v: format.check_choice(v, token_sums.REWORK_REASONS, "--reason"), "note": str}, ("reason",),
 	           "--reason markup|taste|bug|misread|other [--note TEXT]"),
@@ -242,9 +253,22 @@ def ledger_field_cmd(cmd, args):
 		raise KitError(usage + "\n  missing or wrong: " + (", ".join("--" + m for m in miss) or "at least one flag"), code=2)
 	if event == "wait" and "reason" not in fields:
 		fields["reason"] = "other"
+	if cmd == "t-set":
+		from smk.ledger import progress
+		fields.update(progress.preferences(fields.pop("pref-provider", None), fields.pop("pref-model", None)))
+		if "importance" in fields:
+			progress.priority(fields["importance"])
+		if "est" in fields:
+			plugin = host.progress_plugin()
+			if not callable(getattr(plugin, "ledger_changes", None)):
+				raise KitError("Estimate requires ledger progress support")
+			try:
+				fields["_progress"] = dict(est_seconds=plugin.parse_duration(fields.pop("est")))
+			except ValueError as exc:
+				raise KitError(str(exc)) from exc
 	if "only-provider" in fields:
 		fields["only_provider"] = fields.pop("only-provider")
-		conflict = only_provider_conflict(fields["only_provider"], _task_override_provider(n))
+		conflict = only_provider_conflict(fields["only_provider"], fields["pref_provider"] if "pref_provider" in fields else _task_override_provider(n))
 		if conflict:
 			raise KitError(conflict)
 	if "after" in fields:
@@ -272,8 +296,19 @@ def project_cmd(cmd, args):
 		name = chat._project_arg(args[1])
 	else:
 		raise KitError(usage)
-	for n in ids:
-		item_event(kind, n, "set", {"project": name})
+	ids = list(dict.fromkeys(ids))
+	if ids:
+		if not places.ledger_mode():
+			raise KitError("Project assignment needs the ledger: run master.py ledger-import first")
+		known = {ev["id"] for ev in store.ledger_events(False) if ev["kind"] == kind and ev["event"] in ("add", "ask")}
+		for n in ids:
+			if n not in known:
+				raise KitError(f"No such item: {kind.upper()}{n}")
+		date = timefmt.format_local(fmt="%Y-%m-%d")
+		events = [dict(kind=kind, id=n, event="set", date=date, project=name) for n in ids]
+		append.ledger_append(events)
+		for ev in events:
+			chat._item_event_saved(ev)
 	print(f"{len(ids)} {'task' if kind == 't' else 'question'}(s) labelled {name}" + (": " + ", ".join(f"{kind.upper()}{n}" for n in ids) if ids else ""))
 	return ids
 

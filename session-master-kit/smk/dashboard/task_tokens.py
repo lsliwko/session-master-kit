@@ -1,6 +1,6 @@
 """Token usage and progress per task for the task rows."""
 import os
-import sqlite3
+from collections import deque
 import time
 
 from smk.base import timefmt
@@ -12,49 +12,25 @@ FINISHED_PROCS_MAX = 50	# finished process/agent rows shown in the Processes pan
 
 
 def _load_task_progress_db(agents=None):
-	"""Read current rows and their history from one read-only SQLite snapshot."""
+	"""Read progress and at most 20 recent updates per task through the same revision."""
+	progress = shared.ledger.progress
+	if shared.TP is None:
+		return {}, {}
 	now = time.time()
-	progress_by_id = {}
-	history_by_id = {}
-	db_path = os.path.join(shared.M.STATE, "plugins", "task_progress", "task_progress.db")
-	if shared.TP is not None and os.path.exists(db_path):
-		conn = None
-		try:
-			conn = sqlite3.connect(shared.P.sqlite_ro_uri(db_path), uri=True, timeout=2.0)
-			conn.execute("BEGIN")
-			cur = conn.execute("SELECT * FROM task_progress")
-			cols = [d[0] for d in cur.description]
-			rows = [dict(zip(cols, row)) for row in cur.fetchall()]
-			if callable(getattr(shared.TP, "current_progress", None)):
-				rows = shared.TP.current_progress(rows, shared.M, agents)
-			for d in rows:
-				progress_by_id[int(d["task_id"])] = shared.TP.compute_view(d, now=now)
-			hcur = conn.execute(
-				"SELECT task_id, ts, actor, state, progress_pct, est_seconds, remaining_seconds, note "
-				"FROM task_progress_history h WHERE id IN "	# the newest 20 rows of EACH task, not 200 rows over all tasks
-					"(SELECT id FROM task_progress_history WHERE task_id = h.task_id ORDER BY id DESC LIMIT 20) ORDER BY id DESC"
-			)
-			for tid_h, ts, actor, st, pct, est_s, rem_s, note in hcur.fetchall():
-				lst = history_by_id.setdefault(int(tid_h), [])
-				if len(lst) < 20:
-					lst.append({
-						"time": timefmt.format_local(ts, "%Y-%m-%d %H:%M"),
-						"actor": actor or "",
-						"state": st or "",
-						"progress_pct": pct,
-						"est_seconds": est_s,
-						"remaining_seconds": rem_s,
-						"note": note or "",
-					})
-		except Exception:
-			pass
-		finally:
-			if conn is not None:
-				try:
-					conn.close()
-				except Exception:
-					pass
-	return progress_by_id, history_by_id
+	state = progress.load()
+	rows = progress.rows(state)
+	if callable(getattr(shared.TP, "current_progress", None)):
+		rows = shared.TP.current_progress(rows, shared.M, agents)
+	views = {r["task_id"]: shared.TP.compute_view(r, now=now) for r in rows}
+	history = {}
+	for r in progress.history(through=state.n):
+		history.setdefault(r["task_id"], deque(maxlen=20)).appendleft({
+			"time": timefmt.format_local(r["updated_at"], "%Y-%m-%d %H:%M"),
+			"actor": r.get("updated_by") or "", "state": r.get("state") or "",
+			"progress_pct": r.get("progress_pct"), "est_seconds": r.get("est_seconds"),
+			"remaining_seconds": r.get("remaining_seconds"), "note": r.get("note") or "",
+		})
+	return views, {n: list(entries) for n, entries in history.items()}
 
 
 def _infer_provider_from_model(model_name):

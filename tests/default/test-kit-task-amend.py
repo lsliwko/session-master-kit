@@ -6,11 +6,11 @@ import atexit
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -55,7 +55,9 @@ def view():
 	return open(TF, encoding="utf-8").read()
 
 
-# tasks file without a ledger
+# Produce a Markdown fixture with real commands before importing it into a fresh ledger.
+ENV["MASTER_LEDGER_FILE"] = os.path.join(T, "source.jsonl")
+run("ledger-import")
 run("t-add", "--title", "Legacy login page", "Build the login page")
 rc, out = run("t-amend", "1", "Add a reset link")
 ok(rc == 0 and "- Task: Build the login page\n" in view() and "Add a reset link" in view(), "legacy tasks file: amended, original kept: " + out)
@@ -68,6 +70,7 @@ with open(TF, encoding="utf-8") as f:
 head, sep, tail = text.partition("### T2 ")
 with open(TF, "w", encoding="utf-8", newline="") as f:
 	f.write(head + sep + tail.replace("- Status: open", "- Status: PAUSED: later", 1))
+ENV["MASTER_LEDGER_FILE"] = LEDGER
 run("ledger-import")
 rc, out = run("t-amend", "2", "imported paused")
 ok(rc == 0, "an imported paused task that never started can be amended: " + out)
@@ -85,7 +88,7 @@ show = run("t-show", "3")[1]
 ok("- Task: Add CSV export to the report view" in show and "Use semicolons\n  and a header" in show and "Second addition" in show,
    "t-show: original text and both additions: " + show)
 ok("+2 extra instructions" in run("t-list")[1], "t-list marks the amended task")
-ok(any(e.get("event") == "amend" for e in map(json.loads, open(LEDGER, encoding="utf-8"))) and " amend " in run("t-history", "3")[1],
+ok(any(e.get("event") == "amend" for e in lf.facts(LEDGER)) and " amend " in run("t-history", "3")[1],
    "the history records the amend event")
 probe = ("import importlib.util, json, sys\n"
          "def load(n, p):\n"
@@ -126,26 +129,20 @@ ok("similar task not started" in run("t-add", "--title", "changelog", "two")[1],
 
 # an agent that is only in the archived registry
 run("t-add", "--title", "Archived agent job", "x")
-last = max(int(e["id"]) for e in map(json.loads, open(LEDGER, encoding="utf-8")) if e.get("kind") == "t")
+last = max(int(e["id"]) for e in lf.facts(LEDGER) if e.get("kind") == "t")
 os.makedirs(os.path.join(STATE, "archive"), exist_ok=True)
 with open(os.path.join(STATE, "archive", "procs-202601.jsonl"), "w", encoding="utf-8") as f:
 	f.write(json.dumps({"kind": "agent", "agent": "old", "tasks": [last]}) + "\n")
 rc, out = run("t-amend", str(last), "x")
 ok(rc != 0 and "already started" in out, "a task of an archived agent is refused: " + out)
 
-# started only according to the progress database
+# Started only according to the progress record
 run("t-add", "--title", "Progress job", "x")
-os.makedirs(os.path.join(STATE, "plugins", "task_progress"), exist_ok=True)
-db = sqlite3.connect(os.path.join(STATE, "plugins", "task_progress", "task_progress.db"))
-db.execute("CREATE TABLE task_progress (task_id INTEGER, state TEXT, progress_pct INTEGER, accumulated_seconds REAL)")
-db.execute("CREATE TABLE task_progress_history (task_id INTEGER, state TEXT, progress_pct INTEGER)")
-db.execute("INSERT INTO task_progress VALUES (?, 'in_progress', 10, 5)", (last + 1,))
-db.commit()
-db.close()
+lf.put(LEDGER, {f"T{last + 1}/progress": dict(state="in_progress", progress_pct=10, accumulated_seconds=5)})
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
 shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins"))
 rc, out = run("t-amend", str(last + 1), "x")
-ok(rc != 0 and "already started" in out, "a task with progress in the database is refused: " + out)
+ok(rc != 0 and "already started" in out, "a task with stored progress is refused: " + out)
 
 # master lock: another live session is master
 other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -158,7 +155,6 @@ try:
 finally:
 	other.kill()
 	other.wait()
-os.remove(os.path.join(STATE, "plugins", "task_progress", "task_progress.db"))
 
 run("t-done", "3", "shipped")
 rc, out = run("t-amend", "3", "x")

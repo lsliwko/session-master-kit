@@ -39,7 +39,7 @@ class InstallOutput(unittest.TestCase):
 		return out.getvalue()
 
 	def test_upgrade(self):
-		"""List each retired path in both passes and keep the old files for rollback."""
+		"""List each retired path in both passes and discard temporary recovery files."""
 		from smk.install import retired
 		current = installer._kit_version(master.KIT_DIR)
 		previous = "%d.0.0" % (installer._version_tuple(current)[0] - 1)
@@ -50,6 +50,8 @@ class InstallOutput(unittest.TestCase):
 		hashes = {rel: (installer._sha256(tkit.write(self.dest / rel, rel)),) for rel in paths}
 		tkit.write(self.dest / "edited.py", "local")
 		hashes["edited.py"] = hashes["first.py"]
+		legacy = Path(installer._previous_dir(str(self.root), str(self.dest), legacy=True))
+		backup = tkit.write(legacy / "manifest.json", "saved")
 		with mock.patch.dict(retired.RETIRED, hashes, clear=True):
 			preview = self.install()
 			self.assertFalse(guide.exists())
@@ -70,7 +72,8 @@ class InstallOutput(unittest.TestCase):
 		store = Path(installer._previous_dir(str(self.root), str(self.dest)))
 		for rel in paths:
 			self.assertFalse((self.dest / rel).exists())
-			self.assertEqual(tkit.read(store / "files" / rel), rel)
+		self.assertFalse(store.exists())
+		self.assertEqual(tkit.read(backup), "saved")
 		self.assertTrue(guide.is_file())
 		self.assertNotIn(guide.name, installer.kit_payload(str(self.dest)))
 		self.assertNotIn("Upgrade notes", self.install(dry=False, prune=True))

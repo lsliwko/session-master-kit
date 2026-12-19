@@ -7,6 +7,7 @@ import time
 from types import SimpleNamespace
 
 from smk.base import timefmt
+from smk.base import task_waits
 from smk.dashboard import metrics_output
 from smk.dashboard import metrics_usage_rows
 from smk.dashboard import provider_limits
@@ -111,9 +112,21 @@ def _collect_live():
 			key = entry.get("project_id", "home"), task
 			by_task.setdefault(key, []).append(dict(agent=name, run_id=entry.get("run_id"), state=entry["execution"],
 			                                        wait=entry.get("wait")))
+	try:
+		inbox_posts, inbox_cur = shared.M.read_inbox(wait=0) if hasattr(shared.M, "read_inbox") else ([], 0)
+	except shared.PC.state_files().LockTimeout:
+		inbox_posts, inbox_cur = [], None	# A busy inbox must not hold up the other live panels.
+	start_waits = {}
+	loop = _task_loop_status(lock, master_state, (inbox_posts, inbox_cur), start_waits=start_waits)
 	for task in tasks_detail:
 		task["live_workers"] = by_task.get((task.get("project_id", "home"), task["id"]), [])
-	inbox_posts, inbox_cur = shared.M.read_inbox() if hasattr(shared.M, "read_inbox") else ([], 0)
+		# A deferred start is advisory. Keep the task's state, actions and progress clock.
+		if task["state"] == "idle" and not task["live_workers"] and task["id"] in start_waits:
+			task["blockers"].append(start_waits[task["id"]])
+			task["ready"] = False
+		for worker in task["live_workers"]:
+			if worker["wait"]:
+				task["blockers"].append(task_waits.worker(worker["agent"], worker["wait"]))
 	verification = shared.PC.state_files().read_json(os.path.join(shared.M.STATE, "plugins", "task_progress", "reconcile.json"),
 	                                                default={}, kind=dict)
 	if not lock.get("fence_token") or verification.get("fence") != lock.get("fence_token"):
@@ -137,7 +150,7 @@ def _collect_live():
 			"alive": master_state == "alive",
 			"state": master_state,
 			"since": lock.get("since") or "",
-			"inbox_unread": sum(not p.get("handled") for p in inbox_posts[int(inbox_cur or 0):]),
+			"inbox_unread": None if inbox_cur is None else sum(not p.get("handled") for p in inbox_posts[inbox_cur:]),
 		},
 		"procs": procs,
 		"worker_capacity": capacity,
@@ -149,7 +162,7 @@ def _collect_live():
 		"questions_detail": questions_detail,
 		"other_questions": other_questions,
 		"file_locks": _live_file_locks(),
-		"task_loop": _task_loop_status(lock, master_state),
+		"task_loop": loop,
 		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
 	}
 
@@ -163,8 +176,10 @@ def _live_file_locks():
 	return {k: v for k, v in locks.items() if v.get("pid") not in dead}
 
 
-def _task_loop_status(lock, master_state):
+def _task_loop_status(lock, master_state, inbox=None, start_waits=None):
 	"""Show the configured project cap and current start or wait hints without running the watchdog."""
+	if start_waits is not None:
+		start_waits.clear()
 	if ("task-loop" not in getattr(shared.TP, "_smk_progress_commands", ("task-loop",))
 	        or not all(hasattr(shared.TP, attr) for attr in ("WAITING_PREFIX", "_loop_settings", "_loop_snapshot", "_short_error"))):
 		if any(r.get("name") == "task_progress" and r.get("state") == "disabled" for r in getattr(shared.M, "load_plugins", list)()):
@@ -174,20 +189,33 @@ def _task_loop_status(lock, master_state):
 	status = {"max_parallel": limit, "label": str(limit) if limit else "no limit", "reason": None, "hints": []}
 	if hasattr(shared.TP, "_reload_config"):
 		shared.TP._reload_config(shared.M)
+	if callable(getattr(shared.TP, "loop_observed", None)):	# older plugins: no observation, nothing claimed
+		try:
+			observed = shared.TP.loop_observed(shared.M.STATE, shared.M)
+			age = observed["beat_age"]
+			observed["beat_text"] = None if age is None else shared.PC.format_seconds(age)
+			status["observed"] = observed
+		except Exception:
+			status["observed"] = {"state": "unknown", "beat_age": None, "late": False}	# fixed: the exception detail is not exposed
 	if isinstance(shared.M.CONFIG.get("task_loop"), dict) and "recurring" in shared.M.CONFIG["task_loop"]:	# only when configured
 		try:
 			status["recurring"] = [dict(r, next_text=("now" if r["next"] is not None and r["next"] <= time.time() else
 			                       timefmt.format_local(r["next"], "%Y-%m-%d %H:%M") if r["next"] else ""),
 			                       last_attempt_text=timefmt.format_local(r["last_attempt"], "%Y-%m-%d %H:%M") if r["last_attempt"] is not None else "",
 			                       next_retry_text=("now" if r["next_retry"] <= time.time() else timefmt.format_local(r["next_retry"], "%Y-%m-%d %H:%M")) if r["next_retry"] is not None else "")
-			                       for r in shared.submod("recurring_nudges").describe()]
+			                       for r in shared.submod("recurring_nudges").describe(inbox=inbox)]
 		except Exception:
 			status["recurring_error"] = "Recurring status unavailable"	# fixed text: the exception detail is not exposed
 	if master_state == "alive" and lock.get("provider"):
 		api = SimpleNamespace(project_dir=shared.M.REPO, state_dir=shared.M.STATE,
 		                      state_path=lambda name: os.path.join(shared.M.STATE, "plugins", "task_progress", name))
 		try:
-			reason, lines = shared.TP._loop_snapshot(api, shared.M, lock, watchdog=False)
+			# Older project plugins expose only the grouped hints.
+			if start_waits is not None and callable(getattr(shared.TP, "loop_status_snapshot", None)):
+				reason, lines, blockers = shared.TP.loop_status_snapshot(api, shared.M, lock)
+				start_waits.update(blockers)
+			else:
+				reason, lines = shared.TP._loop_snapshot(api, shared.M, lock, watchdog=False)
 			status["warnings"] = [line for line in lines if line.startswith(getattr(shared.TP, "WARNING_PREFIX", "task loop warning: "))]
 			status.update(reason=reason, hints=[line for line in lines if line.startswith(shared.TP.WAITING_PREFIX)
 			                                    or line.startswith("task loop: ") and " now IN PARALLEL " in line])

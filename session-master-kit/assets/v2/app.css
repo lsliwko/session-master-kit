@@ -87,6 +87,8 @@
 .task-progress > span { min-width: 0; }
 .task-line .task-note { flex: 1 1 14rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-line .text-danger { order: 1; flex: 0 0 100%; }
+.task-wait { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; height: auto; }
+.badge.task-wait { display: inline-block; white-space: normal; line-height: 1.3; }
 @media (max-width: 576px) {
   .needs-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .needs-strip strong { grid-column: 1 / -1; }

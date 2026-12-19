@@ -138,6 +138,51 @@ async function checkView() {
     await view.restoreViewFilters();
     return view.opt('tasks', 'project') === 'fixture label';
   })()`));
+  const refresh = await js(`(async () => {
+    const results = {}, nativeTimer = window.setTimeout, nativeFetch = window.fetch;
+    let mode, expire;
+    view.meta.projects = {home: 'Home'};
+    view.layout.opts.tasks = {project: 'home'};
+    view.modal = {kind: 'addQuestion', answer: 'typed draft'};
+    view.$nextTick = () => {};
+    view.layout.refresh = 0;
+    // Fire only the selected read's timer, before headers or while consuming its body.
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms === 30000 || ms === 90000) { expire = fn; return 0; }
+      return nativeTimer(fn, ms, ...args);
+    };
+    window.fetch = async (url, {signal}) => {
+      const ids = new URL(url, location.href).searchParams.get('ids').split(',');
+      const abort = expire;
+      if (ids.includes('tasks')) {
+        if (mode === 'network') throw new TypeError('disconnected');
+        if (mode === 'headers') { abort(); signal.throwIfAborted(); }
+        if (mode === 'server') return new Response(JSON.stringify({error:{message:'server busy'}}), {status:503});
+      }
+      if (mode === 'body' && ids.includes('providers')) return {json() { abort(); signal.throwIfAborted(); }};
+      const panels = Object.fromEntries(ids.map(id => [id, {version: mode, data: {open: [], recent_done: []}}]));
+      return new Response(JSON.stringify({ok:true, data:{generated_at:mode, panels}}));
+    };
+    try {
+      mode = 'first';
+      await view.refresh();
+      const cached = view.d('tasks');
+      for (mode of ['headers', 'body', 'network', 'server', 'recovered']) {
+        await view.refresh();
+        if (mode === 'headers' || mode === 'body') {
+          results[mode] = view.online && view.timedOut && view.error.includes('timed out') && view.generatedAt === 'first';
+          if (mode === 'headers') results.cache = !!cached && view.d('tasks') === cached && !view.tasksRefreshing;
+        } else if (mode === 'network') results.offline = !view.online && !view.timedOut;
+        else if (mode === 'server') results.server = view.online && !view.timedOut && view.error === 'server busy';
+        else results.recovered = view.online && !view.timedOut && !view.error && view.generatedAt === mode;
+      }
+      results.draft = view.modal.answer === 'typed draft' && view.opt('tasks', 'project') === 'home';
+      return results;
+    } finally { window.fetch = nativeFetch; window.setTimeout = nativeTimer; }
+  })()`);
+  for (const key of ['headers', 'body', 'cache', 'offline', 'server', 'recovered', 'draft'])
+    check('view refresh ' + key, refresh[key] === true, JSON.stringify(refresh));
+  await loadView();
   const versions = await js(`(async () => {
     const results = {};
     const original = view.meta;
@@ -332,6 +377,7 @@ async function checkPanels() {
       const clipped = await js(`(${selectorLayout})()`);
       check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
       await checkPanelControls(L, theme);
+      if (theme === 'light') await checkQuestionSearch(L);
       await checkDecisionExport(L, theme);
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
@@ -934,6 +980,86 @@ async function checkCompactions(size, theme) {
     `closed ${closed} focus on ${closed ? await js(`document.activeElement.outerHTML.slice(0, 80)`) : ''}`);
 }
 
+async function checkQuestionSearch(size) {
+  const name = size + ': question search';
+  const panel = 'document.querySelector(\'[data-panel="questions"]\')';
+  const searchButton = `[...(${panel}).querySelectorAll('button')].find(b => b.textContent.trim() === 'Search')`;
+  const toggle = `[...(${panel}).querySelectorAll('label')].find(l => l.textContent.includes('Show last search results')).querySelector('input')`;
+  const titleRows = root => `[...(${root}).querySelectorAll('.list-group-item a.fw-bold')].map(a => a.textContent.trim())`;
+  const dialog = "document.querySelector('#dlg.show')";
+  const normal = await js(titleRows(panel));
+  await js(`${searchButton}.click()`);
+  const opened = await waitFor(`!!${dialog}?.querySelector('#question-search-query')`, 4000);
+  check(name + ' opens the search dialog', opened);
+  if (!opened) return;
+  const fits = await js(`(() => {
+    const body = ${dialog}.querySelector('.modal-body');
+    const bounds = body.getBoundingClientRect();
+    return body.scrollWidth <= body.clientWidth + 1 && [...body.querySelectorAll('textarea, button')].every(el => {
+      const r = el.getBoundingClientRect();
+      return r.left >= bounds.left && r.right <= bounds.right + 1 && r.width > 0;
+    });
+  })()`);
+  check(name + ' dialog layout fits', fits);
+  const query = 'Ship yes';
+  await js(`(() => {
+    const field = document.getElementById('question-search-query');
+    field.value = ${JSON.stringify(query)};
+    field.dispatchEvent(new Event('input', {bubbles:true}));
+  })()`);
+  await waitFor(`!document.getElementById('question-search-query').form.querySelector('button').disabled`, 2000);
+  await js(`document.getElementById('question-search-query').form.querySelector('button').click()`);
+  const ready = await waitFor(`${titleRows(dialog + ".querySelector('.modal-body')")}.some(t => t.startsWith('Q3 '))`, 6000);
+  const ranked = ready ? await js(titleRows(dialog)) : [];
+  check(name + ' ranks matches and includes closed questions', ready && ranked[0]?.startsWith('Q1 ') && ranked.some(t => t.startsWith('Q3 ')),
+    ready ? JSON.stringify(ranked) : await js(`JSON.stringify(Alpine.$data(document.body).modal)`));
+  await js(`${dialog}.querySelector('.btn-close').click()`);
+  await waitFor(`!${dialog}`, 4000);
+  const inPanel = await waitFor(`${toggle}.checked && JSON.stringify(${titleRows(panel)}) === ${JSON.stringify(JSON.stringify(ranked))}`, 4000);
+  check(name + ' displays the same ranked list in the panel', inPanel);
+  await js(`${toggle}.click()`);
+  const restored = await waitFor(`JSON.stringify(${titleRows(panel)}) === ${JSON.stringify(JSON.stringify(normal))}`, 4000);
+  check(name + ' restores the normal list with its original priority', restored);
+  await js(`${toggle}.click()`);
+  const cached = await waitFor(`JSON.stringify(${titleRows(panel)}) === ${JSON.stringify(JSON.stringify(ranked))}`, 4000);
+  check(name + ' toggles back to the last ranked results', cached);
+  const unchanged = await js(`(async () => {
+    const view = Alpine.$data(document.body), original = window.fetch;
+    let searches = 0;
+    window.fetch = (path, init) => {
+      if (String(path).includes('/questions/search?')) searches++;
+      return original(path, init);
+    };
+    try {
+      await view.refresh();
+      return searches === 0 && view.inQuestionSearch() && JSON.stringify(${titleRows(panel)}) === ${JSON.stringify(JSON.stringify(ranked))};
+    } finally { window.fetch = original; }
+  })()`);
+  check(name + ' refresh keeps results without another search', unchanged);
+  const selector = `(${panel}).querySelector('.project-select')`;
+  const scoped = await js(`(() => {
+    const select = ${selector}, other = [...select.options].find(o => o.value && o.value !== select.value);
+    if (!other) return false;
+    select.value = other.value;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+    return true;
+  })()`);
+  const hidden = scoped && await waitFor(`${toggle}.disabled && !${toggle}.checked`, 4000);
+  check(name + ' previous results are restricted to the searched project scope', hidden);
+  await js(`(() => { const select = ${selector}; select.value = ''; select.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  await waitFor(`${toggle}.checked && JSON.stringify(${titleRows(panel)}) === ${JSON.stringify(JSON.stringify(ranked))}`, 4000);
+  if (cached && ranked.length) {
+    await js(`(${panel}).querySelector('.list-group-item a.fw-bold').click()`);
+    const detail = await waitFor(`Alpine.$data(document.body).modal.kind === 'question' && Alpine.$data(document.body).modal.question.id === 1`, 5000);
+    check(name + ' opens the matched conversation', detail);
+    if (detail) {
+      await js(`${dialog}.querySelector('.btn-close').click()`);
+      await waitFor(`!${dialog}`, 4000);
+    }
+  }
+  await js(`if (${toggle}.checked) ${toggle}.click()`);
+}
+
 async function checkReadReceipt(width, size, theme) {
   const name = `${size} ${theme}: read receipt`;
   const panel = 'document.querySelector(\'[data-panel="questions"]\')';
@@ -1367,15 +1493,15 @@ def _project_files(f):
 	ledger = f.ENV["MASTER_LEDGER_FILE"]
 	with open(ledger, encoding="utf-8") as stream:
 		events = [json.loads(line) for line in stream if line.strip()]
-	for event in events:
-		event["project_id"] = "other" if event.get("kind") in ("t", "q") and str(event.get("id")) == "2" else "home"
-		if event.get("kind") == "q" and str(event.get("id")) == "1" and event.get("event") == "add":
-			event["topic"] = "Delivery"
+	for revision in events:
+		for key, value in revision["put"].items():
+			if key.split("/")[0] in ("T2", "Q2"):
+				value["project_id"] = "other"
+			if key == "Q1":
+				value["topic"] = "Delivery"
 	procs_path = os.path.join(f.STATE, "procs.json")
 	with open(procs_path, encoding="utf-8") as stream:
 		procs = json.load(stream)
-	running = next(row for row in procs if row.get("agent") == "t9-running-job")
-	procs.append(dict(running, agent="other-running-job", tasks=[2], project_id="other"))
 	stats = f.stats_rows()
 	for row in stats:
 		row["project_id"] = "other" if row["session"] == "agent-aaa" else "home"
@@ -1397,9 +1523,6 @@ def _project_files(f):
 			            "compactMetadata": {"trigger": "auto" if i % 3 else "manual", "preTokens": 150000 + i * 100, "postTokens": 20000 + i * 50,
 			                                "durationMs": 3000 + i}}) + "\n" for i in range(60)) + json.dumps(
 			{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-14T10:00:00Z"}) + "\n",
-		os.path.join(f.STATE, "token-ledger.jsonl"): f.jsonl_text([
-			dict(project_id=p, provider="claude", agent=job, model=model, result="good", tokens=n)
-			for p, job, model, n in [("home", "t5-eps-job", "claude-sonnet-5-5", 5000), ("other", "t2-beta-job", "claude-opus-5-5", 1000)]]),
 		os.path.join(f.STATE, "guard-savings.jsonl"): f.jsonl_text([
 			dict(project_id=p, guard="tip", event_id=p, potential_tokens=n, potential_usd=n / 100000)
 			for p, n in zip(projects, (3000, 5000))]),
@@ -1436,8 +1559,12 @@ def _run_browser(view_only=False):
 		shutil.copyfile(os.path.join(f.STATE, "rag", "code.sqlite"), index)
 		D.stop_server()
 		try:
-			with f.changed_files(_project_files(f)), patch.dict(f.ENV, CLAUDE_TRANSCRIPTS_DIR=f.TMP):
+			with f.changed_files(_project_files(f)), patch.dict(f.ENV, CLAUDE_TRANSCRIPTS_DIR=f.TMP, SESSION_MASTER_SESSION_ID=MASTER_SESSION, SMK_ACTOR="master"):
 				try:
+					from ledger_fixture import add_runs
+					add_runs(f.ENV["MASTER_LEDGER_FILE"], [
+						dict(project_id=p, provider="claude", agent=job, model=model, result="good", tokens=n)
+						for p, job, model, n in [("home", "t5-eps-job", "claude-sonnet-5-5", 5000), ("other", "t2-beta-job", "claude-opus-5-5", 1000)]])
 					for width in (1280, 390):
 						for theme in ("light", "dark"):
 							topic = f"Plan {width} {theme}"
@@ -1449,6 +1576,14 @@ def _run_browser(view_only=False):
 							f.cli("q-reply", n, "The detailed format is ready to review.", check=True)
 					_picture_questions(f)
 					_bar_tasks(f)
+					# The simulated worker shares the master's PID. Add its second copy after the master writes progress.
+					procs_path = os.path.join(f.STATE, "procs.json")
+					with open(procs_path, encoding="utf-8") as stream:
+						procs = json.load(stream)
+					running = next(row for row in procs if row.get("agent") == "t9-running-job")
+					procs.append(dict(running, agent="other-running-job", tasks=[2], project_id="other"))
+					with open(procs_path, "w", encoding="utf-8") as stream:
+						json.dump(procs, stream)
 					rows, err = _browser(node, False)
 				finally:
 					D.stop_server()
@@ -1616,6 +1751,7 @@ CHECKS = [
 	("dashboard_browser_recurring", _group("recurring row")),
 	("dashboard_browser_task_bars", _group("task progress bar")),
 	("dashboard_browser_question_read", _group("read receipt")),
+	("dashboard_browser_question_search", _group("question search")),
 	("dashboard_browser_question_pictures", _group("question pictures")),
 	("dashboard_browser_refresh", _group("refresh")),
 	("dashboard_browser_view", _group("view", view_only=True)),

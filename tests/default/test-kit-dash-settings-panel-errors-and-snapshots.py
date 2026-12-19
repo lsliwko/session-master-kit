@@ -16,7 +16,9 @@ import tempfile
 import threading
 import time
 from contextlib import redirect_stdout
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -38,7 +40,6 @@ F.build()
 os.environ.update(F.ENV)
 sys.path.insert(0, F.KIT)
 PLUG = os.path.join(F.KIT, "plugins")
-TPPATH = os.path.join(PLUG, "task_progress.py")
 TMP = tempfile.mkdtemp(prefix="kitt255-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 D = load(F.DASH, "dash_t255")
@@ -52,15 +53,22 @@ def parallel(*fns):
 		t.join()
 
 
-# D4 runs in live-dashboard-concurrent-settings-and-progress. D25 only needs the initialized database.
+# D4 runs in live-dashboard-concurrent-settings-and-progress. D25 reads the progress history.
 F.cli("t-est", "1", "--state", "in_progress", "--pct", "70", check=True)
-db = os.path.join(F.STATE, "plugins", "task_progress", "task_progress.db")
+ledger = F.ENV["MASTER_LEDGER_FILE"]
 
-# ---- D5: schema upgrade of an old database by two processes ----
-worker = ("import sys,time,sqlite3,importlib.util\n"
-          "s=importlib.util.spec_from_file_location('tp',%r);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
-          "c=sqlite3.connect(sys.argv[1],timeout=10,isolation_level=None)\n"
-          "try:\n m._init_db(c);print('OK')\nexcept Exception as e:\n print('ERR',e)\n") % TPPATH
+# ---- D5: two concurrent conversions read the same old database ----
+worker = """import io, sqlite3, sys
+sys.path.insert(0, sys.argv[2])
+from smk.install.ledger_upgrade import Conversion
+with sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None) as db:
+	db.execute('BEGIN IMMEDIATE')
+	conversion = Conversion(io.BytesIO())
+	conversion.put('add', 100, {'T1': {'title': 'First'}})
+	conversion.progress(db)
+	assert conversion.state.values['T1/progress']['state'] == 'idle'
+	print('OK')
+"""
 bad = 0
 for rnd in range(6):
 	old = os.path.join(TMP, "old%d.db" % rnd)
@@ -70,26 +78,32 @@ for rnd in range(6):
 	          "completed_at REAL, eta_epoch REAL, updated_at REAL NOT NULL, updated_by TEXT NOT NULL DEFAULT 'master', note TEXT NOT NULL DEFAULT '')")
 	c.execute("CREATE TABLE task_progress_history (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, ts REAL NOT NULL, "
 	          "actor TEXT NOT NULL, state TEXT NOT NULL, progress_pct INTEGER, est_seconds INTEGER, remaining_seconds INTEGER, note TEXT NOT NULL DEFAULT '')")
+	c.execute("INSERT INTO task_progress (task_id, updated_at) VALUES (1, 100)")
 	c.commit()
 	c.close()
-	ps = [subprocess.Popen([sys.executable, "-I", "-c", worker, old], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(2)]
+	ps = [subprocess.Popen([sys.executable, "-I", "-c", worker, old, F.KIT], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(2)]
 	outs = [p.communicate()[0].decode() for p in ps]
-	bad += sum("ERR" in o for o in outs)
+	bad += sum(p.returncode != 0 or o.strip() != "OK" for p, o in zip(ps, outs))
 ok(bad == 0, "D5 two processes upgrading an old database: no failure in 6 rounds (failures: %d)" % bad)
 
-# ---- D6: wrong-typed state over HTTP, one broken panel ----
-import urllib.error
+# ---- D6: wrong-typed state breaks the shared statistics snapshot ----
+def panel_failed(entry):
+	"""The aggregate exposes a failure reference instead of panel data."""
+	return entry.get("version") == "error" and "reference" in entry.get("error", "") and "data" not in entry
+
+
 for rel, txt in (("context-limits.json", '{"models": 5}'), ("session-stats.jsonl", '{"provider": 5, "start": 5, "fresh": "x"}\n'),
                  ("general-settings.json", '{"enabled_providers": 5}')):
 	with F.changed_files({os.path.join(F.STATE, rel): txt}):
-		try:
-			F.api("/panels", fresh=True)
-			ok(False, "D6 %s: expected an error answer" % rel)
-		except urllib.error.HTTPError as ex:
-			body = json.loads(ex.read().decode("utf-8"))
-			ok(ex.code == 500 and body.get("ok") is False and body["error"]["code"] == "internal_error", "D6 %s: HTTP 500 with a JSON error" % rel)
-		except Exception as ex:
-			ok(False, "D6 %s: the server gave no HTTP answer (%s)" % (rel, type(ex).__name__))
+		status, _, raw = F.request("/api/v2/panels?ids=efficiency,providers")
+		body = json.loads(raw)
+		panels = body["data"]["panels"]
+		ok(status == 200 and body["ok"] is True and set(panels) == {"efficiency", "providers"}
+		   and all(panel_failed(entry) for entry in panels.values()), "D6 %s: each requested panel reports the failure" % rel)
+		status, _, raw = F.request("/api/v2/panels/efficiency")
+		body = json.loads(raw)
+		ok(status == 500 and body["ok"] is False and body["error"]["code"] == "internal_error",
+		   "D6 %s: single panel returns HTTP 500 with a JSON error" % rel)
 F.api("/meta", fresh=True)
 
 # ---- D7: general settings ----
@@ -109,11 +123,21 @@ ok(saved.get("delegation_instructions") == "from A" and (saved.get("quota_thresh
    "D7 two parallel settings saves keep both changes")
 
 # ---- D8: priorities, model overrides, quota overrides ----
+with F.changed_files({ledger: tkit.read(ledger)}):
+	for field, values, key in (("--importance", ("high", "low"), "importance"), ("--pref-model", ("m1", "m2"), "pref_model")):
+		def save(tid, value):
+			"""Update the selected task field with the matching provider if needed."""
+			args = ["--pref-provider", "claude" if tid == 1 else "gpt"] if field == "--pref-model" else []
+			return F.cli("t-set", tid, field, value, *args)
+
+		before = tkit.read(ledger)
+		with F.changed_files({ledger: before + '{"v":2'}):
+			ok(save(1, values[0])[0] != 0 and tkit.read(ledger) == before + '{"v":2', "D8 damaged ledger preserved for " + key)
+		parallel(lambda: save(1, values[0]), lambda: save(2, values[1]))
+		records = lf.values(ledger)
+		ok(tuple(records[f"T{tid}"].get(key) for tid in (1, 2)) == values, "D8 two parallel saves retain both " + key + " values")
+
 for label, path, save_a, save_b, check in (
-	("task priorities", D._task_priority_overrides_path(), lambda: D._save_task_priority_override(1, "high"),
-	 lambda: D._save_task_priority_override(2, "low"), lambda d: d.get("1") == "high" and d.get("2") == "low"),
-	("task model overrides", D._task_model_overrides_path(), lambda: D._save_task_model_override(1, "claude", "m1"),
-	 lambda: D._save_task_model_override(2, "gpt", "m2"), lambda d: "1" in d and "2" in d),
 	("quota overrides", os.path.join(F.STATE, "provider-quotas.json"), lambda: D.PQ.save_quota_override(F.STATE, "claude", remaining_pct=50),
 	 lambda: D.PQ.save_quota_override(F.STATE, "gpt", remaining_pct=60), lambda d: "claude" in d and "gpt" in d),
 ):
@@ -197,16 +221,17 @@ V2 = D.api_v2 if hasattr(D, "api_v2") else load(os.path.join(F.KIT, "dashboard_a
 if V2.D is None:
 	V2.bind(D.__dict__)
 real_live_snapshot = V2._live_snapshot
-real_panel, real_snapshot = V2._PANEL_BY_ID["tasks"], V2._snapshot
+real_panel, real_locks, real_snapshot = V2._PANEL_BY_ID["tasks"], V2._PANEL_BY_ID["locks"], V2._snapshot
 V2._live_snapshot = V2._snapshot = lambda: {"generated_at": "x"}
 V2._PANEL_BY_ID["tasks"] = lambda snap, args: 1 // 0
 V2._PANEL_BY_ID["locks"] = lambda snap, args: {"rows": []}
 try:
 	got = V2.get_panels({}, {"ids": ["tasks,locks"]})["panels"]
-	ok("error" in got["tasks"] and "data" in got["locks"], "D6 a panel that raises gets an error entry, the other panel still answers")
+	ok(panel_failed(got["tasks"]) and got["locks"]["data"] == {"rows": []} and "error" not in got["locks"],
+	   "D6 a panel that raises gets an error entry, the other panel still answers")
 except Exception as ex:
 	ok(False, "D6 a panel that raises gets an error entry (%s)" % ex)
-V2._PANEL_BY_ID["tasks"], V2._snapshot = real_panel, real_snapshot
+V2._PANEL_BY_ID["tasks"], V2._PANEL_BY_ID["locks"], V2._snapshot = real_panel, real_locks, real_snapshot
 V2._live_snapshot = real_live_snapshot
 
 # ---- D24: a read that started before a write does not keep its old snapshot ----
@@ -268,13 +293,17 @@ ok(("await this.load(specs.filter((s) => LIVE.includes(s)), known, seq, READ_TIM
 ok("this.online = e.status > 0" in js, "T274 only a missing answer means offline; a failed statistics request shows its error text")
 
 # ---- D25: history of each task, not 200 rows over all tasks ----
-c = sqlite3.connect(db, timeout=5, isolation_level=None)
+_, revisions = lf.modules()
+state = revisions.load(ledger)
 base = time.time() - 5000
-for i in range(5):
-	c.execute("INSERT INTO task_progress_history (task_id, ts, actor, state, note) VALUES (?, ?, 'x', 'idle', 'old')", (1, base + i))
-for i in range(300):
-	c.execute("INSERT INTO task_progress_history (task_id, ts, actor, state, note) VALUES (?, ?, 'x', 'idle', 'new')", (7, base + 100 + i))
-c.close()
+with open(ledger, "ab") as stream:
+	for tid, count, note in ((1, 5, "old"), (7, 300, "new")):
+		key = f"T{tid}/progress"
+		for i in range(count):
+			value = dict(state.values[key], updated_at=base + state.n, updated_by="x", state="idle", note=note, revision=state.n + 1)
+			row = revisions.entry(state, by="x", project="home", ts=str(value["updated_at"]), op="progress", put={key: value})
+			state.apply(row)
+			stream.write(revisions.encode(row))
 _prog, hist = D._load_task_progress_db()
 ok(len(hist.get(7, [])) == 20 and any(r["note"] == "old" for r in hist.get(1, [])), "D25 each task keeps its own newest history rows (T1: %d, T7: %d)" % (len(hist.get(1, [])), len(hist.get(7, []))))
 
@@ -309,7 +338,8 @@ ok(not good and "forced failure" in json.dumps(payload) and D._load_task_progres
    "D33 a failed t-status leaves progress idle")
 subprocess.run = failing("t-est")
 try:
-	good, payload = D._add_task("Added with failing t-est")
+	with patch.object(TP, "_smk_progress_commands", ("t-est",), create=True), patch.object(TP, "ledger_changes", None):
+		good, payload = D._add_task("Added with failing t-est", est="10m")
 finally:
 	subprocess.run = real_run
 ok(good and "forced failure" in json.dumps(payload), "D34 a failed t-est is reported in the add answer")

@@ -7,6 +7,7 @@ import atexit
 import glob, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -63,14 +64,8 @@ def jload(path):
 
 
 def ledger_ids():
-	"""Ids of the events in the ledger file (invalid lines skipped)."""
-	out = []
-	for l in rb(LEDGER).decode("utf-8").splitlines():
-		try:
-			out.append(json.loads(l)["id"])
-		except ValueError:
-			pass
-	return out
+	"""Question IDs in command order."""
+	return [e["id"] for e in lf.facts(LEDGER) if e["kind"] == "q" and e["event"] == "add"]
 
 
 class CrashSafety(unittest.TestCase):
@@ -96,8 +91,24 @@ class CrashSafety(unittest.TestCase):
 		self.assertEqual(ledger_ids()[:3], [1, 2, 3])
 		self.assertEqual(max(ledger_ids()), 4)
 
+	def test_question_waits_survive_first_rename(self):
+		"""Interrupt q-add immediately after its first ledger commit. All task waits must already be present."""
+		lf.append(LEDGER, *(dict(kind="t", id=n, event="add", title=f"Task {n}") for n in (7, 8)))
+		crash("""def commit(a, b):
+    _r(a, b)
+    if os.path.samefile(b, os.environ["MASTER_LEDGER_FILE"]):
+        os._exit(137)
+os.replace = commit
+M.q_add("Choose", title="Decision", prov={"blocks": [7, 8]})
+""")
+		self.assertEqual(len(rb(LEDGER).splitlines()), 3)
+		rows = lf.facts(LEDGER)
+		question = next(e for e in rows if e["kind"] == "q" and e["event"] == "add")
+		self.assertEqual([(e["id"], e["q"], e["action"], e["reason"]) for e in rows if e["kind"] == "t" and e["event"] == "wait"],
+		                 [(n, question["id"], "start", "question") for n in (7, 8)])
+
 	def test_ledger_truncated_last_line(self):
-		"""A ledger whose last line is cut mid-JSON: earlier events stay, one warning per cut line, the next add starts a new line with the next id."""
+		"""A cut revision blocks publication until restored, preserving every earlier entry."""
 		for i in range(3):
 			cli("q-add", "--title", "c%d" % i, "question %d" % i)
 		data = rb(LEDGER)
@@ -105,11 +116,14 @@ class CrashSafety(unittest.TestCase):
 		self.assertFalse(cut.endswith(b"\n"))
 		wb(LEDGER, cut)
 		rc, out, err = cli("q-add", "--title", "after", "after the cut")
-		self.assertEqual(rc, 0, err)
+		self.assertNotEqual(rc, 0)
 		self.assertNotIn("Traceback", err)
-		self.assertEqual(err.count("WARNING: ledger line"), 1, err)
-		ids = ledger_ids()
-		self.assertEqual(ids[:2], [1, 2], "events before the cut lost")
+		self.assertIn("ledger revision", err)
+		self.assertEqual(rb(LEDGER), cut)
+		wb(LEDGER, data)
+		rc, out, err = cli("q-add", "--title", "after", "after the cut")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(ledger_ids(), [1, 2, 3, 4])
 		rc, out, err = cli("q-list")
 		self.assertEqual(rc, 0, err)
 		self.assertIn("after the cut", out + rb(os.path.join(PROJ, "q.md")).decode("utf-8"), "the entry after the cut was swallowed")

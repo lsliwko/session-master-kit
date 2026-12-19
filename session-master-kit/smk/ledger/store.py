@@ -1,19 +1,13 @@
-"""Ledger storage: tolerant reading of the JSONL file, the write lock and the atomic rewrite, the master-only write check."""
+"""Ledger projection, project write lock, atomic publication and ownership checks."""
 import os
-import sys
 import threading
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
-from smk.ledger import places
+from smk.ledger import places, records, revisions
 
 
-# ---- ledger (9.9.0): append-only JSONL, the source of truth for questions (kind "q") and tasks (kind "t") ----
-# One JSON object per line: {"ts", "session", "kind", "id", "event", ...}. Events: add, asked, note, status, answer, superseded, done,
-# reopen. The markdown files are VIEWS regenerated from the ledger after every q-*/t-* write (same layout as before). The ledger is
-# only ever extended (each write replaces the file atomically with the old content plus the new lines); a partial or corrupt line is skipped with a warning. Without a ledger and with an existing markdown file the
-# commands keep working on the markdown (legacy mode); `ledger-import` seeds the ledger from it.
 _LEDGER_WARNED = set()
 
 
@@ -30,17 +24,8 @@ def _is_event(ev):
 
 
 def ledger_events(warn=True):
-	"""Return the valid events of the ledger file in order; lines that are not JSON events are skipped (reported once when `warn`)."""
-	out = []
-	for i, ev, raw in read_jsonl(places.ledger_path(), _is_event):
-		if ev is None:
-			if warn and i not in _LEDGER_WARNED:
-				_LEDGER_WARNED.add(i)
-				print(f"WARNING: ledger line {i} is not a valid event (skipped): {raw[:60].decode('utf-8', 'replace')}", file=sys.stderr)
-			continue
-		ev.setdefault("project_id", "home")
-		out.append(ev)
-	return out
+	"""Read the current facts from the single revision store. Invalid history fails closed."""
+	return records.active(revisions.load(places.ledger_path()))
 
 
 def project_ids(events):
@@ -49,8 +34,26 @@ def project_ids(events):
 
 
 def ledger_damaged_lines():
-	"""Return the raw bytes of the ledger lines that are not valid events, so a rewrite of the file can carry them over."""
-	return [raw for _, ev, raw in read_jsonl(places.ledger_path(), _is_event) if ev is None]
+	"""Diagnose malformed active lines without skipping revisions during replay."""
+	path = places.ledger_path()
+	try:
+		revisions.load(path)
+	except KitError:
+		bad = []
+		for number, line in enumerate(revisions._active(path).splitlines(), 1):
+			try:
+				row = revisions._decode(line)
+				# Validate each line independently so one bad row cannot implicate the entire tail.
+				probe = revisions.State()
+				if isinstance(row, dict) and type(row.get("n")) is int and row["n"] > 0:
+					probe.n = row["n"] - 1
+				probe.apply(row)
+			except KitError:
+				bad.append(number)
+		if not bad:
+			raise	# Sequence or sealed history failure. Keep the original diagnostic.
+		return bad
+	return []
 
 
 BATCH_SECONDS = 20	# 10.2.0: adds of one session within this many seconds share a batch id

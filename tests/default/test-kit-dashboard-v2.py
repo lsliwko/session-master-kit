@@ -135,6 +135,9 @@ ok("const answered = this.questionHasReply(q)" in APP and "topic: answered ? '' 
    and "answered.concat(n ? others.slice(0, n) : others)" in APP
    and "this.limited(rows, id, key, dflt).length" in APP,
    "All green replies appear before topic groups and the row limit applies only to remaining questions")
+ok("modal.question.open || modal.question.turn === 'answered'" in PAGE and "o === 'OK' ? 'OK (default)'" in PAGE
+   and "modal.question.answer_handled === false" in PAGE,
+   "The dialog offers quick responses on master replies and marks pending user messages")
 
 for what, text, needles in (
 	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
@@ -294,7 +297,8 @@ ok('class="small text-secondary" :class="!d(p.id) && \'d-none\'" x-text="d(p.id)
 ok(all(re.search(r'class="' + cls + r'" :class="!d\(p\.id\) && \'invisible\'"', PAGE) for cls in ("chart", "chart-heat")),
    "Token Usage hides both previous charts while an uncached selection loads")
 CSS = read("assets", "v2", "app.css")
-ok('x-text="questionProject(q)"' in PAGE.split('data-panel="questions"', 1)[1].split('</div></template>', 1)[0]
+ok('x-text="questionProject(q)"' in questions.split('x-for="(q, i) in group.rows"', 1)[1].split('</div></template>', 1)[0]
+   and 'x-text="[questionProject(q), q.topic, questionState(q)]' in questions
    and 'questionProject(modal.question)' in PAGE and "const project = this.projectOf(q)" in APP
    and "this.meta.project + ' (Master decides)'" in APP and re.search(r"\.question-project\s*\{[^}]*overflow-wrap: anywhere", CSS),
    "Question rows and conversations show the full effective project, including pending assignments")

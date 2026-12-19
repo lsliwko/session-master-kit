@@ -228,24 +228,32 @@ class BriefModes(Iso):
 				os.remove(leaked)
 
 
-class LegacyBatch(Iso):
+class LedgerBatch(Iso):
+	"""Exercise atomic task completion through the CLI."""
 	def test_close_tasks(self):
-		"""A legacy Markdown task list validates all IDs before moving any entry."""
+		"""A batch validates all IDs before recording the completions in one revision."""
 		path = self.env["MASTER_TASKS_FILE"]
 		with open(path, "w") as f:
 			f.write("# Open tasks\n\n## Open\n\n## Done\n\n")
+		ledger = self.env["MASTER_LEDGER_FILE"]
+		r = self.run_master("ledger-import")
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(ledger), "")
 		for title in ("one", "two"):
 			r = self.run_master("t-add", "--title", title, "task")
 			self.assertEqual(r.returncode, 0, r.stderr)
-		before = self.read(path)
+		before, history = self.read(path), self.read(ledger)
 		self.assertNotEqual(self.run_master("t-done", "1,99", "result").returncode, 0)
 		self.assertEqual(self.read(path), before)
+		self.assertEqual(self.read(ledger), history)
 		r = self.run_master("t-done", "1,2", "result")
 		self.assertEqual(r.returncode, 0, r.stderr)
 		opened, _, closed = self.read(path).partition("## Done")
 		self.assertNotIn("### T", opened)
 		self.assertEqual(closed.count("- Result: result"), 2)
-		self.assertFalse(os.path.exists(self.env["MASTER_LEDGER_FILE"]))
+		revisions = self.read(ledger).splitlines()
+		self.assertEqual(len(revisions), 3)
+		self.assertEqual(revisions[:-1], history.splitlines())
 
 
 class TodoOpenMissingFile(unittest.TestCase):

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -78,7 +79,7 @@ def view():
 
 def events():
 	"""Return the ledger events."""
-	return [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
+	return lf.facts(LEDGER)
 
 
 def python(code):
@@ -173,14 +174,13 @@ ok("T2 [PAUSED" in out and "BLOCKED" not in [l for l in out.splitlines() if l.st
 run("t-resume", "2")
 
 # override conflict
-with open(os.path.join(STATE, "task-overrides.json"), "w", encoding="utf-8") as f:
-	json.dump({"1": {"provider": "claude", "model": ""}}, f)
+run("t-set", "1", "--pref-provider", "claude")
 rc, out = run("t-set", "1", "--only-provider", "gpt")
 ok(rc != 0 and "prefers provider claude" in out and "- Only provider" in view() and view().count("- Only provider") == 1, "t-set refuses a strict provider that contradicts the preferred one: " + out)
 rc, out = run("t-set", "1", "--only-provider", "claude")
 ok(rc == 0, "the same provider in both is fine: " + out)
 run("t-set", "1", "--only-provider", "none")
-os.remove(os.path.join(STATE, "task-overrides.json"))
+run("t-set", "1", "--pref-provider", "")
 
 # brief --task and t-provider-check
 pq.clear_quota_override(STATE, "gpt")
@@ -224,7 +224,7 @@ ok("only be run by provider" not in (r.stdout + r.stderr).decode("utf-8", "repla
 os.replace(os.path.join(STATE, "procs.json"), os.path.join(STATE, "hook-procs.json"))
 tp = tkit.load_path("task_progress_only_provider_test", os.path.join(SRC, "examples", "plugins", "task_progress.py"), register=True)
 os.environ["MASTER_TASKS_FILE"] = TF
-titles = tp._load_ledger_titles(P)
+titles = tp._load_ledger_titles(P, _master)
 ok(titles[2].get("only_provider") == "gpt" and not titles[1].get("only_provider"), "the loop reads the `- Only provider:` line of the tasks view")
 loop = tp._loop_tasks(titles, [], 0, provider="claude")
 ok(loop["pending"] == [1], "the loop of another provider does not push the bound task: %s" % loop)

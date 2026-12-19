@@ -87,7 +87,7 @@ class AgentFinished(base.AgentFinished):
 		self.assertIn("AGENT j4 DONE", r.stdout, "M6: " + r.stdout)
 		r = P.run("agent-done", "j4", "--tokens", "1000", "--model", "m", "--kind", "x")
 		self.assertEqual(r.returncode, 0, r.stderr)
-		rows = [json.loads(l) for l in read(P.s("token-ledger.jsonl")).splitlines() if l.strip()]
+		rows = base.lf.runs(P.p("docs", "ledger.jsonl"))
 		self.assertGreaterEqual(rows[-1].get("seconds", -1), 2, "M7: " + str(rows[-1]))
 		self.assertTrue(P.run("agent-done", "j4", "--tokens", "1000").returncode == 0, "twice")
 

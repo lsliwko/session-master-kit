@@ -142,6 +142,42 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 		self.assertEqual(args[args.index("--add-dir"):args.index("--add-dir") + 4], ["--add-dir", str(self.work), "--add-dir", old_index])
 		self.assertIn("Follow-up started.", (self.work / "status.md").read_text())
 
+	def test_codex_resume_logs(self):
+		"""Keep each prior log even when no new result snapshot can include it."""
+		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
+		first = self.run_job("job", self.brief)
+		self.assertEqual(first.returncode, 0, first.stderr)
+		log = self.work / "codex.log"
+		report = self.work / "report.md"
+		self.assertFalse(list(self.work.glob("codex.log.*")))
+		kept = {}
+		for body, previous in ((None, b"interrupted"), (b"", b"empty report"),
+		                       (b"same", b"X" * (2 * 1024 * 1024 + 1)), (b"same", b"repeated report")):
+			if body is None:
+				report.unlink()
+			else:
+				report.write_bytes(body)
+			log.write_bytes(previous)
+			resume = self.run_job("--follow-up", "job", self.brief)
+			self.assertEqual(resume.returncode, 0, resume.stderr)
+			self.assertIn('"resume", "' + SESSION + '"', log.read_text())
+			self.assertEqual(report.read_text(), "final answer\n")
+			new = set(self.work.glob("codex.log.*")) - kept.keys()
+			self.assertEqual(len(new), 1)
+			kept[new.pop()] = previous
+		for path, data in kept.items():
+			self.assertEqual(path.read_bytes(), data)
+		snapshots = self.state / "results" / ".runs" / "home" / "job"
+		self.assertEqual([p.read_bytes() for p in snapshots.glob("*/report.md")], [b"same"])
+		previous = log.read_bytes()
+		fresh = self.run_job("job", self.brief)
+		self.assertEqual(fresh.returncode, 0, fresh.stderr)
+		self.assertNotIn('"resume"', log.read_text())
+		new = set(self.work.glob("codex.log.*")) - kept.keys()
+		self.assertEqual(len(new), 1)
+		self.assertEqual(new.pop().read_bytes(), previous)
+		self.assertEqual(len(self.stats()), 6)
+
 	def test_queued_follow_up(self):
 		"""Hold a fake worker open while two messages queue, then check the single resumed invocation."""
 		status = self.root / "status.md"
@@ -415,7 +451,8 @@ time.sleep(20)
 		self.env["SMK_QUOTA_CACHE_ONLY"] = "1"
 		ledger = self.root / "messages.jsonl"
 		self.env["MASTER_LEDGER_FILE"] = str(ledger)
-		for name in ("codex", "agy"):
+		fixture = base.tkit.load_path("ledger_fixture", base.ROOT / "tests/ledger_fixture.py")
+		for number, name in enumerate(("codex", "agy"), 1):
 			self.fake(name, slow)
 			ready = self.root / "ready"
 			command = self.command(name, self.brief, "--provider", name, "--run-id", name, "--limit", "0.25")
@@ -429,9 +466,9 @@ time.sleep(20)
 				self.assertTrue(ready.is_file())
 				pids = [entry["worker_pid"], int(ready.read_text())]
 				ready.unlink()
-				message = dict(kind="agent_message", id=1, event="send", ts="2026-01-01 10:00:00", job=name,
+				message = dict(kind="agent_message", id=number, event="send", ts="2026-01-01 10:00:00", job=name,
 				               run_id=name, text="continue", route=dict(mode="followup", automatic=True))
-				ledger.write_text(json.dumps(message) + "\n")
+				fixture.append(ledger, message)
 				launcher.terminate()
 				_, err = launcher.communicate(timeout=10)
 				self.assertEqual(launcher.returncode, 143, err)
@@ -439,7 +476,7 @@ time.sleep(20)
 			self.assertIsNone(entry["launcher_pid"])
 			self.assertEqual(entry["worker_rc"], 143)
 			self.assertEqual(self.stats()[-1]["status"], "INTERRUPTED")
-			self.assertEqual(json.loads(ledger.read_text().splitlines()[-1])["event"], "failed")
+			self.assertEqual(fixture.values(ledger)[f"M{number}/receipt"]["delivery"], "failed")
 			deadline = time.monotonic() + 3
 			for pid in pids:
 				while base.PC.pid_alive(pid) and time.monotonic() < deadline:

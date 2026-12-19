@@ -4,11 +4,11 @@
 import atexit
 import shutil
 import datetime
-import json
 import os
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -49,8 +49,7 @@ EVENTS = [
 	{"ts": NOW, "kind": "t", "id": 4, "event": "add", "title": "Plain"},
 	{"ts": NOW, "kind": "t", "id": 4, "event": "tokens", "tokens": 8000, "seconds": 10, "agent": "t4-nothing-20261214"},
 ]
-with open(os.environ["MASTER_LEDGER_FILE"], "w", encoding="utf-8") as f:
-	f.write("".join(json.dumps(e) + "\n" for e in EVENTS))
+lf.append(os.environ["MASTER_LEDGER_FILE"], *EVENTS)
 
 
 def test_groups_inferred():

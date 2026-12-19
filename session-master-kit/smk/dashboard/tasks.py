@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+from smk.base import task_waits
 from smk.dashboard import actions_core
 from smk.dashboard import questions
 from smk.dashboard import shared
@@ -11,7 +12,7 @@ from smk.dashboard import task_tokens
 
 
 def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progress=None):
-	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from task_progress.db."""
+	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from the project ledger."""
 	progress_by_id, history_by_id = progress or task_tokens._load_task_progress_db()
 	prio_overrides = actions_core._load_task_priority_overrides()
 	model_overrides = actions_core._load_task_model_overrides()
@@ -123,8 +124,18 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 					item["state"] = "blocked"
 					item["blocked_by_provider"] = True	# waits for the provider only, not for the user
 			item.update(ledger.task_block_info(active_waits.get(tid), item.get("blocked_by_provider")))
+			# Derive blockers on every read. A manual hold can outlast a tracked dependency.
+			item["blockers"] = []
+			if item["blocked_by"]:
+				item["blockers"].append(task_waits.dependency(tid, item["blocked_by"], item["waits_for"]))
+				if view.get("state") == "blocked" and view.get("origin") != "ledger":
+					item["blockers"].append(task_waits.manual(view.get("note")))
 			if item["state"] == "blocked" and not item["block_kind"]:
-				item["block_reason"] = item.get("note") or "No reason recorded"
+				hold = task_waits.manual(item.get("note"))
+				item["block_reason"] = hold["reason"]
+				item["blockers"].append(hold)
+			if item["state"] == "blocked" and item["only_provider_blocked"]:
+				item["blockers"].append(task_waits.provider(item["only_provider"], item["only_provider_blocked"]))
 			wait = dependencies.get(tid, {})
 			item["after"] = ", ".join(wait.get("on", []))
 			item["dependencies"] = [{"ref": ref, "state": "open" if ref in wait["remaining"] else "closed"}
@@ -155,6 +166,8 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 		# Order open tasks by importance descending (critical > high > medium > low), then task id ascending
 		# Paused tasks come after the active ones.
 		tasks_detail.sort(key=lambda t: (bool(t.get("paused")), -int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
+	except OSError:	# an unreadable ledger is a failed panel, not an empty one
+		raise
 	except Exception:
 		pass
 	return open_tasks, tasks_detail
@@ -170,6 +183,8 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 	try:
 		for ev in shared.ledger.ledger_events(False):
 			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
+	except OSError:
+		raise
 	except Exception:
 		if only is not None:
 			raise
@@ -215,6 +230,8 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			item["override_provider"] = str(ov_pm.get("provider") or "")
 			item["override_model"] = str(ov_pm.get("model") or "")
 			done_detail.append(item)
+	except OSError:
+		raise
 	except Exception:
 		if only is not None:
 			raise

@@ -94,7 +94,7 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None, reservation=None, reasons=None):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
@@ -109,13 +109,17 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		raise KitError("agent status must be a Markdown file path")
 	if status:
 		status_root = status_root or _submod("copies").copy_path(name) or os.environ.get("AGENT_ROOT")
-	me = me or processes.session_pid()
+	caller = processes.session_pid()
+	me = me or caller
 	if me is None and not quiet:
 		print("agent-add: the owning session process could not be detected; the agent has no verified worker yet", file=sys.stderr)
 	os.makedirs(os.path.dirname(running.PROCS), exist_ok=True)
 	start, inferred = processes.proc_start_time(me), ([], None) if tasks else infer_tasks(name, what)	# before the guard
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
+		_submod("ledger").ledger_mode()
+		if by != "agent-hook":
+			_submod("ledger").master_only_write("agent registration", locked=True, me=caller)
 		if run_id is not None and PC.state_files().load_json(running.PROCS, list)[0] not in ("missing", "ok"):
 			raise KitError("agent-add: cannot verify the process registry")
 		old = running.read_procs()
@@ -182,7 +186,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
 			entry["agent_id"] = aid
-		entry["run_id"] = run_id or (prev[0].get("run_id") if prev and not fresh and not restarting else None) or os.urandom(12).hex()
+		if reservation and prev and not restarting and prior_run.get("run_id") != reservation:
+			raise KitError("brief: a different run already registered this job")
+		entry["run_id"] = run_id or reservation or (prev[0].get("run_id") if prev and not fresh and not restarting else None) or os.urandom(12).hex()
 		if prev and not fresh and not restarting:
 			entry["added"] = prev[0].get("added", entry["added"])
 			# A task link updates the same run. Keep the launch evidence used by model resolution and liveness checks.
@@ -263,6 +269,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			external.commit(procs, prior_run, entry)
 		else:
 			running.write_procs(procs)
+		if not entry.get("done") and not reservation:
+			observe_run(entry, procs, est=est, reasons=reasons, caller=caller)
 	if not quiet:
 		worker = f", worker pid {worker_pid}" if worker_pid is not None else ""
 		print(f"registered agent {name} of {entry['owner']} (session pid {entry['pid']}{worker}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else "")
@@ -294,7 +302,14 @@ def agent_device(job, name):
 	print(f"{job} manual devices: " + (", ".join(entry.get("manual_devices", [])) or "none"))
 
 
-LEDGER = os.path.join(os.path.dirname(running.PROCS), "token-ledger.jsonl")	# one line per finished agent
+def _ledger_file():
+	"""Resolve the project ledger before the master facade is necessarily bound."""
+	from smk.ledger import host, places
+	with host.read_scope(REPO=home.REPO, TOOLING=home.TOOLING):
+		return places.ledger_path()
+
+
+LEDGER = _ledger_file()
 
 
 def task_category(tasks):
@@ -307,65 +322,155 @@ def task_category(tasks):
 		return None
 
 
-def agent_runs(rows):
-	"""Apply late verdicts by run ID, or to the preceding job row for legacy verdicts."""
-	runs, last = [], {}
-	for row in rows:
-		name = (row.get("project_id", "home"), str(row.get("agent") or ""))
-		if row.get("event") == "verdict":
-			key = name + (row["run_id"],) if row.get("run_id") else name
-			if key in last and isinstance(row.get("feedback"), dict):
-				last[key].update(row["feedback"])
-		else:
-			runs.append(row)
-			last[name] = row
-			if row.get("run_id"):
-				last[name + (row["run_id"],)] = row
-	return runs
+def agent_runs(rows=None):
+	"""Project completed runs for reporting, including any later measurements or verdicts."""
+	from smk.ledger import records, revisions
+	state = revisions.load(LEDGER) if rows is None else revisions.replay(rows)
+	return [row for _, row in records.run_rows(state)]
 
 
-def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guarded=False):
-	"""Append the token-ledger ROW of agent NAME under the registry lock. When the ledger already holds tokens of NAME nothing is
-	appended: that row is returned (and gets TASKS when it had none), else None. ROW None only looks the row up (and links it).
-	DEDUPE false (a job registered again = a new run): append unless the run ID matches.
-	An explicit RUN_ID restricts lookup and deduplication to that run. GUARDED means the caller already holds the registry lock."""
-	sf = PC.state_files()
-	os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
+def observe_run(entry, entries, *, ended=False, est=None, reasons=None, caller=None):
+	"""Record only public facts from a registration or a verified launcher receipt."""
+	row = dict(project_id=entry.get("project_id", "home"), provider=entry.get("provider"),
+	           model=entry.get("observed_model") or entry.get("requested_model") or entry.get("brief_model"),
+	           kind=entry.get("job_kind"), effort=entry.get("launch_effort") or entry.get("brief_effort"))
+	if ended:
+		seconds = entry.get("worker_seconds")
+		row.update(tokens=entry.get("worker_tokens"), seconds=round(seconds) if seconds is not None else None)
+	saved = {}
+	token_ledger_append(entry["agent"], row, entry.get("tasks"), run_id=entry["run_id"], guarded=True,
+	                    entry=dict(entry, est=est, reasons=reasons), entries=entries, start=not ended, charge=ended,
+	                    launcher=bool(entry.get("agent_run")), saved=saved, caller=caller)
+	return saved
+
+
+def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guarded=False, entry=None,
+                        entries=None, start=False, charge=False, size=None, saved=None, launcher=False, caller=None):
+	"""Apply a single run command under the registry and ledger locks, returning its previous result."""
+	ledger = _submod("ledger")
+	from smk.ledger import host, records, revisions, store
+	project = (row or {}).get("project_id") or running.agent_project(name) or project_for_tasks(tasks)
+	run_id = run_id or (row or {}).get("run_id")
+	if run_id and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", run_id):
+		raise KitError("Invalid run ID")
+	if not ledger.ledger_mode():
+		raise KitError("Run records need the ledger. Run master.py ledger-import first.")
+
+	def update():
+		"""Publish run metadata, usage and associated changes under the ledger lock."""
+		state = revisions.load(LEDGER)
+		ref = "R:" + run_id if run_id else None
+		if not ref and dedupe:
+			ref = next((k for k, r in reversed(list(records.run_rows(state))) if r.get("agent") == name
+			            and r.get("project_id", "home") == project), None)
+		ref = ref or "R:" + os.urandom(12).hex()
+		run = dict(state.values.get(ref, {}))
+		if run.get("agent", name) != name or run.get("project_id", project) != project:
+			raise KitError(f"Conflicting run owner for {ref}")
+		usage_key = ref + "/usage"
+		usage = dict(state.values.get(usage_key, {"charged": False}))
+		old = dict(run, **{k: usage[k] for k in ("tokens", "seconds") if k in usage}) if "time" in run else None
+		if row is None and (not tasks or not old):
+			return old
+		store.kit_checkout_guard(LEDGER)
+		data = row or {}
+		run.update(agent=name, project_id=project)
+		if ref not in state.values or run_id:
+			run["run_id"] = ref[2:]
+		if start and old:
+			raise KitError(f"Run {ref} already finished")
+		if not start:
+			run.setdefault("time", data.get("time") or timefmt.format_local())
+		if tasks or data.get("tasks"):
+			if not old or not run.get("tasks"):
+				run["tasks"] = list(tasks or data["tasks"])
+		known = _submod("agent_metadata").known
+		for key in ("provider", "model", "model_id", "kind", "effort", "result", "rework", "note"):
+			target = "agent_kind" if key == "kind" else key
+			if data.get(key) is not None and (not old or key in ("result", "rework", "note") or not known(run.get(target))):
+				run[target] = data[key]
+		if charge and run.get("tasks") and not old:
+			missing = [n for n in run["tasks"] if f"T{n}" not in state.values]
+			if missing:
+				print("WARNING: no such task %s: its share is not recorded" % ", ".join("T%d" % n for n in missing), file=sys.stderr)
+				run["tasks"] = [n for n in run["tasks"] if n not in missing]
+		put = {} if run == state.values.get(ref) else {ref: run}
+		stamp = dict(ts=store.ts_now(), kit=home.kit_version())
+		fence = master_lock.current_fence_token()
+		if fence:
+			stamp["fence"] = fence
+		actor = (master_lock.read_lock() or {}).get("name") or "master"
+		if launcher:
+			actor = ref
+		elif not start or not entry or entry.get("by") != "agent-hook":
+			store.master_only_write("run results", locked=True, me=caller)
+		for field in ("tokens", "seconds"):
+			if data.get(field) is not None and usage.get(field) is None:
+				usage[field] = data[field]
+				if usage.get("charged", True):
+					usage["unallocated"] = [*usage.get("unallocated", ()), field]
+		if charge and run.get("tasks"):
+			_stage_charges(state, run, usage, put, size, saved, dict(stamp, session=actor))
+		if any(k in usage for k in ("tokens", "seconds")) and usage != state.values.get(usage_key):
+			put[usage_key] = usage
+		if start and entry and entry.get("reasons"):
+			# Model justifications belong to the same revision as their registration.
+			changes = [dict(reason, **stamp, session=actor, project_id=project) for reason in entry["reasons"]]
+			put.update(records.command(state, changes)["put"])
+		if entry and run.get("tasks"):
+			plugin = host.progress_plugin()
+			if callable(getattr(plugin, "run_changes", None)):
+				plugin.run_changes(state, dict(entry, tasks=run["tasks"]), put, ended=not start, entries=entries)
+		if put:
+			revisions.publish(LEDGER, by=actor, project=project, op="start" if start else "measure" if old else "finish",
+			                  put=put, **stamp)
+		return old
+
+	os.makedirs(os.path.dirname(master_lock.GUARD), exist_ok=True)
 	with (contextlib.nullcontext() if guarded else open(master_lock.GUARD, "a+")) as g:
 		if g is not None:
 			locking.lock_ex(g)
-		rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
-		lookup_run = run_id or (row or {}).get("run_id")
-		match_any = dedupe and not run_id
-		key = (row or {}).get("project_id") or running.agent_project(name) or project_for_tasks(tasks)
-		old = next((p for _, p, _ in reversed(rows) if p and p.get("agent") == name and p.get("event") != "verdict"
-		            and p.get("project_id", "home") == key
-		            and (match_any or (lookup_run and lookup_run == p.get("run_id")))), None)
-		if old is None:
-			if row is not None:
-				sf.append_jsonl(LEDGER, [row])
-		elif tasks and not old.get("tasks"):
-			old["tasks"] = list(tasks)
-			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
-		if old:
-			history = [dict(p) for _, p, _ in rows if p and p.get("agent") == name and p.get("project_id", "home") == key]
-			current = next(p for p in reversed(agent_runs(history)) if p.get("run_id") == old.get("run_id"))
-			if not row:
-				return current
-			known = _submod("agent_metadata").known
-			feedback = {k: row[k] for k in ("result", "rework", "note") if k in row}
-			for key in ("provider", "model", "model_id", "kind"):
-				if known(row.get(key)) and not known(current.get(key)):
-					feedback[key] = row[key]
-			if "tokens" not in current and "tokens" in row:
-				feedback["tokens"] = row["tokens"]
-			if any(current.get(k) != v for k, v in feedback.items()):
-				verdict = dict(time=row["time"], project_id=old.get("project_id", "home"), agent=name, event="verdict", feedback=feedback)
-				if old.get("run_id"):
-					verdict["run_id"] = old["run_id"]
-				sf.append_jsonl(LEDGER, [verdict])
-			return current
-		return old
+		return store._with_ledger_lock(update)
+
+
+def _stage_charges(state, run, usage, put, size, saved, stamp):
+	"""Allocate only previously uncharged measurements and retain independent size corrections."""
+	from smk.ledger import records, format
+	tasks, run_id = run["tasks"], run.get("run_id")
+	missing = [n for n in tasks if f"T{n}" not in state.values]
+	if missing:
+		print(f"WARNING: no such task {missing}. Usage remains unallocated.", file=sys.stderr)
+		return
+	owners = [state.values[f"T{n}"].get("project_id", "home") for n in tasks]
+	evs = records.facts(state)
+	fields = [k for k in ("tokens", "seconds") if k in usage and
+	          (usage.get("charged") is False or k in usage.get("unallocated", ()))]
+	duplicates = format.tasks_with_agent_tokens(tasks, run["agent"], evs, run_id) if "tokens" in fields else []
+	if duplicates:
+		if saved is not None:
+			saved["duplicate_tasks"] = duplicates
+		fields = []
+	if fields:
+		usage.pop("charged", None)
+		usage.pop("unallocated", None)
+		for key, value in dict(stamp, order=[state.n + 1, 0], date=stamp["ts"][:10]).items():
+			usage.setdefault(key, value)
+		if any(p != run["project_id"] for p in owners):
+			usage["owners"] = owners
+		if saved is not None:
+			charges = list(records.allocations(run, usage))
+			for ev in charges:
+				for k in ("tokens", "seconds"):
+					if k not in fields:
+						ev.pop(k, None)
+			saved.update(tokens=charges, events=evs)
+	if size and not any(e.get("event") == "size" and e.get("run_id") == run_id and run_id and
+	                    all(e.get(k, 0) == size.get(k, 0) for k in ("files", "plus", "minus", "assets")) for e in evs):
+		ev = dict(stamp, kind="t", id=tasks[0], event="size", agent=run["agent"], run_id=run_id,
+		          project_id=owners[0], date=stamp["ts"][:10], **size)
+		put.update(records.command(state, [ev])["put"])
+		if saved is not None:
+			saved["size"] = ev
 
 
 

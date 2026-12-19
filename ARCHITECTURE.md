@@ -22,7 +22,7 @@ Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-mas
 | `dashboard.py`, `assets/v2/` | HTTP server entry point and browser assets |
 | `code-search.py`, `doc-search.py`, `index-watch.py`, `search-mcp.py` | Index queries, background indexing and MCP |
 | `providers/`, `templates/` | Provider implementations and templates for hooks, rules, briefs and handover |
-| `plugins/`, `briefs/`, `session-master-config.json` | Project files preserved across upgrades |
+| `plugins/`, `briefs/`, `session-master-config.json` | Project files preserved across upgrades, except for the stock task progress plugin replaced during ledger migration |
 
 ## Layers
 
@@ -30,7 +30,7 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 
 | Level | Packages under [`smk/`](session-master-kit/smk/) | Responsibilities |
 |---|---|---|
-| 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and rollback |
+| 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and recovery |
 | 6 | `upkeep`, `pluginhost` | Maintenance, archiving, recurring tasks, plugin loading and compatibility |
 | 5 | `agents`, `copies`, `usage`, `search`, `workers` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model, test worker supervision |
 | 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
@@ -59,14 +59,14 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | Package | Modules |
 |---|---|
 | `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs` |
-| `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `timefmt` |
+| `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
 | `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
-| `install` | `install_check`, `installer`, `master_hooks`, `retired` |
-| `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `question_cmds`, `replay`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
-| `pluginhost` | `facade`, `loader`, `names` |
+| `install` | `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
+| `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `progress`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `pluginhost` | `drift`, `facade`, `loader`, `names` |
 | `project` | `config`, `folders`, `record`, `registry` |
 | `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
@@ -134,7 +134,14 @@ in a child process. `names.py` and `forward.py` map names from `dashboard.py`, `
 
 The [state folder](INSTRUCTIONS.md#project-and-state-folder) defaults to `~/.cache/claude-master/<project folder name>/`.
 It holds the master lock, inbox and agent registry. A new claim advances the fencing token used to reject stale writes.
-The [ledger](INSTRUCTIONS.md#ledger) defaults to `docs/ledger.jsonl` in the project. Replaying events rebuilds the task and question views.
+The [ledger](INSTRUCTIONS.md#ledger) defaults to `docs/ledger.jsonl` in the project. Each accepted command writes one ordered JSON object.
+`put` contains the complete replacement values of the records that changed. For example, an answer updates the question summary
+and adds a turn. A handling receipt names that turn. Task dependencies, progress and run measurements have independent keys.
+
+Writers validate permissions and current revisions under the project lock before replacing the active file. At 4 MiB the next
+writer seals the segment in `ledger.jsonl.history/` and verifies a snapshot before starting the next segment. Keep this folder
+with the ledger. The reader loads the latest verified snapshot, then replays the remaining lines. Missing or invalid snapshots
+can be rebuilt from the ordered JSONL segments. Archiving a closed item changes its visibility without removing its history.
 
 ## Where to add things
 
@@ -155,5 +162,5 @@ files such as `archiver.py` and `index-watch.py`. For 11.9 plugins,
 reports legacy and unknown names.
 
 `installer.py` delegates to `smk.install.installer`. Updates copy the package before the loader and write `VERSION` last.
-The installer compares retired files with [release hashes](session-master-kit/smk/install/retired.py), saves matching files
-for [rollback](INSTRUCTIONS.md#self-test-and-rollback) and reports local edits. `install PROJECT --rollback` restores the previous kit.
+The installer compares retired files with [release hashes](session-master-kit/smk/install/retired.py), temporarily saves matching files
+for [automatic recovery](INSTRUCTIONS.md#self-test-and-recovery) and reports local edits.

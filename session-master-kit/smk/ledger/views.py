@@ -36,7 +36,7 @@ def _view_head(path, default):
 	"""Return the part of a markdown view above its "## Open" heading (`default` when the view does not exist)."""
 	try:
 		return _read_markdown(path).partition("\n## Open\n")[0].rstrip("\n") + "\n"
-	except FileNotFoundError:
+	except (FileNotFoundError, UnicodeDecodeError):
 		return default
 
 
@@ -70,17 +70,19 @@ def write_view(kind):
 	"""Atomically regenerate the markdown view from the ledger under the co-located ledger flock."""
 	def _do_write():
 		"""Regenerate the view file of KIND from the ledger (keeps a backup copy when the file was edited by hand)."""
+		places.ledger_mode()
 		path, headdef, tail = (places.q_path(), Q_HEAD, "Answered") if kind == "q" else (places.t_path(), T_HEAD, "Done")
 		events = store.ledger_events()
 		author = {} if kind == "q" else None
 		opn, closed = replay.ledger_replay(kind, events, author=author)
-		text = _view_head(path, headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
+		head = _view_head(path, None)
+		text = (head or headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
 		if author:
 			text += "\n## From author\n\n" + "\n".join(author.values())
 		views = host.up("_read_json")(_views_file(), {})
 		key = os.path.abspath(path)
 		cur = _sha_file(path)
-		if views.get(key) and cur and cur != views[key]:
+		if cur and (head is None or (views.get(key) and cur != views[key])):
 			view_check(kind)
 			shutil.copyfile(path, path + ".hand-edit.bak")
 		store._atomic_write_bytes(path, text.encode("utf-8"))
@@ -94,8 +96,8 @@ def write_view(kind):
 def ledger_hint():
 	"""Markdown present, ledger missing: one hint line."""
 	if not os.path.exists(places.ledger_path()) and (os.path.exists(places.q_path()) or os.path.exists(places.t_path())):
-		print("LEDGER: questions/tasks markdown exists but there is no ledger (%s): run `master.py ledger-import` once "
-		      "(keeps backups; until then the markdown files are edited directly)" % places.rel_repo(places.ledger_path()), file=sys.stderr)
+		print("Missing project ledger (%s). Run the installer to migrate existing tasks and questions."
+		      % places.rel_repo(places.ledger_path()), file=sys.stderr)
 
 
 def _field_date(e, name):
@@ -117,12 +119,10 @@ Q_HEAD = host.up("CONFIG").get("questions_head") or Q_HEAD	# 10.0.0: head of a N
 
 
 def q_load():
-	"""Return (head, open entries, answered entries) of the questions, from the ledger or the legacy markdown file."""
-	if places.ledger_mode():
-		view_check("q")
-		opn, ans = replay.ledger_replay("q", store.ledger_events())
-		return _view_head(places.q_path(), Q_HEAD), opn, ans
-	return _legacy_q_load()
+	"""Return the questions view from the ledger."""
+	view_check("q")
+	opn, ans = replay.ledger_replay("q", store.ledger_events())
+	return _view_head(places.q_path(), Q_HEAD), opn, ans
 
 
 def _legacy_q_load(path=None):
@@ -138,13 +138,8 @@ def _legacy_q_load(path=None):
 
 
 def q_save(head, opn, ans):
-	"""Persist the questions: in ledger mode regenerate the markdown view, otherwise rewrite the questions file directly."""
-	if places.ledger_mode():	# 9.9.0: the events were appended before; the file is regenerated from the ledger
-		write_view("q")
-		return
-	store.master_only_write(places.rel_repo(places.q_path()))
-	with open(places.q_path(), "w", newline="") as f:
-		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Answered\n\n" + "\n".join(ans))
+	"""Regenerate the questions view from the ledger."""
+	write_view("q")
 
 
 # ---- open-tasks file (numbered tasks file in the repo, master-only, like the questions file) ----
@@ -159,11 +154,9 @@ T_HEAD = host.up("CONFIG").get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW t
 
 def t_load(active_waits=None, dependencies=None):
 	"""Return (head, open entries, done entries), optionally including wait data from the same ledger replay."""
-	if places.ledger_mode():
-		view_check("t")
-		opn, done = replay.ledger_replay("t", store.ledger_events(), active_waits=active_waits, dependencies=dependencies)
-		return _view_head(places.t_path(), T_HEAD), opn, done
-	return _legacy_t_load()
+	view_check("t")
+	opn, done = replay.ledger_replay("t", store.ledger_events(), active_waits=active_waits, dependencies=dependencies)
+	return _view_head(places.t_path(), T_HEAD), opn, done
 
 
 def _legacy_t_load(path=None):
@@ -179,10 +172,5 @@ def _legacy_t_load(path=None):
 
 
 def t_save(head, opn, done):
-	"""Persist the tasks: in ledger mode regenerate the markdown view, otherwise rewrite the tasks file directly."""
-	if places.ledger_mode():
-		write_view("t")
-		return
-	store.master_only_write(places.rel_repo(places.t_path()))
-	with open(places.t_path(), "w", newline="") as f:
-		f.write(head + "\n## Open\n\n" + "\n".join(opn) + "\n## Done\n\n" + "\n".join(done))
+	"""Regenerate the tasks view from the ledger."""
+	write_view("t")

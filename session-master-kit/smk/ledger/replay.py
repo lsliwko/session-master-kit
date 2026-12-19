@@ -37,7 +37,7 @@ def question_threads(events):
 			thread["project"] = ev["project"]
 		if action == "set" and "topic" in ev:
 			thread["topic"] = ev["topic"]
-		thread["revision"] += 1
+		thread["revision"] = ev.get("thread_revision", thread["revision"] + 1)
 		if action == "edit":
 			if "title" in ev:
 				thread["title"] = ev["title"]
@@ -85,7 +85,7 @@ def question_threads(events):
 			message["superseded"] = True
 		thread["messages"].append(message)
 		if side == "master" and action != "superseded":
-			thread["master_revision"] = thread["revision"]
+			thread["master_revision"] = ev.get("revision", thread["revision"])
 		if item_facts._asks_author(ev) or action in ("add", "reopen"):
 			thread["turn"] = "author"
 		elif action in ("ask", "followup") or (action == "answer" and thread["starter"] == "author"):

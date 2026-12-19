@@ -1,6 +1,7 @@
 """Lease locks: a file with owner, heartbeat and time to live, reclaimed only from a dead owner."""
 import contextlib
 import json
+import math
 import os
 import time
 
@@ -35,7 +36,11 @@ class _LeaseGuard:
 	def __enter__(self):
 		"""Open the guard file and take its exclusive lock."""
 		self.f = locking._builtins_open(self.path, "a+")
-		locking.lock_ex(self.f)
+		try:
+			locking.lock_ex(self.f)
+		except BaseException:
+			self.f.close()	# A failed __enter__ has no matching __exit__.
+			raise
 		return self
 
 	def __exit__(self, *a):
@@ -60,8 +65,16 @@ def lease_state(path, ttl=None, now=None):
 		# unreadable/empty: a crash between the O_EXCL create and the write. A live holder rewrites it within microseconds and then
 		# heartbeats (mtime moves), so an unchanged mtime older than 2 * ttl is reclaimable (10.8.1: was 10 * ttl > every caller's timeout)
 		return "stale" if age > 2 * (ttl or LEASE_TTL) else "unknown"
-	t = float(d.get("ttl") or ttl or LEASE_TTL)
-	if -t <= now - float(d.get("heartbeat") or 0) <= t:	# a heartbeat more than a TTL in the future = the clock was stepped back: judged by the owner, not trusted
+	raw_ttl, raw_heartbeat = d.get("ttl", ttl or LEASE_TTL), d.get("heartbeat", 0)
+	if isinstance(raw_ttl, bool) or isinstance(raw_heartbeat, bool):
+		return "unknown"
+	try:
+		t, heartbeat = float(raw_ttl), float(raw_heartbeat)
+	except (TypeError, ValueError, OverflowError):
+		return "unknown"
+	if not math.isfinite(t) or t <= 0 or not math.isfinite(heartbeat) or heartbeat < 0:
+		return "unknown"
+	if -t <= now - heartbeat <= t:	# a heartbeat more than a TTL in the future = the clock was stepped back: judged by the owner, not trusted
 		return "held"
 	st = processes.owner_state({"pid": d.get("pid"), "lstart": d.get("lstart")})
 	return {"dead": "stale", "alive": "alive"}.get(st, "unknown")
@@ -82,6 +95,7 @@ def lease_acquire(path, ttl=None, holder="", timeout=None):
 def _wait_lease(path, ttl, holder, deadline, me, my_start, stack):
 	"""Publish contention until acquisition or timeout."""
 	n = denied = 0
+	began = time.monotonic()
 	while True:
 		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d" % (me, int(time.time() * 1000), n),
 		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
@@ -96,6 +110,7 @@ def _wait_lease(path, ttl, holder, deadline, me, my_start, stack):
 				raise OSError("cannot create lease %s: permission denied" % path)
 		if fd is not None:
 			with os.fdopen(fd, "wb") as f:
+				tok["acquired"] = tok["heartbeat"]	# Keep acquisition time across heartbeat updates.
 				f.write(json.dumps(tok).encode("utf-8"))
 			return tok
 		if lease_state(path, ttl) == "stale":
@@ -108,9 +123,11 @@ def _wait_lease(path, ttl, holder, deadline, me, my_start, stack):
 					else:
 						continue
 		if deadline is not None and time.time() >= deadline:
-			raise TimeoutError("lease %s held by %s" % (path, (_lease_read(path) or {}).get("holder") or "unknown"))
+			raise PC.state_files().lock_timeout(path, began, lease=_lease_read(path) or {})
 		if not n:
-			stack.enter_context(observations.waiting("lock:" + os.path.basename(path), (_lease_read(path) or {}).get("holder", ""), 0.25))
+			# Publish the initial owner sample only. Backoff and reclaim still use the live lease.
+			record = _lease_read(path) or {}
+			stack.enter_context(observations.waiting("lock:" + os.path.basename(path), record.get("holder", ""), 0.25, lease=record))
 		time.sleep(locking._backoff(n, 0.005, 0.25))
 		n += 1
 

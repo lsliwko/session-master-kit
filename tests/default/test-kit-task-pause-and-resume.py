@@ -111,9 +111,9 @@ ok(" pause " in out and " resume " in out, "t-history shows pause and resume")
 
 # an old ledger (no pause/resume events) replays unchanged
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
-old = [e for e in events if e.get("event") not in ("pause", "resume")]
+old = [e for e in events if e.get("op") not in ("pause", "resume")]
 before = view()
-open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in old))
+open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
 run("t-status", "4", "doing: x")
 rc, out, _ = run("t-list")
 ok(rc == 0 and "PAUSED" not in out and "T4 [doing: x" in out, "ledger without pause events replays and lists normally")

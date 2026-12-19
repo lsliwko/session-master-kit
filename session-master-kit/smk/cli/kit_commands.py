@@ -30,13 +30,13 @@ def cmd_plugins(name, a):
 
 
 def cmd_install(name, a):
-	"""install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]: install or upgrade the kit in a project."""
-	rest = [x for x in a if x not in ("--dry-run", "--prune", "--no-self-test", "--rollback")]
+	"""install PROJECT [--dry-run] [--prune] [--no-self-test]: install or upgrade the kit in a project."""
+	rest = [x for x in a if x not in ("--dry-run", "--prune", "--no-self-test")]
 	if len(rest) != 1 or rest[0].startswith("-"):
-		sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\n  missing or wrong: PROJECT (the project folder)\n")
+		sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune] [--no-self-test]\n  missing or wrong: PROJECT (the project folder)\n")
 		sys.exit(2)
 	sys.exit(_submod("installer").install_kit(rest[0], dry="--dry-run" in a, prune="--prune" in a,
-	                     self_test="--no-self-test" not in a, rollback="--rollback" in a))
+	                     self_test="--no-self-test" not in a))
 
 
 def cmd_migrate(name, a):

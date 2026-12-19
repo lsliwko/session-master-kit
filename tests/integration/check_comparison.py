@@ -11,7 +11,8 @@ def report():
 	project = itlib.temp_project("comparison")
 	state = Path(project) / "state"
 	state.mkdir()
-	env = itlib.env_for(project, SESSION_MASTER_DIR=str(state), CLAUDE_MASTER_DIR=str(state))
+	path = state / "ledger.jsonl"
+	env = itlib.env_for(project, SESSION_MASTER_DIR=str(state), CLAUDE_MASTER_DIR=str(state), MASTER_LEDGER_FILE=str(path))
 	stats = [
 		dict(start="2025-03-01T23:58:00Z", duration_s=180, kind="agent", agent_id="first", fresh=100, base_context=25, peak_context=120),
 		dict(start="2025-03-02T01:00:00+01:00", kind="agent", agent_id="second", input=30, output=10, peak_context=50),
@@ -23,8 +24,9 @@ def report():
 		dict(time="2025-03-02T01:00:00Z", kind="code", agent_id="third", tokens=60),
 		dict(time="2025-03-01T00:00:00Z", kind="docs", tokens=20),
 	]
-	for name, rows in (("session-stats", stats), ("token-ledger", ledger)):
-		(state / (name + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+	(state / "session-stats.jsonl").write_text("".join(json.dumps(r) + "\n" for r in stats), encoding="utf-8")
+	fixture = itlib.tkit.load_path("ledger_fixture", str(Path(itlib.ROOT) / "tests/ledger_fixture.py"))
+	fixture.add_runs(path, ledger)
 	cmd = [sys.executable, "-I", "session-master-kit/master.py", "report", "--baseline", "2025-03-01..2025-03-02", "--current"]
 	code, out = itlib.run(cmd + ["2025-03-02..2025-03-03"], env=env, cwd=project)
 	assert code == 0 and "999" not in out, out

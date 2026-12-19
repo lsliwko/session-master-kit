@@ -13,6 +13,7 @@ import unittest
 import urllib.request
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -224,8 +225,7 @@ class ShellScripts(Project):
 		r = self.script("tasks-add.sh", "--dir", self.proj, "--project", "Some Label", "--title", "Wire it", "Do", "the", "thing")
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("added T1", r.stdout)
-		with open(os.path.join(self.proj, "docs", "ledger.jsonl"), encoding="utf-8") as f:
-			events = [json.loads(line) for line in f if line.strip()]
+		events = lf.facts(os.path.join(self.proj, "docs", "ledger.jsonl"))
 		added = [e for e in events if e.get("event") == "t-add" or e.get("title") == "Wire it"]
 		self.assertTrue(added, events)
 		self.assertIn("Some Label", json.dumps(added))

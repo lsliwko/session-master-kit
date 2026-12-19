@@ -70,6 +70,7 @@ def test_member_set_equals_11_9_0():
 	skip = changed()
 	code = "import json, types, inspect, kit_loader\nmod = kit_loader.providers(kit)\n" + inspect.getsource(members) + "\nprint(json.dumps(members(mod)))\n"
 	new = json.loads(child(code))
+	assert new["state_dir"] == "function(project, config=None, *, use_environment=True)", new["state_dir"]
 	assert set(old) - set(new) == set(skip["absent"]), sorted((set(old) - set(new)) ^ set(skip["absent"]))
 	assert set(new) - set(old) == set(skip["new"]), sorted(set(new) - set(old) ^ set(skip["new"]))
 	for name in sorted(set(old) & set(new)):

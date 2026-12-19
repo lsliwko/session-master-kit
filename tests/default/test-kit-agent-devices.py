@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402
 sys.path.pop(0)
 
@@ -19,7 +20,7 @@ P.env.update(HOME=P.tmp, USERPROFILE=P.tmp, CODEX_HOME=P.tmp, SESSION_MASTER_PRO
              MASTER_LEDGER_FILE=ledger, MASTER_NO_SELF_TEST="1", MASTER_TEST_LOAD="1", SMK_QUOTA_CACHE_ONLY="1")
 os.environ.clear()
 os.environ.update(P.env)
-tkit.write(ledger, json.dumps(dict(kind="t", event="add", id=1, title="Check", text="Run checks", ts="2025-01-01T00:00:00Z")) + "\n")
+lf.append(ledger, dict(kind="t", event="add", id=1, title="Check", text="Run checks", ts="2025-01-01T00:00:00Z"))
 kit = tkit.copy_kit(os.path.join(P.proj, "session-master-kit"), tkit.kit_dir(ROOT))
 tkit.write(os.path.join(kit, "session-master-config.json"), json.dumps({"devices": {
 	"test-box": {"label": "Test box", "hosts": ["build", "box.local", "192.0.2.3"], "locks": ["box.lock"]},
@@ -89,6 +90,15 @@ class AgentDevices(unittest.TestCase):
 		              proc(28, 22, "sftp person@[2001:db8::1]"), proc(29, 22, "echo ssh fake"), proc(30, 22, "podman ps"),
 		              proc(31, 20, "scp /scratch/unique-more/data guest@wrong:x")]
 		self.assertEqual(devices_for_agent(dict(self.job, work_dir="/scratch/unique")), ["Test box", "remote:hidden", "remote:other.example"])
+
+	def test_work_folder_boundary(self):
+		"""A work folder must start at an argument boundary, including quoted and assigned paths."""
+		entry = dict(self.job, work_dir="/app/")
+		self.rows += [proc(22, 20, "/opt/app/bin/ssh wrong"), proc(23, 20, "scp /opt/app/log other:x"),
+		              proc(24, 20, "/app/bin/ssh build"), proc(25, 20, "scp /app/log logs:x"),
+		              proc(26, 20, 'run "/app"'), proc(27, 26, "ssh quoted"),
+		              proc(28, 20, "run --work=/app"), proc(29, 28, "ssh assigned")]
+		self.assertEqual(devices_for_agent(entry), ["Test box", "remote:assigned", "remote:logs", "remote:quoted"])
 
 	def test_lock_markers_and_refresh(self):
 		"""A directory owner and a file marker apply only to the named job and only until the next scan."""

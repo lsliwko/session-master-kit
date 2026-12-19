@@ -13,6 +13,7 @@ Python 3.8+ standard library only. PC (platform_compat) is set by the loader.
 import itertools
 import json
 import os
+import stat
 import sys
 import time
 
@@ -29,6 +30,131 @@ class LockTimeout(OSError):
 	"""The lock of a state file is still held by another process after the wait time."""
 
 
+_LOCK_MARK = b"SMK1 "
+_LOCK_SELF = (None, None)
+
+
+def lock_identity():
+	"""Cache only our own start token, keyed by PID so a fork gets a new identity. Look it up before taking the lock."""
+	global _LOCK_SELF
+	pid = os.getpid()
+	if _LOCK_SELF[0] != pid:
+		try:
+			start = PC.lock_process_start(pid)
+		except Exception:
+			start = None
+		_LOCK_SELF = (pid, start or None)
+	return _LOCK_SELF
+
+
+def record_lock(f, identity):
+	"""Record the last acquisition in a dedicated guard, never replacing the locked inode or overwriting foreign data."""
+	try:
+		fd = f.fileno()
+		st = os.fstat(fd)
+		if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024 or os.path.islink(f.name):
+			return
+		# Leave byte zero to Windows byte-range locking. Use the same descriptor throughout.
+		pos = os.lseek(fd, 0, os.SEEK_CUR)
+		try:
+			if st.st_size:
+				os.lseek(fd, 0, os.SEEK_SET)
+				# A failed first write may have left only the reserved byte.
+				if os.read(fd, 1 + len(_LOCK_MARK)) not in (b"\0", b"\0" + _LOCK_MARK):
+					return
+			raw = json.dumps(dict(pid=identity[0], lstart=identity[1], acquired=time.time())).encode("ascii")
+			os.ftruncate(fd, 1)
+			os.lseek(fd, 1, os.SEEK_SET)
+			os.write(fd, _LOCK_MARK + raw)
+		finally:
+			os.lseek(fd, pos, os.SEEK_SET)
+	except Exception:
+		pass	# A diagnostic write must never invalidate a successful acquisition.
+
+
+def _lock_record(f):
+	"""Read a bounded snapshot after byte zero. A concurrent rewrite can leave an incomplete record."""
+	try:
+		fd = f.fileno()
+		if not stat.S_ISREG(os.fstat(fd).st_mode):
+			return {}
+		pos = os.lseek(fd, 0, os.SEEK_CUR)
+		try:
+			os.lseek(fd, 1, os.SEEK_SET)
+			raw = os.read(fd, 1024)
+		finally:
+			os.lseek(fd, pos, os.SEEK_SET)
+		if raw.startswith(_LOCK_MARK):
+			rec = json.loads(raw[len(_LOCK_MARK):])
+			if isinstance(rec, dict):
+				return rec
+	except (AttributeError, OSError, TypeError, ValueError, RecursionError):
+		pass
+	return {}
+
+
+def lock_details(record, waited=None):
+	"""Describe a guard or lease observation without changing the lock. A matching PID alone cannot establish identity."""
+	pid, start, acquired = (record.get(k) for k in ("pid", "lstart", "acquired"))
+	if type(pid) is not int or not 0 < pid <= 2147483647:
+		pid = None
+	if not isinstance(start, str) or not start.strip() or start == "0" or len(start) > 128 or not start.isprintable():
+		start = None
+	now = time.time()
+	if type(acquired) not in (int, float) or not 0 < acquired <= now:
+		acquired = None
+	state = "unknown"
+	if pid:
+		try:
+			current = PC.lock_process_start(pid)
+			if current == "":
+				state = "stale"
+			elif start and current and current != "0":
+				state = "alive" if current == start else "recycled"
+		except Exception:
+			pass	# Inaccessible process information is inconclusive.
+	return dict(pid=pid, lstart=start, acquired=acquired, owner_state=state,
+	            held_seconds=now - acquired if acquired else None, waited_seconds=waited)
+
+
+def lock_info(path):
+	"""Return the observed owner of a busy guard, or None for a free or missing guard. Never create a lock on inspection."""
+	try:
+		with open(path, "rb", buffering=0) as f:
+			if PC.lock_try(f):
+				PC.lock_un(f)
+				return None
+			record = _lock_record(f)
+	except FileNotFoundError:
+		return None
+	except OSError:
+		record = {}
+	return lock_details(record)
+
+
+def lock_timeout(path, began, guard=None, lease=None):
+	"""Build a one-line timeout with structured details. Do not retry the lock or read protected data after the deadline."""
+	waited = max(0.0, time.monotonic() - began)
+	if lease is None:
+		record = _lock_record(guard)
+		message = "%s is locked by another process" % path
+	else:
+		record = lease
+		message = "lease %s held by %s" % (path, record.get("holder") or "unknown")
+	info = lock_details(record, waited)
+	message += " (waited %s)" % PC.format_seconds(waited)
+	if info["pid"]:
+		message += " recorded owner pid=%d (%s)" % (info["pid"], info["owner_state"])
+		if info["lstart"]:
+			message += " lstart=%s" % info["lstart"]
+	if info["acquired"]:
+		message += " acquired=%s held %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(info["acquired"])),
+		                                     PC.format_seconds(info["held_seconds"]))
+	error = (LockTimeout if lease is None else TimeoutError)(message)
+	error.details = info
+	return error
+
+
 class locked:
 	"""Context manager: exclusive lock on `PATH + SUFFIX`, polled for at most WAIT seconds; raises LockTimeout, or OSError when the lock file cannot be opened."""
 
@@ -40,13 +166,16 @@ class locked:
 		"""Take the lock."""
 		os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
 		f = open(self.path, "a+")
-		end, n = time.monotonic() + self.wait, 0
 		try:
+			identity = lock_identity()
+			began = time.monotonic()
+			end, n = began + self.wait, 0
 			while not PC.lock_try(f):
 				if time.monotonic() >= end:
-					raise LockTimeout("%s is locked by another process (waited %s)" % (self.path, PC.format_seconds(self.wait)))
+					raise lock_timeout(self.path, began, f)
 				time.sleep(PC.backoff(n, 0.005, 0.1))
 				n += 1
+			record_lock(f, identity)
 		except BaseException:
 			f.close()
 			raise

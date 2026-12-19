@@ -1,8 +1,6 @@
 """Task loop (task_progress plugin): parallel slot math, push line texts, stop blocking, gaps, finished-agent nudge, config."""
-import contextlib
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -11,11 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
-os.environ.pop("MASTER_TASKS_FILE", None)	# the fixtures write their own docs/open-tasks.md (tests/test-kit.sh sets this variable)
 tp = tkit.load_path("task_progress_under_test", ROOT / "examples/plugins/task_progress.py")
 
 
@@ -153,20 +151,21 @@ class LedgerStates(unittest.TestCase):
 		self.assertEqual(tp._loop_tasks(titles, rows, 10 ** 6), {"pending": [4], "stalled": [], "unclosed": []})
 
 	def test_tasks_view_follows_the_kit_setting(self):
-		"""The ledger titles come from $MASTER_TASKS_FILE when set (a relocated tasks view), else docs/open-tasks.md."""
+		"""Only the selected ledger supplies titles, even with a conflicting view."""
 		with tempfile.TemporaryDirectory() as d:
-			os.makedirs(os.path.join(d, "docs"))
-			with open(os.path.join(d, "docs", "open-tasks.md"), "w") as f:
-				f.write("# Open tasks\n\n## Open\n\n### T1 | default\n- Status: open\n")
-			moved = os.path.join(d, "tasks.md")
-			with open(moved, "w") as f:
-				f.write("# Open tasks\n\n## Open\n\n### T2 | moved\n- Status: open\n\n## Done\n\n### T3 | old\n")
-			with patch.dict(os.environ, {"MASTER_TASKS_FILE": moved}):
-				self.assertEqual(sorted(tp._load_ledger_titles(d)), [2, 3])
-				self.assertEqual((tp._load_ledger_titles(d)[3]["open"]), False)
-			with patch.dict(os.environ, {}, clear=False):
-				os.environ.pop("MASTER_TASKS_FILE", None)
-				self.assertEqual(list(tp._load_ledger_titles(d)), [1])
+			master = tkit.load("master")
+			default, moved = Path(d) / "ledger.jsonl", Path(d) / "other.jsonl"
+			tasks = Path(d) / "tasks.md"
+			tasks.write_text("## Open\n### T9 | ignored\n- Status: open\n")
+			lf.append(default, dict(kind="t", id=1, event="add", title="default"))
+			lf.append(moved, dict(kind="t", id=2, event="add", title="moved"),
+			          dict(kind="t", id=3, event="add", title="old"), dict(kind="t", id=3, event="done", text="ok"))
+			with patch.dict(os.environ, MASTER_TASKS_FILE=str(tasks), MASTER_LEDGER_FILE=str(moved)):
+				titles = tp._load_ledger_titles(d, master)
+				self.assertEqual(sorted(titles), [2, 3])
+				self.assertFalse(titles[3]["open"])
+				os.environ["MASTER_LEDGER_FILE"] = str(default)
+				self.assertEqual(list(tp._load_ledger_titles(d, master)), [1])
 
 	def test_corrupt_rows_and_titles(self):
 		"""Corrupt rows and ledger entries are skipped, never raised."""
@@ -230,46 +229,45 @@ class Reconcile(unittest.TestCase):
 		tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(tmp.cleanup)
 		self.dir = Path(tmp.name)
-		self.conn = sqlite3.connect(self.dir / "p.db", isolation_level=None)
-		self.addCleanup(self.conn.close)
-		tp._init_db(self.conn)
+		self.book = lf.Progress(self, self.dir, tp, (7, 8, 9, 120))
 		self.procs = self.dir / "procs.json"
 
 	def state(self, tid):
 		"""(state, updated_by) of task TID."""
-		return self.conn.execute("SELECT state, updated_by FROM task_progress WHERE task_id=?", (tid,)).fetchone()
+		row = self.book.row(tid)
+		return row["state"], row["updated_by"]
 
 	def test_master_status_text_after_agent_start(self):
 		"""Agent started T120, the master wrote a status text, the agent finished -> review."""
-		tp.upsert_task_progress(self.conn, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
-		tp.upsert_task_progress(self.conn, 120, actor="master", note="fixed in clone", now=200)
+		self.book.update(120, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
+		self.book.update(120, actor="master", note="fixed in clone", now=200)
 		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "run_id": "run", "tasks": [120], "done": True}]))
-		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [120])
+		self.assertEqual(tp.reconcile_owners(str(self.procs), str(self.dir), now=300), [120])
 		self.assertEqual(self.state(120)[0], "review")
 
 	def test_master_started_task_kept(self):
 		"""The master set in_progress itself after the agent finished: kept."""
-		tp.upsert_task_progress(self.conn, 7, state="in_progress", actor="job-f", now=100)
-		tp.upsert_task_progress(self.conn, 7, state="idle", actor="job-f", now=150)
-		tp.upsert_task_progress(self.conn, 7, state="in_progress", actor="master", now=200)
+		self.book.update(7, state="in_progress", actor="job-f", now=100)
+		self.book.update(7, state="idle", actor="job-f", now=150)
+		self.book.update(7, state="in_progress", actor="master", now=200)
 		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "tasks": [7], "done": True}]))
-		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [])
+		self.assertEqual(tp.reconcile_owners(str(self.procs), str(self.dir), now=300), [])
 		self.assertEqual(self.state(7)[0], "in_progress")
 
 	def test_linked_agent_still_running_kept(self):
 		"""Another linked agent still runs: kept."""
-		tp.upsert_task_progress(self.conn, 8, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
-		tp.upsert_task_progress(self.conn, 8, actor="master", note="x", now=200)
+		self.book.update(8, state="in_progress", actor="job-f", origin="agent", owner_run="run", now=100)
+		self.book.update(8, actor="master", note="x", now=200)
 		self.procs.write_text(json.dumps([{"kind": "agent", "agent": "job-f", "run_id": "run", "tasks": [8], "done": True},
 		                                  {"kind": "agent", "agent": "job-g", "tasks": [8]}]))
-		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [])
+		self.assertEqual(tp.reconcile_owners(str(self.procs), str(self.dir), now=300), [])
 
 	def test_corrupt_registry_entries(self):
 		"""An invalid registry and a name without a run ID cannot prove ownership."""
-		tp.upsert_task_progress(self.conn, 9, state="in_progress", actor="job-f", now=100)
+		self.book.update(9, state="in_progress", actor="job-f", now=100)
 		self.procs.write_text(json.dumps([1, "x", None, {"kind": "agent", "agent": "job-x", "tasks": 5},
 		                                  {"kind": "agent", "agent": "job-f", "tasks": [9], "done": True}]))
-		self.assertEqual(tp.reconcile_owners(self.conn, str(self.procs), str(self.dir), now=300), [])
+		self.assertEqual(tp.reconcile_owners(str(self.procs), str(self.dir), now=300), [])
 
 
 class Hooks(unittest.TestCase):
@@ -280,17 +278,18 @@ class Hooks(unittest.TestCase):
 		self.addCleanup(tmp.cleanup)
 		self.root = Path(tmp.name)
 		(self.root / "docs").mkdir()
-		(self.root / "docs/open-tasks.md").write_text(
+		self.blocks(
 			"## Open\n" + "".join("### T%d | task\n- Status: open\n" % i for i in range(1, 9)))
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			tp._init_db(db)
+		self.book = lf.Progress(self, self.root, tp, (120,))
 		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=lambda n: str(self.root / n))
 		tp.register(self.api)
 		self.prompt = self.api.on_prompt.call_args.args[0]
 		self.stop = self.api.on_stop.call_args.args[0]
 		P = SimpleNamespace(saved_settings=lambda *a: {}, context_limits=lambda *a: {"task_loop_enabled": True})
 		self.owner = dict(pid=1, lstart="s", provider="claude", fence_token=1)
-		self.master = SimpleNamespace(P=P, owner_state=lambda row: "alive", CONFIG={}, read_lock=lambda: self.owner, watchdog_lines=lambda: [])
+		ledger = tkit.load("master")._submod("ledger")
+		self.master = SimpleNamespace(t_load=lambda: ("", self.opened, []), t_num=ledger.t_num, q_field=ledger.q_field,
+		                              P=P, owner_state=lambda row: "alive", CONFIG={}, read_lock=lambda: self.owner, watchdog_lines=lambda: [])
 		self.now = 1000000000.0
 
 	def procs(self, entries):
@@ -337,7 +336,7 @@ class Hooks(unittest.TestCase):
 
 	def test_prompt_starts_independent_tasks_and_names_shared_files(self):
 		"""File conflicts are reported and explicit dependency waits are silent."""
-		(self.root / "docs/open-tasks.md").write_text(
+		self.blocks(
 			"## Open\n### T1 | lock clash\n- Task: Files: ./shared.py\n- Status: open\n"
 			"### T2 | ready\n- Task: edit a file\n  Files: next.py\n- Status: open\n"
 			"### T3 | batch clash\n- Task: Files: next.py\n- Status: open\n"
@@ -358,7 +357,7 @@ class Hooks(unittest.TestCase):
 
 	def test_prompt_names_load_disk_and_quota(self):
 		"""Resource checks name the waiting task and leave the stop hook unblocked."""
-		(self.root / "docs/open-tasks.md").write_text("## Open\n### T1 | pending\n- Status: open\n")
+		self.blocks("## Open\n### T1 | pending\n- Status: open\n")
 		self.master.load_1min = lambda: 18
 		self.master.load_limit_reason = lambda value: f"1-minute load {value:g} > 12"
 		self.assertEqual(self.call(self.prompt, "hi", {}), ["task loop: waiting T1 — 1-minute load 18 > 12"])
@@ -379,13 +378,13 @@ class Hooks(unittest.TestCase):
 
 	def test_no_pending_no_block(self):
 		"""Check: no pending no block."""
-		(self.root / "docs/open-tasks.md").write_text("## Open\n### T1 | t\n- Status: blocked\n")
+		self.blocks("## Open\n### T1 | t\n- Status: blocked\n")
 		self.assertIsNone(self.call(self.stop, {}))
 		self.assertIsNone(self.call(self.prompt, "hi", {}))
 
 	def test_finished_agent_nudged_once(self):
 		"""Check: finished agent nudged once."""
-		(self.root / "docs/open-tasks.md").write_text("## Open\n### T2 | t\n- Status: blocked\n")
+		self.blocks("## Open\n### T2 | t\n- Status: blocked\n")
 		(self.root / "st.md").write_text("STATUS: DONE\n")
 		self.procs([{"kind": "agent", "agent": "job9", "status": "st.md", "tasks": [2]}])
 		first = self.call(self.stop, {})
@@ -399,16 +398,19 @@ class Hooks(unittest.TestCase):
 		self.assertEqual(tp._loop_settings(self.master.CONFIG)["inbox_gap_seconds"], 120)
 		self.assertEqual(tp._loop_settings(self.master.CONFIG)["interval_seconds"], 30)
 
+	def blocks(self, text):
+		"""Supply the open task blocks returned by the host ledger reader."""
+		self.opened = ["### " + block for block in text.split("### ")[1:]]
+
 	def ledger(self, *entries):
-		"""Write docs/open-tasks.md with (id, ledger status) ENTRIES in the Open section."""
-		(self.root / "docs/open-tasks.md").write_text(
+		"""Supply (id, ledger status) entries to the host."""
+		self.blocks(
 			"## Open\n" + "".join("### T%d | task\n- Status: %s\n" % e for e in entries))
 
 	def row(self, tid, state, updated_at, by="master"):
 		"""Insert one progress row."""
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			db.execute("INSERT OR REPLACE INTO task_progress(task_id,state,updated_at,updated_by,importance) VALUES(?,?,?,?,?)",
-			           (tid, state, updated_at, by, "medium"))
+		self.book.seed([(tid, state, updated_at, "medium")])
+		self.book.update(tid, actor=by, now=updated_at)
 
 	def status_file(self, name, text, age):
 		"""Write a status file NAME (relative to the project) whose mtime is AGE seconds before the fake clock."""
@@ -500,8 +502,7 @@ class Hooks(unittest.TestCase):
 		report = "DONE: finished\nCHECKS: passed\nJUDGEMENT CALLS: none\nRULES: read\nQUESTIONS: None.\nCOST: 0\nSTATUS: DONE\n"
 		self.procs([dict(kind="agent", agent="job-f", tasks=[120], run_id="run-f",
 		                 status=self.status_file("f.md", report, 10), worker_exit=self.now, worker_rc=0)])
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			tp.upsert_task_progress(db, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
+		self.book.update(120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
 		self.assertIsNone(self.call(self.stop, {}))
 		lines = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(lines), 1)
@@ -512,8 +513,7 @@ class Hooks(unittest.TestCase):
 	def test_worker_questions_and_failures_still_nudge(self):
 		"""An exit failure, a blocker or an actual question still needs the master."""
 		self.ledger((120, "in progress"))
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			tp.upsert_task_progress(db, 120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
+		self.book.update(120, state="in_progress", actor="job-f", origin="agent", owner_run="run-f", now=self.now - 100)
 		for rc, report in ((0, "QUESTIONS: Which option?\nSTATUS: DONE"), (1, "QUESTIONS: none\nSTATUS: DONE"),
 		                                  (0, "QUESTIONS: none\nSTATUS: BLOCKED"), (0, "QUESTIONS: none\nSTATUS: FAILED"),
 		                                  (0, "QUESTIONS:\n- Which option?\nCOST: 0\nSTATUS: DONE"), (0, "STATUS: DONE\nMore work")):

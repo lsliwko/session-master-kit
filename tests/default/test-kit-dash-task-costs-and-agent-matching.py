@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -43,8 +44,7 @@ EVENTS = [
 	{"ts": NOW, "kind": "t", "id": 1, "event": "add", "title": "Kit: loop handoff items"},
 	{"ts": NOW, "kind": "t", "id": 1, "event": "tokens", "tokens": 1000000, "seconds": 10, "agent": "t1-x", "model": "claude-sonnet-5-5"},
 ]
-with open(os.environ["MASTER_LEDGER_FILE"], "w", encoding="utf-8") as f:
-	f.write("".join(json.dumps(e) + "\n" for e in EVENTS))
+lf.append(os.environ["MASTER_LEDGER_FILE"], *EVENTS)
 
 
 def test_group_usd_from_tokens_events():
@@ -91,7 +91,7 @@ def test_agent_done_finds_tokens_by_task_prefix():
 	M.run_stats = fake_stats
 	M.agent_done("t136-dash-providers-20261214", kind="code")
 	assert asked[-1] == "t136", asked
-	rows = [json.loads(l) for l in open(M.LEDGER, encoding="utf-8")]
+	rows = lf.runs(M.ledger_path())
 	assert rows[-1]["tokens"] == 777 and rows[-1]["agent"] == "t136-dash-providers-20261214", rows
 
 

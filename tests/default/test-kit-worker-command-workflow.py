@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fixture_cli
+import ledger_fixture as lf
 import kit
 sys.path.pop(0)
 
@@ -16,7 +17,7 @@ class WorkerCommands(unittest.TestCase):
 	"""Run the real CLI in a private project with one worker and a competing file owner."""
 
 	def test_completion(self):
-		"""A refusal preserves both ledgers and claims. A retry preserves the next owner's claim."""
+		"""A refusal preserves the project ledger and claims. A retry preserves the next owner's claim."""
 		project = kit.temp_project()
 		root, state = Path(project.proj), Path(project.state)
 		master = Path(kit.copy_kit(root / kit.KIT_FOLDER, src=kit.kit_dir(sys.argv[1] if len(sys.argv) > 1 else None))) / "master.py"
@@ -68,10 +69,11 @@ class WorkerCommands(unittest.TestCase):
 		command(*finish, "5")
 		self.assertEqual(json.loads(kit.read(locks))["shared.txt"]["owner"], "editor")
 
-		row, = [json.loads(line) for line in kit.read(usage).splitlines()]
+		self.assertFalse(usage.exists())
+		row, = lf.runs(ledger)
 		self.assertEqual((row["agent"], row["run_id"], row["tasks"], row["tokens"], row["seconds"]),
 		                 ("review", worker["run_id"], [1, 2], 17, 5))
-		events = (json.loads(line) for line in kit.read(ledger).splitlines())
+		events = lf.facts(ledger)
 		charges = [(e["id"], e["agent"], e["run_id"], e["tokens"], e["seconds"]) for e in events if e["event"] == "tokens"]
 		self.assertEqual(charges, [(1, "review", worker["run_id"], 9, 3), (2, "review", worker["run_id"], 8, 2)])
 

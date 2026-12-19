@@ -393,6 +393,54 @@ print("diagnostic output", file=sys.stderr)
 		self.assertEqual((self.work / "codex.log").read_text().splitlines()[-1], "next")
 		self.assertEqual(len(self.stats()), 2)
 
+	def test_uncapped_codex(self):
+		"""Codex accepts an explicit uncapped launch and resume without passing the option to the worker."""
+		self.fake("codex", 'import sys\nassert "--no-runtime-limit" not in sys.argv\nprint("session id: sample")\n')
+		for flags in ([], ["--follow-up"]):
+			result = self.run_job(*flags, "job", self.brief, "--no-runtime-limit")
+			self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual([row["follow_up"] for row in self.stats()], [False, True])
+
+	def test_runtime_limit_validation(self):
+		"""Reject conflicting options, non-Codex jobs and invalid numbers before launching a worker."""
+		for flags in (["--no-runtime-limit", "--limit", "60"], ["--limit", "1", "--no-runtime-limit"],
+		              ["--provider", "gemini", "--no-runtime-limit"], ["--no-runtime-limit", "--startup-timeout", "0"]):
+			with self.subTest(flags=flags):
+				self.assertEqual(self.run_job("job", self.brief, *flags).returncode, 2)
+		self.assertFalse(self.work.exists())
+
+	def test_runtime_waits(self):
+		"""An uncapped job still polls for stop requests. A finite job still times out."""
+		with mock.patch.dict(os.environ, self.env):
+			runner = tkit.load("master", folder=self.kit, register=True)._submod("agent_run")
+		provider = mock.Mock(NAME="gpt", AGENT_STARTUP="header")
+		with mock.patch.object(runner, "_run_chain", return_value=0) as run:
+			runner.main(["job", str(self.brief)])
+			defaults = run.call_args[0][0]
+			self.assertEqual(runner._runtime_seconds(defaults, provider), 3600)
+			runner.main(["job", str(self.brief), "--no-runtime-limit"])
+			uncapped = run.call_args[0][0]
+			self.assertEqual(uncapped.startup_timeout, 60)
+		opts = mock.Mock(no_runtime_limit=False, limit=0.5)
+		self.assertEqual(runner._runtime_seconds(opts, provider), 30)
+		for value in (0, -1, float("nan"), float("inf"), 1e308):
+			opts.limit = value
+			with self.assertRaises(ValueError):
+				runner._runtime_seconds(opts, provider)
+		unlimited = runner._runtime_seconds(uncapped, provider)
+		self.assertEqual(unlimited, float("inf"))
+		proc = mock.Mock()
+		proc.poll.return_value = None
+		with self.assertRaises(subprocess.TimeoutExpired):
+			next(runner._startup_lines(None, proc, time.monotonic() - 1, lambda: None))
+		proc.wait.side_effect = subprocess.TimeoutExpired("worker", 0.25)
+		stop = mock.Mock(side_effect=[None, PC.StopRequested(15)])
+		with self.assertRaises(PC.StopRequested):
+			PC.wait_worker(proc, unlimited, stop)
+		proc.wait.assert_called_once_with(timeout=0.25)
+		with self.assertRaises(subprocess.TimeoutExpired):
+			PC.wait_worker(proc, time.monotonic() - 1, lambda: None)
+
 	def test_invalid_startup(self):
 		"""Reject an invalid deadline before launch and bound even a header without newlines."""
 		for value in ("0", "inf", "nan", "-1"):

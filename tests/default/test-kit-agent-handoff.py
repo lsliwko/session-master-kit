@@ -2,16 +2,15 @@
 """Agent handoff at the context limit: limits per model and provider (providers.agent_limits), the messages of context-cap-hook.py,
 the HANDOFF state in the registry and the task loop, and `master.py brief JOB --continue`.
 Usage: python3 test-kit-agent-handoff.py [KIT_PROJECT_ROOT]"""
-import contextlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -234,8 +233,7 @@ class Registry(Fx):
 		self.assertTrue(os.path.isfile(os.path.join(work, "keep.txt")))
 		self.end("STATUS: DONE")
 		self.m("agent-done", JOB, "--tokens", "90000")
-		with open(os.path.join(self.P, "docs", "ledger.jsonl"), encoding="utf-8") as f:
-			rows = [json.loads(l) for l in f if l.strip()]
+		rows = lf.facts(os.path.join(self.P, "docs", "ledger.jsonl"))
 		self.assertEqual(sum(r.get("tokens") or 0 for r in rows if isinstance(r.get("tokens"), int)), 300000, rows)
 
 	def test_continue_brief(self):
@@ -347,12 +345,11 @@ class Loop(Fx):
 		procs = os.path.join(self.T, "procs.json")
 		with open(procs, "w", encoding="utf-8") as f:
 			json.dump([dict(self.agent, run_id="run")], f)
-		with contextlib.closing(sqlite3.connect(os.path.join(self.T, "p.db"), isolation_level=None)) as db:
-			self.tp._init_db(db)
-			self.tp.upsert_task_progress(db, 5, state="in_progress", actor=JOB, origin="agent", owner_run="run", now=1000)
-			self.assertEqual(self.tp.reconcile_owners(db, procs, self.P, now=2000), [])
-			self.write("STATUS: DONE")
-			self.assertEqual(self.tp.reconcile_owners(db, procs, self.P, now=2000), [5])
+		book = lf.Progress(self, self.T, self.tp, (5,))
+		book.update(5, state="in_progress", actor=JOB, origin="agent", owner_run="run", now=1000)
+		self.assertEqual(self.tp.reconcile_owners(procs, self.P, now=2000), [])
+		self.write("STATUS: DONE")
+		self.assertEqual(self.tp.reconcile_owners(procs, self.P, now=2000), [5])
 
 
 if __name__ == "__main__":

@@ -483,6 +483,36 @@ class WorkSweep(unittest.TestCase):
 			clone.assert_called_once()
 			self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["alpha", "beta"])
 
+	def test_sweep_rechecks_question_references(self):
+		"""A new question protects its job without a boundary search for every unrelated name."""
+		from smk.agents import workdirs
+		ctx = self.sweep.Context()
+		items, _ = self.sweep.collect(ctx)
+		self.assertTrue(items[0]["ok"])
+		ledger = M._submod("ledger")
+		block = "### Q1 | Check /follow-up/, build.v2-job and longer-name-here\n"
+		unrelated = ["unrelated-job-%d" % n for n in range(64)]
+		with patch.object(ledger, "q_load", return_value=("", [block], [])), \
+		     patch.object(workdirs.re, "search", wraps=workdirs.re.search) as search:
+			keep = M.keep_jobs(known_jobs=unrelated + ["build.v2-job", "longer-name"], strict=True)
+			self.assertIn("open Q1", keep["build.v2-job"])
+			self.assertNotIn("longer-name", keep)
+			self.assertLess(sum(c.args[1] == block for c in search.call_args_list), len(unrelated))
+			self.assertEqual(self.sweep.apply(ctx, items)[:3], (0, 0, 0))
+		self.assertTrue(self.work.is_dir())
+
+	def test_sweep_probes_new_process_once(self):
+		"""A process registered after collection still protects the folder at the final check."""
+		ctx = self.sweep.Context()
+		items, _ = self.sweep.collect(ctx)
+		self.assertTrue(items[0]["ok"])
+		proc = dict(kind="proc", pid=HOLDER.pid, log=str(self.work / "run.log"))
+		M.write_procs(M.read_procs() + [proc])
+		with patch.object(M, "proc_alive", return_value=True) as alive:
+			self.assertEqual(self.sweep.apply(ctx, items)[:3], (0, 0, 0))
+			alive.assert_called_once_with(proc)
+		self.assertTrue(self.work.is_dir())
+
 	def test_reregistration_protects_finished_jobs_folder(self):
 		"""Re-registering with the old report survives both a previously collected sweep and the next loop sweep."""
 		ctx = self.sweep.Context()

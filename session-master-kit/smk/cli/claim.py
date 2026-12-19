@@ -44,6 +44,12 @@ def claim(name):
 	handover.handover_stale_line()
 	handover.start_load_line()
 	_submod("maintenance").hook_warning_line()
+	# A damaged plugin record or an inaccessible folder must not interrupt takeover.
+	try:
+		from smk.pluginhost import drift
+		drift.claim_line(home.PROJECT, home.KIT_DIR, home.CONFIG, home.STATE)
+	except (OSError, ValueError, TypeError, AttributeError) as ex:
+		print("Project plugin drift: unavailable (%s)" % ex)
 	_submod("machine_runs").register(name, me, start, prov)	# for the masters of other projects on this machine
 	other = _submod("machine_runs").other_masters_line()
 	if other:

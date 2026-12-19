@@ -88,8 +88,14 @@ def check_inbox_archive():
 			assert len(posts) == 3 and posts[1]["corrupt"] and posts[0]["text"] == posts[2]["text"] == "same", step
 
 			def snapshot():
-				"""Compare durable state byte for byte."""
-				return {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
+				"""Compare durable state byte for byte. Each retry records its own guard acquisition."""
+				files = {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
+				guard = state / "master.json.flock"
+				if files.get(guard, b"").startswith(b"\0SMK1 "):
+					owner = json.loads(files[guard][6:])
+					assert set(owner) == {"pid", "lstart", "acquired"} and owner["pid"] > 0 and owner["acquired"] > 0
+					files[guard] = b"\0SMK1 "
+				return files
 
 			before = snapshot()
 			for _ in range(2):

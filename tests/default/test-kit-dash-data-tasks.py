@@ -6,11 +6,11 @@ Usage: python3 test-kit-dash-data-tasks.py KIT_PROJECT_ROOT"""
 import json
 import os
 import re
-import sqlite3
 import sys
 
 os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import dashfix as F  # noqa: E402
 
 XFAIL = {}	# T145 #10 is fixed: its test is a regular check now
@@ -116,7 +116,7 @@ def test_api_task_loop_status_and_hints():
 	ledger = F.ENV["MASTER_LEDGER_FILE"]
 	with open(ledger, encoding="utf-8") as f:
 		events = [json.loads(line) for line in f]
-	next(e for e in events if e["kind"] == "t" and e["event"] == "add" and e["id"] == 1)["text"] += "\nFiles: shared.py"
+	next(e["put"]["T1"] for e in events if "T1" in e["put"])["text"] += "\nFiles: shared.py"
 	tasks = "".join(json.dumps(e) + "\n" for e in events)
 	for limit, label in ((0, "no limit"), (2, "2")):
 		with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"max_parallel": limit, "require_quota": False})),
@@ -162,16 +162,14 @@ def test_t_list_matches_dashboard():
 
 
 def test_zz_t145_10_prerelease_clears_task_progress_row():
-	"""T145 #10: a task that got `t-prerelease` or `t-done` has no in_progress row left in task_progress.db."""
+	"""T145 #10: a task that got `t-prerelease` or `t-done` has no in_progress row left in the ledger."""
 	F.cli("t-add", "--title", "Row check", "x", check=True)
 	rc, out = F.cli("t-list")
 	tid = max(int(m) for m in re.findall(r"^T(\d+) ", out, flags=re.M))
 	F.cli("t-est", tid, "--state", "in_progress", check=True)
 	F.cli("t-prerelease", tid, "waits", check=True)
-	db = sqlite3.connect(os.path.join(F.STATE, "plugins", "task_progress", "task_progress.db"))
-	row = db.execute("select state from task_progress where task_id=?", (tid,)).fetchone()
-	db.close()
-	assert row is not None and row[0] != "in_progress", row
+	row = lf.values(F.ENV["MASTER_LEDGER_FILE"])[f"T{tid}/progress"]
+	assert row["state"] == "done", row
 
 
 def test_zz_t145_11_state_agrees_with_t_list():

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Status views and periodic status closure in an isolated project."""
 import io
-import json
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import time
@@ -13,6 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -46,7 +45,7 @@ class StatusList(unittest.TestCase):
 		cls.master = tkit.load_path("kit_status_list", kit / "master.py", register=True)
 
 	def setUp(self):
-		"""Start with one open task and two closed tasks in the legacy task file."""
+		"""Start with one open task and two closed tasks in the ledger."""
 		for folder in (self.state, self.status_dir):
 			shutil.rmtree(folder, ignore_errors=True)
 			folder.mkdir(parents=True)
@@ -54,6 +53,8 @@ class StatusList(unittest.TestCase):
 		for path in (self.questions, self.ledger):
 			if path.exists():
 				path.unlink()
+		lf.append(self.ledger, *(dict(kind="t", id=i, event="add", title="Verify" if i == 3 else "done") for i in (1, 2, 3)),
+		          [dict(kind="t", id=i, event="done", text="done") for i in (1, 2)])
 
 	def status(self, name, contents=b"- started\n", age=0):
 		"""Write a report with an optional age well away from the display thresholds."""
@@ -137,28 +138,24 @@ class StatusList(unittest.TestCase):
 	def test_blocked_task_note(self):
 		"""A progress note explains a blocked task in the status report."""
 		self.tasks.write_text("# Tasks\n\n## Open\n\n### T3 | Verify\n- Status: open\n\n## Done\n", encoding="utf-8")
-		db = self.state / "plugins" / "task_progress" / "task_progress.db"
-		db.parent.mkdir(parents=True)
-		conn = sqlite3.connect(db, isolation_level=None)
-		try:
-			conn.execute("CREATE TABLE task_progress (task_id INTEGER, state TEXT, note TEXT, updated_at REAL)")
-			conn.execute("INSERT INTO task_progress VALUES (3, 'blocked', 'Needs sample data', 1000)")
-			self.assertNotIn("Needs sample data", self.view())
-			registered = patch.object(self.master, "load_plugins", return_value=[{"state": "loaded", "task_progress": object(), "status": [], "name": "task_progress", "warnings": []}])
-			registered.start()
-			self.addCleanup(registered.stop)
-			self.assertIn("T3 [blocked: Needs sample data]", self.view())
-			out = io.StringIO()
-			with redirect_stdout(out):
-				self.master.tooling_main("t-list", [])
-			self.assertIn("T3 [blocked: Needs sample data]", out.getvalue())
-			conn.execute("UPDATE task_progress SET note='paused until after review'")
-			events = [dict(kind="t", id=3, event="add", title="Verify", text="Check"),
-			          dict(kind="t", id=3, event="resume", ts="2025-01-01T00:00:00Z")]
-			self.ledger.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
-			self.assertNotIn("paused until after review", self.view())
-		finally:
-			conn.close()
+		row = dict(state="blocked", note="Needs sample data", updated_at=1000)
+		self.assertNotIn("Needs sample data", self.view())
+		lf.put(self.ledger, {"T3/progress": row})
+		self.assertIn("T3 [blocked: Needs sample data]", self.view())
+		registered = patch.object(self.master, "load_plugins", return_value=[{"state": "loaded", "task_progress": object(), "status": [], "name": "task_progress", "warnings": []}])
+		registered.start()
+		self.addCleanup(registered.stop)
+		self.assertIn("T3 [blocked: Needs sample data]", self.view())
+		out = io.StringIO()
+		with redirect_stdout(out):
+			self.master.tooling_main("t-list", [])
+		self.assertIn("T3 [blocked: Needs sample data]", out.getvalue())
+		lf.put(self.ledger, {"T3/progress": dict(row, note="paused until after review", origin="pause")})
+		plugin = tkit.load_path("status_progress", ROOT / "examples/plugins/task_progress.py")
+		book = lf.Progress(self, self.project, plugin)
+		book.change(3, "resume", ts="2025-01-01T00:00:00Z")
+		self.assertEqual(book.row(3)["note"], "")
+		self.assertNotIn("paused until after review", self.view())
 
 	def test_relink_running_agent(self):
 		"""Adding a task link to a foreground run preserves its launch and observed model."""
@@ -223,14 +220,14 @@ class StatusList(unittest.TestCase):
 		self.status("restarted", b"STATUS: DONE\nFollow-up started\n- next steps\n", age=7200)
 		self.status("stale-running", b"STATUS: RUNNING\n", age=7200)
 		self.master.write_procs(agents)
-		rows = [dict(agent="proven", run_id="now", tasks=[2]), dict(agent="proven", event="verdict", feedback={"result": "fixed"}),
+		rows = [dict(agent="proven", run_id="now", tasks=[2], result="fixed", feedback={"result": "fixed"}),
 		        dict(agent="legacy", result="good"), dict(agent="old-verdict", run_id="old", result="good")]
-		Path(self.master.LEDGER).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+		lf.add_runs(self.ledger, rows)
 		short = self.view()
 		for name in ("missing-result", "unknown-result", "open-task", "unknown-task", "unlinked", "old-verdict", "restarted", "stale-running"):
 			self.assertIn(name + " DONE NO STATUS LINE", short)
 		self.assertNotIn("QUIET", short)
-		self.assertTrue(short.rstrip().endswith("2 finished without a status line, 0 unregistered (status-all --full)"))
+		self.assertTrue(short.rstrip().endswith("2 finished without a status line, 0 unregistered (status-all --full)"), short)
 		full = self.view("--full")
 		for name in ("proven", "restarted", "stale-running"):
 			self.assertIn(name + " DONE NO STATUS LINE", full)

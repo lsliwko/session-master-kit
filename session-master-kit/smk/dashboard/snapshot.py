@@ -43,7 +43,7 @@ def project_snapshot(snapshot, key, panels=None):
 		view["sqlite"] = metrics_sqlite._collect_sqlite_stats(project_id=key)
 	ctx = snapshot.get("context") or {}
 	view["context"] = dict(ctx, subagents=[r for r in ctx.get("subagents", ()) if matches(r)])
-	if wants("context") and ("_inbox" in snapshot or "_unread" in snapshot):
+	if wants("context") and ("_inbox" in snapshot or "_unread" in snapshot) and (snapshot.get("master") or {}).get("inbox_unread", 0) is not None:
 		posts, cursor = snapshot.get("_inbox", ([], 0))
 		unread = snapshot.get("_unread", {}).get(key, 0) if "_unread" in snapshot else sum(matches(p) for p in posts[int(cursor or 0):])
 		view["master"] = dict(snapshot.get("master") or {}, inbox_unread=unread)

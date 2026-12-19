@@ -142,31 +142,18 @@ def _project_arg(value):
 
 def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include_exports=False):
 	"""Read conversation blocks and turns, optionally including requested or bookmarked archives."""
-	bookmarks = set()
-	receipts = {}
-	if places.ledger_mode():
-		events = store.ledger_events()
-		author = {}
-		threads = replay.question_threads(events)
-		opened, answered = replay.ledger_replay("q", events, author=author, threads=threads)
-		bookmarks = question_bookmarks(events)
-		receipts = {int(ev["id"]): ev.get("master_revision") for ev in events
-		            if ev["kind"] == "q" and ev["event"] == "read" and str(ev["id"]).isdigit()}
-		wanted = set(archive_ids) | (bookmarks if include_bookmarked_archives else set())
-		archived = archive.archived_questions(wanted - threads.keys(), threads)
-		answered.extend(archived.values())
-		for n in archived:
-			threads[n]["archived"] = True
-	else:
-		_, opened, answered = views._legacy_q_load()
-		threads, author = {}, {}
-		for block in opened + answered:
-			messages = [{"side": "master", "time": q_asked_dates(block)[0], "text": entries._question_text(block)}]
-			if block in answered:
-				messages.append({"side": "author", "time": views._field_date(block, "Status") or "",
-				                 "text": entries._question_text(block, "Answer")})
-			threads[replay.q_num(block)] = {"starter": "master", "turn": "author" if block in opened else "closed",
-			                         "messages": messages, "revision": len(messages)}
+	events = store.ledger_events()
+	author = {}
+	threads = replay.question_threads(events)
+	opened, answered = replay.ledger_replay("q", events, author=author, threads=threads)
+	bookmarks = question_bookmarks(events)
+	receipts = {int(ev["id"]): ev.get("master_revision") for ev in events
+	            if ev["kind"] == "q" and ev["event"] == "read" and str(ev["id"]).isdigit()}
+	wanted = set(archive_ids) | (bookmarks if include_bookmarked_archives else set())
+	archived = archive.archived_questions(wanted - threads.keys(), threads)
+	answered.extend(archived.values())
+	for n in archived:
+		threads[n]["archived"] = True
 	exports = host.submod("question_topics").statuses(threads) if include_exports else {}
 	for n, thread in threads.items():
 		if n in exports:
@@ -174,6 +161,9 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 		thread["bookmarked"] = n in bookmarks
 		thread["read"] = receipts.get(n) == thread["master_revision"] if "master_revision" in thread else None
 		handled = [m["handled"] for m in thread["messages"] if "handled" in m and not m.get("reopened")]
+		# Conversation follow-ups have no answer ID. They wait for a reply independently of earlier receipts.
+		if thread["turn"] == "master" and len(thread["messages"]) > 1 and "handled" not in thread["messages"][-1]:
+			handled.append(False)
 		thread["answer_handled"] = all(handled) if handled else None
 		thread["exchange_count"] = sum(m["side"] == thread["starter"] and not m.get("superseded")
 		                               for m in thread["messages"])

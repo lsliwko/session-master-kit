@@ -8,6 +8,7 @@ import atexit
 import hashlib, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -121,7 +122,7 @@ class Copies(unittest.TestCase):
 		self.assertEqual(rc, 1, out)
 		stop = out.strip().splitlines()[-1]
 		self.assertTrue(stop.startswith("STOPPED:"), out)
-		check = json.loads(read(ledger).splitlines()[-1])
+		check = lf.facts(ledger)[-1]
 		self.assertEqual((check["event"], check["scope"], check["outcome"]), ("check", scope, "failed"))
 		self.assertIn(check["tests"], stop)
 		log = "merge-copies" if scope == "default" else job

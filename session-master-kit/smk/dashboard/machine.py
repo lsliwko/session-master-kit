@@ -36,17 +36,16 @@ def resolve(key, home, rows):
 
 
 def _work(project, state, config):
-	"""Replay the selected ledger or its legacy Markdown files using this installation's readers."""
+	"""Replay the selected project's ledger using this installation's readers."""
 	ledger = shared.ledger
-	from smk.ledger import host, replay, store, views
+	from smk.ledger import host, records, replay, revisions
 	tooling = config.get("tooling") or {}
 	q = os.path.join(project, tooling.get("questions_file", "docs/open-questions.md"))
-	t = os.path.join(project, tooling.get("tasks_file", "docs/open-tasks.md"))
 	path = os.path.join(project, tooling.get("ledger_file") or os.path.join(os.path.dirname(q), "ledger.jsonl"))
 	author = {}
 	if os.path.isfile(path):
 		# Token events require activity lookups in the serving project's cache. This view only shows ledger status.
-		events = [e for _, e, _ in store.read_jsonl(path, store._is_event) if e and e["event"] != "tokens"]
+		events = [e for e in records.active(revisions.load(path)) if e["event"] != "tokens"]
 
 		def version():
 			"""Resolve version waits against the installed project."""
@@ -59,8 +58,7 @@ def _work(project, state, config):
 			tasks, done = replay.ledger_replay("t", events)
 			opened, answered = replay.ledger_replay("q", events, author=author)
 	else:
-		_, tasks, done = views._legacy_t_load(t)
-		_, opened, answered = views._legacy_q_load(q)
+		tasks, done, opened, answered = [], [], [], []
 
 	def item(block, task):
 		"""Expose text and status only, without pictures, file references or edit actions."""
@@ -82,8 +80,9 @@ def panels(row, ids):
 		raise api_core.ApiError(400, "bad_request", "Machine projects support tasks, questions and context only.")
 	data = _work(project, state, config) if set(ids) - {"context"} else {}
 	if "context" in ids:
-		lock = shared.PC.state_files().read_json(os.path.join(state, "master.json"), {}, dict)
-		status = shared.M.owner_state(lock)
+		load, lock, _why = shared.PC.state_files().load_json(os.path.join(state, "master.json"), dict)
+		lock = lock or {}
+		status = "unreadable" if load in ("damaged", "unreadable") else shared.M.owner_state(lock)	# a corrupt lock is not "no master"
 		master = {k: lock.get(k) for k in ("name", "pid", "provider", "since")}
 		data["context"] = {"master": dict(master, state=status, alive=status == "alive")}
 	return {key: data[key] for key in ids}

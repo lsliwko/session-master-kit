@@ -165,7 +165,6 @@ def test_task_model_override_requires_installed_local_model():
 	"""Check: task model override requires installed local model."""
 	original_detect = D.P.probe_ollama_models
 	original_run = D.subprocess.run
-	original_save = D._save_task_model_override
 	try:
 		D.subprocess.run = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("invalid model must be rejected before task submission"))
 		D.P.probe_ollama_models = lambda: ("unavailable", [])
@@ -177,14 +176,14 @@ def test_task_model_override_requires_installed_local_model():
 
 		calls = []
 		D.subprocess.run = lambda *args, **kwargs: calls.append(args[0]) or type("Proc", (), {"returncode": 0, "stdout": "Added T987", "stderr": ""})()
-		D._save_task_model_override = lambda *_args: None
 		ok, result = D._add_task("test", provider="ollama", model="installed")
 		assert ok and result["model_override"] == "installed"
-		assert len(calls) >= 1
+		add, = [cmd for cmd in calls if "t-add" in cmd]
+		assert add[add.index("--pref-model") + 1] == "installed"
+		assert add[add.index("--pref-provider") + 1] == "ollama"
 	finally:
 		D.P.probe_ollama_models = original_detect
 		D.subprocess.run = original_run
-		D._save_task_model_override = original_save
 
 
 def test_codex_catalog_pages_and_failures():

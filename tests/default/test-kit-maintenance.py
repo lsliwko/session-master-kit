@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -116,6 +117,8 @@ ok(got["interval_hours"] == 24 and got["archive_days"] == 30 and got["temp_days"
    and got["parts"]["temp"] is False and got["parts"]["logs"] is True and got["enabled"] is True, "settings: defaults, invalid values fall back", out)
 
 # ---- core: the three file parts, missing and as stand-ins
+rc, out = run("maintenance", "--dry-run", "--part", "agents,archive")
+ok(rc == 0 and "failed" not in out and not os.path.exists(os.path.join(ST, "master.json.flock")), "a preview creates no master guard", out)
 rc, out = run("claim", "boss")
 ok(rc == 0 and "MASTER = boss" in out, "claim", out)
 if os.path.exists(FILE_PARTS):
@@ -168,7 +171,7 @@ os.makedirs(os.path.join(ROOT, "kept"))
 procs = [{"kind": "agent", "agent": n, "pid": None, "ended": stamp(60), "done": stamp(60), "added": stamp(61)} for n in ("gone", "kept")]
 with open(os.path.join(ST, "procs.json"), "w") as f:
 	json.dump(procs, f)
-write_jsonl(LEDGER, [{"kind": "t", "id": 1, "event": "add", "ts": stamp(61), "title": "x", "text": "x"}, {"kind": "t", "id": 1, "event": "done", "ts": stamp(60)}])
+lf.append(LEDGER, {"kind": "t", "id": 1, "event": "add", "ts": stamp(61), "title": "x", "text": "x"}, {"kind": "t", "id": 1, "event": "done", "ts": stamp(60)})
 ledger = open(LEDGER, "rb").read()
 config()
 os.remove(FILE_PARTS)
@@ -180,7 +183,15 @@ conn.close()
 before = snapshot()
 rc, out = run("maintenance", "--dry-run")
 ok(rc == 0 and "would archive 1 statistics row(s)" in out and "would archive 1 registry" in out and "inbox" not in out, "dry run says what would be archived", out)
-ok(snapshot() == before, "dry run changes no byte", sorted(set(before) ^ set(snapshot())))
+after = snapshot()
+ok(after == before, "dry run changes no byte", sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p)))
+pending = os.path.join(ST, "master-inbox.jsonl.pending")
+with open(pending, "w") as f:
+	f.write("{}")
+before = snapshot()
+rc, out = run("maintenance", "--dry-run", "--part", "archive")
+ok("Inbox archive recovery is pending" in out and snapshot() == before, "a preview leaves inbox recovery pending", out)
+os.remove(pending)
 
 hold = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 atexit.register(hold.kill)
@@ -314,6 +325,17 @@ with open(LEDGER, "ab") as f:
 	f.write(b"{broken\n")
 rc, out = run("maintenance", "--part", "health")
 ok(LEDGER in out and "1 damaged line(s)" in out, "a damaged ledger line is counted", out)
+with open(LEDGER, "wb") as f:
+	f.write(b"\xff\n" + ledger + b"{}\n")
+before = snapshot()
+rc, out = run("maintenance", "--dry-run", "--part", "health")
+ok(LEDGER in out and "2 damaged line(s), first at line 1" in out and snapshot() == before,
+   "health diagnoses invalid bytes and invalid revisions without changing the ledger", out)
+with open(LEDGER, "wb") as f:
+	f.write(ledger + ledger)
+rc, out = run("maintenance", "--part", "health")
+ok(LEDGER in out and "Expected v2 sequence" in out and open(LEDGER, "rb").read() == ledger + ledger,
+   "health preserves the sequence error and the original bytes", out)
 with open(LEDGER, "wb") as f:
 	f.write(ledger)
 plug = os.path.join(ST, "plugins", "demo")

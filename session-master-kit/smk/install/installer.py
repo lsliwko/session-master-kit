@@ -10,7 +10,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
@@ -94,7 +94,7 @@ ENTRY_FILES = frozenset((
 
 def copy_rank(rel):
 	"""Position of the kit file REL in an update: 0 the package smk, 1 the loader of the package, 2 other modules and data, 3 entry files,
-	4 VERSION (programs that watch it restart once everything else is in place). A rollback goes through the ranks backwards."""
+	4 VERSION (programs that watch it restart once everything else is in place). Automatic recovery goes through the ranks backwards."""
 	rel = rel.replace(os.sep, "/")
 	if rel.startswith("smk/"):
 		return 0
@@ -113,7 +113,7 @@ def kit_payload(kit_dir=None):
 			dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD]
 		for f in files:
 			if rel_root == "." and re.fullmatch(r"UPGRADE-(?:[0-9]+\.){2}[0-9]+-(?:[0-9]+\.){2}[0-9]+\.md", f):
-				continue	# Project upgrade history survives drift checks, pruning and rollback.
+				continue	# Project upgrade history survives drift checks, pruning and recovery.
 			if f in _NOT_PAYLOAD or f.endswith((".pyc", ".pyo")) or (rel_root == "." and f in _PROJECT_OWNED):
 				continue
 			out.append(os.path.normpath(os.path.join(rel_root, f)))
@@ -355,61 +355,42 @@ def missing_hooks(target):
 	return not missing if checked else None
 
 
-def _plugin_diffs(target):
-	"""Names of the plugins in TARGET's kit folder whose file differs from the same-named file in this checkout's examples/plugins/ (nothing when this kit is no checkout)."""
-	src = os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins")
-	dst = os.path.join(target, M.KIT_FOLDER, "plugins")
-	try:
-		names = sorted(n for n in os.listdir(dst) if n.endswith(".py") and os.path.isfile(os.path.join(src, n)))
-	except OSError:
-		return []
-	return [n for n in names if not _same_file(os.path.join(src, n), os.path.join(dst, n))]
-
-
-def _examples_record(target):
-	"""Path of the file in the state folder of TARGET that holds the SHA-256 of each shipped example plugin at the last install."""
-	return os.path.join(M.P.state_dir(target, M.P.load_config(target, os.path.join(target, M.KIT_FOLDER))), "plugin-examples.json")
-
-
-def _read_examples_record(target):
-	"""{plugin file name: SHA-256 of the example shipped at the last install}, empty when none was recorded."""
-	try:
-		with open(_examples_record(target), encoding="utf-8") as f:
-			d = json.load(f)
-		return d if isinstance(d, dict) else {}
-	except (OSError, ValueError):
-		return {}
-
-
-def _write_examples_record(target):
-	"""Record the SHA-256 of every example plugin of this kit checkout, so that the next install can tell an unchanged plugin from an edited one."""
-	src = os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins")
-	try:
-		rec = {n: _sha256(os.path.join(src, n)) for n in sorted(os.listdir(src)) if n.endswith(".py")}
-		_atomic_write(_examples_record(target), json.dumps(rec, indent=1))
-	except OSError:
-		pass	# no checkout examples, or a state folder that cannot be written: the next install says "unknown"
-
-
 def plugin_differences(target, dry=False):
-	"""Print the installed plugins of TARGET that differ from the examples of this kit checkout, with the compare command and whether the
-	plugin equals the example of the previous install (known from the record of the last install). Plugins are never changed."""
-	names = _plugin_diffs(target)
-	record = _read_examples_record(target)
-	if not dry:
-		_write_examples_record(target)
-	if not names:
+	"""Report project plugin drift and refresh example hashes only after a successful install."""
+	from smk.pluginhost import drift
+	from smk.project import folders
+	src = os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins")
+	dest = os.path.join(target, M.KIT_FOLDER)
+	config = M.P.load_config(target, dest)
+	record = os.path.join(folders.state_dir(target, config, use_environment=False), "plugin-examples.json")
+	try:
+		rows, updated = drift.compare(target, dest, config, record, src)
+	except (OSError, ValueError, TypeError, AttributeError) as ex:
+		print("Project plugin drift: unavailable (%s)" % ex)
 		return
-	print("plugins of %s/plugins/ that differ from examples/plugins/ of this kit (an older example or a local change; they are not touched):" % M.KIT_FOLDER)
-	for n in names:
+	if not dry and updated is not None:
 		try:
-			installed = _sha256(os.path.join(target, M.KIT_FOLDER, "plugins", n))
+			_atomic_write(record, json.dumps(updated, indent=1))
 		except OSError:
-			installed = None
-		state = "unknown (no record of the previous example)" if n not in record else (
-			"equals the example of the previous install (can be copied without loss)" if record[n] == installed else "has local edits")
-		print("  %s [%s]: python3 -I %s --diff %s %s" % (n, state, PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")),
-		      PC.quote_arg(os.path.join(target, M.KIT_FOLDER, "plugins", n)), PC.quote_arg(os.path.join(os.path.dirname(M.KIT_DIR), "examples", "plugins", n))))
+			print("Project plugin drift: could not save example hashes")
+	if not rows:
+		return
+	print("Project plugin drift:")
+	for name, reason, path in rows:
+		label = "has local edits" if reason == "local edits" else reason
+		if dry and name == "task_progress.py" and path and reason in ("local edits", "unknown baseline"):
+			from smk.base.errors import KitError
+			from smk.install.ledger_upgrade import Upgrade
+			try:
+				if Upgrade(target, dest, config, os.path.dirname(record))._progress_update():
+					label = "stock plugin, will be upgraded"
+			except (KitError, OSError, ValueError):
+				pass  # Keep the original drift report for a custom writer or an incomplete checkout.
+		line = "  %s [%s]" % (name, label)
+		if path:
+			line += ": python3 -I %s --diff %s %s" % (PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")),
+			        PC.quote_arg(path), PC.quote_arg(os.path.join(src, name)))
+		print(line)
 
 
 _SELF_RESTART_FROM = (11, 1, 0)	# first kit version whose dashboard and task loop restart themselves after the kit files changed
@@ -503,11 +484,11 @@ def _kit_version(kit_dir):
 	return _read_text(os.path.join(kit_dir, "VERSION")).strip() or "?"
 
 
-def _previous_dir(target, dest):
-	"""Folder that keeps the previous version of the kit folder DEST: files/ and manifest.json in the state folder of the project TARGET.
+def _previous_dir(target, dest, legacy=False):
+	"""Temporary recovery files for DEST in the state folder of TARGET. LEGACY locates interrupted pre-upgrade installs.
 	The name carries a hash of DEST, because projects can share one state folder."""
 	key = hashlib.sha256(os.path.normcase(os.path.realpath(dest)).encode("utf-8")).hexdigest()[:8]
-	return os.path.join(M.P.state_dir(target, M.P.load_config(target, dest)), "kit-previous-" + key)
+	return os.path.join(M.P.state_dir(target, M.P.load_config(target, dest)), ("kit-previous-" if legacy else "kit-recovery-") + key)
 
 
 def _generated_skills(target, home=False):
@@ -541,8 +522,7 @@ def _keep_previous(store, dest, files, added):
 		shutil.rmtree(old, ignore_errors=True)
 	tmp = store + ".tmp-%d" % os.getpid()
 	os.makedirs(tmp, exist_ok=True)	# a case-sensitive target may have only additions and no replacements
-	manifest = {"version": _kit_version(dest), "kit": dest, "time": timefmt.format_local(), "files": {}, "added": sorted(added),
-	            "skills": _generated_skills(os.path.dirname(dest))}
+	manifest = {"version": _kit_version(dest), "kit": dest, "time": timefmt.format_local(), "files": {}, "added": sorted(added)}
 	for rel in files:
 		copy = os.path.join(tmp, "files", rel)
 		os.makedirs(os.path.dirname(copy), exist_ok=True)
@@ -625,7 +605,7 @@ def _remove_retired(dest, files, dry=False):
 		except OSError as ex:
 			print("install: retired file %s stays (%s)" % (rel, ex), file=sys.stderr)
 			continue
-		print("moved away %s (retired; file unchanged; kept for --rollback)" % name)
+		print("moved away %s (retired; file unchanged)" % name)
 		folder = os.path.dirname(path)
 		while len(folder) > len(dest) and os.path.isdir(folder) and not os.listdir(folder):
 			os.rmdir(folder)
@@ -720,6 +700,36 @@ def _providers_py_users(target, limit=10, max_size=200000, max_files=2000):
 
 
 def _install_checked(target, dest, prune, self_test, marker):
+	"""Keep legacy writers out of the snapshot until code and data have switched together."""
+	from smk.install.ledger_upgrade import Upgrade
+	from smk.project import folders
+	with ExitStack() as stack:
+		try:
+			cfg = M.P.load_config(target, dest)
+			state = folders.state_dir(target, cfg, use_environment=False)
+			upgrade = Upgrade(target, dest, cfg, state)
+			marker.seek(0)
+			recover = marker.read().strip() and (upgrade.recovery / "ready").exists()
+			if recover or upgrade.needed():
+				owner = folders.state_owner(state)
+				if owner and not folders._same_project(owner, target) and os.path.isdir(owner):
+					raise ValueError(f"State folder {state} belongs to {owner}")
+				upgrade.lock(stack)
+				if recover:
+					upgrade.restore()
+				if upgrade.needed():
+					M._submod("ledger")
+				else:
+					upgrade = None
+			else:
+				upgrade = None
+		except (Exception, KeyboardInterrupt) as ex:
+			print(f"install: cannot prepare ledger upgrade: {ex}", file=sys.stderr)
+			return 1
+		return _install_files(target, dest, prune, self_test, marker, upgrade)
+
+
+def _install_files(target, dest, prune, self_test, marker, upgrade):
 	"""Copy the kit to DEST, test it and put the previous version back when that fails -> exit code (see install_kit).
 
 	MARKER: open file <kit folder>/.state/install.pending. It holds "first" or "upgrade" from the first copied file until DEST is complete
@@ -737,12 +747,20 @@ def _install_checked(target, dest, prune, self_test, marker):
 	if not installed:
 		before = {"version": "none", "files": {}, "added": new}
 		shutil.rmtree(store, ignore_errors=True)	# kept for an earlier installation in the same folder
-	elif not unfinished and not added and not retire and not (prune and set(installed) - set(new)) and all(_same_file(os.path.join(M.KIT_DIR, r), os.path.join(dest, r)) for r in new):
+	elif not upgrade and not unfinished and not added and not retire and not (prune and set(installed) - set(new)) and all(_same_file(os.path.join(M.KIT_DIR, r), os.path.join(dest, r)) for r in new):
 		_copy_kit(dest)	# nothing differs: only the report
 		return 0
 	else:
 		added.difference_update(renamed)
 		try:
+			if unfinished == "upgrade" and not kept:
+				# Resume a pre-upgrade install without modifying its saved backup.
+				legacy = _previous_dir(target, dest, legacy=True)
+				kept = _read_previous(legacy)
+				if kept:
+					tmp = store + ".tmp-%d" % os.getpid()
+					shutil.copytree(legacy, tmp)
+					os.rename(tmp, store)
 			if kept:	# an interrupted upgrade: DEST is a mix of versions, the version kept by that upgrade stays the previous one
 				before = dict(kept, added=sorted(set(kept["added"]) | set(added)))
 				_atomic_write(os.path.join(store, "manifest.json"), json.dumps(before, indent=1))
@@ -762,85 +780,38 @@ def _install_checked(target, dest, prune, self_test, marker):
 		failed = M._submod("install_check").run(dest, kit_payload(dest)) if self_test else []
 		if self_test and not failed:
 			print("self-test: the installed kit works")
+		if not failed and upgrade:
+			upgrade.apply()
 	except (Exception, KeyboardInterrupt) as ex:
 		failed = [("install", "%s: %s" % (type(ex).__name__, ex))]
 	if not failed:
-		if first:
-			shutil.rmtree(store, ignore_errors=True)	# no complete version was installed before this one
 		marker.seek(0)
 		marker.truncate()
+		if upgrade:
+			upgrade.discard()
+		shutil.rmtree(store, ignore_errors=True)
 		return 0
 	for check, reason in failed:
 		print("install: FAILED %s: %s" % (check, reason), file=sys.stderr)
+	if upgrade:
+		try:
+			upgrade.restore()
+		except Exception as ex:
+			print(f"install: ledger recovery failed: {ex}. Retry the install.", file=sys.stderr)
+			return 3
 	problems = _restore_previous(store, dest, before)
 	if problems:
-		print("install: the previous version (%s) could NOT be restored completely. Run install PROJECT --rollback again, or by hand:\n  %s"
+		print("install: the previous version (%s) could NOT be restored completely. Retry install PROJECT or restore by hand:\n  %s"
 		      % (before["version"], "\n  ".join(problems)), file=sys.stderr)
 		return 3
 	if unfinished != "first":	# else the folder is as incomplete as before
 		marker.seek(0)
 		marker.truncate()
+	shutil.rmtree(store, ignore_errors=True)
 	print("install: version %s was not installed; %s%s" % (_kit_version(M.KIT_DIR),
 	      "the copied files were removed" if not installed else "version %s is back in %s" % (before["version"], dest),
 	      " (--no-self-test installs without the test)" if self_test else ""), file=sys.stderr)
 	return 1
-
-
-def _rollback(target, dest, marker):
-	"""`install PROJECT --rollback`: put the kept previous version back into DEST -> exit code (see install_kit)."""
-	store = _previous_dir(target, dest)
-	manifest = _read_previous(store)
-	if manifest is None:
-		print("install: no previous version of %s is kept" % dest, file=sys.stderr)
-		return 2
-	version = _kit_version(dest)
-	marker.seek(0)
-	marker.truncate()
-	marker.write("upgrade")
-	marker.flush()
-	problems = _restore_previous(store, dest, manifest)
-	if problems:
-		print("install: version %s could NOT be restored completely; by hand:\n  %s" % (manifest["version"], "\n  ".join(problems)), file=sys.stderr)
-		return 3
-	current = _generated_skills(target)
-	previous = manifest.get("skills") or {}
-	for name in _skill_groups():
-		renamed = False
-		for rel in (name, *_old_skill_paths(name)):
-			if rel not in previous:
-				continue
-			path = os.path.join(target, rel)
-			text, mtime = previous[rel]
-			restore = rel != name and not os.path.lexists(path) and not _linked_skill(target, rel)
-			if restore or (rel in current and current[rel][0] != text):
-				_atomic_write(path, text)
-				os.utime(path, ns=(mtime, mtime))
-				renamed = renamed or restore
-		if renamed and name in current and name not in previous:
-			_remove_skill(target, name, current[name][0])
-	marker.seek(0)
-	marker.truncate()
-	print("rollback: %s: version %s -> %s (kept %s)" % (dest, version, manifest["version"], manifest.get("time", "?")))
-	return 0
-
-
-def _preload():
-	"""Load every module this process can still ask for before the first kit file changes: a rollback replaces and removes the files of the
-	version that runs it (the package smk, the modules master.py loads on demand, the state file module)."""
-	import importlib
-	PC.state_files()
-	for name in sorted(set(getattr(M, "_SUBMOD_EXPORTS", {}).values()) | set(getattr(M, "_LAZY_FUNCS", {}).values())):
-		try:
-			M._submod(name)
-		except Exception:
-			pass
-	for rel in kit_payload():
-		parts = rel.replace(os.sep, "/")[:-3].split("/") if rel.endswith(".py") else []
-		if parts[:1] == ["smk"]:
-			try:
-				importlib.import_module(".".join(parts[:-1] if parts[-1] == "__init__" else parts))
-			except Exception:
-				pass
 
 
 def _with_marker(dest, action):
@@ -971,28 +942,18 @@ def _upgrade_notes(target, previous, dry):
 		print("Project upgrade log: " + log)
 
 
-def install_kit(target, dry=False, prune=False, self_test=True, rollback=False, report_hooks=True):
+def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=True):
 	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
 	atomically; PRUNE moves installed files that are no longer part of the kit into <kit folder>/.state/pruned-<time>/ instead of only listing them);
 	plugins/, briefs/ and the configuration file (session-master-config.json or the older session-master.json) of the target are never touched.
-	The replaced version is kept in the state folder and comes back when the copy or the self-test (install_check.py; SELF_TEST False skips
-	it) fails; ROLLBACK only puts that version back; REPORT_HOOKS merges Gemini compaction hooks and lists missing hook entries. Exit code 0, 1 = failed and the previous version is back, 2 = usage error, 3 = failed
+	The replaced version is temporarily saved in the state folder and comes back when the copy or the self-test (install_check.py; SELF_TEST False skips
+	it) fails; REPORT_HOOKS merges Gemini compaction hooks and lists missing hook entries. Exit code 0, 1 = failed and the previous version is back, 2 = usage error, 3 = failed
 	and the kit folder is incomplete."""
 	target = os.path.abspath(os.path.expanduser(target))
 	if not os.path.isdir(target):
 		print("install: no such project folder: " + target, file=sys.stderr)
 		return 2
 	dest = os.path.join(target, M.KIT_FOLDER)
-	if rollback:
-		kept = _read_previous(_previous_dir(target, dest))
-		if dry and kept:
-			print("would restore version %s of %s (kept %s, now %s)" % (kept["version"], dest, kept.get("time", "?"), _kit_version(dest)))
-			return 0
-		if not kept or not os.path.isdir(dest):
-			print("install: no previous version of %s is kept" % dest, file=sys.stderr)
-			return 2
-		_preload()	# this may be the installed kit, whose files the rollback replaces and removes
-		return _with_marker(dest, lambda marker: _rollback(target, dest, marker))
 	if os.path.isdir(dest) and os.path.samefile(dest, M.KIT_DIR):
 		print("install: %s is this kit folder itself (run install from a kit checkout)" % dest, file=sys.stderr)
 		return 2
@@ -1549,7 +1510,7 @@ def cli():
 	args = sys.argv[1:]
 	if not args or args[0] in ("-h", "--help"):
 		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--mcp] [--yes]\n"
-		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]\n"
+		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test]\n"
 		      "  install runs without prompting. Preview with --dry-run first. Use setup for an interactive hook merge.\nsmk dashboard [OPTIONS]\n"
 		      "smk COMMAND [ARGS...]   Run a master.py command in a trusted project. See smk help.")
 		return 0

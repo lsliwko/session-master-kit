@@ -140,14 +140,15 @@ class UpdateFromArchive(unittest.TestCase):
 		self.assertEqual(Path(argv[2]).parts[-2:], ("session-master-kit", "master.py"))
 		self.assertFalse(Path(argv[2]).exists())
 
-	def test_rollback_is_passed_on_without_download(self):
-		"""Rollback skips downloads and forwards installer flags."""
+	def test_update_flags(self):
+		"""Only supported flags reach the installer."""
 		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
 		self.assertEqual(rc, 0, out)
 		self.assertIn("--no-self-test", self.install.call_args[0][0])
-		rc, out = self.run_update("file:///missing.zip", "--rollback")
-		self.assertEqual(rc, 0, out)
-		self.assertEqual(self.install.call_args[0][0][-3:], ["install", self.target, "--rollback"])
+		with patch.object(CLI, "download_kit") as download, self.assertRaisesRegex(SystemExit, "usage: update"):
+			self.run_update("file:///missing.zip", "--rollback")
+		download.assert_not_called()
+		self.install.assert_not_called()
 
 	def test_unreachable_url_installs_nothing(self):
 		"""A download that fails gives a clear message, exit 1 and no installed kit."""

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from smk.base import signals, timefmt
+from smk.base.errors import KitError
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -231,7 +232,7 @@ def part_archive(conf, dry, now):
 	The ledger and the status and brief files are project documents: `archive-state` moves them by hand. The inbox waits while a post
 	is unread, because archiving renumbers the posts and the master may be about to acknowledge by number."""
 	A, days = M._submod("archiver"), conf["archive_days"]
-	posts, cursor = M.read_inbox()
+	posts, cursor = M.read_inbox(dry_run=dry)
 	targets = ("stats", "procs") if cursor < len(posts) else ("inbox", "stats", "procs")
 	labels = {"inbox": "inbox post(s)", "stats": "statistics row(s)", "procs": "registry entries"}
 	res = A.archive_state(days, targets, dry_run=dry, close_statuses=True, results_now=now)
@@ -286,8 +287,15 @@ def check_database(path, dry=False, limit=DB_CHECK_S):
 		res = _quick_check(uri + "&immutable=1", limit)
 		if res[0] in ("ok", "unknown"):
 			return res	# an error can also come from a writer that started meanwhile: checked again below
-	elif dry and not os.path.exists(path + "-shm"):
-		return "unknown", ""	# a left-over log: opening the database would create its index file
+	elif dry:
+		# Some SQLite builds retain an empty WAL and rewrite its shared index even in read-only mode.
+		try:
+			if not os.path.getsize(path + "-wal"):
+				return _quick_check(uri + "&immutable=1", limit)
+		except OSError:
+			return "unknown", ""
+		if not os.path.exists(path + "-shm"):
+			return "unknown", ""	# a left-over log: opening the database would create its index file
 	return _quick_check(uri if not dry or os.path.exists(path + "-wal") else uri + "&immutable=1", limit)
 
 
@@ -297,10 +305,15 @@ def part_health(conf, dry, now):
 	M.P.model_tier_efforts(M.CONFIG, settings)
 	actions, warnings = [], list(M.P.tier_model_warnings(M.CONFIG, settings))
 	L = M._submod("ledger")
+	ledger_ok = False
 	try:
-		bad = len(L.ledger_damaged_lines())
+		bad = L.ledger_damaged_lines()
+		ledger_ok = not bad
 		if bad:
-			warnings.append("ledger %s has %d damaged line(s), which are skipped; repair or remove them by hand" % (L.ledger_path(), bad))
+			warnings.append("ledger %s has %d damaged line(s), first at line %d. Restore the ledger before writing." %
+			                (L.ledger_path(), len(bad), bad[0]))
+	except KitError as ex:
+		warnings.append("ledger %s failed validation (%s)" % (L.ledger_path(), ex))
 	except OSError as ex:
 		warnings.append("ledger %s cannot be read (%s); check its permissions" % (L.ledger_path(), ex.strerror or ex))
 	X = M._submod("maintenance_indexes")
@@ -331,7 +344,8 @@ def part_health(conf, dry, now):
 			warnings += found
 		except Exception as ex:	# the warnings above stay
 			warnings.append("%s failed: %s" % (what, " ".join(str(ex).split()) or type(ex).__name__))
-	actions += M._submod("model_feedback").maintain(dry, now)
+	if ledger_ok:
+		actions += M._submod("model_feedback").maintain(dry, now)
 	return actions, warnings
 
 

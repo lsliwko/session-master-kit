@@ -284,6 +284,12 @@ def cmd_t_add(name, args):
 	if "--on" in args and "--after" in args:
 		sys.exit(usage)
 	after = options._opt(args, "--on" if "--on" in args else "--after", usage=usage)
+	_submod("ledger")
+	from smk.ledger import progress
+	settings = progress.preferences(options._opt(args, "--pref-provider", usage=usage), options._opt(args, "--pref-model", usage=usage))
+	importance = options._opt(args, "--importance", usage=usage)
+	if importance is not None:
+		settings["importance"] = progress.priority(importance)
 	est = options._opt(args, "--est", usage=usage)
 	if est and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", est):
 		sys.exit("usage: --est needs a duration such as 30m or 2h")
@@ -296,7 +302,8 @@ def cmd_t_add(name, args):
 			sys.exit(options.missing_args_text(usage, title, args, "task text"))
 	elif not args or not title or args[0].startswith("-"):
 		sys.exit(options.missing_args_text(usage, title, args, "task text"))
-	_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
+	with progress.command(**settings):
+		_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
 
 
 def cmd_t_list(name, args):

@@ -24,12 +24,32 @@ def ledger_import():
 	if not (os.path.exists(places.q_path()) or os.path.exists(places.t_path())):
 		print("no questions/tasks markdown to import")
 		return
-	evs = []
 	files = [p for p in (places.q_path(), places.t_path()) if os.path.exists(p)]
 	for p in files:
 		if not os.path.exists(p + ".pre-ledger.bak"):
 			shutil.copyfile(p, p + ".pre-ledger.bak")
-	_, qo, qa = views._legacy_q_load()
+	evs = markdown_events(places.q_path(), places.t_path())
+	before = {p: views._read_markdown(p) for p in files}
+	if evs:
+		append.ledger_append(evs)
+	else:
+		store.master_only_write(places.rel_repo(places.ledger_path()))
+		os.makedirs(os.path.dirname(places.ledger_path()) or ".", exist_ok=True)
+		open(places.ledger_path(), "ab").close()	# an empty ledger switches the project to ledger mode
+	for k in ("q", "t"):
+		p = places.q_path() if k == "q" else places.t_path()
+		if p in before:
+			views.write_view(k)
+			if views._read_markdown(p) != before[p]:
+				print(f"WARNING: {places.rel_repo(p)} differs from the old file after the import "
+				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
+	print(f"imported {len(evs)} event(s) into {places.rel_repo(places.ledger_path())}; backups: *.pre-ledger.bak")
+
+
+def markdown_events(questions, tasks):
+	"""Parse the supported Markdown format without dispatching commands or notifications."""
+	evs = []
+	_, qo, qa = views._legacy_q_load(questions)
 	for e in sorted(qo + qa, key=replay.q_num):
 		n = replay.q_num(e)
 		a, l = chat.q_asked_dates(e)
@@ -43,7 +63,7 @@ def ledger_import():
 			evs.append({"kind": "q", "id": n, "event": "asked", "date": l, "imported": True})
 	for e in qa:	# closing events in the order of the Answered section, so the regenerated view keeps that order
 		evs.append({"kind": "q", "id": replay.q_num(e), "event": "answer", "date": views._field_date(e, "Status"), "text": entries._question_text(e, "Answer"), "imported": True})
-	_, to, td = views._legacy_t_load()
+	_, to, td = views._legacy_t_load(tasks)
 	for e in sorted(to + td, key=entries.t_num):
 		n = entries.t_num(e)
 		evs.append({"kind": "t", "id": n, "event": "add", "title": entries.q_title(e), "added": views._field_date(e, "Added"), "source": entries.q_field(e, "Source"),
@@ -65,18 +85,4 @@ def ledger_import():
 			mine[0]["raw"] = e
 			if is_closed:
 				mine[0]["raw_closed"] = True
-	before = {p: views._read_markdown(p) for p in files}
-	if evs:
-		append.ledger_append(evs)
-	else:
-		store.master_only_write(places.rel_repo(places.ledger_path()))
-		os.makedirs(os.path.dirname(places.ledger_path()) or ".", exist_ok=True)
-		open(places.ledger_path(), "ab").close()	# an empty ledger switches the project to ledger mode
-	for k in ("q", "t"):
-		p = places.q_path() if k == "q" else places.t_path()
-		if p in before:
-			views.write_view(k)
-			if views._read_markdown(p) != before[p]:
-				print(f"WARNING: {places.rel_repo(p)} differs from the old file after the import "
-				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
-	print(f"imported {len(evs)} event(s) into {places.rel_repo(places.ledger_path())}; backups: *.pre-ledger.bak")
+	return evs

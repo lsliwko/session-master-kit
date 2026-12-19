@@ -63,11 +63,17 @@ def get_panels(ctx, query):
 		spec, sep, ver = item.rpartition("=")
 		if sep and spec:
 			known[spec] = ver
-	snap = api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot()
-	snap = _scope(snap, query, {spec.partition(":")[0] for spec in ids})
+	try:
+		snap = api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot()
+	except Exception as ex:	# a failed collector: each requested panel gets the error entry and the page keeps its last data
+		snap, failure = None, ex
+	if snap is not None:
+		snap = _scope(snap, query, {spec.partition(":")[0] for spec in ids})
 	panels = {}
 	for spec in ids:
 		try:
+			if snap is None:
+				raise failure
 			data = api_views.panel_data(snap, spec)
 		except api_core.ApiError:
 			raise
@@ -76,7 +82,7 @@ def get_panels(ctx, query):
 			continue
 		ver = api_core.version_of(data)
 		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
-	return {"generated_at": snap.get("generated_at"), "server_id": ctx.get("server_id"), "page_version": api_core._page_assets()[0],
+	return {"generated_at": (snap or {}).get("generated_at"), "server_id": ctx.get("server_id"), "page_version": api_core._page_assets()[0],
 	        **({"machine_projects": machine.names(*machine.catalog())} if "tasks" in ids else {}),
 	        "restart_error": ctx.get("restart_error", ""), "panels": panels}
 
@@ -130,7 +136,7 @@ def get_task(_ctx, _query, tid):
 		trace = shared.submod("task_trace").trace(int(task.get("id")))
 	except Exception:
 		trace = None
-	return dict(task, open=is_open, trace=trace, view=api_panels._task_view(task), actions=api_panels._task_actions(task) if is_open else ["reopen"], times=api_panels._task_times(task, api_panels._done_epochs()),
+	return dict(task, open=is_open, trace=trace, view=api_panels._task_view(task), actions=api_panels._task_actions(task) if is_open else ["reopen"], outstanding=api_panels._outstanding_work(task) if is_open and task.get("state") == "review" else [], times=api_panels._task_times(task, api_panels._done_epochs()),
 	            cli=f'python3 -I session-master-kit/master.py t-est {task.get("id")} --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"')
 
 
@@ -198,7 +204,12 @@ def get_question(_ctx, query, qid):
 			q["all_pictures"] = True
 	elif found:
 		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
-	options = questions.question_options(q["question"]) if is_open and not q["approval"] else []
+	options = []
+	if not q["approval"] and (is_open or q["turn"] == "answered"):
+		prompt = q["question"] if is_open else q["messages"][-1]["text"]
+		options = questions.question_options(prompt)
+		if not options and not q["default"]:
+			options = ["OK"]
 	cli = ""
 	if is_open:
 		command = f'q-review {q["id"]} approve A' if q["approval"] else f'q-answer {q["id"]} "answer text"'
@@ -274,6 +285,19 @@ def post_question_open_path(ctx, body, qid, handler=None):
 def get_questions(_ctx, _query):
 	"""Open questions."""
 	return api_panels._panel_questions(_scope(api_core._live_snapshot(), _query, {"questions"}), [])
+
+
+def get_question_search(_ctx, query):
+	"""Search the saved question conversations in the serving ledger on demand."""
+	if set(query) - {"q", "project"} or any(len(values) != 1 for values in query.values()):
+		raise api_core.ApiError(400, "bad_request", "expected one search query and optional project")
+	text = query.get("q", [""])[0]
+	if not text.strip() or len(text) > 4000:
+		raise api_core.ApiError(400, "bad_request", "enter 1 to 4000 characters to search")
+	project = query.get("project", [""])[0]
+	if project and project != "all" and (not shared.M.PROJECTS or project not in shared.M.PROJECTS.rows):
+		raise api_core.ApiError(400, "bad_request", "unknown project")
+	return {"items": questions.search_questions(text, project)}
 
 
 INBOX_FILTERS = ("all", "unread", "read")

@@ -154,6 +154,9 @@ def _edit_task(tid, title, description, changes=None):
 			actions_core._validated_only_provider(task["only_provider"], override[0])
 		except ValueError as ex:
 			return False, str(ex)
+	fields.extend(progress)
+	if override is not None:
+		fields.extend(["--pref-provider", override[0], "--pref-model", override[1]])
 	env, _ = actions_core._master_env()
 	cmd = [sys.executable, "-I", os.path.join(shared.KIT_DIR, "master.py")]
 	try:
@@ -163,19 +166,6 @@ def _edit_task(tid, title, description, changes=None):
 		return False, f"Could not edit task: {shared.PC.subprocess_error(ex)}"
 	if result.returncode:
 		return False, (result.stderr or result.stdout or "Edit failed").strip()
-	try:
-		if progress and shared.TP is not None:
-			# Never set state or progress when editing a pending task.
-			result = subprocess.run(cmd + ["t-est", str(n), "--by", "dashboard"] + progress,
-			                        cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20)
-			if result.returncode:
-				return False, "Task text saved, but priority or estimate update failed. Refresh to retry."
-		elif progress:
-			actions_core._save_task_priority_override(n, changes["importance"])
-		if override is not None:
-			actions_core._save_task_model_override(n, *override)
-	except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
-		return False, f"Task text saved, but settings update failed: {shared.PC.subprocess_error(ex)}"
 	return True, f"T{n} updated."
 
 
@@ -203,25 +193,14 @@ def _prioritize_task(tid):
 	nxt = ladder[idx + 1]
 	env, lock = actions_core._master_env()
 	master_py = os.path.join(shared.KIT_DIR, "master.py")
-	if shared.TP is not None:
-		try:
-			proc = subprocess.run(
-				[
-					sys.executable, "-I", master_py, "t-est", str(n),
-					"--importance", nxt,
-					"--by", "dashboard",
-				],
-				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20,
-			)
-		except Exception as ex:
-			return False, {"error": f"failed to prioritize task: {shared.PC.subprocess_error(ex)}"}
-		if proc.returncode != 0:
-			return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
-	else:
-		try:
-			actions_core._save_task_priority_override(n, nxt)
-		except Exception as ex:
-			return False, {"error": f"failed to save priority: {ex}"}
+	try:
+		cmd = ["t-est", str(n), "--by", "dashboard"] if shared.TP is not None else ["t-set", str(n)]
+		proc = subprocess.run([sys.executable, "-I", master_py, *cmd, "--importance", nxt],
+		                      cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=20)
+	except Exception as ex:
+		return False, {"error": f"failed to prioritize task: {shared.PC.subprocess_error(ex)}"}
+	if proc.returncode != 0:
+		return False, {"error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
 
 	post_num = None
 	try:
@@ -266,7 +245,7 @@ def _start_task(tid):
 	master_py = os.path.join(shared.KIT_DIR, "master.py")
 	warnings = []	# steps that failed without stopping the start
 
-	# The committed status event drives the progress callback. Never pre-start a held task in SQLite.
+	# The guarded status command also starts progress.
 	try:
 		p_st = subprocess.run(
 			[sys.executable, "-I", master_py, "t-status", str(n), "doing: started from dashboard"],
@@ -362,11 +341,13 @@ def _close_task(tid, outcome="done", result=""):
 		return False, f"failed to close task: {shared.PC.subprocess_error(ex)}"
 	if proc.returncode != 0:
 		return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+	notified = True
 	try:
-		subprocess.run(
+		post = subprocess.run(
 			[sys.executable, "-I", master_py, "post", "--from", "dashboard", *actions_core._post_project("t", n), f"Task T{n} closed from dashboard ({clean_out}): {clean_res[:200]}"],
 			cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15,
 		)
+		notified = getattr(post, "returncode", 0) == 0
 	except Exception:
-		pass
-	return True, f"T{n} closed ({clean_out})."
+		notified = False
+	return True, f"T{n} closed ({clean_out})." + ("" if notified else " The master inbox notice was not delivered.")

@@ -110,11 +110,11 @@ def _mb(nbytes):
 	return "%.1f MB" % (nbytes / 1048576.0)
 
 
-def _agents():
+def _agents(rows=None):
 	"""Return {name: [registry entries]} of the agent registry (empty when unreadable)."""
 	out = {}
 	try:
-		for e in M.read_procs():
+		for e in M.read_procs() if rows is None else rows:
 			if e.get("kind") == "agent" and e.get("agent"):
 				out.setdefault(e["agent"], []).append(e)
 	except Exception:
@@ -140,13 +140,13 @@ def _ended(entries):
 class Context:
 	"""What `decide` needs, read once per sweep: agents, keep-list, open tasks, registered processes, copies registry, settings."""
 
-	def __init__(self, now=None, grace_hours=None):
+	def __init__(self, now=None, grace_hours=None, *, guarded_rows=None):
 		"""Read the registries; a registry that cannot be read is remembered as a reason to keep (never as 'nothing to keep')."""
 		self.now = time.time() if now is None else now
 		self.cfg = settings()
 		if grace_hours is not None:
 			self.cfg["grace_hours"] = float(grace_hours)
-		self.agents = _agents()
+		self.agents = _agents(guarded_rows)
 		self.worker_jobs = workers.active_jobs(M)
 		self.keep, self.keep_error = None, None
 		try:
@@ -163,10 +163,11 @@ class Context:
 		except Exception as ex:
 			self.task_error = str(ex) or type(ex).__name__
 		self.procs = []
-		try:
-			self.procs = [e for e in M.read_procs() if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
-		except Exception:
-			pass
+		if guarded_rows is None:  # _remove_if_finished checks live processes immediately before removal.
+			try:
+				self.procs = [e for e in M.read_procs() if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
+			except Exception:
+				pass
 		from_copies = M._submod("copies")
 		self.copies_mod = from_copies
 		state, copies, error = M.PC.state_files().load_json(from_copies.registry_path(), dict)
@@ -218,9 +219,8 @@ def _result_reason(job):
 	"""Return a reason to keep when the token ledger holds the latest result of JOB as partial or bad, else None (unreadable = None)."""
 	try:
 		from smk.agents import registry
-		rows = registry.PC.state_files().read_jsonl(registry.LEDGER, registry.PC.state_files().is_object, errors="replace")
 		key = M._job_key(job)
-		runs = registry.agent_runs([p for _, p, _ in rows if p and M._job_key(str(p.get("agent") or "")) == key])
+		runs = [p for p in registry.agent_runs() if M._job_key(str(p.get("agent") or "")) == key]
 	except Exception:
 		return None
 	result = runs[-1].get("result") if runs else None
@@ -458,7 +458,7 @@ def _remove_if_finished(job, path, root=None):
 		entries = [e for e in rows if e.get("kind") == "agent" and
 		           (M._job_key(e.get("agent")) == key or
 		            (e.get("work_dir") and (os.path.realpath(e["work_dir"]) == rp or _inside(e["work_dir"], rp))))]
-		current = Context()
+		current = Context(guarded_rows=rows)
 		if root is not None:
 			owned = (current.copies.get(job) or {}).get("path") == path
 		else:

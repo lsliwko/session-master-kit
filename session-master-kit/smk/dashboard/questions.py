@@ -32,6 +32,50 @@ def question_options(text):
 	        for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", text, re.I)[:6]]
 
 
+def search_questions(query, project=""):
+	"""Rank saved conversations by distinct matching words, then phrase and title/topic matches."""
+	ledger = shared.ledger
+	archive_ids = {ev["id"] for ev in ledger.archived_question_events() if ev["event"] in ("add", "ask")}
+	opened, answered, author, threads = ledger.question_snapshot(archive_ids=archive_ids)
+	phrase = " ".join(query.casefold().split())
+	words = set(re.findall(r"\w+", phrase))
+	ranked = []
+	for block in opened + answered + list(author.values()):
+		n = ledger.q_num(block)
+		thread = threads[n]
+		project_id = thread.get("project_id", "home")
+		if project and project != "all" and project_id != project:
+			continue
+		title = ledger.q_title(block)
+		topic = ledger.q_field(block, "Topic")
+		label = ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG)
+		fields = [title, topic, f"Q{n}", label, ledger.q_field(block, "Tasks")]
+		fields.extend(message["text"] for message in thread["messages"])
+		matched, best, phrase_match, heading_matches = set(), (0, False), False, 0
+		snippet = ""
+		for i, field in enumerate(fields):
+			plain = " ".join(field.split())
+			folded = plain.casefold()
+			hits = words.intersection(re.findall(r"\w+", folded))
+			exact = phrase in folded
+			matched.update(hits)
+			phrase_match |= exact
+			if i < 2:
+				heading_matches += len(hits) + int(exact)
+			score = (len(hits), exact)
+			if score > best:
+				best = score
+				start = folded.find(phrase) if exact else min(folded.find(word) for word in hits)
+				left = max(0, start - 60)
+				snippet = ("…" if left else "") + plain[left:left + 240] + ("…" if len(plain) > left + 240 else "")
+		if matched or phrase_match:
+			row = {"id": n, "title": title, "topic": topic, "project": label, "turn": thread["turn"], "snippet": snippet}
+			if shared.M.PROJECTS:
+				row["project_id"] = project_id
+			ranked.append(((len(matched), phrase_match, heading_matches, n), row))
+	return [row for _, row in sorted(ranked, key=lambda entry: entry[0], reverse=True)]
+
+
 def _parse_md_fields(block):
 	"""Parse '- Key: Value' bullet lines (including indented continuations) from a ledger markdown block."""
 	fields = {}
@@ -161,6 +205,8 @@ def _collect_questions_detail(dependencies=None):
 			              "answer_handled": thread["answer_handled"], "read": thread["read"], "master_replied": thread.get("master_replied", False),
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
+	except OSError:
+		raise
 	except Exception:
 		pass
 	return open_questions, questions_detail, other

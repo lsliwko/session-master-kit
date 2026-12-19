@@ -1,0 +1,527 @@
+"""One-time conversion of the project ledger under the install recovery marker."""
+from contextlib import closing
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+
+from smk.base import platform_compat
+from smk.base.errors import KitError
+
+state_files = platform_compat.state_files()
+
+_PROGRESS = frozenset("""
+	id task_id ts actor state importance progress_pct progress_is_explicit est_seconds initial_est_seconds
+	remaining_seconds accumulated_seconds started_at completed_at eta_epoch snooze_until updated_at
+	updated_by note owner_run origin revision
+""".split())
+_CORRECTION = frozenset("history_id task_id ts project_id fence run_id rule before_state after_state".split())
+
+
+def _object(pairs):
+	"""A second value for a key could silently replace a decision or measurement."""
+	result = {}
+	for key, value in pairs:
+		if key in result:
+			raise ValueError(f"duplicate key {key}")
+		result[key] = value
+	return result
+
+
+def _rows(path):
+	"""Yield validated JSON objects from a JSON Lines file, skipping blank lines."""
+	if path.exists():
+		with path.open("rb") as stream:
+			for number, raw in enumerate(stream, 1):
+				if not raw.strip():
+					continue
+				try:
+					row = json.loads(raw, object_pairs_hook=_object)
+					if not isinstance(row, dict):
+						raise ValueError("expected an object")
+				except ValueError as ex:
+					raise KitError(f"Cannot convert {path}:{number}: {ex}") from ex
+				yield row
+
+
+def _stamp(value):
+	"""Convert numeric timestamps to UTC ISO format and normalize missing values."""
+	if isinstance(value, (int, float)):
+		return datetime.datetime.fromtimestamp(value, datetime.timezone.utc).isoformat()
+	return str(value or "unknown")
+
+
+def _groups(events):
+	"""Recognise a legacy split only by its explicit group, distinct tasks and measured shares."""
+	i = 0
+	while i < len(events):
+		event = events[i]
+		size = int(event.get("split") or 1) if event["event"] == "tokens" else 1
+		group = events[i:i+size]
+		if size > 1:
+			fields = ("kind", "event", "split", "run_id", "agent", "total", "total_seconds", "session", "correction")
+			same = all(all(row.get(k) == event.get(k) for k in fields) for row in group)
+			if not same or len({row["id"] for row in group}) != size:
+				# Archiving could separate old shares across files. Never guess a missing invocation.
+				group = [event]
+			else:
+				for metric, total in (("tokens", "total"), ("seconds", "total_seconds")):
+					if total in event and sum(row[metric] for row in group) != event[total]:
+						raise KitError(f"Conflicting split {metric} at task {event['id']}")
+		elif size != 1:
+			raise KitError(f"Invalid split at task {event['id']}")
+		yield group
+		i += len(group)
+
+
+def _review_adjustments(db):
+	"""Recover work time for databases that still counted time spent in review."""
+	review, previous, estimates = {}, {}, {}
+	for row in db.execute("SELECT * FROM task_progress_history ORDER BY task_id, ts, id"):
+		data = dict(row)
+		tid, ts, state = data["task_id"], data["ts"], data["state"]
+		est, remaining = data.get("est_seconds"), data.get("remaining_seconds")
+		if state == "idle" and data.get("note") in ("Reopened", "Resumed"):
+			review.pop(tid, None)
+			estimates.pop(tid, None)
+		elif tid in previous and previous[tid][1] == "review":
+			review[tid] = review.get(tid, 0) + max(0, ts - previous[tid][0])
+			# Whole-minute remaining work could include review seconds in the first estimate.
+			if (previous[tid][2] is None and est and remaining and est % 60 and remaining % 60 == 0
+			        and est - remaining >= round(review[tid])):
+				estimates[tid] = (est, est - round(review[tid]))
+		previous[tid] = (ts, state, est)
+	return review, estimates
+
+
+class Conversion:
+	"""Stage complete values, never notify plugins or execute commands during import."""
+
+	def __init__(self, stream):
+		"""Initialize an empty revision state and its output stream."""
+		from smk.ledger import revisions
+		self.state = revisions.State()
+		self.stream = stream
+
+	def emit(self, row):
+		"""Apply a revision to the conversion state and write its encoded record."""
+		from smk.ledger import revisions
+		self.state.apply(row)
+		self.stream.write(revisions.encode(row))
+
+	def put(self, op, ts, put, by="upgrade", project="home"):
+		"""Create and emit a revision with normalized metadata."""
+		from smk.ledger import revisions
+		self.emit(revisions.entry(self.state, by=by or "upgrade", project=project, ts=_stamp(ts), op=op, put=put))
+
+	def events(self, events):
+		"""Convert grouped legacy events into revisions, rejecting duplicate IDs and invalid receipts."""
+		from smk.ledger import records
+		answers, created = {}, set()
+		for group in _groups(events):
+			e = group[0]
+			kind, op, number = e["kind"], e["event"], e["id"]
+			if op == "watermark":
+				self.put(op, e["ts"], {"next/" + kind.upper(): int(e.get("max_id") or number) + 1},
+				         e["session"], e["project_id"])
+				continue
+			if kind in ("t", "q") and op in ("add", "ask"):
+				key = (kind, int(number))
+				if key in created:
+					raise KitError(f"Duplicate {kind.upper()}{number} in ledger or archive")
+				created.add(key)
+			if kind == "q":
+				ref = e.get("answer_id")
+				if op == "answer" and ref and not e.get("imported"):
+					if ref in answers:
+						raise KitError(f"Duplicate answer ID for Q{number}")
+					answers[ref] = number
+				if op == "handled" and (not ref or answers.get(ref) != number):
+					raise KitError(f"Unmatched handling receipt for Q{number}")
+			self.emit(records.command(self.state, [dict(row) for row in group]))
+
+	def settings(self, state):
+		"""Migrate task priorities and model preferences into ledger revisions."""
+		for file in ("task-priorities.json", "task-overrides.json"):
+			path = state / file
+			if not path.is_file():
+				continue
+			settings = json.loads(path.read_bytes(), object_pairs_hook=_object)
+			for number, value in sorted(settings.items()):
+				key = "T%d" % int(number)
+				task = self.state.values.get(key)
+				if not task:
+					raise KitError(f"Unknown {key} in {file}")
+				if file == "task-priorities.json":
+					fields, ts = {"importance": value}, None
+				else:
+					fields = dict(pref_provider=value.get("provider", ""), pref_model=value.get("model", ""))
+					ts = value.get("updated_at")
+				self.put("preferences", ts, {key: dict(task, **fields)}, project=task.get("project_id", "home"))
+
+	def progress(self, db):
+		"""Read the current tables and committed WAL pages in the same reserved transaction."""
+		db.row_factory = sqlite3.Row
+		tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+		corrections, started = {}, set()
+		old_clock = db.execute("PRAGMA user_version").fetchone()[0] < 1
+		review, estimates = _review_adjustments(db) if old_clock and "task_progress_history" in tables else ({}, {})
+		if "task_progress_corrections" in tables:
+			corrections = {r["history_id"]: {k: r[k] for k in r.keys() if k in _CORRECTION}
+			               for r in db.execute("SELECT * FROM task_progress_corrections")}
+		for table, order in (("task_progress_history", "id"), ("task_progress", "task_id")):
+			if table not in tables:
+				continue
+			for row in db.execute(f"SELECT * FROM {table} ORDER BY {order}"):
+				fields = {k: row[k] for k in row.keys() if k in _PROGRESS}
+				fields.setdefault("progress_is_explicit", int((fields.get("progress_pct") or 0) > 0))
+				key = "T%d" % fields.pop("task_id")
+				task = self.state.values.get(key)
+				if not task:
+					raise KitError(f"Unknown {key} in {table}")
+				project = task.get("project_id", "home")
+				if fields["state"] != "idle" or (fields.get("progress_pct") or 0) > 0:
+					started.add(key)
+				if table == "task_progress_history":
+					ts, by = fields.pop("ts"), fields.pop("actor")
+					revision = fields.pop("id")
+					put = {key + "/progress": dict(fields, revision=revision, updated_at=ts, updated_by=by)}
+					if revision in corrections:
+						correction = corrections.pop(revision)
+						if "T%d" % correction["task_id"] != key:
+							raise KitError(f"Conflicting progress correction {revision}")
+						put[f"{key}/correction/{revision}"] = correction
+					self.put("progress", ts, put, by, project)
+				else:
+					tid = row["task_id"]
+					if old_clock and fields["state"] == "review":
+						fields.update(started_at=None, eta_epoch=None)
+					if tid in review and fields.get("accumulated_seconds") is not None:
+						fields["accumulated_seconds"] = max(0, fields["accumulated_seconds"] - review[tid])
+					if tid in estimates:
+						old, fixed = estimates[tid]
+						if fields.get("est_seconds") == fields.get("initial_est_seconds", old) == old:
+							fields["est_seconds"] = fields["initial_est_seconds"] = fixed
+					# A saved progress row takes precedence over a fallback priority.
+					importance = fields.pop("importance", None)
+					put = {key + "/progress": dict(fields, ever_started=key in started)}
+					if importance:
+						put[key] = dict(task, importance=importance)
+					self.put("progress-state", fields["updated_at"], put, fields["updated_by"], project)
+		if corrections:
+			raise KitError("Unmatched progress correction")
+
+	def runs(self, path):
+		"""Merge only by run ID. Legacy verdicts explicitly applied to the preceding job."""
+		last = {}
+		for i, row in enumerate(_rows(path), 1):
+			project, agent = row.get("project_id", "home"), row["agent"]
+			name = project, agent
+			verdict = row.get("event") == "verdict"
+			key = "R:" + row["run_id"] if row.get("run_id") else (
+				last.get(name) if verdict else f"R:unlinked-{i}")
+			before = self.state.values.get(key, {})
+			if verdict and not before:
+				raise KitError(f"Unmatched verdict at {path}:{i}")
+			last[name] = key
+			data = row["feedback"] if verdict else row
+			run = dict(before)
+			# Legacy task charges appended " handoff <agent ID or timestamp>" to the run's name.
+			if not verdict and "time" not in run and row.get("run_id") and agent:
+				name_prefix = agent + " handoff "
+				if run.get("agent", "").startswith(name_prefix) and run["agent"][len(name_prefix):].strip():
+					run["agent"] = agent
+			# Authorised durable fields only. Local execution evidence stays in the private store.
+			for field in ("agent", "project_id", "run_id", "tasks", "provider", "model", "model_id",
+			              "kind", "effort", "result", "rework", "note", "time"):
+				if field in data:
+					if field in ("agent", "project_id", "tasks") and run.get(field) and run[field] != data[field]:
+						raise KitError(f"Conflicting {field} for {key}")
+					run["agent_kind" if field == "kind" else field] = data[field]
+			run.setdefault("project_id", project)
+			run.setdefault("agent", agent)
+			put = {key: run}
+			usage_key = key + "/usage"
+			usage = dict(self.state.values.get(usage_key, {"charged": False}))
+			for metric in ("tokens", "seconds"):
+				if data.get(metric) is not None:
+					if usage.get(metric) is not None and usage[metric] != data[metric]:
+						raise KitError(f"Conflicting {metric} for {key}")
+					if usage.get("charged", True) and usage.get(metric) is None:
+						usage["unallocated"] = [*usage.get("unallocated", ()), metric]
+					usage[metric] = data[metric]
+					put[usage_key] = usage
+			self.put("verdict" if verdict else "run", row["time"], put, agent, project)
+
+	def assessments(self, path):
+		"""Import model quality assessments as task-scoped revisions."""
+		for i, row in enumerate(_rows(path), 1):
+			key = "T" + str(row["task_id"]).lstrip("Tt")
+			task = self.state.values.get(key, {})
+			self.put("assessment", row["ts"], {f"{key}/assessment/{i}": row}, project=task.get("project_id", "home"))
+
+
+def _facts(events):
+	"""Independent conservation checks against the source, including unknown measurements."""
+	items, next_ids, charges = set(), {"T": 1, "Q": 1, "M": 1}, {}
+	answers, receipts, closed = {}, {}, []
+	for event in events:
+		kind, op = event["kind"], event["event"]
+		prefix = {"t": "T", "q": "Q", "agent_message": "M"}.get(kind)
+		if not prefix:
+			continue
+		number = int(event["id"])
+		next_ids[prefix] = max(next_ids[prefix], int(event.get("max_id") or number) + 1)
+		if op in ("add", "ask", "send"):
+			items.add(f"{prefix}{number}")
+		if kind == "q" and op == "answer":
+			answers.setdefault(number, []).append(tuple(event.get(k) for k in
+				("answer_id", "text", "decision", "closure", "pictures")))
+		if kind == "q" and op == "handled":
+			receipts[event["answer_id"]] = (number, event.get("by"))
+		if kind == "t" and op == "done":
+			closed.append((number, event.get("text"), event.get("outcome")))
+		if kind == "t" and op == "tokens":
+			for metric in ("tokens", "seconds"):
+				if event.get(metric) is not None:
+					key = (number, metric)
+					charges[key] = charges.get(key, 0) + event[metric]
+	return items, next_ids, charges, answers, receipts, sorted(closed, key=lambda r: r[0])
+
+
+class Upgrade:
+	"""Keep original output files until the installer clears its recovery marker."""
+
+	def __init__(self, target, dest, config, state):
+		"""Resolve ledger, view, plugin and recovery paths from the installation configuration."""
+		self.root, self.state = Path(target), Path(state)
+		self.config = config
+		self.recovery = Path(dest) / ".state" / "ledger-upgrade"
+		tooling = config.get("tooling", {})
+		self.questions = self.root / tooling.get("questions_file", "docs/open-questions.md")
+		self.tasks = self.root / tooling.get("tasks_file", "docs/open-tasks.md")
+		self.path = self.root / (tooling.get("ledger_file") or self.questions.with_name("ledger.jsonl"))
+		self.hashes = Path(str(self.path) + ".views.json")
+		quality = config.get("model_quality")
+		location = quality.get("file") if isinstance(quality, dict) else None
+		self.quality = self.root / (location or "docs/model-quality.jsonl")
+		self.outputs = (self.path, self.questions, self.tasks, self.hashes)
+		self.plugin = Path(dest) / "plugins" / "task_progress.py"
+		self.plugin_update = None
+		self.db = None
+
+	def _progress_update(self):
+		"""Replace only a stock progress writer at the standard project-local path."""
+		config = self.config.get("plugins") or {}
+		if "task_progress" in (config.get("disabled") or ()) or (
+		        isinstance(config.get("enabled"), list) and "task_progress" not in config["enabled"]):
+			return None
+		dirs = config.get("dirs") or [str(self.plugin.parent)]
+		candidates = [self.root / Path(d).expanduser() / self.plugin.name for d in dirs]
+		candidates += [self.root / Path(p).expanduser() for p in config.get("files") or () if Path(p).name == self.plugin.name]
+		path = next((p for p in candidates if p.is_file()), None)
+		if not path:
+			return None
+		data = path.read_bytes()
+		if b"task_progress.db" not in data:
+			return None
+		previous = state_files.read_json(str(self.state / "plugin-examples.json"), {}, dict)
+		known = {previous.get(self.plugin.name), "4d313a6f8cdd3e80e81d7ef9d46af376a3b52cbf4d68da6b00ad255d3c4afb72",
+		         "3ebe3f8b0a09b12ef4eb69758540a23c51cc928d9c56017af212308aa4236c11"}  # 12.6.2
+		if (path != self.plugin or self.plugin.is_symlink() or self.plugin.parent.is_symlink() or
+		        hashlib.sha256(data).hexdigest() not in known):
+			raise KitError(f"Local progress writer still uses SQLite. Resolve the conflict before upgrading: {path}")
+		source = Path(__file__).resolve().parents[3] / "examples" / "plugins" / self.plugin.name
+		if not source.is_file() or b"def ledger_changes(" not in source.read_bytes():
+			raise KitError(f"The new task progress plugin is missing from {source}. Install from the complete kit.")
+		return data, source.read_bytes()
+
+	def archives(self):
+		"""List legacy ledger archives in filename order."""
+		return sorted((self.path.parent / "archive").glob("ledger-*.jsonl"))
+
+	def needed(self):
+		"""Determine whether the stock plugin or legacy ledger data needs upgrading."""
+		self.plugin_update = self._progress_update()
+		return self.plugin_update is not None or self._data_needed()
+
+	def _data_needed(self):
+		"""Detect legacy ledger data and supporting records that require migration."""
+		if any(Path(str(self.path) + ".history").glob("*.jsonl")):
+			return False
+		first = next(_rows(self.path), None)
+		if first is not None:
+			return first.get("v") != 2
+		if self.archives():
+			return True
+		if self.path.exists():
+			return self.quality.exists() or (self.state / "token-ledger.jsonl").exists()
+		return self.questions.exists() or self.tasks.exists() or self.quality.exists() or (self.state / "token-ledger.jsonl").exists()
+
+	def lock(self, stack):
+		"""Respect the registry, ledger, preference, assessment and progress writers' locks."""
+		for path, suffix in ((self.state / "master.json", ".flock"), (self.path, ".flock"),
+		                     (self.state / "task-priorities.json", ".lock"),
+		                     (self.state / "task-overrides.json", ".lock"), (self.quality, ".flock")):
+			stack.enter_context(state_files.locked(str(path), suffix=suffix))
+		db = self.state / "plugins" / "task_progress" / "task_progress.db"
+		if db.is_file():
+			self.db = stack.enter_context(closing(sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True)))
+			self.db.execute("BEGIN IMMEDIATE")
+
+	def restore(self):
+		"""Restore original output files from checksum-verified recovery copies."""
+		manifest = self.recovery / "ready"
+		if manifest.exists():
+			originals = json.loads(manifest.read_bytes())
+			paths = self.outputs + ((self.plugin,) if str(self.plugin) in originals else ())
+			for i, path in enumerate(paths):
+				if str(path) not in originals:
+					raise KitError(f"Ledger recovery path changed: {path}")
+				checksum = originals[str(path)]
+				if checksum is None:
+					path.unlink(missing_ok=True)
+					continue
+				data = (self.recovery / str(i)).read_bytes()
+				if hashlib.sha256(data).hexdigest() != checksum:
+					raise KitError(f"Damaged ledger recovery copy for {path}")
+				state_files.write_file(str(path), data)
+			manifest.unlink()
+		self.discard()
+
+	def discard(self):
+		"""Remove the upgrade recovery directory."""
+		shutil.rmtree(self.recovery, ignore_errors=True)
+
+	def _save(self):
+		"""Back up output files and record their checksums in the recovery manifest."""
+		originals = {}
+		paths = self.outputs + ((self.plugin,) if self.plugin_update else ())
+		for i, path in enumerate(paths):
+			if path.exists():
+				data = path.read_bytes()
+				state_files.write_file(str(self.recovery / str(i)), data)
+				originals[str(path)] = hashlib.sha256(data).hexdigest()
+			else:
+				originals[str(path)] = None
+		state_files.write_file(str(self.recovery / "ready"), json.dumps(originals))
+
+	def _source(self):
+		"""Read legacy events and archive markers, falling back to Markdown when necessary."""
+		from smk.ledger import imports
+		events, archived = [], {}
+		for path in [*self.archives(), self.path]:
+			for e in _rows(path):
+				if not {"kind", "event", "id"} <= e.keys() or "put" in e:
+					raise KitError(f"Unrecognised ledger entry in {path}")
+				if path != self.path and e["kind"] in ("q", "t") and e["event"] != "watermark":
+					ref = "archive/" + e["kind"].upper() + str(e["id"])
+					archived[ref] = dict(ts=_stamp(e.get("ts")), project_id=e.get("project_id", "home"))
+				events.append(e)
+		if not events and not self.path.exists():
+			events = imports.markdown_events(self.questions, self.tasks)
+		for e in events:
+			e.setdefault("project_id", "home")
+			e.setdefault("session", "unknown")
+			e.setdefault("ts", _stamp(e.get("date") or e.get("added") or e.get("asked")))
+		return events, archived
+
+	def _build(self, events, archived):
+		"""Stage converted revisions, verify replay and migrated facts, and return ledger data and active facts."""
+		from smk.ledger import records, revisions
+		self.recovery.mkdir(parents=True, exist_ok=True)
+		path = self.recovery / "staged"
+		with path.open("wb") as stream:
+			convert = Conversion(stream)
+			convert.events(events)
+			if archived:
+				convert.put("archive", None, archived)
+			convert.settings(self.state)
+			if self.db is not None:
+				convert.progress(self.db)
+			convert.runs(self.state / "token-ledger.jsonl")
+			convert.assessments(self.quality)
+		staged = revisions.load(path)
+		if vars(staged) != vars(convert.state):
+			raise KitError("Staged ledger does not replay to the converted state")
+		facts = records.facts(staged)
+		expected, found = _facts(events), _facts(facts)
+		for label, before, after in zip(("items", "next IDs", "usage", "answers", "receipts", "completions"), expected, found):
+			if before != after:
+				raise KitError(f"Ledger conversion changed {label}")
+		if staged.next_ids != expected[1]:
+			raise KitError("Ledger conversion changed issued IDs")
+		return path.read_bytes(), records.active(staged)
+
+	def _views(self, events, facts):
+		"""Render task and question views with hashes after verifying task dependencies."""
+		from smk.ledger import replay, views
+		hashes, changes = {}, {}
+		for kind, path, header, tail in (("q", self.questions, views.Q_HEAD, "Answered"),
+		                                 ("t", self.tasks, views.T_HEAD, "Done")):
+			author = {} if kind == "q" else None
+			waits = {}
+			opn, closed = replay.ledger_replay(kind, facts, author=author, waits=waits)
+			if kind == "t":
+				before = {}
+				replay.ledger_replay(kind, events, waits=before)
+				if {k: v[0] for k, v in before.items()} != {k: v[0] for k, v in waits.items()}:
+					raise KitError("Ledger conversion changed task dependencies")
+			text = views._view_head(str(path), header) + "\n## Open\n\n" + "\n".join(opn)
+			text += f"\n## {tail}\n\n" + "\n".join(closed)
+			if author:
+				text += "\n## From author\n\n" + "\n".join(author.values())
+			changes[path] = text.encode("utf-8")
+			hashes[str(path)] = hashlib.sha256(changes[path]).hexdigest()
+		changes[self.hashes] = (json.dumps(hashes, indent=1) + "\n").encode("utf-8")
+		return changes
+
+	def apply(self):
+		"""Switch the stock plugin and ledger within the installer's recovery window."""
+		if self.plugin_update and self.plugin.read_bytes() != self.plugin_update[0]:
+			raise KitError(f"Progress plugin changed during install: {self.plugin}")
+		if self._data_needed():
+			self._convert()
+		if self.plugin_update:
+			if not (self.recovery / "ready").exists():
+				self._save()
+			state_files.write_file(str(self.plugin), self.plugin_update[1])
+			print(f"Updated stock progress plugin {self.plugin}")
+
+	def _convert(self):
+		"""Convert legacy data and replace ledger outputs within the recovery window."""
+		from smk.ledger import host
+		from smk.project import registry_of
+		projects = registry_of(str(self.recovery.parents[1]), self.config, str(self.state), str(self.root))
+		procs = state_files.read_json(str(self.state / "procs.json"), [], list)
+		for proc in procs:
+			if isinstance(proc, dict) and isinstance(proc.get("status"), str) and proc["status"]:
+				proc["status"] = str(self.root / proc["status"])
+		with host.read_scope(CONFIG=self.config, PROJECTS=projects, REPO=str(self.root),
+		                     TOOLING=self.config.get("tooling", {}), read_procs=lambda: procs,
+		                     PROJECT=str(self.root), STATE=str(self.state)):
+			events, archived = self._source()
+			data, facts = self._build(events, archived)
+			# Empty Markdown templates still require a ledger before the first command.
+			if not data:
+				if not self.path.exists() and (self.questions.exists() or self.tasks.exists()):
+					self._save()
+					state_files.write_file(str(self.path), b"")
+				return
+			changes = self._views(events, facts)
+		self._save()
+		hashes = json.loads(self.hashes.read_bytes()) if self.hashes.is_file() else {}
+		for path in (self.questions, self.tasks):
+			if path.exists():
+				old = path.read_bytes()
+				known = hashes.get(str(path))
+				if not self.path.exists() or (known and known != hashlib.sha256(old).hexdigest()):
+					backup = Path(str(path) + (".hand-edit.bak" if self.path.exists() else ".pre-ledger.bak"))
+					if not backup.exists():
+						state_files.write_file(str(backup), old)
+		for path, value in changes.items():
+			state_files.write_file(str(path), value)
+		state_files.write_file(str(self.path), data)
+		print(f"Converted {len(events)} ledger events and supporting records in {self.path}")

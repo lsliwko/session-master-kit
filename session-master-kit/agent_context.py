@@ -1,9 +1,6 @@
 """Plan agent context limits from existing task and run records."""
-from contextlib import closing
 from math import ceil
-import os
 import re
-import sqlite3
 from statistics import median
 from smk.base.errors import KitError
 
@@ -21,15 +18,9 @@ def manual_limit(value):
 
 
 def _estimates():
-	"""Read planned durations from the optional task progress database."""
-	path = os.path.join(M.STATE, "plugins", "task_progress", "task_progress.db")
-	if not os.path.isfile(path):
-		return {}
-	try:
-		with closing(sqlite3.connect(M.P.sqlite_ro_uri(path), uri=True, timeout=1)) as conn:
-			return dict(conn.execute("SELECT task_id, est_seconds FROM task_progress WHERE est_seconds > 0"))
-	except sqlite3.Error:
-		return {}
+	"""Read planned durations from project progress records."""
+	from smk.ledger import progress
+	return {r["task_id"]: r["est_seconds"] for r in progress.rows() if (r.get("est_seconds") or 0) > 0}
 
 
 def _change_size(fact):

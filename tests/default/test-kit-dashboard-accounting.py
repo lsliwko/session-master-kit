@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -82,22 +83,35 @@ class DashboardAccounting(unittest.TestCase):
 
 	def test_review_clock_and_migration(self):
 		"""Review freezes elapsed time and ETA, including review intervals in an existing database."""
-		with sqlite3.connect(":memory:", isolation_level=None) as conn:
-			with patch.object(TP, "TIMED_STATES", TP.ACTIVE_STATES):
-				TP._init_db(conn)
-				TP.upsert_task_progress(conn, 1, state="in_progress", now=100)
-				TP.upsert_task_progress(conn, 1, state="review", now=150)
-				TP.upsert_task_progress(conn, 1, state="in_progress", remaining_seconds=600, now=2150)
-				TP.upsert_task_progress(conn, 1, state="review", now=2200)
-			conn.execute("PRAGMA user_version = 0")
-			TP._remove_review_time(conn)
-			TP._remove_review_time(conn)
-			review = TP.compute_view(TP._get_row(conn, 1), now=9000)
+		with tempfile.TemporaryDirectory() as root:
+			book = lf.Progress(self, root, TP, (1,))
+			book.update(1, state="in_progress", now=100)
+			book.update(1, state="review", now=150)
+			book.update(1, state="in_progress", remaining_seconds=600, now=2150)
+			book.update(1, state="review", now=2200)
+			review = TP.compute_view(book.row(1), now=9000)
 			self.assertEqual((review["elapsed_seconds"], review["est_seconds"], review["eta_epoch"]), (100, 650, None))
-			restarted = TP.upsert_task_progress(conn, 1, state="in_progress", now=9000)
+			restarted = book.update(1, state="in_progress", now=9000)
 			self.assertEqual(restarted["eta_epoch"], 9550)
-			review = TP.upsert_task_progress(conn, 1, state="review", now=9100)
+			review = book.update(1, state="review", now=9100)
 			self.assertEqual((review["elapsed_seconds"], review["eta_epoch"]), (200, None))
+
+			# Older progress rows included the first 2,000 seconds of review in active time.
+			from io import BytesIO
+			from smk.install.ledger_upgrade import Conversion
+			with sqlite3.connect(":memory:", isolation_level=None) as conn:
+				conn.execute("CREATE TABLE task_progress(task_id, state, updated_at, updated_by, accumulated_seconds, est_seconds, started_at)")
+				conn.execute("INSERT INTO task_progress VALUES(1, 'review', 2200, 'master', 2100, 2650, 2200)")
+				conn.execute("CREATE TABLE task_progress_history(id, task_id, ts, actor, state, est_seconds, remaining_seconds)")
+				conn.executemany("INSERT INTO task_progress_history VALUES(?, 1, ?, 'master', ?, ?, ?)",
+				                 [(1, 100, "in_progress", None, None), (2, 150, "review", None, None),
+				                  (3, 2150, "in_progress", 2650, 600), (4, 2200, "review", 2650, 550)])
+				for _ in range(2):
+					conversion = Conversion(BytesIO())
+					conversion.put("add", 100, {"T1": {"title": "Task"}})
+					conversion.progress(conn)
+					review = TP.compute_view(book.progress.row(conversion.state.values, 1), now=9000)
+					self.assertEqual((review["elapsed_seconds"], review["est_seconds"], review["eta_epoch"]), (100, 650, None))
 
 	def test_follow_up_receipts(self):
 		"""Substitute per-run durations and include a completed middle run without a task time event."""

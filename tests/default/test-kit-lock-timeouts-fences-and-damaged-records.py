@@ -126,6 +126,180 @@ class Case(unittest.TestCase):
 		put(M.LOCK, dict({"name": "old", "pid": GONE.pid, "lstart": "Mon Jan  1 00:00:00 2001", "fence_token": 5}, **extra))
 
 
+class LockProcessIdentity(unittest.TestCase):
+	"""Exercise the platform readers without relying on any live PID."""
+
+	def test_start_sources(self):
+		"""Read fresh Windows, procfs and ps tokens, keeping invisible processes distinct from missing ones."""
+		with mock.patch.object(PC, "PLATFORM", "win32"), mock.patch.object(PC, "_win_start", side_effect=["A", "B"]):
+			self.assertEqual([PC.lock_process_start(47) for _ in range(2)], ["A", "B"])
+		row = {"pid": 47, "start": "A"}
+		with mock.patch.object(PC, "PLATFORM", "linux"), mock.patch.object(PC, "has_proc", return_value=True), \
+		     mock.patch.object(PC, "_row_proc", return_value=row):
+			self.assertEqual(PC.lock_process_start(47), "A")
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC, "_rows_ps", side_effect=[[row], [], []]), \
+		     mock.patch.object(PC, "pid_alive", side_effect=[None, False]):
+			self.assertEqual([PC.lock_process_start(47) for _ in range(3)], ["A", None, ""])
+
+	def test_self_cache_tracks_pid(self):
+		"""Refresh the cached token after a fork and tolerate missing process information."""
+		with mock.patch.object(SF, "_LOCK_SELF", (None, None)), mock.patch.object(os, "getpid", side_effect=[47, 47, 48]), \
+		     mock.patch.object(PC, "lock_process_start", side_effect=["A", PermissionError()]):
+			self.assertEqual([SF.lock_identity() for _ in range(3)], [(47, "A"), (47, "A"), (48, None)])
+
+
+class LockOwners(unittest.TestCase):
+	"""Use real independent handles, a fixed wall clock and explicit process identities."""
+
+	def setUp(self):
+		"""Keep the fixture independent of host PIDs and process visibility."""
+		folder = tempfile.TemporaryDirectory(dir=T)
+		self.addCleanup(folder.cleanup)
+		self.path = os.path.join(folder.name, "state")
+		for patch in (mock.patch.object(SF, "lock_identity", return_value=(47, "start-A")),
+		              mock.patch.object(PC, "lock_process_start", return_value="start-A"),
+		              mock.patch.object(time, "time", return_value=1000)):
+			patch.start()
+			self.addCleanup(patch.stop)
+
+	def test_contention_and_release(self):
+		"""Measure the actual backoff, including overshoot, without sleeping or writing the protected file."""
+		put(self.path, {"before": 1})
+		with SF.locked(self.path, wait=0) as owner:
+			clock = [5.0]
+			def advance(delay):
+				"""Advance a virtual monotonic clock."""
+				clock[0] += delay
+			with mock.patch.object(time, "time", return_value=1012), mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+			     mock.patch.object(time, "sleep", side_effect=advance), mock.patch.object(PC, "backoff", return_value=0.0625):
+				with self.assertRaises(SF.LockTimeout) as error:
+					SF.update_json(self.path, lambda old: self.fail("entered"), wait=0.1)
+				info = SF.lock_info(owner.path)
+				self.assertEqual(info, dict(pid=47, lstart="start-A", acquired=1000, owner_state="alive", held_seconds=12, waited_seconds=None))
+				self.assertEqual(error.exception.details, dict(info, waited_seconds=0.125))
+				for text in ("pid=47", "lstart=start-A", "1970-01-01T00:16:40Z", "held 12.00 s", "waited 0.12 s"):
+					self.assertIn(text, str(error.exception))
+			self.assertEqual(SF.read_json(self.path), {"before": 1})
+		self.assertIsNone(SF.lock_info(owner.path))
+		with mock.patch.object(SF, "lock_identity", return_value=(48, None)), SF.locked(self.path, wait=0):
+			self.assertEqual(SF.lock_info(owner.path)["pid"], 48)
+			self.assertEqual(SF.lock_info(owner.path)["owner_state"], "unknown")
+		self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["state", "state.lock"])
+
+	def test_recycled_stale_and_invisible(self):
+		"""No identity observation permits a second writer, including on the special master guard."""
+		from smk.session import locking
+		path = os.path.join(os.path.dirname(self.path), "master.json.flock")
+		with open(path, "a+") as owner, open(path, "a+") as waiter:
+			locking.lock_ex(owner, 0)
+			for current, expected in (("start-B", "recycled"), ("", "stale"), (None, "unknown"), ("0", "unknown")):
+				with self.subTest(current=current), mock.patch.object(PC, "lock_process_start", return_value=current):
+					with self.assertRaises(SF.LockTimeout) as error:
+						locking.lock_ex(waiter, 0)
+					self.assertIn(expected, str(error.exception))
+					self.assertEqual(error.exception.details["owner_state"], expected)
+					self.assertFalse(PC.lock_try(waiter))
+		self.assertIsNone(SF.lock_info(path))
+
+	def test_missing_or_invalid_metadata(self):
+		"""Legacy, foreign and torn records leave the timeout and the guard intact."""
+		path = self.path + ".lock"
+		self.assertIsNone(SF.lock_info(path))
+		self.assertFalse(os.path.exists(path))
+		for raw in (b"", b"foreign", b"\0SMK1 {", b'\0SMK1 {"pid":false,"acquired":1e500}'):
+			put(path, raw)
+			with self.subTest(raw=raw), held(path):
+				with self.assertRaises(SF.LockTimeout) as error:
+					with SF.locked(self.path, wait=0):
+						self.fail("entered")
+				self.assertEqual(error.exception.details["owner_state"], "unknown")
+				self.assertNotIn("pid=", str(error.exception))
+			self.assertEqual(get(path), raw)
+		put(path, b"foreign")
+		with SF.locked(self.path, wait=0):
+			self.assertEqual(get(path), b"foreign")
+
+	def test_provider_and_failed_metadata_io(self):
+		"""Provider timeouts close the losing handle, and failed diagnostic I/O cannot prevent release."""
+		from smk.providers.files import file_lock
+		with file_lock(self.path) as owner:
+			with mock.patch.object(PC, "lock_ex", return_value=False) as attempt:
+				waiter = file_lock(self.path)
+				with self.assertRaises(SF.LockTimeout) as error:
+					waiter.__enter__()
+				attempt.assert_called_once_with(waiter.f, timeout=2.0)
+				self.assertTrue(waiter.f.closed)
+				self.assertEqual(error.exception.details["pid"], 47)
+		self.assertIsNone(SF.lock_info(owner.path))
+		with mock.patch.object(os, "ftruncate", side_effect=OSError("denied")), SF.locked(self.path, wait=0):
+			with mock.patch.object(os, "read", side_effect=OSError("denied")), self.assertRaises(SF.LockTimeout):
+				SF.locked(self.path, wait=0).__enter__()
+		self.assertIsNone(SF.lock_info(owner.path))
+
+	def test_provider_acquisition_error(self):
+		"""Do not enter the protected body when the opened lock cannot be acquired."""
+		from smk.providers.files import file_lock
+		waiter = file_lock(self.path)
+		with mock.patch.object(PC, "lock_ex", side_effect=OSError("lock unavailable")):
+			with self.assertRaisesRegex(OSError, "lock unavailable"):
+				with waiter:
+					self.fail("entered without acquiring the lock")
+		self.assertTrue(waiter.f.closed)
+
+	def test_invalid_lease_times(self):
+		"""Unusable clock fields cannot authorize reclamation or prevent timeout diagnostics."""
+		from smk.session import leases
+		for key in ("ttl", "heartbeat"):
+			for value in ("bad", [], -1, "NaN", "inf", 10**400, True):
+				record = dict(pid=47, heartbeat=999, ttl=30)
+				record[key] = value
+				put(self.path, record)
+				with self.subTest(key=key, value=value), mock.patch.object(leases.processes, "owner_state", return_value="dead"):
+					self.assertEqual(leases.lease_state(self.path), "unknown")
+					with self.assertRaises(TimeoutError) as error:
+						leases.lease_acquire(self.path, timeout=0)
+					self.assertEqual(error.exception.details["pid"], 47)
+					self.assertEqual(leases._lease_read(self.path), record)
+
+	def test_lease_heartbeat_and_release(self):
+		"""A heartbeat preserves acquisition time. Only the token holder can remove the lease."""
+		from smk.session import leases
+		with mock.patch.object(leases.processes, "proc_start_time", return_value="start-A"):
+			token = leases.lease_acquire(self.path, holder="worker", timeout=0)
+			with mock.patch.object(time, "time", return_value=1008):
+				self.assertTrue(leases.lease_heartbeat(self.path, token))
+				with mock.patch.object(PC, "lock_process_start", return_value="start-B"), self.assertRaises(TimeoutError) as error:
+					leases.lease_acquire(self.path, timeout=0)
+				self.assertIn("held by worker", str(error.exception))
+				self.assertEqual(error.exception.details["held_seconds"], 8)
+				self.assertEqual(error.exception.details["owner_state"], "recycled")
+				self.assertEqual(leases._lease_read(self.path), token)
+			leases.lease_release(self.path, token)
+			self.assertFalse(os.path.exists(self.path))
+
+	def test_legacy_lease_and_clock_rollback(self):
+		"""Never infer acquisition time from a heartbeat or display a negative duration."""
+		from smk.session import leases
+		for extra in ({}, {"acquired": 1010}):
+			record = dict(pid=47, heartbeat=999, holder="worker", **extra)
+			put(self.path, record)
+			with mock.patch.object(leases.processes, "proc_start_time", return_value="start-A"), self.assertRaises(TimeoutError) as error:
+				leases.lease_acquire(self.path, timeout=0)
+			self.assertIsNone(error.exception.details["held_seconds"])
+			self.assertEqual(error.exception.details["owner_state"], "unknown")
+			self.assertEqual(leases._lease_read(self.path), record)
+
+	def test_lease_guard_timeout_closes_file(self):
+		"""Failed context entry closes just the waiter and leaves the guard locked."""
+		from smk.session import leases
+		guard = leases._LeaseGuard(self.path)
+		with held(guard.path), mock.patch.object(leases.locking, "LOCK_WAIT", 0):
+			with self.assertRaises(SF.LockTimeout):
+				guard.__enter__()
+			self.assertTrue(guard.f.closed)
+			self.assertIsNotNone(SF.lock_info(guard.path))
+
+
 class GuardLock(Case):
 	"""A guard lock that stays busy."""
 
@@ -133,6 +307,8 @@ class GuardLock(Case):
 		"""A virtual clock covers transient contention, a real timeout and a nonblocking attempt."""
 		from smk.session import locking
 		for release, wait in ((0.01, 0.2), (0.15, 0.2), (1, 0.03), (1, 0)):
+			# Each simulated holder starts with an empty legacy guard.
+			put(M.GUARD, b"")
 			with self.subTest(release=release, wait=wait), open(M.GUARD, "a+") as guard:
 				now, delays = [0.0], []
 				def sleep(delay):
@@ -312,12 +488,20 @@ class Lines(Case):
 		self.assertEqual(get(path), before)
 
 	def test_model_quality(self):
-		"""Model quality store: a record after a cut last line is readable."""
+		"""A torn revision blocks assessment reads and writes until the original ledger is restored."""
 		Q = load("model_quality_t", "session-master-kit", "model_quality.py")
 		Q.record_task_outcome(PROJ, 1, quality=3)
 		path = Q._store_path(PROJ, None)
 		self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
-		put(path, get(path) + b'{"task_id": "2", "qua')
+		before = get(path)
+		damaged = before + b'{"task_id": "2", "qua'
+		put(path, damaged)
+		with self.assertRaisesRegex(M.KitError, "Unreadable ledger revision"):
+			Q.record_task_outcome(PROJ, 3, quality=4)
+		with self.assertRaisesRegex(M.KitError, "Unreadable ledger revision"):
+			Q.load_records(PROJ)
+		self.assertEqual(get(path), damaged)
+		put(path, before)
 		Q.record_task_outcome(PROJ, 3, quality=4)
 		self.assertEqual([r["task_id"] for r in quiet(Q.load_records, PROJ)[0]], ["1", "3"])
 

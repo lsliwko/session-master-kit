@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 
 from smk.dashboard import actions_core
 from smk.dashboard import shared
@@ -32,10 +33,32 @@ def _agent_message_write(job, body):
 	return True, json.loads(proc.stdout.splitlines()[-1])
 
 
+@contextmanager
+def _question_writer(ticket):
+	"""In the one-shot child, bound individual lock waits and flush a private receipt before views and inbox."""
+	from smk.session import locking
+	from smk.base import platform_compat as PC
+	from smk.base.errors import KitError
+	from smk.base.flat import submod
+	locking.LOCK_WAIT = 2.0
+	submod("ledger")
+	from smk.ledger import append
+	append.question_published.set(lambda n: print(f"\n{ticket}:{n}", file=sys.stderr, flush=True))
+	try:
+		yield
+	except (PC.state_files().LockTimeout, KitError) as ex:
+		# Ownership checks and exports can wrap a lock timeout in a command error.
+		if not any(isinstance(e, PC.state_files().LockTimeout) for e in (ex, ex.__context__)):
+			raise
+		raise KitError(f"\n{ticket}:busy") from ex
+
+
 def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
+	from smk.dashboard import api_core
 	env, _ = actions_core._master_env()
-	payload = [action, n, text, project, revision]
+	ticket = os.urandom(16).hex()
+	payload = [ticket, action, n, text, project, revision]
 	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None:
 		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto})
 	script = (
@@ -43,11 +66,11 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"sys.path.insert(0, sys.argv[1])\n"
 		"import master\n"
 		"from smk.cli import command_errors\n"
-		"with command_errors():\n"
+		"from smk.dashboard.actions_questions import _question_writer\n"
+		"ticket, action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
+		"with command_errors(), _question_writer(ticket):\n"
 		"    from smk.base.flat import submod\n"
-		"    action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
 		"    options = extra[0] if extra else {}\n"
-		"    submod('ledger')\n"
 		"    from smk.ledger import api as ledger\n"
 		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True)\n"
 		"    elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False)\n"
@@ -68,11 +91,36 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	try:
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
 		                      input=json.dumps(payload), timeout=20, **shared.PC.text_kwargs())
-	except (OSError, subprocess.TimeoutExpired) as ex:
-		return False, f"Could not save question: {shared.PC.subprocess_error(ex)}"
+	except subprocess.TimeoutExpired as ex:
+		proc = ex
+	except OSError as ex:
+		return False, f"Could not start question writer: {shared.PC.subprocess_error(ex)}"
+	err = proc.stderr or ""
+	if isinstance(err, bytes):  # TimeoutExpired may carry bytes even in text mode.
+		err = err.decode("utf-8", "replace")
+	# A stopped child can lose its reply on either side of the atomic replace.
+	interrupted = isinstance(proc, subprocess.TimeoutExpired) or proc.returncode < 0 or not (err if proc.returncode else proc.stdout or "").strip()
+	receipt = re.search(rf"(?m)^{ticket}:(\d+)\r?\n", err)
+	if receipt:
+		n = int(receipt[1])
+		if interrupted or proc.returncode:
+			data = {"question_id": n, "message": f"Q{n} saved. View refresh or notification may be incomplete. Do not resend."}
+			if action == "read":
+				data["read"] = read
+			if action == "bookmark":
+				data["bookmarked"] = bookmarked
+			return True, data
+		if f"Q{n} saved. Inbox unavailable:" in err:
+			return True, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."}
+	if interrupted:
+		raise api_core.ApiError(503, "unavailable", "Save outcome unknown. Check the latest questions before sending again.")
+	if f"{ticket}:busy" in err.splitlines():
+		raise api_core.ApiError(503, "busy", "Question not saved. The writer is busy. Try again shortly.")
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
-	if action in ("answer", "review", "close-prompt"):
+	if action == "close-prompt":
+		return True, {"question_id": n, "message": f"Q{n} closed."}
+	if action in ("answer", "review"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
 	data = json.loads(proc.stdout.splitlines()[-1])
 	if action in ("export", "bookmark", "read"):
@@ -108,8 +156,8 @@ def _close_question(qid, reason="", revision=None):
 		env, _lock = actions_core._master_env()
 		subprocess.run(
 			[sys.executable, "-I", os.path.join(shared.KIT_DIR, "master.py"), "post", "--from", "dashboard", *actions_core._post_project("q", n), f"Question Q{n} closed from dashboard: {clean_reason[:200]}"],
-			cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15,
+			cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15, check=True,
 		)
 	except Exception:
-		pass
-	return True, f"Q{str(qid).lstrip('Qq')} closed."
+		return True, f"Q{msg['question_id']} closed. Inbox notification unconfirmed. Do not resend."
+	return True, msg["message"]

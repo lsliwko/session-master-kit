@@ -166,7 +166,7 @@ def devices_for_agent(entry, cache=None):
 	match = re.compile(r"(?<![\w.-])" + re.escape(job) + r"(?![\w.-])").search
 	found.update(label for label, text in markers if match(text))
 	work = entry.get("work_dir")
-	work_match = re.compile(re.escape(work.rstrip("/\\")) + r"""(?=$|[/\\\s'"])""").search if work else None
+	work_match = re.compile(r"""(?:^|[\s'"=])""" + re.escape(work.rstrip("/\\")) + r"""(?=$|[/\\\s'"])""").search if work else None
 	roots = {entry[key + "_pid"]: entry.get(key + "_lstart") for key in ("launcher", "worker") if entry.get(key + "_pid")}
 	for label, pid in remotes:
 		# Walk up from the few remote clients. A shared session PID never owns a whole agent tree.

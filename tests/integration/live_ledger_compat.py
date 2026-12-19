@@ -3,6 +3,7 @@ import atexit
 import json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture  # noqa: E402
 sys.path.pop(0)
 
 SRC = sys.argv[1]
@@ -47,7 +48,7 @@ def run(P, env, *args):
 
 def events(led, event=None, kind=None):
 	"""Return the ledger events, optionally filtered by EVENT and KIND."""
-	return [e for e in (json.loads(l) for l in open(led, encoding="utf-8") if l.strip())
+	return [e for e in ledger_fixture.facts(led)
 	        if (event is None or e.get("event") == event) and (kind is None or e.get("kind") == kind)]
 
 
@@ -92,6 +93,7 @@ with patch.object(store, "ts_now", return_value="2026-01-01T00:00:00+00:00"):
 			ledger.ledger_append([dict(event="add", kind="q", id=offset)])
 """
 batch_file = os.path.join(T, "batch.jsonl")
+open(batch_file, "w", encoding="utf-8").close()
 subprocess.run([sys.executable, "-I", "-c", batch_code, os.path.join(PR, "session-master-kit")],
                cwd=PR, env=dict(ER, MASTER_LEDGER_FILE=batch_file), check=True, timeout=120)
 batch_ids = [e["batch"] for e in events(batch_file)]
@@ -106,11 +108,19 @@ run(P2, E2, "t-done", "2", "tested ok", "--date", "2026-01-07")
 v2 = open(T2F, newline="").read()
 ok(block(v2, 2) == block(ref, 2) and block(v2, 3) == block(ref, 3), "tasks without data: entries byte-identical")
 ok(re.sub(r"(?m)^- Tokens: .*\n", "", v2) == ref and open(Q2F, newline="").read() == refq, "whole views = reference plus only the Tokens line")
-with open(L2, "a", encoding="utf-8") as f:
+old_events = events(L2)
+with open(L2, "w", encoding="utf-8") as f:
+	for e in old_events:
+		f.write(json.dumps(e) + "\n")
 	f.write(json.dumps({"ts": "2026-01-08T10:00:00", "session": "m", "kind": "t", "id": 3, "event": "status", "text": "doing: more"}) + "\n")
 	f.write(json.dumps({"ts": "2026-01-08T10:00:00", "session": "m", "kind": "q", "id": 1, "event": "tokens", "tokens": 5}) + "\n")
+with open(os.path.join(P2, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
+	json.dump({"state_dir": S2, "tooling": {"ledger_file": L2, "questions_file": Q2F, "tasks_file": T2F}}, f)
+upgrade = subprocess.run([sys.executable, "-I", os.path.join(SRC, "session-master-kit", "master.py"), "install", P2],
+                         cwd=SRC, env=E2, capture_output=True, text=True, timeout=120)
+ok(upgrade.returncode == 0 and "Converted" in upgrade.stdout, "automatic upgrade of unversioned ledger lines: " + upgrade.stderr)
 rc, out, err = run(P2, E2, "t-list")
-ok(rc == 0 and "T3 [doing: more (2026-01-08)]" in out and "tokens" not in out.split("T3 ")[1] and "WARNING" not in err, "old ledger lines (no offset, no kit) read fine")
+ok(rc == 0 and "T3 [doing: more (2026-01-08)]" in out and "tokens" not in out.split("T3 ")[1] and "WARNING" not in err, "old ledger lines (no offset, no kit) load after upgrade")
 P3, E3, T3F, L3, S3, Q3F = project("import", md=True)
 legacy = ("# Open tasks\n\n## Open\n\n### T1 | Old\n- Added: 2026-01-01\n- Source: user\n- Task: old thing\n  - sub bullet\n- Status: open (2026-01-01)\n\n"
           "### T2 | Other\n- Added: 2026-01-02\n- Source: user\n- Task: other\n- Status: open (2026-01-02)\n\n## Done\n\n")
@@ -124,11 +134,11 @@ ok("- Status: open (2026-01-01)\n- Tokens: 3k (1 agent), open since 2026-01-01\n
 P4, E4, T4F, L4, S4, Q4F = project("legacy", md=True)
 run(P4, E4, "t-add", "--title", "L", "legacy task")
 rc, out, err = run(P4, E4, "t-tokens", "1", "100")
-ok(rc != 0 and "ledger-import" in (out + err) and not os.path.exists(L4), "legacy mode: t-tokens refused")
+ok(rc != 0 and "Run the installer" in (out + err) and not os.path.exists(L4), "unconverted project: t-tokens refused")
 rc, out, err = run(P4, E4, "t-spend", "1", "--usd", "1")
-ok(rc != 0 and "ledger-import" in (out + err) and not os.path.exists(L4), "legacy mode: field commands refused")
+ok(rc != 0 and "Run the installer" in (out + err) and not os.path.exists(L4), "unconverted project: field commands refused")
 rc, out, err = run(P4, E4, "agent-done", "x", "--tokens", "100", "--task", "1")
-ok(rc == 0 and "ledger-import" in err and not os.path.exists(L4), "legacy mode: agent-done marks done, warns, writes no ledger")
+ok(rc != 0 and "Run the installer" in (out + err) and not os.path.exists(L4), "unconverted project: agent-done cannot write to a missing ledger")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())

@@ -106,6 +106,7 @@ ROUTES = (
 	("POST", r"/workers/" + _SEG + r"/(pause|continue)", api_actions.post_worker_action),
 	("GET", r"/questions", api_reads.get_questions),
 	("POST", r"/questions", api_actions.post_question),
+	("GET", r"/questions/search", api_reads.get_question_search),
 	("GET", r"/questions/" + _SEG, api_reads.get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, api_reads.get_question_picture),
 	("GET", r"/questions/" + _SEG + r"/file", api_reads.get_question_file),
@@ -259,6 +260,17 @@ def _project_read(fn, ctx, query, args):
 	raise api_core.ApiError(400, "bad_request", "This read is unavailable for an independent project.")
 
 
+@contextlib.contextmanager
+def _question_lock(lock):
+	"""Bound the queue before a question writer even starts."""
+	if not lock.acquire(timeout=2):
+		raise api_core.ApiError(503, "busy", "Question not saved. The dashboard is busy. Try again shortly.")
+	try:
+		yield
+	finally:
+		lock.release()
+
+
 def handle(handler, method, ctx):
 	"""Answer one request for the v2 page or API. CTX: server_id, command, write_lock, restarting, shutting_down.
 
@@ -283,8 +295,8 @@ def handle(handler, method, ctx):
 		if index and method != "GET" and split.query:
 			raise api_core.ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
-			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (api_reads.get_question_picture, api_reads.get_question_file))
-			data = _project_read(fn, ctx, query, args) if "project" in query and not index else fn(ctx, query, *args)
+			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
+			data = _project_read(fn, ctx, query, args) if "project" in query and not index and fn is not api_reads.get_question_search else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
@@ -309,7 +321,10 @@ def handle(handler, method, ctx):
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)
-		with _index_write() if fn is post_index_update else ctx["write_lock"]:
+		lock = _index_write() if fn is post_index_update else ctx["write_lock"]
+		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_question_read):
+			lock = _question_lock(lock)
+		with lock:
 			if ctx["restarting"].is_set():
 				raise api_core.ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}

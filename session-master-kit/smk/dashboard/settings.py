@@ -82,8 +82,8 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		avail_models = list(models)
 		q = quotas.get(pid) or {
 			"provider": pid, "remaining_pct": None, "status": "unknown", "window": "",
-			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": 0, "used_7d_tokens": 0,
-			"used_24h_usd": 0.0, "used_7d_usd": 0.0, "has_override": False,
+			"resets_at": "", "source": "none", "detail": "", "used_24h_tokens": None, "used_7d_tokens": None,
+			"used_24h_usd": None, "used_7d_usd": None, "has_override": False,
 		}
 		if pid in native_providers:
 			q["store_usage"] = True

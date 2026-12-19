@@ -51,7 +51,7 @@ class Command:
 
 
 COMMANDS = (
-	Command('install', "smk.cli.kit_commands:cmd_install", 'install PROJECT [--dry-run] [--prune] [--no-self-test] [--rollback]', ('install-intro', 'install'), report_plugins=False),
+	Command('install', "smk.cli.kit_commands:cmd_install", 'install PROJECT [--dry-run] [--prune] [--no-self-test]', ('install-intro', 'install'), report_plugins=False),
 	Command('migrate', "smk.cli.kit_commands:cmd_migrate", 'migrate [--from DIR] [--update-settings] [--dry-run]', ('install-intro', 'migrate'), report_plugins=False),
 	Command('claim', "smk.cli.session_commands:cmd_claim", 'claim NAME', ('claim',), check="smk.cli.checks:_check_claim", keep_awake=True),
 	Command('status', "smk.cli.session_commands:cmd_status", 'status', ('status', 'status-all')),
@@ -69,7 +69,7 @@ COMMANDS = (
 	Command('worker', "smk.cli.agent_commands:cmd_worker", 'worker start|list|status|pause|continue|freeze|thaw|stop|pause-device|continue-device ...', ('worker',)),
 	Command('agent-message', "smk.cli.agent_commands:cmd_agent_message", 'agent-message send JOB "TEXT"', ('agent-message',)),
 	Command('index-use', "smk.cli.agent_commands:cmd_index_use", 'index-use [JOB] [--json]', ('index-use',)),
-	Command('agent-run', "smk.cli.agent_commands:cmd_agent_run", 'agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES] [--startup-timeout SECONDS] [--run-id ID]', ('agent-run',), project_option=True),
+	Command('agent-run', "smk.cli.agent_commands:cmd_agent_run", 'agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]', ('agent-run',), project_option=True),
 	Command('agent-done', "smk.cli.agent_commands:cmd_agent_done", 'agent-done AGENT [--force] [--run-id ID] [--tokens N] [--model M] [--kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]', ('agent-done',), check="smk.cli.checks:_check_agent_done"),
 	Command('models', "smk.cli.agent_commands:cmd_models", 'models [--kind K] [--json]', ('models',)),
 	Command('tokens', "smk.cli.agent_commands:cmd_tokens_report", 'tokens [--days D]', ('tokens',), check="smk.cli.checks:_check_tokens", project_option=True),

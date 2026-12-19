@@ -9,6 +9,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ledger_fixture as lf
 import dashfix as F
 from dash_request import Client
 
@@ -55,14 +56,14 @@ class QuestionPaths(unittest.TestCase):
 		cls.reply = (f"I can't open ~/home.txt, but it's mentioned. Refuse missing.txt and '{cls.outside}'. "
 		             "Open gone.txt, tool.command, tool.sh, tool.py, tool.bat, tool.exe, shortcut.lnk, task.desktop, "
 		             "renamed.txt, Demo.app and Demo.app/Contents/readme.txt.")
-		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], [
+		lf.append(F.ENV["MASTER_LEDGER_FILE"],
 			{"kind": "q", "id": 1, "event": "ask", "text": cls.prompt},
 			{"kind": "q", "id": 1, "event": "reply", "text": cls.reply},
 			{"kind": "q", "id": 2, "event": "ask", "text": "See private.txt."},
 			{"kind": "q", "id": 3, "event": "ask",
 			 "text": "See docs/sample.gif docs/page.html docs/vector.svg docs/binary.bin docs/large.txt "
 			         "docs/.hidden.txt docs/.hidden docs/.hidden/visible.txt docs/API_KEY.txt docs/release.env docs/alias.txt."},
-		])
+		)
 		isolated_env = patch.dict(os.environ, F.ENV)
 		isolated_env.start()
 		cls.addClassCleanup(isolated_env.stop)

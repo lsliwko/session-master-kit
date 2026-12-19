@@ -160,18 +160,9 @@ def editable_task_ids(imported_paused=False):
 			event == "status" and not str(ev.get("text")).lower().startswith(
 				idle + (("paused",) if imported_paused and ev.get("imported") else ()))):
 			ids.discard(n)
-	# Progress-only starts do not emit a ledger status. Check the full history, not the UI's recent slice.
-	db = os.path.join(host.up("STATE"), "plugins", "task_progress", "task_progress.db")
-	if ids and os.path.isfile(db) and host.progress_plugin() is not None:
-		import sqlite3
-		from contextlib import closing
-		try:
-			with closing(sqlite3.connect(host.up("P").sqlite_ro_uri(db), uri=True, timeout=2)) as conn:	# 10.8.1: encoded URI
-				ids.difference_update(row[0] for row in conn.execute(
-					"SELECT task_id FROM task_progress WHERE state != 'idle' OR progress_pct > 0 OR accumulated_seconds > 0 "
-					"UNION SELECT task_id FROM task_progress_history WHERE state != 'idle' OR progress_pct > 0"))
-		except sqlite3.Error:
-			return set()
+	if ids:
+		from smk.ledger import progress
+		ids.difference_update(progress.started_ids())
 	return ids
 
 

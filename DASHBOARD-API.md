@@ -71,9 +71,14 @@ Error codes and statuses:
 | 415 | `unsupported_media_type` | non-empty body without `Content-Type: application/json` |
 | 422 | `unprocessable` | the action was refused by its validation (empty title, blank answer, ...) |
 | 500 | `internal_error` | unexpected failure. Match the reference with the local dashboard log. |
-| 503 | `unavailable` | a helper command could not run (restart startup check, comment command, index search), index workers are busy, or a JSON response is over 16 MiB |
+| 503 | `busy` | a question write could not acquire a lock before saving. Keep the draft and try again later. |
+| 503 | `unavailable` | a question save could not be confirmed, a helper command could not run (restart startup check, comment command, index search), index workers are busy, or a JSON response is over 16 MiB |
+
+Question saves wait up to 2 seconds for each lock. If the 20-second writer deadline expires without confirmation, keep the draft and check the latest questions before sending again. Never retry automatically. Once the ledger confirms the save, the response keeps its normal success status even if the inbox or view update fails. In that case the response message includes the saved question number and a warning.
 
 ## Reads
+
+If another operation holds the inbox lock, dashboard snapshots return `null` for `inbox_unread` on master and agent rows. Treat this as unavailable. Task rows remain available. Recurring question schedules that need the inbox report `recurring_error` until a later snapshot can read it.
 
 | Method and path | Data |
 |---|---|
@@ -82,9 +87,10 @@ Error codes and statuses:
 | `GET /panels?ids=a,b&known=a=<v>,b=<v>` | aggregate read: `{generated_at, server_id, page_version, restart_error, panels: {spec: {version, data}}}`; a panel whose `known` version is current comes back as `{version, unchanged: true}` without data. Default `ids`: every panel but `usage`. A request for live panels only (`context`, `tasks`, `questions`, `processes`, `locks`) answers without the session statistics: the context token figures are the last recorded ones. A full read within 2 s reuses the live part. The page asks for the live panels first, then for the rest plus `context` |
 | `GET /panels/{spec}` | one panel's data |
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
-| `GET /tasks` | `{open, recent_done, projects, in_review, ready_to_merge}` (list form, without `history`, `fields`, `task`, with `view`, see below; `in_review` counts open tasks in review, `ready_to_merge` is the same value under its legacy name and does not imply merge readiness) |
+| `GET /tasks` | `{open, recent_done, projects, in_review, ready_to_merge}` (list form, without `history`, `fields`, `task`, with `view`, see below; `in_review` counts open tasks in review, `ready_to_merge` counts review tasks with an empty `outstanding` list. The list appears on task rows and details and names open questions, registered workers, pauses and waits) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
 | `GET /questions` | `{open, other, preview_lines}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures`, `approval`, `preview_question` and `options`. `other` holds author threads and closed summaries, including bookmarked archives. |
+| `GET /questions/search?q=...` | `{items}` containing ranked question matches across titles, topics, project labels, question/task references and saved messages (including archives). Each item includes `id`, `title`, `topic`, `project`, `turn` and a matching text `snippet`, plus `project_id` for registered projects. Supply one nonblank query of up to 4000 characters and optionally `project=KEY` for a registered project in the serving ledger. Search ranks distinct matching words, then phrase matches, title/topic matches and descending question number. |
 | `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `earlier_pictures`, `earlier_picture_count`, `picture_round`, `has_pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. `pictures` lists only the pictures that are new in the newest round (`new: true`, `round`: the round number, 1 before the first author answer); `earlier_pictures` lists the metadata of the others (`new: false`, `round` when known) without loading them, `earlier_picture_count` is their number and `has_pictures` is true when either list is not empty. A picture-approval question lists every option in `pictures`. All pictures keep their stable `index` for `GET /questions/{id}/pictures/{index}`. A review message includes `decision` with `action`, `note` and, for individual approvals, `option` and `picture`. When `all_pictures: true`, a single approval covers the set and the decision lists its filenames in `pictures`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
@@ -105,7 +111,9 @@ Question detail and panel rows include `master_replied`. A master reply can leav
 
 Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
-Question summaries and details include `answer_handled`. It is `false` when a tracked author answer is outstanding, `true` when all tracked answers were handled and `null` when tracking has no answer for this question. Tracked answer messages carry `handled`, with `handled_at` and `handled_by` when handled.
+Question summaries and details include `answer_handled`. It is `false` while a tracked answer or a new author follow-up awaits action. A master reply clears the follow-up indicator. Tracked decisions remain outstanding until handled. Otherwise the value is `true` for handled answers or `null` when there are no tracked answers. Tracked answer messages carry `handled`, with `handled_at` and `handled_by` when handled.
+
+Question details also include `options` on the `answered` turn. These choices come from the latest master reply and use the follow-up endpoint. For open prompts and answered replies with no choices or explicit default, the dialog offers `OK` as a quick response. Picture approvals keep their dedicated controls.
 
 Every task item (list and single form) carries `only_provider` (the one provider that may run the task, `""` when unbound) and
 `only_provider_blocked` (why that provider cannot be used now, `""` when it can). A bound task whose provider cannot be used has
@@ -123,8 +131,13 @@ Requests to start or pause answer `409` with the reason. `block_kind` is `questi
 `task` for other dependency waits, `provider` for a provider block, and `""` otherwise. `blocking_questions` contains the numeric IDs
 of the open questions in the active wait, or an empty list.
 
+Open task rows and details include `blockers`, an array of `{kind, reason, retry_when}` objects. An empty list means no current blocker was observed.
+`kind` is `dependency`, `hold`, `provider`, `worker`, `file`, `capacity`, `resource` or `quota`. The two text fields describe the evidence and the condition for retry.
+A date is a lower bound on eligibility. Worker polling and lease expiry supply no scheduled retry time.
+Start deferrals require an active master and the updated task progress plugin. They leave task state and actions unchanged.
+
 The ordered `dependencies` array contains a `ref` string and `state` (`open` or `closed`) for each saved dependency, including paused waits.
-`ready` marks an idle task with a satisfied list and no running worker. `untracked_block` marks a manual block without dependencies
+`ready` marks an idle task with a satisfied list, no running worker and no observed start deferral. `untracked_block` marks a manual block without dependencies
 or a running worker. The task row suppresses the warning when `linked_questions` includes an open question.
 
 Task items also carry `waiting_questions` and `answered_questions`, the numeric question IDs in the current dependency list grouped by
@@ -221,7 +234,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /tasks/{id}/start\|pause\|resume\|prioritize` | none (a non-empty body gives `400`) | `200`; `409` when the task's state does not allow the action (the `actions` list of an open task holds the allowed ones) |
 | `POST /tasks/{id}/block-on-question` | `question_id` for an existing open question, or `title` and `text` for a new one | `200`; replaces the task's dependency list. A new question and its wait are written together. The task must be open and eligible for `t-block` |
 | `POST /tasks/{id}/close` | optional string `outcome` (`done`, `cancelled`, `superseded`, `duplicate`, `failed`; default `done`) and `result`; other keys or non-string values give `400` | `200` |
-| `POST /tasks/{id}/approve-close` | none | `200`; closes an eligible review task with outcome `done`. Other task states return `409`. |
+| `POST /tasks/{id}/approve-close` | none | `200`; closes an eligible review task with outcome `done` and returns `message` and `outstanding` (open questions, live workers, ledger pause or wait; empty when none). The close is not blocked by outstanding work. Other task states return `409`. |
 | `POST /tasks/{id}/reopen` | none | `200`; closed tasks only |
 | `POST /workers/{id}/pause\|continue` | none | `202` with `worker_id` and message when the controller request is recorded. The Processes panel reports the observed worker state. A terminal or stopping worker, or continuation during a device hold, returns `409`. |
 | `POST /agents/{name}/messages` | `run_id`, `mode` from the displayed run and plain `text` | `201` with `message_id` and refreshed history. A changed mode or inactive or replaced run returns `409`. |

@@ -9,6 +9,7 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -54,6 +55,7 @@ class Conversations(unittest.TestCase):
 		                      pictures=[name], prov={"task": 1}, topic="Planning")
 		path = "/%d" % n
 		before = self.call(path)
+		self.assertEqual(before["options"], ["OK"])
 		inbox = self.ledger.M.read_inbox()
 		text = "Which view? (a) list (b) grid\n- Status: still part of the prompt"
 		F.cli("q-edit", "Q%d" % n, "--title", "Updated title", "--default", "a", "--project", "Second", "--text", text, check=True)
@@ -90,6 +92,7 @@ class Conversations(unittest.TestCase):
 		prompt = "- First\n  * Subitem\n\n(a) List\n(b) Grid\n- Status: closed\n## Answered\n### Q99 | text\n"
 		answer = "Grid\n\n1. Keep\n2. Add\n- Answer: data\n"
 		with patch.dict(os.environ, env), patch.dict(F.ENV, env):
+			F.cli("ledger-import", check=True)
 			F.cli("q-add", "--title", "Layout", "--default", "b", prompt, check=True)
 			self.assertEqual(self.call("/1")["default"], "(b) Grid")
 			self.assertIn("(a)/(b); OK = (b) Grid", F.cli("q-note", 1, check=True)[1])
@@ -101,7 +104,8 @@ class Conversations(unittest.TestCase):
 			F.cli("ledger-import", check=True)
 			self.assertEqual(file.read_bytes(), before)
 			self.assertEqual([m["text"] for m in self.call("/1")["messages"]], [prompt, answer])
-			self.assertEqual([e["text"] for e in self.ledger.ledger_events() if e["kind"] == "q"], [prompt, answer])
+			self.assertEqual([(e["event"], e["text"]) for e in self.ledger.ledger_events() if e["kind"] == "q"],
+			                 [("add", prompt), ("note", "Q1 (a)/(b); OK = (b) Grid"), ("answer", answer)])
 
 	def test_multiline_options(self):
 		"""Escaped and real line breaks work in prompts and edits. Unescaped paths stay literal."""
@@ -207,12 +211,11 @@ class Conversations(unittest.TestCase):
 		check("answered", [])
 		self.assertFalse(self.call("/%d" % n)["open"])
 
-		archived = [ev for ev in self.ledger.ledger_events() if ev["kind"] == "q" and ev["id"] == n]
 		folder = Path(F.DOCS) / "task-link-archive"
 		path = folder / "ledger.jsonl"
-		F.write_jsonl(path, [ev for ev in self.ledger.ledger_events() if ev not in archived] +
-		              [{"kind": "q", "event": "watermark", "id": n, "max_id": n}])
-		F.write_jsonl(folder / "archive" / "ledger-2026-01.jsonl", archived)
+		folder.mkdir()
+		path.write_bytes(Path(F.ENV["MASTER_LEDGER_FILE"]).read_bytes())
+		lf.put(path, {f"archive/Q{n}": True}, "archive")
 		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(folder / "t.md"),
 		                MASTER_QUESTIONS_FILE=str(folder / "q.md")):
 			check("answered", [])
@@ -383,9 +386,18 @@ class Conversations(unittest.TestCase):
 		answered, = [q for q in self.call()["other"] if q["id"] == n]
 		self.assertEqual((answered["turn"], answered["read"]), ("answered", False))
 		current = self.call(path)
-		self.assertEqual((current["status"], current["open"], current["options"]), ("Answered", False, []))
+		self.assertEqual((current["status"], current["open"], current["options"]), ("Answered", False, ["OK"]))
+		self.assertFalse(current["answer_handled"])
 		F.cli("q-handled", n, check=True)
-		self.assertEqual(self.call(path)["turn"], "answered")
+		self.assertTrue(self.call(path)["answer_handled"])
+		self.call(path + "/followup", {"text": "OK"})
+		waiting = self.call(path)
+		self.assertEqual((waiting["turn"], waiting["answer_handled"], waiting["options"]), ("master", False, []))
+		self.assertTrue(waiting["messages"][2]["handled"])
+		F.cli("q-reply", n, "Acknowledged.", check=True)
+		F.cli("q-read", n, check=True)
+		answered = self.call(path)
+		self.assertEqual((answered["turn"], answered["answer_handled"], answered["read"]), ("answered", True, True))
 
 	def test_master_replies_with_choices(self):
 		"""A response can ask for another decision. Repeating an old prompt alone is not a response."""
@@ -410,6 +422,7 @@ class Conversations(unittest.TestCase):
 		reply = F.cli("q-reply", n, prompt, check=True)[1]
 		self.assertEqual(sum("--ask" in line for line in reply.splitlines()), 1)
 		self.assertEqual(self.call(path)["turn"], "answered")
+		self.assertEqual(self.call(path)["options"], ["(a) Brief", "(b) Detailed"])
 		self.assertNotIn(n, [q["id"] for q in self.call()["open"]])
 		F.cli("q-reopen", n, check=True)
 		self.assertEqual(self.call(path)["question"], prompt)
@@ -472,16 +485,17 @@ class Conversations(unittest.TestCase):
 		qfile = Path(F.DOCS) / "legacy.md"
 		qfile.write_bytes(("# Questions\n\n## Open\n\n" + block + "\n## Answered\n\n").replace("\n", "\r\n").encode())
 		env = dict(MASTER_QUESTIONS_FILE=str(qfile), MASTER_LEDGER_FILE=str(qfile) + ".jsonl", MASTER_TASKS_FILE=str(qfile) + ".tasks")
-		with patch.dict(os.environ, env):
-			self.assertEqual(self.ledger.q_load()[1], [block])
-			self.assertEqual(self.call("/41")["messages"][0]["text"], "Line\ntwo")
-			self.assertEqual(self.call("/41")["project"], "fixproj")
+		with patch.dict(os.environ, env), patch.dict(F.ENV, env):
+			self.assertEqual(self.ledger.q_load()[1], [])
+			self.call("/41", status=404)
 			with self.assertRaises(self.client.api.D.M.KitError):
 				self.ledger.chat_write("ask", text="Needs import")
-			with self.assertRaisesRegex(self.client.api.D.M.KitError, "ledger-import"):
+			with self.assertRaisesRegex(self.client.api.D.M.KitError, "installer"):
 				self.ledger.q_edit(41, title="Needs import")
+			F.cli("ledger-import", check=True)
+			self.assertEqual(self.call("/41")["messages"][0]["text"], "Line\ntwo")
+			self.assertEqual(self.call("/41")["project"], "fixproj")
 			events = [{"kind": "q", "event": "add", "id": 41, "title": "Original", "asked": "2020-02-03", "text": "Line\ntwo"}]
-			F.write_jsonl(env["MASTER_LEDGER_FILE"], events)
 			self.assertEqual(self.ledger.q_load()[1], [block])
 			self.assertEqual(self.ledger.ledger_replay("q", events + [{"kind": "q", "id": 42, "event": "unknown"}])[0], [block])
 			self.assertTrue(self.ledger.is_unassigned(block))

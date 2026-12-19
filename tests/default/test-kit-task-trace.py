@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -58,9 +59,8 @@ open(status, "w").write("Hard rules read\n- step\nSTATUS: DONE\n")
 run("agent-add", "--from", "me", "agent-1", "work", "--status", status, "--task", "1", "--no-work-dir")
 run("agent-done", "agent-1", "--tokens", "1200", "--model", "sonnet", "--task", "1")
 run("t-done", "1", "built it")
-with open(LEDGER, "a") as f:	# merge and release records as merge-copies and t-release write them
-	f.write(json.dumps({"kind": "t", "id": 1, "event": "merge", "agent": "agent-1", "files": 2, "plus": 5, "minus": 1, "paths": ["a.py", "b.py"], "ts": "2999-01-01T00:00:00"}) + "\n")
-	f.write(json.dumps({"kind": "t", "id": 1, "event": "release", "push": "abc1234", "version": "1.2.3", "note": "released", "ts": "2999-01-02T00:00:00"}) + "\n")
+lf.append(LEDGER, {"kind": "t", "id": 1, "event": "merge", "agent": "agent-1", "files": 2, "plus": 5, "minus": 1, "paths": ["a.py", "b.py"], "ts": "2999-01-01T00:00:00"},
+          {"kind": "t", "id": 1, "event": "release", "push": "abc1234", "version": "1.2.3", "note": "released", "ts": "2999-01-02T00:00:00"})
 
 code, out = run("t-trace", "1")
 ok(code == 0 and "Trace me" in out and "Make the trace work" in out, "request text and title shown")
@@ -74,6 +74,12 @@ ok("no agent recorded" in out and "no merge record" in out and "not done yet" in
 code, out = run("t-trace", "1", "--json")
 j = json.loads(out)
 ok(j["task"] == 1 and j["agents"][0]["agent"] == "agent-1" and j["release"]["push"] == "abc1234", "--json holds the same data")
+trace = tkit.load("task_trace", folder=KIT).trace
+pushes = [{"kind": "push", "id": 0, "event": "push", "hash": h} for h in ("abc12340", "abc12341", "def5678", "a" * 40)]
+for push, expected in (("", []), ("abc12340", ["abc12340"]), ("abc1234", []), ("def5678", ["def5678"]), ("a" * 40, ["a" * 40])):
+	release = {"kind": "t", "id": 1, "event": "release", "push": push}
+	result = trace(1, events=pushes + [release], procs=[])
+	ok([p["hash"] for p in result["pushes"]] == expected, "trace matches the recorded release hash %r" % push, result["pushes"])
 code, out = run("t-trace", "1", "--md")
 ok(code == 0 and "## Timeline" in out, "--md headings")
 code, out = run("t-trace", "99")

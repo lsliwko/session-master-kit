@@ -90,12 +90,11 @@ def _retire_snapshots():
 
 def _check_ledger():
 	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
-	db = os.path.join(shared.M.STATE, "plugins", "task_progress", "task_progress.db")
+	plugin = os.path.join(shared.M.STATE, "plugins", "task_progress")
 	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(),
-	                               shared.submod("question_topics").state_path(), shared.M.PROCS, db, db + "-wal",
-	                               os.path.join(os.path.dirname(db), "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
-	                               os.path.join(shared.M.STATE, "recurring-nudges.json"),
-	                               os.path.join(shared.M.STATE, "task-overrides.json"), os.path.join(shared.M.STATE, "task-priorities.json"))
+	                               shared.submod("question_topics").state_path(), shared.M.PROCS,
+	                               os.path.join(plugin, "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
+	                               os.path.join(shared.M.STATE, "recurring-nudges.json"))
 	if stamp != _MEMO.get("ledger"):
 		_MEMO["ledger"] = stamp
 		_retire_snapshots()

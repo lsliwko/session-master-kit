@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ledger_fixture as lf
 import dashfix as F
 from dash_request import Client
 import kit as tkit
@@ -70,7 +71,7 @@ class CommandWorkflow(unittest.TestCase):
 
 		self.cli("q-done", 1, "Additional format withdrawn")
 		self.assertEqual(self.check_link("idle", False)["closure"], "master")
-		rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+		rows = lf.facts(ledger)
 		answers = [e for e in rows if e["kind"] == "q" and e["event"] == "answer"]
 		self.assertEqual([e["answer_id"] for e in rows if e["event"] == "handled"], [answers[0]["answer_id"]])
 		self.assertEqual(answers[-1]["closure"], "master")

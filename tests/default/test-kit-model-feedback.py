@@ -13,6 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -53,7 +54,7 @@ class Feedback(unittest.TestCase):
 		                CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_PLUGINS="1")
 		self.settings = dict(follow_master_only=False, enabled_providers=["claude", "gpt"])
 		(self.state / "general-settings.json").write_text(json.dumps(self.settings))
-		self.ledger = self.state / "token-ledger.jsonl"
+		self.ledger = self.docs / "ledger.jsonl"
 		self.notes = self.docs / "master-improvement-ledger.jsonl"
 		self.quota(45, 90)
 
@@ -71,12 +72,13 @@ class Feedback(unittest.TestCase):
 
 	def seed(self, model, *results):
 		"""Append historical rows including old unjudged records."""
-		with self.ledger.open("a") as f:
-			for i, result in enumerate(results):
-				row = dict(agent=str(i), model=model, kind="code", tokens=i*100, seconds=i*10)
-				if result:
-					row["result"] = result
-				print(json.dumps(row), file=f)
+		rows = []
+		for i, result in enumerate(results):
+			row = dict(agent=str(i), model=model, kind="code", tokens=i*100, seconds=i*10)
+			if result:
+				row["result"] = result
+			rows.append(row)
+		lf.add_runs(self.ledger, rows)
 
 	def test_brief(self):
 		"""Highest known quota wins until enough judgements exist. Explicit choices and premium gates stay effective."""
@@ -176,7 +178,7 @@ class Feedback(unittest.TestCase):
 		self.cmd("agent-done", "run", "--model", "gpt-test", "--kind", "code", "--tokens", "300", "--seconds", "30",
 		         "--result", "fixed", "--rework", "2", "--note", "adjusted tests")
 		before = self.ledger.read_bytes()
-		self.assertEqual(json.loads(before.splitlines()[-1])["rework"], 2)
+		self.assertEqual(lf.runs(self.ledger)[-1]["rework"], 2)
 		row, = json.loads(self.cmd("models", "--kind", "code", "--json"))
 		self.assertEqual((row["runs"], row["judged"], row["median_tokens"], row["median_seconds"]), (4, 3, 150, 15))
 		self.assertEqual(row["shares"]["fixed"], 1/3)
@@ -205,17 +207,17 @@ class Feedback(unittest.TestCase):
 		(status / "legacy.md").write_text("Kind: review\nSTATUS: DONE\n")
 		(self.state / "procs.json").write_text(json.dumps([
 			dict(kind="agent", agent="t42-worker", agent_id="child-42", done=True)]))
-		(self.docs / "ledger.jsonl").write_text(json.dumps(
-			dict(kind="t", id=42, event="add", category="code")) + "\n")
+		lf.append(self.ledger, dict(kind="t", id=42, event="add", category="code"))
 		(self.state / "session-stats.jsonl").write_text(json.dumps(
 			dict(kind="agent:T42 Worker", file="logs/agent-child-42.jsonl", model="claude-sonnet-fixture",
 			     provider="claude", fresh=101)) + "\n")
-		with self.ledger.open("w") as stream:
-			for agent, tokens in (("legacy", 100), ("t42-worker", 101), ("missing", 102)):
-				row = dict(agent=agent, provider="?", model="?", kind="?", tokens=tokens)
-				if agent == "t42-worker":
-					row.update(model="mid", model_id="sonnet")
-				print(json.dumps(row), file=stream)
+		rows = []
+		for agent, tokens in (("legacy", 100), ("t42-worker", 101), ("missing", 102)):
+			row = dict(agent=agent, provider="?", model="?", kind="?", tokens=tokens)
+			if agent == "t42-worker":
+				row.update(model="mid", model_id="sonnet")
+			rows.append(row)
+		lf.add_runs(self.ledger, rows)
 		before = self.ledger.read_bytes()
 		rows = json.loads(self.cmd("models", "--json"))
 		self.assertEqual({(r["provider"], r["model"], r["kind"]) for r in rows}, {
@@ -228,7 +230,7 @@ class Feedback(unittest.TestCase):
 		entry = json.loads((self.state / "procs.json").read_text())[-1]
 		self.assertEqual((entry["provider"], entry["brief_model"], entry["job_kind"]), ("gpt", "gpt-fixture", "review"))
 		self.cmd("agent-done", "new", "--tokens", "12")
-		record = json.loads(self.ledger.read_bytes().splitlines()[-1])
+		record = lf.runs(self.ledger)[-1]
 		self.assertEqual((record["provider"], record["model"], record["kind"]), ("gpt", "gpt-fixture", "review"))
 		self.cmd("agent-done", "new", "--result", "good")
 		row, = json.loads(self.cmd("models", "--kind", "review", "--json"))
@@ -269,7 +271,7 @@ class Feedback(unittest.TestCase):
 		(self.docs / "agent-status" / (job + ".md")).write_text("STATUS: HANDOFF\n")
 		self.cmd("agent-done", job, "--tokens", "90")
 		self.cmd("agent-done", job, "--tokens", "90")
-		self.assertEqual(json.loads(self.ledger.read_text())["result"], "partial")
+		self.assertEqual(lf.runs(self.ledger)[0]["result"], "partial")
 		self.cmd("brief", job, "--continue")
 		text = (self.kit / "briefs" / (job + "-continue.md")).read_text()
 		self.assertIn("work/brief.md", text)

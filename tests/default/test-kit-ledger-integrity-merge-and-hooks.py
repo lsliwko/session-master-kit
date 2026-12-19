@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Regression checks for the core audit fixes (any OS, Python 3.8+, stdlib only), one check per finding, temporary project only:
-tolerant JSONL reading (ledger, token ledger), damaged ledger lines kept by archive-state, question/answer marker lines, view hash
+strict ledger replay, damaged ledger lines kept by archive-state, question/answer marker lines, view hash
 next to the ledger, thread lock, non-numeric ids, merge-copies after a reverted target and quoted markers, dashboard --stop on a
 foreign pid, feedback ledger merge on save and verify without a shell, write gate on Windows paths / cd / mentioned install
 command, installer replacing the kit's own changed hook only, context tuning with one model under two providers, hook env values,
@@ -18,6 +18,7 @@ import time
 import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture as lf  # noqa: E402
 sys.path.pop(0)
 
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -100,37 +101,40 @@ def load(name, path, master=None):
 rc, out, err = run("claim", "t253")
 ok(rc == 0, "claim in the temp project: " + (out + err)[-120:])
 
-# ---- L5: an event with a non-numeric id does not stop t-add
+# ---- L5: a foreign event cannot enter the revision sequence.
 run("t-add", "--title", "First", "first task")
+good = read(LEDGER)
 append(LEDGER, b'{"kind": "t", "id": "abc", "event": "add"}\n')
+bad = read(LEDGER)
 rc, out, err = run("t-add", "--title", "Second", "second task")
-ok(rc == 0 and "Traceback" not in err, "L5: t-add after an event with a non-numeric id works: " + err[-120:])
+ok(rc != 0 and "Invalid ledger revision" in err and read(LEDGER) == bad, "L5: reject a non-revision without appending")
+write(LEDGER, good)
 
-# ---- H5: one invalid UTF-8 byte stops nothing; only that line is skipped
+# ---- H5: reject invalid UTF-8 without silently dropping a revision.
 append(LEDGER, b"\xff\xfe broken line\n")
-rc, out, err = run("t-list")
-ok(rc == 0 and "Traceback" not in err and "First" in out, "H5: t-list with an invalid UTF-8 byte in the ledger lists the tasks: " + err[-120:])
-rc, out, err = run("t-add", "--title", "Third", "third task")
-ok(rc == 0 and "Traceback" not in err, "H5: t-add with an invalid UTF-8 byte in the ledger works: " + err[-120:])
-rc, out, err = run("report")
-ok(rc == 0 and "Traceback" not in err, "H5: report with an invalid UTF-8 byte in the ledger works: " + err[-120:])
+bad = read(LEDGER)
+for args in (("t-list",), ("t-add", "--title", "Third", "third task"), ("report",)):
+	rc, out, err = run(*args)
+	ok(rc != 0 and "Unreadable ledger revision" in err and "Traceback" not in err and read(LEDGER) == bad,
+	   "H5: %s rejects damaged history and preserves the bytes: %s" % (args[0], err[-120:]))
 
-# ---- H4: archive-state keeps the damaged ledger lines
+# ---- H4: archive-state also leaves the damaged sequence untouched.
+write(LEDGER, good)
 run("t-done", "1", "done")
+good = read(LEDGER)
 append(LEDGER, b'{"kind": "t", "id": 9, "ev\n')
+bad = read(LEDGER)
 rc, out, err = run("archive-state", "--older-than", "0", "--only", "ledger")
-data = read(LEDGER)
-ok(rc == 0 and b'{"kind": "t", "id": 9, "ev\n' in data and b"\xff\xfe broken line\n" in data,
-   "H4: archive-state rewrites the ledger and keeps damaged lines: " + (out + err)[-160:])
+ok(read(LEDGER) == bad and "Unreadable ledger revision" in out + err, "H4: archive-state preserves a partial line")
+write(LEDGER, good)
 
-# ---- M15: one damaged line in the token ledger does not stop `tokens`
-run("agent-done", "someagent", "--tokens", "1234")
-tl = [os.path.join(dp, n) for dp, _, fn in os.walk(STATE) for n in fn if n == "token-ledger.jsonl"]
-ok(bool(tl), "M15: agent-done wrote a token ledger")
-if tl:
-	append(tl[0], b"{broken json\n\xff\xfe\n")
+# ---- M15: a stale token file cannot affect the unified usage record.
+rc, out, err = run("agent-done", "someagent", "--tokens", "1234")
+tl = os.path.join(STATE, "token-ledger.jsonl")
+ok(rc == 0 and not os.path.exists(tl) and lf.runs(LEDGER)[0]["tokens"] == 1234, "M15: agent-done records usage in the ledger")
+append(tl, b"{broken json\n\xff\xfe\n")
 rc, out, err = run("tokens")
-ok(rc == 0 and "Traceback" not in err, "M15: tokens with damaged token-ledger lines works: " + err[-160:])
+ok(rc == 0 and "Traceback" not in err and "1,234" in out, "M15: tokens ignores a damaged older file: " + (out + err)[-160:])
 
 for n in os.listdir(D):	# a fresh ledger for the checks below, so that damage above cannot hide or cause their result
 	shutil.rmtree(os.path.join(D, n)) if os.path.isdir(os.path.join(D, n)) else os.remove(os.path.join(D, n))

@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 12.6.2** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 13.0.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -23,6 +23,8 @@ The kit stores tasks, questions, messages, handover notes, and token usage in pl
 <p align="center"><sub>The local dashboard, shown with demo data.</sub></p>
 
 ## Quick start
+
+Ask your agent to install from [https://github.com/lsliwko/session-master-kit](https://github.com/lsliwko/session-master-kit)
 
 Run setup only in a trusted project.
 
@@ -214,7 +216,6 @@ Run each as `python3 -I session-master-kit/master.py COMMAND`. Use `help COMMAND
 | `report --weekly --by model`, `t-tokens` | Summarize tokens, duration, and estimated cost |
 | `context-tune` | Compute [context limits](INSTRUCTIONS.md#context-limits-and-compaction) from recorded sessions |
 | `quota` | Check provider allowance (requires `provider_quota_plugin`) |
-| `install PROJECT --rollback` | Restore the [previous kit version](INSTRUCTIONS.md#self-test-and-rollback) |
 | `helper status` | Check the [optional local model](INSTRUCTIONS.md#helper-llm-optional-local-model) for search reranking via `master.py helper status` |
 
 Full list in the [command reference](INSTRUCTIONS.md#command-reference).

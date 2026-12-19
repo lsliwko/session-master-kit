@@ -8,10 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from smk.base import signals, timefmt
 from smk.session import identity, observations, processes, running
-from smk.agents import launch, results, status_files
+from smk.agents import launch, registry, results, status_files
 
 
 def _ground_rules(outputs, override):
@@ -83,6 +84,8 @@ def _record(job, fields, reopen=False, new_run=None, expected_run=None):
 			entry["what"] = re.sub(r"(registered by master\.py brief, model )[^()]+\)",
 			                       lambda match: match[1] + model + ")", entry["what"])
 		M.write_procs(rows)
+		if new_run or fields.get("worker_pid"):
+			registry.observe_run(entry, rows)
 		return entry
 
 
@@ -110,10 +113,16 @@ def _publish(entry, mirror=None, recovering=False):
 		current = M._submod("agent_messages")._entry(entry["agent"]) or {}
 		if row.get("run_id") != entry["run_id"] or current.get("run_id") != entry["run_id"]:
 			raise ValueError("pending history does not match the current run")
+		saved = registry.observe_run(current, M.read_procs(), ended=True)
 		if not recovering or not _history_contains(row["run_id"]):
 			M.PC.state_files().append_jsonl(history, [row], fsync=True)
 		if mirror and mirror.resolve() != history.resolve():
 			M.PC.state_files().append_jsonl(mirror, [row], fsync=True)
+	if saved.get("tokens"):
+		from smk.ledger import field_cmds
+		charge = saved["tokens"][0]
+		field_cmds.tokens_saved(saved["tokens"], saved["events"], current["agent"], charge.get("model"),
+		                         charge.get("model_id"), charge.get("agent_kind"), None, current["run_id"])
 
 
 def _interrupted(entry, rc, seconds=None):
@@ -220,6 +229,17 @@ def _launch_selection(opts, provider, brief, registered, kind):
 	return (model if opts.model or brief_model or effort or kind or provider.AGENT_REQUIRES_STATUS else None), effort
 
 
+def _runtime_seconds(opts, provider):
+	"""Validate the job limit separately from the startup timeout."""
+	if opts.no_runtime_limit:
+		if provider.NAME != "gpt" or provider.AGENT_STARTUP != "header":
+			raise ValueError("--no-runtime-limit is only supported for Codex")
+		return math.inf
+	if not math.isfinite(opts.limit * 60) or opts.limit <= 0:
+		raise ValueError("--limit requires a positive number of minutes")
+	return opts.limit * 60
+
+
 def _run(opts, queued=()):
 	"""Run one invocation using the original session and launch options for any follow-up."""
 	messages = M._submod("agent_messages")
@@ -256,8 +276,7 @@ def _run(opts, queued=()):
 	warning = M._submod("provider_quota").login_warning(M.STATE, provider.NAME)
 	if warning:
 		raise ValueError(f"{provider.NAME}: {warning}")
-	if not math.isfinite(opts.limit * 60) or opts.limit <= 0:
-		raise ValueError("--limit requires a positive number of minutes")
+	runtime = _runtime_seconds(opts, provider)
 	tasks = launch.tasks_for(opts.job, opts.task, entry, follow_up)
 	key = M.project_for_tasks(tasks, entry.get("project_id"))
 	if entry.get("project_id", key) != key:
@@ -347,6 +366,8 @@ def _run(opts, queued=()):
 	if not executable:
 		raise ValueError(f"{args[0]} not found on PATH")
 	log = work / (args[0] + ".log")
+	if provider.NAME == "gpt":
+		M.PC.checked_write_path(log)
 	outputs = {p.resolve() for p in (prompt, report, log)}
 	outputs.update((work / name).resolve() for name in provider.AGENT_OUTPUTS)
 	if follow_up or status:
@@ -393,6 +414,15 @@ def _run(opts, queued=()):
 	opts.claim = run
 	started = opts.started = time.monotonic()
 	env["SESSION_MASTER_RUN_ID"] = run
+	if provider.NAME == "gpt" and log.is_file():
+		# The bounded report archive can skip logs. Keep prior runs outside its *.log selection.
+		fd, saved_log = tempfile.mkstemp(dir=work, prefix=log.name + ".")
+		os.close(fd)
+		try:
+			M.PC.replace_atomic(log, saved_log)
+		except OSError:
+			os.unlink(saved_log)
+			raise
 	M.P.write_atomic(str(prompt), rules + brief)
 	if provider.AGENT_REQUIRES_STATUS:
 		if report.is_file():
@@ -402,7 +432,7 @@ def _run(opts, queued=()):
 	M.P.write_atomic(str(log), b"")
 	env.update(SMK_AGENT_JOB=opts.job, SMK_AGENT_RUN=run)
 	M.PC.lower_priority()
-	deadline = started + opts.limit * 60
+	deadline = started + runtime
 	command = [os.path.abspath(executable), *args[1:]]
 
 	def record(**fields):
@@ -524,15 +554,17 @@ def _run_chain(opts):
 def main(argv):
 	"""Parse agent-run arguments and report configuration and launch errors without a traceback."""
 	parser = argparse.ArgumentParser(prog="master.py agent-run", allow_abbrev=False,
-	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES]\n"
+	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit]\n"
 	                                       "       [--startup-timeout SECONDS] [--run-id ID]\n"
-	                                       "       %(prog)s --follow-up JOB TEXT_FILE")
+	                                       "       %(prog)s --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]")
 	parser.add_argument("job", metavar="JOB")
 	parser.add_argument("brief", type=Path, metavar="BRIEF_FILE")
 	parser.add_argument("--follow-up", action="store_true")
 	parser.add_argument("--task")
 	parser.add_argument("--kind")
-	parser.add_argument("--limit", type=float, default=60)
+	runtime = parser.add_mutually_exclusive_group()
+	runtime.add_argument("--limit", type=float, default=60)
+	runtime.add_argument("--no-runtime-limit", action="store_true", help="Codex only, keep the startup timeout and allow unlimited runtime")
 	parser.add_argument("--startup-timeout", type=float, default=60, help="maximum seconds for a startup header")
 	parser.add_argument("--run-id", help="fresh invocation ID supplied by a launch adapter")
 	parser.add_argument("--work-dir", type=Path)

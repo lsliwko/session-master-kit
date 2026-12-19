@@ -254,7 +254,7 @@ def _c_tour():
 	rows = [r for r in text.splitlines() if r.startswith(("PASS", "FAIL"))]
 	bad = [r for r in rows if r.startswith("FAIL")]
 	after = _state_digest(fix.STATE)
-	background = (".lock", ".lease", ".guard", "-shm", "-wal", ".db")	# the server and the task loop write these on their own
+	background = (".lock", ".flock", ".lease", ".guard", "-shm", "-wal", ".db")	# the server and the task loop write these on their own
 	changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p) and not p.endswith(background) and not os.path.basename(p).startswith(("task-loop", "master-inbox")))
 	if not rows:
 		return "FAIL", "no result lines: " + err.decode("utf-8", "replace")[-300:]

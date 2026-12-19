@@ -63,9 +63,14 @@ def writes_protected(cmd, protected=None):
 	return False
 
 
+def protected_target(path, targets):
+	"""A ledger and its immutable history share the same ownership boundary."""
+	return path in targets or any(path == p + ".history" or path.startswith(p + ".history/") for p in targets)
+
+
 def is_protected_path(path):
 	"""True when PATH (any separators, relative to the project or absolute) is one of PROTECTED_FILES (compared as normalised absolute paths)."""
 	if re.match(r"^[A-Za-z]:[\\/]", path) and not PC.is_windows():	# a drive path cannot be resolved against this project: compare the ending
 		return any(PC.posix_path(path).lower().endswith("/" + p.lower()) for p in PROTECTED_FILES)
 	ap = PC.path_key(path if os.path.isabs(path) or re.match(r"^[A-Za-z]:[\\/]", path) else os.path.join(home.REPO, PC.posix_path(path)))
-	return any(ap == PC.path_key(os.path.join(home.REPO, p)) for p in PROTECTED_FILES)
+	return protected_target(ap, {PC.path_key(os.path.join(home.REPO, p)) for p in PROTECTED_FILES})

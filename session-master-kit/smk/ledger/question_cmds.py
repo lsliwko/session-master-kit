@@ -142,29 +142,21 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	if default:	# 9.6.0: what a bare "OK" means; a letter picks that option
 		k = default.strip().strip("()").lower()
 		dval = ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
-	if places.ledger_mode():
-		n = append.ledger_append([dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
-		                         "text": question, "default": dval, "project": project}, **extra)], new_kind="q", question_block=question_block)
-		if prov.get("blocks"):	# 10.2.0: the blocked tasks wait for the author from now on
-			append.ledger_append([{"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": n, "date": d} for t in prov["blocks"]])
-			views.write_view("t")
-	else:
-		n = max([replay.q_num(e) for e in opn + ans] + [0]) + 1
-		opn.append(entries._q_block(n, title, d, board, where, question, dval, project, prov.get("task"), pictures))
-	if not default and opts and not approval:
-		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
+	changes = [dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
+	                 "text": question, "default": dval, "project": project}, **extra)]
 	old = None
 	waiting = _waiting_tasks() if supersedes else ()
 	if supersedes:	# 9.9.0: the old question moves to Answered as superseded
 		old = next((e for e in opn if replay.q_num(e) == supersedes), None)
 		if old is None:
 			print(f"WARNING: --supersedes Q{supersedes}: not an open question (nothing superseded)", file=sys.stderr)
-		elif places.ledger_mode():
-			append.ledger_append([{"kind": "q", "id": supersedes, "event": "superseded", "by": n, "date": d}])
 		else:
-			opn.remove(old)
-			old = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", old).rstrip("\n") + f"\n- Answer: superseded by Q{n}\n"
-			ans.append(old)
+			changes.append({"kind": "q", "id": supersedes, "event": "superseded", "date": d})
+	n = append.ledger_append(changes, new_kind="q", question_block=question_block)
+	if not default and opts and not approval:
+		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
+	if prov.get("blocks"):
+		views.write_view("t")
 	views.q_save(head, opn, ans)
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
 	if approval:

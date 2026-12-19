@@ -1,9 +1,7 @@
 """Task loop close reminder: an open task whose linked agents all finished gets one "all agents done -> close it" line in the
 prompt hook, the stop hook and the snapshot; running agents, held and terminal tasks and silenced states get none. ROOT = argv[1]."""
-import contextlib
 import json
 import os
-import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -34,13 +32,9 @@ class CloseReminder(unittest.TestCase):
 		base.LoopPush.setUp(self)
 		self.posts = []
 		self.master.read_inbox = lambda: (self.posts, 0)
-		extra = [(11, "open"), (12, "open"), (13, "paused: later"), (14, "open"), (15, "DONE, PRE-RELEASE"), (16, "open")]
-		path = self.root / "docs/open-tasks.md"
-		text = path.read_text().replace("## Done", "".join("### T%d | task\n- Status: %s\n" % e for e in extra) + "## Done")
-		path.write_text(text)
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			db.executemany("INSERT INTO task_progress(task_id,state,updated_at,importance) VALUES(?,?,?,?)",
-			               [(11, "in_progress", 990, "high"), (12, "in_progress", 990, "high"), (14, "review", 990, "high"),
+		base.lf.append(self.book.path, [dict(kind="t", event="add", id=tid, title="task") for tid in range(11, 17)],
+		               dict(kind="t", event="pause", id=13, reason="later"), dict(kind="t", event="prerelease", id=15))
+		self.book.seed([(11, "in_progress", 990, "high"), (12, "in_progress", 990, "high"), (14, "review", 990, "high"),
 			                (16, "idle", 990, "high")])
 		self.set_agents([agent("jobA", [11], "STATUS: DONE"), agent("jobB", [11], "STATUS: DONE"),
 		                 agent("jobC", [12], "STATUS: DONE"), agent("jobD", [12]),
@@ -132,8 +126,7 @@ class CloseReminder(unittest.TestCase):
 	def test_state_silences_and_done_removes(self):
 		"""t-est --state blocked/review silences the line; done tasks are covered by the unclosed line instead."""
 		for state in ("blocked", "review", "done"):
-			with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-				db.execute("UPDATE task_progress SET state=? WHERE task_id=11", (state,))
+			self.book.update(11, state=state)
 			self.assertEqual(self.reminders(), [], state)
 
 	def test_orphaned_agent_gets_no_close_line(self):
@@ -163,8 +156,7 @@ class CloseReminder(unittest.TestCase):
 
 	def test_link_by_progress_writer(self):
 		"""An agent linked only by `t-est --by` (updated_by) counts as the task's agent."""
-		with contextlib.closing(sqlite3.connect(self.root / "task_progress.db", isolation_level=None)) as db:
-			db.execute("UPDATE task_progress SET updated_by='jobZ' WHERE task_id=16")
+		self.book.update(16, actor="jobZ")
 		self.set_agents([agent("jobZ", [], "STATUS: DONE")])
 		self.assertTrue(any("T16: all agents done (jobZ)" in l for l in self.reminders()))
 

@@ -191,13 +191,13 @@ def source_of(entry):
 	return "recurring:" + entry["id"]
 
 
-def open_task(entry, rec=None, dry_run=False):
+def open_task(entry, rec=None, dry_run=False, *, inbox=None):
 	"""Return the number of the open task of ENTRY (paused ones count), or None. A "questions" entry has no task: it returns the
 	number of its last inbox post while the master has not read it (REC = its state record), else None."""
 	if entry.get("mode") == "questions":
 		post = _num((rec or {}).get("post"))
 		if post is not None:
-			posts, cur = M.read_inbox(dry_run=dry_run)
+			posts, cur = inbox if inbox is not None else M.read_inbox(dry_run=dry_run)
 			if any(p.get("inbox_id", i) == int(post) and not p.get("handled") for i, p in enumerate(posts[cur:], cur + 1)):
 				return int(post)
 		return None
@@ -422,7 +422,7 @@ def loop_step(now=None, owner=None):
 		return "recurring: WARNING: %s" % (str(ex) or type(ex).__name__)
 
 
-def describe(now=None):
+def describe(now=None, *, inbox=None):
 	"""Return one dict per configured entry: id, title, state ("on"/"off"), last, task (open), next (epoch or None), why."""
 	now = time.time() if now is None else now
 	entries, _ = settings()
@@ -433,8 +433,10 @@ def describe(now=None):
 	out = []
 	for e in entries:
 		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
+		if e["mode"] == "questions" and _num(rec.get("post")) is not None and inbox is not None and inbox[1] is None:
+			raise ValueError("Inbox unavailable for recurring questions")
 		try:
-			task = open_task(e, rec, dry_run=True)
+			task = open_task(e, rec, dry_run=True, inbox=inbox)
 		except Exception:
 			task = None
 		due, why, nxt = decide(e, _num(rec.get("last")), task, now)

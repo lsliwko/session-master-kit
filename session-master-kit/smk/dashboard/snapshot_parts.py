@@ -276,7 +276,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"model": "" if model in ("?", "unknown", prov) or model in shared.P.PROVIDERS else model,
 			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or reg.get("launch_effort", reg.get("brief_effort")) or "",
 			"requested_model": reg.get("requested_model") or (requested.group(1) if requested else ""),
-			"inbox_unread": unread_by_agent.get(name, 0),
+			"inbox_unread": None if live["_inbox"][1] is None else unread_by_agent.get(name, 0),
 			"tasks": list(reg.get("tasks") or []),
 			"devices": reg.get("devices", []),
 			"work_dir": _work_dir_info(reg.get("work_dir"))[0],

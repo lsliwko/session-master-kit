@@ -37,9 +37,9 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"agent-message": """  python3 -I session-master-kit/master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)""",
 	"index-use": """  python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts""",
-	"agent-run": """  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES] [--startup-timeout SECONDS] [--run-id ID]
+	"agent-run": """  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]
                                                  [--work-dir DIR] [--status FILE] [--ground-rules FILE] [--workspace] [--runs-log FILE] [--provider-arg=ARG ...]
-                  python3 -I session-master-kit/master.py agent-run --follow-up JOB TEXT_FILE [--limit MINUTES]""",
+                  python3 -I session-master-kit/master.py agent-run --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]""",
 	"agent-done": """  python3 -I session-master-kit/master.py agent-done AGENT [--force] [--run-id ID] [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]
                                                  [--files F --plus P --minus M --assets A]   # finished (+ token ledger line;
                                                  # 10.2.0: + "tokens" events (tokens, time, model id) of the linked tasks, split evenly)""",
@@ -184,8 +184,8 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"plugins": """python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem""",
 	"install": """python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
                                                # install runs without prompting. Preview with --dry-run first. Use installer.py setup PROJECT for an interactive hook merge.
-                                               # the installed kit is tested (--no-self-test skips it); a failure puts the previous version back,
-                                               # `install PROJECT --rollback` does so on request; exit 1 = failed, previous version back; 3 = incomplete""",
+                                               # the installed kit is tested (--no-self-test skips it); a failure puts the previous version back.
+                                               # exit 1 = failed, previous version back; 3 = incomplete""",
 	"migrate": """python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths""",
 	"text-4": """Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in platform_compat.py.

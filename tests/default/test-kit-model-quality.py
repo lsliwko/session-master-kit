@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
@@ -23,6 +24,9 @@ class TestModelQuality(unittest.TestCase):
         """Fresh project folder."""
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
+        scope = patch.dict(os.environ, MASTER_LEDGER_FILE="", MASTER_QUESTIONS_FILE="", MASTER_TASKS_FILE="")
+        scope.start()
+        self.addCleanup(scope.stop)
 
     def tearDown(self):
         """Remove the project folder."""
@@ -37,19 +41,24 @@ class TestModelQuality(unittest.TestCase):
         self.assertEqual(mq.normalize_models(None), [])
 
     def test_store_path(self):
-        """Default, relative and absolute `model_quality.file`."""
-        self.assertEqual(mq._store_path(self.dir), os.path.join(self.dir, "docs/model-quality.jsonl"))
-        self.assertEqual(mq._store_path(self.dir, {"model_quality": {"file": "q.jsonl"}}), os.path.join(self.dir, "q.jsonl"))
-        self.assertEqual(mq._store_path(self.dir, {"model_quality": {"file": "/abs/q.jsonl"}}), "/abs/q.jsonl")
+        """Default, relative and absolute project ledger paths."""
+        self.assertEqual(mq._store_path(self.dir), os.path.join(self.dir, "docs/ledger.jsonl"))
+        self.assertEqual(mq._store_path(self.dir, {"tooling": {"ledger_file": "q.jsonl"}}), os.path.join(self.dir, "q.jsonl"))
+        path = os.path.abspath("q.jsonl")
+        self.assertEqual(mq._store_path(self.dir, {"tooling": {"ledger_file": path}}), path)
 
-    def test_load_skips_bad_lines(self):
-        """Missing file -> []; blank, corrupt and non-object lines skipped."""
+    def test_load_rejects_bad_lines(self):
+        """A missing file gives [], corrupt history stops both writes and reads."""
+        from smk.base.errors import KitError
         self.assertEqual(mq.load_records(self.dir), [])
         p = mq._store_path(self.dir)
         os.makedirs(os.path.dirname(p))
         with open(p, "w") as f:
             f.write('\n{bad\n[1]\n{"task_id": "1"}\n')
-        self.assertEqual(mq.load_records(self.dir), [{"task_id": "1"}])
+        with self.assertRaises(KitError):
+            mq.load_records(self.dir)
+        with self.assertRaises(KitError):
+            mq.record_task_outcome(self.dir, "2")
 
     def test_record_validation(self):
         """Invalid complexity/quality/confidence raise; labels and 'Very High' are normalised."""

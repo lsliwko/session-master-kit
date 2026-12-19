@@ -4,7 +4,8 @@
 
 Without SMK_OLD_KIT the check uses the released kit of the update check (SKIP when it is missing). Two projects get the same generated
 sequence of write commands (tasks, questions, answers, tokens, pauses, blocks, releases) until the ledger holds at least MIN_EVENTS events;
-then the read commands (lists, shows, histories, statistics, reports) run, and the state trees (ledger, views, chats) are compared.
+then read commands (lists, shows, histories, statistics, reports) run on isolated copies of the final state. The comparison uses
+the original command order and the state trees (ledger, views, chats) captured before any reads.
 Times, process ids and temporary names are normalised as in check_project_layouts.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -12,13 +13,14 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
 	sys.path.insert(0, HERE)
-from itlib import wrap as _wrap  # noqa: E402
+from itlib import modules, tkit, wrap as _wrap  # noqa: E402
 import check_project_layouts as L  # noqa: E402
 
 MIN_EVENTS = 2000
@@ -29,6 +31,7 @@ _DUR = re.compile(r"\b\d+(\.\d+)?(ms|s|m|h|min)\b|(?<=median time to close )\d+(
 
 def _n(text, base):
 	"""TEXT normalised as in the layout check, with durations (they depend on the speed of the run) replaced."""
+	text = re.sub(r"(?m)^(T\d+ open )\d+(?:\.\d+)? s$", r"\1<dur>", text)
 	return _DUR.sub("<dur>", L.norm(text, base))
 
 
@@ -108,19 +111,57 @@ def _where(a, b):
 	return "at %d\n  old: %r\n  new: %r" % (i, a[max(0, i - 60):i + 120], b[max(0, i - 60):i + 120])
 
 
+def _read_copy(base, target):
+	"""Give a reader its own writable state, rebasing the fixture paths in its configuration and registries."""
+	shutil.copytree(base, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("pycache", "__pycache__"))
+	provider = modules()[0]
+	old_id, new_id = (provider.project_id(os.path.join(root, "w", "proj")) for root in (base, target))
+	for rel in ("w/proj/session-master-kit/session-master-config.json", "w/proj/docs/ledger.jsonl.views.json",
+	            "root/proj/project.json", "root/machine/projects.json", "root/machine/masters.json"):
+		path = os.path.join(target, rel)
+		if os.path.isfile(path):
+			with open(path, encoding="utf-8") as f:
+				data = f.read()
+			with open(path, "w", encoding="utf-8") as f:
+				f.write(data.replace(json.dumps(base)[1:-1], json.dumps(target)[1:-1]).replace(old_id, new_id))
+
+
+def _read_batch(base, commands):
+	"""Run a batch of reads on an isolated copy and preserve each command's original position."""
+	import subprocess
+	out = []
+	with tempfile.TemporaryDirectory(prefix="smk-read-") as tmp:
+		target = os.path.realpath(tmp)
+		_read_copy(base, target)
+		proj = os.path.join(target, "w", "proj")
+		env = L.env_for(target, {"SESSION_MASTER_STATE_ROOT": os.path.join(target, "root")})
+		L._VERSIONS[target] = L._VERSIONS[base]
+		try:
+			for i, args in commands:
+				r = subprocess.run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py")] + args,
+				                   cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
+				out.append((i, (" ".join(args), r.returncode, _n(r.stdout, target), _n(L.trace_end(r.stderr), target))))
+		finally:
+			L._VERSIONS.pop(target, None)
+	return out
+
+
+def _read_pass(base, commands):
+	"""Share at most four readers per version, leaving half the CPU budget for the other version."""
+	workers = min(4, max(1, tkit.worker_count() // 2))
+	indexed = list(enumerate(commands))
+	with ThreadPoolExecutor(workers) as pool:
+		batches = [pool.submit(_read_batch, base, indexed[i::workers]) for i in range(min(workers, len(indexed)))]
+		return [row for _, row in sorted(item for batch in batches for item in batch.result())]
+
+
 def _side(src, count=COMMANDS):
 	"""One independent replay. Preserve every write dependency and snapshot before the read pass."""
-	import subprocess
 	with tempfile.TemporaryDirectory(prefix="smk-led-") as tmp:
 		base = os.path.realpath(tmp)
 		result = {}
 		_run_one(base, src, sequence(count=count), result)
-		proj = os.path.join(base, "w", "proj")
-		env = L.env_for(base, {"SESSION_MASTER_STATE_ROOT": os.path.join(base, "root")})
-		for args in reads(max(4, int(count * 0.12))):
-			r = subprocess.run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py")] + args,
-			                   cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
-			result["out"].append((" ".join(args), r.returncode, _n(r.stdout, base), _n(L.trace_end(r.stderr), base)))
+		result["out"].extend(_read_pass(base, reads(max(4, int(count * 0.12)))))
 		return result
 
 

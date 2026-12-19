@@ -1155,8 +1155,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		self.assertEqual(self.run_kit("master.py", "t-done", "2", "Documented queue").returncode, 0)
 
 		# Verify t-done stamped model & provider onto ledger done events
-		with open(os.path.join(self.proj, "docs", "ledger.jsonl"), encoding="utf-8") as lf:
-			done_evs = [json.loads(line) for line in lf if line.strip()]
+		done_evs = base.ledger_fixture.facts(os.path.join(self.proj, "docs", "ledger.jsonl"))
 		done_by_id = {ev["id"]: ev for ev in done_evs if ev.get("kind") == "t" and ev.get("event") == "done"}
 		self.assertEqual(done_by_id[2].get("model"), "gemini-4-neon-high")
 		self.assertEqual(done_by_id[2].get("provider"), "gemini")
@@ -1226,7 +1225,9 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		# Verify zero lost/corrupted events, unique sequential IDs 1..10, no leftover .tmp files, and intact open-tasks.md
 		lp = os.path.join(self.proj, "docs", "ledger.jsonl")
 		with open(lp, encoding="utf-8") as f:
-			evs = [json.loads(l) for l in f if l.strip()]
+			revisions = [json.loads(l) for l in f if l.strip()]
+		self.assertEqual([r["n"] for r in revisions], list(range(1, 11)))
+		evs = [e for e in base.ledger_fixture.facts(lp) if e["kind"] == "t" and e["event"] == "add"]
 		self.assertEqual(len(evs), 10)
 		self.assertEqual(sorted(int(e["id"]) for e in evs), list(range(1, 11)))
 		docs_files = os.listdir(os.path.join(self.proj, "docs"))
@@ -1243,8 +1244,8 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		writers = [subprocess.Popen(cmd + [str(i), "--models", "gpt:fixture", "--quality", "4"],
 		                            cwd=self.proj, env=env, stdout=subprocess.DEVNULL) for i in range(6)]
 		self.assertEqual([writer.wait(timeout=30) for writer in writers], [0] * 6)
-		with open(os.path.join(self.proj, "docs", "model-quality.jsonl"), encoding="utf-8") as records:
-			self.assertEqual(sorted(json.loads(line)["task_id"] for line in records), list("012345"))
+		records = base.ledger_fixture.values(os.path.join(self.proj, "docs", "ledger.jsonl"))
+		self.assertEqual(sorted(r["task_id"] for key, r in records.items() if "/assessment/" in key), list("012345"))
 
 	def test_quota_preference_ranking_deprioritizes_exhausted(self):
 		"""Providers/models with higher remaining quota are ranked first; low and exhausted are deprioritized."""

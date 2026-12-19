@@ -5,8 +5,8 @@ SHARED = frozenset(['CT', 'KIT_DIR', 'M', 'MQ', 'P', 'PC', 'PQ', 'PST', 'TP', '_
 OWNED = {
 	'dashboard.py': {
 		'actions_core': (
-			'_load_task_model_overrides _load_task_priority_overrides _master_env _post_project _save_task_model_override _save_task_priority_override '
-			'_task_model_overrides_path _task_priority_overrides_path _validated_only_provider _validated_task_override '
+			'_load_task_model_overrides _load_task_priority_overrides _master_env _post_project '
+			'_validated_only_provider _validated_task_override '
 		),
 		'actions_add': (
 			'_add_task '
@@ -139,7 +139,7 @@ OWNED = {
 			'registered_providers version_of '
 		),
 		'api_panels': (
-			'_configured_name _done_epochs _heatmap _models_view _panel_activities _panel_agents _panel_context _panel_efficiency _panel_locks '
+			'_configured_name _done_epochs _heatmap _models_view _outstanding_work _panel_activities _panel_agents _panel_context _panel_efficiency _panel_locks '
 			'_panel_notes _panel_processes _panel_providers _panel_questions _panel_refusals _panel_savings _panel_sqlite _panel_task_groups '
 			'_panel_tasks _panel_test_timings _provider_master_model_warning _quota_view _repo_name _row_project _task_actions _task_list_item '
 			'_task_models _task_times _task_view _usage '

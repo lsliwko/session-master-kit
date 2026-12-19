@@ -4,7 +4,7 @@
   python3 -I session-master-kit/kit_cli.py tasks-add  [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]
   python3 -I session-master-kit/kit_cli.py tasks-list [--dir PROJECT] [--project LABEL] [--all] [--full | --flat] [--paused] [--only-provider PROVIDER]
   python3 -I session-master-kit/kit_cli.py dashboard  [--dir PROJECT] [--port N] [--stop] [--foreground]
-  python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test] [--rollback]
+  python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]
 
 PROJECT is the project the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory). tasks-add, tasks-list and
 dashboard run the kit installed in PROJECT/session-master-kit/. update works from the kit checkout that contains this file: it
@@ -12,7 +12,7 @@ downloads the newest kit archive (https://github.com/lsliwko/session-master-kit/
 $SESSION_MASTER_UPDATE_URL; no git needed), unpacks it into a temporary folder and runs its `master.py install PROJECT`, which keeps
 the project's own configuration, plugins and briefs. --no-pull installs from this checkout as it is, without downloading.
 Use --sha256 or $SESSION_MASTER_UPDATE_SHA256 to pin a trusted download. A downloaded --dry-run checks the archive only.
---no-self-test and --rollback are passed on to `install` (--rollback downloads nothing).
+--no-self-test is passed on to `install`.
 """
 import hashlib
 import json
@@ -339,20 +339,20 @@ def download_kit(url, dest, sha256=None):
 	return os.path.join(root, *kit)
 
 
-INSTALL_FLAGS = ("--dry-run", "--no-self-test", "--rollback")	# options of `update` that go to `master.py install` unchanged
+INSTALL_FLAGS = ("--dry-run", "--no-self-test")	# options of `update` that go to `master.py install` unchanged
 
 
 def cmd_update(args):
 	"""Update PROJECT's kit from the newest GitHub archive (unless --no-pull: from this checkout), then `master.py install PROJECT`."""
 	opts, rest = split_opts(args, ("--dir", "--sha256"), ("--no-pull",) + INSTALL_FLAGS)
-	if rest or ("--sha256" in opts and (opts.get("--no-pull") or opts.get("--rollback"))):
-		sys.exit("usage: update [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test] [--rollback]")
+	if rest or ("--sha256" in opts and opts.get("--no-pull")):
+		sys.exit("usage: update [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]")
 	project = project_dir(opts.get("--dir"))
 	if os.path.realpath(project) == os.path.realpath(CHECKOUT):
 		sys.exit("%s is the kit checkout itself; give the installed project with --dir PROJECT" % project)
 	kit = KIT_DIR
 	tmp = None
-	if not opts.get("--no-pull") and not opts.get("--rollback"):
+	if not opts.get("--no-pull"):
 		url = os.environ.get("SESSION_MASTER_UPDATE_URL") or UPDATE_URL
 		tmp = _KL.providers(KIT_DIR).temp_folder(project, "update")
 		try:

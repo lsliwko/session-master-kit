@@ -6,6 +6,7 @@ import sys
 import time
 
 from smk.base import timefmt
+from smk.base import task_waits
 from smk.agents import closing
 from smk.agents import devices
 from smk.agents import registry
@@ -133,7 +134,12 @@ def status_all(full=False):
 		                  and not registry._linked_tasks_closed(e.get("tasks"), closed))
 		if not full and st == "HANDOFF" and not handoff_pending:
 			continue
-		rows.append((e, st, line, status_files.handoff_hint(e) if handoff_pending else ""))
+		hint = status_files.handoff_hint(e) if handoff_pending else ""
+		if facts.get("wait"):
+			# Keep the retry condition outside the clipped status-file excerpt.
+			wait = task_waits.worker("", facts["wait"])
+			line, hint = wait["reason"], " | retry when " + wait["retry_when"]
+		rows.append((e, st, line, hint))
 	helpers = {} if full else None
 	reports = [r for r in status_files.unregistered_status_files(procs=procs, include_old_registered=True, helpers=helpers) if r[0] not in active_paths]
 	if full:
@@ -365,19 +371,11 @@ def agent_live_signs(e, window):
 
 
 def _watchdog_snoozes():
-	"""Read task deadlines once per watchdog check. The progress plugin and column are optional."""
-	import sqlite3
-	from contextlib import closing
-	path = os.path.join(home.STATE, "plugins", "task_progress", "task_progress.db")
-	if not os.path.isfile(path):
-		return {}
-	try:
-		with closing(sqlite3.connect(home.P.sqlite_ro_uri(path), uri=True, timeout=0)) as db:
-			return {tid: end for tid, end in db.execute(
-				"SELECT task_id, snooze_until FROM task_progress WHERE state = 'in_progress' AND snooze_until IS NOT NULL"
-			) if isinstance(end, (int, float))}
-	except (OSError, sqlite3.Error):
-		return {}
+	"""Read task deadlines once per watchdog check."""
+	_submod("ledger")
+	from smk.ledger import progress
+	return {r["task_id"]: r["snooze_until"] for r in progress.rows()
+	        if r["state"] == "in_progress" and isinstance(r.get("snooze_until"), (int, float))}
 
 
 def active_child(e, rows, registered):

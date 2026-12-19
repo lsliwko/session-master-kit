@@ -359,6 +359,11 @@ def resolve_thresholds(config=None, general_settings=None):
 	return out
 
 
+class _UnreadableStats(dict):
+	"""Zeroed usage of a session-stats file that exists but cannot be read: the usage is unknown, not zero."""
+	unreadable = True
+
+
 def _collect_local_stats_usage(state_dir, config=None, now=None):
 	"""Aggregate 24h and 7d token + estimated USD usage per provider from <state>/session-stats.jsonl."""
 	now_ts = time.time() if now is None else float(now)
@@ -402,7 +407,7 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 				if prev is None or ts >= prev[0]:
 					latest_by_session[key] = (ts, row)
 	except Exception:
-		return per
+		return _UnreadableStats(per)
 
 	for (prov_raw, _sid, _kind), (ts, row) in latest_by_session.items():
 		start = timefmt.parse_utc(str(row.get("start"))[:16], "%Y-%m-%dT%H:%M")
@@ -686,6 +691,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	thresholds = resolve_thresholds(config=config, general_settings=general_settings)
 	stats_all = _stats if _stats is not None else _collect_local_stats_usage(state_dir, config=config, now=now_ts)
 	st = stats_all.get(prov) or {"tokens_24h": 0, "tokens_7d": 0, "usd_24h": 0.0, "usd_7d": 0.0, "sessions_7d": 0}
+	unreadable = bool(getattr(stats_all, "unreadable", False))
 	overrides = _overrides if _overrides is not None else load_quota_overrides(state_dir)
 
 	probe = None
@@ -758,12 +764,14 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 			probe["detail"] += " Could not update the saved login state. Retry the check."
 
 	# 4. Local rolling budget fallback (session-stats.jsonl vs configured budgets)
-	if probe is None:
+	if probe is None and not unreadable:	# unreadable usage must not turn a budget into 100 % left
 		probe = _probe_budget_fallback(prov, st, config=config)
+	budget_unmeasured = bool(unreadable and probe is None and _probe_budget_fallback(prov, {"tokens_7d": 0, "tokens_24h": 0, "usd_7d": 0.0, "usd_24h": 0.0}, config=config))
 
 	rem_pct = probe["remaining_pct"] if probe else None
 	status = (probe or {}).get("status") or _classify(rem_pct, thresholds)
 	default_detail = (
+		"Local usage unreadable" if unreadable else
 		f"7d local usage: {st['tokens_7d']:,} tok (${st['usd_7d']:.2f})" if st["tokens_7d"] > 0 else "No quota signal recorded"
 	)
 	if recovered_note:
@@ -780,11 +788,12 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"plan": (probe.get("plan") or "") if probe else "",
 		"windows": (probe.get("windows") or []) if probe else [],
 		"recovered_note": recovered_note,
+		"budget_unmeasured": budget_unmeasured,
 		"extra_detail": pobj.quota_extra(_QUOTA, state_dir, config, now_ts) if pobj is not None and not failed else "",
-		"used_24h_tokens": st["tokens_24h"],
-		"used_7d_tokens": st["tokens_7d"],
-		"used_24h_usd": st["usd_24h"],
-		"used_7d_usd": st["usd_7d"],
+		"used_24h_tokens": None if unreadable else st["tokens_24h"],
+		"used_7d_tokens": None if unreadable else st["tokens_7d"],
+		"used_24h_usd": None if unreadable else st["usd_24h"],
+		"used_7d_usd": None if unreadable else st["usd_7d"],
 		"reading_at": probe.get("reading_at") if probe else None,
 		"resets_epoch": (probe.get("resets_epoch") or _parse_iso_epoch(probe.get("resets_at"))) if probe else None,
 		"has_override": bool(isinstance(ov, dict) and ov.get("remaining_pct") is not None),

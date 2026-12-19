@@ -136,14 +136,13 @@ def finished_without_status(agents, closed_tasks, reports):
 	paths = {p for p, _, _, kind in reports if kind == "NO STATUS LINE"}
 	if not paths or not closed_tasks:
 		return {}
-	sf = PC.state_files()
 	try:
-		ledger_rows = sf.read_jsonl(registry.LEDGER, sf.is_object, errors="replace")
+		ledger_rows = registry.agent_runs()
 	except OSError as ex:
 		print("WARNING: could not read recorded agent results: %s" % ex, file=sys.stderr)
 		ledger_rows = []
 	runs = {}
-	for row in registry.agent_runs([r for _, r, _ in ledger_rows if r]):
+	for row in ledger_rows:
 		key = (row.get("project_id", "home"), row.get("agent"))
 		runs[key] = row
 		if row.get("run_id"):

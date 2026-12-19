@@ -4,12 +4,13 @@
 Usage: python3 -I tests/default/test-kit-estimates.py [KIT_ROOT]"""
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -23,27 +24,21 @@ def load_reporting(state, cats):
 	"""Load reporting.py with a stub master module: STATE folder, CATS {task id: category}, durations as seconds text."""
 	m = types.ModuleType("stub_master")
 	m.STATE = state
-	m.P = types.SimpleNamespace(sqlite_ro_uri=lambda p: "file:" + p + "?mode=ro")
-	m.ledger_events = lambda _a: []
-	m.ledger_path = lambda: os.path.join(state, "none.jsonl")
-	m.task_facts = lambda _e: {t: {"category": c} for t, c in cats.items() if c}
+	m.ledger_path = lambda: os.path.join(state, "ledger.jsonl")
 	m.fmt_dur = lambda s: "%ds" % int(s)
 	mod = tkit.load_path("smk_reporting_est", tkit.kit_path("reporting", folder=KIT), attrs={'M': m})
-	m.ledger_path = lambda: os.path.join(state, "ledger.jsonl")
-	open(m.ledger_path(), "w").close()
+	for tid, category in cats.items():
+		lf.append(m.ledger_path(), dict(kind="t", id=tid, event="set", category=category))
 	return mod
 
 
-def make_db(state, tasks):
-	"""Create the progress database with TASKS [(id, state, first estimate s, active s)]."""
-	d = os.path.join(state, "plugins", "task_progress")
-	os.makedirs(d, exist_ok=True)
-	conn = sqlite3.connect(os.path.join(d, "task_progress.db"))
-	conn.execute("CREATE TABLE task_progress (task_id INTEGER PRIMARY KEY, state TEXT, initial_est_seconds INTEGER, "
-	             "accumulated_seconds REAL, completed_at REAL, updated_at REAL)")
-	conn.executemany("INSERT INTO task_progress VALUES (?, ?, ?, ?, 1000, 1000)", tasks)
-	conn.commit()
-	conn.close()
+def seed_progress(state, tasks):
+	"""Seed initial estimates, elapsed times and completion dates in the project ledger."""
+	path = os.path.join(state, "ledger.jsonl")
+	for tid, status, estimate, active in tasks:
+		lf.append(path, dict(kind="t", event="add", id=tid))
+		lf.put(path, {f"T{tid}/progress": dict(state=status, initial_est_seconds=estimate, accumulated_seconds=active,
+		                                      completed_at=1000, updated_at=1000)})
 
 
 class Estimates(unittest.TestCase):
@@ -52,6 +47,9 @@ class Estimates(unittest.TestCase):
 	def setUp(self):
 		"""Fresh state folder per test."""
 		self.state = tempfile.mkdtemp(dir=BASE)
+		env = patch.dict(os.environ, MASTER_LEDGER_FILE=os.path.join(self.state, "ledger.jsonl"))
+		env.start()
+		self.addCleanup(env.stop)
 
 	def test_size_band(self):
 		"""Planned seconds map to the four bands."""
@@ -61,7 +59,7 @@ class Estimates(unittest.TestCase):
 	def test_too_few_and_ratio(self):
 		"""Five tasks give a median ratio; four are "too few data"; open tasks and tasks without a first estimate are left out."""
 		tasks = [(i, "done", 600, 1200) for i in range(1, 6)] + [(10 + i, "done", 600, 600) for i in range(4)] + [(30, "in_progress", 600, 5), (31, "done", 0, 5)]
-		make_db(self.state, tasks)
+		seed_progress(self.state, tasks)
 		cats = {i: "code" for i in range(1, 6)}
 		cats.update({10 + i: "docs" for i in range(4)})
 		R = load_reporting(self.state, cats)
@@ -75,7 +73,7 @@ class Estimates(unittest.TestCase):
 
 	def test_hint_scopes(self):
 		"""The hint uses the finest scope with at least five tasks and says how many; none without enough data."""
-		make_db(self.state, [(i, "done", 600, 1200) for i in range(1, 6)] + [(i, "done", 6000, 6000) for i in range(6, 9)])
+		seed_progress(self.state, [(i, "done", 600, 1200) for i in range(1, 6)] + [(i, "done", 6000, 6000) for i in range(6, 9)])
 		R = load_reporting(self.state, {**{i: "code" for i in range(1, 6)}, **{i: "code" for i in range(6, 9)}})
 		sec, text = R.estimate_hint("code", 900)
 		self.assertEqual(sec, 1800)
@@ -89,11 +87,11 @@ class Estimates(unittest.TestCase):
 		self.assertIsNone(R.estimate_hint("code", 0))
 
 	def test_no_data(self):
-		"""No database or too few finished tasks: no hint and a clear report line."""
+		"""No ledger or too few finished tasks: no hint and a clear report line."""
 		R = load_reporting(self.state, {})
 		self.assertIsNone(R.estimate_hint("code", 900))
 		self.assertIn("no finished task", "\n".join(R.estimate_report()))
-		make_db(self.state, [(1, "done", 600, 600)])
+		seed_progress(self.state, [(1, "done", 600, 600)])
 		R = load_reporting(self.state, {1: "code"})
 		self.assertIsNone(R.estimate_hint("code", 900))
 

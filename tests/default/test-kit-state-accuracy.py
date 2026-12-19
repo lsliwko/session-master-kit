@@ -1,9 +1,7 @@
 """Offline dashboard state, plugin capability and write-generation regressions."""
-from contextlib import closing
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -127,16 +125,15 @@ class Progress(unittest.TestCase):
 	"""Use real plugin registration and a private database with a decoy disabled registration."""
 
 	def setUp(self):
-		"""Point both readers at the same private progress database."""
+		"""Point both readers at the same private ledger."""
 		tmp = tempfile.TemporaryDirectory()
 		self.addCleanup(tmp.cleanup)
 		self.root = Path(tmp.name)
-		self.db = self.root / "plugins/task_progress/task_progress.db"
-		self.db.parent.mkdir(parents=True)
+		self.path = self.root / "ledger.jsonl"
 		for guard in (patch.object(M, "STATE", str(self.root)), patch.object(M, "REPO", str(self.root)),
 		              patch.object(M, "PROCS", str(self.root / "procs.json")), patch.object(M, "PROJECTS", None),
 		              patch.object(loader, "_PLUGINS", None), patch.dict(loader.PLUGIN_CMDS, clear=True),
-		              patch.dict(os.environ, MASTER_NO_PLUGINS=""), patch.dict(sys.modules)):
+		              patch.dict(os.environ, MASTER_NO_PLUGINS="", MASTER_LEDGER_FILE=str(self.path)), patch.dict(sys.modules)):
 			guard.start()
 			self.addCleanup(guard.stop)
 
@@ -189,38 +186,37 @@ class Progress(unittest.TestCase):
 		self.assertEqual(tp.project_progress([], ledger, [], self.root, M)[0]["state"], "in_progress")
 		self.assertEqual(row["state"], "in_progress")
 
+	def stage(self, tp, **fields):
+		"""Write a private progress record in the same revision as its task."""
+		from smk.ledger import revisions
+		state = revisions.State()
+		put = {"T1": dict(title="Test", stage="open")}
+		tp._stage(state, put, 1, **fields)
+		revisions.append(self.path, by="master", project="home", ts="2026-01-01", op="add", put=put)
+
 	def test_read_only(self):
-		"""A read can project the current run's exit without modifying schema, history or stored state."""
+		"""A read can project the current run's exit without modifying history or stored state."""
 		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
-		with closing(sqlite3.connect(str(self.db), isolation_level=None)) as db:
-			tp._init_db(db)
-			tp.upsert_task_progress(db, 1, state="in_progress", actor="job", origin="agent", owner_run="first", now=10)
-			db.execute("PRAGMA user_version=0")
-			before = list(db.iterdump())
-			agent = dict(kind="agent", agent="job", run_id="first", tasks=[1], done=True)
-			with patch.object(shared, "TP", tp), patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}), \
-			     patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
-				rows, history = task_tokens._load_task_progress_db([agent])
-				self.assertEqual(rows[1]["state"], "review")
-				self.assertEqual(history[1][0]["state"], "in_progress")
-				self.assertEqual(connect.call_count, 1)
-				self.assertIn("mode=ro", connect.call_args.args[0])
-			self.assertEqual(before, list(db.iterdump()))
-			self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
-			with patch.object(shared, "TP", None), patch.object(sqlite3, "connect", side_effect=AssertionError):
-				self.assertEqual(task_tokens._load_task_progress_db(), ({}, {}))
+		self.stage(tp, state="in_progress", actor="job", origin="agent", owner_run="first", now=10)
+		before = self.path.read_bytes()
+		agent = dict(kind="agent", agent="job", run_id="first", tasks=[1], done=True)
+		with patch.object(shared, "TP", tp), patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}):
+			rows, history = task_tokens._load_task_progress_db([agent])
+			self.assertEqual(rows[1]["state"], "review")
+			self.assertEqual(history[1][0]["state"], "in_progress")
+		self.assertEqual(before, self.path.read_bytes())
+		with patch.object(shared, "TP", None):
+			self.assertEqual(task_tokens._load_task_progress_db(), ({}, {}))
 
 	def test_release_keeps_manual_block(self):
 		"""A dependency release does not alter an independent progress hold."""
 		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
 		ledger = shared.submod("ledger")
-		with closing(sqlite3.connect(str(self.db), isolation_level=None)) as db:
-			tp._init_db(db)
-			tp.upsert_task_progress(db, 1, state="blocked", note="manual", now=1)
-			with patch.object(M, "post") as post, patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}):
-				ledger._finish_question_releases({1: dict(announce=True, answers={1: "yes"}, paused=False)}, 2)
-				self.assertIn("progress is blocked", post.call_args.args[1])
-			self.assertEqual(tp._get_row(db, 1)["state"], "blocked")
+		self.stage(tp, state="blocked", note="manual", now=1)
+		with patch.object(M, "post") as post, patch.object(tp, "_load_ledger_titles", return_value={1: {"open": True}}):
+			ledger._finish_question_releases({1: dict(announce=True, answers={1: "yes"}, paused=False)}, 2)
+			self.assertIn("progress is blocked", post.call_args.args[1])
+		self.assertEqual(tp._read_progress_rows()[0]["state"], "blocked")
 
 	def test_ledger_projection(self):
 		"""A stale task view cannot schedule work or hide an outstanding answer after a wait clears."""
@@ -232,7 +228,10 @@ class Progress(unittest.TestCase):
 		          dict(kind="t", id=1, event="add", title="New", text="Work", on=["Q3"])]
 		def save():
 			"""Replace the isolated ledger with the next fixture revision."""
-			path.write_text("".join(json.dumps(e) + "\n" for e in events))
+			from smk.ledger import records, revisions
+			path.write_bytes(b"")
+			for event in events:
+				revisions.publish(path, records.command(revisions.load(path), [event]))
 		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(view)):
 			save()
 			titles = tp._load_ledger_titles(self.root, M)
@@ -246,14 +245,14 @@ class Progress(unittest.TestCase):
 			save()
 			self.assertTrue(shared.ledger.question_snapshot()[3][3]["answer_handled"])
 
-	def test_wal_invalidates_both_views(self):
+	def test_ledger_invalidates_both_views(self):
 		"""An independent progress commit invalidates cached task data before its TTL expires."""
 		with patch.object(api_core, "_check_ledger", wraps=api_core._check_ledger), \
 		     patch.object(snapshot, "shared_snapshot", side_effect=[{"id": 1}, {"id": 2}]):
-			self.db.touch()
+			self.path.touch()
 			api_core._invalidate()
 			self.assertEqual(api_core._snapshot(), {"id": 1})
-			Path(str(self.db) + "-wal").write_bytes(b"commit")
+			self.path.write_bytes(b"commit")
 			self.assertEqual(api_core._snapshot(), {"id": 2})
 			self.assertEqual(api_core._live_snapshot(), {"id": 2})
 

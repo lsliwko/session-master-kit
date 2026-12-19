@@ -218,17 +218,19 @@ def _inspect_sqlite_db(rel, full):
 
 			tables = []
 			total_rows = 0
+			count_error = ""	# a table that cannot be counted is no empty table: the database shows the error
 			for n, t, _s in objs:
 				if t != "table" or n.startswith("sqlite_") or n in shadow or n in fts_bases:
 					continue
 				esc_n = n.replace('"', '""')
 				try:
 					cnt = int(conn.execute(f'SELECT count(*) FROM "{esc_n}"').fetchone()[0])
-				except Exception:
-					cnt = 0
+				except Exception as exc:
+					cnt = None	# unknown, never 0
+					count_error = count_error or 'cannot count the rows of "%s": %s' % (n, exc)
 				tables.append({"name": n, "rows": cnt})
-				total_rows += cnt
-			tables.sort(key=lambda r: (-r["rows"], r["name"]))
+				total_rows += cnt or 0
+			tables.sort(key=lambda r: (-(r["rows"] or 0), r["name"]))
 			indexes = sorted(
 				n for n, t, _s in objs
 				if t == "index" and not n.startswith("sqlite_autoindex_")
@@ -246,9 +248,12 @@ def _inspect_sqlite_db(rel, full):
 				"index_count": len(indexes),
 				"indexes": indexes[:40],
 				"total_rows": total_rows,
-				"error": "",
+				"error": count_error,
 			}
-			_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info, "at": time.time()}
+			if count_error:	# a failed inspection is retried on the next read, even when the files are unchanged
+				_SQLITE_INSPECT_CACHE.pop(full, None)
+			else:
+				_SQLITE_INSPECT_CACHE[full] = {"cache_key": cache_key, "info": info, "at": time.time()}
 	except Exception as exc:
 		info = {
 			"journal_mode": "unknown",
@@ -436,7 +441,7 @@ def _collect_sqlite_stats(project_id=None):
 		"total_wasted_bytes": total_wasted,
 		"wasted_pct": wasted_pct,
 		"total_queries": len(shown_ms),
-		"total_errors": total_errors,
+		"total_errors": sum(d["error_count"] for d in dbs),	# the listed databases only, like total_queries
 		"avg_query_ms": round(sum(shown_ms) / len(shown_ms), 2) if shown_ms else None,
 		"p95_query_ms": round(_percentile(shown_ms, 95) or 0.0, 2) if shown_ms else None,
 		"max_query_ms": round(max(shown_ms), 2) if shown_ms else None,

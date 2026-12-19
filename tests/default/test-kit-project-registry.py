@@ -84,7 +84,7 @@ class Projects(unittest.TestCase):
 		self.assertEqual(m.read_inbox()[0][0]["project_id"], "extra")
 		self.assertEqual(m.read_procs()[0]["project_id"], "extra")
 		self.assertFalse(m.read_file_locks())
-		self.assertEqual(json.loads(Path(m.LEDGER).read_text())["project_id"], "extra")
+		self.assertEqual(m.agent_runs()[0]["project_id"], "extra")
 		self.assertEqual({e["project_id"] for e in m.ledger_events()}, {"extra"})
 		self.assertEqual({e["kind"] for e in m.ledger_events()}, {"q", "t"})
 		with mock.patch.object(m, "proc_alive", return_value=False):
@@ -162,7 +162,8 @@ class Projects(unittest.TestCase):
 			ledger.q_handled([n])
 			m._submod("archiver")._archive_ledger(None)
 			ledger.set_question_bookmark(n, True)
-			self.assertEqual(m.ledger_events()[-1]["project_id"], "extra")
+			bookmark, = [e for e in m.ledger_events() if e["event"] == "bookmark" and e["id"] == n]
+			self.assertEqual(bookmark["project_id"], "extra")
 			thread = ledger.question_snapshot(include_bookmarked_archives=True)[3][n]
 			self.assertTrue(thread["archived"] and thread["bookmarked"])
 			self.assertEqual((thread["project_id"], thread["topic"]), ("extra", "Decision"))

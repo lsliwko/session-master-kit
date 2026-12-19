@@ -150,7 +150,7 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 	return _brief_provider(p, tasks), chosen
 
 
-def _brief_model(job, model, provider, reason, tasks, register, effort=None, *, record=True):
+def _brief_model(job, model, provider, reason, tasks, register, effort=None, *, reasons=None):
 	"""Return (model, text of the MODEL line, effort) for MODEL; a top or deep tier needs REASON and, with REGISTER, TASKS
 	in the ledger, where the reason is recorded."""
 	settings = P.saved_settings(home.STATE, home.CONFIG)
@@ -176,9 +176,10 @@ def _brief_model(job, model, provider, reason, tasks, register, effort=None, *, 
 			known = {ev.get("id") for ev in ledger.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
 			if any(n not in known for n in tasks):
 				raise KitError("Each top or deep sub-agent task must exist in the task ledger")
-			if record:
-				_submod("ledger").ledger_append([{"kind": "t", "event": "model_reason", "id": n, "agent": job, "provider": provider,
-				                "model": model, "tier": tier, "reason": reason} for n in tasks])
+			if reasons is not None:
+				ledger.master_only_write("model justification")
+				reasons.extend(dict(kind="t", event="model_reason", id=n, agent=job, provider=provider,
+				                    model=model, tier=tier, reason=reason) for n in tasks)
 	return model, f"{model} (reason: {reason})" if tier else model, effort
 
 
@@ -393,8 +394,9 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	original_model = line.group(1).split()[0] if line else None
 	source = old.get("provider") or P.infer_provider_from_model(original_model)
 	provider, request = _recommend_brief(provider, model, tasks, kind, (source, original_model) if original_model else None)
+	reasons = []
 	if model or not line or (source and source != provider):
-		model, display, effort = _brief_model(job, request, provider, reason, tasks, register, effort)
+		model, display, effort = _brief_model(job, request, provider, reason, tasks, register, effort, reasons=reasons)
 	else:
 		model = original_model
 		display = line.group(1).strip()
@@ -445,7 +447,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	owner = owner or (master_lock.read_lock() or {}).get("name") or "master"
 	overview.load_warnings(skip_agent=job)
 	registry.agent_add(owner, job, f"continue {job} (registered by master.py brief, model {display.split(' ')[0]})", status, quiet=True, tasks=tasks,
-	          work_dir=wdir, fresh=True, provider=provider, model=model, effort=effort, job_kind=(kind or "").split(",")[0] or None,
+	          work_dir=wdir, fresh=True, reasons=reasons, provider=provider, model=model, effort=effort, job_kind=(kind or "").split(",")[0] or None,
 	          context_limit=limit, status_root=old.get("status_root"), continues=list(dict.fromkeys([*old.get("continues", []), status])))
 	with PC.protected_append(spath, create=False) as f:
 		f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
@@ -523,7 +525,8 @@ def _brief_decide(a):
 	if auto_copy and (type(max_bytes) is not int or max_bytes < 0):
 		raise KitError("brief.auto_copy_max_bytes must be a non-negative integer")
 	requested_model = model
-	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort, record=not make_copy)
+	a.reservation, a.reasons = {}, []
+	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort, reasons=None if make_copy else a.reasons)
 	wdir, copy_paths = None, None
 
 	def prepare_copy(name, locked=False):
@@ -543,7 +546,18 @@ def _brief_decide(a):
 		copy_paths = _brief_make_copy(name, wdir, requested, default, max_bytes, retry, locked=locked)
 
 	if register and not tasks:
-		before_add = (lambda n: prepare_copy(_task_job(label, [n]), locked=True)) if make_copy else None
+		def before_add(n):
+			"""Prepare an agent reservation and optional working copy before adding the task."""
+			name = _task_job(label, [n])
+			if make_copy:
+				prepare_copy(name, locked=True)
+			a.reservation.update(agent=name, provider=provider, model=model)
+			if effort is not None:
+				a.reservation["effort"] = effort
+			job_kind = kinds[0] if kinds else kind or _submod("reporting").infer_category([name], label)
+			if job_kind:
+				a.reservation["agent_kind"] = job_kind
+			return a.reservation
 		tasks = [ledger.t_add(label, label, source="brief", category=kinds[0] if kinds else None, project=project, reuse_brief=True,
 		                      before_add=before_add)]
 		job = _task_job(label, tasks)
@@ -551,7 +565,7 @@ def _brief_decide(a):
 	elif make_copy:
 		prepare_copy(job)
 		if register:
-			_brief_model(job, requested_model, provider, reason, tasks, True, effort)
+			_brief_model(job, requested_model, provider, reason, tasks, True, effort, reasons=a.reasons)
 	if not make_copy:
 		wdir = workdirs.make_work_dir(job, work_dir, no_work_dir)
 	a.compact, a.copy_paths, a.display, a.effort, a.job, a.kind, a.kinds, a.ledger, a.model, a.provider, a.tasks, a.template, a.wdir = compact, copy_paths, display, effort, job, kind, kinds, ledger, model, provider, tasks, template, wdir
@@ -684,7 +698,8 @@ def _brief_register(a):
 	try:
 		registry.agent_add(owner, job, f"brief {job} (registered by master.py brief, model {model})", status, quiet=True, tasks=tasks, work_dir=wdir,
 		          job_kind=kinds[0] if kinds else kind, provider=provider, model=model, effort=effort,
-		          brief_path=wpath, context_limit=limit, continues=prior_statuses)
+		          brief_path=wpath, context_limit=limit, continues=prior_statuses,
+		          reservation=a.reservation.get("run_id"), reasons=a.reasons)
 		print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}"
 		      + (", tasks " + ",".join("T%d" % n for n in tasks) if tasks else "") + f"); `agent-done {job}` when it finishes", file=sys.stderr)
 	except KitError:
@@ -795,11 +810,12 @@ def brief_launch(job, path=None, provider=None):
 	if registered != (provider, model, effort, status[1], bpath) or limit != (entry.get("context_limit") or {}) or (
 		entry.get("done") or entry.get("archived") or status_files.status_final(status[1])
 	):
-		_brief_model(job, requested, provider, reason, tasks, True, effort)
+		reasons = []
+		_brief_model(job, requested, provider, reason, tasks, True, effort, reasons=reasons)
 		kind = re.search(r"master\.py[\"']? rules --kind ([\w-]+)", text)
 		work = re.search(r"(?m)^[ \t]*(?:6\. ENV: |5\. )?WORK DIR:? ([^\n]+?)(?: \(full job name;[^\n]*)?$", text)
 		owner = entry.get("owner") or (master_lock.read_lock() or {}).get("name") or "master"
 		registry.agent_add(owner, job, f"brief-launch {description}", status[1], quiet=True, tasks=tasks, brief_path=bpath,
 		          work_dir=work[1].strip() if work and work[1].strip() != "none" else None,
-		          job_kind=kind[1] if kind else None, provider=provider, model=model, effort=effort, context_limit=limit)
+		          job_kind=kind[1] if kind else None, reasons=reasons, provider=provider, model=model, effort=effort, context_limit=limit)
 	print(json.dumps(dict(job=job, brief=bpath, provider=provider, tier=tier, effort=effort, tool_input=inp), indent=2))

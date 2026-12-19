@@ -103,7 +103,7 @@ def _project_shell(data, command):
 						if row.get("git") == "deny" or not _submod("git_guard").allowed(words[i + 1:]):
 							return True, "git policy for " + key
 			protected = _protected_targets(key)
-			targets = {i for i, path in enumerate(paths) if PC.path_key(path) in protected}
+			targets = {i for i, path in enumerate(paths) if guarded.protected_target(PC.path_key(path), protected)}
 			if targets:
 				redirect = any(0 < i < len(words) and words[i - 1] in (">", ">>") for i in targets)
 				copy = "cp" in words and len(words) - 1 in targets
@@ -208,7 +208,7 @@ def _tool_restriction(data, agent):
 				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
 				if diff_sid or diff_pid or not common._hook_agent_owns(data, fl):
 					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
-			protected = PC.path_key(path) in _protected_targets(home.PROJECTS.of(path) or "home") if home.PROJECTS else guarded.is_protected_path(path)
+			protected = guarded.protected_target(PC.path_key(path), _protected_targets(home.PROJECTS.of(path) or "home")) if home.PROJECTS else guarded.is_protected_path(path)
 			if protected:
 				reason = f"{path} is written only by the master session"
 	elif tool == "Bash":

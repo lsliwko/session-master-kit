@@ -141,14 +141,14 @@ def check_sanity():
 
 
 def _task_only_totals(project, tooling, generated_at):
-	"""Sum individual task allocations when the isolated runner has no usage records."""
+	"""Sum allocations from current revision records when the runner has no usage records."""
 	from smk.base import timefmt
-	from smk.ledger.store import read_jsonl
+	from smk.ledger import records, revisions
 	questions = Path(os.environ.get("MASTER_QUESTIONS_FILE") or tooling.get("questions_file", "docs/open-questions.md"))
 	path = Path(project) / (os.environ.get("MASTER_LEDGER_FILE") or tooling.get("ledger_file") or questions.with_name("ledger.jsonl"))
 	now = timefmt.parse_local(generated_at)
 	totals = {"daily": 0, "weekly": 0}
-	for _, row, _ in read_jsonl(str(path)):
+	for row in records.active(revisions.load(path)):
 		if not isinstance(row, dict) or row.get("kind") != "t" or row.get("event") != "tokens" or not str(row.get("id")).isdigit():
 			continue
 		ts = timefmt.parse_local(row.get("ts"))
@@ -220,7 +220,9 @@ def check_decision_export_writers():
 	with tempfile.TemporaryDirectory(dir=f.TMP) as folder:
 		root = Path(folder)
 		ledger = root / "ledger.jsonl"
-		f.write_jsonl(ledger, [{"kind": "q", "event": "watermark", "id": 9000, "max_id": 9000}])
+		from smk.ledger import revisions
+		revisions.append(ledger, by="fixture", project="home", ts="2026-01-01T00:00:00+00:00",
+		                 op="watermark", put={"next/Q": 9001})
 		env = dict(f.ENV, MASTER_LEDGER_FILE=str(ledger), MASTER_QUESTIONS_FILE=str(root / "questions.md"),
 		           MASTER_TASKS_FILE=str(root / "tasks.md"))
 		base = [sys.executable, "-I", f.MASTER]

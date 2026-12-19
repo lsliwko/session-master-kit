@@ -17,6 +17,14 @@ PYTHON = [sys.executable, "-I", "-B", "-X", "utf8"]
 
 class Install(unittest.TestCase):
 	"""Check the checkout and its installed command."""
+	def test_quick_start(self):
+		"""Keep the agent installation link first in the README's Quick start section."""
+		lines = iter((ROOT / "README.md").read_text(encoding="utf-8").splitlines())
+		self.assertTrue(any(line.rstrip().casefold() == "## quick start" for line in lines), "README.md is missing ## Quick start")
+		first = next((line for line in lines if line.strip()), None)
+		url = "https://github.com/lsliwko/session-master-kit"
+		self.assertEqual(first, f"Ask your agent to install from [{url}]({url})", "The installation link must come first under ## Quick start")
+
 	def test_syntax(self):
 		"""Compile without importing modules or writing bytecode into the checkout."""
 		for folder in (KIT, ROOT / "tests", ROOT / "examples"):

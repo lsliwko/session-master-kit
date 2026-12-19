@@ -1,0 +1,285 @@
+"""Conversion and installer recovery fixtures. Every input lives in a private project."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import kit as tkit  # noqa: E402
+sys.path.pop(0)
+
+master = tkit.load("master", register=True)
+installer = master._submod("installer")
+master._submod("ledger")
+from smk.install.ledger_upgrade import Upgrade  # noqa: E402
+from smk.ledger import records, revisions  # noqa: E402
+from smk.base.errors import KitError  # noqa: E402
+
+
+def rows(path, *items):
+	"""Write fixtures as newline-delimited JSON records."""
+	path.parent.mkdir(parents=True, exist_ok=True)
+	path.write_text("".join(json.dumps(v) + "\n" for v in items), encoding="utf-8")
+
+
+class LedgerUpgrade(unittest.TestCase):
+	"""Exercise legacy ledger migration, plugin upgrades and installation recovery."""
+	def setUp(self):
+		"""Create a temporary project and seed legacy task and question records."""
+		self.project = tkit.temp_project()
+		self.root = Path(self.project.proj)
+		self.dest = self.root / tkit.KIT_FOLDER
+		self.state = self.root / "private"
+		self.config = {"state_dir": "private", "tooling": {"ledger_file": "history/main.jsonl"}}
+		rows(self.dest / "session-master-config.json", self.config)
+		self.upgrade = Upgrade(self.root, self.dest, self.config, self.state)
+		self.path = self.upgrade.path
+		self.question = dict(kind="q", id=4, event="add", title="Choose", text="A or B?", pictures=["drawing"])
+		self.task = dict(kind="t", id=8, event="add", title="Wait for a choice", on=["Q4"])
+		rows(self.path, self.task, self.question)
+		patch = mock.patch.dict(os.environ, self.project.env, clear=True)
+		patch.start()
+		self.addCleanup(patch.stop)
+
+	def convert(self):
+		"""Acquire the upgrade lock, apply migration and return the converted state."""
+		with contextlib.ExitStack() as stack:
+			self.upgrade.lock(stack)
+			self.upgrade.apply()
+		return revisions.load(self.path)
+
+	def test_history(self):
+		"""Verify migration preserves archived history, question turns, waits, receipts and ID counters."""
+		rows(self.path.parent / "archive" / "ledger-2001-01.jsonl",
+		     dict(kind="t", id=1, event="add", title="Older"), dict(kind="t", id=1, event="done", text="Result"))
+		rows(self.path, dict(kind="q", id=40, event="watermark", max_id=40), self.task, self.question,
+		     dict(kind="q", id=4, event="answer", text="Older answer"),
+		     dict(kind="q", id=4, event="reopen", text="Try again"),
+		     dict(kind="q", id=4, event="answer", text="A", answer_id="first", decision="yes"),
+		     dict(kind="q", id=4, event="handled", answer_id="first", by="owner"),
+		     dict(kind="q", id=4, event="reopen", text="Last choice"),
+		     dict(kind="q", id=4, event="answer", text="B", answer_id="second"),
+		     dict(kind="agent_message", id=2, event="send", job="solve", text="Ready"),
+		     dict(kind="agent_message", id=2, event="forwarded"))
+		state = self.convert()
+		self.assertEqual(state.next_ids, {"T": 9, "Q": 41, "M": 3})
+		self.assertFalse(state.values["Q4/2"]["tracked"])
+		self.assertIn("Q4/4/handled", state.values)
+		self.assertNotIn("Q4/6/handled", state.values)
+		self.assertEqual(state.values["T8"]["after"], ["Q4"])
+		self.assertEqual(state.values["M2/receipt"]["delivery"], "forwarded")
+		self.assertNotIn("outcome", state.values[state.values["T1"]["completion"]])
+		self.assertIn("archive/T1", state.values)
+		self.assertNotIn("Older", self.upgrade.tasks.read_text(encoding="utf-8"))
+		self.assertIn("Last choice", self.upgrade.questions.read_text(encoding="utf-8"))
+		self.assertFalse(self.upgrade.needed())
+		first = self.path.read_bytes()
+		self.upgrade.restore()
+		self.convert()
+		self.assertEqual(first, self.path.read_bytes())
+
+	def test_split_and_accounting(self):
+		"""Verify migration preserves usage shares, corrections and verdicts while omitting private evidence."""
+		split = dict(kind="t", event="tokens", run_id="x", agent="job", total=101, split=2)
+		legacy = dict(kind="t", id=8, event="tokens", tokens=7, agent="job")
+		rows(self.path, self.task, dict(kind="t", id=9, event="add", title="Another"),
+		     dict(split, id=8, tokens=49), dict(split, id=9, tokens=52), legacy, legacy,
+		     dict(kind="t", id=9, event="tokens", tokens=-1, correction=True, note="adjust"))
+		rows(self.state / "token-ledger.jsonl",
+		     dict(run_id="x", tasks=[8, 9], agent="job", kind="code", time="then", tokens=101, transcript="private", pid=55),
+		     dict(agent="job", time="then", tokens=7, tasks=[8]),
+		     dict(agent="job", time="later", event="verdict", feedback={"result": "done"}))
+		state = self.convert()
+		self.assertEqual(state.values["R:x/usage"]["shares"][0]["tokens"], 49)
+		self.assertNotIn("seconds", state.values["R:x/usage"])
+		self.assertEqual(state.values["R:unlinked-2"]["result"], "done")
+		self.assertEqual(state.values["R:x"]["agent_kind"], "code")
+		self.assertNotIn("kind", state.values["R:x"])
+		self.assertEqual(dict(records.run_rows(state))["R:x"]["kind"], "code")
+		self.assertNotIn("transcript", state.values["R:x"])
+		self.assertNotIn("pid", state.values["R:x"])
+		self.assertEqual(sum(e["tokens"] for e in records.facts(state) if e["event"] == "tokens"), 114)
+
+	def test_handoff_charge_uses_the_run_name(self):
+		"""Verify migration reconciles valid handoff labels with the original run name."""
+		charge = dict(kind="t", id=8, event="tokens", run_id="x", seconds=17)
+		run = dict(run_id="x", agent="job", tasks=[8], time="then", seconds=17)
+		rows(self.state / "token-ledger.jsonl", run)
+		for label in ("other", "job handoff ", "other handoff 1120-090000"):
+			rows(self.path, self.task, dict(charge, agent=label))
+			with self.assertRaisesRegex(KitError, "Conflicting agent"):
+				self.convert()
+		rows(self.path, self.task, dict(charge, agent="job handoff 1120-090000"))
+		state = self.convert()
+		self.assertEqual(state.values["R:x"]["agent"], "job")
+		self.assertEqual([e["seconds"] for e in records.facts(state) if e["event"] == "tokens"], [17])
+
+	def test_wal_progress_and_settings(self):
+		"""Verify migration imports WAL-backed progress, task settings and repair records."""
+		rows(self.state / "task-priorities.json", {"8": "low"})
+		rows(self.state / "task-overrides.json", {"8": {"provider": "p", "model": "m"}})
+		db = self.state / "plugins" / "task_progress" / "task_progress.db"
+		db.parent.mkdir(parents=True)
+		with contextlib.closing(sqlite3.connect(str(db))) as conn:
+			conn.executescript("""
+				PRAGMA journal_mode=WAL;
+				PRAGMA wal_autocheckpoint=0;
+				CREATE TABLE task_progress(task_id, state, importance, updated_at, updated_by, revision, progress_pct, pid);
+				CREATE TABLE task_progress_history(id, task_id, state, ts, actor, remaining_seconds);
+				CREATE TABLE task_progress_corrections(history_id, task_id, rule);
+				INSERT INTO task_progress_history VALUES(11,8,'blocked',1,'worker',12);
+				INSERT INTO task_progress_corrections VALUES(11,8,'repair');
+				INSERT INTO task_progress VALUES(8,'blocked','high',1,'worker',11,40,123);
+			""")
+			state = self.convert()
+		task = state.values["T8"]
+		self.assertEqual((task["pref_provider"], task["pref_model"], task["importance"]), ("p", "m", "high"))
+		self.assertEqual(state.values["T8/progress"]["state"], "blocked")
+		self.assertTrue(state.values["T8/progress"]["ever_started"])
+		self.assertTrue(state.values["T8/progress"]["progress_is_explicit"])
+		self.assertNotIn("pid", state.values["T8/progress"])
+		self.assertEqual(state.values["T8/correction/11"]["rule"], "repair")
+
+	def test_review_clock_conversion(self):
+		"""Verify review clock migration removes waiting time without altering the source database."""
+		db = self.state / "plugins" / "task_progress" / "task_progress.db"
+		db.parent.mkdir(parents=True)
+		with contextlib.closing(sqlite3.connect(str(db))) as conn:
+			conn.executescript("""
+				CREATE TABLE task_progress_history(id, task_id, state, ts, actor, est_seconds, remaining_seconds);
+				CREATE TABLE task_progress(task_id, state, updated_at, updated_by, accumulated_seconds, started_at,
+				                           eta_epoch, est_seconds, initial_est_seconds);
+				INSERT INTO task_progress_history VALUES(1,8,'in_progress',100,'worker',NULL,NULL),
+				    (2,8,'review',150,'worker',NULL,NULL), (3,8,'in_progress',2150,'worker',2650,600),
+				    (4,8,'review',2200,'worker',2650,550);
+				INSERT INTO task_progress VALUES(8,'review',2200,'worker',2100,2200,2750,2650,2650);
+			""")
+			current = self.convert().values["T8/progress"]
+			self.assertEqual((current["accumulated_seconds"], current["est_seconds"], current["initial_est_seconds"]), (100, 650, 650))
+			self.assertIsNone(current["started_at"])
+			self.assertIsNone(current["eta_epoch"])
+			self.assertEqual(conn.execute("SELECT accumulated_seconds FROM task_progress").fetchone(), (2100,))
+			self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (0,))
+			self.assertEqual(len(list(revisions.history(self.path, "T8/progress"))), 5)
+
+	def test_conflicts_leave_the_input_intact(self):
+		"""Verify migration conflicts preserve input records and leave views unwritten."""
+		for event in (dict(kind="q", id=4, event="handled", answer_id="missing"),
+		              dict(kind="t", id=8, event="tokens", run_id="x", tokens=22)):
+			rows(self.path, self.question, self.task, event)
+			rows(self.state / "token-ledger.jsonl", dict(agent="job", time="then", run_id="x", tokens=21))
+			before = self.path.read_bytes()
+			with self.assertRaises(KitError):
+				self.convert()
+			self.assertEqual(self.path.read_bytes(), before)
+			self.assertFalse(self.upgrade.tasks.exists())
+
+	def test_stock_progress_upgrade_and_recovery(self):
+		"""Verify stock progress plugin migration and recovery restore the previous files."""
+		path = self.upgrade.plugin
+		path.parent.mkdir(parents=True, exist_ok=True)
+		old = b'connection = api.sqlite("task_progress.db")'
+		path.write_bytes(old)
+		rows(self.state / "plugin-examples.json", {path.name: hashlib.sha256(old).hexdigest()})
+		before = self.path.read_bytes()
+		self.assertTrue(self.upgrade.needed())
+		self.convert()
+		self.assertIn(b"def ledger_changes(", path.read_bytes())
+		self.assertNotIn(b"task_progress.db", path.read_bytes())
+		Upgrade(self.root, self.dest, self.config, self.state).restore()
+		self.assertEqual(path.read_bytes(), old)
+		self.assertEqual(self.path.read_bytes(), before)
+
+	def test_stock_progress_12_6_2_with_stale_manifest(self):
+		"""Verify a recognized stock progress writer is upgraded despite a stale manifest hash."""
+		path = self.upgrade.plugin
+		path.parent.mkdir(parents=True, exist_ok=True)
+		path.write_bytes(b'connection = api.sqlite("task_progress.db")')
+		rows(self.state / "plugin-examples.json", {path.name: "older"})
+		with mock.patch.object(hashlib, "sha256") as digest:
+			digest.return_value.hexdigest.return_value = "3ebe3f8b0a09b12ef4eb69758540a23c51cc928d9c56017af212308aa4236c11"
+			self.assertTrue(self.upgrade.needed())
+		self.assertIn(b"def ledger_changes(", self.upgrade.plugin_update[1])
+
+	def test_custom_progress_writer_preserved(self):
+		"""Verify a locally modified progress writer prevents migration without altering inputs."""
+		path = self.upgrade.plugin
+		path.parent.mkdir(parents=True, exist_ok=True)
+		custom = b'# Local edits\nconnection = api.sqlite("task_progress.db")'
+		path.write_bytes(custom)
+		before = self.path.read_bytes()
+		with self.assertRaisesRegex(KitError, "Local progress writer"):
+			self.upgrade.needed()
+		self.assertEqual(path.read_bytes(), custom)
+		self.assertEqual(self.path.read_bytes(), before)
+
+	def test_install_recovers_interrupted_switch(self):
+		"""Verify installation recovers an interrupted migration and clears its recovery marker."""
+		self.convert()
+		marker = io.StringIO("first")
+		with mock.patch.object(installer, "_copy_kit"), contextlib.redirect_stdout(io.StringIO()):
+			code = installer._install_checked(str(self.root), str(self.dest), False, False, marker)
+		self.assertEqual(code, 0)
+		self.assertEqual(marker.getvalue(), "")
+		self.assertFalse(self.upgrade.recovery.exists())
+		self.assertIn("Q4", revisions.load(self.path).values)
+
+	def test_install_restores_partial_write(self):
+		"""Verify failed installation restores the ledger and views after a partial migration write."""
+		from smk.install.ledger_upgrade import state_files
+		write = state_files.write_file
+		before = self.path.read_bytes()
+		self.upgrade.tasks.parent.mkdir(parents=True)
+		self.upgrade.tasks.write_bytes(b"prior view")
+
+		def fail(path, value, *args, **kwargs):
+			"""Fail only when migration attempts to replace the original ledger contents."""
+			if path == str(self.path) and value != before:
+				raise OSError("injected failure")
+			return write(path, value, *args, **kwargs)
+
+		marker = io.StringIO()
+		with mock.patch.object(installer, "_copy_kit"), mock.patch.object(state_files, "write_file", fail), \
+		     contextlib.redirect_stderr(io.StringIO()) as err:
+			code = installer._install_checked(str(self.root), str(self.dest), False, False, marker)
+		self.assertEqual(code, 1)
+		self.assertIn("injected failure", err.getvalue())
+		self.assertEqual(marker.getvalue(), "")
+		self.assertEqual(self.path.read_bytes(), before)
+		self.assertEqual(self.upgrade.tasks.read_bytes(), b"prior view")
+		self.assertFalse(self.upgrade.questions.exists())
+		self.assertFalse(self.upgrade.recovery.exists())
+
+	def test_install_without_file_changes(self):
+		"""Verify installation migrates legacy priorities even without kit file changes."""
+		rows(self.state / "task-priorities.json", {"8": "high"})
+		with mock.patch.object(installer, "_copy_kit"), contextlib.redirect_stdout(io.StringIO()):
+			code = installer._install_checked(str(self.root), str(self.dest), False, False, io.StringIO())
+		self.assertEqual(code, 0)
+		self.assertEqual(revisions.load(self.path).values["T8"]["importance"], "high")
+
+	def test_empty_markdown_import(self):
+		"""Verify importing an empty Markdown view initializes an empty ledger once."""
+		self.path.unlink()
+		tkit.write(str(self.upgrade.questions), "# Questions\n\n## Open\n\n## Answered\n\n")
+		self.assertTrue(self.upgrade.needed())
+		self.assertEqual(self.convert().n, 0)
+		self.assertEqual(self.path.read_bytes(), b"")
+		self.assertFalse(self.upgrade.needed())
+
+	def test_existing_markdown_import(self):
+		"""Verify importing existing Markdown tasks creates a ledger and backs up the source."""
+		self.path.unlink()
+		tkit.write(str(self.upgrade.tasks), "# Tasks\n\n## Open\n\n### T5 | Test\n- Added: 2001-01-01\n- Task: Recover\n- Status: open\n")
+		self.assertIn("T5", self.convert().values)
+		self.assertTrue(Path(str(self.upgrade.tasks) + ".pre-ledger.bak").exists())
+
+
+if __name__ == "__main__":
+	unittest.main()

@@ -8,6 +8,9 @@ import sys
 import time
 
 from smk.base import platform_compat as PC
+from smk.base.errors import KitError
+from smk.ledger import host, places, revisions, store
+from smk.project import folders
 try:
 	import smk_kit_loader as _KL
 except ImportError:
@@ -73,19 +76,16 @@ def normalize_models(raw_models, default_provider=""):
 
 
 def _store_path(project_dir, config=None):
-	"""Return the quality store file: config `model_quality.file` (absolute, or relative to PROJECT_DIR), default docs/model-quality.jsonl."""
-	quality = config.get("model_quality") if isinstance(config, dict) else {}
-	path = quality.get("file") if isinstance(quality, dict) else None
-	return path if path and os.path.isabs(path) else os.path.join(project_dir, path or "docs/model-quality.jsonl")
+	"""Resolve the same ledger as the task commands, including custom question locations."""
+	with host.read_scope(REPO=project_dir, TOOLING=(config or {}).get("tooling") or {}):
+		return places.ledger_path()
 
 
 def load_records(project_dir, config=None):
-	"""Return the quality records of the store as a list of dicts; blank, corrupt and non-object lines are skipped, a missing file gives []."""
-	sf = PC.state_files()
-	path = _store_path(project_dir, config)
-	lines = sf.read_jsonl(path, sf.is_object)
-	sf.report_damaged(path, [i for i, row, _ in lines if row is None])
-	return [row for _, row, _ in lines if row is not None]
+	"""Return independent assessments and those recorded with task outcomes in revision order."""
+	state = revisions.load(_store_path(project_dir, config))
+	keys = (key for key in state.values if key.startswith("T") and "/assessment/" in key)
+	return [state.values[key] for key in sorted(keys, key=state.versions.get)]
 
 
 def _complexity(value):
@@ -93,8 +93,10 @@ def _complexity(value):
 	return re.sub(r"[ -]+", "_", str(value or "").strip().lower())
 
 
-def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
-	"""Append one task-outcome record (models, complexity, quality 1..5, confidence) to the store and return it; invalid values raise ValueError."""
+def task_outcome(task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note=""):
+	"""Validate one assessment for a standalone command or a task completion."""
+	if not re.fullmatch(r"[Tt]?[0-9]+", str(task_id)):
+		raise ValueError("invalid task ID")
 	level = _complexity(complexity)
 	if level and level not in LEVELS:
 		raise ValueError("invalid complexity")
@@ -105,13 +107,35 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 	confidence = str(confidence or "").strip().lower()
 	if confidence and confidence not in ("low", "medium", "high"):
 		raise ValueError("invalid confidence")
-	record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "task_id": str(task_id), "models": normalize_models(models),
+	return {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "task_id": str(task_id), "models": normalize_models(models),
 		"complexity": level, "quality": int(quality) if quality is not None else None, "confidence": confidence,
 		"confidence_note": str(confidence_note or "")[:300], "category": category, "title": title, "note": note}
+
+
+def record_task_outcome(project_dir, task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note="", config=None):
+	"""Publish a standalone assessment under the shared project lock."""
+	record = task_outcome(task_id, models, complexity, quality, confidence, confidence_note, category, title, note)
 	path = _store_path(project_dir, config)
+	with host.read_scope(PROJECT=project_dir, REPO=project_dir, KIT_FOLDER="session-master-kit", TOOLING=(config or {}).get("tooling") or {}):
+		places.ledger_mode()
+		store.kit_checkout_guard(path)
+	lock = os.path.join(folders.state_dir(project_dir, config), "master.json")
 	sf = PC.state_files()
-	with sf.locked(path, suffix=".flock"):	# the name that projects already keep out of version control
-		sf.append_jsonl(path, [record], fsync=True, ensure_ascii=False)
+	with sf.locked(lock, suffix=".flock"):
+		actor, metadata = "master", {}
+		if os.path.exists(lock) or os.environ.get("SESSION_MASTER_FENCE_TOKEN"):
+			from smk.base import flat
+			master = flat.MASTER or _KL.load("assessment_master", os.path.join(KIT_DIR, "master.py"), shared=True)
+			if os.path.realpath(master.PROJECT) != os.path.realpath(project_dir) or master.master_blocks(master.session_pid(), locked=True):
+				raise KitError("Only the master of this project can record an assessment")
+			actor = (master.read_lock() or {}).get("name") or actor
+			metadata.update(kit=master.kit_version(), fence=master.current_fence_token())
+		with sf.locked(path, suffix=".flock"):
+			state = revisions.load(path)
+			ref = "T" + str(task_id).lstrip("Tt")
+			project = state.values.get(ref, {}).get("project_id", "home")
+			revisions.publish(path, by=actor, project=project, ts=record["ts"], op="assessment",
+			                  put={f"{ref}/assessment/{state.n + 1}": record}, **metadata)
 	return record
 
 
@@ -175,12 +199,15 @@ def main(argv=None):
 	a = p.parse_args(argv)
 	project = os.environ.get("SESSION_MASTER_PROJECT_DIR") or os.path.dirname(KIT_DIR)
 	P = _providers()
-	config = P.load_config(project) if P else None	# `model_quality.file` applies to the command line too
-	if a.cmd == "record":
-		print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note,
-		                                     a.category, a.title, a.note, config=config), ensure_ascii=False))
-	else:
-		print(json.dumps(summarize_by_provider_and_model(project, config), indent=2 if a.json else None, ensure_ascii=False))
+	config = P.load_config(project) if P else None
+	try:
+		if a.cmd == "record":
+			print(json.dumps(record_task_outcome(project, a.task_id, a.models, a.complexity, a.quality, a.confidence, a.confidence_note,
+			                                     a.category, a.title, a.note, config=config), ensure_ascii=False))
+		else:
+			print(json.dumps(summarize_by_provider_and_model(project, config), indent=2 if a.json else None, ensure_ascii=False))
+	except (KitError, ValueError) as exc:
+		p.error(str(exc))
 
 
 if __name__ == "__main__":

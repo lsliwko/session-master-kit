@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -334,7 +335,7 @@ class AgentEnd(unittest.TestCase):
 
 	def rows(self):
 		"""The token ledger rows."""
-		return [json.loads(l) for l in read(self.P.s("token-ledger.jsonl")).splitlines()]
+		return lf.runs(self.P.p("docs", "ledger.jsonl"))
 
 	def close_status(self, job="job-x", line="STATUS: DONE"):
 		"""Write LINE as the last line of the status file of JOB."""
@@ -362,7 +363,7 @@ class AgentEnd(unittest.TestCase):
 		self.assertEqual([(r["agent"], r["tokens"], r["seconds"], r["tasks"]) for r in row], [("job-x", 1000, 30, [1])])
 		ev = self.events()
 		self.assertEqual([(x["agent"], x["tokens"], x["model"], x["kind"], x["tasks"]) for x in ev], [("job-x", 1000, "m", "code", [1])])
-		ledger = [json.loads(l) for l in read(self.P.p("docs", "ledger.jsonl")).splitlines()]
+		ledger = lf.facts(self.P.p("docs", "ledger.jsonl"))
 		self.assertEqual([(x["tokens"], x["agent"]) for x in ledger if x.get("event") == "tokens"], [(1000, "job-x")])
 		self.assertFalse(any(x.get("event") == "done" for x in ledger), "agent-done closed the task")
 		self.assertIn("linked task still open (T1)", out)

@@ -1,5 +1,4 @@
 """Facts derived from the events of tasks and questions: category, outcome, rework, spend, provenance, progress states."""
-import os
 import re
 import time
 from smk.ledger import host
@@ -10,38 +9,28 @@ from smk.ledger import store
 
 def progress_states(include_terminal=False, blocked_notes=None):
 	"""Read non-idle progress states, optionally including terminal states and collecting blocker notes."""
-	db = os.path.join(host.up("STATE"), "plugins", "task_progress", "task_progress.db")
+	from smk.ledger import progress
+	rows = progress.rows()
 	plugin = host.progress_plugin()
-	if not os.path.isfile(db) or plugin is None:
-		return {}
-	import sqlite3
-	from contextlib import closing
-	try:
-		with closing(sqlite3.connect(host.up("P").sqlite_ro_uri(db), uri=True, timeout=2)) as conn:
-			cur = conn.execute("SELECT * FROM task_progress")
-			cols = [d[0] for d in cur.description]
-			rows = [dict(zip(cols, row)) for row in cur]
-		if callable(getattr(plugin, "current_progress", None)):
-			rows = plugin.current_progress(rows, host.submod("ledger").M)
-		states = {}
-		resumes = None
-		for row in rows:
-			tid, state = row["task_id"], row["state"]
-			if state == "blocked":
-				note = " ".join((row.get("note") or "").split())
-				if not row.get("origin") and note.lower().startswith("paused"):
-					if resumes is None:
-						resumes = {e["id"]: format._epoch(e.get("ts")) or 0 for e in store.ledger_events(False)
-						           if e["kind"] == "t" and e.get("event") == "resume"}
-					if resumes.get(tid, -1) >= (row.get("updated_at") or 0):
-						continue
-				if blocked_notes is not None:
-					blocked_notes[tid] = note or "No reason recorded"
-			if state in ("in_progress", "review", "blocked") or (include_terminal and state in ("done", "failed")):
-				states[tid] = state
-		return states
-	except sqlite3.Error:
-		return {}
+	if callable(getattr(plugin, "current_progress", None)):
+		rows = plugin.current_progress(rows, host.submod("ledger").M)
+	states = {}
+	resumes = None
+	for row in rows:
+		tid, state = row["task_id"], row["state"]
+		if state == "blocked":
+			note = " ".join((row.get("note") or "").split())
+			if not row.get("origin") and note.lower().startswith("paused"):
+				if resumes is None:
+					resumes = {e["id"]: format._epoch(e.get("ts")) or 0 for e in store.ledger_events(False)
+					           if e["kind"] == "t" and e.get("event") == "resume"}
+				if resumes.get(tid, -1) >= (row.get("updated_at") or 0):
+					continue
+			if blocked_notes is not None:
+				blocked_notes[tid] = note or "No reason recorded"
+		if state in ("in_progress", "review", "blocked") or (include_terminal and state in ("done", "failed")):
+			states[tid] = state
+	return states
 
 
 def _asks_author(ev):

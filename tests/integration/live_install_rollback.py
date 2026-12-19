@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Install self-test and rollback (any OS, Python 3.8+, stdlib only): an upgrade keeps one previous version, a kit that does not work
-(module, command, hook, hook output, time limit, failed copy) puts the previous version back byte by byte with its file times, project
-files stay, `--rollback`, `--no-self-test`, first install, same version, downgrade, --prune, a killed install, a file that cannot be
-replaced, a restore that fails, two installs at once. Temporary kits and projects only.
+"""Verify that the installer stops a hanging self-test hook in a temporary project.
 Run via integration/run.py --only live-install-rollback"""
 import atexit
 import json
@@ -80,11 +77,6 @@ def version(proj):
 	"""Installed VERSION text of PROJ, or None."""
 	f = proj / "session-master-kit" / "VERSION"
 	return f.read_text().strip() if f.is_file() else None
-
-
-def stores():
-	"""The kept previous versions in the state folder."""
-	return sorted(STATE.glob("kit-previous-*")) if STATE.is_dir() else []
 
 
 def marker(proj):

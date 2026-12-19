@@ -3,9 +3,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashfix as F
@@ -36,6 +37,78 @@ class QuestionRead(unittest.TestCase):
 			b"" if body is None else json.dumps(body).encode())
 		self.assertEqual(code, status, raw)
 		return json.loads(raw)["data" if code < 400 else "error"]
+
+	def test_busy_dashboard(self):
+		"""A queued question must not start a writer after the caller gets a busy response."""
+		api = self.client.api
+		handle, lock = api.handle, Mock()
+		lock.acquire.return_value = False
+		def busy(handler, method, ctx):
+			"""Invoke the API handler with a write lock that cannot be acquired."""
+			return handle(handler, method, dict(ctx, write_lock=lock))
+		with patch.object(api, "handle", busy), patch.object(subprocess, "run") as run:
+			error = self.request("/questions", {"text": "Waiting"}, 503, "POST")
+			self.assertEqual(error["code"], "busy")
+			lock.acquire.assert_called_once_with(timeout=2)
+			lock.release.assert_not_called()
+			run.assert_not_called()
+
+	def test_busy_writer(self):
+		"""Expire the guard wait in the real writer without a timed race or a real delay."""
+		run = subprocess.run
+		def blocked(args, **kwargs):
+			"""Inject a lock timeout into the writer subprocess without waiting."""
+			probe = """
+from smk.session import locking
+def busy(*args, **kwargs):
+    assert 0 < locking.LOCK_WAIT < 20
+    raise locking.PC.state_files().LockTimeout("busy")
+locking.lock_ex = busy
+"""
+			args = list(args)
+			args[3] = args[3].replace("import master\n", "import master\n" + probe)
+			return run(args, **kwargs)
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = ledger.read_bytes()
+		with patch.object(subprocess, "run", side_effect=blocked) as writer:
+			error = self.request("/questions", {"text": "Draft"}, 503, "POST")
+			self.assertEqual(error["code"], "busy")
+			writer.assert_called_once()
+		self.assertEqual(ledger.read_bytes(), before)
+
+	def test_unconfirmed_save(self):
+		"""A timeout without a receipt must not encourage a duplicate ask."""
+		with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("writer", 20)) as run:
+			error = self.request("/questions", {"text": "Draft"}, 503, "POST")
+			self.assertIn("outcome unknown", error["message"])
+			run.assert_called_once()
+
+	def test_writer_exits_without_reply(self):
+		"""An empty exit cannot confirm or reject an answer, even with a zero exit status."""
+		n = self.ledger.q_add("Choose", title="Interrupted")
+		for code in (0, 1, -9):
+			with self.subTest(code=code), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, "", "")) as writer:
+				error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1}, 503, "POST")
+				self.assertIn("outcome unknown", error["message"])
+				writer.assert_called_once()
+
+	def test_timeout_after_publication(self):
+		"""Only the flushed receipt from this writer survives loss of the final response."""
+		run = subprocess.run
+		def interrupted(args, **kwargs):
+			"""Run the writer successfully, then simulate a timeout carrying its stderr receipt."""
+			proc = run(args, **kwargs)
+			self.assertEqual(proc.returncode, 0, proc.stderr)
+			raise subprocess.TimeoutExpired(args, kwargs["timeout"], stderr=proc.stderr.encode())
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = ledger.read_bytes().splitlines()
+		with patch.object(subprocess, "run", side_effect=interrupted) as writer:
+			result = self.request("/questions", {"text": "Once only"}, 201, "POST")
+			writer.assert_called_once()
+		self.assertIn("Do not resend", result["message"])
+		self.assertEqual(self.request(f"/questions/{result['question_id']}")["messages"][0]["text"], "Once only")
+		after = ledger.read_bytes().splitlines()
+		self.assertEqual(after[:-1], before)
 
 	def test_cli_and_hub(self):
 		"""Marking a question read and unread works through the CLI and the API, and does not change the inbox."""

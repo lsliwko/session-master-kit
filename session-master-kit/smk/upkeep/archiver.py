@@ -2,7 +2,7 @@
 
 Archives old/closed records out of active state files into timestamped archive files without losing history:
   - inbox:  acked posts in .state/master-inbox.jsonl -> .state/archive/master-inbox-YYYY-MM.jsonl
-  - ledger: closed tasks/questions in docs/ledger.jsonl -> docs/archive/ledger-YYYY-MM.jsonl (+ watermark so IDs never collide)
+  - ledger: mark closed tasks and questions as archived in a single ledger revision
   - stats:  old rows in .state/session-stats.jsonl -> .state/archive/session-stats-YYYY-MM.jsonl (+ monthly rollup row)
   - procs:  archived/done entries in .state/procs.json -> .state/archive/procs-YYYY-MM.jsonl
   - files:  finished agent-status & brief markdown files (excluding keep-list) -> <dir>/archive/YYYY-MM/
@@ -101,13 +101,7 @@ def _archive_ledger(cutoff_ep, dry_run=False):
 
 
 def _archive_ledger_locked(cutoff_ep, dry_run=False):
-	"""Archive the events of closed tasks and questions older than `cutoff_ep` (all closed ones when None); the caller holds the ledger lock.
-
-	Events of an item whose last state is done, answered or superseded go to monthly archive files once its tracked answers are
-	handled. The ledger is rewritten with watermark events (highest used T and Q numbers) followed by the kept events, and the task and question views are
-	regenerated. Bookmarks and read receipts stay in the active ledger for archive lookup. Return
-	{"archived_items", "archived_events", "kept_events", "files"}; nothing is written when `dry_run` is true.
-	"""
+	"""Archive closed items by marking them in one revision under the ledger lock."""
 	L = M._submod("ledger")
 	lp = L.ledger_path()
 	if not os.path.isfile(lp):
@@ -119,11 +113,9 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	# Determine open vs closed state & closing timestamps for each (kind, id)
 	state = {}
 	closed_ts = {}
-	max_id = {"t": 0, "q": 0}
 	for ev in events:
 		k = ev.get("kind")
-		if ev.get("event") == "watermark" and k in max_id:
-			max_id[k] = max(max_id[k], int(ev.get("max_id") or 0))
+		if ev.get("event") == "watermark":
 			continue
 		if k not in ("t", "q") or ev.get("id") is None:
 			continue
@@ -131,7 +123,6 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			nid = int(ev["id"])
 		except (TypeError, ValueError):
 			continue
-		max_id[k] = max(max_id[k], nid)
 		e = ev.get("event")
 		key = (k, nid)
 		if e == "ask":
@@ -157,52 +148,22 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	if not arch_keys:
 		return {"archived_items": 0, "archived_events": 0, "kept_events": len(events), "files": []}
 
-	grouped = {}
-	kept = []
-	arch_ev_count = 0
-	for ev in events:
-		if ev.get("event") == "watermark":
-			continue
-		k = ev.get("kind")
-		nid = ev.get("id")
-		try:
-			key = (k, int(nid)) if (k in ("t", "q") and nid is not None) else None
-		except (TypeError, ValueError):
-			key = None
-		# Keep author metadata available even when the question's conversation is archived.
-		if key in arch_keys and not (k == "q" and ev["event"] in ("bookmark", "read")):
-			ym = _month_of(closed_ts.get(key) or ev.get("ts"))
-			grouped.setdefault(ym, []).append(ev)
-			arch_ev_count += 1
-		else:
-			kept.append(ev)
-
-	# Prepend watermarks so next T<n>/Q<n> IDs never collide with archived items
-	watermarks = []
-	now_iso = L.ts_now()
-	for k in ("q", "t"):
-		if max_id[k] > 0:
-			watermarks.append({"ts": now_iso, "event": "watermark", "kind": k, "id": max_id[k], "max_id": max_id[k]})
-	final_rows = watermarks + kept
-
-	files = []
+	arch_ev_count = sum(1 for ev in events if (ev["kind"], ev["id"]) in arch_keys and ev["event"] not in ("bookmark", "read"))
 	if not dry_run:
-		def _commit():
-			"""Write the archive rows, then replace the ledger with the kept rows and refresh the views (runs under the ledger lock)."""
-			arch_dir = os.path.join(os.path.dirname(lp) or M.REPO, "archive")
-			written = _append_jsonl_groups(arch_dir, "ledger", grouped)
-			_atomic_write_lines(lp, final_rows, L.ledger_damaged_lines())
-			M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
-			L.write_view("t")
-			L.write_view("q")
-			return written
-		files = L._with_ledger_lock(_commit) if hasattr(L, "_with_ledger_lock") else _commit()
-	return {
-		"archived_items": len(arch_keys),
-		"archived_events": arch_ev_count,
-		"kept_events": len(final_rows),
-		"files": files,
-	}
+		from smk.ledger import revisions
+		L.kit_checkout_guard(lp)
+		ts = L.ts_now()
+		owners = L.project_ids(events)
+		put = {"archive/" + k.upper() + str(n): dict(ts=ts, project_id=owners.get((k, str(n)), "home"))
+		       for k, n in sorted(arch_keys)}
+		lock = M.read_lock() or {}
+		revisions.append(lp, by=lock.get("name") or "master", ts=ts, project=next(iter(put.values()))["project_id"],
+		                 op="archive", put=put, kit=M.kit_version(), fence=M.current_fence_token())
+		M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
+		L.write_view("t")
+		L.write_view("q")
+	return {"archived_items": len(arch_keys), "archived_events": arch_ev_count,
+	        "kept_events": len(events) - arch_ev_count, "files": []}
 
 
 def _archive_stats(cutoff_ep, dry_run=False):
@@ -418,9 +379,10 @@ def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuse
 			raise KitError(f"unknown archive target: {t} (valid: {', '.join(ALL_TARGETS)})")
 	cutoff_ep = None if older_than_days <= 0 else (time.time() - float(older_than_days) * 86400.0)
 
-	os.makedirs(os.path.dirname(M.GUARD), exist_ok=True)
-	with open(M.GUARD, "a+") as g:
-		M.lock_ex(g)
+	from smk.session import locking
+	if not dry_run:
+		os.makedirs(os.path.dirname(M.GUARD), exist_ok=True)
+	with locking.master_guard(M.GUARD, dry_run):
 		if not dry_run:
 			owner = M.master_blocks(_caller_pid(), locked=True)
 			if owner:

@@ -215,7 +215,7 @@ def _done_tokens(a):
 			pass
 	dedupe = not reg or any(e.get("finished_tokens") for e in reg)	# the tokens of this run are already in the ledger
 	if tokens is None and tasks:	# a late link of a finished agent: its ledger row gets the tasks, its tokens go to them
-		old = registry.token_ledger_append(name, None, None if a.run_id else tasks, dedupe, run_id=a.run_id)
+		old = registry.token_ledger_append(reg[-1].get("agent", name) if reg else name, None, dedupe=dedupe, run_id=a.run_id)
 		if old and "tokens" in old:
 			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
 	entry = reg[-1] if reg else {}
@@ -229,7 +229,10 @@ def _done_tokens(a):
 def _done_record(a, *, guarded=False):
 	"""Write the row of this agent into the token ledger and return the resulting event fields."""
 	dedupe, entry, from_stats, kind, model, model_id, name, note, provider, result, rework, seconds, stats_key, tasks, tokens = a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.name, a.note, a.provider, a.result, a.rework, a.seconds, a.stats_key, a.tasks, a.tokens
-	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
+	a.saved = {}
+	size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", a.files), ("plus", a.plus),
+	        ("minus", a.minus), ("assets", a.assets)) if v is not None}
+	record = any(v is not None for v in (tokens, seconds, model, result, note, rework)) or size or tasks or a.run_id
 	if record:
 		row = {"project_id": entry.get("project_id") or registry.project_for_tasks(tasks),
 		       "time": timefmt.format_local(), "agent": name, "provider": provider or "?",
@@ -253,24 +256,22 @@ def _done_record(a, *, guarded=False):
 			row["seconds"] = seconds	# 10.2.0
 		if model_id and model_id != model:
 			row["model_id"] = model_id	# 10.2.0
-		if entry.get("agent_id"):
-			row["agent_id"] = entry["agent_id"]
-		if from_stats and stats_key:
-			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
-			row["agent_id"] = stats_key
-			row["transcript"] = "agent-%s" % stats_key
-		old = registry.token_ledger_append(name, row, tasks, dedupe, run_id=a.run_id, guarded=guarded)
-		if a.run_id and old and old.get("tasks") and old["tasks"] != tasks:
+		public_name = entry.get("agent", name)
+		finished = dict(entry, done=not a.handoff, tasks=tasks) if entry and not a.handoff else None
+		old = registry.token_ledger_append(public_name, row, tasks, dedupe, run_id=a.run_id, guarded=guarded, charge=True,
+		                                   entry=finished, entries=running.read_procs(), saved=a.saved, size=size)
+		if old and old.get("tasks") and old["tasks"] != tasks:
 			if tasks:
 				print(f"NOTE: retaining the recorded task links for run {a.run_id}")
 			tasks[:] = old["tasks"]
 		if old and "tokens" in old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
 			print(f"NOTE: the token ledger already holds {int(old.get('tokens', 0)):,} tokens of agent {name}: not added again"
 			      + (f"; linked to {','.join('T%d' % n for n in tasks)}" if tasks and not old.get("tasks") else ""))
-			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("kind")
+			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("agent_kind")
+		elif a.saved.get("duplicate_tasks"):
+			charged = ",".join("T%d" % n for n in a.saved["duplicate_tasks"])
+			print(f"NOTE: {charged} already charged for agent {name}: {tokens} tokens not added again")
 	a.kind, a.model, a.tokens = kind, model, tokens
-	if not record and a.run_id and tasks:
-		registry.token_ledger_append(name, None, tasks, dedupe, run_id=a.run_id, guarded=guarded)
 	return dict(tokens=int(tokens) if tokens is not None else None, model=model, kind=kind or None)
 
 
@@ -299,20 +300,14 @@ def _done_close(a):
 	tokens, model, kind = a.tokens, a.model, a.kind
 	if tasks:
 		if tokens is None:
-			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger); add it with `master.py t-tokens %s TOKENS --agent %s`"
+			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger). Add it with `master.py t-tokens %s TOKENS --agent %s`"
 			      % (",".join("T%d" % n for n in tasks), ",".join(str(n) for n in tasks), name))
-		if tokens is not None or seconds is not None:
-			try:
-				_submod("ledger").task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=ledger_name, model=model or model_id, agent_kind=kind,
-				                strict=False, seconds=seconds, skip_recorded=True, run_id=a.entry.get("run_id"))
-			except (KitError, SystemExit) as ex:	# never fail agent-done over the tasks ledger
-				print(f"WARNING: tokens not written to the tasks ledger: {ex}", file=sys.stderr)
-		size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", files), ("plus", plus), ("minus", minus), ("assets", assets)) if v is not None}
-		if size:	# 10.2.0: change size goes to the first linked task (no split)
-			try:
-				_submod("ledger").item_event("t", tasks[0], "size", dict(size, agent=name))
-			except (KitError, SystemExit) as ex:
-				print(f"WARNING: change size not written to the tasks ledger: {ex}", file=sys.stderr)
+		if a.saved.get("tokens"):
+			from smk.ledger import field_cmds
+			charges = a.saved["tokens"]
+			field_cmds.tokens_saved(charges, a.saved["events"], ledger_name, model, model_id, kind, None, charges[0].get("run_id"))
+		if a.saved.get("size"):
+			_submod("ledger")._item_event_saved(a.saved["size"])
 
 
 def _done_finish(a):

@@ -185,7 +185,8 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			self.assertEqual(manual.read_text(), "personal")
 			self.assertEqual(list(self.home.rglob("*.md")), [manual])
 
-	def test_rollback_restores_legacy_project_skills_only(self):
+	def test_recovery_omits_skills(self):
+		"""Verify recovery backups exclude handover skills and installation replaces obsolete ones."""
 		with tempfile.TemporaryDirectory(prefix="smk-handover-") as root, contextlib.redirect_stdout(io.StringIO()):
 			dest = os.path.join(root, "session-master-kit")
 			os.mkdir(dest)
@@ -198,9 +199,8 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			before = installer._keep_previous(store, dest, [], [])
 			installer.install_provider_handover_skills(root)
 			self.assertFalse(any(path.exists() for path in paths + [home]))
-			with mock.patch.object(installer, "_previous_dir", return_value=store):
-				self.assertEqual(installer._rollback(root, dest, io.StringIO()), 0)
-			self.assertEqual(installer._generated_skills(root), before["skills"])
+			self.assertNotIn("skills", before)
+			self.assertTrue(installer._generated_skills(root))
 			self.assertTrue((self.home / ".codex/skills/handover-session-master/SKILL.md").exists())
 			self.assertFalse(home.exists())
 

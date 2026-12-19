@@ -15,6 +15,7 @@ import types
 import unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -87,8 +88,7 @@ class Project(unittest.TestCase):
 	def ledger(self):
 		"""Return the events of the temp project's ledger file."""
 		path = os.path.join(self.proj, "docs", "ledger.jsonl")
-		with open(path, encoding="utf-8") as f:
-			return [json.loads(line) for line in f if line.strip()]
+		return lf.facts(path)
 
 
 class TokenRecords(Project):
@@ -99,10 +99,16 @@ class TokenRecords(Project):
 		self.ok("claim", "m1081")
 		self.ok("t-add", "--title", "job", "task text")
 		self.ok("t-tokens", "1", "150000", "--agent", "t1-job")
+		path = os.path.join(self.proj, "docs", "ledger.jsonl")
+		with open(path, "rb") as f:
+			before = f.readlines()
 		out = self.ok("agent-done", "t1-job-20261214", "--tokens", "200000", "--task", "1")
-		self.assertIn("not added again", out)
+		with open(path, "rb") as f:
+			self.assertEqual(f.readlines()[:-1], before)
+		self.assertEqual([r["tokens"] for r in lf.runs(path)], [200000])
 		toks = [e for e in self.ledger() if e.get("event") == "tokens"]
 		self.assertEqual([e["tokens"] for e in toks], [150000], toks)
+		self.assertIn("200000 tokens not added again", out)
 
 	def test_negative_correction_needs_double_dash_and_note(self):
 		"""A negative token count is accepted only after `--` and with a `--note`, and is stored as a correction."""

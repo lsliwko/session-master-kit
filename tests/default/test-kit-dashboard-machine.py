@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ledger_fixture as lf
 from dash_request import Client
 
 
@@ -71,6 +72,14 @@ class MachineProjects(unittest.TestCase):
 		self.assertNotIn(self.key, self.read("meta")["projects"])
 		self.read("questions?project=" + self.key, 400)
 
+	def test_corrupt_master_lock_is_unreadable(self):
+		"""A corrupt master.json is reported as unreadable, not as no master; a missing one stays "none"."""
+		self.registry.register_project(str(self.project), self.state)
+		self.assertEqual(self.read("panels/context?project=peer")["master"]["state"], "none")
+		Path(self.state, "master.json").write_text("{")
+		master = self.read("panels/context?project=peer")["master"]
+		self.assertEqual((master["state"], master["alive"]), ("unreadable", False))
+
 	def test_independent_work(self):
 		"""A scoped read uses the selected lock and ledger and cannot fall back to local IDs."""
 		self.registry.register_project(str(self.project), self.state)
@@ -78,7 +87,7 @@ class MachineProjects(unittest.TestCase):
 		events = [dict(kind="t", id=1, event="add", title="Peer task", text="Details"),
 		          dict(kind="q", id=1, event="add", title="Peer question", text="Ready?"),
 		          dict(kind="q", id=1, event="answer", text="Yes")]
-		(self.docs / "ledger.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+		lf.append(self.docs / "ledger.jsonl", *events)
 		data = self.read("panels?project=" + self.key)["panels"]
 		self.assertEqual(data["context"]["data"]["master"]["name"], "peer-master")
 		self.assertEqual(data["tasks"]["data"]["open"][0]["title"], "Peer task")
@@ -99,7 +108,7 @@ class MachineProjects(unittest.TestCase):
 		self.registry.register_project(str(self.project), self.state)
 		from smk.ledger import host
 		event = dict(kind="t", id=1, event="add", title="Wait", text="Details", on=["agent worker"])
-		(self.docs / "ledger.jsonl").write_text(json.dumps(event) + "\n")
+		lf.append(self.docs / "ledger.jsonl", event)
 		procs = Path(self.state, "procs.json")
 		procs.write_text(json.dumps([{"kind": "agent", "agent": "worker", "ended": True}]))
 		self.assertNotIn("worker", self.read("tasks?project=peer")["open"][0]["status"])
@@ -108,14 +117,16 @@ class MachineProjects(unittest.TestCase):
 		self.assertEqual(host.up("STATE"), self.m.STATE)
 
 	def test_legacy_and_collision(self):
-		"""Two like-named folders keep separate IDs and use their own Markdown when no ledger exists."""
+		"""Like-named folders keep separate IDs and ignore unconverted Markdown."""
 		self.registry.register_project(str(self.project), self.state)
 		(self.docs / "q.md").write_text("# Questions\n## Open\n### Q1 | Legacy\n- Question: Which?\n## Answered\n")
 		second = self.project.parent / "other" / "peer"
 		shutil.copytree(self.kit, second / self.kit.name)
 		self.registry.register_project(str(second), self.m.P.claim_state_dir(str(second))[0])
 		self.read("questions?project=peer", 400)
-		self.assertEqual(self.read("questions?project=" + self.key)["open"][0]["question"], "Which?")
+		self.assertEqual(self.read("questions?project=" + self.key)["open"], [])
+		lf.append(self.docs / "ledger.jsonl", dict(kind="q", id=1, event="add", title="New", text="Ready?"))
+		self.assertEqual(self.read("questions?project=" + self.key)["open"][0]["question"], "Ready?")
 		self.assertEqual(list(self.read("meta")["machine_projects"].values()).count("Full Peer Name"), 2)
 
 	def test_dashboard_child_root(self):

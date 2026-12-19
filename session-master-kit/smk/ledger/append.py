@@ -1,8 +1,9 @@
 """Appending events to the ledger under the write lock, with the checks that belong to a write."""
-import json
+from smk.ledger import records, revisions
 import os
 import re
 import time
+from contextvars import ContextVar
 from smk.base.errors import KitError
 from smk.base import platform_compat as PC
 from smk.ledger import host
@@ -14,6 +15,7 @@ from smk.ledger import item_facts
 from smk.ledger import replay
 from smk.ledger import archive
 open = PC.text_open  # text files are UTF-8 on every OS
+question_published = ContextVar("question_published", default=None)
 
 
 class _Write:
@@ -36,7 +38,7 @@ class _Write:
 		self.outcome = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None):
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None):
 	"""OUTCOME (a dict, optional) receives {"handled": [Q numbers newly receipted], "already": [Q numbers that had nothing to receipt]} for q handled
 	events, worked out under the lock. Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
@@ -44,6 +46,8 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	Automatic receipts are restricted to the foreground launcher and its own completed run. A reusable brief task is looked up
 	under the same locks as allocation. BEFORE_ADD receives its selected task ID under those locks, before any ledger write."""
 	store.kit_checkout_guard(places.ledger_path())
+	if not all(ev.get("imported") for ev in evs):
+		places.ledger_mode()
 	if recurring_owner is not None and (new_kind != "t" or len(evs) != 1 or evs[0].get("kind") != "t"
 	        or evs[0].get("event") != "add" or not evs[0].get("source", "").startswith("recurring:")):
 		raise ValueError("A recurring owner fence can only add one recurring task")
@@ -57,32 +61,38 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
-		nid = store._with_ledger_lock(lambda: _do_append(w))
+		nid = store._with_ledger_lock(lambda: _do_append(w, operation))
 	if w.releases:
 		archive._finish_question_releases(w.releases, w.release_time)
 	return nid
 
 
-def _do_append(w):
+def _do_append(w, operation=None):
 	"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
 	_check_owner(w)
 	_check_stale_edits(w)
 	_collect(w)
 	# Another completion can record the same run after the caller's initial lookup.
+	if len(w.evs) == 1 and w.evs[0].get("run_id") and w.evs[0].get("event") == "size":
+		size = w.evs[0]
+		if size["kind"] == "t" and not size.get("imported") and any(
+			e.get("kind") == "t" and e.get("event") == "size" and e.get("run_id") == size["run_id"]
+			and all(e.get(k, 0) == size.get(k, 0) for k in ("files", "plus", "minus", "assets"))
+			for e in w.old or store.ledger_events(False)):
+			return False
 	if w.evs and w.evs[0].get("run_id") and all(
 		(e["kind"], e["event"]) == ("t", "tokens") and e.get("run_id") == w.evs[0]["run_id"]
 		and not e.get("imported") and not e.get("correction") for e in w.evs):
 		first = w.evs[0]
 		prior = [e for e in w.old or store.ledger_events(False) if e.get("kind") == "t" and e.get("event") == "tokens"
 		         and e.get("run_id") == first["run_id"] and not e.get("correction")]
-		if any(e.get("tokens") is not None for e in prior) and "tokens" in first:
+		for field, total in (("tokens", "total"), ("seconds", "total_seconds")):
+			if field in first and any(e.get(field) is not None for e in prior):
+				for ev in w.evs:
+					ev.pop(field, None)
+					ev.pop(total, None)
+		if "tokens" not in first and "seconds" not in first:
 			return False
-		if any(e.get("seconds") is not None for e in prior) and "seconds" in first:
-			if "tokens" not in first:
-				return False
-			for ev in w.evs:
-				ev.pop("seconds", None)
-				ev.pop("total_seconds", None)
 	for ev in w.wait_changes:
 		_check_task_wait(ev, w.old)
 	_check_bookmarks(w)
@@ -96,13 +106,44 @@ def _do_append(w):
 	_check_blocks(w)
 	_prepare_answers_and_edits(w)
 	_check_turns(w)
-	_plan_releases(w)
 	_next_id(w)
+	if w.new_kind == "q":
+		for ev in w.closing:
+			if ev["event"] == "superseded":
+				q_find(ev["id"], replay.ledger_replay("q", w.old)[0])
+				w.evs[0]["id"] = ev["by"] = w.nid
+	_plan_releases(w)
 	_assign_batch(w)
-	chunks, saved_questions = _compose(w)
+	changes, saved_questions = _compose(w)
+	if not changes:
+		return w.nid
+	state = revisions.load(w.lp)
+	first = changes[0]
+	if first["kind"] == "t" and first["event"] in ("add", "set", "block"):
+		from smk.ledger.progress import pending
+		first.update(pending() or {})
+	row = records.command(state, changes)
+	if operation:
+		row["op"] = operation
+	plugin = host.progress_plugin()
+	if callable(getattr(plugin, "ledger_changes", None)):
+		plugin.ledger_changes(state, changes, row["put"])
+	for ref, value in row["put"].items():
+		if re.fullmatch(r"T\d+", ref):
+			only, pref = value.get("only_provider"), value.get("pref_provider")
+			if only and only != "none" and pref and only != pref:
+				raise KitError(f"{ref} prefers provider {pref} but may only run on {only}")
 	if w.before_add:
-		w.before_add(w.nid)
-	store._atomic_write_bytes(w.lp, b"".join(chunks))
+		reservation = w.before_add(w.nid)
+		if w.reuse_brief_task and reservation:
+			# The newly allocated task and its run reservation are one brief command.
+			reservation.update(run_id=os.urandom(12).hex(), tasks=[w.nid], project_id=row["project"])
+			row["put"]["R:" + reservation["run_id"]] = reservation
+	revisions.publish(w.lp, row)
+	# Acknowledge the assigned number before any secondary work can fail or block.
+	notify = question_published.get()
+	if notify and first["kind"] == "q":
+		notify(first["id"])
 	if w.me and host.has("ack_matching"):
 		for ev in w.evs:
 			if not ev.get("imported") and (ev["kind"], ev["event"]) in (("q", "reply"), ("t", "done"), ("t", "prerelease")):
@@ -277,17 +318,15 @@ def _assign_batch(w):
 
 
 def _compose(w):
-	"""The new content of the ledger file as chunks, and the question events written."""
-	try:
-		with store._open_read(w.lp, "rb") as rf:
-			existing = rf.read()
-	except FileNotFoundError:
-		existing = b""
-	prefix = b"\n" if (existing and not existing.endswith(b"\n")) else b""
-	chunks = [existing, prefix]
+	"""Collect all changes of this command, including dependent waits and receipts."""
+	changes = []
 	if w.question_block is not None:
 		w.question_block["on"] = [f"Q{w.nid}"]
 	extra = [w.question_block] if w.question_block is not None else []
+	if w.new_kind == "q" and w.evs[0]["event"] == "add":
+		question = w.evs[0]
+		extra.extend({"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": w.nid, "date": question["asked"]}
+		             for t in question.get("blocks") or ())
 	extra.extend({"kind": "t", "id": n, "event": "wait_release"} for n, wait in w.releases.items() if wait["announce"])
 	owners = store.project_ids(w.old)
 	saved_questions = []
@@ -307,10 +346,10 @@ def _compose(w):
 			snap = _picture_snapshot(d, w.old)
 			if snap is not None:
 				d["snap"] = snap
-		chunks.append((json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8"))
+		changes.append(d)
 		if d["kind"] == "q":
 			saved_questions.append(d)
-	return chunks, saved_questions
+	return changes, saved_questions
 
 
 def _check_turn(ev, threads):

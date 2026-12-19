@@ -487,8 +487,9 @@ class ClaudeProvider(Provider):
 				if not isinstance(d, dict):
 					continue
 				ts = quota._parse_iso_epoch(d.get("timestamp"))
+				ts_known = ts is not None
 				if ts is None:
-					ts = mt
+					ts = mt	# ordering only: the file time is no proof of when the limit was hit
 				msg = d.get("message") if isinstance(d.get("message"), dict) else {}
 				api_params = d.get("apiErrorParams") if isinstance(d.get("apiErrorParams"), dict) else {}
 				rli = api_params.get("rate_limit_info") if isinstance(api_params.get("rate_limit_info"), dict) else None
@@ -513,6 +514,7 @@ class ClaudeProvider(Provider):
 					if latest_err is None or ts >= latest_err["ts"]:
 						latest_err = {
 							"ts": ts,
+							"ts_known": ts_known,
 							"resets_epoch": resets_ep,
 							"rate_limit_type": rl_type,
 							"window": win,
@@ -540,7 +542,7 @@ class ClaudeProvider(Provider):
 		resets_ep = latest_err["resets_epoch"]
 		active = (not recovered) and (
 			(resets_ep is not None and resets_ep > now_ts)
-			or (resets_ep is None and (now_ts - latest_err["ts"]) <= 3600.0)
+			or (resets_ep is None and latest_err["ts_known"] and (now_ts - latest_err["ts"]) <= 3600.0)
 		)
 		if active:
 			resets_str = quota._fmt_epoch_iso(resets_ep) if resets_ep else ""
@@ -560,6 +562,8 @@ class ClaudeProvider(Provider):
 				}],
 				"detail": latest_err["detail"],
 			}
+		if resets_ep is None and not latest_err["ts_known"]:
+			return None	# neither a reset nor a hit time was recorded: no time to report
 		ref_ep = resets_ep or latest_err["ts"]
 		if (now_ts - latest_err["ts"]) <= 86400.0:
 			ref_str = quota._fmt_epoch_iso(ref_ep)
@@ -575,16 +579,36 @@ class ClaudeProvider(Provider):
 	)
 
 	# one `/usage` line: "Current week (all models): 22% used · day 2 of 7 · resets Dec 21 at 2am (Europe/London)"
-	_USAGE_LINE = re.compile(r"^Current (session|week \(all models\)):\s*(\d+(?:\.\d+)?)% used(?:.*?\bresets ([^(\n]+))?", re.M)
+	_USAGE_LINE = re.compile(r"^Current (session|week \(all models\)):\s*(\d+(?:\.\d+)?)% used(?:.*?\bresets ([^\n]+))?", re.M)
 	_USAGE_RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:,? at|,) )?(\d{1,2})(?::(\d\d))?\s*([ap]m)")
 	_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 	def _usage_reset_epoch(self, text, now):
-		"""Epoch of a `/usage` reset time (local time, no year: "Dec 21 at 2am", "3:59pm"), the next one after NOW; 0.0 when not readable."""
+		"""Epoch of a `/usage` reset time (no year: "Dec 21 at 2am", "3:59pm"), the next one after NOW; 0.0 when not readable.
+
+		The time is read in the zone the text names ("(Europe/London)"), else in local time; a named zone that cannot be loaded gives 0.0."""
 		m = self._USAGE_RESET.search(text or "")
 		if not m or (m.group(1) and m.group(1) not in self._MONTHS):
 			return 0.0
 		hour, minute = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0), int(m.group(4) or 0)
+		zone = re.search(r"\(([^)\n]+)\)", text)
+		if zone:
+			try:
+				import datetime
+				from zoneinfo import ZoneInfo
+				tz = ZoneInfo(zone.group(1).strip())
+				today = datetime.datetime.fromtimestamp(now, tz)
+				for step in (0, 1):
+					if m.group(1):
+						day = datetime.date(today.year + step, self._MONTHS.index(m.group(1)) + 1, int(m.group(2)))
+					else:
+						day = today.date() + datetime.timedelta(days=step)
+					epoch = datetime.datetime.combine(day, datetime.time(hour, minute), tzinfo=tz).timestamp()
+					if epoch > now:
+						return epoch
+			except Exception:	# zone data missing, unknown zone or impossible date: local time would give a wrong value
+				pass
+			return 0.0
 		t = time.localtime(now)
 		for step in (0, 1):
 			if m.group(1):
@@ -676,9 +700,14 @@ class ClaudeProvider(Provider):
 				continue
 			try:
 				used = round(max(0.0, min(100.0, float(blk.get("used_pct")))), 1)
-				reset_ep = float(blk.get("resets_at") or 0.0)
 			except (TypeError, ValueError):
 				continue
+			try:
+				reset_ep = float(blk.get("resets_at") or 0.0)
+			except (TypeError, ValueError):
+				reset_ep = 0.0
+			if not 0.0 < reset_ep < 1e11:	# nan, inf, negative or absurd: no reset time known, none invented
+				reset_ep = 0.0
 			if reset_ep and reset_ep <= now_ts:
 				continue
 			windows.append({

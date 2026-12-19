@@ -6,7 +6,7 @@ from smk.base.errors import KitError
 from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
-from smk.ledger import store
+from smk.ledger import store, records, revisions
 from smk.ledger import entries
 from smk.ledger import timing
 from smk.ledger import token_sums
@@ -20,14 +20,35 @@ open = PC.text_open  # text files are UTF-8 on every OS
 
 
 def item_history(kind, n):
-	"""Print every ledger event of the question or task N of KIND."""
-	evs = [e for e in store.ledger_events() if e.get("kind") == kind and str(e.get("id")) == str(n)]
+	"""Read past versions on demand, including earlier edits and archived items."""
+	path = places.ledger_path()
+	state = revisions.load(path)
+	ref = kind.upper() + str(n)
+	evs = [e for e in records.facts(state) if e.get("kind") == kind and str(e.get("id")) == str(n)]
 	if not evs:
 		print(f"no events for {kind.upper()}{n}")
 		return
-	for e in evs:
-		rest = " ".join(f"{k}={str(v)[:120]}" for k, v in e.items() if k not in ("ts", "session", "kind", "id", "event"))
-		print(f"{e.get('ts')} [{e.get('session')}] {kind.upper()}{n} {e.get('event')} {rest}".rstrip())
+	runs = set()
+	for row in revisions.history(path):
+		if row["n"] > state.n:
+			break
+		if kind == "t":
+			for key, value in row["put"].items():
+				if key.startswith("R:") and "/" not in key:
+					if int(n) in value.get("tasks", []):
+						runs.add(key)
+					else:
+						runs.discard(key)
+		parts = []
+		for key, value in row["put"].items():
+			if key.split("/")[0] not in runs | {ref} and key != "archive/" + ref:
+				continue
+			if isinstance(value, dict):
+				parts.extend(f"{k}={str(v)[:120]}" for k, v in value.items() if k not in ("ts", "session", "order"))
+			else:
+				parts.append(f"{key}={value}")
+		if parts:
+			print(f"{row['ts']} [{row['by']}] {ref} {row['op']} {' '.join(parts)}")
 	if kind == "t":	# 10.2.0: token/time total of the task (when it has tokens events) and its open time
 		s = token_sums.task_token_summary(evs).get(int(n))
 		sp = timing.span_text(timing.task_spans(evs).get(int(n)))

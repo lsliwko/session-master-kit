@@ -11,7 +11,7 @@ All commands below run from the project root as `python3 -I session-master-kit/m
 ## 1. Purpose and trust model
 
 - **Purpose.** Project-specific behaviour (a deploy gate, a keep-awake process, an activity log, an extra claim warning, a project pitfall in every brief) lives in `session-master-kit/plugins/*.py`. `master.py` stays untouched.
-- **Trust.** A plugin is local project code. It runs inside the `master.py` Python process with the same permissions as `master.py` itself. The kit never downloads, fetches or updates plugins; only files in the configured folders or `files` list are loaded. Review a plugin like any other script of the repository.
+- **Trust.** A plugin is local project code. It runs inside the `master.py` Python process with the same permissions as `master.py` itself. Only files in the configured folders or `files` list are loaded. During ledger migration the installer updates the recognized stock task progress plugin. Review a plugin like any other script of the repository.
 - **Isolation.** A plugin that fails to load is reported in one line and skipped. An exception inside a callback is reported in one line and never changes the result of the command that triggered it. `master.py` keeps working with a broken plugin.
 
 ## 2. Quick start
@@ -415,7 +415,9 @@ Notes for the move:
 
 ## 8. Installing a newer kit with plugins
 
-- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It updates the installed kit and its `VERSION` file while preserving `plugins/`, `briefs/` and the project configuration.
+- Preview with `python3 -I <new kit>/session-master-kit/master.py install <project> --dry-run`. The plugin report skips exact matches and identifies missing configured plugins, missing optional examples, project-only files, outdated copies and local edits. Use the printed `--diff` command to review readable files.
+- `claim` compares project files with the SHA-256 hashes saved in `plugin-examples.json` in the target state folder. An outdated copy still matches an earlier shipped example. An unknown baseline calls for manual comparison. Only a successful install from a checkout with examples refreshes the hashes. The drift report is read-only for plugin files.
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It updates the installed kit and its `VERSION` file while preserving `briefs/`, the project configuration and project plugins, except for the stock task progress plugin replaced during ledger migration. The preview compares the files before that migration.
 - **Plugins written for 11.9 can keep using the plugin API.** The [compatibility layer](ARCHITECTURE.md#compatibility) also forwards legacy `master.py` attributes for reads, assignments and patching. `plugins` and `plugins --check` report `M.name`, `master.name` and `main.name` references to forwarded or unknown names. These `NOTE` lines leave the exit code unchanged. Use `api.*` for new plugins.
 - Run `master.py plugins --check` after every install. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.

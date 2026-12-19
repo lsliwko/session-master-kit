@@ -11,6 +11,7 @@ from unittest.mock import patch
 import json, os, re, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import ledger_fixture as lf  # noqa: E402
 sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -59,7 +60,7 @@ def run(P, env, *args):
 
 def events(led, event=None, kind=None):
 	"""Return the ledger events, optionally filtered by EVENT and KIND."""
-	return [e for e in (json.loads(l) for l in open(led, encoding="utf-8") if l.strip())
+	return [e for e in lf.facts(led)
 	        if (event is None or e.get("event") == event) and (kind is None or e.get("kind") == kind)]
 
 
@@ -92,6 +93,7 @@ def register(api):
 # These commands use the same project and plugin. Report commands need a fresh read of the changed configuration.
 with patch.dict(os.environ, E, clear=True), patch.object(sys, "path", [os.path.join(P, "session-master-kit")] + sys.path):
 	import master
+	master._submod("ledger")  # Keep the host registered across in-process command scopes.
 for a in BASE:
 	run(P, E, *a)
 rc, out, err = run(P, E, "plugins", "--check")
@@ -132,8 +134,9 @@ ok(events(LED, "size")[-1]["files"] == 3 and events(LED, "size")[-1]["id"] == 3,
 rc, out, err = run(P, E, "agent-done", "job4", "--tokens", "77", "--kind", "review")
 n_tok = len(events(LED, "tokens"))
 ok(n_tok == 5, "agent-done without a task link: no tokens event")
-rows = [json.loads(l) for l in open(os.path.join(ST, "token-ledger.jsonl")) if l.strip()]
-ok([r.get("tasks") for r in rows] == [[1], [1, 2], [2], [3], None] and rows[0].get("seconds") == 60, "token ledger rows: tasks + seconds")
+rows = {r["agent"]: r for r in lf.runs(LED)}
+ok([rows[name].get("tasks") for name in ("t1-job1-20260110", "job2", "job3", "jobreg", "job4")] == [[1], [1, 2], [2], [3], None]
+   and rows["t1-job1-20260110"].get("seconds") == 60, "finished runs: tasks + seconds")
 rc, out, err = run(P, E, "agent-done", "job5", "--task", "1")
 ok(rc == 0 and "no token count known" in out and len(events(LED, "tokens")) == n_tok, "linked agent without tokens or time: hint, nothing written")
 rc, out, err = run(P, E, "agent-done", "job6", "--tokens", "5", "--task", "1,99")
@@ -236,7 +239,7 @@ ok(re.search(r"- Status: done 2026-01-07\n- Tokens: 550, agent time: 1m \(2 agen
 rc, out, err = run(P, E, "t-list", "--all")
 ok("T2 DONE Test -> tested ok | tokens: 550" in out, "t-list --all: done line shows tokens")
 rc, out, err = run(P, E, "t-history", "1")
-ok(rc == 0 and out.count(" tokens ") >= 4 and "T1 tokens: 1.2M, agent time: 1h2m" in out, "t-history: tokens events + total")
+ok(rc == 0 and out.count("tokens=") >= 4 and "T1 tokens: 1.2M, agent time: 1h2m" in out, "t-history: measurements + total", out)
 rc, out, err = run(P, E, "t-history", "6")
 ok("T6 open" in out and "tokens:" not in out, "t-history of a task without tokens: open time only")
 rc, out, err = run(P, E, "ledger-stats")
@@ -288,10 +291,9 @@ ok("guide reading" in srow["activities"] and "reading docs" not in srow["activit
 
 # ---- report
 tied = os.path.join(T, "tied.jsonl")
-with open(tied, "w", encoding="utf-8") as f:
-	for n, kinds in ((1, ("code", "test")), (2, ("test", "code"))):
-		for kind in kinds:
-			f.write(json.dumps(dict(kind="t", event="tokens", id=n, ts=now_iso + "Z", agent_kind=kind, tokens=n * 100)) + "\n")
+for n, kinds in ((1, ("code", "test")), (2, ("test", "code"))):
+	for kind in kinds:
+		lf.append(tied, dict(kind="t", event="tokens", id=n, ts=now_iso + "Z", agent_kind=kind, tokens=n * 100))
 rc, out, err = run(P, dict(E, MASTER_LEDGER_FILE=tied), "report", "--by", "category")
 ok(rc == 0 and re.search(r"\n  code\s+200\s", out) and re.search(r"\n  test\s+400\s", out), "report breaks tied categories in ledger order", out)
 rc, out, err = run(P, E, "report")
@@ -327,8 +329,8 @@ ok(rc != 0 and "BLOCKED (master lock)" in (out + err), "non-master: t-tokens ref
 rc, out, err = run(P, E, "t-spend", "1", "--usd", "1")
 ok(rc != 0 and "BLOCKED (master lock)" in (out + err) and len(events(LED)) == n, "non-master: field commands refused, nothing written")
 rc, out, err = run(P, E, "agent-done", "job7", "--tokens", "100", "--task", "1", "--seconds", "5")
-ok(rc == 0 and "agent job7 marked done" in out and "t-tokens 1 100 --seconds 5 --agent job7" in err and len(events(LED)) == n,
-   "non-master: agent-done marks done, prints the t-tokens line for the master")
+ok(rc != 0 and "BLOCKED (master lock)" in err and len(events(LED)) == n and not any(r["agent"] == "job7" for r in lf.runs(LED)),
+   "non-master: agent-done cannot record a measurement or charge a task", out + err)
 sl.kill()
 sl.wait()
 os.remove(os.path.join(ST, "master.json"))

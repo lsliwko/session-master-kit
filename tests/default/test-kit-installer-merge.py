@@ -236,7 +236,7 @@ ok(preview == applied and applied[0] == 0 and sum(line.startswith("KEPT") for li
    and legacy.is_file() and legacy.read_text() == "[]" and "tools/session-master" in settings.read_text(),
    "both modes keep a non-object source and invalid hook settings")
 
-# A case-only update must survive both pruning and removal of added files on rollback.
+# A case-only update must survive both pruning and removal of added files on recovery.
 for prune in (False, True):
 	root = project("case-" + str(prune))
 	src, dest = root / "source", root / "kit"
@@ -247,21 +247,23 @@ for prune in (False, True):
 	insensitive = (dest / "Module.py").exists()
 	inst.bind(SimpleNamespace(KIT_DIR=str(src), KIT_FOLDER="kit",
 	                          P=SimpleNamespace(state_dir=lambda *args: str(root), load_config=lambda *args: {})))
-	marker = io.StringIO()
-	with contextlib.redirect_stdout(io.StringIO()):
-		code = inst._install_checked(str(root), str(dest), prune, False, marker)
-	ok(code == 0 and "Module.py" in os.listdir(dest) and (dest / "Module.py").read_bytes() == (src / "Module.py").read_bytes()
-	   and (not (insensitive or prune) or "module.py" not in os.listdir(dest)), "case-only update with prune=" + str(prune))
-	with contextlib.redirect_stdout(io.StringIO()):
-		code = inst._rollback(str(root), str(dest), marker)
-	ok(code == 0 and inst.kit_payload(dest) == ["module.py"] and (dest / "module.py").read_bytes() == b"old",
-	   "rollback restores the old spelling and bytes with prune=" + str(prune))
+	def reject_update(folder, payload):
+		"""Check the staged spelling, then force automatic recovery."""
+		ok("Module.py" in os.listdir(dest) and (dest / "Module.py").read_bytes() == (src / "Module.py").read_bytes()
+		   and (not (insensitive or prune) or "module.py" not in os.listdir(dest)), "case-only update with prune=" + str(prune))
+		return [("test", "simulate a failed check")]
+
+	inst.M._submod = lambda name: SimpleNamespace(run=reject_update)
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		code = inst._install_checked(str(root), str(dest), prune, True, io.StringIO())
+	ok(code == 1 and inst.kit_payload(dest) == ["module.py"] and (dest / "module.py").read_bytes() == b"old",
+	   "recovery restores the old spelling and bytes with prune=" + str(prune))
 	if prune:
+		store = inst._previous_dir(str(root), str(dest))
+		legacy = inst._keep_previous(store, str(dest), ["module.py"], ["Module.py"])
 		with contextlib.redirect_stdout(io.StringIO()):
 			inst._copy_kit(str(dest), retire=["module.py"])
 		ok(inst.kit_payload(dest) == ["Module.py"], "retirement leaves the renamed file in place")
-		store = inst._previous_dir(str(root), str(dest))
-		legacy = dict(inst._read_previous(store), added=["Module.py"])
 		problems = inst._restore_previous(store, str(dest), legacy)
 		ok(not problems and inst.kit_payload(dest) == ["module.py"] and (dest / "module.py").read_bytes() == b"old",
 		   "an older manifest listing the new spelling as added cannot remove the restored file")

@@ -1,11 +1,6 @@
-"""What every dashboard action needs: the master.py environment, the notice project and the per-task override files."""
-import json
-import os
+"""What every dashboard action needs: the master.py environment, the notice project and task preferences."""
 import re
-import subprocess
-import sys
 
-from smk.base import timefmt
 from smk.dashboard import shared
 from smk.dashboard import task_tokens
 
@@ -71,57 +66,14 @@ def _validated_only_provider(value, override_provider=""):
 	return only
 
 
-def _task_model_overrides_path():
-	"""Path of task-overrides.json (provider and model chosen per task)."""
-	return os.path.join(shared.M.STATE, "task-overrides.json")
-
-
 def _load_task_model_overrides():
-	"""Load the per-task provider/model overrides; an empty dict when missing or unreadable."""
-	try:
-		with open(_task_model_overrides_path(), encoding="utf-8") as f:
-			d = json.load(f)
-		return d if isinstance(d, dict) else {}
-	except Exception:
-		return {}
-
-
-def _save_task_model_override(tid, provider="", model=""):
-	"""Store the provider and model chosen for task `tid` in the model-override file; both empty removes the override."""
-	path = _task_model_overrides_path()
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-
-	def update(data):
-		"""Set or drop the override of the task in the locked state."""
-		if provider or model:
-			data[str(tid)] = {
-				"provider": str(provider or "").strip().lower(),
-				"model": str(model or "").strip(),
-				"updated_at": timefmt.format_local(),
-			}
-		else:
-			data.pop(str(tid), None)
-	shared.P.locked_json_update(path, update, hook=False)
-
-
-def _task_priority_overrides_path():
-	"""Path of task-priorities.json (importance chosen per task)."""
-	return os.path.join(shared.M.STATE, "task-priorities.json")
+	"""Preferred providers and models for open and closed tasks."""
+	progress = shared.ledger.progress
+	return {n: dict(provider=t.get("pref_provider") or "", model=t.get("pref_model") or "")
+	        for n, t in progress.tasks().items() if t.get("pref_provider") or t.get("pref_model")}
 
 
 def _load_task_priority_overrides():
-	"""Load the per-task priority overrides; an empty dict when missing or unreadable."""
-	try:
-		with open(_task_priority_overrides_path(), encoding="utf-8") as f:
-			d = json.load(f)
-		return d if isinstance(d, dict) else {}
-	except Exception:
-		return {}
-
-
-def _save_task_priority_override(tid, imp):
-	"""Store the importance `imp` chosen for task `tid` in task-priorities.json (written through a temp file and replaced)."""
-	path = _task_priority_overrides_path()
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	shared.P.locked_json_update(path, lambda data: data.__setitem__(str(tid), imp), hook=False)
-
+	"""Read priority even when the optional plugin is disabled."""
+	progress = shared.ledger.progress
+	return {n: t["importance"] for n, t in progress.tasks().items() if t.get("importance")}

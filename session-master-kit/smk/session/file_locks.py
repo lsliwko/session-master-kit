@@ -74,18 +74,21 @@ def _lock_files_locked(owner, paths, me, sid):
 	for raw_p in paths:
 		rp = norm_lock_path(raw_p)
 		cur = locks.get(rp)
-		same_holder = cur and cur.get("owner") == owner and (not sid or cur.get("session_id") == sid)
-		if cur and not same_holder:
-			if cur.get("owner") != owner or (sid and cur.get("session_id") and cur["session_id"] != sid) or (cur.get("pid") and cur.get("pid") != me):
-				conflicts.append(f"{rp} (held by {cur.get('owner')} pid {cur.get('pid')})")
+		if not cur:
+			continue
+		previous_sid = cur.get("session_id")
+		same_session = sid == previous_sid if sid and previous_sid else cur.get("pid") == me
+		if cur.get("owner") != owner or not same_session:
+			conflicts.append(f"{rp} (held by {cur.get('owner')} pid {cur.get('pid')})")
 	if conflicts:
 		raise KitError("file lock conflict: " + "; ".join(conflicts))
 	now_s = timefmt.format_local()
 	for raw_p in paths:
 		rp = norm_lock_path(raw_p)
 		rec = {"owner": owner, "pid": me, "since": now_s, "project_id": (home.PROJECTS.of(rp) if home.PROJECTS and os.path.isabs(rp) else None) or "home"}
-		if sid:
-			rec["session_id"] = sid
+		claim_sid = sid or locks.get(rp, {}).get("session_id")
+		if claim_sid:
+			rec["session_id"] = claim_sid
 		locks[rp] = rec
 	write_file_locks(locks)
 	print(f"locked {len(paths)} file(s) for {owner}")

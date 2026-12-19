@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update of the package layout: the released flat kit (11.9.0) -> this kit -> `install --rollback`, the same killed after several numbers of
+"""Update of the package layout: the released flat kit (11.9.0) -> this kit, the same killed after several numbers of
 replaced files and started again, with a changed retired file, with and without --prune. Trees are compared byte for byte (the manual
 INSTRUCTIONS.md and project-owned folders left out). The old kit comes from SMK_OLD_KIT (a checkout root) or `git archive` of the release
 commit in SMK_GIT_REPO (default: this checkout); SKIP without both. Temporary folders only."""
@@ -75,7 +75,7 @@ def _update_package():
 		return r.returncode, r.stdout.decode("utf-8", "replace")
 
 	old_tree = tree(OLD + "/session-master-kit")
-	# 1. update + rollback
+	# 1. update and retry
 	p = project("a", OLD)
 	rc, out = run(NEW, p)
 	ok(rc == 0, "update 11.9.0 -> new exits 0", out)
@@ -87,9 +87,8 @@ def _update_package():
 	with open(os.path.join(k, guide), "rb") as f:
 		notes = f.read()
 	ok(notes.startswith(("# Upgrade from 11.9.0 to %s\n" % current).encode("utf-8")), "upgrade guide names the version range")
-	# The generated guide remains part of project history across rollback and retries.
+	# The generated guide remains part of project history across retries.
 	new_tree[guide] = hashlib.sha256(notes).hexdigest()
-	rollback_tree = dict(old_tree, **{guide: new_tree[guide]})
 	ok(tree(k) == new_tree, "installed tree equals the new kit (readers/ gone, smk/ there)", sorted(set(tree(k).items()) ^ set(new_tree.items()))[:4])
 	ok(not os.path.exists(k + "/readers"), "old readers/ folder moved away")
 	lines = [l for l in out.splitlines() if l.startswith(("new ", "updated "))]
@@ -97,26 +96,28 @@ def _update_package():
 	ok(idx and idx.get("smk/__init__.py", 99) < idx.get("kit_loader.py", -1) < idx.get("master.py", -1) if "master.py" in idx else True, "package before loader before entry files")
 	ok(os.path.exists(k + "/smk/base/platform_compat.py"), "package present")
 	rc2, o2 = run(NEW, p); ok(rc2 == 0 and "0 new, 0 updated" in o2, "second update changes nothing", o2)
-	rc3, o3 = run(NEW, p, "--rollback")
-	ok(rc3 == 0, "rollback exits 0", o3)
-	ok(tree(k) == rollback_tree, "rollback restores 11.9.0 byte for byte and keeps the guide", sorted(set(tree(k).items()) ^ set(rollback_tree.items()))[:4])
+	ok(tree(k) == new_tree, "retry preserves the installed files and upgrade guide")
 	v = subprocess.run([sys.executable, "-I", k + "/master.py", "version"], env=dict(ENV, CLAUDE_PROJECT_DIR=p, CLAUDE_MASTER_DIR=p + "/state"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=p)
-	ok(v.returncode == 0, "rolled-back kit runs", v.stdout)
+	ok(v.returncode == 0, "upgraded kit runs", v.stdout)
 	# 2. leftovers: a changed retired file stays; with --prune it moves to pruned
 	p = project("b", OLD); k = p + "/session-master-kit"
 	open(k + "/readers/java.py", "a").write("\n# edited\n")
 	rc, out = run(NEW, p)
 	ok(rc == 0 and os.path.exists(k + "/readers/java.py") and not os.path.exists(k + "/readers/base.py"), "changed retired file stays, unchanged ones leave", out)
 	ok("readers/java.py" in out and "installed only" in out, "the staying file is reported", out)
+	broken = project("broken", NEW)
+	with open(broken + "/session-master-kit/write-gate-hook.py", "w") as f:
+		f.write("import sys\nsys.exit(2)\n")
+	before = tree(k)
+	rc, out = run(broken, p, "--prune")
+	ok(rc == 1 and tree(k) == before, "failed prune restores the changed retired file", out)
 	rc, out = run(NEW, p, "--prune")
 	ok(rc == 0 and not os.path.exists(k + "/readers/java.py"), "--prune moves the changed retired file away", out)
-	rc, out = run(NEW, p, "--rollback")
-	ok(rc == 0 and os.path.exists(k + "/readers/java.py") and not os.path.exists(k + "/readers/base.py"), "rollback of the prune brings back the changed file only", out)
 	p = project("b2", OLD); k = p + "/session-master-kit"
 	open(k + "/readers/java.py", "a").write("\n# edited\n")
-	rc, out = run(NEW, p)
-	rc, out = run(NEW, p, "--rollback")
-	ok(rc == 0 and os.path.exists(k + "/readers/base.py") and "# edited" in open(k + "/readers/java.py").read(), "rollback brings the moved-away files back, the edited one stays edited", out)
+	before = tree(k)
+	rc, out = run(broken, p)
+	ok(rc == 1 and tree(k) == before, "failed upgrade restores retired files and preserves local edits", out)
 	# 3. interrupted: kill after N copied files, rerun
 	for n in (1, 3, 40, 60, 66, 70, 75):
 	    p = project("c%d" % n, OLD); k = p + "/session-master-kit"
@@ -137,11 +138,9 @@ def _update_package():
 	    ok(runs.returncode == 0, "n=%d: the half-updated kit still runs `version`" % n, runs.stdout)
 	    rc, out = run(NEW, p)
 	    ok(rc == 0 and tree(k) == new_tree, "n=%d: the next install finishes the update" % n, out)
-	    rc, out = run(NEW, p, "--rollback")
-	    ok(rc == 0 and tree(k) == rollback_tree, "n=%d: rollback restores 11.9.0 and keeps the guide" % n, out)
 	assert not fails, "; ".join(fails)
 	shutil.rmtree(T, ignore_errors=True)
-	return "11.9.0 -> this kit: update, rollback, %d interrupted installs, changed retired file, --prune" % len(KILLS)
+	return "11.9.0 -> this kit: update, recovery, %d interrupted installs, changed retired file, --prune" % len(KILLS)
 
 
 _check = wrap(_update_package)

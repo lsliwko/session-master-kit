@@ -82,6 +82,12 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 			cmd += ["--category", clean_cat]
 		if clean_only:
 			cmd += ["--only-provider", clean_only]
+	if clean_prov or clean_model:
+		cmd += ["--pref-provider", clean_prov, "--pref-model", clean_model]
+	if not register:
+		cmd += ["--importance", clean_imp]
+		if callable(getattr(shared.TP, "ledger_changes", None)) and clean_est:
+			cmd += ["--est", clean_est]
 	if after.strip():
 		cmd += ["--after", after]
 	cmd += ["--", clean_desc]	# F6: a description starting with "-" is not a flag
@@ -108,33 +114,17 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	if shared.TP is None:
 		if clean_est:
 			warnings.append("Estimate not saved because task progress is unavailable")
-		if clean_imp != "medium":
-			try:
-				actions_core._save_task_priority_override(tid, clean_imp)
-			except OSError as ex:
-				warnings.append(f"Priority not saved: {ex}")
-	if tid is not None and (clean_prov or clean_model):
-		try:
-			actions_core._save_task_model_override(tid, clean_prov, clean_model)
-		except Exception as ex:
-			warnings.append(f"model override not saved: {ex}")
 
-	# A custom plugin may provide t-est alone. Keep existing notes and any concurrent change of state.
-	if shared.TP is not None and not register:
+	# A custom t-est-only plugin owns its estimates outside the built-in progress implementation.
+	if (shared.TP is not None and not register and clean_est and not callable(getattr(shared.TP, "ledger_changes", None))):
 		try:
-			p_est = subprocess.run(
-				[
-					sys.executable, "-I", master_py, "t-est", str(tid),
-					"--importance", clean_imp,
-					*(["--est", clean_est] if clean_est else []),
-					"--by", "dashboard",
-				],
-				cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15,
-			)
-			if p_est.returncode != 0:
-				warnings.append(f"Check priority and estimate with t-est {tid}: " + (p_est.stderr or p_est.stdout or f"exit {p_est.returncode}").strip())
-		except Exception as ex:
-			warnings.append(f"Check priority and estimate with t-est {tid}: {shared.PC.subprocess_error(ex)}")
+			p_est = subprocess.run([sys.executable, "-I", master_py, "t-est", str(tid), "--est", clean_est,
+			                        "--importance", clean_imp, "--by", "dashboard"],
+			                       cwd=shared.M.PROJECT, env=env, capture_output=True, **shared.PC.text_kwargs(), timeout=15)
+			if p_est.returncode:
+				warnings.append(f"Check the estimate with t-est {tid}: " + (p_est.stderr or p_est.stdout).strip())
+		except (OSError, subprocess.TimeoutExpired) as ex:
+			warnings.append(f"Check the estimate with t-est {tid}: {shared.PC.subprocess_error(ex)}")
 
 	# Route to master session inbox so master processes & decides
 	meta_bits = [f"priority={clean_imp}", f"project={project}"]

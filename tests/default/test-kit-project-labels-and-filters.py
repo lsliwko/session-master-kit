@@ -100,6 +100,7 @@ class QuestionProject(unittest.TestCase):
 		with open(os.path.join(self.proj, "docs", "open-questions.md"), "w", encoding="utf-8", newline="") as f:
 			f.write(OLD_QUESTIONS)
 		self.ok("claim", "m1090p")
+		self.ok("ledger-import")
 		self.assertIn("Q7 ", self.ok("q-list", "--project", "demo-proj"))
 		self.assertNotIn("Q7 ", self.ok("q-list", "--project", "Other App"))
 		self.ok("q-add", "--title", "new", "--project", "Other App", "new question")
