@@ -54,6 +54,8 @@ def _agent_tags(entry, state, cache):
 	"""Text tags shared by procs and status-all."""
 	tags = registry.unassigned_tag(entry)
 	if registry.active_agent(entry, state):
+		if entry.get("worker_pid"):
+			tags += f" [worker pid {entry['worker_pid']}]"
 		tags += "".join(f" [device: {name}]" for name in devices.devices_for_agent(entry, cache))
 	return tags
 
@@ -83,7 +85,8 @@ def procs_list(show_all=False):
 			mt = ""
 			if sp and os.path.exists(sp):
 				mt = f", status file updated {int((time.time() - os.path.getmtime(sp)) / 60)} min ago"
-			print(f"{tag}agent {e['agent']} {st}{_agent_tags(e, st, cache)} owner {e['owner']} (session pid {e['pid']}){mt}: {e['what']}{hint}")
+			session = f" (session pid {e['pid']})" if e.get("pid") else ""
+			print(f"{tag}agent {e['agent']} {st}{_agent_tags(e, st, cache)} owner {e['owner']}{session}{mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {e['status']}")
 			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(home.STATE, "copies.json")) else None	# 10.10.0
@@ -145,8 +148,11 @@ def status_all(full=False):
 			if st == "DONE" and e.get("done") and not status_files._looks_finished(sp):
 				st = "DONE NO STATUS LINE"
 			print(f"{e['agent']} {st}{tags} ({e['owner']}), status {timefmt.ago(os.path.getmtime(sp))} old | {(line or status_files.status_last(sp))[:140]}{hint}")
+			if full:
+				print(f"    status file: {sp}")
 		else:
-			print(f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + e['status'] if e.get('status') else ''}{' | ' + line[:140] if line else ''}{hint}")
+			path = sp if full else e.get("status")
+			print(f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + path if path else ''}{' | ' + line[:140] if line else ''}{hint}")
 	free = [e for e, st, _, _ in rows if st in registry.execution.RESERVED + ("QUIET",) and not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {sum(st in registry.execution.RESERVED + ('QUIET',) for _, st, _, _ in rows)} reserved agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
@@ -259,15 +265,17 @@ def proc_wait(pids):
 			with open(master_lock.GUARD, "a+") as g:
 				locking.lock_ex(g)
 				cur = running.read_procs()
-				for c in cur:
-					if any(c.get("agent") == e.get("agent") and c.get("added") == e.get("added") for e in newly):
-						c["announced"] = timefmt.format_local()
+				newly = [c for c in cur if c in newly]
+				for c in newly:
+					c["announced"] = timefmt.format_local()
 				running.write_procs(cur)
 			for e in newly:
+				if not results._current_run(e["agent"], [e]):
+					continue
 				print(f"AGENT {e['agent']} {registry.agent_state(e)} (status file) ({e.get('owner')}): {e['what']} | {e.get('final')}")
 				print(f"    -> read status file {e['status']}; master.py agent-done {e['agent']} --tokens N --model M --kind K")
 				signals.emit("proc_end", kind="agent", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"), what=e.get("what"),
-				             state=registry.agent_state(e), status=e.get("status"), final=e.get("final"), status_path=e.get("status"))
+				             state=registry.agent_state(e), status=e.get("status"), final=e.get("final"), status_path=e.get("status"), run_id=e.get("run_id"))
 			return
 		procs = running.read_procs()
 		watch = [e for e in procs if (not pids or e["pid"] in pids) and not e.get("ended") and not e.get("archived")
@@ -282,14 +290,16 @@ def proc_wait(pids):
 				for e in cur:
 					if e.get("kind") != "agent" and not e.get("ended") and not processes.proc_alive(e):
 						e["ended"] = timefmt.format_local()
-					elif e.get("kind") == "agent" and any(o.get("agent") == e.get("agent") for o in ended) and registry.agent_state(e) == "HANDOFF":
+					elif e.get("kind") == "agent" and e in ended and registry.agent_state(e) == "HANDOFF":
 						e["handoff_seen"] = status_files._status_mtime(e)
 				running.write_procs(cur)
 			for e in cur:
 				if e.get("kind") == "agent" and not e.get("ended") and registry.agent_state(e) == "ORPHANED":
-					results.finish_agent(e.get("agent"), "orphaned")
+					results.finish_agent(e.get("agent"), "orphaned", expected=e)
 			for e in ended:
 				if e.get("kind") == "agent":
+					if e.get("run_id") and not results._current_run(e["agent"], [e]):
+						continue
 					print(f"AGENT {e['agent']} {registry.agent_state(e)} ({e.get('owner')}): {e['what']}"
 					      f"{' -> start a FRESH agent from its status file' if registry.agent_state(e) == 'ORPHANED' else status_files.handoff_hint(e) if registry.agent_state(e) == 'HANDOFF' else ''}")
 				else:
@@ -301,7 +311,7 @@ def proc_wait(pids):
 				ag = e.get("kind") == "agent"
 				signals.emit("proc_end", kind="agent" if ag else "proc", pid=e.get("pid"), agent=e.get("agent"), owner=e.get("owner"),
 				             what=e.get("what"), state=registry.agent_state(e) if ag else "ENDED", status=e.get("status"), log=e.get("log"),
-				             status_path=e.get("status"), log_path=e.get("log"))
+				             status_path=e.get("status"), log_path=e.get("log"), **({"run_id": e["run_id"]} if ag and e.get("run_id") else {}))
 			if not watch:
 				print("nothing to watch (register processes/agents first, then start proc-wait again: re-arm)")
 			return

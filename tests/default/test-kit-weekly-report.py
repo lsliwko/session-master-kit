@@ -29,8 +29,10 @@ class WeeklyReport(unittest.TestCase):
 
 	def test_wait_line(self):
 		"""Median, longest and open count; the empty case says so."""
-		self.assertIn("median 20s, longest 90s, 2 still open", R._waiting_line({"q_waits": [10, 90, 20], "q_open": 2}))
-		self.assertIn("no question answered", R._waiting_line({"q_waits": [], "q_open": 1}))
+		self.assertEqual(R._waiting_line({"q_waits": [10, 90, 20], "q_open": 2}),
+		                 "question wait (latest revision only): 3 answered, median 20s, longest 90s, 2 still open")
+		self.assertEqual(R._waiting_line({"q_waits": [], "q_open": 1}),
+		                 "question wait (latest revision only): no wait times recorded in the window, 1 still open")
 
 	def test_waste_lines(self):
 		"""Three waste lines with tokens and a hint; nothing for an empty overview."""

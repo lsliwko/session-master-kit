@@ -60,6 +60,10 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		import socket, urllib.request, urllib.error
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "master-t").returncode, 0)
+		receipt = self.run_kit("master.py", "inbox")
+		self.assertEqual(receipt.returncode, 0, receipt.stderr)
+		self.assertIn("master-hooks", receipt.stdout)
+		self.assertEqual(self.run_kit("master.py", "ack", "1").returncode, 0)
 		sock = socket.socket()
 		sock.bind(("127.0.0.1", 0))
 		port = sock.getsockname()[1]
@@ -89,7 +93,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(status, 201)
 			self.assertTrue(body["ok"])
 			self.assertEqual(body["data"]["task_id"], 1)
-			self.assertEqual(body["data"]["inbox_post"], 1)
+			self.assertEqual(body["data"]["inbox_post"], 2)
 			self.assertEqual(body["data"]["master"], "master-t")
 
 			# The panels reflect the open task and the unread inbox count
@@ -113,7 +117,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertIn("Add Redis cache", r_hook.stdout)
 
 			# After master acks the post, notice disappears
-			self.assertEqual(self.run_kit("master.py", "ack", "1").returncode, 0)
+			self.assertEqual(self.run_kit("master.py", "ack", str(body["data"]["inbox_post"])).returncode, 0)
 			r_hook2 = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
 				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
@@ -1001,8 +1005,11 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			worker = dict(json.load(f)[0], added="2026-12-10 00:00:00")
 		with open(os.path.join(self.proj, "idle.md"), "w", encoding="utf-8") as f:
 			f.write("STATUS: IDLE\n")
+		# Use the fixture process identity as proof of life only for the three active rows.
+		live = dict(worker, worker_pid=worker["pid"], worker_lstart=worker["lstart"])
 		with open(procs, "w", encoding="utf-8") as f:
-			json.dump([worker, dict(worker, agent="gdrive"), dict(worker, agent="untimed-worker", agent_id="abc123"),
+			json.dump([live, dict(live, agent="gdrive"), dict(live, agent="untimed-worker", agent_id="abc123"),
+			           dict(worker, agent="unverified"),
 			           dict(worker, agent="done", done=True), dict(worker, agent="archived", archived=True),
 			           dict(worker, agent="idle", status="idle.md"), dict(worker, agent="orphan", lstart="stale")], f)
 
@@ -1189,7 +1196,8 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			views[name] = tkit.load_path("t1050_" + name, os.path.join(self.kit, name + ".py"))
 		views["dashboard_api_v2"].D = types.SimpleNamespace(_view=views["dashboard_render"])
 		view1, view2 = (views["dashboard_api_v2"]._task_view(t) for t in (t1, t2))
-		self.assertEqual([m["label"] for m in view2["models"]], ["gemini-4-neon-high (master)"])
+		self.assertEqual(t2["completed_tier"], "top")
+		self.assertEqual([m["label"] for m in view2["models"]], ["gemini-4-neon-high [top] (master)"])
 		self.assertTrue(view1["models"][0]["label"].startswith("gpt-5"))
 		self.assertTrue(view1["tokens"]["label"].startswith("120k tok"))
 		self.assertTrue(view2["tokens"]["label"].startswith("~512k tok"))

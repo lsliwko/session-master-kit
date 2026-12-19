@@ -72,6 +72,11 @@
     "PreInvocation": [
       {
         "type": "command",
+        "command": "python3 -I ../session-master-kit/master.py prompt-hook",
+        "timeout": 10
+      },
+      {
+        "type": "command",
         "command": "python3 -I ../session-master-kit/main-context-hook.py",
         "timeout": 10
       }

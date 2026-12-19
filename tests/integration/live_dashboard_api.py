@@ -219,14 +219,20 @@ try:
 	ok(first in order, "first prioritize step is a valid importance")
 	ok(rejected(post("t-prioritize", {"id": 999}), 404), "t-prioritize of an unknown task is 404")
 
-	st, r = post("t-edit", {"id": 2, "title": "Second renamed", "description": "new text"})
+	edit = {"id": 2, "title": "Second renamed", "description": "new text"}
+	version = call(PORT, "GET", "/api/v2/tasks/2")[1]["data"]["edit_version"]
+	ok(rejected(post("t-edit", edit), 400), "t-edit without a version is 400")
+	st, r = post("t-edit", dict(edit, version=version))
 	ok(good((st, r)), f"t-edit ok: {st} {r}")
 	rc, out = cli("t-list")
 	ok("Second renamed" in out, "t-list shows the edited title")
-	ok(rejected(post("t-edit", {"id": 2, "title": "", "description": "x"}), 422), "t-edit with an empty title is 422")
-	ok(rejected(post("t-edit", {"id": 2, "title": "t" * 201, "description": "x"}), 422), "t-edit title over 200 characters is 422")
-	ok(rejected(post("t-edit", {"id": 2, "title": "ok", "description": "x", "importance": "urgent"}), 422), "t-edit with invalid importance is 422")
-	ok(rejected(post("t-edit", {"id": 2, "title": "ok", "description": "x", "version": "stale"}), 409, 422), "t-edit with a stale version is rejected")
+	current = call(PORT, "GET", "/api/v2/tasks/2")[1]["data"]["edit_version"]
+	ok(current != version, "t-edit changes the edit version")
+	ok(rejected(post("t-edit", dict(edit, version=current, title="")), 422), "t-edit with an empty title is 422")
+	ok(rejected(post("t-edit", dict(edit, version=current, title="t" * 201)), 422), "t-edit title over 200 characters is 422")
+	ok(rejected(post("t-edit", dict(edit, version=current, importance="urgent")), 422), "t-edit with invalid importance is 422")
+	ok(rejected(post("t-edit", dict(edit, version=version, title="Stale edit")), 409), "t-edit with the previous version is 409")
+	ok(rejected(post("t-edit", dict(edit, version="stale")), 409, 422), "t-edit with an invalid version is rejected")
 	ok(rejected(post("t-edit", {"id": 999, "title": "ok", "description": "x"}), 404), "t-edit of an unknown task is 404")
 
 	st, r = post("t-close", {"id": 1, "outcome": "done", "result": "finished by api"})

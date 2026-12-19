@@ -148,6 +148,7 @@ COMMANDS = (
 	Command('prompt-hook', "smk.cli.session_commands:cmd_prompt_hook", 'prompt-hook', ('prompt-hook',), hook=True, report_plugins=False),
 	Command('post-hook', "smk.cli.session_commands:cmd_post_hook", 'post-hook', ('post-hook',), hook=True, report_plugins=False),
 	Command('event-hook', "smk.cli.session_commands:cmd_event_hook", 'event-hook', ('session-hook',), hook=True, report_plugins=False),
+	Command('hook-status', "smk.install.master_hooks:cmd_hook_status", 'hook-status [--host HOST] [--host-report FILE] [--json]', ('hook-status',), report_plugins=False),
 	Command('command-audit', "smk.cli.session_commands:cmd_command_audit", 'command-audit [--json]', ('command-audit',), report_plugins=False),
 	Command('session-hook', "smk.cli.session_commands:cmd_session_hook", 'session-hook', ('session-hook',), hook=True, report_plugins=False),
 	Command('file-locks', "smk.cli.session_commands:cmd_file_locks", 'file-locks', ('lock-files',)),

@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dash_lib as D  # noqa: E402
@@ -230,8 +231,10 @@ def _c_tour():
 	node = shutil.which("node")
 	if not node:
 		return "SKIP", "node not installed"
-	base = D.server()
-	fix = D.fixture()
+	# Keep periodic watchdog writes out of the fixture while comparing the full state tree.
+	with patch.dict(os.environ, SESSION_MASTER_NO_TASK_LOOP="1"):
+		base = D.server()
+		fix = D.fixture()
 	script = os.path.join(itlib.TMP, "dash_tour.mjs")
 	with open(script, "w", encoding="utf-8") as f:
 		f.write(SCRIPT)

@@ -22,11 +22,11 @@ from smk.ledger import history
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
-def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None, skip_recorded=False):
+def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note=None, strict=True, seconds=None, skip_recorded=False, run_id=None):
 	"""Append "tokens" events for TASKS (tokens and seconds split evenly), regenerate the tasks view, fire t_tokens per task. tokens
 	or seconds may be None (not known). strict (t-tokens): refusals raise KitError; not strict (agent-done): a warning line and nothing written.
 	10.8.1: a negative TOKENS is a correction record (needs NOTE; event field "correction"). skip_recorded (agent-done): when any of
-	TASKS already holds a tokens record of the same agent (t-tokens --agent, dated or undated job name), nothing is added again."""
+	TASKS already holds a tokens record of the same run (or a legacy record of the same agent), nothing is added again."""
 	def refuse(text):
 		"""Raise KitError with TEXT in strict mode, otherwise print it as a warning."""
 		if strict:
@@ -48,7 +48,7 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 	if correction and not (note or "").strip():
 		return refuse("a negative token count is a correction: give --note with the reason")
 	if skip_recorded and tokens is not None and agent:
-		dup = format.tasks_with_agent_tokens(tasks, agent, evs)
+		dup = format.tasks_with_agent_tokens(tasks, agent, evs, run_id=run_id)
 		if dup:
 			print("NOTE: %s already hold a tokens record of agent %s (t-tokens/agent-done): %d tokens not added again; correct a wrong "
 			      "record with `master.py t-tokens N -- -TOKENS --note REASON`" % (",".join("T%d" % n for n in dup), agent, tokens))
@@ -69,7 +69,7 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 	new = []
 	for i, n in enumerate(tasks):
 		ev = {"kind": "t", "id": n, "event": "tokens", "date": d}
-		for key, v in (("tokens", share(tokens, i)), ("seconds", share(seconds, i)), ("agent", agent), ("model", model),
+		for key, v in (("tokens", share(tokens, i)), ("seconds", share(seconds, i)), ("agent", agent), ("run_id", run_id), ("model", model),
 		               ("model_id", model_id if model_id and model_id != model else None), ("agent_kind", agent_kind), ("note", note)):
 			if v is not None and v != "":
 				ev[key] = v
@@ -82,7 +82,8 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 			if seconds is not None:
 				ev["total_seconds"] = seconds
 		new.append(ev)
-	append.ledger_append(new)
+	if append.ledger_append(new) is False:
+		return None
 	views.write_view("t")
 	summ = token_sums.task_token_summary(store.ledger_events(False))
 	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
@@ -93,7 +94,7 @@ def task_tokens_add(tasks, tokens, agent=None, model=None, agent_kind=None, note
 		print(f"T{n}: " + ", ".join(got or ["+0 tokens"]) + (f" (1/{k} share)" if k > 1 else "") + f"; total {timing.tokens_note(s)}")
 		host.up("plugin_event")("t_tokens", id=n, title=titles.get(n, ""), tokens=ev.get("tokens"), seconds=ev.get("seconds"), total=s["tokens"],
 		             total_seconds=s["seconds"], agents=len(s["agents"]), split=k, agent=agent, model=model, model_id=model_id or model,
-		             kind=agent_kind, note=note, **chat._qt_paths(places.t_path(), "tasks_path"))
+		             kind=agent_kind, note=note, **({"run_id": run_id} if run_id else {}), **chat._qt_paths(places.t_path(), "tasks_path"))
 	return [ev["id"] for ev in new]
 
 

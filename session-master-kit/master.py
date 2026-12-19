@@ -19,7 +19,7 @@ def _kit_loader():
 
 _KL = _kit_loader()
 _KL.install()
-if __name__ == "__main__" and sys.argv[1:2] == ["t-release"]:
+if __name__ == "__main__" and sys.argv[1:2] in (["t-release"], ["hook-status"]):
 	_KL.CACHE_WRITES = False  # Dry runs and rejected selections leave a cold cache untouched.
 # One set of service modules per master: a master loaded later in the same process must not take over the modules of an earlier one.
 _SERVICE = ("smk.session", "smk.agents", "smk.pluginhost", "smk.hooks", "smk.cli", "smk.base.flat", "smk.base.signals")
@@ -61,7 +61,18 @@ def _token_totals_lines(*args):
 	return metrics.token_totals_lines(metrics.token_totals(*args))
 
 
-signals.register(event=lambda *a, **k: __getattr__("plugin_event")(*a, **k), show=lambda *a, **k: __getattr__("plugin_print")(*a, **k),
+def _dispatch_event(event, **fields):
+	"""Refresh project hooks before claim listeners start background work."""
+	if event == "master_claim":
+		try:
+			from smk.install.master_hooks import refresh
+			refresh(fields)
+		except Exception as exc:
+			print("Master hook refresh or inbox delivery failed: %s" % exc, file=sys.stderr)
+	__getattr__("plugin_event")(event, **fields)
+
+
+signals.register(event=_dispatch_event, show=lambda *a, **k: __getattr__("plugin_print")(*a, **k),
                  lines=lambda *a, **k: __getattr__("plugin_lines")(*a, **k), commands=lambda: __getattr__("BUILTIN_COMMANDS"),
                  hook=lambda name: _run_hook(name), complete=lambda name: _submod("work_sweep").complete(name), totals=_token_totals_lines)	# looked up at call time: a replaced name reaches every caller
 _me = sys.modules.get(__name__)

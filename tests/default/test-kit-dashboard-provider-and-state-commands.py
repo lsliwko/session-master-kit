@@ -395,6 +395,249 @@ class ProviderNotices(unittest.TestCase):
 		self.assertEqual(GUARD._count_lines_capped(STATE / "missing", 5), 0)
 
 
+class CompletionRuns(unittest.TestCase):
+	"""Exercise same-name replacements at deterministic points during completion."""
+
+	def setUp(self):
+		"""Isolate the registries and replace process lookups, plugin dispatch and work cleanup."""
+		from smk.agents import registry, results
+		from smk.session import file_locks, running
+		self.stack = contextlib.ExitStack()
+		self.addCleanup(self.stack.close)
+		enter = self.stack.enter_context
+		tmp = Path(enter(tempfile.TemporaryDirectory(dir=STATE)))
+		self.addCleanup(running.write_procs, running.read_procs())
+		enter(patch.object(registry, "LEDGER", str(tmp / "tokens.jsonl")))
+		enter(patch.object(file_locks, "FILE_LOCKS", str(tmp / "claims.json")))
+		enter(patch.object(file_locks.leases, "lease", return_value=contextlib.nullcontext()))
+		enter(patch.object(results.hints, "build_hint"))
+		enter(patch.object(results._submod("index_use"), "done"))
+		self.ledger = results._submod("ledger")
+		self.emit = enter(patch.object(results.signals, "emit"))
+		self.cleanup = enter(patch.object(results.signals, "complete"))
+		self.job = "repeat-worker"
+		self.status = PROJECT / "docs/agent-status/repeat-worker.md"
+		self.status.parent.mkdir(parents=True, exist_ok=True)
+		self.status.write_text("STATUS: DONE\n")
+		self.old = dict(kind="agent", agent=self.job, agent_id="worker-id", run_id="first", external=True, added="2026-01-01 12:00:00",
+		                owner="owner", status="docs/agent-status/repeat-worker.md", project_id="home")
+		self.new = dict(self.old, run_id="second")
+		running.write_procs([self.old])
+
+	def test_claims_after_commit(self):
+		"""Register and claim under both aliases after commit, before the first claim lease."""
+		from smk.agents import results
+		from smk.session import file_locks
+		claims = {"a": dict(owner=self.job), "b": dict(owner="worker-id")}
+
+		def replace(*args, **kwargs):
+			"""Simulate takeover immediately before the lease is granted."""
+			if not file_locks.read_file_locks(False):
+				M.write_procs([self.new])
+				file_locks.write_file_locks(claims)
+			return contextlib.nullcontext()
+
+		with patch.object(file_locks.leases, "lease", side_effect=replace):
+			results.agent_done(self.job, tokens=11, run_id="first", stats=False)
+		self.assertEqual(M.read_procs(), [self.new])
+		self.assertEqual(file_locks.read_file_locks(False), claims)
+		self.emit.assert_not_called()
+		self.cleanup.assert_not_called()
+
+	def test_retry_claims_after_takeover(self):
+		"""A status sweep must recheck a done snapshot before retrying claim release."""
+		from smk.agents import unregistered
+		from smk.session import file_locks
+		M.write_procs([dict(self.old, done=True)])
+		claims = {"a": dict(owner=self.job)}
+
+		def replace(*args, **kwargs):
+			"""Replace the run before the sweep reads the file claims."""
+			M.write_procs([self.new])
+			return claims.copy()
+
+		file_locks.write_file_locks(claims)
+		with patch.object(file_locks, "read_file_locks", side_effect=replace):
+			unregistered.sync_status_done()
+		self.assertEqual(file_locks.read_file_locks(False), claims)
+
+	def test_notification_after_takeover(self):
+		"""A replacement between unlocking and notification must not receive the old completion."""
+		from smk.agents import results
+		results.finish_agent(self.job, "agent-done", lambda: M.write_procs([self.new]), expected=self.old)
+		self.emit.assert_not_called()
+
+	def test_report_after_takeover(self):
+		"""Reusing the report path must not transfer a pending report to the next run."""
+		from smk.agents import unregistered
+		with patch.object(unregistered.master_lock, "read_lock", side_effect=lambda: (M.write_procs([self.new]), {"name": "master"})[1]), \
+		     patch.object(unregistered.processes, "owner_state", return_value="alive"), patch.object(unregistered.inbox, "post") as post:
+			unregistered.forward_done_reports()
+		self.assertEqual(M.read_procs(), [self.new])
+		post.assert_not_called()
+
+	def test_task_charges(self):
+		"""Charge both distinct runs once, retaining the same task and agent name."""
+		from smk.agents import results
+		from smk.ledger import field_cmds as fields
+		events = [dict(kind="t", event="add", id=5)]
+		with patch.object(fields.places, "ledger_mode", return_value=True), patch.object(fields, "host", up=Mock(return_value=Mock(return_value=None))), \
+		     patch.object(fields.store, "ledger_events", return_value=events), patch.object(fields.append, "ledger_append", side_effect=events.extend), \
+		     patch.object(fields.views, "write_view"), patch.object(fields, "resolve_model_id", return_value=None), \
+		     patch.object(self.ledger, "task_tokens_add", fields.task_tokens_add):
+			for row, count in ((self.old, 11), (self.new, 19)):
+				M.write_procs([row])
+				for _ in range(2):
+					results.agent_done(self.job, task="5", tokens=count, seconds=3, run_id=row["run_id"], stats=False)
+		self.assertEqual([(e.get("run_id"), e["tokens"], e["seconds"]) for e in events[1:]], [("first", 11, 3), ("second", 19, 3)])
+		self.assertEqual([call.kwargs.get("run_id") for call in self.emit.call_args_list], ["first", "second"])
+
+	def test_late_verdict(self):
+		"""Late tokens for an older run must not update a newer row with the same job."""
+		from smk.agents import registry
+		row = dict(agent=self.job, time="2026-01-01 12:00:00", run_id="first", result="partial")
+		registry.token_ledger_append(self.job, row, run_id="first")
+		registry.token_ledger_append(self.job, dict(row, run_id="second", tokens=19), run_id="second")
+		registry.token_ledger_append(self.job, dict(row, tokens=11, result="good"), run_id="first")
+		rows = registry.agent_runs([json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()])
+		self.assertEqual([(r.get("tokens"), r["result"]) for r in rows], [(11, "good"), (19, "partial")])
+
+	def test_missing_tokens_ignore_name_stats(self):
+		"""A run without a receipt must not use a different attempt's name-only stats."""
+		from smk.agents import results
+		with patch.object(results, "run_stats", return_value="99 wrong"), patch.object(results._submod("ledger"), "task_tokens_add") as add:
+			results.agent_done(self.job, task="5", run_id="first")
+		self.assertIsNone(add.call_args.args[1])
+		self.assertIsNone(self.emit.call_args.kwargs["tokens"])
+
+	def test_late_link_ignores_name_stats(self):
+		"""A matching receipt takes precedence over a different attempt's name-only stats."""
+		from smk.agents import registry, results
+		registry.token_ledger_append(self.job, dict(agent=self.job, run_id="first", tokens=11), run_id="first")
+		with patch.object(results, "run_stats", return_value="99 wrong"), patch.object(results._submod("ledger"), "task_tokens_add") as add:
+			results.agent_done(self.job, task="5", run_id="first")
+		self.assertEqual(add.call_args.args[1], 11)
+		self.assertEqual(self.emit.call_args.kwargs["tokens"], 11)
+
+	def test_distinct_dashboard_runs(self):
+		"""Never match a transcript to a different run or borrow that run's tasks."""
+		from smk.dashboard import metrics_runs as metrics
+		M.write_procs([dict(self.new, tasks=[5])])
+		old = dict(agent=self.job, run_id="first", time="2026-01-01 12:00:00", tokens=11, model="m1")
+		stats = dict(agent=self.job, run_id="second", start="2026-01-01 12:00:00", kind="agent", fresh=19, model="m1")
+		links = metrics._run_links([stats], [old])
+		labels, matched = metrics._match_token_runs([stats], [old], links)
+		self.assertEqual((links[id(old)]["tasks"], labels[id(stats)]["tasks"], matched), ([], [5], {}))
+
+	def test_dashboard_task_charges(self):
+		"""A task charge for one run must not supply the missing task of a different run."""
+		from smk.dashboard import metrics_runs as metrics
+		ev = dict(kind="t", event="tokens", agent=self.job, run_id="first", id=5, tokens=11)
+		row = dict(agent=self.job, run_id="second", time="2026-01-01 12:00:00", tokens=19)
+		out = metrics._task_events_with_run_tokens([ev], [row], {}, [], {}, {id(row): row})
+		self.assertEqual(out, [ev])
+
+	def test_ordinary_handoff(self):
+		"""Keep claims and the open job on ordinary handoff, releasing them on successor completion."""
+		from smk.agents import registry, results
+		from smk.session import file_locks
+		M.write_procs([dict(self.old, external=False)])
+		self.status.write_text("STATUS: HANDOFF\n")
+		claims = {"a": dict(owner=self.job), "b": dict(owner="worker-id")}
+		file_locks.write_file_locks(claims)
+		results.agent_done(self.job, tokens=11, stats=False)
+		self.assertFalse(M.read_procs()[0].get("done"))
+		self.assertEqual(file_locks.read_file_locks(False), claims)
+		self.emit.assert_not_called()
+		self.cleanup.assert_not_called()
+		M.write_procs([dict(self.new, external=False)])
+		self.status.write_text("STATUS: DONE\n")
+		results.agent_done(self.job, tokens=19, stats=False)
+		self.assertEqual(file_locks.read_file_locks(False), {})
+		self.assertTrue(M.read_procs()[0]["done"])
+		self.assertEqual([json.loads(line)["tokens"] for line in Path(registry.LEDGER).read_text().splitlines()], [11, 19])
+		self.cleanup.assert_called_once_with(self.job)
+
+
+	def test_ordinary_completion_replaced(self):
+		"""A normal name-based close must not adopt a replacement after looking up the job."""
+		from smk.agents import registry, results
+		from smk.base.errors import KitError
+		M.write_procs([dict(self.old, external=False)])
+		resolve = results._done_tokens
+
+		def replace(a):
+			"""Swap registrations between resolution and commit."""
+			resolve(a)
+			M.write_procs([self.new])
+
+		with patch.object(results, "_done_tokens", side_effect=replace), self.assertRaises(KitError):
+			results.agent_done(self.job, tokens=11, stats=False)
+		self.assertEqual(M.read_procs(), [self.new])
+		self.assertFalse(Path(registry.LEDGER).exists())
+		self.emit.assert_not_called()
+
+	def test_wait_same_second(self):
+		"""A replacement with the same registration timestamp must keep its own announcement."""
+		from smk.agents import overview
+		old = dict(self.old, done_by="status file", what="old", ended=overview.timefmt.format_local())
+		with patch.object(overview.unregistered, "sync_status_done"), patch.object(overview.signal, "signal"), \
+		     patch.object(overview.running, "read_procs", side_effect=[[old], [self.new], []]), patch.object(overview.running, "write_procs"):
+			overview.proc_wait([])
+		self.assertNotIn("announced", self.new)
+		self.emit.assert_not_called()
+
+	def test_inbox_checks_claim_at_append(self):
+		"""Take over the report path before the inbox append acquires the registry lock."""
+		from smk.agents import unregistered
+		from smk.session import inbox
+		with patch.object(unregistered.master_lock, "read_lock", return_value={"name": "master"}), \
+		     patch.object(unregistered.processes, "owner_state", return_value="alive"), \
+		     patch.object(inbox.processes, "session_pid", side_effect=lambda: M.write_procs([self.new])), \
+		     patch.object(inbox.master_lock, "INBOX", str(STATE / "test-inbox.jsonl")):
+			self.assertEqual(unregistered.forward_done_reports(), 0)
+			self.assertFalse(Path(inbox.master_lock.INBOX).exists())
+		self.assertEqual(M.read_procs(), [self.new])
+
+	def test_legacy_token_names(self):
+		"""Preserve manual token deduplication and ignore corrections for a dated alias."""
+		from smk.ledger import format
+		event = dict(kind="t", id=5, event="tokens", agent=self.job, tokens=11)
+		events = [event, dict(event, correction=True, id=6)]
+		self.assertEqual(format.tasks_with_agent_tokens([5, 6], self.job + "-20260101", events, run_id="first"), [5])
+
+
+	def test_task_retry_during_append(self):
+		"""Simulate a second writer finishing a charge after lookup and before append."""
+		from smk.ledger import field_cmds as fields
+		path = STATE / "run-charges.jsonl"
+		task = dict(kind="t", event="add", id=5, title="work")
+		path.write_text(json.dumps(task) + "\n")
+		append = fields.append.ledger_append
+
+		def concurrent(events, **kwargs):
+			"""Commit the competing charge before this writer enters the ledger lock."""
+			append([dict(e) for e in events])
+			return append(events, **kwargs)
+
+		with patch.object(fields.places, "ledger_mode", return_value=True), patch.object(fields.places, "ledger_path", return_value=str(path)), \
+		     patch.object(fields.store, "master_only_write"), patch.object(fields.views, "write_view"), \
+		     patch.object(fields, "host", up=Mock(return_value=Mock(return_value=None))), patch.object(fields.append, "ledger_append", concurrent):
+			fields.task_tokens_add([5], 11, agent=self.job, model="m1", seconds=3, skip_recorded=True, run_id="first")
+			fields.task_tokens_add([5], None, agent=self.job, model="m1", seconds=4, skip_recorded=True, run_id="second")
+			fields.task_tokens_add([5], 19, agent=self.job, model="m1", seconds=4, skip_recorded=True, run_id="second")
+		charges = [json.loads(line) for line in path.read_text().splitlines()[1:]]
+		self.assertEqual([(e.get("tokens"), e.get("seconds")) for e in charges], [(11, 3), (None, 4), (19, None)])
+
+	def test_retry_keeps_original_tasks(self):
+		"""Retrying a run after its task list changes cannot charge the same tokens to another task."""
+		from smk.agents import results
+		with patch.object(self.ledger, "task_tokens_add") as add:
+			results.agent_done(self.job, task="5", tokens=11, run_id="first", stats=False)
+			results.agent_done(self.job, task="6", tokens=11, run_id="first", stats=False)
+		self.assertEqual([call.args[0] for call in add.call_args_list], [[5], [5]])
+
+
 class StateCommands(unittest.TestCase):
 	"""Exercise the queue, watcher and installation decisions with simulated process state."""
 
@@ -563,6 +806,231 @@ class StateCommands(unittest.TestCase):
 				agent_commands.cmd_agent_done("agent-done", ["job", "--run-id", "late"])
 			self.assertEqual(next(e for e in registry.running.read_procs() if e.get("agent") == "job"), row)
 
+	def test_external_reservation_with_stale_report(self):
+		"""Reserve before spawning and preserve the new result across an attachment and recovery."""
+		from smk.agents import external, registry, status_files
+		report = "docs/agent-status/reserved.md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_bytes(b"Old report.\r\nSTATUS: DONE\r\n")
+		args = ("owner", "reserved", "worker", report)
+		with patch.object(registry.processes, "proc_start_time", return_value="parent"), \
+		     patch.object(CLI.PC, "process_row", return_value=dict(pid=88, start="birth")), \
+		     patch.object(CLI.PC, "pid_alive", return_value=True):
+			registry.agent_add(*args, me=50, run_id="reservation")
+			reserved = M.read_procs()[-1]
+			with patch.object(registry.processes, "owner_state", return_value="alive"):
+				self.assertEqual(registry.agent_state(reserved), "UNKNOWN")
+			self.assertIsNone(status_files.status_final(report, decorated=True))
+			reopened = status.read_bytes()
+			with patch.object(registry.running, "write_procs", side_effect=OSError), self.assertRaises(OSError):
+				registry.agent_add(*args, me=50, run_id="reservation", worker_pid=88, worker_start="birth")
+			with status.open("ab") as out:
+				out.write(b"STATUS: DONE\r\n")
+			self.assertEqual(len(external.recover(False)[0]), 1)
+			self.assertEqual(status.read_bytes(), reopened + b"STATUS: DONE\r\n")
+			self.assertEqual(registry.agent_state(M.read_procs()[-1]), "FINISHING")
+
+	def test_agent_hook_keeps_completed_report(self):
+		"""A registration hook runs after dispatch and may see the current worker's report."""
+		from smk.agents import registry
+		report = "docs/agent-status/hooked.md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		finished = b"Current worker.\r\nSTATUS: DONE\r\n"
+		status.write_bytes(finished)
+		registry.agent_add("owner", "hooked", "work", report, me=50, by="agent-hook", quiet=True)
+		self.assertEqual(status.read_bytes(), finished)
+		self.assertEqual(registry.agent_state(M.read_procs()[-1]), "DONE")
+
+	def test_late_agent_hook_keeps_reserved_completion(self):
+		"""Attach the dispatched agent ID without reopening its current final report."""
+		from smk.agents import registry, results
+		from smk.hooks import agent
+		for closed, dated in ((False, False), (True, False), (False, True), (True, True)):
+			with self.subTest(closed=closed, dated=dated):
+				job = "late-hook-" + str(closed).lower() + "-" + str(dated).lower()
+				report = "docs/agent-status/" + job + ("-20260101" if dated else "") + ".md"
+				status = PROJECT / report
+				status.parent.mkdir(parents=True, exist_ok=True)
+				status.write_bytes(b"Previous report.\r\nSTATUS: DONE\r\n")
+				reserved = registry.agent_add("owner", job, "brief", report, me=50, quiet=True, brief_path=str(STATE / "brief.md"))
+				with status.open("ab") as out:
+					out.write(b"Current worker.\r\nSTATUS: DONE\r\n")
+				finished = status.read_bytes()
+				if closed:
+					results.finish_agent(job, "status file")
+				before = next(e for e in M.read_procs() if e.get("agent") == job)
+				self.assertEqual(bool(before.get("done")), closed)
+				event = dict(tool_name="Agent", hook_event_name="PostToolUse",
+				             tool_input=dict(description="dispatch", prompt="Status file: " + report),
+				             tool_response=dict(agent_id="child-" + job))
+				for _ in range(2):
+					with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+					     patch.object(agent.processes, "session_pid", return_value=50), \
+					     patch.object(agent.master_lock, "session_owner_name", return_value="owner"):
+						agent.agent_hook()
+					row = next(e for e in M.read_procs() if e.get("agent") == job)
+					self.assertEqual(row["run_id"], reserved["run_id"])
+					self.assertEqual(row["agent_id"], "child-" + job)
+					self.assertEqual(row.get("done"), before.get("done"))
+					self.assertEqual(row.get("finished"), before.get("finished"))
+					self.assertEqual(status.read_bytes(), finished)
+					matches = [e for e in M.read_procs() if e.get("status") == report]
+					self.assertEqual(matches, [row])
+
+	def test_external_completion_replaced_before_accounting(self):
+		"""A replaced reservation cannot write tokens or link a previous token row."""
+		from smk.agents import registry, results
+		from smk.base.errors import KitError
+		for tokens in ("42", None):
+			with self.subTest(tokens=tokens):
+				job = "completion-race-" + str(tokens)
+				report = "docs/agent-status/" + job + ".md"
+				status = PROJECT / report
+				status.parent.mkdir(parents=True, exist_ok=True)
+				status.write_text("STATUS: RUNNING\n")
+				old = registry.agent_add("owner", job, "worker", report, me=50, run_id=job + "-old", tasks=[5], quiet=True)
+				if tokens is None:
+					row = dict(agent=job, run_id=old["run_id"], project_id=old["project_id"], tokens=31)
+					registry.token_ledger_append(job, row)
+					old["finished_tokens"] = True
+					M.write_procs([old])
+				status.write_text("STATUS: DONE\n")
+				ledger = Path(registry.LEDGER)
+				before = ledger.read_bytes() if ledger.exists() else b""
+				resolve = results._done_tokens
+				replacement = dict(old, run_id=job + "-new")
+
+				def replace(a):
+					"""Replace the row between the initial read and completion accounting."""
+					M.write_procs([replacement])
+					resolve(a)
+
+				with patch.object(results, "_done_tokens", side_effect=replace), \
+				     patch.object(results, "_done_finish") as cleanup, self.assertRaises(KitError):
+					results.agent_done(job, tokens=tokens, run_id=old["run_id"], stats=False)
+				self.assertEqual(M.read_procs(), [replacement])
+				self.assertEqual(ledger.read_bytes() if ledger.exists() else b"", before)
+				cleanup.assert_not_called()
+
+	def test_external_handoff_accounts_current_run(self):
+		"""Run-bound handoff records the tokens and keeps the reservation open."""
+		from smk.agents import registry, results
+		job = "external-handoff"
+		report = "docs/agent-status/" + job + ".md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_text("STATUS: RUNNING\n")
+		row = registry.agent_add("owner", job, "worker", report, me=50, run_id="handoff-attempt", quiet=True)
+		status.write_text("STATUS: HANDOFF\n")
+		with patch.object(results, "_done_finish"):
+			results.agent_done(job, tokens="11", run_id=row["run_id"], stats=False)
+		self.assertFalse(next(e for e in M.read_procs() if e.get("agent") == job).get("done"))
+		self.assertEqual(registry.agent_state(row), "HANDOFF")
+
+	def test_external_handoff_rejects_replaced_run(self):
+		"""A replaced handoff cannot record tokens or clean up its successor."""
+		from smk.agents import registry, results
+		from smk.base.errors import KitError
+		job = "handoff-race"
+		report = "docs/agent-status/" + job + ".md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_text("STATUS: RUNNING\n")
+		old = registry.agent_add("owner", job, "worker", report, me=50, run_id="handoff-old", quiet=True)
+		status.write_text("STATUS: HANDOFF\n")
+		ledger = Path(registry.LEDGER)
+		before = ledger.read_bytes() if ledger.exists() else b""
+		resolve = results._done_tokens
+		replacement = dict(old, run_id="handoff-new")
+
+		def replace(a):
+			"""Simulate successor registration after the old handoff was read."""
+			resolve(a)
+			M.write_procs([replacement])
+
+		with patch.object(results, "_done_tokens", side_effect=replace), \
+		     patch.object(results, "_done_finish") as cleanup, self.assertRaises(KitError):
+			results.agent_done(job, tokens="11", run_id=old["run_id"], stats=False)
+		self.assertEqual(M.read_procs(), [replacement])
+		self.assertEqual(ledger.read_bytes() if ledger.exists() else b"", before)
+		cleanup.assert_not_called()
+
+	def test_external_completion_recovers_interrupted_registry_write(self):
+		"""A retry after token accounting and a failed registry write counts the run once."""
+		from smk.agents import registry, results
+		job = "account-retry"
+		report = "docs/agent-status/" + job + ".md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_text("STATUS: RUNNING\n")
+		row = registry.agent_add("owner", job, "worker", report, me=50, run_id="retry-run", quiet=True)
+		status.write_text("STATUS: DONE\n")
+		with patch.object(results, "_done_finish"), patch.object(results.running, "write_procs", side_effect=OSError), self.assertRaises(OSError):
+			results.agent_done(job, tokens="17", run_id=row["run_id"], stats=False)
+		with patch.object(results, "_done_finish"):
+			results.agent_done(job, tokens="17", run_id=row["run_id"], stats=False)
+			results.agent_done(job, tokens="17", run_id=row["run_id"], stats=False)
+		rows = [json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()]
+		rows = [r for r in rows if r.get("agent") == job]
+		self.assertEqual([(r.get("run_id"), r.get("tokens")) for r in rows], [("retry-run", 17)])
+		self.assertTrue(next(e for e in M.read_procs() if e.get("agent") == job)["done"])
+
+	def test_external_completion_links_only_matching_run(self):
+		"""A late task link must not borrow the previous run's tokens."""
+		from smk.agents import registry, results
+		job = "account-link"
+		report = "docs/agent-status/" + job + ".md"
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_text("STATUS: RUNNING\n")
+		row = registry.agent_add("owner", job, "worker", report, me=50, run_id="link-current", quiet=True)
+		for run, fields in (("link-previous", dict(tokens=99)), ("link-current", dict(result="good"))):
+			registry.token_ledger_append(job, dict(fields, agent=job, run_id=run, project_id=row["project_id"]), dedupe=False)
+		status.write_text("STATUS: DONE\n")
+		with patch.object(results, "_done_finish"), patch.object(M._submod("ledger"), "task_tokens_add"):
+			results.agent_done(job, task="5", run_id=row["run_id"], stats=False)
+		rows = [json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()]
+		previous, current = [r for r in rows if r.get("agent") == job]
+		self.assertNotIn("tasks", previous)
+		self.assertEqual(current["tasks"], [5])
+		self.assertNotIn("tokens", current)
+
+	def test_worker_attachment(self):
+		"""Bind only the reserved report and a distinct, verified child of this run."""
+		from smk.agents import registry
+		from smk.cli import agent_commands
+		from smk.base.errors import KitError
+		report = "docs/agent-status/attach.md"
+		args = ["--from", "lead", "attach", "check", "--status", report, "--no-work-dir", "--run-id", "attempt"]
+		row = dict(pid=74, start="birth")
+		with patch.object(registry.processes, "session_pid", return_value=74), patch.object(agent_commands.overview, "load_warnings"), \
+		     patch.object(CLI.PC, "process_row", return_value=row), patch.object(CLI.PC, "pid_alive", return_value=True) as live:
+			agent_commands.cmd_agent_add("agent-add", args)
+			before = M.read_procs()
+			self.assertEqual(registry.agent_state(before[-1]), "UNKNOWN")
+			for fields in (["--worker-pid", "74", "--worker-start", "birth"], ["--worker-pid", "75"], ["--worker-start", "birth"]):
+				with self.assertRaises(KitError):
+					agent_commands.cmd_agent_add("agent-add", args + fields)
+				self.assertEqual(M.read_procs(), before)
+			row["pid"] = 75
+			args[5] = str(PROJECT / report)
+			agent_commands.cmd_agent_add("agent-add", args + ["--worker-pid", "75", "--worker-start", "birth"])
+			entry = M.read_procs()[-1]
+			self.assertEqual((entry["status"], entry["worker_pid"], registry.agent_state(entry)), (report, 75, "RUNNING"))
+			with self.assertRaises(KitError):
+				registry.agent_add("lead", "attach", "relink", "docs/agent-status/another.md", me=74, tasks=[1])
+			self.assertEqual(M.read_procs()[-1], entry)
+			with patch.object(registry.processes, "proc_row", return_value=row):
+				live.return_value = False
+				self.assertEqual(registry.agent_state(entry), "STOPPED")
+				live.return_value = None
+				self.assertEqual(registry.agent_state(entry), "UNKNOWN")
+				with self.assertRaises(KitError):
+					registry.agent_add("lead", "attach", "restart", report, me=74, tasks=[1], fresh=True)
+				self.assertEqual(M.read_procs()[-1], entry)
+
 	def test_external_recovery(self):
 		"""A crash before replacement leaves recoverable evidence, without free text or automatic closure."""
 		from smk.agents import external, registry
@@ -571,7 +1039,8 @@ class StateCommands(unittest.TestCase):
 		     patch.object(CLI.PC, "process_row", return_value=row), patch.object(CLI.PC, "pid_alive", return_value=True):
 			with patch.object(registry.running, "write_procs", side_effect=OSError), self.assertRaises(OSError):
 				registry.agent_add("owner", "recover", "private prompt", "docs/agent-status/recover.md", me=50, tasks=[5],
-				                   run_id="run", worker_pid=88, worker_start="start", model="observed", devices=["lab"])
+				                   run_id="run", worker_pid=88, worker_start="start", model="observed", devices=["lab"], status_root=STATE,
+				                   work_dir=str(STATE / "work"), job_kind="review", brief_path=str(STATE / "brief.md"))
 			receipt, = (STATE / "external-launches").glob("*.json")
 			self.assertNotIn("private prompt", receipt.read_text())
 			self.assertEqual(len(external.recover(True)[0]), 1)
@@ -581,6 +1050,10 @@ class StateCommands(unittest.TestCase):
 			entry, = [r for r in registry.running.read_procs() if r.get("agent") == "recover"]
 			self.assertEqual((entry["run_id"], entry["observed_model"], entry["tasks"]), ("run", "observed", [5]))
 			self.assertEqual(entry["manual_devices"], ["lab"])
+			self.assertEqual(entry["status_root"], str(STATE))
+			self.assertEqual(entry["status"], str(STATE / "docs/agent-status/recover.md"))
+			self.assertEqual((entry.get("work_dir"), entry.get("job_kind"), entry.get("brief_path")),
+			                 (str(STATE / "work"), "review", str(STATE / "brief.md")))
 			row["start"] = "reused"
 			self.assertEqual(registry.agent_state(entry), "STOPPED")
 			self.assertNotIn("done", entry)

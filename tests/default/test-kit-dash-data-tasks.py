@@ -60,7 +60,7 @@ def test_tokens_per_task():
 	s = F.snapshot()
 	t = _open(s)
 	done = {d["id"]: d for d in s["recent_done_tasks"]}
-	assert (t[2]["tokens_total"], t[2]["tokens_source"], t[2]["tokens_models"]) == (20000, "ledger", {"claude-opus-5-5": 20000})
+	assert (t[2]["tokens_total"], t[2]["tokens_source"], t[2]["tokens_models"]) == (20000, "run", {"claude-opus-5-5": 20000})
 	assert (t[7]["tokens_total"], t[7]["tokens_models"]) == (5000, {"claude-haiku-5-5": 2000, "claude-sonnet-5-5": 3000})
 	assert (done[5]["tokens_total"], done[5]["tokens_models"]) == (10000, {"claude-sonnet-5-5": 10000})
 	for i in (1, 3, 4):

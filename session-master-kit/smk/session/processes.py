@@ -125,6 +125,8 @@ def owner_state(lock):
 	if not lock:
 		return "none"
 	pid = lock.get("pid")
+	if lock.get("role") == "agent-worker":
+		return identity_state(pid, lock.get("lstart"))
 	if type(pid) is not int or pid <= 0:
 		return "unknown"
 	try:

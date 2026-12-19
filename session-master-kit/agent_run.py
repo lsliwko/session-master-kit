@@ -285,18 +285,21 @@ def _run(opts, queued=()):
 			if not brief.startswith(header):
 				brief = header + brief
 	text = brief.decode("utf-8-sig", errors="replace")
-	named = status_files.status_res()[0].search(text)
+	named = status_files.status_res()[0].findall(text.replace(os.sep, "/")) if not previous else []
 	status = status_files.clean_status_path(entry.get("status"))
 	status_root = root if root != Path(target) else None
+	status = status_files.copy_status_path(opts.job, status_root, status) or status
 	if opts.status:
-		status = status_files.copy_status_path(opts.job, status_root, status) or status
 		requested = status_files.copy_status_path(opts.job, status_root, opts.status) or str(opts.status.absolute())
 		if status and Path(M.status_abspath(status)).resolve() != Path(requested).resolve():
 			raise ValueError("status file conflicts with registered job")
 		status = requested
-	from_brief = named and not previous and not status
-	if from_brief:
-		status = named[1]
+	from_brief = named and not status
+	for path in named:
+		declared = status_files.copy_status_path(opts.job, status_root, path) or path
+		if status and Path(M.status_abspath(status)).resolve() != Path(M.status_abspath(declared)).resolve():
+			raise ValueError("brief status file conflicts with registered job or --status")
+		status = status or declared
 	if not status and (provider.AGENT_REQUIRES_STATUS or status_root):
 		status = os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), opts.job + ".md")
 	copied = status_files.copy_status_path(opts.job, status_root, status)
@@ -305,6 +308,8 @@ def _run(opts, queued=()):
 		status_dir = Path(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status")).resolve()
 		if Path(M.status_abspath(status)).resolve().parent != status_dir:
 			raise ValueError("brief status file is outside the configured status directory")
+	if status and not copied and not entry.get("status"):
+		status = status_files.validate_status(status, opts.job)
 	launch.check_copy(text, target, root, work, index, status, opts.job)
 	prompt = provider.agent_prompt(work)
 	report = work / "report.md"
@@ -370,8 +375,8 @@ def _run(opts, queued=()):
 	pid = M.session_pid()
 	owner = entry.get("owner") or (M.session_owner_name(pid) if pid else "master")
 	if not entry:
-		M.agent_add(owner, opts.job, f"foreground agent {opts.job}", status, tasks=tasks,
-		            quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text, status_root=status_root or M.REPO)
+		entry = M.agent_add(owner, opts.job, f"foreground agent {opts.job}", status, tasks=tasks,
+		                    quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text, status_root=status_root or M.REPO)
 	details = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox,
 	               startup=provider.AGENT_STARTUP, follow_up=follow_up)
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
@@ -402,11 +407,16 @@ def _run(opts, queued=()):
 
 	def record(**fields):
 		"""Bind each worker and every observation to the current invocation."""
-		if fields.get("worker_pid"):
-			fields["worker_lstart"] = M.proc_start_time(fields["worker_pid"])
-		entry = _record(opts.job, fields, expected_run=run)
-		if fields.get("worker_pid"):
+		pid = fields.get("worker_pid")
+		if pid:
 			opts.beats.close()
+			try:
+				fields["worker_lstart"] = identity.process_identity(pid, "worker", M.PROJECT)["lstart"]
+			except OSError:
+				# A short-lived child may already have exited. Retain its PID for group recovery.
+				fields["worker_lstart"] = None
+		entry = _record(opts.job, fields, expected_run=run)
+		if pid and identity.identity_state(pid, entry["worker_lstart"]) == "alive":
 			opts.beats.enter_context(observations.pulse(M.STATE, opts.job, run, "beat", worker_pid=entry["worker_pid"]))
 			signals.emit("worker_started", agent=opts.job, tasks=tasks, run_id=run)
 

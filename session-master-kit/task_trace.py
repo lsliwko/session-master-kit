@@ -199,28 +199,60 @@ def trace(n, events=None, procs=None):
 			                                         for e in events[events.index(ans) + 1:])})
 		else:
 			out["questions"].append({"id": q, "answered": "", "answer": "", "handled_by": "", "handled_at": ""})
-	tokens = {}
+	tokens = {}	# (agent, run id or None) -> counts; events with a run id stay apart per run, those without one are never assigned to a run
 	for e in mine:
 		if e.get("event") == "tokens" and e.get("agent"):
-			t = tokens.setdefault(e["agent"], {"tokens": 0, "model": ""})
-			t["tokens"] += int(e.get("tokens") or 0)
+			t = tokens.setdefault((e["agent"], e.get("run_id") or None), {"tokens": None, "model": ""})	# None = no count recorded (not 0)
+			if e.get("tokens") is not None:
+				t["tokens"] = (t["tokens"] or 0) + int(e["tokens"])
 			t["model"] = e.get("model") or t["model"]
+
+	matched, seen_runs = [], set()	# registry entries of this task; one entry per (agent, run id)
 	for e in (procs if procs is not None else _all_procs()):
-		if n in [int(x) for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()] or e.get("agent") in names:
-			if e.get("agent") in [a["agent"] for a in out["agents"]]:
-				continue
-			path, last = _status_last_line(e.get("agent", ""), e.get("status"))
-			tk = tokens.get(e.get("agent"), {})
-			out["agents"].append({"agent": e.get("agent", ""), "model": tk.get("model", ""), "started": e.get("added", ""), "ended": e.get("ended", ""),
-			                      "tokens": tk.get("tokens"), "status_file": path, "last_line": last, "done_by": e.get("done_by", "")})
-			rows.append({"time": e.get("added", ""), "kind": "agent start", "text": e.get("agent", "")})
-			if e.get("ended"):
-				rows.append({"time": e["ended"], "kind": "agent end", "text": "%s %s" % (e.get("agent", ""), last)})
-	for a in names:	# agents known only from tokens events
-		if a not in [x["agent"] for x in out["agents"]]:
-			t = tokens.get(a, {})
-			out["agents"].append({"agent": a, "model": t.get("model", ""), "started": "", "ended": "", "tokens": t.get("tokens"), "status_file": "",
-			                      "last_line": "", "done_by": ""})
+		linked = [int(x) for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()]
+		ident = (e.get("agent"), e.get("run_id") or None)
+		# an entry explicitly linked only to other tasks joins this one only through token events of its own run id
+		if n in linked or (e.get("agent") in names and (not linked or (ident[1] and ident in tokens))):
+			if ident not in seen_runs:
+				seen_runs.add(ident)
+				matched.append(e)
+	runs_of = {}
+	for e in matched:
+		runs_of[e.get("agent")] = runs_of.get(e.get("agent"), 0) + 1
+
+	def run_tokens(agent, run):
+		"""Return (bucket key, counts) of the token events of this agent run: its own run id; the events without a run id only when this
+		is the agent's single run on the task (with several runs they cannot be told apart and stay a separate row); no counts for a
+		run that other runs' events cannot be assigned to."""
+		mine_keys = [k for k in tokens if k[0] == agent]
+		sole = runs_of.get(agent, 0) == 1
+		if run and (agent, run) in tokens:
+			return (agent, run), tokens[(agent, run)]
+		if run and any(k[1] for k in mine_keys):
+			return None, {}
+		if (agent, None) in tokens and sole:
+			return (agent, None), tokens[(agent, None)]
+		if not run and sole and len(mine_keys) == 1:
+			return mine_keys[0], tokens[mine_keys[0]]
+		return None, {}
+	used = set()
+	for e in matched:
+		path, last = _status_last_line(e.get("agent", ""), e.get("status"))
+		key, tk = run_tokens(e.get("agent"), e.get("run_id") or None)
+		if key:
+			used.add(key)
+		out["agents"].append({"agent": e.get("agent", ""), "model": tk.get("model", ""), "started": e.get("added", ""), "ended": e.get("ended", ""),
+		                      "tokens": tk.get("tokens"), "status_file": path, "last_line": last, "done_by": e.get("done_by", ""),
+		                      "run_id": e.get("run_id") or ""})
+		if e.get("done") and tk.get("tokens") is None:
+			out["missing"].append("no token count recorded for agent %s" % e.get("agent", ""))
+		rows.append({"time": e.get("added", ""), "kind": "agent start", "text": e.get("agent", "")})
+		if e.get("ended"):
+			rows.append({"time": e["ended"], "kind": "agent end", "text": "%s %s" % (e.get("agent", ""), last)})
+	for key, t in tokens.items():	# runs known only from tokens events
+		if key not in used:
+			out["agents"].append({"agent": key[0], "model": t.get("model", ""), "started": "", "ended": "", "tokens": t.get("tokens"), "status_file": "",
+			                      "last_line": "", "done_by": "", "run_id": key[1] or ""})
 	for e in events:
 		if e.get("kind") == "push" and out["release"] and str(e.get("hash", "")).startswith(str(out["release"]["push"])[:7]):
 			out["pushes"].append({"time": _when(e), "hash": e.get("hash")})

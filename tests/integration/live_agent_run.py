@@ -172,7 +172,6 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 						break
 					time.sleep(0.02)
 				self.assertEqual(entry.get("agent_id"), SESSION)
-				status.write_text("STATUS: DONE\n", encoding="utf-8")
 				for text in texts:
 					result = cli("agent-message", "send", "job", text)
 					self.assertEqual(result.returncode, 0, result.stderr)
@@ -180,6 +179,11 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 				procs = cli("procs")
 				self.assertEqual(procs.returncode, 0, procs.stderr)
 				self.assertIn("job RUNNING", procs.stdout)
+				status.write_text("STATUS: DONE\n", encoding="utf-8")
+				self.assertIn("job FINISHING", cli("procs").stdout)
+				late = cli("agent-message", "send", "job", "Too late")
+				self.assertNotEqual(late.returncode, 0)
+				self.assertIn("inactive agent", late.stderr)
 				self.assertFalse((self.state / "agent-runs.jsonl").exists())
 				self.assertIsNone(running.poll())
 				self.assertEqual(self.registry()[0]["run_id"], entry["run_id"])
@@ -311,11 +315,13 @@ class Launcher(base.AgentRun):
 			self.assertEqual(args[args.index("--conversation") + 1], "saved")
 		self.env["CID"] = "different"
 		self.assertEqual(self.agy("--follow-up").returncode, 1)
-		self.assertEqual(self.registry()[0]["agent_id"], "saved")
-		self.assertFalse(self.registry()[0].get("done"))
+		ended, = self.registry()
+		self.assertEqual(ended["agent_id"], "saved")
+		self.assertTrue(ended["done"])
+		self.assertEqual((ended["worker_rc"], ended["outcome"]), (1, "FAILED"))
 
 	def test_incomplete_and_malformed(self):
-		"""Retain diagnostics and never close a blocked, invalid or exhausted job."""
+		"""Retain diagnostics and close only attempts with a terminal status, preserving the outcome."""
 		for mode in ("empty", "broken", "array", "wrong", "BLOCKED", "HANDOFF", "FAILED", "missing"):
 			self.env["STEPS"] = mode
 			out = self.agy(job=mode)
@@ -330,7 +336,8 @@ class Launcher(base.AgentRun):
 			self.assertEqual(row["continued"], 3 if mode == "missing" else 0)
 			for filename in ("agy.log", "agy.err", "agy.json"):
 				self.assertTrue((self.work.parent / mode / filename).exists())
-		self.assertFalse(any(r.get("done") for r in self.registry()))
+		self.assertEqual({r["agent"]: r["outcome"] for r in self.registry() if r.get("done")},
+		                 {"BLOCKED": "BLOCKED", "FAILED": "FAILED"})
 		self.env["STEPS"] = "blank,missing"
 		self.assertEqual(self.agy("--kind", "sweep").returncode, 0)
 		self.assertEqual(self.stats()[-1]["continued"], 1)

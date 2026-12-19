@@ -54,9 +54,51 @@ def _parse_md_fields(block):
 	return fields, order
 
 
-def _question_detail(block, impact=()):
-	"""Structured fields of one question, shared by the panel and detail endpoint."""
+def _question_task_links():
+	"""{question number: [{"id": task, "source": "provenance" | "link"}]}: the tasks explicitly linked to each question now, open or answered.
+	"provenance" = the task named when the question was added (--task / --blocks); "link" = a later t-link --q. Dependency waits
+	(t-block --on) are not links and stay in blocking_tasks. Built from ledger.task_facts once per ledger/archive revision (one scan, not
+	one per question); callers get their own copy, so the cached index is never mutated.
+	Returns None when the links cannot be known (no ledger mode, or the index failed): that is not the same as no links."""
+	ledger = shared.ledger
+	if not ledger.ledger_mode():
+		return None
+
+	def build():
+		"""One pass over the live and archived events. A raw `blocks` value is a list of task numbers (ledger.parse_tasks), `task` is read with
+		ledger.task_ids; both are read the way ledger.task_facts reads them (int() or skipped)."""
+		adds = [ev for ev in ledger.archived_question_events() if ev["event"] == "add"]
+		events = adds + list(ledger.ledger_events(False))
+		provenance = {}
+		for ev in events:
+			if ev.get("kind") == "q" and ev.get("event") == "add":
+				for t in list(ev.get("blocks") or []) + list(ledger.task_ids(ev.get("task"))):
+					try:
+						provenance.setdefault(int(ev["id"]), set()).add(int(t))
+					except (TypeError, ValueError, KeyError):
+						continue
+		links = {}
+		for t, facts in ledger.task_facts(events).items():
+			for q in facts["q"]:
+				if str(q).isdigit():
+					links.setdefault(int(q), {})[t] = "provenance" if t in provenance.get(int(q), ()) else "link"
+		return {q: [{"id": t, "source": s} for t, s in sorted(rows.items())] for q, rows in links.items()}
+
+	try:
+		paths = [ledger.ledger_path(), *ledger.archived_question_paths()]
+		return snapshot_cache._cached_part("question_task_links", snapshot_cache._file_sig(*paths), build)
+	except Exception:
+		return None
+
+
+def _question_detail(block, impact=(), links="unloaded"):
+	"""Structured fields of one question, shared by the panel and detail endpoint.
+	`tasks` stays the provenance of the question (its Tasks field). `linked_tasks` is every explicit task link now (see _question_task_links),
+	a fresh list per row, [] when known to have none and None when the links are unavailable. Pass LINKS (a dict or None) to avoid a lookup
+	per question; the default string "unloaded" means look it up."""
 	fields, field_order = _parse_md_fields(block)
+	if isinstance(links, str):
+		links = _question_task_links()
 	prompt = fields.get("Question", "")
 	display = question_display(prompt, has_choices(prompt))
 	return {
@@ -75,6 +117,7 @@ def _question_detail(block, impact=()):
 		"status": fields.get("Status", "open"),
 		# 10.10.0: task numbers the question comes from (the `- Tasks: T1, T2` line)
 		"tasks": [int(x) for x in re.findall(r"T(\d+)", fields.get("Tasks", ""))],
+		"linked_tasks": None if links is None else [dict(row) for row in links.get(shared.ledger.q_num(block), [])],
 		"blocking_tasks": [row["task_id"] for row in impact],
 		"answer_impact": list(impact),
 		"fields": [{"key": k, "value": fields[k]} for k in field_order if k != "Pictures"],
@@ -91,11 +134,12 @@ def _collect_questions_detail(dependencies=None):
 		opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True, include_exports=True)
 		can_bookmark = ledger.ledger_mode()
 		impacts = ledger.question_task_waits(dependencies)
+		links = _question_task_links()
 		for block in sorted(opn_q, key=shared.ledger.q_num):
 			first = block.splitlines()[0] if block else ""
 			open_questions.append(first.replace("### ", "", 1))
 			thread = threads[shared.ledger.q_num(block)]
-			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ())),
+			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
 			                             starter=thread["starter"], turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
 			                             answer_handled=thread["answer_handled"], read=thread["read"],
 			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
@@ -108,8 +152,10 @@ def _collect_questions_detail(dependencies=None):
 			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
 			              **({"project_id": thread.get("project_id", "home")} if shared.M.PROJECTS else {}),
 			              "tasks": [int(x) for x in re.findall(r"T(\d+)", shared.ledger.q_field(block, "Tasks"))],
+			              "linked_tasks": None if links is None else [dict(row) for row in links.get(n, [])],
 			              "topic": shared.ledger.q_field(block, "Topic"),
 			              **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
+			              **({"closure": thread["closure"]} if "closure" in thread else {}),
 			              "title": shared.ledger.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
 			              "answer_handled": thread["answer_handled"], "read": thread["read"],
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],

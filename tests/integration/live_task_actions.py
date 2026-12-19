@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task buttons of the dashboard (any OS, Python 3.8+, stdlib only): every action (start, pause, resume, prioritize) in every task state
+"""Task buttons of the dashboard (any OS, Python 3.8+, stdlib only): every action (start, pause, resume, prioritize, approve-close) in every task state
 over API v2 = allowed as listed in `actions` or refused with 409 and nothing changed; provider-blocked tasks have no start; the page takes
 its buttons from `actions`; pause and resume reach the inbox; a pause stops the clock; which tasks can be edited.
 Run via integration/run.py --only live-task-actions"""
@@ -84,14 +84,14 @@ CASES = {
 	"idle": ([], ("start", "pause", "prioritize")),
 	"in_progress": ([PROGRESS("in_progress", "40")], ("pause", "prioritize")),
 	"blocked": ([("t-status", "N", "blocked: waits for a review")], ("start", "pause", "prioritize")),
-	"review": ([PROGRESS("review", "90")], ("pause", "prioritize")),
+	"review": ([PROGRESS("review", "90")], ("pause", "prioritize", "approve-close")),
 	"done": ([PROGRESS("done", "100")], ()),
 	"paused": ([("t-pause", "N", "later")], ("start", "resume", "prioritize")),
 	"postrelease": ([("t-postrelease", "N")], ("resume", "prioritize")),
 	"prerelease": ([("t-prerelease", "N", "finished")], ("resume",)),
 }
-ACTIONS = ("start", "pause", "resume", "prioritize")
-AFTER = {"start": "in_progress", "pause": "paused", "resume": "idle"}
+ACTIONS = ("start", "pause", "resume", "prioritize", "approve-close")
+AFTER = {"start": "in_progress", "pause": "paused", "resume": "idle", "approve-close": "done"}
 run("ledger-import")
 jobs = []
 for state, (steps, allowed) in CASES.items():
@@ -127,6 +127,8 @@ try:
 		after = call("GET", "/tasks/%d" % n)[1]
 		if action in allowed:
 			ok(code == 200 and after["state"] == AFTER.get(action, state), "%s + %s: accepted, state %s" % (state, action, after["state"]))
+			if action == "approve-close":
+				ok(not after["open"] and after["actions"] == ["reopen"], "approval closes the review task")
 		else:
 			ok(code == 409 and "not possible" in res["message"] and after["edit_version"] == before["edit_version"] and after["state"] == state,
 			   "%s + %s: refused with 409, nothing changed" % (state, action))

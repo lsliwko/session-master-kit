@@ -64,7 +64,7 @@ def level_of(ctx, soft=None, hard=None):
 	return 2 if ctx >= hard else (1 if ctx >= soft else 0)
 
 
-def compact_mode(prov):
+def compact_mode(prov, protocol=None, path=None):
 	"""Return the compaction command (`/compact`, `/compress`) when the hard limit compacts this provider's session, else None.
 
 	None (new-session hand-over as before) when `main_context.auto_compact` is false / mode "new_session", or the provider has no
@@ -72,7 +72,10 @@ def compact_mode(prov):
 	"""
 	if T.compact_config(CFG)["mode"] != "compact":
 		return None
-	return T.compact_command(prov)
+	owner = P.protocol_owner(protocol)
+	if path and (owner is None or owner.NAME != prov):
+		protocol = P.detect_transcript_format(path)
+	return T.compact_command(prov, protocol)
 
 
 def compact_deferral(path=None):
@@ -95,13 +98,13 @@ def compact_deferral(path=None):
 		return []
 
 
-def hard_message(ctx, hard, banner, prov, path=None):
+def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
 	"""Return the line injected at or above the hard limit: compaction steps for providers that compact, else the hand-over banner.
 
 	While the master is not idle and ready (`compact_deferral`, PATH = transcript) the compaction line is replaced by a single
 	short `compaction deferred: <reasons>` note that asks for nothing.
 	"""
-	cmd = compact_mode(prov)
+	cmd = compact_mode(prov, protocol, path)
 	if not cmd:
 		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
 		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
@@ -140,7 +143,7 @@ def reinject_after_compaction(sid, ctx):
 	"""Return the state text once after a compaction of session SID when no SessionStart(compact) hook added it, else None.
 
 	A compaction counts as done when the PostCompact hook recorded it, or when the context CTX fell below 60 % of the context the
-	PreCompact snapshot recorded (Gemini CLI has no PostCompact and no compact SessionStart).
+	snapshot recorded (Gemini CLI and Antigravity have no PostCompact or compact SessionStart).
 	"""
 	try:
 		snap = T.read_snapshot(STATE)
@@ -153,6 +156,26 @@ def reinject_after_compaction(sid, ctx):
 		return T.reinject_text(snap)
 	except Exception:
 		return None
+
+
+def snapshot_antigravity(data, ctx, soft):
+	"""Save the master's state above the soft limit, since Antigravity has no PreCompact hook."""
+	if ctx < soft or not compact_mode("gemini", "antigravity") or not data.get("session_id") or not _is_master_session(data["session_id"]):
+		return
+	try:
+		spec = _KL.spec("session_master_compact_snapshot", os.path.join(KIT_DIR, "master.py"))
+		master = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(master)
+		master.attach_facade(master, eager=False)
+		is_master, snap = master.compaction_snapshot(data)
+		if is_master:
+			previous = T.read_snapshot(STATE)
+			if previous.get("pending") and previous.get("session_id") == snap["session_id"]:
+				# Keep the largest context until a compaction is detected, even across smaller drops.
+				snap["context"] = max(snap["context"], P.safe_int(previous.get("context"), 0))
+			T.write_snapshot(STATE, snap, P.write_atomic)
+	except Exception:
+		pass
 
 
 def guard_notice(data, soft):
@@ -190,15 +213,15 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 	return None
 
 
-def message(ctx, path=None, now=None, model=None):
+def message(ctx, path=None, now=None, model=None, protocol=None):
 	"""Return the context lines for a main session at CTX tokens (limit banner, cold-cache warning), or None."""
 	soft, hard, banner = limits_for(path, model=model)
 	lvl = level_of(ctx, soft, hard)
 	parts = []
 	if lvl == 2:
-		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path))
+		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path, protocol=protocol))
 	elif lvl == 1:
-		if compact_mode(provider_for(path)):
+		if compact_mode(provider_for(path), protocol, path):
 			parts.append("CONTEXT %dk (soft %dk, hard %dk): keep the handover current; at %dk the session compacts."
 			             % (ctx // 1000, soft // 1000, hard // 1000, hard // 1000))
 		else:
@@ -509,14 +532,17 @@ def main():
 	if tp and os.path.isfile(tp) and not is_subagent:
 		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)
 		ctx = last_context(tp)
-		msg = message(ctx, path=tp)	# 10.8.1: the context banner is computed first and always emitted
-		guard_msg = guard_notice(data, limits_for(tp)[0])
+		msg = message(ctx, path=tp, protocol=proto)	# 10.8.1: the context banner is computed first and always emitted
+		soft = limits_for(tp)[0]
+		guard_msg = guard_notice(data, soft)
 		if guard_msg:
 			msg = "\n".join(x for x in (msg, guard_msg) if x)
 		state_msg = reinject_after_compaction(sid, ctx)
 		if state_msg:
 			tier_notice.reset(STATE, tier_sid)
 			msg = "\n".join(x for x in (state_msg, msg) if x)
+		elif proto == "antigravity":
+			snapshot_antigravity(data, ctx, soft)
 	inbox_msg = None if is_subagent else unread_inbox_notice(data.get("session_id"))
 	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
 	if policy_msg and tier_notice.NOTICE in policy_msg.splitlines() and not tier_notice.first_notice(STATE, tier_sid):

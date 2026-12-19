@@ -97,6 +97,14 @@ def _model_tier(model, provider=None):
 	return shared.P.family_tier(name) or ("mid" if "mid" in name else "")
 
 
+def _charge_origin(ev):
+	"""Return "measured" for a charge built from a linked run's transcript stats, "replaced" for a ledger charge a linked run
+	superseded (its amount is zeroed), otherwise "ledger" (a numeric or absent amount that the ledger itself recorded)."""
+	if ev.get("_run_source") == "measured" or "_run_usd" in ev:
+		return "measured"
+	return "replaced" if ev.get("_run_replaced") else "ledger"
+
+
 def _collect_task_usage_by_id(stats_rows=None):
 	"""Return {task_id: {completed_model, completed_provider, completed_session, tokens_total, ...}}
 	combining explicit ledger `tokens`/`done` events with session-stats.jsonl correlation."""
@@ -113,7 +121,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 		if not sid:
 			continue
 		keys = [sid]
-		if len(sid) >= 8 and not shared.P.has_session_prefix(sid):	# a prefix all sessions of a host share: no 8-char alias
+		if len(sid) > 8 and not shared.P.has_session_prefix(sid):	# a prefix all sessions of a host share: no 8-char alias; an exact 8-char id is its own key
 			keys.append(sid[:8])
 		kind = str(r.get("kind") or "")
 		rmodel = str(r.get("model") or "").strip()
@@ -191,6 +199,11 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"models": {},
 			"agents": [],
 			"charges": [],
+			"ledger_tokens": 0,
+			"measured_tokens": 0,
+			"ledger_charges": 0,
+			"measured_runs": 0,
+			"ledger_known": False,
 			"paused_at": None,
 			"resumed_at": None,
 			"latest_agent_start": None,
@@ -210,6 +223,14 @@ def _collect_task_usage_by_id(stats_rows=None):
 			sec = int(ev.get("seconds") or 0)
 			st["tokens"] += tok
 			st["seconds"] += sec
+			origin = _charge_origin(ev)
+			if origin == "measured":
+				st["measured_tokens"] += tok
+				st["measured_runs"] += 1
+			elif origin == "ledger":
+				st["ledger_tokens"] += tok
+				st["ledger_known"] = st["ledger_known"] or ev.get("tokens") is not None
+				st["ledger_charges"] += 1 if tok else 0
 			if tok or "_run_usd" in ev:
 				st["charges"].append(ev)
 			mk = str(ev.get("model_id") or ev.get("model") or "").strip()
@@ -273,7 +294,10 @@ def _collect_task_usage_by_id(stats_rows=None):
 
 		if st["tokens"] > 0 or any("_run_usd" in ev for ev in st["charges"]):
 			tokens_total = st["tokens"]
-			tokens_source = "ledger"
+			if st["measured_runs"]:
+				tokens_source = "mixed" if st["ledger_charges"] else "run"
+			else:
+				tokens_source = "ledger"
 			if all("_run_usd" in ev for ev in st["charges"]):
 				tokens_fresh = tokens_total
 				tokens_output = sum(ev.get("_run_output", 0) for ev in st["charges"])
@@ -281,7 +305,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 				ev["_run_usd"] if "_run_usd" in ev else shared.P.estimate_usd(
 					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens")}, pricing)
 				for ev in st["charges"])), 4)
-		elif sess_info and (sess_info["total_in"] > 0 or sess_info["output"] > 0):
+		elif not st["ledger_known"] and sess_info and (sess_info["total_in"] > 0 or sess_info["output"] > 0):	# an explicit ledger zero is not replaced by an estimate
 			k = max(1, done_per_session.get(done_sess, 1))
 			tokens_total = (sess_info["total_in"] + sess_info["output"]) // k
 			tokens_fresh = sess_info["fresh"] // k
@@ -305,6 +329,10 @@ def _collect_task_usage_by_id(stats_rows=None):
 			"tokens_est_usd": tokens_est_usd,
 			"tokens_source": tokens_source,
 			"tokens_session_tasks": tokens_session_tasks,
+			"tokens_known": tokens_source != "none" or st["ledger_known"],
+			"tokens_ledger": int(st["ledger_tokens"]),
+			"tokens_measured": int(st["measured_tokens"]),
+			"tokens_runs": int(st["measured_runs"]),
 			"tokens_models": tokens_models,
 			"tokens_agents": list(st["agents"]),
 			"tokens_seconds": int(st["seconds"]),
@@ -333,6 +361,10 @@ def _apply_task_usage(item, usage):
 	item["tokens_est_usd"] = float(u.get("tokens_est_usd") or 0.0)
 	item["tokens_source"] = str(u.get("tokens_source") or "none")
 	item["tokens_session_tasks"] = int(u.get("tokens_session_tasks") or 0)
+	item["tokens_known"] = bool(u.get("tokens_known"))
+	item["tokens_ledger"] = int(u.get("tokens_ledger") or 0)
+	item["tokens_measured"] = int(u.get("tokens_measured") or 0)
+	item["tokens_runs"] = int(u.get("tokens_runs") or 0)
 	item["tokens_models"] = dict(u.get("tokens_models") or {})
 	item["tokens_agents"] = list(u.get("tokens_agents") or [])
 	item["tokens_seconds"] = int(u.get("tokens_seconds") or 0)

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -168,6 +169,66 @@ class AgentRun(unittest.TestCase):
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertEqual(self.registry()[0]["status"], str(self.state / relative))
 		self.assertEqual((self.root / relative).read_bytes(), b"STATUS: DONE\r\n")
+
+	def test_status_conflict(self):
+		"""Never launch with two different destinations for the worker's report."""
+		path = "docs/agent-status/job.md"
+		self.brief.write_text("Status file: docs/agent-status/other.md\n")
+		self.assertEqual(self.run_job("job", self.brief, "--status", path).returncode, 2)
+		self.assertEqual(self.registry(), [])
+		entry = dict(kind="agent", agent="job", status=path, run_id="original")
+		(self.state / "procs.json").write_text(json.dumps([entry]))
+		result = self.run_job("job", self.brief)
+		self.assertIn("brief status file conflicts", result.stderr)
+		self.assertEqual(self.registry(), [entry])
+		self.assertFalse((self.work / "prompt.md").exists())
+
+	def test_stale_status_without_registration(self):
+		"""A new invocation after registry removal must not inherit a terminal report."""
+		status = self.root / "docs/agent-status/job.md"
+		status.parent.mkdir(parents=True)
+		self.brief.write_text("Status file: docs/agent-status/job.md\n")
+		self.fake("codex", 'import os, sys\nprint("session id: sample")\nsys.exit(int(os.environ["RC"]))\n')
+		for prior, rc in ((b"STATUS: DONE", 0), (b"**STATUS: FAILED**", 17), (b"STATUS: HANDOFF", 17)):
+			with self.subTest(prior=prior):
+				old = b"Previous report.\r\n" + prior + b"\r\n"
+				status.write_bytes(old)
+				(self.state / "procs.json").write_text("[]")
+				self.env["RC"] = str(rc)
+				result = self.run_job("job", self.brief)
+				self.assertEqual(result.returncode, rc, result.stderr)
+				entry = self.registry()[0]
+				self.assertEqual(entry["worker_rc"], rc)
+				self.assertFalse(entry.get("done"))
+				self.assertNotIn("final", entry)
+				self.assertRegex(status.read_bytes(), rb"^" + re.escape(old) + rb"\r\n\d{4}-\d\d-\d\d .* Follow-up started\.\r\n$")
+		self.fake("codex", 'from pathlib import Path\nprint("session id: sample")\n'
+		                   'with Path("docs/agent-status/job.md").open("ab") as out: out.write(b"STATUS: DONE\\r\\n")\n')
+		(self.state / "procs.json").write_text("[]")
+		status.write_bytes(b"Previous report.\r\nSTATUS: DONE\r\n")
+		result = self.run_job("job", self.brief)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertTrue(self.registry()[0]["done"])
+		self.assertEqual(self.registry()[0]["final"], "STATUS: DONE")
+
+	def test_initial_reservation_replaced_before_launch(self):
+		"""An initial launcher must claim only the run returned by its own registration."""
+		registry = self.kit / "smk/agents/registry.py"
+		source = registry.read_text(encoding="utf-8")
+		anchor = '\tsignals.emit("agent_add", **payload)\n\treturn entry'
+		replacement = (
+			'\tsignals.emit("agent_add", **payload)\n'
+			'\tif what.startswith("foreground agent"):\n'
+			'\t\trunning.write_procs([dict(entry, run_id="replacement")])\n'
+			'\treturn entry'
+		)
+		self.assertEqual(source.count(anchor), 1)
+		registry.write_text(source.replace(anchor, replacement), encoding="utf-8")
+		result = self.run_job("job", self.brief)
+		self.assertEqual(result.returncode, 2, result.stderr)
+		self.assertIn("changed during the run", result.stderr)
+		self.assertEqual(self.registry()[0]["run_id"], "replacement")
+		self.assertFalse((self.work / "prompt.md").exists())
 
 	def test_ground_rules_off(self):
 		"""The off switch passes the brief through byte for byte."""

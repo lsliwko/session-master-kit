@@ -66,6 +66,8 @@ def item_show(kind, n):
 		if places.ledger_mode():
 			thread = chat.question_snapshot(archive_ids=(int(n),))[3][int(n)]
 			print("  Read status: " + {True: "Read", False: "Unread", None: "No master message"}[thread["read"]])
+			if thread.get("closure"):
+				print("  Closure: " + thread["closure"] + " (closed without an answer)")
 		if places.ledger_mode() and entries.q_field(block, "Topic"):
 			export = host.submod("question_topics").show(int(n))
 			if export:

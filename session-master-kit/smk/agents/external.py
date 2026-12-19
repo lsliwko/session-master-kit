@@ -22,8 +22,9 @@ def commit(rows, previous, entry):
 	"""Stage only registration evidence under the caller's guard. Retire it after the atomic write."""
 	sf = PC.state_files()
 	path = os.path.join(_directory(), _digest(entry["agent"]) + ".json")
-	keys = ("agent", "kind", "owner", "pid", "lstart", "run_id", "project_id", "external", "added", "status", "tasks",
-	        "worker_pid", "worker_lstart", "manual_devices", "provider", "observed_model", "observed_effort", "brief_model", "brief_effort")
+	keys = ("agent", "kind", "owner", "pid", "lstart", "run_id", "project_id", "external", "added", "status", "status_root", "tasks",
+	        "worker_pid", "worker_lstart", "manual_devices", "provider", "observed_model", "observed_effort", "brief_model", "brief_effort",
+	        "work_dir", "job_kind", "brief_path")
 	evidence = {k: entry[k] for k in keys if k in entry}
 	receipt = dict(project=PC.folder_key(home.PROJECT), before=_digest(previous), after=_digest(entry), evidence=evidence)
 	if processes.identity_state(entry.get("worker_pid"), entry.get("worker_lstart")) != "alive":

@@ -50,7 +50,13 @@ def tokens_note(s, span=""):
 	atime = ", agent time: " + format.fmt_dur(s["seconds"]) if s["seconds"] else ""
 	if s.get("elapsed") and s.get("active") is not None and s["active"] < s["elapsed"]:
 		atime += f" [elapsed {format.fmt_dur(s['elapsed'])}, active {format.fmt_dur(s['active'])}]"	# union of overlapping agents; idle gaps removed
-	head = format.fmt_tokens(s["tokens"]) + atime
+	miss = s.get("tokens_missing") or 0	# summaries without the counters (older shape) count as complete
+	if miss and not s.get("tokens_known"):
+		head = "tokens unknown" + atime
+	elif miss:
+		head = f"{s['tokens']:,} measured, partial ({miss} record{'s' if miss != 1 else ''} without count)" + atime
+	else:
+		head = format.fmt_tokens(s["tokens"]) + atime
 	models = s.get("models") or {}
 	mtxt = ("; models: " + ", ".join(f"{m} {format.fmt_tokens(t)}" for m, t in sorted(models.items(), key=lambda kv: (-kv[1], kv[0])))
 	        if any(m != "?" for m in models) else "")

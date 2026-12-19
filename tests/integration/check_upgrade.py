@@ -104,6 +104,11 @@ def _upgrade(version):
 	before = {r: _read(proj, r) for r in skills}
 	if len(skills) == 2:
 		_write(USER_SKILL, proj, skills[1])
+	hooks = os.path.join(proj, ".codex", "hooks.json")
+	local = {"type": "command", "command": "project-stop"}
+	stale = {"type": "command", "command": "python session-master-kit/master.py stop-hook", "timeout": 37}
+	original = json.dumps({"hooks": {"Stop": [{"hooks": [local, stale]}]}})
+	_write(original, hooks)
 
 	# Use a private machine root for the new installer and its rollback, with no caller state override.
 	env.pop("SESSION_MASTER_DIR")
@@ -135,8 +140,24 @@ def _upgrade(version):
 	assert "T3" in out, "%s: the task numbers do not continue: %s" % (version, out[-200:])
 	master(kit, "t-done", "1", "finished after the upgrade")
 	master(kit, "plugins", "--check")
+
+	env.update(SESSION_MASTER_PROVIDER="gpt", SESSION_MASTER_PID=str(os.getpid()), SESSION_MASTER_NO_TASK_LOOP="1",
+	           CODEX_HOME=os.path.join(env["HOME"], ".codex"), SMK_QUOTA_CACHE_ONLY="1", MASTER_NO_BUILD_CHECK="1")
+	template = json.loads(_read(kit, "templates", "hooks.codex.example.json"))["hooks"]
+	master(kit, "claim", "upgrade")
+	refreshed = _read(hooks)
+	events = json.loads(refreshed)["hooks"]
+	expected = dict(template["Stop"][0]["hooks"][0], timeout=37)
+	assert events["Stop"] == [{"hooks": [local, expected]}], "%s: stale command or lost project hook or timeout" % version
+	assert events["PreToolUse"] == template["PreToolUse"], "%s: missing hooks after upgrade" % version
+	assert _read(hooks + ".bak") == original, "%s: missing original hook settings" % version
+	master(kit, "claim", "recheck")
+	assert _read(hooks) == refreshed, "%s: repeat claim changed hooks" % version
+	for owner, result in (("upgrade", "refreshed"), ("recheck", "unchanged")):
+		report = master(kit, "inbox", "--full", "--for", owner)
+		assert "master-hooks" in report and "hooks.json: " + result in report, "%s: missing %s hook report" % (version, result)
 	if old_layout:
-		return "%s -> %s: install, migrate, state, plugin, configuration, skills" % (version, own)
+		return "%s -> %s: install, migrate, state, plugin, configuration, skills, hooks" % (version, own)
 
 	out = master(kit, "install", proj, "--rollback")
 	assert _read(kit, "VERSION").strip() == version, "%s: not back after --rollback: %s" % (version, out[-300:])
@@ -145,7 +166,7 @@ def _upgrade(version):
 		assert not os.path.exists(os.path.join(proj, canonical)), "%s: --rollback left both skills" % version
 	out = master(kit, "t-list")
 	assert "Task after the upgrade" in out and "First old task" not in out, "%s: the older version does not read the state: %s" % (version, out[-400:])
-	return "%s -> %s: install, state, plugin, configuration, skills, rollback" % (version, own)
+	return "%s -> %s: install, state, plugin, configuration, skills, hooks, rollback" % (version, own)
 
 
 CHECKS = [("upgrade_from_previous", wrap(lambda: _upgrade("")))]

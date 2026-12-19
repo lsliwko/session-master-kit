@@ -89,7 +89,6 @@ def start():
 	return None
 
 
-cli("claim", "inboxtest")
 proc = start()
 try:
 	ok(proc is not None, "dashboard started")
@@ -99,6 +98,10 @@ try:
 	d = body.get("data") or {}
 	ok(st == 200 and d.get("items") == [] and d.get("counts") == {"all": 0, "unread": 0, "read": 0} and d.get("total") == 0, "empty inbox: no items, counts 0")
 
+	ok(cli("claim", "inboxtest")[0] == 0, "master claim succeeds")
+	receipt = call("/api/v2/inbox")[1]["data"]
+	ok(receipt["counts"] == {"all": 1, "unread": 1, "read": 0}
+	   and receipt["items"][0]["from"] == "master-hooks", "claim adds one unread hook receipt")
 	for i in range(1, 8):
 		cli("post", "--from", "agent-%d" % (i % 2), "message %d" % i)
 	cli("post", "--from", "xss", "<script>alert(1)</script>\nsecond line")
@@ -113,26 +116,26 @@ try:
 	st, body = call("/api/v2/inbox")
 	d = body["data"]
 	ids = [x["id"] for x in d["items"]]
-	ok(st == 200 and d["counts"] == {"all": 9, "unread": 6, "read": 3} and d["total"] == 9, "counts: 9 posts, cursor 3 -> 6 unread, 3 read")
-	ok(ids == sorted(ids, reverse=True) and ids[0] == 9, "newest first")
-	ok([x["unread"] for x in d["items"]] == [True] * 6 + [False] * 3, "unread = posts after the cursor (the master line's inbox_unread rule)")
+	ok(st == 200 and d["counts"] == {"all": 10, "unread": 7, "read": 3} and d["total"] == 10, "counts: 10 posts, cursor 3 -> 7 unread, 3 read")
+	ok(ids == list(range(10, 0, -1)), "newest first")
+	ok([x["unread"] for x in d["items"]] == [True] * 7 + [False] * 3, "unread = posts after the cursor (the master line's inbox_unread rule)")
 	ok(d["items"][0]["corrupt"] is True and d["items"][0]["text"].startswith("(unreadable post"), "corrupt line comes as the read_inbox placeholder")
 	xss = [x for x in d["items"] if x["from"] == "xss"][0]
 	ok(xss["text"].startswith("<script>") and "\n" in xss["text"], "post text with <script> and a line break is returned unchanged as text")
 	snap = call("/api/v2/panels?ids=context")[1]["data"]["panels"]["context"]["data"]["master"]
 	ok(snap.get("inbox_unread") == d["counts"]["unread"], "inbox_unread of the master line equals counts.unread")
 
-	for flt, n, want in (("unread", 6, True), ("read", 3, False)):
+	for flt, n, want in (("unread", 7, True), ("read", 3, False)):
 		d = call("/api/v2/inbox?filter=" + flt)[1]["data"]
 		ok(len(d["items"]) == n and d["total"] == n and all(x["unread"] is want for x in d["items"]), "filter=%s: %d items" % (flt, n))
 	d = call("/api/v2/inbox?filter=all&limit=4")[1]["data"]
-	ok(len(d["items"]) == 4 and d["total"] == 9 and d["limit"] == 4 and d["items"][0]["id"] == 9, "limit=4: 4 newest of total 9")
+	ok(len(d["items"]) == 4 and d["total"] == 10 and d["limit"] == 4 and d["items"][0]["id"] == 10, "limit=4: 4 newest of total 10")
 	d = call("/api/v2/inbox?limit=500")[1]["data"]
-	ok(len(d["items"]) == 9, "limit=500 (the cap) is accepted")
+	ok(len(d["items"]) == 10, "limit=500 (the cap) is accepted")
 	for bad in ("filter=bogus", "limit=0", "limit=501", "limit=abc", "limit=-1"):
 		st, body = call("/api/v2/inbox?" + bad)
 		ok(st == 400 and body.get("ok") is False and body["error"]["code"] == "bad_request", "bad value is 400: " + bad)
-	ok(call("/api/v2/inbox", )[0] == 200 and len(call("/api/v2/inbox")[1]["data"]["items"]) == 9, "default limit 50 shows all 9")
+	ok(call("/api/v2/inbox", )[0] == 200 and len(call("/api/v2/inbox")[1]["data"]["items"]) == 10, "default limit 50 shows all 10")
 
 	after = (open(cursor).read(), open(box, "rb").read())
 	ok(before == after, "GET /inbox never moves the cursor and never writes the inbox")

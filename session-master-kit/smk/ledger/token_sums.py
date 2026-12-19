@@ -9,22 +9,40 @@ from smk.ledger import timing
 
 def task_token_summary(events, cut=None):
 	"""{task number: {"tokens", "seconds", "agents" (set of names), "manual" (entries without an agent)}} from the "tokens" events of
-	kind "t". cut: 'YYYY-MM-DD HH:MM:SS', only events from then on."""
+	kind "t". cut: 'YYYY-MM-DD HH:MM:SS', only events from then on. "tokens" stays the sum of the recorded counts (an explicit 0
+	counts); "tokens_known" / "tokens_missing" count the events with and without a count, so a total with a gap is not shown as
+	complete. A run (same run id) that carries seconds in several events counts them once, the first."""
 	out = {}
+	timed = set()	# (task, run id) whose seconds are already counted
 	for ev in events:
 		if ev.get("kind") != "t" or ev.get("event") != "tokens":
 			continue
 		if cut and str(ev.get("ts", "")).replace("T", " ") < cut:
 			continue
 		try:
-			n, t, sec = int(ev["id"]), int(ev.get("tokens") or 0), int(ev.get("seconds") or 0)
+			n, sec = int(ev["id"]), int(ev.get("seconds") or 0)
+			t = None if ev.get("tokens") in (None, "") else int(ev["tokens"])
 		except Exception:
 			continue
-		s = out.setdefault(n, {"tokens": 0, "seconds": 0, "agents": set(), "manual": 0, "models": {}})
-		s["tokens"] += t
+		run = ev.get("run_id")
+		if run and sec and not ev.get("correction"):
+			if (n, run) in timed:
+				sec = 0
+			else:
+				timed.add((n, run))
+		s = out.setdefault(n, {"tokens": 0, "seconds": 0, "agents": set(), "manual": 0, "models": {}, "tokens_known": 0, "tokens_missing": 0})
 		s["seconds"] += sec
-		mk = ev.get("model_id") or ev.get("model") or "?"
-		s["models"][mk] = s["models"].get(mk, 0) + t
+		if run and not ev.get("correction"):	# a run id only resolves a record without count against a counted record of the same run
+			r = s.setdefault("_runs", {}).setdefault(run, [0, 0])
+			r[0 if t is not None else 1] += 1
+		if t is None:
+			if not (run and not ev.get("correction")):
+				s["tokens_missing"] += 1
+		else:
+			s["tokens"] += t
+			s["tokens_known"] += 1
+			mk = ev.get("model_id") or ev.get("model") or "?"
+			s["models"][mk] = s["models"].get(mk, 0) + t
 		if ev.get("agent"):
 			s["agents"].add(ev["agent"])
 		else:
@@ -36,6 +54,7 @@ def task_token_summary(events, cut=None):
 			if ev.get("agent"):	# only real activity (status-file milestones) counts; a token event end is not activity
 				s["activity"].extend(timing.status_activity(ev["agent"]))
 	for s in out.values():
+		s["tokens_missing"] += sum(r[1] for r in s.pop("_runs", {}).values() if not r[0])	# runs still without any count
 		union = timing.merge_intervals(s.get("intervals", []))
 		if union:
 			s["elapsed"] = int(sum(b - a for a, b in union))

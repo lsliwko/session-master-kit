@@ -1,4 +1,5 @@
 """Dashboard REST API v2: handlers of POST, PATCH, PUT and DELETE."""
+import math
 import os
 import re
 import subprocess
@@ -35,11 +36,15 @@ def post_task(_ctx, body):
 def patch_task(_ctx, body, tid):
 	"""Edit a never-started open task; body.version must be the task's edit_version."""
 	n = _open_task_or_404(tid)
+	if "version" not in body:
+		raise api_core.ApiError(400, "bad_request", "version (the task's edit_version) is required")
 	return api_core._result(*actions_tasks._edit_task(n, body.get("title"), body.get("description", ""), body))
 
 
 def post_task_action(_ctx, body, tid, action):
 	"""Start, pause, resume, prioritize, approve, reopen, close or block a task."""
+	if body and action in ("start", "pause", "resume", "prioritize", "reopen"):
+		raise api_core.ApiError(400, "bad_request", action + " takes no body")
 	if action == "reopen":
 		task, is_open = api_reads._find_task(api_core._live_snapshot(), tid)
 		if is_open:
@@ -72,6 +77,8 @@ def post_task_action(_ctx, body, tid, action):
 		if len(title) > 200 or len(text) > 4000:
 			raise api_core.ApiError(400, "bad_request", "question title and text must be at most 200 and 4000 characters")
 		return api_core._result(*actions_tasks._block_task_on_question(n, title=title, text=text))
+	if set(body) - {"outcome", "result"} or any(body.get(key) is not None and not isinstance(body[key], str) for key in ("outcome", "result")):
+		raise api_core.ApiError(400, "bad_request", "provide outcome and result as strings")
 	outcome = body.get("outcome") or "done"
 	if outcome not in api_core.TASK_OUTCOMES:
 		raise api_core.ApiError(400, "bad_request", "outcome must be one of " + ", ".join(api_core.TASK_OUTCOMES))
@@ -143,6 +150,8 @@ def post_question_action(_ctx, body, qid, action):
 		if "revision" not in body or set(body) - {"revision", "auto"} or ("auto" in body and body["auto"] not in ("on", "off")):
 			raise api_core.ApiError(400, "bad_request", "Provide the current revision and optionally auto as on or off")
 		return api_core._result(*actions_questions._question_write("export", q["id"], revision=rev, auto=body.get("auto")))
+	if action == "followup" and q["starter"] == "author" and (set(body) - {"text", "revision"} or body.get("text") is not None and not isinstance(body["text"], str)):
+		raise api_core.ApiError(400, "bad_request", "Provide text as a string and optionally the current revision")
 	if q["starter"] == "author":
 		if action == "followup" and not set(body) - {"text", "revision"}:
 			return api_core._result(*actions_questions._question_write(action, q["id"], body.get("text"), revision=rev))
@@ -155,8 +164,12 @@ def post_question_action(_ctx, body, qid, action):
 			return api_core._result(*actions_questions._question_write("review", q["id"], revision=rev,
 			                                  decision={key: val for key, val in body.items() if key != "revision"}))
 		if action == "answer" and not q["approval"]:
+			if set(body) - {"answer", "revision"}:
+				raise api_core.ApiError(400, "bad_request", "Provide answer and optionally the current revision")
 			return api_core._result(*actions_questions._answer_question(qid, body.get("answer"), rev))
 		if action == "close":
+			if set(body) - {"reason", "revision"} or body.get("reason") is not None and not isinstance(body["reason"], str):
+				raise api_core.ApiError(400, "bad_request", "Provide an optional reason string and the current revision")
 			return api_core._result(*actions_questions._close_question(qid, reason=body.get("reason") or "", revision=rev))
 	raise api_core.ApiError(409, "conflict", "This action is unavailable for the current question.")
 
@@ -176,7 +189,18 @@ def patch_settings(_ctx, body):
 def put_quota(_ctx, body, provider):
 	"""Record an observed remaining-quota figure for a provider."""
 	_known_provider(provider)
+	if set(body) - {"remaining_pct", "window", "resets_at", "note"} or any(body.get(key) is not None and not isinstance(body[key], str) for key in ("window", "resets_at", "note")):
+		raise api_core.ApiError(400, "bad_request", "Provide remaining_pct and optional window, resets_at and note (strings)")
+	pct = body.get("remaining_pct")
+	try:
+		finite = type(pct) is not bool and (pct is None or math.isfinite(float(pct)))
+	except (TypeError, ValueError, OverflowError):
+		finite = True	# other non-numbers get the writer's own message
+	if not finite:
+		raise api_core.ApiError(422, "unprocessable", "remaining_pct must be a number between 0 and 100")
 	window = body.get("window") or "weekly"
+	if window.strip().lower() not in ("5h", "daily", "weekly", "monthly", "rolling", "custom"):
+		raise api_core.ApiError(422, "unprocessable", "window must be one of " + ", ".join(api_core.QUOTA_WINDOWS))
 	return api_core._result(*settings._update_provider_quota(provider, remaining_pct=body.get("remaining_pct"), window=window,
 	                                         resets_at=body.get("resets_at") or "", note=body.get("note") or ""))
 

@@ -115,8 +115,12 @@ ok(rc != 0, "brief with a flag instead of JOB -> usage error")
 rc, out = run("after-demo", "--list")
 ok(rc != 0 and "after-demo-list" in out and "nothing queued" in out, "after-demo --list -> usage error with the after-demo-list hint")
 ok(not os.path.exists(os.path.join(ST, "after-demo-queue.json")) or json.load(open(os.path.join(ST, "after-demo-queue.json"))) == [], "after-demo --list queued nothing")
+inbox_path = os.path.join(ST, "master-inbox.jsonl")
+with open(inbox_path, "rb") as inbox:
+	before_post = inbox.read()
 rc, out = run("post", "--from", "me", "--urgent", "text")
-ok(rc != 0 and not os.path.exists(os.path.join(ST, "master-inbox.jsonl")), "post with an unknown flag -> usage error, nothing posted")
+with open(inbox_path, "rb") as inbox:
+	ok(rc != 0 and inbox.read() == before_post, "post with an unknown flag -> usage error, inbox unchanged")
 rc, out = run("q-add", "--title", "t", "--bogus", "question?")
 ok(rc != 0 and not os.path.exists(os.path.join(T, "q.md")), "q-add with an unknown flag -> usage error, nothing written")
 rc, out = run("t-add", "--title", "t", "--bogus", "task")

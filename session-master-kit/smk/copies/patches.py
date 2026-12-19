@@ -89,6 +89,9 @@ def _file_patches(data):
 			new = None if b"deleted file mode" in modes else git_path
 		else:
 			raise PatchError("expected unified file header, got %r" % lines[i:i + 1])
+		# Only /dev/null may denote a missing side of a patch.
+		if old == "" or new == "":
+			raise PatchError("empty file path")
 		if (old and new and old != new) or (git_path is not None and (old or new) != git_path) or not (old or new):
 			raise PatchError("unsupported or inconsistent file paths")
 		hunks = []
@@ -124,6 +127,7 @@ def _read(path):
 
 
 def _apply(data, hunks):
+	"""Return patched bytes, allowing only the final line to lack a newline."""
 	lines, offset, end = _lines(data), 0, 0
 	for start, old, new in hunks:
 		pos = start + offset
@@ -136,6 +140,8 @@ def _apply(data, hunks):
 		lines[pos:pos + len(old)] = new
 		end = pos + len(new)
 		offset = end - start - len(old)
+	if any(not line.endswith(b"\n") for line in lines[:-1]):
+		raise PatchError("unterminated line before end of file")
 	return b"".join(lines)
 
 

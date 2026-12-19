@@ -176,14 +176,17 @@ def test_waiting():
 	ok("one (alpha, since" in out and "announced 20 min" in out and "waits 1: two (beta" in out, "heavy list shows the slot and the queue: " + out)
 	code, _, err = B.run("heavy", "run", "--no-wait", "--", sys.executable, JOB, "never", "0")
 	ok(code == 75 and "not free" in err and "one (alpha" in err, "--no-wait gives up with exit code 75: " + err)
-	code, _, err = B.run("heavy", "run", "--wait", "0.2", "--", sys.executable, JOB, "never", "0")
+	code, _, err = B.run("heavy", "run", "--wait", "0.2", "--what", "timeout", "--", sys.executable, JOB, "never", "0")
 	ok(code == 75, "--wait gives up after its time")
 	open(os.path.join(T, "one.end"), "w").close()
 	ok(first.wait(60) == 0 and second.wait(60) == 0, "both runs end")
 	ok(log_lines()[-4:] == ["start one", "end one", "start two", "end two"], "the second run starts after the end of the first")
 	ok(held() == [] and queued() == [], "slot and queue are empty afterwards")
-	to_a, to_b = [p["text"] for p in A.posts()], A.name and B.posts()
-	ok([t.split(":")[0] for t in to_a if ": two" in t[:22]] == ["heavy run waits", "heavy run started", "heavy run ended"], "the other master gets one post per event: %s" % to_a)
+	to_a, to_b = A.posts(), B.posts()
+	events = [p["text"].split(" (")[0] for p in to_a]
+	ok(sorted(events[:2]) == ["heavy run waits: timeout", "heavy run waits: two"]
+	   and events[2:] == ["heavy run started: two", "heavy run ended: two"]
+	   and all(p["from"] == "heavy-run beta" for p in to_a), "the other master gets one post per event: %s" % to_a)
 	texts = [p["text"] for p in to_b]
 	ok([t.split(":")[0] for t in texts] == ["heavy run started", "heavy run ended"] and all("one" in t for t in texts), "no project gets posts about its own runs: %s" % texts)
 	ok("announced 20 min" in texts[0] and "exit code 0" in texts[1] and to_b[0]["from"] == "heavy-run alpha" and {"ts", "from", "pid", "text"} == set(to_b[0]), "inbox format: %s" % to_b[0])
@@ -311,6 +314,10 @@ try:
 	# Registry contents and command handling are covered by the unit suite.
 	for project, name in ((A, "alpha-master"), (B, "beta-master")):
 		ok(project.run("claim", name)[0] == 0, "registered " + name)
+		receipts = project.posts()
+		ok(len(receipts) == 1 and receipts[0]["from"] == "master-hooks" and receipts[0]["to"] == name
+		   and receipts[0]["text"].startswith("Master hooks for %s, fence #%d." % (project.provider, receipts[0]["fence"])),
+		   "the claim posts only its hook receipt for %s: %s" % (name, receipts))
 	for test in (test_waiting, test_order, test_killed, test_interrupt, test_stale, test_limits, test_lost_queue):
 		print("-- " + test.__name__)
 		test()

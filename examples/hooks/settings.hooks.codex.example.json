@@ -82,6 +82,28 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" prompt-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/master.py\" stop-hook",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

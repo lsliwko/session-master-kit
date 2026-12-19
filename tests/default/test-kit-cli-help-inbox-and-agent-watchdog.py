@@ -144,17 +144,19 @@ class TestInboxPost(Fx):
 		self.run_k("claim", "tester")
 		rc, out = self.run_k("post", "hello")
 		self.assertEqual(rc, 0, out)
-		self.assertIn("posted #1", out)
-		rows = [json.loads(l) for l in open(os.path.join(self.state, "master-inbox.jsonl"))]
-		self.assertEqual(rows[0]["from"], "tester")
-		rc, out = self.run_k("post", "--from", "other", "explicit")
 		self.assertIn("posted #2", out)
-		rc, out = self.run_k("post", "--to", "someone", "targeted")
+		rows = [json.loads(l) for l in open(os.path.join(self.state, "master-inbox.jsonl"))]
+		self.assertEqual(rows[0]["from"], "master-hooks")
+		self.assertEqual(rows[1]["from"], "tester")
+		rc, out = self.run_k("post", "--from", "other", "explicit")
 		self.assertIn("posted #3", out)
+		rc, out = self.run_k("post", "--to", "someone", "targeted")
+		self.assertIn("posted #4", out)
 
 	def test_own_posts_are_not_unread_and_dashboard_noise_collapses(self):
 		"""Check: own posts are not unread and dashboard noise collapses."""
 		self.run_k("claim", "tester")
+		self.run_k("ack", "1")  # hook receipt
 		self.run_k("post", "my own note")
 		self.inbox_write([{"from": "dashboard", "text": "New task T%d submitted" % i} for i in range(1, 8)]
 		                 + [{"from": "dashboard", "text": "Task T%d prioritized" % i} for i in range(1, 6)]

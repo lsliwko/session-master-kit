@@ -201,7 +201,8 @@ ok(rc == 0 and e and e[-1]["name"] == "m1" and e[-1]["lock_path"] == os.path.joi
    "master_claim event with lock_path + lock_size")
 rc, out, err = run("post", "--from", "w1", "hello master")
 e = events("inbox_post")
-ok(e and e[-1]["sender"] == "w1" and e[-1]["text"] == "hello master" and e[-1]["n"] == 1 and e[-1]["inbox_path"].endswith("master-inbox.jsonl"),
+ok(e and e[0]["sender"] == "master-hooks" and e[0]["n"] == 1, "hook receipt on claim")
+ok(e and e[-1]["sender"] == "w1" and e[-1]["text"] == "hello master" and e[-1]["n"] == 2 and e[-1]["inbox_path"].endswith("master-inbox.jsonl"),
    "inbox_post event with inbox_path")
 run("q-add", "--title", "long", "x" * 10000 + "?")
 e = events("q_add")

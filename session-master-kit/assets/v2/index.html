@@ -127,7 +127,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <button type="button" class="btn btn-sm" @click="goToQuestions()" title="Questions that wait for your answer"><i class="needs-dot" :class="o().unreadQuestions && 'bg-orange'"></i><span x-text="countText(o().questions, 'open question', 'open questions')"></span></button>
   <button type="button" class="btn btn-sm" x-show="o().answers" @click="goToQuestions()"><i class="needs-dot bg-green"></i><span x-text="countText(o().answers, 'answer to read', 'answers to read')"></span></button>
   <button type="button" class="btn btn-sm" @click="goToTasks('blocked')" title="Tasks blocked on dependencies"><i class="needs-dot" :class="o().blocked && 'bg-purple'"></i><span x-text="countText(o().blocked, 'task blocked', 'tasks blocked')"></span></button>
-  <span class="badge bg-purple-lt" title="Tasks awaiting review approval" x-text="'Ready-to-merge: ' + (o().readyToMerge ?? '—')"></span>
+  <span class="badge bg-purple-lt" title="Tasks in review" x-text="'In review: ' + (o().inReview ?? '—')"></span>
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running sub-agents of the master session"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
@@ -346,7 +346,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="card"><div class="card-header"><h3 class="card-title">
     <span x-text="countTitle('Open tasks', tasksShown().length, d('tasks') ? d('tasks').open.length : 0)"></span>
     <span class="badge bg-purple-lt" title="Open tasks blocked on dependencies" x-show="d('tasks')" x-text="'Blocked ' + overview().blocked"></span>
-    <span class="badge bg-purple-lt" title="Tasks awaiting review approval" x-show="d('tasks')" x-text="'Ready-to-merge: ' + overview().readyToMerge"></span>
+    <span class="badge bg-purple-lt" title="Tasks in review" x-show="d('tasks')" x-text="'In review: ' + overview().inReview"></span>
   </h3>
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Project" x-show="projectPanels().includes('tasks')" x-effect="syncProjectSelect($el, 'tasks')" @change="setOpt('tasks','project',$event.target.value)"></select>
@@ -356,7 +356,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-primary" @click="openTaskForm(null)">+ Add task</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <template x-if="d('tasks')?.verification"><div class="execution-check" x-data="{ check: () => d('tasks').verification }">
-    <time x-text="check().last_verified ? 'Last verified ' + new Date(check().last_verified * 1000).toLocaleString() : 'Not verified yet'"></time>
+    <time :class="!check().last_verified && 'text-warning'" x-text="check().last_verified ? 'Last verified ' + new Date(check().last_verified * 1000).toLocaleString() : 'Not verified: no execution report'"></time>
     <strong x-show="check().last_verified && (check().stale || now / 1000 - check().last_verified > 120)">Stale</strong>
     <details x-show="check().drift.length"><summary><strong x-text="'Drift · ' + check().drift.length"></strong></summary>
       <template x-for="(item, i) in check().drift" :key="i"><div x-text="[item.task ? 'T' + item.task : '', item.agent, item.reason].filter(Boolean).join(' · ')"></div></template>
@@ -364,6 +364,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></template>
   <template x-if="d('tasks')?.task_loop"><div class="px-3 pt-2 small text-secondary" x-data="{ loop: () => d('tasks').task_loop }">
     <div x-text="'Project agent limit: ' + loop().label + (loop().reason ? ' · ' + loop().reason : '')"></div>
+    <div class="text-warning" x-show="loop().recurring_error" x-text="loop().recurring_error"></div>
+    <template x-for="line in (loop().warnings || [])" :key="line"><div class="text-warning" x-text="line"></div></template>
     <template x-for="r in (loop().recurring || [])" :key="r.id"><div :class="{ 'text-danger': r.error }" x-text="'Recurring ' + r.id + ': ' + r.state + (r.task ? ' · T' + r.task + ' open' : '') + (r.next_text ? ' · next ' + r.next_text : '') + (r.error ? ' · ' + r.failure_count + ' failed attempt(s) · last attempt ' + r.last_attempt_text + ' · ' + r.error + (r.next_retry_text ? ' · retry ' + r.next_retry_text : '') : '')"></div></template>
     <template x-for="line in loop().hints" :key="line"><div><template x-for="(p, i) in questionParts(line)" :key="i"><span><span x-show="!p.question" x-text="p.text"></span><a href="#" class="question-project" x-show="p.question" title="Open the question and answer it" @click.prevent="openQuestion(p.question)" x-text="p.question && questionRef(p.question)"></a></span></template></div></template>
   </div></template>
@@ -415,7 +417,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
         <div class="task-line">
           <div class="task-progress" x-show="t.started || taskPct(t) > 0" :title="t.view.progress.source ? sourceText(t.view.progress.source) : ''"><div role="progressbar" :aria-label="'Progress of T' + t.id" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="taskPct(t)" class="progress progress-sm"><div class="progress-bar" :class="'bg-' + t.view.progress.color" :style="'width:' + taskPct(t) + '%'"></div></div>
-            <span class="small" x-text="taskPct(t) + '%' + (t.view.progress.source ? ' · ' + sourceText(t.view.progress.source) : '') + (t.view.progress.over ? ' · over the estimate' : '')"></span></div>
+            <span class="small" x-text="taskProgressText(t)"></span></div>
         <div class="small text-secondary"><span x-text="t.view.parts.join(' · ')"></span>
           <span class="badge bg-teal-lt ms-1" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span></div>
         <div class="small text-danger" x-show="t.only_provider_blocked" x-text="'Blocked: ' + t.only_provider_blocked"></div>
@@ -494,6 +496,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                 :title="q.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleQuestionBookmark(q)" x-text="q.bookmarked ? '★' : '☆'"></button>
         <div class="question-state d-flex flex-column gap-1 align-items-end">
           <button type="button" class="btn btn-sm text-wrap" :class="q.read === true ? 'btn-outline-secondary' : q.turn === 'author' ? 'btn-primary' : q.turn === 'answered' ? 'btn-success' : 'btn-outline-secondary'"
+                  :title="q.turn === 'author' ? 'Answer this question' : q.turn === 'answered' ? 'Read the master reply' : 'Open conversation'"
                   @click="openQuestion(q.id)" x-text="q.turn === 'author' ? 'Answer' : questionState(q)"></button>
           <button type="button" class="btn btn-sm btn-ghost-secondary text-wrap" x-show="q.read != null" :aria-disabled="busy"
                   :aria-label="questionReadLabel(q) + ' for Q' + q.id" @click="toggleQuestionRead(q, $el)" x-text="questionReadLabel(q)"></button>
@@ -563,9 +566,10 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           </div></template></td>
         <td><span class="badge" :class="({RUNNING: 'bg-blue-lt', WAITING: 'bg-blue-lt', FINISHING: 'bg-blue-lt', FAILED: 'bg-red-lt', BLOCKED: 'bg-orange-lt', HANDOFF: 'bg-yellow-lt', PARTIAL: 'bg-yellow-lt'})[r.state] || 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
           <div class="small" x-show="r.reason" x-text="r.reason"></div>
-          <div class="small" x-show="r.heartbeat_age != null" x-text="'Heartbeat ' + r.heartbeat_age + ' s ago'"></div>
+          <div class="small" :class="r.heartbeat_age >= HEARTBEAT_STALE_SECONDS && 'text-warning'" x-show="r.heartbeat_age != null" x-text="'Heartbeat ' + r.heartbeat_age + ' s ago' + (r.heartbeat_age >= HEARTBEAT_STALE_SECONDS ? ' (stale)' : '')"></div>
+          <template x-for="code in (r.drift || [])" :key="code"><div class="small text-warning" x-text="DRIFT_TEXT[code] || code"></div></template>
           <span class="badge bg-orange-lt" x-show="r.unassigned" title="No task linked">Unassigned</span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
-    <div class="small text-secondary px-3 py-2" x-show="d('processes') && !processesShown().length" x-text="processesDone().length ? 'No running processes.' : 'No processes.'"></div>
+    <div class="small text-secondary px-3 py-2" x-show="d('processes') && !processesShown().length" x-text="processesHidden() ? 'No running processes. ' + processesHidden() + ' hidden by the filter.' : processesDone().length ? 'No running processes.' : 'No processes.'"></div>
     <div class="small text-secondary px-3 py-2" x-show="limitText(processesShown(), 'processes', 'processes')"><span x-text="limitText(processesShown(), 'processes', 'processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     <details x-show="processesDone().length" :open="opt('processes','doneOpen',false)" @toggle="setOpt('processes','doneOpen',$event.target.open)">
       <summary class="text-secondary px-3 py-2" x-text="'Finished (' + processesDone().length + ')'"></summary>

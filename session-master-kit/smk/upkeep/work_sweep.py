@@ -412,11 +412,13 @@ def _copies_root_of(ctx, path):
 	return next((r for r in roots if os.path.isdir(r) and _inside(path, r)), None)
 
 
-def collect(ctx):
-	"""Return (items, unknown): items = [{"kind", "job", "path", "ok", "reason", "bytes"}] for every known folder, unknown = folders of the
-	work root that no registry knows. Copies are decided first, so a work folder holding a kept copy is kept."""
+def collect(ctx, job_key=None):
+	"""Return (items, unknown) for all folders or one job key. Only a full sweep lists unknown folders.
+	Decide copies before work folders and retain the full registries for protection checks."""
 	items, seen = [], set()
 	for job in sorted(ctx.copies):
+		if job_key is not None and M._job_key(job) != job_key:
+			continue
 		path = (ctx.copies[job] or {}).get("path")
 		if not path or not os.path.lexists(path):
 			continue
@@ -426,6 +428,8 @@ def collect(ctx):
 	root = M._work_root()
 	work = {}
 	for name, entries in ctx.agents.items():
+		if job_key is not None and M._job_key(name) != job_key:
+			continue
 		path = next((e["work_dir"] for e in reversed(entries) if e.get("work_dir")), None) or (os.path.join(root, name) if root else None)
 		if path:
 			work[name] = path
@@ -437,7 +441,7 @@ def collect(ctx):
 		items.append({"kind": "work", "job": name, "path": path, "ok": ok, "reason": why})
 		seen.add(os.path.realpath(path))
 	unknown = []
-	if root and os.path.isdir(root):
+	if job_key is None and root and os.path.isdir(root):
 		unknown = [os.path.join(root, n) for n in sorted(os.listdir(root)) if os.path.realpath(os.path.join(root, n)) not in seen]
 	for it in items:
 		it["bytes"] = ctx.sizes.get(it["path"], 0)
@@ -579,8 +583,7 @@ def complete(name, out=print):
 			return
 		ctx = Context()
 		ctx.at_done = True	# the result of this run counts only now: a later sweep goes by status, tasks and keep-list
-		items, _ = collect(ctx)
-		mine = [i for i in items if i["job"] == name or M._job_key(i["job"]) == M._job_key(name)]
+		mine, _ = collect(ctx, job_key=M._job_key(name))
 		mine.sort(key=lambda i: i["kind"] == "work")	# the decision on the work folder is the last line
 		for it in mine:
 			if it["ok"]:

@@ -77,14 +77,19 @@ def candidates(now, min_age_hours=DEFAULT_MIN_AGE_HOURS, stale_days=DEFAULT_STAL
 			hints.append("asked more than %g days ago" % stale_days)
 		if n in unhandled:
 			hints.append("answered but not handled (master.py q-handled %d once done)" % n)
-		rows.append({"n": n, "title": " ".join(str(th.get("title") or "").split()), "asked": now - first, "changed": now - last, "hints": hints})
+		rows.append({"n": n, "title": " ".join(str(th.get("title") or "").split()), "asked": now - first, "changed": now - last, "hints": hints,
+		             "answered": n in unhandled and n not in open_numbers})
 	rows.sort(key=lambda r: (-r["changed"], r["n"]))
 	return rows, len(rows)
 
 
 def compose(rows, total, min_age_hours=DEFAULT_MIN_AGE_HOURS):
 	"""Return the nudge text for ROWS (at most MAX_LISTED are named; TOTAL counts all)."""
-	lines = ["Question review: %d open question%s not touched for over %g h." % (total, "" if total == 1 else "s", min_age_hours)]
+	answered = sum(1 for r in rows if r.get("answered"))
+	lines = ["Question review: %d open question%s not touched for over %g h." % (total - answered, "" if total - answered == 1 else "s", min_age_hours)]
+	if answered:
+		lines[0] = lines[0].replace("Question review: 0 open questions", "Question review: no open questions")
+		lines[0] = lines[0][:-1] + " (plus %d answered, not handled)." % answered
 	for r in rows[:MAX_LISTED]:
 		title = r["title"] if len(r["title"]) <= TITLE_CHARS else r["title"][:TITLE_CHARS - 1].rstrip() + "..."
 		lines.append("Q%d %s (asked %s ago, changed %s ago)%s" % (r["n"], title, _age(r["asked"]), _age(r["changed"]),
@@ -92,4 +97,7 @@ def compose(rows, total, min_age_hours=DEFAULT_MIN_AGE_HOURS):
 	if total > MAX_LISTED:
 		lines.append("and %d more (master.py q-list)" % (total - MAX_LISTED))
 	lines.append(INSTRUCTION)
+	if answered:
+		lines.append("Answered questions are not open, so q-done does not apply: act on the recorded answer first, then master.py q-handled N. "
+		             "Never mark an answer handled that has not been acted on.")
 	return "\n".join(lines)

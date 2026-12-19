@@ -56,6 +56,7 @@ class GeminiProvider(Provider):
 	INSTRUCTION_FILES = ("GEMINI.md",)
 	SKILL_LABEL = "Gemini CLI / Antigravity"
 	COMPACT_COMMAND = "/compress"
+	COMPACT_COMMANDS = {"antigravity": "/compact", "gemini-cli": "/compress"}
 	COMPACT_SETTING = "model.compressionThreshold = <(hard + compact_buffer) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed)"
 	COMPACT_SETTINGS_FILE = os.path.join(".gemini", "settings.json")
 	MODEL_WINDOWS = {"gemini": 1000000}
@@ -722,7 +723,7 @@ class GeminiProvider(Provider):
 
 	def detect_protocol(self, data):
 		"""Return "antigravity" or "gemini-cli" when the hook payload DATA has the Antigravity / Gemini CLI shape, else None."""
-		if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data:
+		if "toolCall" in data or "hookEventName" in data or "conversationId" in data or "workspacePaths" in data or data.get("hook_event_name") == "PreInvocation":
 			return "antigravity"
 		if data.get("hook_event_name") in ("BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent", "PreCompress"):
 			return "gemini-cli"
@@ -751,6 +752,15 @@ class GeminiProvider(Provider):
 			norm["tool_input"] = inp
 		if "transcriptPath" in data:
 			norm.setdefault("transcript_path", data.get("transcriptPath"))
+		sid = str(norm.get("session_id") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
+		if sid:
+			norm["session_id"] = sid
+			if not norm.get("transcript_path") and sid not in (".", "..") and os.path.basename(sid) == sid and not os.path.splitdrive(sid)[0]:
+				for brain in self._brain_dirs():
+					path = os.path.join(brain, sid, ".system_generated", "logs", "transcript.jsonl")
+					if os.path.isfile(path):
+						norm["transcript_path"] = path
+						break
 		if "lastUserInput" in data:
 			norm.setdefault("prompt", data.get("lastUserInput"))
 		if "continuationActive" in data:
@@ -911,8 +921,8 @@ class GeminiProvider(Provider):
 		return None
 
 	def model_from_record(self, fmt, r, main_only):
-		"""Model id of the Gemini CLI message R: a 1-tuple, or None (Antigravity records carry no model lookup here)."""
-		if fmt == "gemini-cli" and isinstance(r, dict) and r.get("model"):
+		"""Model id of a Gemini CLI message or Antigravity planner response: a 1-tuple, or None."""
+		if isinstance(r, dict) and r.get("model") and (fmt == "gemini-cli" or (fmt == "antigravity" and r.get("type") == "PLANNER_RESPONSE")):
 			return (str(r["model"]),)
 		return None
 
@@ -937,9 +947,12 @@ class GeminiProvider(Provider):
 		return None
 
 	def transcript_agent_id(self, path):
-		"""Return ID of a path ID/transcript.jsonl, else ""."""
+		"""Return ID of a path ID/transcript.jsonl, excluding Antigravity brain logs."""
 		folder, name = os.path.split(path)
-		return os.path.basename(folder) if os.path.splitext(name)[0] == "transcript" else ""
+		parent, agent_id = os.path.split(folder)
+		if agent_id == "logs" and os.path.basename(parent) == ".system_generated":
+			return ""
+		return agent_id if os.path.splitext(name)[0] == "transcript" else ""
 
 	def parse_events(self, fmt, path, include_timing=False, include_agents=False):
 		"""Return the normalized events of an Antigravity transcript.jsonl or a Gemini CLI session-*.json (the flags do not apply)."""

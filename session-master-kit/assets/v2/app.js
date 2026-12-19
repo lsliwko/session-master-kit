@@ -91,6 +91,14 @@ const HINTS = {
     warn: 'Needs attention: 25 % or more unused space, failed queries or a large write-ahead log',
   },
 };
+// Evidence problems the server reports for a process row (smk/agents/state.py drift codes). A silent worker is not proven hung.
+const HEARTBEAT_STALE_SECONDS = 60;	// same threshold as smk/agents/state.py
+const DRIFT_TEXT = {
+  'stale-heartbeat': 'Heartbeat is stale: the worker is alive but silent',
+  'missing-heartbeat': 'No heartbeat from the worker',
+  'future-heartbeat': 'Heartbeat time is invalid (in the future)',
+  'worker-unverified': 'Worker identity could not be verified',
+};
 // Tooltip of a tag; a value without a text of its own shows its kind and label.
 function hint(kind, value) {
   const key = String(value == null ? '' : value).toLowerCase();
@@ -240,17 +248,29 @@ class ApiFailure extends Error {
   constructor(status, code, message, dropped = []) { super(message); this.status = status; this.code = code; this.dropped = dropped; }
 }
 
-async function api(method, path, body, keepalive = false) {
+const READ_TIMEOUT_MS = 30000;	// a read that has not finished (headers and body) by then is aborted; writes are never timed out or retried
+const STATS_TIMEOUT_MS = 90000;	// the statistics phase of a refresh can read every transcript on a cold start
+
+async function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEOUT_MS) {
   const init = { method: method, headers: { Accept: 'application/json' }, keepalive: keepalive };
   if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
-  let resp;
-  try { resp = await fetch(API + path, init); } catch (e) { throw new ApiFailure(0, 'network', 'dashboard server not reachable'); }
-  const json = await resp.json().catch(function () { return null; });
-  if (!resp.ok || !json || !json.ok) {
-    const err = (json && json.error) || {};
-    throw new ApiFailure(resp.status, err.code || 'error', err.message || ('HTTP ' + resp.status), err.dropped);
-  }
-  return json.data;
+  const control = method === 'GET' && typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = control ? setTimeout(function () { control.abort(); }, timeoutMs) : 0;
+  if (control) init.signal = control.signal;
+  try {
+    let resp;
+    try { resp = await fetch(API + path, init); } catch (e) { throw new ApiFailure(0, 'network', 'dashboard server not reachable'); }
+    let json;
+    try { json = await resp.json(); } catch (e) {
+      if (control && control.signal.aborted) throw new ApiFailure(0, 'timeout', 'dashboard server not reachable');
+      json = null;
+    }
+    if (!resp.ok || !json || !json.ok) {
+      const err = (json && json.error) || {};
+      throw new ApiFailure(resp.status, err.code || 'error', err.message || ('HTTP ' + resp.status), err.dropped);
+    }
+    return json.data;
+  } finally { clearTimeout(timer); }
 }
 
 async function viewDigest(value) {
@@ -420,10 +440,10 @@ document.addEventListener('alpine:init', function () {
   Alpine.data('dash', function () {
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
-      PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
+      PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
-      panels: {}, receivedAt: {}, generatedAt: '', online: true, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
+      panels: {}, receivedAt: {}, generatedAt: '', stage: { seq: 0, at: '' }, online: true, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
@@ -604,6 +624,11 @@ document.addEventListener('alpine:init', function () {
         const running = rows.filter(active);
         return this.runningOnly() ? running : running.concat(rows.filter(r => !active(r) && !/^DONE/.test(r.state)));
       },
+      // Rows the "Running only" filter hides (finished rows are counted separately, they are folded away on purpose).
+      processesHidden() {
+        const data = this.d('processes');
+        return data && this.runningOnly() ? data.rows.length - this.processesShown().length : 0;
+      },
       processesDone() {
         const data = this.d('processes');
         return data && !this.runningOnly() ? data.rows.filter(function (r) { return /^DONE/.test(r.state); }).reverse() : [];
@@ -697,14 +722,15 @@ document.addEventListener('alpine:init', function () {
         const known = this.panels;
         const seq = ++this.seq;
         if (this.machineKey) return this.refreshMachine(seq);
-        const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq)
-          && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq);
+        this.stage = { seq: seq, at: '' };	// the header time of this refresh; published only when every phase succeeded
+        const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq, READ_TIMEOUT_MS)
+          && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq, STATS_TIMEOUT_MS);
         if (seq !== this.seq) return;
-        if (ok) this.error = '';
+        if (ok) { this.error = ''; if (this.stage.seq === seq && this.stage.at) this.generatedAt = this.stage.at; }
         this.schedule();
       },
       // Equal chart ranges can have different owners. Cache versions and responses under the same scoped key.
-      async load(ids, known, seq) {
+      async load(ids, known, seq, timeoutMs = READ_TIMEOUT_MS) {
         const batches = new Map();
         for (const id of ids) {
           const panel = PANELS.find(p => p.id === id), query = this.projectParam(id);
@@ -715,13 +741,13 @@ document.addEventListener('alpine:init', function () {
         }
         const results = await Promise.all(Array.from(batches, ([query, specs]) => {
           const versions = [...specs].filter(s => known[s + query]).map(s => s + '=' + known[s + query].version);
-          return this.loadBatch([...specs], versions, seq, query);
+          return this.loadBatch([...specs], versions, seq, query, timeoutMs);
         }));
         return results.every(Boolean);
       },
-      async loadBatch(specs, known, seq, query) {
+      async loadBatch(specs, known, seq, query, timeoutMs = READ_TIMEOUT_MS) {
         try {
-          const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + query);
+          const res = await api('GET', '/panels?ids=' + encodeURIComponent(specs.join(',')) + '&known=' + encodeURIComponent(known.join(',')) + query, undefined, false, timeoutMs);
           if (seq !== this.seq) return false;	// an older answer must not overwrite a newer one
           if (this.serverChanged(res)) return false;
           if (res.machine_projects) this.meta.machine_projects = res.machine_projects;
@@ -731,7 +757,8 @@ document.addEventListener('alpine:init', function () {
           });
           if (res.panels.questions && (!res.panels.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
-          this.generatedAt = res.generated_at;
+          if (this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;	// the oldest answer of the refresh
+          if (!this.generatedAt) this.generatedAt = res.generated_at;	// first load: nothing older to mislead
           this.online = true;
           if (specs.some((s) => s.indexOf('usage') === 0)) this.$nextTick(() => this.drawCharts());
           return true;
@@ -781,13 +808,13 @@ document.addEventListener('alpine:init', function () {
           unreadQuestions: questions ? questions.open.filter(q => q.read !== true).length : null,
           answers: questions ? (questions.other || []).filter(q => q.turn === 'answered' && q.read !== true).length : null,
           blocked: tasks ? tasks.open.filter((t) => taskGroup(t) === 'blocked').length : null,
-          readyToMerge: tasks ? tasks.ready_to_merge : null,
+          inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null,	// ready_to_merge: key of older servers
           running: tasks ? tasks.open.filter(function (t) { return t.live_workers ? t.live_workers.length > 0 : t.state === 'in_progress'; }).length : null,
           agents: ctx ? (ctx.context.subagents || []).filter(function (a) { return ['RUNNING', 'WAITING', 'FINISHING'].includes(a.state); }).length : null,
           inbox: ctx ? ctx.master.inbox_unread || 0 : null,
           quota: quotas.reduce(function (low, p) { return low && low.quota_view.left_pct <= p.quota_view.left_pct ? low : p; }, null),
         };
-        o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers + o.readyToMerge : null;
+        o.needs = questions && tasks ? o.unreadQuestions + o.blocked + o.answers + o.inReview : null;
         return o;
       },
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
@@ -1090,7 +1117,7 @@ document.addEventListener('alpine:init', function () {
         const other = d.other || [], onlyBookmarks = this.opt('questions', 'onlyBookmarks', false);
         const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id) : [];
         const rows = this.showClosed && !onlyBookmarks ? closed
-          : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.answer_handled === false)).concat(d.open, other.filter(q => q.turn === 'master'));
+          : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false)).concat(d.open, other.filter(q => q.turn === 'master'));
         const visible = onlyBookmarks ? rows.concat(closed).filter(q => q.bookmarked) : rows;
         return visible.filter(q => this.inProject(q, 'questions')).sort((a, b) => (a.read === true) - (b.read === true));
       },
@@ -1106,9 +1133,24 @@ document.addEventListener('alpine:init', function () {
         return Array.from(groups.values());
       },
       countTitle(label, shown, all) { return label + ' (' + (shown < all ? shown + ' of ' + all : all) + ')'; },
+      // Progress derived from the clock (time estimate or similar tasks) of a task that is in progress.
+      timeDerived(t) { return ['time', 'similar'].indexOf(t.progress_source) >= 0 && t.state === 'in_progress' && Number(t.est_seconds) > 0; },
+      // 'active' = a RUNNING or FINISHING worker; 'none' = live_workers is a list without one (absent, WAITING only, unverified); 'unknown' = no list.
+      workerEvidence(t) {
+        if (!Array.isArray(t.live_workers)) return 'unknown';
+        return t.live_workers.some((w) => w.state === 'RUNNING' || w.state === 'FINISHING') ? 'active' : 'none';
+      },
+      // True when the percent would only come from the clock and no worker is verified to be working: no progress is shown then.
+      progressUnverified(t) { return this.timeDerived(t) && this.workerEvidence(t) === 'none'; },
+      taskProgressText(t) {
+        const v = t.view.progress;
+        if (this.progressUnverified(t)) return 'No verified progress · no verified worker';
+        return this.taskPct(t) + '%' + (v.source ? ' · ' + sourceText(v.source) : '') + (v.over ? ' · over the estimate' : '');
+      },
       taskPct(t) {
         const est = Number(t.est_seconds);
-        if (['time', 'similar'].indexOf(t.progress_source) < 0 || t.state !== 'in_progress' || !(est > 0)) return t.progress_pct || 0;
+        if (this.progressUnverified(t)) return 0;	// the server's percent keeps growing with the clock too: never show it without a worker
+        if (!this.timeDerived(t) || this.workerEvidence(t) !== 'active') return t.progress_pct || 0;	// unknown evidence: the server's value, not extrapolated
         const elapsed = Number(t.progress_elapsed_seconds ?? t.elapsed_seconds ?? 0) + (this.now - (this.receivedAt['tasks' + this.projectParam('tasks')] || this.now)) / 1000;
         return Math.max(0, Math.min(99, Math.round(elapsed * 100 / est)));
       },
@@ -1116,7 +1158,10 @@ document.addEventListener('alpine:init', function () {
       stateColor(state) {
         return { in_progress: 'blue', review: 'purple', paused: 'yellow', done: 'green', blocked: 'red' }[state] || 'secondary';
       },
-      taskStateLabel(t) { return t.blocked_by?.length ? DEPENDENCY_BLOCK_LABEL + ':' : cap(t.state); },
+      taskStateLabel(t) {
+        if (t.blocked_by?.length) return DEPENDENCY_BLOCK_LABEL + ':';
+        return cap(t.state) + (t.state === 'in_progress' && Array.isArray(t.live_workers) && !t.live_workers.length ? ' (no verified worker)' : '');
+      },
       taskStateColor(t) { return t.blocked_by?.length ? 'purple' : this.stateColor(t.state); },
       dependencyId(ref) { return /^[QT][1-9]\d*$/.test(ref) ? Number(ref.slice(1)) : 0; },
       openDependency(ref) {
@@ -1168,14 +1213,17 @@ document.addEventListener('alpine:init', function () {
         if (t.confidence || t.confidence_note) rows.push(['Confidence', (t.confidence || '') + (t.confidence_note ? ' — ' + t.confidence_note : '')]);
         if (t.tokens_total > 0) {
           const pfx = t.tokens_source === 'session' || t.tokens_source === 'session-share' ? '~' : '', bits = [];
-          if (t.tokens_fresh != null) bits.push('fresh ' + fmtK(t.tokens_fresh));
+          if (t.tokens_fresh != null && t.tokens_source !== 'run') bits.push('fresh ' + fmtK(t.tokens_fresh));
           if (t.tokens_output != null) bits.push('out ' + fmtK(t.tokens_output));
           if (t.tokens_est_usd >= 0.005) bits.push('est. $' + Number(t.tokens_est_usd).toFixed(2));
-          if (t.tokens_source === 'ledger') bits.push('recorded in ledger');
+          const fresh = t.tokens_source === 'run';	// measured fresh usage of linked runs: no cache, not a ledger record
+          if (fresh) bits.push('measured from linked runs, cache not included');
+          else if (t.tokens_source === 'mixed') bits.push('ledger ' + fmtK(t.tokens_ledger || 0) + ' + measured fresh ' + fmtK(t.tokens_measured || 0));
+          else if (t.tokens_source === 'ledger') bits.push('recorded in ledger');
           else if (t.tokens_source === 'session') bits.push('completing session');
           else if (t.tokens_source === 'session-share') bits.push('1/' + (t.tokens_session_tasks || 1) + ' session share');
           if ((t.tokens_agents || []).length) bits.push('agents: ' + t.tokens_agents.join(', '));
-          rows.push(['Tokens used', pfx + fmtK(t.tokens_total) + ' (' + pfx + Number(t.tokens_total).toLocaleString() + (bits.length ? ' · ' + bits.join(' · ') : '') + ')']);
+          rows.push([t.tokens_source === 'run' ? 'Fresh tokens (measured)' : 'Tokens used', pfx + fmtK(t.tokens_total) + ' (' + pfx + Number(t.tokens_total).toLocaleString() + (bits.length ? ' · ' + bits.join(' · ') : '') + ')']);
         }
         const used = Object.entries(t.tokens_models || {}).filter(function (kv) { return kv[0] && kv[0] !== '?'; }).sort(function (a, b) { return b[1] - a[1]; });
         if (used.length > 1) rows.push(['Models used', used.map(function (kv) { return kv[0] + ' ' + fmtK(kv[1]); }).join(' · ')]);

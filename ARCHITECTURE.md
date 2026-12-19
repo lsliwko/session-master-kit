@@ -64,7 +64,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `copies` | `copies`, `merge`, `patches` |
 | `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
-| `install` | `install_check`, `installer`, `retired` |
+| `install` | `install_check`, `installer`, `master_hooks`, `retired` |
 | `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `question_cmds`, `replay`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
 | `pluginhost` | `facade`, `loader`, `names` |
 | `project` | `config`, `folders`, `record`, `registry` |

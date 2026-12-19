@@ -807,7 +807,7 @@ async function checkTokenTotals(size, theme) {
   await shoot(`t544-token-totals-${size}-${theme}`);
 }
 
-// Progress bars of the task rows: every started task (also without an estimate) shows its bar, a task not started shows none.
+// A running task needs a verified worker for clock-derived progress. An idle task has no bar.
 async function checkTaskBars(size, theme) {
   const name = `${size} ${theme}: task progress bar`;
   await js(`(() => { const a = Alpine.$data(document.body); a.setOpt?.('tasks', 'limit', 100); a.setOpt?.('tasks', 'hidePaused', false); })()`);
@@ -827,6 +827,7 @@ async function checkTaskBars(size, theme) {
     'Bar blocked': (r) => r.shown && /similar/.test(r.text),
     'Bar typed': (r) => r.shown && /from the time estimate/.test(r.text) && !/similar/.test(r.text),
     'Bar over': (r) => r.shown && /over the estimate/.test(r.text) && parseInt(r.width) <= 99,
+    'Bar unverified': (r) => r.shown && r.text === 'No verified progress · no verified worker' && r.width === '0%',
     'Bar idle': (r) => !r.shown,
   };
   for (const [title, test] of Object.entries(want)) {
@@ -1315,9 +1316,9 @@ def _picture_questions(f):
 
 
 def _bar_tasks(f):
-	"""Tasks in every progress state that never got an estimate (plus a typed one and one past its estimate)."""
+	"""Create progress examples with and without evidence of a running worker."""
 	ids = {}
-	for title in ("Bar started", "Bar review", "Bar paused", "Bar blocked", "Bar typed", "Bar over", "Bar idle"):
+	for title in ("Bar started", "Bar review", "Bar paused", "Bar blocked", "Bar typed", "Bar over", "Bar idle", "Bar unverified"):
 		out = f.cli("t-add", "--title", title, "text of " + title, check=True)[1]
 		ids[title] = int(out.split("added T")[1].split(":")[0])
 	for title, state in (("Bar started", "in_progress"), ("Bar review", "review"), ("Bar paused", "in_progress"), ("Bar typed", "in_progress"), ("Bar over", "in_progress")):
@@ -1325,6 +1326,13 @@ def _bar_tasks(f):
 	f.cli("t-pause", ids["Bar paused"], check=True)
 	f.cli("t-est", ids["Bar blocked"], "--state", "in_progress", check=True)	# work began, then it was blocked
 	f.cli("t-est", ids["Bar blocked"], "--state", "blocked", check=True)
+	f.cli("t-est", ids["Bar unverified"], "--state", "in_progress", check=True)
+	# Use the isolated test process for the three rows that extrapolate from elapsed time.
+	pc = D.tkit.load_path("bar_platform", D.tkit.kit_path("platform_compat", root=D.ROOT))
+	tasks = ",".join(str(ids[title]) for title in ("Bar started", "Bar typed", "Bar over"))
+	f.cli("agent-add", "--from", "datafix", "bar-worker", "Progress fixture", "--status", "docs/agent-status/bar-worker.md",
+	      "--task", tasks, "--no-work-dir",
+	      "--run-id", "bar-run", "--worker-pid", os.getpid(), "--worker-start", pc.process_row(os.getpid())["start"], check=True)
 	import time
 	time.sleep(2)
 

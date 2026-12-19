@@ -275,6 +275,29 @@ def t_block(n, on, note="", question=None, require_question=None):
 		"shown when it is resumed (" + entries.q_field(e, "Status") + ")" if replay.is_held(e) else "not blocked, nothing of it is open"))
 
 
+def agent_report_notes(numbers):
+	"""Return warning lines for the tasks NUMBERS from recorded facts only: linked agents of the registry that are not marked done, and
+	finished linked agents whose run has no token record on the task (the count is unknown, not zero). Read-only; never raises."""
+	try:
+		wanted = set(numbers)
+		linked = [e for e in host.read_registry() if e.get("kind") == "agent" and not e.get("archived")
+		          and wanted & {int(x) for x in e.get("tasks") or [] if str(x).isdigit()}]
+		events = store.ledger_events(False) if places.ledger_mode() else None
+		lines = []
+		for n in sorted(wanted):
+			mine = [e for e in linked if n in {int(x) for x in e.get("tasks") or [] if str(x).isdigit()}]
+			active = [e.get("agent") or "?" for e in mine if not e.get("done")]
+			if active:
+				lines.append(f"WARNING: T{n} has linked agent(s) not marked done: {', '.join(active)}")
+			if events is not None:
+				missing = [e.get("agent") or "?" for e in mine if e.get("done") and not format.tasks_with_agent_tokens([n], e.get("agent"), events, run_id=e.get("run_id"))]
+				if missing:
+					lines.append(f"NOTE: T{n} has no token record for finished agent(s) {', '.join(missing)} (count unknown); see `master.py t-trace {n}` and `t-tokens`")
+		return lines
+	except Exception:
+		return []
+
+
 def t_prerelease(n, note=""):
 	"""Mark open task N as finished but unreleased (ledger event "prerelease"): it stays in the open list with Status
 	DONE, PRE-RELEASE (+ note) and is skipped like a paused task. t-release closes it; t-resume / t-status reopen it."""
@@ -283,6 +306,8 @@ def t_prerelease(n, note=""):
 	note = " ".join(str(note).split())[:300]
 	field_cmds.item_event("t", n, "prerelease", {"reason": note})
 	print(f"T{n} {replay.PRERELEASE_STATUS}" + (f": {note}" if note else ""))
+	for line in agent_report_notes([n]):
+		print(line, file=sys.stderr)
 	question_cmds._print_freed({entries.t_num(e) for e in opn if replay.wait_reason(e)} - {n})
 
 
@@ -529,6 +554,8 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 			except Exception:
 				pass
 		print(f"T{n} done {d} and moved to Done")
+	for line in agent_report_notes(numbers):
+		print(line, file=sys.stderr)
 	if not places.ledger_mode() and host.has("ack_matching"):
 		host.up("ack_matching")("task-loop", f"T{n}")
 	question_cmds._print_freed({entries.t_num(x) for x in opn if replay.wait_reason(x)})

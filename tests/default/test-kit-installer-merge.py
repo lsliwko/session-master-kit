@@ -123,6 +123,27 @@ gemini.write_bytes(b'{"hooks": []}')
 inst._sync_gemini_compaction_hooks(str(root))
 ok(gemini.read_bytes() == b'{"hooks": []}' and len(backups(gemini.parent)) == 1, "Gemini sync keeps malformed settings")
 
+# Antigravity setup and upgrade both install the two PreInvocation hooks.
+ag = root / ".agents/hooks.json"
+ag.parent.mkdir()
+tmpl = json.loads((KIT / "templates/hooks.antigravity.example.json").read_text(encoding="utf-8"))
+fresh = inst._merge_hooks({}, tmpl)["session-master"]["PreInvocation"]
+ok({inst._kit_hook_id(h["command"]) for h in fresh} == {("master.py", "prompt-hook"), ("main-context-hook.py", "")},
+   "Antigravity setup includes both PreInvocation hooks")
+original = {"session-master": {"PreInvocation": [dict(fresh[0], timeout=123), {"command": "custom"}]}, "other": 1}
+raw = json.dumps(original).encode()
+ag.write_bytes(raw)
+inst._sync_gemini_compaction_hooks(str(root), True)
+ok(ag.read_bytes() == raw and not backups(ag.parent), "Antigravity sync dry run is read-only")
+inst._sync_gemini_compaction_hooks(str(root))
+merged = json.loads(ag.read_bytes())
+ok(merged["session-master"]["PreInvocation"] == original["session-master"]["PreInvocation"] + [fresh[1]] and merged["other"] == 1,
+   "Antigravity sync adds the context hook alongside the prompt and custom hooks")
+installed = ag.read_bytes()
+inst._sync_gemini_compaction_hooks(str(root))
+ok(ag.read_bytes() == installed and ag.with_suffix(".json.bak").read_bytes() == raw and len(backups(ag.parent)) == 1,
+   "Antigravity sync backs up the original once and is idempotent")
+
 # ---- 12. migrate: repath, invalid old config, --update-settings
 P12 = project("migrate me")
 tkit.copy_kit(P12 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))

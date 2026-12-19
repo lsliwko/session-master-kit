@@ -8,14 +8,15 @@ from contextvars import ContextVar
 _read_scope = ContextVar("ledger_read_scope", default={})
 _resolver = None
 _loader = None
-provider_usable = check_message = message_reminders = None
+provider_usable = check_message = message_reminders = read_registry = None
 
 
-def register(resolver, usable=None, check=None, reminders=None):
-	"""Register master name lookup and callbacks for quota checks and agent messages."""
-	global _resolver, provider_usable, check_message, message_reminders
+def register(resolver, usable=None, check=None, reminders=None, registry=None):
+	"""Register master name lookup and callbacks for quota checks, agent messages and registry reads."""
+	global _resolver, provider_usable, check_message, message_reminders, read_registry
 	_resolver = resolver
 	provider_usable, check_message, message_reminders = usable, check, reminders
+	read_registry = registry
 
 
 @contextmanager

@@ -26,7 +26,7 @@ def sync_status_done(decorated=True):
 	for e in procs:	# claims left behind when the lease was missed after the agent was marked done
 		if e.get("kind") == "agent" and e.get("done"):
 			for n in {e.get("agent"), e.get("agent_id")} & owners:
-				results._agent_done_unlock_files(n)
+				results._agent_done_unlock_files(n, [e])
 	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
 	        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)
 	        and registry.agent_state(e) not in registry.execution.RESERVED]
@@ -34,7 +34,7 @@ def sync_status_done(decorated=True):
 		return []
 	newly = []
 	for e in cand:
-		newly += results.finish_agent(e.get("agent"), "status file", decorated=decorated)
+		newly += results.finish_agent(e.get("agent"), "status file", decorated=decorated, expected=e)
 	try:
 		forward_done_reports(decorated=decorated)	# the current master gets the report once, also when the owner session is no longer master
 	except Exception:
@@ -72,7 +72,7 @@ def forward_done_reports(hours=6, decorated=False):
 		locking.lock_ex(g)
 		procs = running.read_procs()
 		for e in procs:
-			if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in cand) and not e.get("reported") and now - float(e.get("reporting") or 0) >= 120:
+			if e in cand and not e.get("reported") and now - float(e.get("reporting") or 0) >= 120:
 				e["reporting"] = now
 				claimed.append(dict(e))
 		if claimed:
@@ -83,7 +83,8 @@ def forward_done_reports(hours=6, decorated=False):
 			locking.lock_ex(g, PC.state_files().COMMAND_WAIT)	# also in a hook: a claim left in place would hold the report back for 120 s
 			procs = running.read_procs()
 			for e in procs:
-				if any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status") for c in entries):
+				if e.get("reporting") == now and any(e.get("agent") == c.get("agent") and e.get("status") == c.get("status")
+				                                   and e.get("run_id") == c.get("run_id") for c in entries):
 					e.pop("reporting", None)
 					if sent:
 						e["reported"] = timefmt.format_local()
@@ -99,6 +100,8 @@ def forward_done_reports(hours=6, decorated=False):
 	failed = []
 	sent = []
 	for e in claimed:
+		if not results._current_run(e["agent"], [e]):
+			continue
 		if e.get("owner") == master:
 			sent.append(e)
 			continue
@@ -107,10 +110,12 @@ def forward_done_reports(hours=6, decorated=False):
 		saved, sys.stdout = sys.stdout, io.StringIO()
 		err = None
 		try:
-			if home.PROJECTS:
-				inbox.post("agent-report", text, project_id=e["project_id"])
-			else:
-				inbox.post("agent-report", text)
+			options = {"project_id": e["project_id"]} if home.PROJECTS else {}
+			if e.get("run_id"):
+				options["report"] = e
+			if inbox.post("agent-report", text, **options) is None:
+				failed.append(e)
+				continue
 			posted += 1
 			sent.append(e)
 		except BaseException as ex:

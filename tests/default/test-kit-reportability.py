@@ -127,6 +127,8 @@ class Reporting(unittest.TestCase):
 		with redirect_stdout(StringIO()) as out:
 			M.status_all(full=True)
 		self.assertIn("STATUS: RUNNING checking output", out.getvalue())
+		self.assertIn("status file: " + str(report), out.getvalue())
+		self.assertIn("[worker pid 42]", out.getvalue())
 
 	def test_verification(self):
 		"""Never show a stale owner or a damaged snapshot as a current reconciliation."""
@@ -181,6 +183,7 @@ class Reporting(unittest.TestCase):
 			Path(e["status"]).write_text("STATUS: " + text + "\n")
 		states, _ = self.compare(agents)
 		self.assertEqual(list(states.values()), ["UNKNOWN", "STOPPED", "HANDOFF", "DONE", "FINISHING", "FAILED", "UNKNOWN"])
+		self.assertEqual([row["name"] for row in snapshot_live._collect_live()["procs"] if row.get("worker_pid")], ["job5"])
 		self.assertFalse(agent_completion.active(agents[0], "unrelated"))
 		self.assertTrue(agent_completion.active(agents[4], "unrelated"))
 
@@ -298,6 +301,17 @@ class Reporting(unittest.TestCase):
 		self.assertEqual(len(M.read_procs()), 1)
 		with self.assertRaises(registry.KitError):
 			registry.agent_add("lead", "invalid", "work", "../outside.md", me=10)
+		with tempfile.TemporaryDirectory(prefix="work copy ") as directory, patch("smk.base.signals.emit"):
+			copy = Path(directory).resolve()
+			report = copy / "docs/agent-status/copy-20260101.md"
+			prompt = f"**Status file**: `{report}`"
+			launch(prompt)
+			self.assertEqual(len(M.read_procs()), 1)
+			registry.agent_add("lead", "copy", "check", report.relative_to(copy).as_posix(), me=10, tasks=[2],
+			                   status_root=copy, brief_path="copy.md", quiet=True)
+			launch(prompt)
+			_, entry = M.read_procs()
+			self.assertEqual((entry["agent"], entry["by"], entry["status"]), ("copy", "agent-hook", str(report)))
 
 	def test_recurring_retry(self):
 		"""Show a denial once, wait, then recover through the next verified owner."""

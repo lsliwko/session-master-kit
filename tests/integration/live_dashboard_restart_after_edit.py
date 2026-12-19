@@ -1,9 +1,9 @@
 """Verify a loopback dashboard restart with a real on-disk edit, in a disposable kit."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -11,9 +11,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import kit as tkit  # noqa: E402
-sys.path.pop(0)
 
 
 def wait_for_server(origin, previous=None):
@@ -43,14 +40,26 @@ def restart(origin, server_id, expected):
 	assert status == expected, (status, expected)
 
 
-def stop_restarted(kit, port, first):
-	"""Windows: a restart leaves a new process (a child of the ended FIRST one); stop it, so that nothing uses the project folder."""
+def stop_restarted(project, origin):
+	"""Shut down the replacement process only when it serves this temporary project."""
 	try:
-		pid = int((kit / ".state" / ("dashboard-%d.pid" % port)).read_text(encoding="utf-8").split()[0])
-	except (OSError, ValueError, IndexError):
+		with urllib.request.urlopen(origin + "/api/v2/meta", timeout=5) as response:
+			meta = json.load(response)["data"]
+	except OSError:
 		return
-	if pid != first and tkit.signal_fixture(pid, signal.SIGTERM, str(kit / "dashboard.py")):
-		time.sleep(2)	# Windows frees the working folder of an ended process a moment later
+	assert meta["project_key"] == hashlib.sha256(os.fsencode(os.path.realpath(project))).hexdigest()[:20]
+	request = urllib.request.Request(origin + "/api/v2/server/shutdown", json.dumps({"server_id": meta["server_id"]}).encode(),
+	                                 {"Content-Type": "application/json", "Origin": origin})
+	with urllib.request.urlopen(request, timeout=10) as response:
+		assert response.status == 202
+	for _ in range(100):
+		try:
+			with urllib.request.urlopen(origin + "/api/server-id", timeout=1):
+				pass
+		except OSError:
+			return
+		time.sleep(.1)
+	raise AssertionError("replacement dashboard still listening after shutdown")
 
 
 with tempfile.TemporaryDirectory() as project:
@@ -84,4 +93,4 @@ with tempfile.TemporaryDirectory() as project:
 		finally:
 			server.terminate()
 			server.wait(timeout=10)
-			stop_restarted(kit, port, server.pid)
+			stop_restarted(project, origin)

@@ -1,6 +1,7 @@
 """Live scenarios for test-kit-lock-timeouts-fences-and-damaged-records.py. Run via integration/run.py."""
 import os
 import sys
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +77,9 @@ class Files(base.Files):
 		env = {k: v for k, v in os.environ.items() if k != "SESSION_MASTER_PROJECT_DIR"}
 		srv = subprocess.Popen([sys.executable, "-I", os.path.join(KIT, "dashboard.py"), "--port", str(port)], cwd=PROJ, env=env,
 		                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+		# Reap our child while the CLI checks for its exit. A zombie still answers kill(pid, 0).
+		reaper = threading.Thread(target=srv.wait)
+		reaper.start()
 		try:
 			end = time.monotonic() + 40
 			while True:
@@ -87,11 +91,12 @@ class Files(base.Files):
 					time.sleep(0.2)
 			rc, out, err, _ = run("dashboard", "--stop", "--dir", PROJ, "--port", str(port), script="kit_cli.py", env=env)
 			self.assertEqual(rc, 0, out + err)
-			srv.wait(20)
+			reaper.join(20)
+			self.assertFalse(reaper.is_alive(), "dashboard did not exit after --stop")
 		finally:
 			if srv.poll() is None:
 				srv.kill()
-			srv.wait()
+			reaper.join()
 
 
 class LockGaps(base.LockGaps):

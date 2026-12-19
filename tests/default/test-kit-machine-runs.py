@@ -160,6 +160,9 @@ def test_registry():
 	"""Registry of live masters, the claim and status lines and the machine command."""
 	code, out, err = A.run("claim", "alpha-master")
 	ok(code == 0 and "MASTER = alpha-master" in out and "OTHER MASTER" not in out, "claim of the only master names no other: " + (err or "ok"))
+	receipts = A.posts()
+	ok(len(receipts) == 1 and receipts[0]["from"] == "master-hooks" and receipts[0]["to"] == "alpha-master",
+	   "the first claim posts only its hook receipt")
 	code, out, _ = A.run("status")
 	ok("OTHER MASTER" not in out, "status of the only master names no other")
 	entry = load(MASTERS)["masters"][0]

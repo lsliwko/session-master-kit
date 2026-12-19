@@ -140,6 +140,26 @@ def check_sanity():
 	return "PASS", "snapshot and API panels clean"
 
 
+def _task_only_totals(project, tooling, generated_at):
+	"""Sum individual task allocations when the isolated runner has no usage records."""
+	from smk.base import timefmt
+	from smk.ledger.store import read_jsonl
+	questions = Path(os.environ.get("MASTER_QUESTIONS_FILE") or tooling.get("questions_file", "docs/open-questions.md"))
+	path = Path(project) / (os.environ.get("MASTER_LEDGER_FILE") or tooling.get("ledger_file") or questions.with_name("ledger.jsonl"))
+	now = timefmt.parse_local(generated_at)
+	totals = {"daily": 0, "weekly": 0}
+	for _, row, _ in read_jsonl(str(path)):
+		if not isinstance(row, dict) or row.get("kind") != "t" or row.get("event") != "tokens" or not str(row.get("id")).isdigit():
+			continue
+		ts = timefmt.parse_local(row.get("ts"))
+		if ts is not None and now - 7 * 86400 <= ts < now + 60:
+			tokens = int(row.get("tokens") or 0)
+			totals["weekly"] += tokens
+			if ts >= now - 86400:
+				totals["daily"] += tokens
+	return totals
+
+
 def check_live_readonly():
 	"""Read-only run of the candidate dashboard against real project state: sanity and internal consistency."""
 	import itlib
@@ -159,10 +179,21 @@ def check_live_readonly():
 	assert not bad, "bad numbers in live snapshot: " + "; ".join(bad[:8])
 	ids = {int(re.match(r"T(\d+)", s).group(1)) for s in snap["open_tasks"]}
 	assert ids == {t["id"] for t in snap["tasks_detail"]}, "live open tasks vs detail"
+	# A project ledger can retain task allocations even when this machine has no corresponding usage history.
+	task_only = None
+	if not snap["totals"]["transcripts"] and not any(
+			t["measured"]["runs"] or t["estimated"]["rows"] for t in snap["token_totals"].values()):
+		task_only = _task_only_totals(proj, itlib.CONFIG.get("tooling", {}), snap["generated_at"])
 	for name, key in (("daily", "daily_tokens"), ("weekly", "weekly_tokens")):
 		fresh = snap["usage_windows"][name]["fresh"]
+		totals = snap["token_totals"][name]
+		assert fresh == totals["total"] == totals["measured"]["tokens"] + totals["estimated"]["tokens"], (name, fresh, totals)
 		groups = sum(g[key] for g in snap["tokens_by_task_group"])
-		assert groups == fresh, "live groups %d vs %s window %d" % (groups, name, fresh)
+		if task_only is None:
+			assert groups == fresh, "live groups %d vs %s window %d" % (groups, name, fresh)
+		else:
+			assert fresh == 0, name
+			assert groups == task_only[name], "live groups %d vs %s ledger %d" % (groups, name, task_only[name])
 		agents = sum(a[key] for a in snap["tokens_by_agent"])
 		assert abs(agents - fresh) <= 0.02 * max(fresh, 1), "live agent rows %d vs %s window %d (> 2 %%)" % (agents, name, fresh)
 	bp = snap["by_provider"]

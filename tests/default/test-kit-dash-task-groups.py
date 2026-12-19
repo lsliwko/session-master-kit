@@ -63,6 +63,26 @@ def test_groups_inferred():
 	assert rows["kit"]["open"] == 1 and rows["uncategorized"]["open"] == 2, rows
 
 
+def test_task_charges_are_attributions():
+	"""Split task charges survive missing usage data and never add a second run to a measured window."""
+	now = datetime.datetime(2026, 1, 8, tzinfo=datetime.timezone.utc)
+	stamp = now.isoformat()
+	events = [
+		dict(kind="t", event="tokens", ts=stamp, id=1, agent="job", tokens=4001, split=2, total=8001),
+		dict(kind="t", event="tokens", ts=stamp, id=2, agent="job", tokens=4000, split=2, total=8001),
+		dict(kind="t", event="tokens", ts=(now - datetime.timedelta(days=2)).isoformat(), id=1, tokens=500),
+	]
+	stats = [dict(kind="session", provider="claude", model="claude-sonnet-5-5", start=stamp, fresh=10000)]
+	for evidence, usage in (([], 0), (stats, 10000)):
+		report = DM._collect_window_breakdowns(evidence, ledger_rows=[], events=events, now=now.timestamp())
+		for name, assigned in (("daily", 8001), ("weekly", 8501)):
+			key = name + "_tokens"
+			assert report["windows"][name]["fresh"] == report["token_totals"][name]["total"] == usage
+			assert sum(row[key] for row in report["by_agent"]) == usage
+			assert sum(row[key] for row in report["by_task_group"] if row["group"] == "uncategorized") == assigned
+			assert sum(row[key] for row in report["by_task_group"]) == (usage or assigned)
+
+
 if __name__ == "__main__":
 	failed = 0
 	for name, fn in sorted(globals().items()):

@@ -1,4 +1,5 @@
 """Agent and process registration, task inference and agent state."""
+import contextlib
 import os
 import re
 import sys
@@ -55,14 +56,13 @@ def proc_add(owner, pid, what, log=None, status=None, detached=None):
 	             log_path=os.path.abspath(log) if log else None, status_path=status)
 
 
-def _same_agent(e, name, status, agent_id=None):
-	"""Registry entry that is this agent: same name, same agent id, or (not done) same status file. Keeps agent-add idempotent when the
-	Agent-tool hook registered it first."""
+def _same_agent(e, name, status, agent_id=None, *, hook=False):
+	"""Match the job name, agent ID or active status file. A late dispatch hook can also match a completed brief by its status file."""
 	if e.get("kind") != "agent":
 		return False
 	if e.get("agent") == name or (agent_id and e.get("agent_id") == agent_id) or (e.get("agent_id") and e.get("agent_id") == name):
 		return True
-	return bool(status) and not e.get("done") and status_files._norm_status(e.get("status")) == status_files._norm_status(status)
+	return bool(status) and (not e.get("done") or (hook and e.get("brief_path"))) and status_files._norm_status(e.get("status")) == status_files._norm_status(status)
 
 
 def set_status_path(entry, path, rows):
@@ -101,7 +101,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	brief_path: the original brief's custom path, kept when the agent hook merges into the entry.
 	context_limit: an assigned token cap and reason. An empty mapping clears a prior assignment.
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
-	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept."""
+	A new reservation also supersedes terminal status left behind after removal of its registry entry.
+	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept.
+	Return the registered entry, including the run ID assigned under the guard."""
 	status = status_files.clean_status_path(status)
 	if status is not None and (not isinstance(status, str) or not status.endswith(".md") or any(c in status for c in "\0\r\n")):
 		raise KitError("agent status must be a Markdown file path")
@@ -125,12 +127,17 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 					and os.path.basename(e["status"]) == name + ".md"))), None)
 			copied = status_files.copy_status_path(name, status_root, status)
 			status = copied or status_files.validate_status(status, name)
-		prev = [e for e in old if _same_agent(e, name, status, agent_id)]
+		prev = [e for e in old if _same_agent(e, name, status, agent_id, hook=by == "agent-hook")]
 		if len(prev) > 1 or (prev and prev[0].get("agent") != name and prev[0].get("agent_id") != name
 		                     and not (by == "agent-hook" and prev[0].get("brief_path"))):
 			raise KitError("agent-add: ambiguous job or status file")
-		procs = [e for e in old if not _same_agent(e, name, status, agent_id)]
+		procs = [e for e in old if not _same_agent(e, name, status, agent_id, hook=by == "agent-hook")]
 		prior_run = prev[0] if len(prev) == 1 else {}
+		if (prior_run.get("status") and (run_id or prior_run.get("external") or prior_run.get("agent_run"))
+		    and not fresh and not prior_run.get("done")):
+			if status_files._norm_status(status) != status_files._norm_status(prior_run["status"]):
+				raise KitError("agent-add: status file conflicts with registered run")
+			status = prior_run["status"]
 		if run_id is not None:
 			if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", run_id)
 			    or (prev and (prior_run.get("agent") != name or prior_run.get("run_id") != run_id
@@ -139,7 +146,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			    or any(e.get("run_id") == run_id for e in procs)):
 				raise KitError("agent-add: stale or ambiguous external run")
 			if worker_pid is not None or worker_start is not None:
-				if ((prior_run.get("worker_pid") and (worker_pid, worker_start) != (prior_run["worker_pid"], prior_run.get("worker_lstart")))
+				if (worker_pid in (me, prior_run.get("pid"), prior_run.get("launcher_pid")) or prior_run.get("worker_exit")
+				    or (prior_run.get("worker_pid") and (worker_pid, worker_start) != (prior_run["worker_pid"], prior_run.get("worker_lstart")))
 				    or any(e.get("worker_pid") == worker_pid and e.get("worker_lstart") == worker_start
 				           and not (e.get("worker_exit") or e.get("done")) for e in procs)
 				    or processes.identity_state(worker_pid, worker_start) != "alive"):
@@ -159,10 +167,18 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				if os.path.dirname(full) != folder or (by == "agent-hook" and prior_run.get("status")):
 					status_files.registered_status(full, prior_run)
 			PC.checked_write_path(full)
+		observing = by == "agent-hook" and prev and not fresh and (
+			not agent_id or not prior_run.get("agent_id") or agent_id == prior_run["agent_id"])
 		final = bool(prev and status_files.status_final(status, decorated=True))
-		restarting = bool(prev and (prev[0].get("done") or final))
+		restarting = bool(prev and not observing and (prior_run.get("done") or final))
 		if run_id is not None and restarting:
 			raise KitError("agent-add: cannot reopen a finished run with an observation")
+		if fresh or restarting:
+			for role in ("launcher", "worker"):
+				pid = prior_run.get(role + "_pid")
+				if pid and not (role == "worker" and prior_run.get("worker_exit")):
+					if processes.identity_state(pid, prior_run.get(role + "_lstart")) != "dead":
+						raise KitError(f"agent-add: cannot confirm previous {role} stopped")
 		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
 		if aid:
 			entry["agent_id"] = aid
@@ -174,7 +190,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			            "worker_rc", "worker_seconds", "worker_tokens", "pending_history", "external", "log", "followup_from", "requested_model", "observed_model", "launch_effort", "observed_effort"):
 				if key in prev[0]:
 					entry[key] = prev[0][key]
-			if entry.get("external") or run_id:
+			if entry.get("external") or entry.get("agent_run") or run_id:
 				for key in ("owner", "pid", "lstart", "by", "model_id"):
 					if key in prior_run:
 						entry[key] = prior_run[key]
@@ -230,20 +246,28 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		for key, value in (("provider", provider), ("brief_model", model), ("job_kind", jk)):
 			if value:
 				entry[key] = value
+		if observing and (final or prior_run.get("done")):
+			entry = dict(prior_run, **entry)
 		if entry.get("external") and entry == prior_run:
-			return
+			return entry
 		procs.append(entry)
-		if final:
+		if final and not observing:
 			status_files._append_agent_restart(status_files.status_abspath(status), prior_run)
+		# A post-dispatch Agent hook may already be observing the current worker's report.
+		elif by != "agent-hook" and (not prev or fresh) and (
+			status_files.status_final(status, decorated=True) or status_files.status_handoff(status, decorated=True)
+		):
+			status_files._append_agent_restart(status_files.status_abspath(status), entry)
 		if entry.get("external") and entry.get("worker_pid") and run_id:
 			from smk.agents import external
 			external.commit(procs, prior_run, entry)
 		else:
 			running.write_procs(procs)
 	if not quiet:
-		print(f"registered agent {name} of {owner} (session pid {me}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else "")
+		worker = f", worker pid {worker_pid}" if worker_pid is not None else ""
+		print(f"registered agent {name} of {entry['owner']} (session pid {entry['pid']}{worker}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else "")
 		      + (" (tasks %s)" % ",".join("T%d" % n for n in tl) if tl else ""))
-	payload = dict(agent=name, owner=owner, what=what, status=status, agent_id=entry.get("agent_id"), replaced=len(prev), status_path=status)
+	payload = dict(agent=name, owner=entry["owner"], what=what, status=status, agent_id=entry.get("agent_id"), replaced=len(prev), status_path=status)
 	if entry.get("external"):
 		payload["run_id"] = entry["run_id"]
 	if tl:
@@ -251,6 +275,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		if est:
 			payload["est"] = est	# estimate for linked tasks that have none
 	signals.emit("agent_add", **payload)
+	return entry
 
 
 def agent_device(job, name):
@@ -283,41 +308,50 @@ def task_category(tasks):
 
 
 def agent_runs(rows):
-	"""Apply late verdicts to the preceding run of the same job without counting another run."""
+	"""Apply late verdicts by run ID, or to the preceding job row for legacy verdicts."""
 	runs, last = [], {}
 	for row in rows:
 		name = (row.get("project_id", "home"), str(row.get("agent") or ""))
 		if row.get("event") == "verdict":
-			if name in last and isinstance(row.get("feedback"), dict):
-				last[name].update(row["feedback"])
+			key = name + (row["run_id"],) if row.get("run_id") else name
+			if key in last and isinstance(row.get("feedback"), dict):
+				last[key].update(row["feedback"])
 		else:
 			runs.append(row)
 			last[name] = row
+			if row.get("run_id"):
+				last[name + (row["run_id"],)] = row
 	return runs
 
 
-def token_ledger_append(name, row, tasks=None, dedupe=True):
+def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guarded=False):
 	"""Append the token-ledger ROW of agent NAME under the registry lock. When the ledger already holds tokens of NAME nothing is
 	appended: that row is returned (and gets TASKS when it had none), else None. ROW None only looks the row up (and links it).
-	DEDUPE false (a job registered again = a new run): the row is always appended."""
+	DEDUPE false (a job registered again = a new run): append unless the run ID matches.
+	An explicit RUN_ID restricts lookup and deduplication to that run. GUARDED means the caller already holds the registry lock."""
 	sf = PC.state_files()
 	os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
-	with open(master_lock.GUARD, "a+") as g:
-		locking.lock_ex(g)
+	with (contextlib.nullcontext() if guarded else open(master_lock.GUARD, "a+")) as g:
+		if g is not None:
+			locking.lock_ex(g)
 		rows = sf.read_jsonl(LEDGER, sf.is_object, errors="replace")
-		run_id = (row or {}).get("run_id")
+		lookup_run = run_id or (row or {}).get("run_id")
+		match_any = dedupe and not run_id
 		key = (row or {}).get("project_id") or running.agent_project(name) or project_for_tasks(tasks)
 		old = next((p for _, p, _ in reversed(rows) if p and p.get("agent") == name and p.get("event") != "verdict"
 		            and p.get("project_id", "home") == key
-		            and (dedupe or (run_id and run_id == p.get("run_id")))), None)
+		            and (match_any or (lookup_run and lookup_run == p.get("run_id")))), None)
 		if old is None:
 			if row is not None:
 				sf.append_jsonl(LEDGER, [row])
 		elif tasks and not old.get("tasks"):
 			old["tasks"] = list(tasks)
 			sf.rewrite_jsonl(LEDGER, [p if p is not None else raw for _, p, raw in rows])
-		if old and row:
-			current = agent_runs([dict(p) for _, p, _ in rows if p and p.get("agent") == name and p.get("project_id", "home") == key])[-1]
+		if old:
+			history = [dict(p) for _, p, _ in rows if p and p.get("agent") == name and p.get("project_id", "home") == key]
+			current = next(p for p in reversed(agent_runs(history)) if p.get("run_id") == old.get("run_id"))
+			if not row:
+				return current
 			known = _submod("agent_metadata").known
 			feedback = {k: row[k] for k in ("result", "rework", "note") if k in row}
 			for key in ("provider", "model", "model_id", "kind"):
@@ -326,7 +360,11 @@ def token_ledger_append(name, row, tasks=None, dedupe=True):
 			if "tokens" not in current and "tokens" in row:
 				feedback["tokens"] = row["tokens"]
 			if any(current.get(k) != v for k, v in feedback.items()):
-				sf.append_jsonl(LEDGER, [dict(time=row["time"], project_id=old.get("project_id", "home"), agent=name, event="verdict", feedback=feedback)])
+				verdict = dict(time=row["time"], project_id=old.get("project_id", "home"), agent=name, event="verdict", feedback=feedback)
+				if old.get("run_id"):
+					verdict["run_id"] = old["run_id"]
+				sf.append_jsonl(LEDGER, [verdict])
+			return current
 		return old
 
 

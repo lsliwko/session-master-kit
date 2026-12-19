@@ -1,4 +1,4 @@
-"""Measure the hook wait against a held state file."""
+"""Check hook deadlines and concurrent updates to locked state files."""
 import os
 import sys
 import time
@@ -11,6 +11,8 @@ import cases
 base = cases.fixture("test-kit-state-files")
 PC = base.PC
 SF, put, get = base.SF, base.put, base.get
+compact = cases.fixture("test-kit-compact")
+T, ON, P = compact.T, compact.ON, compact.P
 
 
 class Lock(base.Lock):
@@ -57,5 +59,37 @@ class Lock(base.Lock):
 		self.assertTrue(owners, "the fake msvcrt was not used")
 
 
+class ApplyLimits(compact.ApplyLimits):
+	"""Verify that concurrent tuning and explicit writes preserve both limits."""
+	def test_recompute_and_apply_in_parallel(self):
+		"""run_tune and apply_limits from several threads never lose the applied limit (state file lock)."""
+		import threading
+		errors = []
+
+		def recompute():
+			"""Recompute the limits 8 times."""
+			try:
+				for _ in range(8):
+					T.run_tune(self.st, ON, P)
+			except Exception as ex:
+				errors.append(ex)
+
+		def apply():
+			"""Apply a limit of each model 8 times."""
+			try:
+				for i in range(8):
+					T.apply_limits(self.st, ON, self.OPUS, 200000 + i * 1000, 150000, P.write_atomic)
+					T.apply_limits(self.st, ON, self.SONNET, 160000 + i * 1000, 120000, P.write_atomic)
+			except Exception as ex:
+				errors.append(ex)
+		threads = [threading.Thread(target=recompute), threading.Thread(target=recompute), threading.Thread(target=apply)]
+		for t in threads:
+			t.start()
+		for t in threads:
+			t.join()
+		self.assertEqual(errors, [])
+		self.assertEqual((T.applied_limits(self.st, self.OPUS), T.applied_limits(self.st, self.SONNET)), ((150000, 207000), (120000, 167000)))
+
+
 if __name__ == "__main__":
-	cases.run(Lock)
+	cases.run(Lock, ApplyLimits)

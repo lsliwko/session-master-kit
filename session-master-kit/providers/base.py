@@ -61,6 +61,7 @@ class Provider(object):
 	PREMIUM_KEYWORDS = ()	# (word, tier) pairs: an unknown model id containing WORD is premium tier TIER
 	MODEL_WINDOWS = {}	# model id substring -> context window in tokens
 	COMPACT_COMMAND = ""	# command the user types to compact the context ("" = none)
+	COMPACT_COMMANDS = {}	# optional protocol-specific overrides
 	MODEL_SWITCH_COMMAND = ""	# command the user types to choose a model ("" = generic guidance)
 	COMPACT_SETTING = ""	# where the host's own auto-compaction threshold is set ("" = no setting known)
 	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_compact_windows() writes by default ("" = the host has no such setting)
@@ -244,6 +245,10 @@ class Provider(object):
 	def transcript_dir(self, project_dir):
 		"""Return the folder where the host keeps the transcripts of PROJECT_DIR, or None."""
 		return None
+
+	def transcript_turn(self, path, thread, project):
+		"""Return a verified turn ID and completion state, or no evidence for unsupported providers."""
+		return None, False
 
 	def request_transcript(self, project_dir, session_id):
 		"""Return (main transcript path, format) for tail-only model lookup of SESSION_ID, or None if unavailable."""

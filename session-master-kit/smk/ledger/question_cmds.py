@@ -286,12 +286,17 @@ def q_handled(numbers, note=""):
 	"""Acknowledge the outstanding answers to one or more questions."""
 	if not places.ledger_mode():
 		raise KitError("q-handled needs the ledger. Run master.py ledger-import first.")
-	append.ledger_append([dict(kind="q", id=n, event="handled", note=note) for n in numbers])
-	print("Answers handled: " + ", ".join(f"Q{n}" for n in numbers))
+	outcome = {}	# filled by the locked write: which questions got a receipt and which had nothing to receipt
+	append.ledger_append([dict(kind="q", id=n, event="handled", note=note) for n in numbers], outcome=outcome)
+	if outcome.get("handled"):
+		print("Answers handled: " + ", ".join(f"Q{n}" for n in outcome["handled"]))
+	if outcome.get("already"):
+		print("Already handled, unchanged" + (" (note not recorded)" if note else "") + ": " + ", ".join(f"Q{n}" for n in outcome["already"]))
 
 
-def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True):
-	"""Record an answer or a structured picture decision through the regular closing and task-release flow."""
+def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None):
+	"""Record an answer or a structured picture decision through the regular closing and task-release flow.
+	CLOSURE "master" (q-done only, with track=False) stores the event key `closure`="master": the explicit marker of a close without an answer."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
 	head, opn, ans = views.q_load()
@@ -309,8 +314,10 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 		if author_chat:
 			revision = replay.question_threads(evs)[n]["revision"] if revision is None else revision
 			if not track:
-				chat.chat_write("close", n, text, revision=revision)
+				chat.chat_write("close", n, text, revision=revision, closure=closure)
 				return
+		if closure and not track:
+			answer["closure"] = closure
 		if decision is not None:
 			answer["decision"] = decision
 		if revision is not None:

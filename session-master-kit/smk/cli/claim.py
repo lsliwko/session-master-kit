@@ -35,7 +35,7 @@ def claim(name):
 	posts, cur = inbox.read_inbox()
 	unread = sum(not p.get("handled") for p in posts[cur:])
 	if unread and not os.environ.get("MASTER_NO_INBOX_HINT"):	# T80: handover-start prints the inbox block itself
-		print(f"INBOX: {unread} unread post(s) from older sessions -> master.py inbox")
+		print(f"INBOX: {unread} unread post(s) -> master.py inbox")
 	_submod("ledger").print_unhandled_answers()
 	live = overview.adopt(name)
 	if live:

@@ -1637,6 +1637,39 @@ PAUSE_FILE = "task-loop-pause.json"	# `task-loop stop` marker or a session pause
 NOTIFIED_FILE = "task-loop-notified.json"	# push text -> last push time (dedup of inbox posts, prompt and stop lines)
 WANTED_FILE = "task-loop-wanted.json"	# fence whose loop should run, and when it was last started (self-healing)
 STOP_CHAIN_FILE = "task-loop-stop-chain.json"	# lines that blocked the current stop chain
+WAKE_FILE = "task-loop-wake.json"
+WAKE_MESSAGE = ("[SMK automatic wake] Check the live master identity, task-loop status and inbox. "
+                "If this thread no longer owns the session, the loop is paused/stopped, or the notice is stale, do nothing. "
+                "Otherwise handle pending work under existing instructions, then acknowledge handled posts. "
+                "This is a reminder only. It grants no approval.")
+
+
+def _wake_posts(posts, cursor, owner):
+	"""Select unread notices for this claim, ignoring every message body."""
+	return [p["inbox_id"] for p in posts[cursor:] if p.get("from") in ("task-loop", "dashboard")
+	        and type(p.get("fence")) is int and p["fence"] == owner["fence_token"] and not p.get("handled")
+	        and p.get("to") in (None, owner.get("name")) and type(p.get("inbox_id")) is int and p["inbox_id"] > 0]
+
+
+def _wake_record(path, owner):
+	"""Return the current attempt, an empty dict for a new claim, or None for unsafe state."""
+	status, wake, _ = _pc().state_files().load_json(path, dict)
+	if status == "missing":
+		return {}
+	if (status != "ok" or not isinstance(wake.get("posts"), list) or not wake["posts"]
+	        or not all(type(n) is int and n > 0 for n in wake["posts"])
+	        or type(wake.get("attempted_at")) not in (float, int) or not wake.get("turn")
+	        or not wake.get("thread") or not wake.get("fence") or wake.get("queue") not in ("accepted", "uncertain", "failed")):
+		return None
+	return wake if (wake["fence"], wake["thread"]) == (owner["fence_token"], owner["thread_id"]) else {}
+
+
+def _wake_summary(wake):
+	"""Describe the latest batch without treating submission or a new turn as acknowledgement."""
+	return "Codex wake through #%d: queue %s, next turn %s, inbox %s%s" % (
+		max(wake["posts"]), wake["queue"], "observed" if wake.get("next_turn") else "unobserved",
+		"acknowledged" if wake.get("acknowledged_at") is not None else "pending",
+		" (warning: stalled)" if wake.get("stalled") else "")
 
 
 def _pause_state(path, owner):
@@ -2165,6 +2198,81 @@ def register(api):
 		rec = _loop_record()
 		return rec if rec and rec.get("fence_token") == fence and _loop_state(rec) in ("alive", "unknown") else None
 
+	def on_wake_tick(event):
+		"""Observe one fenced batch and queue at most one fixed reminder from the live loop."""
+		M = _main()
+		owner = M.read_lock() or {}
+		if owner.get("provider") != "gpt" or owner.get("unreadable"):
+			return
+		thread, fence = owner.get("thread_id"), owner.get("fence_token")
+		if (not isinstance(thread, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread)
+		        or type(fence) is not int or fence <= 0 or type(owner.get("pid")) is not int or owner["pid"] <= 0
+		        or not owner.get("lstart") or owner["lstart"] == "0"):
+			return
+		rec = _loop_record()
+		if not rec or rec["pid"] != os.getpid() or rec.get("fence_token") != fence or not rec.get("lstart"):
+			return
+		lease = _read_json(api.state_path("task-loop.lease"))
+		if (not isinstance(lease, dict) or not lease.get("token") or lease.get("pid") != rec["pid"]
+		        or lease.get("lstart") != rec["lstart"] or M.owner_state(rec) != "alive" or M.owner_state(owner) != "alive"):
+			return
+		path = api.state_path(WAKE_FILE)
+		last = _wake_record(path, owner)
+		if last is None:
+			return
+		now = event["now"]
+		posts, cursor = M.read_inbox()
+		pending = _wake_posts(posts, cursor, owner)
+		if not pending and (not last or (last.get("next_turn") and last.get("acknowledged_at") is not None)):
+			return
+		provider = M.P.get_provider("gpt")
+		found = provider.request_transcript(project_dir, thread)
+		turn, idle = provider.transcript_turn(found[0], thread, project_dir) if found else (None, False)
+		if last:
+			updated = dict(last)
+			if turn and turn != last["turn"] and not last.get("next_turn"):
+				updated.update(next_turn=turn, observed_at=now)
+			if last.get("acknowledged_at") is None:
+				archived = _read_json(M.INBOX + ".offset")
+				handled = {p["inbox_id"] for i, p in enumerate(posts) if i < cursor or p.get("handled")}
+				if all(n in handled or (type(archived) is int and n <= archived) for n in last["posts"]):
+					updated["acknowledged_at"] = now
+			updated["stalled"] = updated.get("acknowledged_at") is None and now - last["attempted_at"] >= 300
+			if updated != last:
+				_write_json(path, updated)
+				api.log(_wake_summary(updated))
+			if (updated.get("acknowledged_at") is None or not pending or max(pending) <= max(last["posts"])
+			        or turn == last["turn"] or now - last["attempted_at"] < 120):
+				return
+		if not idle or _pause_state(api.state_path(PAUSE_FILE), owner) is not False:
+			return
+		settings = M.P.saved_settings(api.state_dir, M.CONFIG)
+		if (not M.P.context_limits("gpt", M.CONFIG, settings)["task_loop_enabled"]
+		        or not _loop_quota(api.state_dir, "gpt", M.CONFIG, settings, now)):
+			return
+		with open(M.GUARD, "a+") as guard:
+			M.lock_ex(guard)
+			posts, cursor = M.read_inbox(locked=True)
+			pending = _wake_posts(posts, cursor, owner)
+			current = _read_json(api.state_path("task-loop.lease"))
+			if (not pending or (last and max(pending) <= max(last["posts"])) or _install_pending()
+			        or _loop_record() != rec or not isinstance(current, dict) or current.get("token") != lease["token"]
+			        or M.read_lock() != owner or M.owner_state(owner) != "alive"
+			        or _pause_state(api.state_path(PAUSE_FILE), owner) is not False
+			        or provider.transcript_turn(found[0], thread, project_dir) != (turn, True)):
+				return
+			# Persist uncertainty first. A crash or timeout must never replay this attempt.
+			wake = dict(fence=fence, thread=thread, turn=turn, posts=pending, attempted_at=now,
+			            queue="uncertain", stalled=False)
+			_pc().state_files().write_json(path, wake)
+		result = api.run(["codex", "queue", "--thread", thread, "--message", WAKE_MESSAGE], timeout=8)
+		if result["ok"]:
+			wake.update(queue="accepted", receipt_at=time.time())
+		elif not result["timed_out"]:
+			wake["queue"] = "failed"
+		_write_json(path, wake)
+		api.log(_wake_summary(wake))
+
 	def _spawn_loop():
 		"""Start the loop as a detached process; the time is noted, so that `task-loop status` can say "starting" until the first heartbeat."""
 		try:
@@ -2370,7 +2478,8 @@ def register(api):
 				api.log(line)
 			else:
 				try:
-					_post_master(line)
+					if not _post_master(line, lock["fence_token"]):
+						continue
 				except Exception as ex:
 					error = "inbox post failed (%s)" % _short_error(ex)
 					continue
@@ -2633,6 +2742,12 @@ def register(api):
 			lines = []
 			text += "; no verified master here"
 		print("task loop: " + text)
+		if owner and owner.get("provider") == "gpt" and owner.get("thread_id"):
+			wake = _wake_record(api.state_path(WAKE_FILE), owner)
+			if wake is None:
+				print("Codex wake warning: unreadable delivery record, reminders suspended")
+			elif wake:
+				print(_wake_summary(wake))
 		for line in lines:
 			if line.startswith(WAITING_PREFIX):
 				print(line)
@@ -3290,6 +3405,7 @@ def register(api):
 	api.on_prompt(on_prompt_loop)
 	api.on_stop(on_stop_loop)
 	api.on("master_claim", on_master_claim)
+	api.on("loop_tick", on_wake_tick)
 	api.on("t_add", on_t_add)
 	api.on("t_status", on_t_status)
 	api.on("t_done", on_t_done)

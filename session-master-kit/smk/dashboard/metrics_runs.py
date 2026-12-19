@@ -79,12 +79,13 @@ def _run_links(stats_rows, ledger_rows):
 		for run in shared.reporting.jsonl(os.path.join(shared.M.STATE, filename)):
 			key, job = run.get("project_id", "home"), run.get("job")
 			if job and run.get("session"):
-				by_id[key, run["session"]] = dict(by_name.get((key, job), {}), agent=job,
+				entry = by_run.get((key, run["run_id"])) if run.get("run_id") else by_name.get((key, job))
+				by_id[key, run["session"]] = dict(entry or run, agent=job,
 				                                  provider=run.get("provider") or "gpt")
 	identified = {(key, entry["agent"]) for (key, _), entry in by_id.items()}
 	for row in ledger_rows:
 		key = row.get("project_id", "home")
-		entry = by_run.get((key, row.get("run_id"))) or by_name.get((key, row.get("agent")))
+		entry = by_run.get((key, row["run_id"])) if row.get("run_id") else by_name.get((key, row.get("agent")))
 		links[id(row)] = dict(row, tasks=_run_tasks(row, entry), _identified=(key, row.get("agent")) in identified)
 	for row in stats_rows:
 		key = row.get("project_id", "home")
@@ -96,12 +97,15 @@ def _run_links(stats_rows, ledger_rows):
 		if kind == "session":	# a sub-agent's session field names its parent
 			ids.extend(_session_keys(row, path.rsplit("/", 1)[-1]))
 		name = row.get("agent") or row.get("job") or kind.partition("agent:")[2].partition(":")[0]
-		entry = by_run.get((key, row.get("run_id"))) or next((by_id[key, aid] for aid in ids if (key, aid) in by_id), by_name.get((key, name)))
+		entry = by_run.get((key, row["run_id"])) if row.get("run_id") else next((by_id[key, aid] for aid in ids if (key, aid) in by_id), by_name.get((key, name)))
 		if entry and entry.get("provider") and row.get("provider") and reg.canonical_provider(entry["provider"]) != reg.canonical_provider(row["provider"]):
 			entry = None
 		tasks = _run_tasks(row, entry)
 		if entry or tasks or row.get("job") or row.get("agent") or row.get("agent_id"):
-			links[id(row)] = dict(entry or {}, agent=(entry or {}).get("agent") or name, tasks=tasks, project_id=key)
+			link = dict(entry or {}, agent=(entry or {}).get("agent") or name, tasks=tasks, project_id=key)
+			if row.get("run_id"):
+				link["run_id"] = row["run_id"]
+			links[id(row)] = link
 	return links
 
 
@@ -165,6 +169,8 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None, reasons
 		for sr, start, end, sr_model, sr_jobs, sr_path, sr_agents, sr_sessions in pool:
 			if sr.get("project_id", "home") != lr.get("project_id", "home"):
 				continue
+			if lr.get("run_id") and sr.get("run_id") and lr["run_id"] != sr["run_id"]:
+				continue
 			is_session = sr.get("kind") == "session"
 			if is_session and lr.get("provider") and sr.get("provider") and model[0] != sr_model[0]:
 				continue
@@ -221,6 +227,8 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None, reasons
 			link = links.get(id(sr), {})
 			tasks = (links[id(lr)]["tasks"] if lr.get("tasks") else link.get("tasks")) or links[id(lr)]["tasks"]
 			stats_label[id(sr)] = dict(links[id(lr)], tasks=tasks)
+		elif lr.get("run_id") and label.get("run_id") and lr["run_id"] != label["run_id"]:
+			continue
 		elif score[0] == 2 and _stats_fresh(sr) == shared.ledger.num(lr.get("tokens")):
 			# Older summaries also recorded the same transcript under its task number.
 			ledger_matched[id(lr)] = sr
@@ -361,15 +369,16 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 			key = (event.get("project_id", "home"), str(event.get("id")), int(shared.ledger.num(event.get("tokens"))))
 			unnamed.setdefault(key, []).append(i)
 		else:
-			key = (event.get("project_id", "home"), str(event["agent"]).partition(" handoff ")[0], str(event.get("id")))
+			key = (event.get("project_id", "home"), str(event["agent"]).partition(" handoff ")[0], event.get("run_id"), str(event.get("id")))
 			charges.setdefault(key, []).append(i)
-			if key[2].isdigit():
-				task_links.setdefault(key[:2], {})[int(key[2])] = None
+			if key[3].isdigit():
+				task_links.setdefault(key[:3], {})[int(key[3])] = None
 	runs = [(r, labels[id(r)]) for r in stats_rows if id(r) in labels]
 	runs.extend((None, links[id(r)]) for r in ledger_rows if id(r) not in ledger_matched and r.get("tokens") is not None)
 	for sr, label in runs:
 		name, project = label.get("agent") or "", label.get("project_id", "home")
-		tasks = label.get("tasks") or task_links.get((project, name))
+		run_id = label.get("run_id")
+		tasks = label.get("tasks") or task_links.get((project, name, run_id)) or task_links.get((project, name, None))
 		if not tasks:
 			continue
 		if sr is None:
@@ -389,11 +398,12 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 		share, remainder = divmod(total, len(tasks))
 		output_share, extra_output = divmod(int(shared.ledger.num((sr or {}).get("output"))), len(tasks))
 		for n, task in enumerate(tasks):
-			key = (project, name, str(task))
-			if key not in charges and re.search(r"-\d{8}$", name):
-				key = (project, name[:-9], str(task))
 			amount = share + (0 if n else remainder)
-			indices = charges.pop(key, ())
+			indices = charges.pop((project, name, run_id, str(task)), ())
+			if not indices:
+				indices = charges.pop((project, name, None, str(task)), ())
+			if not indices and re.search(r"-\d{8}$", name):
+				indices = charges.pop((project, name[:-9], None, str(task)), ())
 			if not indices and amount:
 				# Older task events can lack the job name. Consume only one equal charge during the run.
 				pool = unnamed.get((project, str(task), amount), ())
@@ -403,7 +413,7 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 						pool.remove(i)
 						break
 			for i in indices:
-				result[i] = dict(events[i], tokens=0)
+				result[i] = dict(events[i], tokens=0, _run_replaced=True)
 			if window and not (sr and (sr.get("_native") or sr.get("_request_windows"))) and (
 					start >= window[1] or end < window[0]):
 				continue
@@ -411,6 +421,7 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 			event = dict(kind="t", event="tokens", id=task, project_id=project, agent=name,
 			             model=(sr or {}).get("model") or label.get("model_id") or label.get("model"),
 			             agent_kind=label.get("job_kind") or label.get("kind"), tokens=amount,
+				             _run_source="ledger" if sr is None else "measured",
 			             ts=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="seconds"))
 			if usd is not None:
 				event["_run_usd"] = usd / len(tasks)

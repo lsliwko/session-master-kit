@@ -141,6 +141,27 @@ class MergePatches(Iso):
 				self.assertEqual(self.contents("unit.py"), b"VALUE = 0\n")
 				self.assertEqual(set(os.listdir(self.proj)), before)
 
+	def test_malformed_patch_preserves_target(self):
+		"""Invalid paths and missing interior newlines leave the target unchanged."""
+		for name, data in (
+			("blank", b"--- x\n+++ \n@@ -1 +1 @@\n-a\n+b\n"),
+			("prefix", b"--- a/x\n+++ b/\n@@ -1 +1 @@\n-a\n+b\n"),
+			("interior", b"--- x\n+++ x\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n"),
+		):
+			with self.subTest(name=name):
+				self.put(self.proj, "x", b"a\nkeep\n")
+				r = self.run_master("merge-patches", self.proj, self.patch(name, data))
+				self.assertNotEqual(r.returncode, 0)
+				self.assertEqual(self.contents("x"), b"a\nkeep\n")
+
+	def test_unterminated_last_line(self):
+		"""A patch can remove the final newline without changing the replacement text."""
+		self.put(self.proj, "x", b"a\n")
+		patch = self.patch("final", b"--- x\n+++ x\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n")
+		r = self.run_master("merge-patches", self.proj, patch)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.contents("x"), b"b")
+
 	def test_unsafe_patch_path(self):
 		patch = self.patch("unsafe", b"--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+text\n")
 		r = self.run_master("merge-patches", self.proj, patch)

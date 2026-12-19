@@ -109,8 +109,8 @@ for verb, tpl in calls:
 approve_buttons = re.findall(r'<button\b[^>]*>Approve &amp; Close</button>', PAGE)
 ok(len(approve_buttons) == 2 and all("approve-close" in b and 'title="Approve and mark task done"' in b and ':disabled="busy"' in b for b in approve_buttons)
    and "can(t,'approve-close')" in PAGE and "can(modal.task,'approve-close')" in PAGE, "review approval buttons in task row and detail have tooltips and use the allowed action")
-ok(PAGE.count('title="Tasks awaiting review approval"') == 2 and PAGE.count("'Ready-to-merge: '") == 2
-   and "readyToMerge: tasks ? tasks.ready_to_merge : null" in APP, "overview and tasks header show the live review count with tooltips")
+ok(PAGE.count('title="Tasks in review"') == 2 and PAGE.count("'In review: '") == 2 and "Ready-to-merge" not in PAGE + APP
+   and "inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null" in APP, "overview and tasks header show the live review count as In review with tooltips")
 ok('@click="workerAction(w)"' in PAGE and 'x-show="w.action"' in PAGE and ':title="w.action === \'pause\' ? \'Pause worker\' : \'Resume worker\'"' in PAGE
    and "'/workers/' + w.id + '/' + w.action" in APP, "worker pause and resume use the controller action and tooltips")
 
@@ -124,6 +124,12 @@ ok(re.search(r"""<template x-for="\(n, i\) in \(q.tasks \|\| \[\]\)"[^\n]*<a :hr
    "Question info links each task without propagating the click to the row")
 ok('pt-2 pb-0 border-bottom-0' in questions and "group.topic && i === 0 ? 'pt-0' : 'pt-2'" in questions,
    "Topic headings have no bottom padding or divider and the first question has no top padding")
+ok("other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false))" in APP
+   and "concat(d.open, other.filter(q => q.turn === 'master'))" in APP,
+   "Questions waiting for master appear once, including conversations with an unhandled answer")
+ok("q.read === true ? 'btn-outline-secondary' : q.turn === 'author' ? 'btn-primary' : q.turn === 'answered' ? 'btn-success'" in questions
+   and "answered: 'Answered'" in APP and ":title=\"q.turn === 'author' ? 'Answer this question'" in questions,
+   "An unread master reply has a green Answered button with a tooltip")
 
 for what, text, needles in (
 	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
@@ -266,7 +272,9 @@ ok(dd({"tables": [{"name": "other"}]}) == "" and dd({}) == "", "database descrip
 # --- T205 / T211: page parity of the sub-agent row and the capitalised tags
 ok(PAGE.count("Work folder: ") >= 2 and "a.work_dir_size" in PAGE and "modal.agent.work_dir_size" in PAGE and "agentMeta(a)" in PAGE and "activeText(a)" in PAGE,
    "sub-agent row and details show work folder with size, provider/model/effort/inbox, timing")
-ok("function cap(" in APP and "DEPENDENCY_BLOCK_LABEL + ':' : cap(t.state)" in APP
+state_label = APP[APP.index("taskStateLabel(t) {"):APP.index("taskStateColor(t)")]	# the method source, checked per return
+ok("function cap(" in APP and "if (t.blocked_by?.length) return DEPENDENCY_BLOCK_LABEL + ':';" in state_label
+   and "return cap(t.state)" in state_label
    and all(n in PAGE for n in ("taskStateLabel(t)", "cap(t.importance)", "cap(a.state)", "cap(r.state)", "taskStateLabel(modal.task)")),
    "status, priority and state tags use shared labels, including the dependency block label")
 ok("cap(" not in "".join(re.findall(r'x-text="[^"]*(?:t\.model|m\.label|\.completed_model)[^"]*"', PAGE)), "model names never go through cap()")

@@ -375,9 +375,9 @@ class PluginAPI:
 
 		def go():
 			"""Start the detached process and register it as a process of the live master."""
-			default = self.state_path("spawn.log")
+			default = PC.checked_write_path(self.state_path("spawn.log"))
 			log = PC.checked_write_path(os.path.join(home.PROJECT, os.path.expanduser(log_path))) if log_path else default
-			if not home.under(log, os.path.dirname(PC.checked_write_path(default))):
+			if not home.under(log, os.path.dirname(default)):
 				allowed = self.config().get("spawn_logs", [])
 				if not isinstance(allowed, list) or not any(
 				        isinstance(p, str) and log == PC.checked_write_path(os.path.join(home.PROJECT, os.path.expanduser(p)))

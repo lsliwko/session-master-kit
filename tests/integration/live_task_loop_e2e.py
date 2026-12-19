@@ -230,12 +230,19 @@ class LoopE2E(unittest.TestCase):
 		time.sleep(2)
 		self.assertEqual(self.fx.loops(), [pid])
 
+	def register_worker(self, *args):
+		"""Register a live fixture process distinct from the master session."""
+		worker = self.fx.session()
+		pc = tkit.load_path("loop_platform", tkit.kit_path("platform_compat", root=SRC))
+		start = pc.process_row(worker.pid)["start"]
+		rc, out, err = self.a.run(*args, "--run-id", "fixture-run", "--worker-pid", str(worker.pid), "--worker-start", start)
+		self.assertEqual(rc, 0, out + err)
+
 	def test_link_unassigned_agent_and_snooze(self):
 		"""The master's inbox suggests a command that links the existing run and starts a snoozable task."""
 		self.one_loop(self.claim(self.a, "alpha"))
 		args = ("agent-add", "--from", "alpha", "worker", "checks", "--status", "worker.md")
-		rc, out, err = self.a.run(*args)
-		self.assertEqual(rc, 0, out + err)
+		self.register_worker(*args)
 		command = "master.py " + " ".join(args) + " --task N"
 		self.assertTrue(wait_for(lambda: any(command in p["text"] for p in self.fx.inbox())), self.fx.inbox())
 		rc, out, err = self.a.run(*args, "--task", "1")
@@ -272,8 +279,7 @@ class LoopE2E(unittest.TestCase):
 		with open(os.path.join(os.path.dirname(self.fx.master), "session-master-config.json"), "w", encoding="utf-8") as f:
 			json.dump(cfg, f)
 		self.a.run("t-add", "--title", "Beta", "Do beta")
-		with open(os.path.join(self.fx.state, "procs.json"), "w", encoding="utf-8") as f:
-			json.dump([{"kind": "agent", "agent": "job", "tasks": [1]}], f)
+		self.register_worker("agent-add", "--from", "alpha", "job", "checks", "--status", "job.md", "--task", "1")
 		self.one_loop(self.claim(self.a, "alpha"))
 		rc, out, err = self.a.run("prompt-hook", stdin="{}")
 		line = "waiting T2 — task_loop.max_parallel 1"

@@ -28,7 +28,9 @@ class ShellScripts(base.ShellScripts):
 		with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=10) as resp:
 			self.assertEqual(resp.status, 200)
 		again = self.script("dashboard.sh", "--dir", self.proj, "--port", str(port))
-		self.assertIn("already in use", again.stdout)
+		self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+		self.assertIn("dashboard already running", again.stdout)
+		self.assertIn("http://127.0.0.1:%d/" % port, again.stdout)
 		stop = self.script("dashboard.sh", "--dir", self.proj, "--port", str(port), "--stop")
 		self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
 		import time

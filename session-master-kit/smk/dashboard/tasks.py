@@ -160,8 +160,9 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 	return open_tasks, tasks_detail
 
 
-def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None):
-	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0."""
+def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=None):
+	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0.
+	With ONLY (a task number) collect just that completed task, however old, and let read errors propagate so a failure is not taken for absence."""
 	progress_by_id, history_by_id = progress or task_tokens._load_task_progress_db()
 	model_overrides = actions_core._load_task_model_overrides()
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
@@ -170,11 +171,13 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None):
 		for ev in shared.ledger.ledger_events(False):
 			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
 	except Exception:
-		pass
+		if only is not None:
+			raise
 	done_detail = []
 	try:
 		_, _, done_t = shared.ledger.t_load()
-		for block in reversed(done_t[-limit:]):
+		picked = [b for b in done_t if shared.ledger.t_num(b) == only][-1:] if only is not None else reversed(done_t[-limit:])
+		for block in picked:
 			tid = shared.ledger.t_num(block)
 			title = shared.ledger.q_title(block)
 			ledger_status = shared.ledger.q_field(block, "Status")
@@ -213,5 +216,6 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None):
 			item["override_model"] = str(ov_pm.get("model") or "")
 			done_detail.append(item)
 	except Exception:
-		pass
+		if only is not None:
+			raise
 	return done_detail

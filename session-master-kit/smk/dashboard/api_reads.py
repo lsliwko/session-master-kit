@@ -15,6 +15,8 @@ from smk.dashboard import render
 from smk.dashboard import shared
 from smk.dashboard import snapshot
 from smk.dashboard import snapshot_live
+from smk.dashboard import task_tokens
+from smk.dashboard import tasks
 
 
 def get_meta(ctx, _query):
@@ -91,12 +93,24 @@ def get_usage(_ctx, query):
 
 
 def _find_task(snap, tid):
-	"""(task, is_open) for task id TID among open and recently completed tasks; 404 when absent."""
+	"""(task, is_open) for task id TID among open and recently completed tasks, then among older completed tasks of the ledger
+	(built for that one task only, the snapshot lists stay as they are); 404 when absent, 503 when the ledger cannot be read."""
 	n = api_core._parse_id(tid, "T")
 	for is_open, key in ((True, "tasks_detail"), (False, "recent_done_tasks")):
 		for t in snap.get(key) or []:
 			if int(t.get("id") or 0) == n:
 				return t, is_open
+	try:
+		found = tasks._collect_recent_done_tasks(only=n)
+		if found:
+			item = found[0]
+			task_tokens._apply_task_usage(item, task_tokens._collect_task_usage_by_id(stats_rows=snap.get("_stats_rows")).get(n))
+			questions._add_task_question_links([item], snap.get("questions_detail") or [], snap.get("other_questions") or [], shared.ledger.ledger_events(False))
+			if shared.M.PROJECTS:
+				item.setdefault("project_id", shared.ledger.project_ids(shared.ledger.ledger_events(False)).get(("t", str(n)), "home"))
+			return item, False
+	except Exception:
+		raise api_core.ApiError(503, "unavailable", "completed tasks could not be read; try again")
 	raise api_core.ApiError(404, "not_found", "task T%d not found" % n)
 
 
@@ -163,6 +177,8 @@ def get_question(_ctx, query, qid):
 	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
 	if "decision_export" in thread:
 		q["decision_export"] = thread["decision_export"]
+	if "closure" in thread:	# explicit marker of a q-done close; absent on older and on answered questions
+		q["closure"] = thread["closure"]
 	if query is not None:
 		paths, cache = _question_paths(thread), {}
 		for msg in q["messages"]:

@@ -10,6 +10,41 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.6.0 - 2026-12-19
+
+### Added
+
+- On master claim or reclaim, install the incoming provider’s project hooks and refresh existing hook files for other supported hosts. Templates cover Claude Code, Codex, Copilot, Cursor, Gemini CLI, Antigravity, Windsurf and Devin Desktop. The `master-hooks` inbox notice lists paths, events and results. SMK backs up existing files before changes and reports failures without undoing the claim.
+- `master.py hook-status` compares project settings with hook templates. Supply `--host-report FILE` to check trust and enablement. The command shows recent execution from the report or local command audit.
+- Wake an idle Codex master from the task loop with one fixed reminder when unread task-loop or dashboard notices exist for the current claim. Delivery tracks queueing, the next turn and inbox acknowledgement separately, warns once when stalled and never replays an uncertain attempt. Pause and stop, provider settings and quota apply. `task-loop status` shows the latest delivery.
+- Antigravity now supports `PreInvocation` hooks in `.agents/hooks.json`. With `main_context.auto_compact` enabled, SMK requests `/compact` in Antigravity or `/compress` in Gemini CLI at the hard limit. Execution depends on host support.
+- `master.py report --weekly` summarizes task outcomes and decisions from the ledger. Use `--by task` or `--by questions` for one breakdown and `--md` to save it.
+- External workers can register a process ID and start time with `agent-add --worker-pid PID --worker-start START`. Reuse `--run-id ID` when retrying `agent-done` to count usage once. Later runs of the same job retain their own totals.
+- `q-done` marks master closures with `closure: "master"`, so reports no longer count them as user decisions.
+- The dashboard API adds `in_review` to `GET /tasks` and `linked_tasks` to questions. `GET /tasks/{id}` and reopen now work beyond the 50 most recent completions in the current ledger. Agent rows show `drift` evidence, and `recurring_error` flags unavailable recurring entries.
+
+### Changed
+
+- `q-handled` separates new from unchanged answers, keeps the original note on a repeat and refuses a batch containing an untracked number.
+- Forced replacement in `agent-done` and `merge-copies` saves the earlier report as `JOB.prev-HASH.md`.
+- A time-only run reports unknown tokens instead of zero, and partial totals are marked. `t-done` and `t-prerelease` warn about unfinished linked agents or missing token counts without blocking.
+- `ready_to_merge` remains as a legacy alias of `in_review` and does not imply merge readiness.
+- Dashboard write validation is stricter. `PATCH /tasks/{id}` requires `version`. Start, pause, resume, prioritize and reopen reject non-empty bodies. Close, answer, follow-up and quota requests reject unknown keys or wrong types with `400`. Quota rejects an invalid percentage or window with `422`.
+
+### Fixed
+
+- Resolve the project root before checking Gemini hook settings for links.
+- Hook refresh and `hook-status` now use the running kit’s templates when the kit is outside the project. The generated commands keep the correct project even when the host runs them from another directory.
+- Question reports distinguish decisions already made from wait times for the latest follow-up. Reopening a question no longer makes the report say that nobody answered it.
+- Dashboard refreshes retry timed-out reads and update the last successful refresh time only after all phases finish. Writes are never retried automatically.
+- Hide time-based progress estimates for inactive workers. Show stale heartbeats separately from worker state.
+- Prevent a late completion from taking a replacement worker's file claims or forwarding its stale reports.
+- `agent-done` checks only the completed job’s work folders and copies during cleanup. Shared folders and nested copies remain protected.
+- The claim summary counts unread posts without attributing new hook reports to earlier sessions.
+- Plugin processes can use their default log when the system resolves a temporary folder through a path alias on macOS.
+- Display malformed inbox text safely and count handled posts correctly.
+- `merge-patches` rejects empty patch paths and unterminated lines before end of file.
+
 ## 12.5.0 - 2026-12-19
 
 ### Added

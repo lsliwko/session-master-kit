@@ -81,6 +81,15 @@ def _update_package():
 	ok(rc == 0, "update 11.9.0 -> new exits 0", out)
 	k = p + "/session-master-kit"
 	new_tree = tree(NEW + "/session-master-kit")
+	with open(NEW + "/session-master-kit/VERSION", encoding="utf-8") as f:
+		current = f.read().strip()
+	guide = "UPGRADE-11.9.0-%s.md" % current
+	with open(os.path.join(k, guide), "rb") as f:
+		notes = f.read()
+	ok(notes.startswith(("# Upgrade from 11.9.0 to %s\n" % current).encode("utf-8")), "upgrade guide names the version range")
+	# The generated guide remains part of project history across rollback and retries.
+	new_tree[guide] = hashlib.sha256(notes).hexdigest()
+	rollback_tree = dict(old_tree, **{guide: new_tree[guide]})
 	ok(tree(k) == new_tree, "installed tree equals the new kit (readers/ gone, smk/ there)", sorted(set(tree(k).items()) ^ set(new_tree.items()))[:4])
 	ok(not os.path.exists(k + "/readers"), "old readers/ folder moved away")
 	lines = [l for l in out.splitlines() if l.startswith(("new ", "updated "))]
@@ -90,7 +99,7 @@ def _update_package():
 	rc2, o2 = run(NEW, p); ok(rc2 == 0 and "0 new, 0 updated" in o2, "second update changes nothing", o2)
 	rc3, o3 = run(NEW, p, "--rollback")
 	ok(rc3 == 0, "rollback exits 0", o3)
-	ok(tree(k) == old_tree, "rollback gives back the 11.9.0 tree byte for byte", sorted(set(tree(k).items()) ^ set(old_tree.items()))[:4])
+	ok(tree(k) == rollback_tree, "rollback restores 11.9.0 byte for byte and keeps the guide", sorted(set(tree(k).items()) ^ set(rollback_tree.items()))[:4])
 	v = subprocess.run([sys.executable, "-I", k + "/master.py", "version"], env=dict(ENV, CLAUDE_PROJECT_DIR=p, CLAUDE_MASTER_DIR=p + "/state"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=p)
 	ok(v.returncode == 0, "rolled-back kit runs", v.stdout)
 	# 2. leftovers: a changed retired file stays; with --prune it moves to pruned
@@ -129,7 +138,7 @@ def _update_package():
 	    rc, out = run(NEW, p)
 	    ok(rc == 0 and tree(k) == new_tree, "n=%d: the next install finishes the update" % n, out)
 	    rc, out = run(NEW, p, "--rollback")
-	    ok(rc == 0 and tree(k) == old_tree, "n=%d: rollback after the finished update gives 11.9.0" % n, out)
+	    ok(rc == 0 and tree(k) == rollback_tree, "n=%d: rollback restores 11.9.0 and keeps the guide" % n, out)
 	assert not fails, "; ".join(fails)
 	shutil.rmtree(T, ignore_errors=True)
 	return "11.9.0 -> this kit: update, rollback, %d interrupted installs, changed retired file, --prune" % len(KILLS)

@@ -198,11 +198,11 @@ def _answer_post_id(answer_id):
 	return None
 
 
-def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, owner=None):
+def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, owner=None, report=None):
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
 	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint.
-	ANSWER_ID makes answer delivery idempotent, returning the number of an existing post on retry."""
+	ANSWER_ID makes answer delivery idempotent. Return None if REPORT lost its claim before delivery."""
 	os.makedirs(os.path.dirname(master_lock.INBOX), exist_ok=True)
 	entry = {"ts": timefmt.format_local(), "from": sender, "pid": processes.session_pid(), "text": text}
 	entry["project_id"] = project_id or ((home.PROJECTS.selected or running.agent_project(sender) or home.PROJECTS.current()) if home.PROJECTS else "home")
@@ -215,6 +215,11 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 		entry["answer_id"] = answer_id
 	with open(master_lock.GUARD, "a+") as g:
 		locking.lock_ex(g)
+		if report is not None:
+			if not any(e.get("agent") == report["agent"] and e.get("run_id") == report["run_id"]
+			           and e.get("reporting") == report["reporting"] for e in running.read_procs()):
+				return None
+			entry["run_id"] = report["run_id"]
 		if owner is not None:
 			entry["fence"] = master_lock.verify_owner_fence(owner)["fence_token"]
 		recover_archive(locked=True)
@@ -252,7 +257,9 @@ def inbox_collapse(unread, full=False, lock=None):
 	"""T80: (own posts skipped, display lines). Repetitive posts (same text apart from task numbers, from the same sender) fold into one line."""
 	me = -1 if full or not unread else processes.session_pid()	# one process lookup for all posts
 	own = [] if full else [i for i, e in unread if _inbox_own(e, lock, me)]
-	rest = [(i, e) for i, e in unread if i not in own]
+	# Normalize malformed text for display only, leaving stored posts intact.
+	rest = [(i, e if isinstance(e.get("text"), str) else dict(e, text=str(e.get("text", ""))))
+	        for i, e in unread if i not in own]
 	groups = {}
 	for i, e in rest:
 		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
@@ -276,11 +283,12 @@ def inbox(recipient=None, full=False):
 	"""Print the unread inbox posts (optionally only those for RECIPIENT; FULL shows whole texts)."""
 	posts, cur = read_inbox()
 	unread = [(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled")]
+	handled = len(posts) - len(unread)
 	if recipient:
 		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
 	own, lines = inbox_collapse(unread, full, master_lock.read_lock())
 	if not lines:
-		print(f"inbox empty ({len(posts)} handled)" + (f" for {recipient}" if recipient else "") + (f"; {own} own post(s) skipped" if own else ""))
+		print(f"inbox empty ({handled} handled)" + (f" for {recipient}" if recipient else "") + (f"; {own} own post(s) skipped" if own else ""))
 		return
 	for l in lines:
 		print(l)

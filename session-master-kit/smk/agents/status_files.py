@@ -1,5 +1,6 @@
 """Agent status files: last lines, final state, hand-off hint and the report text."""
 import glob
+import hashlib
 import os
 import re
 import time
@@ -264,8 +265,18 @@ def copy_status_path(job, root, status):
 		return PC.checked_write_path(path)
 
 
+def registered_copy_status(path):
+	"""Recognize the exact absolute report of a registered copy after the launch environment is gone."""
+	if os.path.isabs(path):
+		for row in running.read_procs():
+			if (row.get("kind") == "agent" and row.get("status_root") and row.get("agent")
+			    and _norm_status(row.get("status")) == _norm_status(path)):
+				return copy_status_path(row["agent"], row["status_root"], path)
+
+
 def collect_status(job, root, status, *, force=False, dry=False):
-	"""Return whether a final report needs copying. Publish only that file, preserving its bytes."""
+	"""Return whether a final report needs copying. Publish only that file, preserving its bytes. A forced replacement first keeps the
+	earlier report as `<job>.prev-<sha256 prefix>.md` (a suffixed helper of the job's status file; the same report is kept once)."""
 	src = copy_status_path(job, root, status)
 	if not src or not status_final(src, decorated=True):
 		return False
@@ -274,10 +285,15 @@ def collect_status(job, root, status, *, force=False, dry=False):
 		data = report.read()
 	if os.path.exists(dst):
 		with open(dst, "rb") as existing:
-			if existing.read() == data:
-				return False
+			old = existing.read()
+		if old == data:
+			return False
 		if not force:
 			raise FileExistsError(f"keeping different project status {dst} (use --force to replace it)")
+		if not dry:	# the report of the earlier run stays next to the new one, named by its content
+			kept = PC.checked_write_path("%s.prev-%s.md" % (os.path.splitext(dst)[0], hashlib.sha256(old).hexdigest()[:12]))
+			if not os.path.exists(kept):
+				PC.state_files().write_file(kept, old)
 
 	def exclusive(tmp, path):
 		"""A concurrent creator wins even after the existence check."""
@@ -319,8 +335,11 @@ def status_res():
 	sd = PC.posix_path(home.TOOLING.get("status_dir", "docs/agent-status")).rstrip("/")
 	absolute = re.escape(PC.posix_path(os.path.join(home.REPO, sd)))
 	prefix = r"""(?:[^\s`"'(\[{<*]+/)?""" + re.escape(sd.strip("/"))
-	path = r"""((?:%s|%s)/[\w.\-]+\.md)(?=[)`"'\]}>*.,;:]*(?:\s|$))""" % (absolute, prefix)
-	return re.compile(r"""(?i)status file:?\s*[`"'(\[{<* \t]*""" + path), re.compile(path)
+	path = r"""((?:%s|%s)/[\w.\-]+\.md)(?=[)`"'\]}>*.,;:]*(?:\s|$))"""
+	# An explicitly named absolute copy path may contain spaces before the status directory.
+	named = r"""(?i)status file(?:\*\*)?:?\s*[`"'(\[{<* \t]*"""
+	copy = r"""(?:[A-Za-z]:)?/[^\r\n`"'<>]*?/""" + re.escape(sd.strip("/"))
+	return re.compile(named + path % (absolute, copy + "|" + prefix)), re.compile(path % (absolute, prefix))
 
 
 def briefs_dir():

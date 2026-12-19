@@ -78,6 +78,8 @@ class CompactReadyCommand(BASE.Project):
 		super().setUp()
 		rc, out, err = self.run_k("master.py", "claim", "m-idle")
 		self.assertEqual(rc, 0, out + err)
+		self.assertIn("master-hooks", self.run_k("master.py", "inbox")[1])
+		self.assertEqual(self.run_k("master.py", "ack", "1")[0], 0)
 		self.handover = os.path.join(self.proj, "docs", "handover.md")
 		with open(self.handover, "w") as f:
 			f.write("# Handover\n")
@@ -88,6 +90,7 @@ class CompactReadyCommand(BASE.Project):
 		for p in self.sleepers:
 			p.kill()
 			p.wait()
+			p.stdin.close()
 
 	def ready(self, *args):
 		"""Run compact-ready and return (exit code, parsed --json document)."""
@@ -143,7 +146,7 @@ class CompactReadyCommand(BASE.Project):
 		rc, doc = self.ready()
 		self.assertEqual(rc, 1)
 		self.assertIn("1 unread inbox post(s)", doc["reasons"][0])
-		rc, out, err = self.run_k("master.py", "ack", "1")
+		rc, out, err = self.run_k("master.py", "ack", "2")
 		self.assertEqual(rc, 0, out + err)
 		self.assertEqual(self.ready()[0], 0)
 
@@ -215,7 +218,7 @@ class CompactReadyCommand(BASE.Project):
 		self.assertIn("compaction deferred: 1 unread inbox post(s)", out)
 		self.assertNotIn("COMPACT NOW", out)
 		self.assertNotIn("TIME TO COMPACT", out)
-		self.assertEqual(self.run_k("master.py", "ack", "1")[0], 0)
+		self.assertEqual(self.run_k("master.py", "ack", "2")[0], 0)
 		out = self.prompt(tp)
 		self.assertIn("COMPACT NOW", out)
 		self.assertNotIn("deferred", out)

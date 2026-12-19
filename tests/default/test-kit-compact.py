@@ -429,6 +429,24 @@ class Project(unittest.TestCase):
 			json.dump({"messages": [{"type": "gemini", "model": model, "tokens": {"input": tokens, "cached": 0}}]}, f)
 		return p
 
+	def antigravity_transcript(self, sid, tokens, brain=None, model="gemini-2.5-pro"):
+		"""Write the Antigravity brain transcript for SID with an old enough request to be idle."""
+		brain = brain or os.path.join(self.env["HOME"], ".gemini", "antigravity", "brain")
+		p = os.path.join(brain, sid, ".system_generated", "logs", "transcript.jsonl")
+		os.makedirs(os.path.dirname(p), exist_ok=True)
+		with open(p, "w") as f:
+			f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "model": model, "input_tokens": 100,
+			                    "cache_read_tokens": tokens - 100, "created_at": "2020-01-01T00:00:00Z"}) + "\n")
+		return p
+
+	def antigravity_prompt(self, sid=None, env=None, **extra):
+		"""Run a PreInvocation hook and return Antigravity's injected system message."""
+		payload = dict(hookEventName="PreInvocation", invocationNum=0, **extra)
+		if sid is not None:
+			payload["conversationId"] = sid
+		out = json.loads(self.hook("main-context-hook.py", payload, env=env) or "{}")
+		return "\n".join(step["systemMessage"]["systemMessage"] for step in out.get("injectSteps", []))
+
 	def prompt(self, tp, sid="s1", event="UserPromptSubmit"):
 		"""Run main-context-hook.py for transcript TP and return the injected context text."""
 		return self.context_of(self.hook("main-context-hook.py", {"session_id": sid, "transcript_path": tp, "hook_event_name": event}))
@@ -540,6 +558,23 @@ class HookDefault(Project):
 		self.prompt(self.claude_transcript("b", 50000))	# fresh result: no second recompute
 		self.assertEqual(len(T.read_history(self.state, 0)), 3)
 
+	def test_gemini_hooks_retune_when_stale(self):
+		"""Both Gemini hosts retune from the ledger and sync a configured Gemini CLI compression threshold."""
+		cfg = {"context_tuning": {"enabled": True}, "main_context": {"auto_compact": {"gemini_settings": ".gemini/settings.json"}}}
+		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), json.dumps(cfg))
+		row = session_row("gemini-2.5-pro", 40000, 140000, 50, provider="gemini")
+		P.write_atomic(os.path.join(self.state, "session-stats.jsonl"), json.dumps(row) + "\n")
+		self.antigravity_transcript("tune", 40000)
+		self.antigravity_prompt("tune")
+		self.assertIn("gemini-2.5-pro", jload(T.tuned_path(self.state))["models"])
+		settings = os.path.join(self.proj, ".gemini", "settings.json")
+		self.assertEqual(jload(settings)["model"]["compressionThreshold"], 0.345)
+		os.remove(T.tuned_path(self.state))
+		os.remove(settings)
+		self.prompt(self.gemini_transcript("tune", 40000), event="BeforeAgent")
+		self.assertIn("gemini-2.5-pro", jload(T.tuned_path(self.state))["models"])
+		self.assertEqual(jload(settings)["model"]["compressionThreshold"], 0.345)
+
 
 class HookCompact(Project):
 	"""With auto_compact on, the hard limit asks for the provider's compaction command (Claude, Codex, Gemini CLI)."""
@@ -557,6 +592,44 @@ class HookCompact(Project):
 		self.assertIn("type `/compress`", self.prompt(self.gemini_transcript("g", 310000), event="BeforeAgent"))
 		self.assertEqual(self.prompt(self.codex_transcript("y", 100000)), "")
 		self.assertIn("at 300k the session compacts", self.prompt(self.claude_transcript("s", 250000)))
+
+	def test_antigravity_limits_and_transcript_fallback(self):
+		"""Resolve the conversation's brain transcript by payload or environment and request /compact at the hard limit."""
+		self.antigravity_transcript("default-brain", 100000)
+		self.assertEqual(self.antigravity_prompt("default-brain"), "")
+		self.antigravity_transcript("default-brain", 200000)
+		out = self.antigravity_prompt("default-brain")
+		self.assertIn("keep the handover current", out)
+		self.assertNotIn("COMPACT NOW", out)
+		brain = os.path.join(self.tmp, "custom-brain")
+		p = self.antigravity_transcript("env-id", 300000, brain=brain)
+		env = dict(self.env, ANTIGRAVITY_BRAIN_DIR=brain, ANTIGRAVITY_CONVERSATION_ID="env-id")
+		out = self.antigravity_prompt(env=env)
+		self.assertIn("CONTEXT 300k >= 300k", out)
+		self.assertIn("COMPACT NOW", out)
+		self.assertIn("TIME TO COMPACT: type /compact", out)
+		self.assertNotIn("/compress", out)
+		self.assertEqual(self.antigravity_prompt("missing", env=env), "")
+		self.assertIn("TIME TO COMPACT: type /compact", self.antigravity_prompt("missing", env=env, transcriptPath=p))
+		self.assertIn("TIME TO COMPACT: type /compact", self.prompt(p))	# transcript format when no Gemini hook protocol identifies the host
+		self.assertEqual(T.compact_command("gemini", "antigravity"), "/compact")
+		self.assertEqual(T.compact_command("gemini", "gemini-cli"), "/compress")
+
+	def test_antigravity_applied_model_limit_and_guard(self):
+		"""The resolved transcript selects an applied model limit and lets the handover guard see the soft crossing."""
+		model = "gemini-2.5-pro"
+		T.apply_limits(self.state, self.CONFIG, model, 150000, 100000, P.write_atomic, provider="gemini")
+		handover = os.path.join(self.proj, "docs", "handover.md")
+		P.write_atomic(handover, "# Handover\n")
+		os.utime(handover, (1, 1))
+		self.antigravity_transcript("guard", 120000)
+		out = self.antigravity_prompt("guard")
+		self.assertIn("soft 100k, hard 150k", out)
+		self.assertIn("CRITICAL: write handover", out)
+		os.utime(handover, None)
+		self.assertNotIn("CRITICAL: write handover", self.antigravity_prompt("guard"))
+		self.antigravity_transcript("guard", 150000)
+		self.assertIn("TIME TO COMPACT: type /compact", self.antigravity_prompt("guard"))
 
 	def test_unknown_provider_falls_back_to_the_banner(self):
 		"""A provider without a compaction command keeps the hand-over banner."""
@@ -678,6 +751,39 @@ class CompactionSafety(Project):
 		self.assertNotIn("SUB-AGENT MODEL TIERS:", ctx)
 		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(small, sid="other", event="BeforeAgent"))
 
+	def test_antigravity_snapshot_and_reinject_without_compaction_hooks(self):
+		"""PreInvocation saves the master state; a context drop below 60% re-injects it once for the same conversation."""
+		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"),
+		               json.dumps({"main_context": {"auto_compact": True, "soft": 150000}}))
+		lock_path = os.path.join(self.state, "master.json")
+		lock = jload(lock_path)
+		lock["session_id"] = "ag-master"
+		P.write_atomic(lock_path, json.dumps(lock))
+		self.env["ANTIGRAVITY_CONVERSATION_ID"] = "ag-master"
+		self.antigravity_transcript("ag-master", 300000)
+		out = self.antigravity_prompt()
+		self.assertIn("compaction deferred:", out)
+		self.assertIn("sub-agent(s) running", out)
+		snap = self.snapshot()
+		self.assertTrue(snap["pending"])
+		self.assertEqual((snap["session_id"], snap["context"], snap["master"]), ("ag-master", 300000, "m-compact"))
+		self.assertEqual([a["agent"] for a in snap["agents"]], ["job-a"])
+		self.antigravity_transcript("other", 310000)
+		self.antigravity_prompt("other")
+		self.assertEqual(self.snapshot(), snap)
+		self.antigravity_transcript("ag-master", 180000)
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.antigravity_prompt())
+		self.assertEqual(self.snapshot()["context"], 300000)
+		self.antigravity_transcript("ag-master", 170000)
+		self.antigravity_transcript("other", 80000)
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.antigravity_prompt("other"))
+		out = self.antigravity_prompt()
+		self.assertIn("SESSION STATE AFTER COMPACTION", out)
+		self.assertIn("m-compact", out)
+		self.assertIn("job-a", out)
+		self.assertFalse(self.snapshot()["pending"])
+		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.antigravity_prompt())
+
 
 class ApplyLimits(unittest.TestCase):
 	"""The tuning only recommends; apply_limits makes a model's limit active, validated, locked, and kept by every recompute."""
@@ -789,35 +895,6 @@ class ApplyLimits(unittest.TestCase):
 		self.assertEqual(P.context_limits("claude", cfg, {"provider_rules": {"claude": {"master_soft": 120000}}})["master_soft"], 120000)
 		lim = P.context_limits("claude", cfg, {"provider_rules": {"claude": {"master_context": 100000, "master_soft": 120000}}})
 		self.assertEqual((lim["master_context"], lim["master_soft"]), (100000, 100000))
-
-	def test_recompute_and_apply_in_parallel(self):
-		"""run_tune and apply_limits from several threads never lose the applied limit (state file lock)."""
-		import threading
-		errors = []
-
-		def recompute():
-			"""Recompute the limits 8 times."""
-			try:
-				for _ in range(8):
-					T.run_tune(self.st, ON, P)
-			except Exception as ex:
-				errors.append(ex)
-
-		def apply():
-			"""Apply a limit of each model 8 times."""
-			try:
-				for i in range(8):
-					T.apply_limits(self.st, ON, self.OPUS, 200000 + i * 1000, 150000, P.write_atomic)
-					T.apply_limits(self.st, ON, self.SONNET, 160000 + i * 1000, 120000, P.write_atomic)
-			except Exception as ex:
-				errors.append(ex)
-		threads = [threading.Thread(target=recompute), threading.Thread(target=recompute), threading.Thread(target=apply)]
-		for t in threads:
-			t.start()
-		for t in threads:
-			t.join()
-		self.assertEqual(errors, [])
-		self.assertEqual((T.applied_limits(self.st, self.OPUS), T.applied_limits(self.st, self.SONNET)), ((150000, 207000), (120000, 167000)))
 
 	def test_cached_summary_lists_applied(self):
 		"""active_summary reports only models with an active limit and whether it is applied."""

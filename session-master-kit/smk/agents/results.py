@@ -38,23 +38,39 @@ def run_stats(args, quiet=False):
 	return out
 
 
-def _agent_done_unlock_files(name):
-	"""Release the file locks of a finished agent (best effort)."""
+def _current_run(name, entries):
+	"""Check that a job or agent ID still belongs to the completed run."""
+	current = [e for e in running.read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id"))]
+	if not entries:
+		return not current
+	return len(current) == 1 and any(e.get("agent") == current[0].get("agent") and
+		(e.get("run_id") == current[0].get("run_id") if e.get("run_id") else e == current[0]) for e in entries)
+
+
+def _agent_done_unlock_files(name, entries):
+	"""Check registration under the claim lease so a new holder cannot claim between check and release."""
+	def release():
+		"""Release only the finishing run's claims."""
+		if _current_run(name, entries):
+			file_locks.unlock_files(name, quiet=True)
 	try:
-		file_locks.unlock_files(name, quiet=True)
+		file_locks._with_file_locks_lease(release)
 	except Exception:
 		pass
 
 
-def finish_agent(job, reason, line=None, *, decorated=False, expected=None, force=False, **event):
-	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Returns the entries it ended.
+def finish_agent(job, reason, line=None, *, decorated=False, expected=None, force=False, account=None, **event):
+	"""The one end of the agent JOB (name or agent id) for every path; calling it again is harmless. Return the entries it ended
+	(or the matching entry for a handoff).
 
 	REASON and what it records in the registry entry:
 	  "agent-done"   done + ended (an existing end time stays)
 	  "status file"  the same + done_by / final; only when the latest STATUS is final and the entry is not done
 	  "archived"     nothing more (the caller has set the `archived` stamp)
 	  "orphaned"     ended + orphaned, only when the session is gone; the work is not finished, so no event and no marker
-	Then the file claims under the job name and the agent id are released, LINE is printed and the `agent_done` plugin event (fields
+	  "handoff"      account for the matching run without closing it or sending a completion event
+	ACCOUNT may record the run's tokens under the registry guard after EXPECTED is verified and return updated event fields.
+	Then the file claims under the job name and the agent id are released, LINE (text or callable) is printed and the `agent_done` plugin event (fields
 	EVENT) is sent once per agent: the marker `finished` (time of the event) prevents a second one. Only the first known token count
 	after an event without one is sent too, with `update` true. An entry that was done before it had a marker gets the event from
 	`agent-done` only. Work folders are not touched here: callers that may delete them do it afterwards."""
@@ -66,6 +82,10 @@ def finish_agent(job, reason, line=None, *, decorated=False, expected=None, forc
 		mine = [e for e in procs if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))]
 		if expected is not None and mine != [expected]:
 			return []
+		if account is not None:
+			event.update(account())
+		if reason == "handoff":
+			return mine
 		if mine:
 			send = False
 		for e in mine:
@@ -113,12 +133,14 @@ def finish_agent(job, reason, line=None, *, decorated=False, expected=None, forc
 			running.write_procs(procs)
 	if ended or not mine:
 		for n in names - {None, ""}:
-			_agent_done_unlock_files(n)
+			_agent_done_unlock_files(n, ended)
 	if line:
-		print(line)
-	if send:
+		print(line() if callable(line) else line)
+	if send and _current_run(job, ended):
 		tasks = event.pop("tasks", None)
 		payload = dict(dict(agent=job, tokens=None, model=None, kind=None, ledger_path=registry.LEDGER, reason=reason), **event)
+		if ended and ended[0].get("run_id"):
+			payload["run_id"] = ended[0]["run_id"]
 		tasks = tasks or next((list(e["tasks"]) for e in reversed(ended) if e.get("tasks")), None)
 		if tasks:
 			payload["tasks"] = tasks	# 10.2.0, only when linked
@@ -155,6 +177,8 @@ def _done_registry(a):
 		pass
 	if a.run_id is not None and (not a.run_id or len(reg) != 1 or reg[0].get("run_id") != a.run_id or not reg[0].get("external")):
 		raise KitError("agent-done: stale or ambiguous external run")
+	if len(reg) == 1:
+		a.run_id = reg[0].get("run_id")
 	if not tasks:
 		tasks = next((list(e["tasks"]) for e in reversed(reg) if e.get("tasks")), [])
 	handoff = next((e for e in reversed(reg) if not e.get("archived") and registry.agent_state(e) == "HANDOFF"), None)	# a successor continues its job
@@ -164,8 +188,10 @@ def _done_registry(a):
 	if seconds is None:
 		ent = next((e for e in reversed(reg) if e.get("added") and (not e.get("ended") or e.get("done_by") == "status file" or e.get("orphaned"))), None)
 		t0 = timefmt.parse_local(ent["added"]) if ent is not None else None
-		if t0 is not None:	# an agent already closed through its status file ran from registration to that close
-			seconds = max(int(((None if ent.get("orphaned") else timefmt.parse_local(ent.get("ended"))) or stopped or time.time()) - t0), 0)
+		closed = None if ent is None or ent.get("orphaned") else ent.get("ended")
+		stop = timefmt.parse_local(closed) if closed else None
+		if t0 is not None and not (closed and (stop is None or stop < t0)):	# an unreadable or earlier end time leaves the time unknown
+			seconds = max(int((stop or stopped or time.time()) - t0), 0)	# an agent already closed through its status file ran from registration to that close
 	a.handoff, a.reg, a.result, a.seconds, a.stopped, a.tasks = handoff, reg, result, seconds, stopped, tasks
 
 
@@ -174,9 +200,9 @@ def _done_tokens(a):
 	kind, model, name, reg, tasks, tokens = a.kind, a.model, a.name, a.reg, a.tasks, a.tokens
 	from_stats = False
 	stats_key = None
-	if tokens is None and a.stats:	# 9.1.0: no --tokens -> take them from the session-stats ledger (best effort)
+	if tokens is None and a.stats and not any(e.get("external") for e in reg):	# session stats cannot identify an external run
 		try:
-			ids = [e.get("agent_id") for e in running.read_procs() if e.get("kind") == "agent" and name in (e.get("agent"), e.get("agent_id")) and e.get("agent_id")]
+			ids = [e["agent_id"] for e in reg if e.get("agent_id")]
 			run_stats(["record"], quiet=True)
 			job = re.match(r"t\d+", name.lower())	# stats rows are named by task ("agent:T136 ..."), the job by "t136-..."
 			for key in ids + [name] + ([job.group(0)] if job else []):
@@ -189,7 +215,7 @@ def _done_tokens(a):
 			pass
 	dedupe = not reg or any(e.get("finished_tokens") for e in reg)	# the tokens of this run are already in the ledger
 	if tokens is None and tasks:	# a late link of a finished agent: its ledger row gets the tasks, its tokens go to them
-		old = registry.token_ledger_append(name, None, tasks, dedupe)
+		old = registry.token_ledger_append(name, None, None if a.run_id else tasks, dedupe, run_id=a.run_id)
 		if old and "tokens" in old:
 			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
 	entry = reg[-1] if reg else {}
@@ -200,8 +226,8 @@ def _done_tokens(a):
 	a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.provider, a.stats_key, a.tokens = dedupe, entry, from_stats, kind, model, model_id, provider, stats_key, tokens
 
 
-def _done_record(a):
-	"""Write the row of this agent into the token ledger."""
+def _done_record(a, *, guarded=False):
+	"""Write the row of this agent into the token ledger and return the resulting event fields."""
 	dedupe, entry, from_stats, kind, model, model_id, name, note, provider, result, rework, seconds, stats_key, tasks, tokens = a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.name, a.note, a.provider, a.result, a.rework, a.seconds, a.stats_key, a.tasks, a.tokens
 	record = tokens is not None or model is not None or result is not None or note is not None or rework is not None
 	if record:
@@ -233,12 +259,19 @@ def _done_record(a):
 			row["from_stats"] = True	# the dashboard counts the matching session-stats row once
 			row["agent_id"] = stats_key
 			row["transcript"] = "agent-%s" % stats_key
-		old = registry.token_ledger_append(name, row, tasks, dedupe)
+		old = registry.token_ledger_append(name, row, tasks, dedupe, run_id=a.run_id, guarded=guarded)
+		if a.run_id and old and old.get("tasks") and old["tasks"] != tasks:
+			if tasks:
+				print(f"NOTE: retaining the recorded task links for run {a.run_id}")
+			tasks[:] = old["tasks"]
 		if old and "tokens" in old:	# a repeated agent-done: the ledger row stays single, a late --task links the existing row
 			print(f"NOTE: the token ledger already holds {int(old.get('tokens', 0)):,} tokens of agent {name}: not added again"
 			      + (f"; linked to {','.join('T%d' % n for n in tasks)}" if tasks and not old.get("tasks") else ""))
 			tokens, model, kind = int(old.get("tokens", 0)), model or old.get("model"), kind or old.get("kind")
 	a.kind, a.model, a.tokens = kind, model, tokens
+	if not record and a.run_id and tasks:
+		registry.token_ledger_append(name, None, tasks, dedupe, run_id=a.run_id, guarded=guarded)
+	return dict(tokens=int(tokens) if tokens is not None else None, model=model, kind=kind or None)
 
 
 def _done_close(a):
@@ -246,16 +279,24 @@ def _done_close(a):
 	assets, files, from_stats, handoff, kind, minus, model, model_id, name, plus, provider, reg, seconds, stopped, tasks, tokens = a.assets, a.files, a.from_stats, a.handoff, a.kind, a.minus, a.model, a.model_id, a.name, a.plus, a.provider, a.reg, a.seconds, a.stopped, a.tasks, a.tokens
 	if not reg:
 		print(f"WARNING: agent {name} is not in the registry (nothing to close; check the name)", file=sys.stderr)
-	line = f"agent {name} {'handed off, its job stays open' if handoff else 'marked done'}" + (f" ({int(tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {model or '?'}, {kind or '?'})" if tokens is not None else "")
+	def line():
+		"""Render the completion after accounting, including any deduplicated token count."""
+		return f"agent {name} {'handed off, its job stays open' if handoff else 'marked done'}" + (f" ({int(a.tokens):,} tokens{' from the stats ledger' if from_stats else ''}, {a.model or '?'}, {a.kind or '?'})" if a.tokens is not None else "")
+
+	account = (lambda: _done_record(a, guarded=True)) if a.run_id else None
 	ledger_name = name
 	if handoff:	# not done: no end in the registry, no event; its own name in the tasks ledger, so the successor's tokens count too
+		if a.run_id and not finish_agent(name, "handoff", expected=reg[0], account=account):
+			raise KitError("agent-done: run changed during completion")
 		ledger_name = "%s handoff %s" % (handoff["agent"], handoff.get("agent_id") or time.strftime("%m%d-%H%M%S", time.localtime(stopped)))
-		print(line + status_files.handoff_hint(handoff))
+		print(line() + status_files.handoff_hint(handoff))
 	else:
 		ended = finish_agent(name, "agent-done", line, expected=reg[0] if a.run_id else None, tokens=int(tokens) if tokens is not None else None, model=model, kind=kind or None,
-		             provider=provider or None, model_id=model_id or None, tasks=tasks, force=a.force)
+		             provider=provider or None, model_id=model_id or None, tasks=tasks, force=a.force, account=account)
 		if a.run_id and not ended:
-			raise KitError("agent-done: external run changed during completion")
+			raise KitError("agent-done: run changed during completion")
+		a.reg = ended
+	tokens, model, kind = a.tokens, a.model, a.kind
 	if tasks:
 		if tokens is None:
 			print("tasks %s: no token count known (no --tokens, nothing in the stats ledger); add it with `master.py t-tokens %s TOKENS --agent %s`"
@@ -263,7 +304,7 @@ def _done_close(a):
 		if tokens is not None or seconds is not None:
 			try:
 				_submod("ledger").task_tokens_add(tasks, int(tokens) if tokens is not None else None, agent=ledger_name, model=model or model_id, agent_kind=kind,
-				                strict=False, seconds=seconds, skip_recorded=True)	# 10.8.1: no second record after t-tokens --agent
+				                strict=False, seconds=seconds, skip_recorded=True, run_id=a.entry.get("run_id"))
 			except (KitError, SystemExit) as ex:	# never fail agent-done over the tasks ledger
 				print(f"WARNING: tokens not written to the tasks ledger: {ex}", file=sys.stderr)
 		size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", files), ("plus", plus), ("minus", minus), ("assets", assets)) if v is not None}
@@ -277,6 +318,8 @@ def _done_close(a):
 def _done_finish(a):
 	"""Last steps: index use, clean-up of the work folder, stats brief, build hint."""
 	handoff, name, reg = a.handoff, a.name, a.reg
+	if not _current_run(name, reg):
+		return
 	_submod("index_use").done(name, reg)
 	if a.stats and os.environ.get("MASTER_NO_STATS") != "1":
 		try:
@@ -287,7 +330,7 @@ def _done_finish(a):
 		hints.build_hint()	# 9.6.0: last code agent done + build stale -> "compile now"
 	except Exception:
 		pass
-	if not handoff:
+	if not handoff and _current_run(name, reg):
 		signals.complete(name)	# removes the work folder and the copy of this agent when nothing keeps them; its decision is the last line
 
 
@@ -300,6 +343,7 @@ def agent_done(name, tokens=None, model=None, kind=None, task=None, seconds=None
 	_done_parse(a)
 	_done_registry(a)
 	_done_tokens(a)
-	_done_record(a)
+	if not a.run_id:
+		_done_record(a)
 	_done_close(a)
 	_done_finish(a)

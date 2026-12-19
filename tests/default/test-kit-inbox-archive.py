@@ -54,6 +54,22 @@ class InboxArchive(unittest.TestCase):
 		"""Archive all acknowledged posts."""
 		return self.archive.archive_state(0, ["inbox"])["inbox"]
 
+	def test_non_string_and_missing_text(self):
+		"""Both inbox views display posts with null or missing text."""
+		self.sf.append_jsonl(str(self.live), [dict(ROW, text=None)] * 3 + [{"from": "worker", "ts": "t"}])
+		for full in (False, True):
+			with contextlib.redirect_stdout(io.StringIO()) as out:
+				self.m.inbox(full=full)
+			self.assertIn("None", out.getvalue())
+			self.assertIn("worker:", out.getvalue())
+
+	def test_filtered_handled_count(self):
+		"""Filtering out another recipient's post leaves the handled count unchanged."""
+		self.sf.append_jsonl(str(self.live), [dict(ROW, to="bob"), dict(ROW, handled=True)])
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.m.inbox("alice")
+		self.assertIn("inbox empty (3 handled) for alice", out.getvalue())
+
 	def test_cursor_beside_inbox(self):
 		"""A .jsonl component in the state folder survives both reading and updating the cursor."""
 		self.assertEqual(self.m.read_inbox()[1], 2)

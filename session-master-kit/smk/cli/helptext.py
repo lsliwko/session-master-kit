@@ -113,6 +113,11 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"prompt-hook": """python3 -I session-master-kit/master.py prompt-hook  # 10.1.0: UserPromptSubmit hook: plugin on_prompt texts -> additionalContext (fails open)""",
 	"post-hook": """python3 -I session-master-kit/master.py post-hook    # 10.1.0: PostToolUse hook: plugin on_post_tool + large-output nudge + optional auto-reindex (fails open)""",
 	"session-hook": """python3 -I session-master-kit/master.py session-hook | event-hook   # 10.1.0: SessionStart hook / observe-only lifecycle events (PreCompact, PostCompact, SessionEnd ...) for plugins and compaction (fail open)""",
+	"hook-status": """python3 -I session-master-kit/master.py hook-status [--host HOST] [--host-report FILE] [--json]
+                                               # read-only comparison of project hooks, saved host trust and activity in the last 24 hours
+                                               # FILE is JSON with hooks[] or result.data[].hooks[]. Match sourcePath (absolute), eventName, matcher and command.
+                                               # Optional fields are enabled (boolean), trustStatus (trusted/untrusted) and lastObservedAt (UTC ending in Z).
+                                               # Shell guard activity also uses command-audit.jsonl. Local calls can appear there independently of host trust.""",
 	"command-audit": """python3 -I session-master-kit/master.py command-audit [--json]   # paired shell calls and permission causes from local hook events (enable with command_audit: true)""",
 	"lock-files": """python3 -I session-master-kit/master.py lock-files JOB PATH... [--session ID] | unlock-files JOB [PATH...] | file-locks   # 10.5.0: advisory file claims between agents; agent-done releases them""",
 	"fence": """python3 -I session-master-kit/master.py fence   # 10.5.0: the current fencing token of the master lock""",

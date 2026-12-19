@@ -48,8 +48,11 @@ def question_threads(events):
 			continue
 		if action == "set":
 			continue
+		thread.pop("closure", None)	# a later event ends an earlier closure; only an explicit `closure` key on a close or answer event sets it (never read from text)
 		if action == "close":
 			thread["turn"] = "closed"
+			if ev.get("closure"):
+				thread["closure"] = ev["closure"]
 			continue
 		side = "master" if action in ("add", "reply", "reopen", "superseded") else "author"
 		text = ev.get("text", "")
@@ -72,6 +75,8 @@ def question_threads(events):
 				message.update(handled_by=state["handled_by"], handled_at=state["handled_at"])
 		if ev.get("decision"):
 			message["decision"] = ev["decision"]
+		if action == "answer" and ev.get("closure"):
+			message["closure"] = thread["closure"] = ev["closure"]
 		if action == "superseded":
 			message["superseded"] = True
 		thread["messages"].append(message)

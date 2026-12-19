@@ -13,7 +13,8 @@ import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
-TMP = tempfile.mkdtemp(prefix="kitmsu-")
+# Maintenance rejects symlinked status paths. On macOS /var points to /private/var.
+TMP = os.path.realpath(tempfile.mkdtemp(prefix="kitmsu-"))
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
 PROJ = os.path.join(TMP, "proj")
 STATE = os.path.join(TMP, "state")
@@ -228,10 +229,11 @@ class Registry(unittest.TestCase):
 
 	def test_sync_status_done_idempotent(self):
 		"""A final status closes the agent once even with a trailing report."""
-		p1 = status("s-a", ["x", "STATUS: DONE ok"] + REPORT)
+		p1 = status("s-a", ["x"])
 		p2 = status("s-b", ["STATUS: DONE a prior round", "STATUS: WORKING", "still working"])
 		self.add("a", p1)
 		self.add("b", p2)
+		status("s-a", ["x", "STATUS: DONE ok"] + REPORT)
 		newly, _ = quiet(M.sync_status_done)
 		self.assertEqual([e["agent"] for e in newly], ["a"])
 		byname = {e["agent"]: e for e in M.read_procs()}
@@ -258,10 +260,13 @@ class Registry(unittest.TestCase):
 
 	def test_forward_reports_once_and_skips(self):
 		"""One inbox post per finished agent, a second call posts nothing; the master's own agent, an old file and an agent closed by agent-done are skipped."""
-		self.add("a", status("f-a", ["x"] + REPORT + ["STATUS: DONE"]), owner="other")
-		self.add("own", status("f-own", ["STATUS: DONE"]), owner="boss")
-		self.add("old", status("f-old", ["STATUS: DONE"], age=10 * 3600), owner="other")
-		self.add("closed", status("f-closed", ["STATUS: DONE"]), owner="other")
+		# Only reports produced after registration belong to the current run.
+		for name in ("a", "own", "old", "closed"):
+			self.add(name, status("f-" + name, ["working"]), owner="boss" if name == "own" else "other")
+		status("f-a", ["x"] + REPORT + ["STATUS: DONE"])
+		status("f-own", ["STATUS: DONE"])
+		status("f-old", ["STATUS: DONE"], age=10 * 3600)
+		status("f-closed", ["STATUS: DONE"])
 		procs = M.read_procs()
 		for e in procs:
 			if e["agent"] == "closed":
@@ -420,6 +425,20 @@ class WorkSweep(unittest.TestCase):
 			self.sweep.run(out=lambda line: None)
 			self.assertFalse(self.work.exists())
 			self.assertNotIn("held", M.read_procs()[0])
+
+	def test_completion_scope(self):
+		"""Check only matching copies and work folders at completion, including dated aliases."""
+		other = self.root / "other"
+		other.mkdir()
+		ctx = self.sweep.Context()
+		ctx.agents["other"] = [dict(agent="other", work_dir=str(other))]
+		ctx.copies = {"follow-up-20250101": dict(path=str(self.work)), "other": dict(path=str(other))}
+		with patch.object(self.sweep, "Context", return_value=ctx), patch.object(self.sweep, "decide", return_value=(False, "kept")) as decide:
+			self.sweep.complete("follow-up", out=lambda line: None)
+			self.assertEqual([c.args[1:3] for c in decide.call_args_list], [("copy", "follow-up-20250101"), ("work", "follow-up")])
+			decide.reset_mock()
+			self.sweep.collect(ctx)
+			self.assertEqual(decide.call_count, 4)
 
 	def test_artifacts(self):
 		"""A content match can release unique work. Cache cleanup is explicit and scoped."""

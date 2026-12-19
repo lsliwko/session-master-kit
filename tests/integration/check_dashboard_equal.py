@@ -47,6 +47,8 @@ class Side:
 		with open(registry, "w", encoding="utf-8") as f:
 			json.dump(agents, f)
 		self.proj = os.path.join(self.root, "fixproj")
+		# Only this fixture's machine ID varies with the temporary project path.
+		self.machine_id = "machine:" + itlib.modules()[0].project_id(self.proj)
 		self.kit = os.path.join(self.proj, "session-master-kit")
 		shutil.copytree(kit_source, self.kit, ignore=shutil.ignore_patterns("__pycache__", ".state", "plugins", "*.pid", "*.pyc"))
 		for old in ("session-master.json", "session-master-config.json"):
@@ -89,6 +91,9 @@ class Side:
 def normal(value, side, key=""):
 	"""JSON value with the clock, ports, folders and random ids replaced."""
 	if isinstance(value, dict):
+		if key == "machine_projects" and side.machine_id in value:
+			value = dict(value)
+			value["<MACHINE_HOME>"] = value.pop(side.machine_id)
 		return {k: normal(v, side, k) for k, v in value.items() if k not in ("version",)}
 	if isinstance(value, list):
 		return [normal(v, side, key) for v in value]
@@ -98,6 +103,8 @@ def normal(value, side, key=""):
 		return "<TIME>"
 	if isinstance(value, str) and key in ("server_id", "project_key"):
 		return "<ID>"
+	if key == "machine_home" and value == side.machine_id:
+		return "<MACHINE_HOME>"
 	if isinstance(value, str):
 		text = value.replace(side.root, "<ROOT>").replace(str(side.port), "<PORT>")
 		return _TS.sub("<TS>", text)

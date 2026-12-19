@@ -52,7 +52,7 @@ OWNED = {
 			'_normalize_provider_rules _save_model_limits '
 		),
 		'questions': (
-			'_add_task_question_links _collect_questions_detail _parse_md_fields _question_detail '
+			'_add_task_question_links _collect_questions_detail _parse_md_fields _question_detail _question_task_links '
 		),
 		'render': (
 			'REPOSITORY_URL _FAVICON_DATA_URI _FAVICON_SVG _active_time _fmt_dur _fmt_k _load_favicon _recorded_session_timing '

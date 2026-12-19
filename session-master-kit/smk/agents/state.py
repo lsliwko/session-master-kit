@@ -1,4 +1,5 @@
 """One read-only decision about an agent attempt for CLI, dashboard, supervision and task progress."""
+import math
 import os
 import re
 import time
@@ -36,13 +37,16 @@ def resolve(entry, project, root=None, line=None, now=None, probe=None):
 	if entry.get("archived"):
 		return result("ARCHIVED", "registry")
 	if worker and not exited:
-		identity = probe(dict(pid=worker, lstart=start))
-		if identity == "alive" and start and start != "0":
+		identity = probe(dict(pid=worker, lstart=start, role="agent-worker")) if type(worker) is int and worker > 1 else "unknown"
+		if identity == "alive" and isinstance(start, str) and start.strip() not in ("", "0"):
 			beat = observations.read(root, entry, "beat")
-			if beat and isinstance(beat.get("at"), (float, int)) and beat.get("worker_pid") == worker:
-				facts["heartbeat_age"] = max(0, int(now - beat["at"]))
-				if facts["heartbeat_age"] >= 60:
-					drift.append("stale-heartbeat")
+			if beat and isinstance(beat.get("at"), (float, int)) and math.isfinite(beat["at"]) and beat.get("worker_pid") == worker:
+				if beat["at"] - now > 60:	# a heartbeat from the future proves nothing about the worker
+					drift.append("future-heartbeat")
+				else:
+					facts["heartbeat_age"] = max(0, int(now - beat["at"]))
+					if facts["heartbeat_age"] >= 60:
+						drift.append("stale-heartbeat")
 			elif entry.get("agent_run"):
 				drift.append("missing-heartbeat")
 			if entry.get("done") or report in FINAL + ("HANDOFF",):

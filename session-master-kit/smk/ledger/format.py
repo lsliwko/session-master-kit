@@ -42,14 +42,15 @@ def agent_key(name):
 	return re.sub(r"-\d{8}$", "", str(name or "").strip().lower())
 
 
-def tasks_with_agent_tokens(tasks, agent, events=None):
-	"""10.8.1: the TASKS that already hold a (non-correction) "tokens" event of AGENT (dated/undated job names match)."""
+def tasks_with_agent_tokens(tasks, agent, events=None, run_id=None):
+	"""Return tasks already charged for this run, matching dated and undated names for untagged records."""
 	key = agent_key(agent)
 	if not key:
 		return []
 	evs = store.ledger_events(False) if events is None else events
 	have = {int(e["id"]) for e in evs if e.get("kind") == "t" and e.get("event") == "tokens" and str(e.get("id")).isdigit()
-	        and not e.get("correction") and e.get("tokens") is not None and agent_key(e.get("agent")) == key}
+	        and not e.get("correction") and e.get("tokens") is not None
+	        and (e["run_id"] == run_id if run_id and e.get("run_id") else agent_key(e.get("agent")) == key)}
 	return [n for n in tasks if n in have]
 
 

@@ -35,8 +35,9 @@ def pending_questions():
 	return hints + host.message_reminders(events)
 
 
-def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=()):
-	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates."""
+def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None):
+	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates.
+	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`)."""
 	if not places.ledger_mode():
 		raise KitError("Conversations need the ledger. Run master.py ledger-import first.")
 	ev = {"kind": "q", "event": action, "id": n}
@@ -46,6 +47,8 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 		ev["text"] = text
 	elif action == "close" and text:
 		ev["text"] = text
+	if closure and action == "close":
+		ev["closure"] = closure
 	if ask:
 		ev["ask"] = True
 		replay._set_prompt_default(ev, default)

@@ -33,10 +33,12 @@ class _Write:
 		self.releases, self.release_time = {}, None
 		self.session = self.actor = self.cur_fence = self.old = self.receipts = self.nid = self.prior_count = None
 		self.turns = self.wait_changes = self.bookmarks = self.edits = self.handled = None
+		self.outcome = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None):
-	"""Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None):
+	"""OUTCOME (a dict, optional) receives {"handled": [Q numbers newly receipted], "already": [Q numbers that had nothing to receipt]} for q handled
+	events, worked out under the lock. Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
 	to append in the same write as a new question, with its assigned Q number. REQUIRE_QUESTION must still be open at the write.
 	Automatic receipts are restricted to the foreground launcher and its own completed run. A reusable brief task is looked up
@@ -51,6 +53,7 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	        (ev["kind"], ev["event"], ev.get("action"), ev.get("q")) != ("t", "wait", "end", evs[0]["id"]) for ev in evs[1:])):
 		raise ValueError("A dashboard answer can only answer one question")
 	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add, recurring_owner)
+	w.outcome = outcome
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
@@ -65,6 +68,21 @@ def _do_append(w):
 	_check_owner(w)
 	_check_stale_edits(w)
 	_collect(w)
+	# Another completion can record the same run after the caller's initial lookup.
+	if w.evs and w.evs[0].get("run_id") and all(
+		(e["kind"], e["event"]) == ("t", "tokens") and e.get("run_id") == w.evs[0]["run_id"]
+		and not e.get("imported") and not e.get("correction") for e in w.evs):
+		first = w.evs[0]
+		prior = [e for e in w.old or store.ledger_events(False) if e.get("kind") == "t" and e.get("event") == "tokens"
+		         and e.get("run_id") == first["run_id"] and not e.get("correction")]
+		if any(e.get("tokens") is not None for e in prior) and "tokens" in first:
+			return False
+		if any(e.get("seconds") is not None for e in prior) and "seconds" in first:
+			if "tokens" not in first:
+				return False
+			for ev in w.evs:
+				ev.pop("seconds", None)
+				ev.pop("total_seconds", None)
 	for ev in w.wait_changes:
 		_check_task_wait(ev, w.old)
 	_check_bookmarks(w)
@@ -139,7 +157,7 @@ def _collect(w):
 	w.handled = {ev["id"]: ev for ev in evs if ev["kind"] == "q" and ev["event"] == "handled"}
 	check_items = any(ev["kind"] == "q" or ev["event"] == "dep_done" for ev in evs)
 	w.old = store.ledger_events(False) if (host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
-	w.receipts = _handled_events(w.old, w.handled, w.actor) if w.handled else []
+	w.receipts = _handled_events(w.old, w.handled, w.actor, w.outcome) if w.handled else []
 
 
 def _check_bookmarks(w):
@@ -382,16 +400,26 @@ def _handled_event(answer, actor, **fields):
 	return dict(kind="q", id=answer["id"], event="handled", answer_id=answer["answer_id"], by=actor, **fields)
 
 
-def _handled_events(events, requested, actor):
-	"""Build explicit answer handling receipts while the ledger is locked."""
+def _handled_events(events, requested, actor, outcome=None):
+	"""Build explicit answer handling receipts while the ledger is locked.
+	Answers withdrawn by a later reopen or ask never get a receipt. A question with only withdrawn answers, or without any tracked answer, refuses
+	the whole batch before anything is written. A question whose current answers are all handled needs no receipt and is reported in OUTCOME["already"]."""
 	if requested and not actor:
 		raise KitError("q-handled needs the claimed master session.")
 	answers = replay._answer_records(events)
 	unknown = requested.keys() - {ev["id"] for ev in answers.values()}
 	if unknown:
 		raise KitError("No tracked answer for " + ", ".join(f"Q{n}" for n in sorted(unknown)))
-	return [_handled_event(ev, actor, note=requested[ev["id"]].get("note", "")) for ev in answers.values()
-	        if ev["id"] in requested and not ev.get("handled_by")]
+	current = [ev for ev in answers.values() if ev["id"] in requested and not ev.get("reopened")]
+	withdrawn = requested.keys() - {ev["id"] for ev in current}
+	if withdrawn:
+		raise KitError(", ".join(f"Q{n}" for n in sorted(withdrawn)) + ": the answer was reopened, so there is nothing to handle until it is answered again. Nothing recorded.")
+	pending = [ev for ev in current if not ev.get("handled_by")]
+	if outcome is not None:
+		done = {ev["id"] for ev in pending}
+		outcome["handled"] = [n for n in requested if n in done]
+		outcome["already"] = [n for n in requested if n not in done]
+	return [_handled_event(ev, actor, note=requested[ev["id"]].get("note", "")) for ev in pending]
 
 
 def t_find(n, opn):

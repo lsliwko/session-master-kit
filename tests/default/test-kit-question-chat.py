@@ -357,12 +357,15 @@ class Conversations(unittest.TestCase):
 		self.assertEqual((detail["question"], detail["default"], detail["options"]),
 		                 (prompt, "(b) Detailed", ["(a) Brief", "(b) Detailed"]))
 		rows = self.call()
-		self.assertEqual(next(q["question"] for q in rows["open"] if q["id"] == n), prompt)
+		row = next(q for q in rows["open"] if q["id"] == n)
+		self.assertEqual((row["question"], row["turn"], row["options"], row["read"]),
+		                 (prompt, "author", ["(a) Brief", "(b) Detailed"], False))
 		self.assertNotIn(n, [q["id"] for q in rows["other"]])
 		self.assertIn(prompt, F.cli("q-list", "--project", "Planning", check=True)[1])
 		self.assertIn("OK = (b) Detailed", F.cli("q-asked", n, check=True)[1])
 		F.cli("q-edit", n, "--default", "a", check=True)
 		self.assertEqual(self.call(path)["default"], "(a) Brief")
+		F.cli("q-read", n, check=True)
 		self.assertIn("is not closed (nothing to reopen)", F.cli("q-reopen", n, "Duplicate?")[1])
 		self.call(path + "/answer", {"answer": "OK", "revision": detail["revision"]}, 409)
 		self.call(path + "/answer", {"answer": "OK"})
@@ -370,6 +373,15 @@ class Conversations(unittest.TestCase):
 		self.assertEqual((current["open"], current["turn"]), (False, "master"))
 		self.assertEqual([m["text"] for m in current["messages"]], ["What is planned?", prompt, "OK"])
 		self.assertIn("q-reply %d" % n, F.cli("q-list", "--master", check=True)[1])
+		waiting, = [q for q in self.call()["other"] if q["id"] == n]
+		self.assertEqual((waiting["turn"], waiting["answer_handled"], waiting["read"]), ("master", False, True))
+		F.cli("q-reply", n, "Detailed format selected.", check=True)
+		answered, = [q for q in self.call()["other"] if q["id"] == n]
+		self.assertEqual((answered["turn"], answered["read"]), ("answered", False))
+		current = self.call(path)
+		self.assertEqual((current["status"], current["open"], current["options"]), ("Answered", False, []))
+		F.cli("q-handled", n, check=True)
+		self.assertEqual(self.call(path)["turn"], "answered")
 
 	def test_reopen_author_reply(self):
 		"""A plain reply only hints, and reopening promotes the latest or a replacement prompt."""

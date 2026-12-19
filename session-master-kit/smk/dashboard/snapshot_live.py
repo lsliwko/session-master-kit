@@ -74,7 +74,8 @@ def _collect_live():
 			"state": st,
 			"devices": devices,
 			**({k: facts[k] for k in ("reason", "source", "heartbeat_age", "wait", "drift") if facts.get(k) or facts.get(k) == 0} if agent else {}),
-			**({k: e[k] for k in ("run_id", "tasks", "worker_pid") if e.get(k)} if agent else {}),
+			**({k: e[k] for k in ("run_id", "tasks") if e.get(k)} if agent else {}),
+			**({"worker_pid": e["worker_pid"]} if active else {}),
 			**({"workers": children} if children else {}),
 			**({"unassigned": True} if active and not e.get("tasks") else {}),
 			"what": e.get("what") or "",
@@ -181,7 +182,7 @@ def _task_loop_status(lock, master_state):
 			                       next_retry_text=("now" if r["next_retry"] <= time.time() else timefmt.format_local(r["next_retry"], "%Y-%m-%d %H:%M")) if r["next_retry"] is not None else "")
 			                       for r in shared.submod("recurring_nudges").describe()]
 		except Exception:
-			pass
+			status["recurring_error"] = "Recurring status unavailable"	# fixed text: the exception detail is not exposed
 	if master_state == "alive" and lock.get("provider"):
 		api = SimpleNamespace(project_dir=shared.M.REPO, state_dir=shared.M.STATE,
 		                      state_path=lambda name: os.path.join(shared.M.STATE, "plugins", "task_progress", name))

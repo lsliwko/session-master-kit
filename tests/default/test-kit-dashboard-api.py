@@ -73,13 +73,13 @@ class Routes(unittest.TestCase):
 		with patch.object(task_tokens, "_load_task_progress_db", return_value=({tid: review}, {})):
 			api_core._invalidate()
 			panel = self.call("GET", "/tasks")
-			self.assertEqual(panel["ready_to_merge"], 1)
+			self.assertEqual((panel["in_review"], panel["ready_to_merge"]), (1, 1))	# the legacy key keeps its value
 			self.assertIn("approve-close", next(t for t in panel["open"] if t["id"] == tid)["actions"])
 			self.assertIn("approve-close", self.call("GET", path)["actions"])
 			self.call("POST", path + "/approve-close", {"outcome": "failed"}, 400)
 			self.call("POST", path + "/approve-close", {})
 			self.assertFalse(self.call("GET", path)["open"])
-			self.assertEqual(self.call("GET", "/tasks")["ready_to_merge"], 0)
+			self.assertEqual(self.call("GET", "/tasks")["in_review"], 0)
 			self.call("POST", path + "/approve-close", {}, 409)
 		events = [json.loads(line) for line in (Path(F.DOCS) / "l.jsonl").read_text().splitlines()]
 		done = [e for e in events if e.get("kind") == "t" and e.get("id") == tid and e.get("event") == "done"]

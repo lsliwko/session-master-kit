@@ -413,10 +413,11 @@ class TestV1050Enhancements(unittest.TestCase):
 		os.makedirs(os.path.join(self.proj, "session-master-kit", "briefs"), exist_ok=True)
 		self.assertEqual(self.run_kit("master.py", "claim", "arch-master").returncode, 0)
 
-		# 1. Seed inbox: 2 acked posts + 1 unread post
+		# 1. Acknowledge the claim receipt and two posts. Leave the next post unread.
+		self.assertIn("master-hooks", self.run_kit("master.py", "inbox").stdout)
 		self.assertEqual(self.run_kit("master.py", "post", "--from", "a1", "First acked").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "post", "--from", "a2", "Second acked").returncode, 0)
-		self.assertEqual(self.run_kit("master.py", "ack", "2").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "ack", "3").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "post", "--from", "a3", "Still unread").returncode, 0)
 
 		# 2. Seed ledger: T1 done, T2 open, Q1 answered, Q2 open
@@ -445,14 +446,14 @@ class TestV1050Enhancements(unittest.TestCase):
 		# Dry-run leaves everything intact
 		r_dry = self.run_kit("master.py", "archive-state", "--older-than", "0", "--dry-run")
 		self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
-		self.assertIn("[DRY-RUN] inbox: archived 2, kept 2", r_dry.stdout)
+		self.assertIn("[DRY-RUN] inbox: archived 3, kept 2", r_dry.stdout)
 		self.assertIn("[DRY-RUN] ledger: archived 2 closed item(s)", r_dry.stdout)
 		self.assertTrue(os.path.isfile(st_file))
 
 		# Real archive run
 		r_arch = self.run_kit("master.py", "archive-state", "--older-than", "0")
 		self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
-		self.assertIn("inbox: archived 2, kept 2", r_arch.stdout)
+		self.assertIn("inbox: archived 3, kept 2", r_arch.stdout)
 		self.assertIn("ledger: archived 2 closed item(s)", r_arch.stdout)
 		self.assertIn("stats: archived 2 row(s) into 1 monthly rollup(s)", r_arch.stdout)
 		self.assertIn("files: archived 2 finished status/brief file(s)", r_arch.stdout)
@@ -461,6 +462,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		r_inb = self.run_kit("master.py", "inbox")
 		self.assertIn("Still unread", r_inb.stdout)
 		self.assertNotIn("First acked", r_inb.stdout)
+		self.assertNotIn("Second acked", r_inb.stdout)
 
 		# Verify open task/question remain, archived ledger exists, and watermark prevents ID collision (next task is T3!)
 		self.assertIn("T2", self.run_kit("master.py", "t-list").stdout)

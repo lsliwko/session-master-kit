@@ -187,7 +187,7 @@ def cmd_q_done(name, args):
 	reason = " ".join(reason).strip()
 	if reason and not reason.lower().startswith("closed by the master"):
 		reason = "Closed by the master: " + reason	# the reason stays visible in q-show, q-history and the closed list
-	_submod("ledger").q_answer(checks.item_number(args[0]), reason or "closed", track=False)
+	_submod("ledger").q_answer(checks.item_number(args[0]), reason or "closed", track=False, closure="master")
 
 
 def cmd_history(name, args):

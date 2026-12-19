@@ -1263,8 +1263,36 @@ def _unique_object(pairs):
 	return obj
 
 
+def _external_hook_command(python, kit, project, script, args):
+	"""Bind a hook from a standalone kit to one project, without relying on the host's working directory."""
+	launcher = os.path.join(kit, "smk", "install", "master_hooks.py")
+	def quote(path):
+		"""Quote a path for a command, rejecting expansion in Windows hosts."""
+		if any(c in path for c in "\r\n"):
+			raise ValueError("newline in hook path")
+		if PC.is_windows():
+			if any(c in path for c in '"%!$' + chr(96)):
+				raise ValueError("unsafe Windows hook path")
+			return '"' + path.replace("\\", "/") + '"'
+		return PC.quote_arg(path)
+	return ("%s -I %s --project %s %s %s" % (python, quote(launcher), quote(project), script, args)).rstrip()
+
+
 def _kit_hook_id(command):
 	"""Return (script name, arguments) of a hook command that runs a script of the kit folder, else None."""
+	if isinstance(command, str) and "/smk/install/master_hooks.py" in command and " --project " in command:
+		try:
+			python, isolated, launcher, flag, project, script, *args = PC.split_command(command)
+			if PC.is_windows():
+				launcher, project = launcher.strip('"'), project.strip('"')
+			kit = os.path.dirname(os.path.dirname(os.path.dirname(launcher)))
+			if (python in ("python3", "python") and os.path.isabs(kit) and os.path.isabs(project)
+			    and re.fullmatch(r"[\w.-]+\.py", script) and len(args) <= 1 and all(re.fullmatch(r"[\w-]+", a) for a in args)
+			    and command == _external_hook_command(python, kit, project, script, " ".join(args))):
+				return script, " ".join(args)
+		except ValueError:
+			pass
+		return None
 	m = re.search(r"session-master-kit/([\w.-]+\.py)\"?(.*)$", str(command or "").replace("\\", "/"))
 	return (m.group(1), m.group(2).strip()) if m else None
 
@@ -1345,31 +1373,33 @@ def _save_hooks(path, original, data):
 
 
 def _sync_gemini_compaction_hooks(target, dry=False):
-	"""Merge the compaction hooks into existing Gemini CLI settings during install/upgrade."""
+	"""Merge the compaction hooks into existing Gemini CLI and Antigravity settings during install/upgrade."""
 	from pathlib import Path
 	prov = _PM.provider("gemini")
-	path = Path(target) / prov.hook_file("gemini-cli")
-	if not path.exists():
-		return
-	try:
-		if path.resolve() != path:
-			raise ValueError("refusing linked settings")
-		template = Path(M.KIT_DIR) / "templates" / ("hooks." + prov.hook_template("gemini-cli") + ".example.json")
-		events = json.loads(template.read_text(encoding="utf-8"))["hooks"]
-		definitions = {"hooks": {event: events[event] for event in ("BeforeAgent", "PreCompress")}}
-		lock = nullcontext() if dry else PC.state_files().locked(str(path))
-		with lock:
-			original = path.read_bytes()
-			settings = json.loads(original, object_pairs_hook=_unique_object)
-			merged = _merge_hooks(settings, definitions)
-			if merged == json.loads(original):
-				return
-			data = (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
-			print("would merge" if dry else "merge and back up", path)
-			if not dry:
-				_save_hooks(path, original, data)
-	except (OSError, ValueError, KeyError) as ex:
-		print("hooks: %s not changed: %s" % (path, ex), file=sys.stderr)
+	for host, key, names in (("gemini-cli", "hooks", ("BeforeAgent", "PreCompress")),
+	                         ("antigravity", "session-master", ("PreInvocation",))):
+		path = Path(target).resolve() / prov.hook_file(host)
+		if not path.exists():
+			continue
+		try:
+			if path.resolve() != path:
+				raise ValueError("refusing linked settings")
+			template = Path(M.KIT_DIR) / "templates" / ("hooks." + prov.hook_template(host) + ".example.json")
+			events = json.loads(template.read_text(encoding="utf-8"))[key]
+			definitions = {key: {event: events[event] for event in names}}
+			lock = nullcontext() if dry else PC.state_files().locked(str(path))
+			with lock:
+				original = path.read_bytes()
+				settings = json.loads(original, object_pairs_hook=_unique_object)
+				merged = _merge_hooks(settings, definitions)
+				if merged == json.loads(original):
+					continue
+				data = (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+				print("would merge" if dry else "merge and back up", path)
+				if not dry:
+					_save_hooks(path, original, data)
+		except (OSError, ValueError, KeyError) as ex:
+			print("hooks: %s not changed: %s" % (path, ex), file=sys.stderr)
 
 
 def _merge_mcp_entry(settings, host="claude"):

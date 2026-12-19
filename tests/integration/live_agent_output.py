@@ -46,14 +46,18 @@ class EndpointTests(unittest.TestCase):
 		master = os.path.join(cls.P, "session-master-kit", "master.py")
 
 		def run(*args):
-			"""Run master.py with ARGS in the fixture project, ignoring its output."""
-			subprocess.run([sys.executable, "-I", master, *args], capture_output=True, text=True, cwd=cls.P, env=env, timeout=60, check=False)
+			"""Require a successful master.py command in the fixture project."""
+			r = subprocess.run([sys.executable, "-I", master, *args], capture_output=True, text=True, cwd=cls.P, env=env, timeout=60)
+			if r.returncode:
+				raise AssertionError(r.stdout + r.stderr)
 
 		status = os.path.join(cls.P, "docs", "agent-status", "demo-agent.md")
 		with open(status, "w", encoding="utf-8") as f:
 			f.write("Hard rules read: docs/hard-rules.md\nstep one done\n")
 		run("claim", "m1")
-		run("agent-add", "--from", "m1", "demo-agent", "fixture agent", "--status", "docs/agent-status/demo-agent.md")
+		pc = tkit.load_path("output_platform", os.path.join(KIT, "platform_compat.py"))
+		run("agent-add", "--from", "m1", "demo-agent", "fixture agent", "--status", "docs/agent-status/demo-agent.md",
+		    "--run-id", "demo", "--worker-pid", str(os.getpid()), "--worker-start", pc.process_row(os.getpid())["start"])
 		cls.transcript = os.path.join(cls.T, "agent-demo.jsonl")
 		jsonl(cls.transcript, [
 			{"type": "assistant", "message": {"content": [{"type": "text", "text": "hello from <script>alert(1)</script>"}]}},

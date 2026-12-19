@@ -46,7 +46,8 @@ def bind(master_mod):
 host.register(lambda name: getattr(M, name),
               usable=lambda *a, **kw: M._submod("provider_quota").provider_usable(*a, **kw),
               check=lambda *a, **kw: M._submod("agent_messages").check_write(*a, **kw),
-              reminders=lambda events: M._submod("agent_messages").reminders(events))
+              reminders=lambda events: M._submod("agent_messages").reminders(events),
+              registry=lambda: M.read_procs())
 
 from smk.ledger.places import (
 	ledger_path, ledger_mode, q_path, rel_repo, t_path

@@ -74,6 +74,15 @@ def cli(*args):
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
+def worker_process():
+	"""Return a live worker and registration flags for its exact process lifetime."""
+	pc = tkit.load_path("dashboard_platform", tkit.kit_path("platform_compat", root=SRC))
+	child = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+	atexit.register(child.wait)
+	atexit.register(child.stdin.close)
+	return child, ("--worker-pid", str(child.pid), "--worker-start", pc.process_row(child.pid)["start"])
+
+
 def call(method, path, body=None, headers=None, raw=None, json_type=True):
 	"""One HTTP request; return (status, parsed JSON or text, response headers)."""
 	h = {"Host": f"127.0.0.1:{PORT}"}
@@ -346,7 +355,8 @@ try:
 	job = "long-worker-" + "x" * 50
 	path = "/api/v2/agents/" + job + "/messages"
 	ok(err_ok(call("GET", path), 404), "unknown message target")
-	ok(cli("agent-add", "--from", "dashv2", job, "worker", "--status", "worker.md")[0] == 0, "register worker")
+	worker, identity = worker_process()
+	ok(cli("agent-add", "--from", "dashv2", job, "worker", "--status", "worker.md", "--run-id", "first", *identity)[0] == 0, "register worker")
 	info = call("GET", path)[1]["data"]
 	ok(info["running"] and info["master_online"] and info["mode"] == "followup", "no native address means follow-up only")
 	body = dict(run_id=info["run_id"], mode=info["mode"], text="<b>Reminder</b>\n$(echo ignored)")
@@ -362,11 +372,14 @@ try:
 	   "inbox contains commands without the body")
 	ok(cli("agent-message", "forwarded", n)[0] != 0, "no premature follow-up receipt")
 	Path(P, "worker.md").write_text("STATUS: DONE\n", encoding="utf-8")
+	worker.stdin.close()
+	worker.wait(timeout=10)
 	ok(err_ok(call("POST", path, body, ORIGIN), 409), "finished worker rejects further messages")
 	ok(cli("agent-message", "forward", n)[0] == 0 and cli("agent-message", "forwarded", n)[0] == 0, "explicit master receipt")
 	row = call("GET", path)[1]["data"]["messages"][0]
 	ok(row["state"] == "forwarded" and row["text"] == body["text"], "forwarded history keeps literal text")
-	ok(cli("agent-add", "--from", "dashv2", "worker2", "worker", "--status", "second.md")[0] == 0, "register second worker")
+	worker, identity = worker_process()
+	ok(cli("agent-add", "--from", "dashv2", "worker2", "worker", "--status", "second.md", "--run-id", "second", *identity)[0] == 0, "register second worker")
 	path = "/api/v2/agents/worker2/messages"
 	lock = Path(ENV["SESSION_MASTER_DIR"], "master.json")
 	original = lock.read_bytes()

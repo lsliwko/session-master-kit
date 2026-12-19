@@ -40,14 +40,16 @@ def agent_hook():
 		P.emit_post_tool_noop(proto)
 		return
 	try:
-		status = status_files.validate_status_path(paths.pop())
+		path = paths.pop()
+		copied = status_files.registered_copy_status(path)
+		status = copied or status_files.validate_status_path(path)
 	except KitError:
 		P.emit_post_tool_noop(proto)
 		return
 	if status.lower().endswith((".brief.md", "-brief.md", ".report.md", "-report.md")):
 		P.emit_post_tool_noop(proto)
 		return
-	if os.path.isabs(status) and home.under(status, home.REPO):
+	if not copied and os.path.isabs(status) and home.under(status, home.REPO):
 		status = PC.posix_path(home.rel_repo_path(status))
 	resp = data.get("tool_response")
 	if isinstance(resp, dict) and str(resp.get("status", "")).lower() in ("completed", "complete", "done"):

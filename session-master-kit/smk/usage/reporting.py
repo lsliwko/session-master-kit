@@ -150,6 +150,19 @@ def normalise_models(by_model):
 	return out
 
 
+MASTER_CLOSED = object()	# decision marker: the question was closed by the master (closure "master"), not answered by the author
+
+
+def _master_closure(e):
+	"""True when the `answer` or `close` event E of a question carries the closure marker "master"; unmarked (older) events stay unknown."""
+	return e.get("event") in ("answer", "close") and str(e.get("closure") or "").lower() == "master"
+
+
+def _master_close(e):
+	"""True for a `close` event of a question that the master closed (a `close` without the marker is not counted as a closure)."""
+	return e.get("event") == "close" and _master_closure(e)
+
+
 def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview.
 
@@ -212,8 +225,11 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		elif e.get("event") == "spend":
 			add("task", "usd", label(n), M._num(e.get("usd")))
 			add("category", "usd", cat(n), M._num(e.get("usd")))
+	undated = sum(1 for e in evs if e.get("kind") in ("t", "q") and not e.get("imported") and timefmt.parse_local(e.get("ts")) is None
+	              and e.get("event") in ("add", "done", "reopen", "tokens", "spend", "answer", "superseded"))	# records no window can hold
 	for r in _jsonl(M.LEDGER):	# token ledger: agents
 		if not inw(timefmt.parse_local(r.get("time"))):
+			undated += timefmt.parse_local(r.get("time")) is None
 			continue
 		for m, v in (("tokens", int(M._num(r.get("tokens")))), ("time", int(M._num(r.get("seconds"))))):
 			add("kind", m, r.get("kind") or "?", v)
@@ -285,30 +301,42 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 			add("file", "time", k, M._num(b.get("seconds")))
 	# questions: provenance counts, answer types; tasks: rework, waits
 	rates = {"closed": 0, "reworked": 0, "rework_events": 0, "answers": 0, "default_ok": 0, "wait": 0, "work": sum(sec["task"]["time"].values()),
-	         "q_waits": [], "q_open": 0}
+	         "q_waits": [], "q_open": 0, "undated": undated, "outcomes": {}, "closed_reopened": 0, "reopened": 0, "reopened_open": 0,
+	         "q_asked": 0, "answered": 0, "answers_untyped": 0, "answer_types": {}, "master_closed": 0, "answers_unmarked": 0, "closure_marked": False}
+	win_state, reopened, answered_ids, asked_ids = {}, set(), {}, set()	# task -> last state in the window; tasks reopened; question -> (answer type, closure marked); questions asked
 	for m in sec["model"]:
 		sec["model"][m] = normalise_models(sec["model"][m])
-	q_added, q_done = {}, {}	# question id -> asked / answered epoch, for ALL questions (not only the blocking ones)
+	q_added, q_done, q_master = {}, {}, set()	# question id -> asked / answered epoch, for ALL questions (not only the blocking ones); closed by the master
 	for e in evs:
 		if e.get("kind") == "q" and not e.get("imported") and str(e.get("id")).isdigit():
 			if e.get("event") == "add":
 				q_added.setdefault(int(e["id"]), timefmt.parse_local(e.get("ts")))
-			elif e.get("event") == "reopen" and int(e["id"]) in q_added:
+			elif (e.get("event") == "reopen" or (e.get("event") == "reply" and e.get("ask") and e.get("text"))) and int(e["id"]) in q_added:	# a reply that asks again reopens too
 				q_added[int(e["id"])] = timefmt.parse_local(e.get("ts"))
 				q_done.pop(int(e["id"]), None)
-			elif e.get("event") in ("answer", "superseded"):
-				q_done.setdefault(int(e["id"]), timefmt.parse_local(e.get("ts")))
+				q_master.discard(int(e["id"]))
+			elif e.get("event") in ("answer", "superseded") or _master_close(e):
+				n = int(e["id"])
+				if n not in q_done or (n in q_master and not _master_closure(e)):	# the first closure counts; a later answer of the author replaces a master closure
+					q_done[n] = timefmt.parse_local(e.get("ts"))
+					(q_master.add if _master_closure(e) else q_master.discard)(n)
 	for n, t0 in q_added.items():
 		if n not in q_done:
 			rates["q_open"] += 1
-		elif t0 is not None and inw(q_done[n]):
+		elif t0 is not None and inw(q_done[n]) and n not in q_master:	# a closure by the master is no answer of the author
 			rates["q_waits"].append(max(int(q_done[n] - t0), 0))
 	for e in evs:
 		t = timefmt.parse_local(e.get("ts"))
 		if not inw(t):
 			continue
 		k, ev = e.get("kind"), e.get("event")
-		if k == "q" and ev == "add" and not e.get("imported"):
+		if k == "t" and ev in ("done", "reopen") and not e.get("imported") and str(e.get("id")).isdigit():	# last state of each task in the window
+			win_state[int(e["id"])] = (e.get("outcome") or "done") if ev == "done" else "reopened"
+			if ev == "reopen":
+				reopened.add(int(e["id"]))
+		if k == "q" and ev == "add" and not e.get("imported") and str(e.get("id")) not in asked_ids:	# a repeated record of one question counts once
+			asked_ids.add(str(e.get("id")))
+			rates["q_asked"] += 1
 			add("questions", "count", "all", 1)
 			for f in ("task", "agent", "session_name", "model", "source", "category"):
 				if f == "task":
@@ -318,17 +346,39 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 					add("questions", "count", f"{f.replace('session_name', 'session')} " + str(e[f]), 1)
 			for b in e.get("blocks") or []:
 				add("questions", "count", f"blocks T{b}", 1)
-		elif k == "q" and ev in ("answer", "superseded") and not e.get("imported"):
-			at = e.get("answer_type") or ("superseded" if ev == "superseded" else None)
-			if at:
-				rates["answers"] += 1
-				rates["default_ok"] += at == "default-ok"
+		elif k == "q" and (ev in ("answer", "superseded") or _master_close(e)) and not e.get("imported"):
+			if e.get("closure"):
+				rates["closure_marked"] = True
+			if _master_closure(e):	# closed by the master: neither an answer nor a default approval of the author
+				answered_ids.setdefault(str(e.get("id")), MASTER_CLOSED)	# never replaces an answer of the author
+			else:
+				at = e.get("answer_type") or ("superseded" if ev == "superseded" else None)
+				answered_ids[str(e.get("id"))] = (at, bool(e.get("closure")))	# one decision per question: a repeated record is not counted twice
 		elif k == "t" and ev == "done" and not e.get("imported"):	# distinct tasks closed in the window
 			rates.setdefault("closed_ids", set()).add(int(e["id"]))
 		elif k == "t" and (ev == "rework" or (ev == "reopen" and e.get("reason"))):
 			rates["rework_events"] += 1
 	ids = rates.pop("closed_ids", set())
 	rates["closed"] = len(ids)
+	for n in ids:
+		if win_state.get(n) != "reopened":
+			rates["outcomes"][win_state.get(n, "done")] = rates["outcomes"].get(win_state.get(n, "done"), 0) + 1
+	rates["closed_reopened"] = len(ids) - sum(rates["outcomes"].values())
+	rates["reopened"] = len(reopened)
+	rates["reopened_open"] = sum(1 for n in reopened if win_state.get(n) == "reopened")
+	rates["master_closed"] = sum(1 for v in answered_ids.values() if v is MASTER_CLOSED)
+	rates["answered"] = len(answered_ids) - rates["master_closed"]
+	for v in answered_ids.values():
+		if v is MASTER_CLOSED:
+			continue
+		at = v[0]
+		rates["answers_unmarked"] += not v[1]
+		if at:
+			rates["answers"] += 1
+			rates["default_ok"] += at == "default-ok"
+			rates["answer_types"][at] = rates["answer_types"].get(at, 0) + 1
+		else:	# a recorded answer without a type stays visible; it is not guessed to be any type
+			rates["answers_untyped"] += 1
 	rates["reworked"] = sum(1 for n in ids if (facts.get(n) or {}).get("rework"))
 	starts = {}	# waits that ended in the window
 	for e in evs:
@@ -376,12 +426,36 @@ def _trend(v, p):
 
 
 def _waiting_line(rates):
-	"""Waiting line: time from question asked to answered for ALL answered questions (median, longest) and the still open ones."""
+	"""Return wait times for the latest revision of each question and the number still open."""
 	w = sorted(rates["q_waits"])
 	if not w:
-		return f"question wait: no question answered in the window, {rates['q_open']} still open"
-	return (f"question wait (all answered questions): {len(w)} answered, median {M.fmt_dur(w[len(w) // 2])}, longest {M.fmt_dur(w[-1])}, "
+		return f"question wait (latest revision only): no wait times recorded in the window, {rates['q_open']} still open"
+	return (f"question wait (latest revision only): {len(w)} answered, median {M.fmt_dur(w[len(w) // 2])}, longest {M.fmt_dur(w[-1])}, "
 	        f"{rates['q_open']} still open")
+
+
+def _outcome_lines(rates, part=None):
+	"""Lines on the task outcomes and the question decisions of the window; PART "task" or "questions" limits them to one of the two.
+	Closed tasks are split by their last recorded outcome, answers without a type and records without a readable time are shown, never guessed."""
+	out = []
+	if part in (None, "task"):
+		closed, parts = rates["closed"], [f"{v} {k}" for k, v in sorted(rates["outcomes"].items(), key=lambda kv: (-kv[1], kv[0]))]
+		if rates["closed_reopened"]:
+			parts.append(f"{rates['closed_reopened']} closed then reopened")
+		out.append(f"task outcomes: {closed} closed" + (f" ({', '.join(parts)})" if parts else "")
+		           + f"; {rates['reopened']} reopened, {rates['reopened_open']} of them still open after the reopen")
+	if part in (None, "questions"):
+		types = [f"{k} {v}" for k, v in sorted(rates["answer_types"].items(), key=lambda kv: (-kv[1], kv[0]))]
+		if rates["answers_untyped"]:
+			types.append(f"{rates['answers_untyped']} without an answer type (not in the default-OK rate)")
+		if rates["closure_marked"] and rates["answers_unmarked"]:
+			types.append(f"{rates['answers_unmarked']} without a closure marker, closer unknown")
+		out.append(f"question decisions (distinct questions, not events): asked {rates['q_asked']}, answered {rates['answered']}" + (f" ({', '.join(types)})" if types else "")
+		           + (f", closed by the master {rates['master_closed']} (not answers, not default approvals)" if rates["master_closed"] else "")
+		           + f", still open {rates['q_open']}")
+	if rates["undated"]:
+		out.append(f"note: {rates['undated']} record(s) without a readable time are in no window, so they are missing from every table")
+	return out
 
 
 def _waste_lines(ov):
@@ -431,6 +505,7 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		ws = f"author wait {M.fmt_dur(rates['wait'])} vs agent time {M.fmt_dur(rates['work'])}" + (f" ({rates['wait'] * 100.0 / tw:.0f}% waiting)" if tw else "")
 		out.append(f"rates: rework {rr}, {rates['rework_events']} rework events; {dk}; {ws}")
 		out.append(_waiting_line(rates))
+		out.extend(_outcome_lines(rates))
 		lrows = [r for r in _jsonl(M.LEDGER) if (r.get("time") or "") >= timefmt.format_local(lo)]
 		if lrows:
 			out.append(unassigned_line(lrows))
@@ -447,6 +522,8 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		if ov.get("old_rows"):
 			out.append(f"note: {ov['old_rows']} transcript row(s) recorded before 10.2.0 have activities by tool name only; "
 			           "`master.py stats record --all` re-reads the transcripts that still exist")
+	elif by in ("task", "questions"):
+		out.extend(_outcome_lines(rates, by))
 	n_head = len(out)	# overview lines (all go into the markdown file)
 	tables = []
 	for s in sections:
@@ -457,11 +534,15 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		if not vals and m != "count":	# a section without data for this metric: try the call counts (tools, activities)
 			continue
 		tot = sum(vals.values()) or 1
+		if s == "questions":	# the rows overlap (all, task, agent, source ...): the share and the total are of the distinct questions asked
+			tot = vals.get("all", 0)
+			if not tot:
+				continue
 		pv = prev[s][m] if prev else None
 		rows = sorted(vals.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
 		what = METRIC_NOTE[m] + (" (cost weight: result tokens x later requests)" if s in ("activity", "tool", "file") and m == "tokens" else "")
 		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
-		                                               for k, v in rows], _fmt_val(m, sum(vals.values()))))
+		                                               for k, v in rows], _fmt_val(m, tot if s == "questions" else sum(vals.values()))))
 	def _shorten_label(s, max_len=60):
 		"""Shorten a table label to MAX_LEN characters, keeping the prefix and the end of long paths."""
 		if len(s) <= max_len:

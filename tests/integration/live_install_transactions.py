@@ -137,11 +137,14 @@ ok(rc == 0 and "self-test" not in out and json.loads((stores()[0] / "manifest.js
 rc, out = install(V2, P, "--rollback", "--dry-run")
 ok(rc == 0 and "would restore version 1.0.0" in out and version(P) == "2.0.0", "--rollback --dry-run only names the version: " + out.strip())
 before_rb = dict(before, **{os.path.join("session-master-kit", "user-notes.txt"): None})
-skills = {k for k in snap(P) if not k.startswith("session-master-kit" + os.sep)}
+upgraded = snap(P)
+guide = os.path.join("session-master-kit", "UPGRADE-1.0.0-2.0.0.md")
+before_rb[guide] = upgraded[guide]  # Project upgrade history survives rollback with its original timestamp.
+skills = {k for k in upgraded if not k.startswith("session-master-kit" + os.sep)}
 rc, out = install(P / "session-master-kit", P, "--rollback")
 now = snap(P)
 ok(rc == 0 and version(P) == "1.0.0" and "2.0.0 -> 1.0.0" in out, "--rollback of the installed kit itself: " + out.strip())
-ok(all(now.get(k) == v for k, v in before_rb.items() if v) and set(now) - skills == set(before) - skills, "--rollback: old files with the local edit and old times, added files gone")
+ok(all(now.get(k) == v for k, v in before_rb.items() if v) and set(now) - skills == set(before_rb) - skills, "--rollback: old files and upgrade notes keep their contents and times, added modules gone")
 ok((P / "session-master-kit" / "user-notes.txt").read_text() == "changed later\n", "--rollback keeps a user file changed after the upgrade")
 rc, out = install(V2, P, "--rollback")
 ok(rc == 0 and snap(P) == now, "--rollback twice changes nothing")
@@ -221,6 +224,8 @@ ok(rc == 0 and kit_part(P) == old_kit and not marker(P).exists(), "--rollback af
 child(V4, P, "kill")
 rc, out = install(V4, P)
 ok(rc == 0 and version(P) == "4.0.0" and json.loads((stores()[0] / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.0.0", "the install again after the kill: complete, 1.0.0 stays the previous version")
+guide = os.path.join("session-master-kit", "UPGRADE-1.0.0-4.0.0.md")
+old_kit[guide] = kit_part(P)[guide]
 install(V4, P, "--rollback")
 R1 = project("killed first")
 rc, out = child(V1, R1, "kill")

@@ -226,9 +226,10 @@ def compact_readiness(facts, cfg):
 	return {"ready": not reasons, "reasons": reasons}
 
 
-def compact_command(provider):
-	"""Return the manual compaction command of PROVIDER (Provider.COMPACT_COMMAND, typed by the user), or None when the kit knows none."""
-	return _provider_attr(provider, "COMPACT_COMMAND") or None
+def compact_command(provider, protocol=None):
+	"""Return the manual compaction command of PROVIDER, with a protocol-specific command when known."""
+	commands = _provider_attr(provider, "COMPACT_COMMANDS") or {}
+	return commands.get(protocol) or _provider_attr(provider, "COMPACT_COMMAND") or None
 
 
 def model_tier(model, provider, tiers=None):

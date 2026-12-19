@@ -21,7 +21,11 @@ STEPS = [("master", c, None) for c in (
 	["t-add", "--title", "T one", "first task"], ["t-est", "1", "--est", "30m"], ["t-progress", "1", "doing: step"], ["t-progress"], ["t-reg"],
 	["task-loop-check"], ["q-request", "--title", "Q one", "a request"], ["q-requests"], ["q-requests", "--all"], ["improvements", "list"],
 	["host-telemetry", "status"], ["t-list"], ["status"], ["inbox"])]
-NOTE_LINE = re.compile(r"(?m)^NOTE     .*\n")
+FORWARDED = "uses names of the old master.py, answered by the compatibility layer: "
+NOTES_119 = [
+	"NOTE     fast_handover: " + FORWARDED + "claim, inbox, procs_list, status_all",
+	"NOTE     task_progress: " + FORWARDED + "ANSWER_REMINDER_REPEAT_SECONDS, CONFIG, GUARD, INBOX, P, PC, _owner_mismatch, config_paths (+13 more)",
+]
 VARIABLE = [(re.compile(r"[0-9.]+ [GM]iB free / [0-9.]+ [GM]iB"), "<disk>"),	# free disk space, installation ids and process tokens differ per run
             (re.compile(r"(?m)^((?:Host uptime|Observer process uptime \(diagnostic\)|Provider process uptime|Age since latest master claim|CPU snapshot|Memory snapshot): )\d+(?:\.\d+)?(?= \()"), r"\1<sample>"),
             (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), "<uuid>")]
@@ -41,8 +45,23 @@ def _compare(old_root, say=print):
 	"""Run STEPS with the plugins in the older kit and in this kit; return the number of differences."""
 	old_kit = L.kit_folder(old_root)
 	src = _old_plugins_dir(old_kit)
-	saved = L.STEPS, L.fixture, L.env_for, L.norm, L.tree
-	real_fixture, real_env, real_norm, real_tree = saved[1], saved[2], saved[3], saved[4]
+	with open(os.path.join(old_kit, "VERSION"), encoding="ascii") as f:
+		flat_plugins = f.read().strip() == "11.9.0"
+	saved = L.STEPS, L.fixture, L.env_for, L.norm, L.tree, L.run_layout
+	real_fixture, real_env, real_norm, real_tree, real_layout = saved[1:]
+
+	def run_layout(kind, kit_src, base):
+		"""Verify both reports before removing the two known forwarding notices for the flat plugins."""
+		results, trees = real_layout(kind, kit_src, base)
+		if flat_plugins and kit_src == L.NEW_KIT:
+			for i, (label, rc, out, err) in enumerate(results):
+				if label not in ("master plugins", "master plugins --check"):
+					continue
+				lines = out.splitlines(keepends=True)
+				notes = [line.rstrip("\n") for line in lines if line.startswith("NOTE ")]
+				assert notes == NOTES_119, "%s: expected %r, got %r" % (label, NOTES_119, notes)
+				results[i] = (label, rc, "".join(line for line in lines if line.rstrip("\n") not in NOTES_119), err)
+		return results, trees
 
 	def fixture(name, base, kit_src, kind):
 		"""The layout of check_project_layouts plus the unchanged plugin files."""
@@ -60,8 +79,7 @@ def _compare(old_root, say=print):
 		return env
 
 	def norm(text, base):
-		"""The usual normalisation without the NOTE lines of `plugins`."""
-		text = NOTE_LINE.sub("", text)
+		"""Normalise variable system readings and installation identifiers."""
 		for pat, repl in VARIABLE:
 			text = pat.sub(repl, text)
 		return real_norm(text, base)
@@ -69,11 +87,11 @@ def _compare(old_root, say=print):
 	def tree(root, base):
 		"""The state files of a folder without the binary ones."""
 		return {k: v for k, v in real_tree(root, base).items() if not k.endswith(BINARY)}
-	L.STEPS, L.fixture, L.env_for, L.norm, L.tree = STEPS, fixture, env_for, norm, tree
+	L.STEPS, L.fixture, L.env_for, L.norm, L.tree, L.run_layout = STEPS, fixture, env_for, norm, tree, run_layout
 	try:
 		return L.compare(old_kit, ["default"], say)
 	finally:
-		L.STEPS, L.fixture, L.env_for, L.norm, L.tree = saved
+		L.STEPS, L.fixture, L.env_for, L.norm, L.tree, L.run_layout = saved
 
 
 def _check():

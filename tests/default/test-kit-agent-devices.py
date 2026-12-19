@@ -46,6 +46,11 @@ class AgentDevices(unittest.TestCase):
 		self.scan = patch.object(M, "proc_rows", side_effect=lambda: self.rows)
 		self.listing = self.scan.start()
 		self.addCleanup(self.scan.stop)
+		for probe, lookup in (("pid_alive", lambda pid: any(r["pid"] == pid for r in self.rows)),
+		                      ("fresh_process_row", lambda pid: next((r for r in self.rows if r["pid"] == pid), None))):
+			check = patch.object(M.PC, probe, side_effect=lookup)
+			check.start()
+			self.addCleanup(check.stop)
 		max_age = patch.object(M, "_PROC_SNAP_MAX_AGE", float("inf"))
 		max_age.start()
 		self.addCleanup(max_age.stop)
@@ -109,6 +114,7 @@ class AgentDevices(unittest.TestCase):
 		M.write_procs([dict(M.read_procs()[0], worker_pid=20, worker_lstart="20")])
 		for command in ("status-all", "procs"):
 			text = self.cli(command)
+			self.assertIn("[worker pid 20]", text)
 			for label in ("Test box", "tablet", "camera"):
 				self.assertEqual(text.count("[device: " + label + "]"), 1, text)
 		self.rows.append(proc(25, 20, "ssh build verify"))

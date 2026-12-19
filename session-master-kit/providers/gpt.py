@@ -623,6 +623,33 @@ class GptProvider(Provider):
 		d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
 		return d if os.path.isdir(d) else None
 
+	def transcript_turn(self, path, thread, project):
+		"""Return the latest observed turn and whether the rollout ends with its completion."""
+		try:
+			with open(path, "rb") as f:
+				header = json.loads(f.readline(1024 * 1024))
+				meta = header["payload"]
+				if header.get("type") != "session_meta" or meta.get("id") != thread or meta.get("cwd") != project:
+					return None, False
+				start = max(0, f.seek(0, 2) - 262144)
+				f.seek(start)
+				tail = f.read(262145)
+				if len(tail) > 262144:
+					return None, False
+				rows = tail.splitlines()
+			for i, line in enumerate(reversed(rows[1:] if start else rows)):
+				row = json.loads(line)
+				payload = row.get("payload") or {}
+				kind = payload.get("type") if row.get("type") == "event_msg" else None
+				if kind in ("task_started", "task_complete", "turn_aborted") or row.get("type") == "turn_context":
+					turn = payload.get("turn_id")
+					if isinstance(turn, str) and turn:
+						return turn, i == 0 and kind == "task_complete"
+					break
+		except (OSError, ValueError, KeyError, TypeError, AttributeError):
+			pass
+		return None, False
+
 	def request_transcript(self, project_dir, session_id):
 		"""Find the rollout named for the lock holder's exact thread or session ID and cache a successful lookup."""
 		folder = self._sessions_dir()

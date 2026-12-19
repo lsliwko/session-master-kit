@@ -879,6 +879,13 @@ class Transcripts(Env):
 		self.assertEqual(G.transcript_agent_id(os.path.join("x", "abc123", "transcript.jsonl")), "abc123")
 		self.assertEqual(G.transcript_agent_id(os.path.join("x", "abc123", "other.jsonl")), "")
 
+	def test_main_transcript_agent_id(self):
+		"""Canonical Antigravity brain transcripts carry no sub-agent id."""
+		logs = os.path.join(HOME, ".gemini", "antigravity", "brain", "abc123", ".system_generated", "logs")
+		self.assertEqual(G.transcript_agent_id(os.path.join(logs, "transcript.jsonl")), "")
+		self.assertEqual(G.transcript_agent_id(os.path.join(logs, "transcript_full.jsonl")), "")
+		self.assertEqual(G.transcript_agent_id(os.path.join(logs, "def456", "transcript.jsonl")), "def456")
+
 	def test_parse_events_dispatch(self):
 		"""The format picks the parser; an unknown format gives []."""
 		self.assertEqual(G.parse_events("other", "/nowhere"), [])

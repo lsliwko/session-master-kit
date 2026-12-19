@@ -84,7 +84,8 @@ def help_command(topic=None):
 				hits.append(line)
 			else:
 				capture = False
-	loader.load_plugins()
+	if t != "hook-status":
+		loader.load_plugins()
 	if t in loader.PLUGIN_CMDS:
 		pc = loader.PLUGIN_CMDS[t]
 		line = f"python3 -I {home.KIT_REL}/master.py {t} {pc['args']}   # {pc['help']} (plugin {pc['rec']['name']})"
@@ -149,7 +150,7 @@ def main():
 		home.PROJECTS.selected = key
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
-	if "--dry-run" not in args:
+	if cmd != "hook-status" and "--dry-run" not in args:
 		inbox.recover_archive()
 	if c is None:
 		loader.plugin_report()	# one line per failed/skipped plugin (stderr)

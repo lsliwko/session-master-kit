@@ -238,12 +238,26 @@ def _task_view(t):
 	total = int(t.get("tokens_total") or 0)
 	if total > 0:
 		src, usd = str(t.get("tokens_source") or "none"), float(t.get("tokens_est_usd") or 0.0)
-		label = ("~" if src in ("session", "session-share") else "") + fmt_k(total) + " tok" + (" (~$%.2f)" % usd if usd >= 0.005 else "")
+		label = ("~" if src in ("session", "session-share") else "") + fmt_k(total) + (" fresh tok" if src == "run" else " tok") + (" (~$%.2f)" % usd if usd >= 0.005 else "")
 		if src == "session-share":
 			label += " (1/%d sess)" % int(t.get("tokens_session_tasks") or 0)
 		elif src == "session":
 			label += " (sess)"
-		tokens = {"label": label, "title": "Total: %s tokens · source: %s" % (format(total, ","), src)}
+		elif src == "mixed":
+			label += " (mixed)"
+		runs = t.get("tokens_runs")
+		runs = len(runs) if isinstance(runs, (list, tuple)) else runs if isinstance(runs, int) and not isinstance(runs, bool) else None
+		if src == "run":	# measured fresh usage of linked runs: not a total with cache, not a ledger record
+			title = "Fresh tokens measured from %s linked run(s), cache not included · source: run" % (runs if runs is not None else "the")
+		elif src == "mixed":
+			title = "Ledger %s + measured fresh %s tokens · source: mixed" % (format(int(t.get("tokens_ledger") or 0), ","), format(int(t.get("tokens_measured") or 0), ","))
+		elif src == "ledger":
+			title = "Recorded in the ledger: %s tokens · source: ledger" % format(total, ",")
+		else:
+			title = "Total: %s tokens · source: %s" % (format(total, ","), src)
+		tokens = {"label": label, "title": title}
+	elif t.get("tokens_known") is False:	# new servers say "no usage evidence" explicitly; older ones omit the field
+		tokens = {"label": "tokens n/a", "title": "No usage record is linked to this task"}
 	chips = ([f"Q: {t['quality']}/5"] if t.get("quality") is not None else []) + \
 		([str(t["complexity"]).replace("_", " ")] if t.get("complexity") else [])
 	return {"progress": {"pct": pct, "text": "—" if not pct and not t.get("started") else f"{pct}%", "color": color,
@@ -308,7 +322,8 @@ def _panel_tasks(snap, _args):
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]
 	projects = sorted({t.get("project") for t in open_ + done if t.get("project")})
 	panel = {"open": open_, "recent_done": done, "projects": projects,
-	         "ready_to_merge": sum(t.get("state") == "review" for t in open_)}
+	         "in_review": sum(t.get("state") == "review" for t in open_)}
+	panel["ready_to_merge"] = panel["in_review"]	# legacy key with the same value; merge readiness is not tested
 	if "verification" in snap:
 		panel["verification"] = snap["verification"]
 	if snap.get("task_loop") is not None:

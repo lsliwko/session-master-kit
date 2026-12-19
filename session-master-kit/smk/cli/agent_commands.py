@@ -39,7 +39,7 @@ def cmd_agent_add(name, a):
 	workdirs.check_job_name(a[2])
 	status = status_files.clean_status_path(a[5])
 	root = _submod("copies").copy_path(a[2]) or os.environ.get("AGENT_ROOT")
-	if not status_files.copy_status_path(a[2], root, status):
+	if not status_files.copy_status_path(a[2], root, status) and not status_files.registered_copy_status(status):
 		status = status_files.validate_status(status, a[2])
 	tasks = _submod("ledger").parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
 	overview.load_warnings(skip_agent=a[2])
