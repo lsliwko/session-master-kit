@@ -18,6 +18,7 @@ Standard library only, Python 3.8 syntax. Plain functions, no framework.
                                     several files; a test never names one of them)
     master_source(needle)           the path of the master source file that contains NEEDLE (to read or to patch a piece of code)
     temp_project(prefix)            a temporary project with a state folder and a clean environment
+    project_master(project, state)  a master stand-in with a real Project record for temporary paths
     copy_kit(dest)                  copy of the kit tree; copy_modules(dest, names) copies single modules
     ok(cond, what) / failures()     PASS / FAIL lines, count of failed checks
     run_script(path, args, ...)     run a Python file in isolated mode; free_port(), write(), read()
@@ -37,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 from xml.parsers.expat import ExpatError
 
@@ -467,6 +469,18 @@ class Project:
 def temp_project(prefix="kit-"):
 	"""Return a new Project."""
 	return Project(prefix)
+
+
+def project_master(project, state, folder=None, config=None, providers=None, **attrs):
+	"""Return a master stand-in for caller-owned temporary paths, with project fields derived from a real Project record."""
+	folder = os.path.abspath(kit_dir(folder=folder))
+	loader = kit_loader(kit_path("kit_loader", folder=folder))
+	loader.install()
+	from smk.project.record import Project as Record
+	record = Record(os.path.abspath(project), folder, {} if config is None else config, os.path.abspath(state))
+	p = loader.providers(folder) if providers is None else providers
+	return SimpleNamespace(PROJECT_RECORD=record, PROJECT=record.path, REPO=record.path, STATE=record.state,
+	                       CONFIG=record.config, PROJECTS=record.registry, KIT_DIR=record.kit_dir, KIT_REL=record.kit_rel, P=p, **attrs)
 
 
 def run_script(script, *args, **kw):

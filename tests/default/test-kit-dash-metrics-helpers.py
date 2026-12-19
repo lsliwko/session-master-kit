@@ -6,9 +6,9 @@ import json
 import os
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -36,7 +36,8 @@ class Helpers(unittest.TestCase):
 
 	def tearDown(self):
 		"""Remove the temp folder and unbind the module."""
-		vars(DM).pop("M", None)
+		from smk.dashboard import shared
+		vars(shared).pop("M", None)
 		DM._USAGE_DISK.update(path=None, saved_at=0.0, dirty=False)
 		self.tmp.cleanup()
 
@@ -72,9 +73,34 @@ class Helpers(unittest.TestCase):
 
 	def restart(self, state):
 		"""Put the module in the state of a new process that uses the state folder STATE."""
-		DM.M = types.SimpleNamespace(STATE=state)
+		DM.M = tkit.project_master(self.tmp.name, state, folder=tkit.kit_dir(root=ROOT))
 		DM._USAGE_ROWS_CACHE.clear()
 		DM._USAGE_DISK.update(path=None, saved_at=0.0, dirty=False)
+
+	def test_context_defaults_are_lazy(self):
+		"""Binding a master and optional stand-ins must not load or reset them."""
+		from smk.dashboard import forward
+		folder = tkit.kit_dir(root=ROOT)
+		shared = tkit.load_path("shared_defaults_under_test", tkit.kit_path("smk/dashboard/shared.py", folder=folder))
+		master = tkit.project_master(self.tmp.name, os.path.join(self.tmp.name, "state"), folder=folder)
+		self.assertEqual((master.PROJECT, master.REPO, master.STATE),
+		                 (master.PROJECT_RECORD.path, master.PROJECT_RECORD.path, master.PROJECT_RECORD.state))
+		bindings = dict(M=master, PQ=None, MQ=object(), PST=None, TP=None, CT=object())
+		with mock.patch.object(forward, "_module", return_value=shared), \
+		     mock.patch.object(shared, "_load_file") as load, \
+		     mock.patch.object(shared, "_optional") as optional, \
+		     mock.patch.object(shared, "_providers") as providers, \
+		     mock.patch.object(shared, "_load_task_progress_plugin") as progress:
+			forward.bind(bindings)
+			self.assertFalse(shared._built[0])
+			self.assertIs(shared.P, master.P)
+			load.assert_not_called()
+			optional.assert_not_called()
+			providers.assert_not_called()
+			progress.assert_not_called()
+			for name, value in bindings.items():
+				self.assertIs(getattr(shared, name), value)
+			self.assertEqual(shared.set_by_caller(), bindings)
 
 	def test_usage_rows_survive_a_restart(self):
 		"""Saved rows are loaded by a new process, which reads only the appended bytes; a replaced transcript is read again."""

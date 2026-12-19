@@ -3,6 +3,7 @@
 lower layer, no `import *`, no `exec`, no private name across packages, every folder is a package.
 Usage: python3 -I tests/default/test-kit-imports.py [KIT_ROOT]"""
 import ast
+import importlib.util
 import os
 import re
 import sys
@@ -51,8 +52,16 @@ def imports(name, path, is_package, tree):
 		elif isinstance(node, ast.Call) and node.args:
 			fn = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
 			arg = node.args[0]
-			if fn in ("import_module", "__import__") and isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("smk."):
-				yield arg.value, [], node.lineno
+			if fn in ("import_module", "__import__") and isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+				target = arg.value
+				if fn == "import_module" and target.startswith("."):
+					base = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "package"), None)
+					if isinstance(base, ast.Constant) and isinstance(base.value, str):
+						target = importlib.util.resolve_name(target, base.value)
+					elif isinstance(base, ast.Name) and base.id == "__package__":
+						target = importlib.util.resolve_name(target, package)
+				if target.startswith("smk."):
+					yield target, [], node.lineno
 
 
 def group(dotted):
@@ -64,7 +73,12 @@ def group(dotted):
 def entry_targets():
 	"""Resolve legacy file names to their package targets without executing a script."""
 	folder = os.path.dirname(SMK)
-	targets = {}
+	# Services still implemented as files in the kit folder have the layer of their responsibility.
+	flat = {"base": "kit_loader", "providers": "providers", "readers": "readers",
+	        "agents": "agent_context agent_messages agent_metadata agent_run hard_rules job_results",
+	        "session": "git_guard handover machine_runs", "ledger": "question_paths question_pictures question_topics question_review task_trace",
+	        "usage": "provider_self_test run_history", "upkeep": "system_optimisations", "hooks": "precompact_guard", "cli": "master"}
+	targets = {name: "smk." + package for package, names in flat.items() for name in names.split()}
 	for filename in os.listdir(folder):
 		if not filename.endswith(".py"):
 			continue
@@ -80,7 +94,90 @@ def entry_targets():
 	return targets
 
 
+def host_targets(entries):
+	"""Resolve master facade names using its owner table, without importing the facade."""
+	tree = ast.parse(tkit.read(os.path.join(SMK, "pluginhost", "names.py")))
+	tables = {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body
+	          if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+	          and node.targets[0].id in ("OWNER", "SUBMOD_EXPORTS", "LAZY_FUNCS")}
+	targets = {key: entries[value] for table in ("SUBMOD_EXPORTS", "LAZY_FUNCS") for key, value in tables[table].items()}
+	targets.update(tables["OWNER"])
+	return targets
+
+
+# Existing ledger callbacks registered at the entry boundary. New upward lookups require an explicit dependency here.
+HOST_CALLBACKS = {
+	"append": "GUARD PROJECT PROJECTS ack_matching current_fence_token kit_version lock_ex owner_state read_lock verify_owner_fence q_options",
+	"archive": "CONFIG STATE post read_lock task_category",
+	"chat": "KIT_REL PROJECT PROJECTS plugin_event post q_options",
+	"entries": "CONFIG P PROJECT PROJECTS STATE",
+	"field_cmds": "P STATE master_blocks plugin_event run_stats session_pid",
+	"format": "CONFIG",
+	"history": "PROJECT PROJECTS STATE",
+	"imports": "q_default",
+	"item_facts": "P PROJECTS STATE",
+	"places": "REPO TOOLING",
+	"question_cmds": "CONFIG P PROJECT PROJECTS plugin_event post project_for_tasks q_default q_ok q_options read_lock",
+	"replay": "PROJECTS STATE kit_version q_options read_procs status_final",
+	"stats": "LEDGER",
+	"store": "KIT_FOLDER LOCK_WAIT P PROJECT TOOLING _under master_blocks session_pid",
+	"task_cmds": "CONFIG GUARD KIT_DIR P PROJECT PROJECTS STATE ack_matching kit_version lock_ex plugin_event plugin_report read_lock session_provider verify_owner_fence",
+	"timing": "REPO TOOLING read_procs",
+	"token_sums": "CONFIG",
+	"views": "CONFIG _read_json",
+}
+HOST_CALLBACKS = {("smk.ledger." + module, name) for module, names in HOST_CALLBACKS.items() for name in names.split()}
+
+# These generic loaders resolve targets at runtime at the compatibility or entry boundaries.
+COMPUTED_LOADS = {
+	("smk.base.entry", "import_module", "target"),
+	("smk.dashboard.forward", "import_module", "'smk.dashboard.' + name"),
+	("smk.dashboard.shared", "_load_file", "name"),
+	("smk.install.install_check", "import_module", "'.'.join(parts[:-1] if parts[-1] == '__init__' else parts)"),
+	("smk.install.installer", "_submod", "name"),
+	("smk.install.installer", "import_module", "'.'.join(parts[:-1] if parts[-1] == '__init__' else parts)"),
+	("smk.ledger.host", "__import__", "'smk.ledger.' + self._name"),
+	("smk.pluginhost.facade", "import_module", "name"),
+	("smk.pluginhost.facade", "submod", "mod"),
+}
+COMPUTED_LOADS = {(module, fn, ast.dump(ast.parse(arg, mode="eval").body)) for module, fn, arg in COMPUTED_LOADS}
+
+
+def load_problems(name, tree, entries, owners):
+	"""Check named compatibility loads and master lookups, including targets that are not package imports."""
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call) or not node.args:
+			continue
+		fn = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+		host = isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "host" and fn in ("up", "get", "has")
+		if not host and fn not in ("submod", "_submod", "_load_file", "_optional", "import_module", "__import__"):
+			continue
+		arg = node.args[0]
+		where = "%s:%d" % (name, node.lineno)
+		if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+			if (name, fn, ast.dump(arg)) not in COMPUTED_LOADS:
+				yield "%s unclassified dynamic %s target" % (where, fn)
+			continue
+		if host:
+			target = owners.get(arg.value)
+		else:
+			target = entries.get(arg.value)
+			if fn in ("import_module", "__import__") and not target:
+				# Package imports are checked by imports(); ordinary stdlib imports have no kit layer.
+				if not os.path.isfile(os.path.join(os.path.dirname(SMK), arg.value + ".py")):
+					continue
+		if not target:
+			yield "%s unclassified %s target %r" % (where, fn, arg.value)
+			continue
+		mine, other = group(name), group(target)
+		upward = LEVELS.get(mine, -1) < LEVELS.get(other, 99)
+		sideways_import = fn in ("import_module", "__import__") and mine != other and LEVELS.get(mine) == LEVELS.get(other)
+		if (upward or sideways_import) and (not host or (name, arg.value) not in HOST_CALLBACKS):
+			yield "%s %s(%r) loads %s (%s)" % (where, fn, arg.value, target, "upward" if upward else "sideways import")
+
+
 entries = entry_targets()
+owners = host_targets(entries)
 found, problems = 0, []
 for name, path, is_package in modules():
 	found += 1
@@ -93,13 +190,6 @@ for name, path, is_package in modules():
 	for node in ast.walk(tree):
 		if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("exec", "eval") and mine:
 			problems.append("%s:%d %s()" % (name, node.lineno, node.func.id))
-		if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-			fn = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-			if fn in ("_submod", "submod"):
-				# A named service call through the host may cross packages at its level, but cannot load a higher layer.
-				target = entries.get(node.args[0].value)
-				if target and LEVELS.get(mine, -1) < LEVELS.get(group(target), 99):
-					problems.append("%s:%d loads %s through the host (upward)" % (name, node.lineno, target))
 		if mine != "cli" and isinstance(node, ast.Call):
 			if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "sys" and node.func.attr == "exit":
 				problems.append("%s:%d sys.exit outside the CLI" % (name, node.lineno))
@@ -120,11 +210,32 @@ for name, path, is_package in modules():
 		for n in names:
 			if n.startswith("_"):
 				problems.append("%s:%d imports the private name %s from %s" % (name, line, n, target))
+	problems.extend(load_problems(name, tree, entries, owners))
 
 ok(found > 50, "the package smk has its modules (%d files)" % found)
 ok(not problems, "every import of smk points down or stays in its package; no upward loads, import *, exec, private names or library exits", "; ".join(problems[:10]))
 missing = [os.path.relpath(base, SMK) for base, dirs, files in os.walk(SMK) if "__pycache__" not in base and "__init__.py" not in files and any(f.endswith(".py") for f in files)]
 ok(not missing, "every folder with Python files in smk/ is a package", ", ".join(missing))
+
+# ---- documentation inventory: each package and each Python module must be listed exactly once ----
+inventory = tkit.read(os.path.join(ROOT, "ARCHITECTURE.md")).partition("<summary>Module inventory</summary>")[2].partition("</details>")[0]
+documented = []
+for package, row in re.findall(r"^\| `(\w+)` \| (.*?) \|$", inventory, re.M):
+	documented.append(("smk." + package, True))
+	documented.extend(("smk." + package + "." + module, False) for module in re.findall(r"`(\w+)`", row))
+actual = {(name, is_package) for name, path, is_package in modules() if name != "smk"}
+unlisted = sorted(actual - set(documented))
+extra = sorted(set(documented) - actual)
+ok(not unlisted and not extra and len(documented) == len(set(documented)), "ARCHITECTURE.md lists every smk package and module exactly once",
+   "unlisted: %s; extra: %s; duplicate rows or modules: %d" % (unlisted, extra, len(documented) - len(set(documented))))
+
+ok(not list(load_problems("smk.agents.registry", ast.parse('_submod("ledger")'), entries, owners))
+   and not list(load_problems("smk.ledger.replay", ast.parse('host.up("q_options")'), entries, owners))
+   and all(list(load_problems("smk.base.flat", ast.parse(call), entries, owners)) for call in
+           ('_submod("machine_runs")', 'host.up("q_options")', 'import_module("agent_run")', '_submod("unknown_service")', '_submod(target)')),
+   "the named load checker accepts a lower layer and catches upward, unknown and unclassified dynamic targets")
+ok([target for target, names, line in imports("smk.base.flat", "", False, ast.parse('import_module("..dashboard", __package__)'))] == ["smk.dashboard"],
+   "relative dynamic imports resolve to their package target")
 
 # ---- smk/project: imports only the base layer, names no provider, builds the Project record ----
 project_imports, project_provider_uses = {}, []

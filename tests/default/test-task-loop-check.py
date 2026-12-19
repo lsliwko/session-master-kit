@@ -197,6 +197,8 @@ class LoopPush(unittest.TestCase):
 	def setUp(self):
 		"""Create the temp state folder and the snapshot used by the cases."""
 		LoopCheck.setUp(self)
+		# The recurring review reminder has its own tests; isolate the task-loop push lines here.
+		self.master.CONFIG = {"task_loop": {"task_review_nudges": False}}
 		self.api = Mock(project_dir=str(self.root), state_dir=str(self.root), state_path=lambda n: str(self.root / n))
 		tp.register(self.api)
 		self.cmds = {c.args[0]: c.args[1] for c in self.api.command.call_args_list}
@@ -345,7 +347,7 @@ class Hardening(unittest.TestCase):
 		clock = [start]
 		events = dict(events or {})
 		if interval:
-			self.master.CONFIG = {"task_loop": {"interval_seconds": interval}}
+			self.master.CONFIG["task_loop"]["interval_seconds"] = interval
 		self.master.owner_state = Mock(side_effect=lambda lock: "alive" if clock[0] < until else "dead")
 
 		def sleep(seconds):
@@ -435,7 +437,7 @@ class Hardening(unittest.TestCase):
 			path.write_text(json.dumps([dict(job, tasks=[])]))
 			self.run_clock(["run"], start=1090, until=1150)
 			self.assertEqual(self.master.caffeine.call_count, 3)
-			self.master.CONFIG = {"task_loop": {"keep_awake": False}}
+			self.master.CONFIG["task_loop"]["keep_awake"] = False
 			self.run_clock(["run"], start=1150, until=1180)
 			self.assertEqual(self.master.caffeine.call_count, 3)
 
@@ -521,7 +523,7 @@ class Hardening(unittest.TestCase):
 	def test_loop4_unknown_owner_retries(self):
 		"""LOOP-4: an unknown master state (failed process check) skips the round; only a dead or changed master ends the loop."""
 		states = iter(["unknown", "unknown", "alive", "dead"])
-		self.master.CONFIG = {"task_loop": {"interval_seconds": 5}}
+		self.master.CONFIG["task_loop"]["interval_seconds"] = 5
 		self.master.owner_state = Mock(side_effect=lambda lock: next(states))
 		with patch.object(tp.time, "sleep"):
 			rc, _ = self.run_in(self.cmds["task-loop"], ["run"])
@@ -676,7 +678,7 @@ class Hardening(unittest.TestCase):
 		"""LOOP-14: a line whose inbox post failed is not recorded as pushed; the next round posts it."""
 		good = self.master.INBOX
 		self.master.INBOX = str(self.root / "docs/open-tasks.md/inbox.jsonl")
-		self.master.CONFIG = {"task_loop": {"interval_seconds": 5}}
+		self.master.CONFIG["task_loop"]["interval_seconds"] = 5
 		self.master.owner_state = Mock(side_effect=["alive", "dead"])
 		rec = {}
 

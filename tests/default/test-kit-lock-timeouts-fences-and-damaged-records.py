@@ -129,6 +129,33 @@ class Case(unittest.TestCase):
 class GuardLock(Case):
 	"""A guard lock that stays busy."""
 
+	def test_brief_busy_guard_retry(self):
+		"""A virtual clock covers transient contention, a real timeout and a nonblocking attempt."""
+		from smk.session import locking
+		for release, wait in ((0.01, 0.2), (0.15, 0.2), (1, 0.03), (1, 0)):
+			with self.subTest(release=release, wait=wait), open(M.GUARD, "a+") as guard:
+				now, delays = [0.0], []
+				def sleep(delay):
+					delays.append(delay)
+					now[0] += delay
+				with mock.patch.object(locking.time, "monotonic", side_effect=lambda: now[0]), \
+				     mock.patch.object(locking.time, "sleep", side_effect=sleep), \
+				     mock.patch.object(PC, "lock_try", side_effect=lambda f: now[0] >= release) as attempt, \
+				     mock.patch.object(locking, "LOCK_WAIT", wait):
+					if release < wait:
+						locking.lock_ex(guard)
+						self.assertGreaterEqual(now[0], release)
+						self.assertGreater(attempt.call_count, 1)
+					else:
+						with self.assertRaises(SF.LockTimeout) as error:
+							locking.lock_ex(guard)
+						self.assertEqual(str(error.exception), "%s is locked by another process (waited %s)" % (M.GUARD, PC.format_seconds(wait)))
+						self.assertAlmostEqual(now[0], wait)
+					self.assertLessEqual(now[0], wait)
+					self.assertTrue(all(0 < d <= 0.025 for d in delays))
+					if not wait:
+						self.assertEqual(attempt.call_count, 1)
+
 	def test_commands_write_nothing(self):
 		"""Every command that needs the guard lock raises LockTimeout and leaves its files as they are."""
 		put(M.INBOX, '{"ts": "2026-01-01 10:00", "from": "a", "text": "one"}\n')

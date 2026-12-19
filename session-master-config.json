@@ -54,6 +54,8 @@
 
 	// Sub-agent types the brief hook lets through without a hard-rules line (read-only agents).
 	brief_hook_exempt_types: ["web-fetch", "claude-code-guide", "statusline-setup", "Explore", "research", "browser", "image-generator", "explorer", "read-only"],
+	// Require a nonempty STOP AFTER: line in code, test and full-rules briefs (default: true).
+	brief_hook: { require_stop_after: true },
 
 	// Model names per provider and tier: top (master, complex coding), mid (default coding), light (scans, mechanical work), deep (architecture, design).
 	// Partial overrides are merged tier by tier over the built-in table; models are preferences, not guarantees.
@@ -276,6 +278,8 @@
 	// Task loop starts ready work in isolated copies or on separate file sets. 0 (or omitted) means no project cap.
 	// completion_nudges: false disables the inbox check for quiet agents that may have finished.
 	// completion_quiet_seconds: how long output and process activity must be quiet before a nudge (default 300).
+	// task_review_nudges: false disables the recurring reminder to review open and pre-release tasks (default true).
+	// task_review_seconds: time between task review reminders (default 3600 seconds).
 	// task_loop: { max_parallel: 0 },
 	// Recurring tasks of the task loop (off unless configured): an entry adds one dated task when due, never while the previous one is open.
 	// every_hours (default 24, minimum 1) or window "09:00-11:00" (local time, one per day); text; optional project, priority, kind,

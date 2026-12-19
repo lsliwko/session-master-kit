@@ -10,6 +10,23 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.5.0 - 2026-12-19
+
+### Added
+
+- `master.py merge-patches` helper (`smk/copies/patches.py`) to apply a batch of review `.patch` files onto a clean candidate copy with pre-flight conflict reporting and dry-run support.
+- Pure 3-way text merge module (`smk/copies/merge.py`) split out from `smk/copies/copies.py` with zero disk/state dependencies.
+- Default hourly task-loop reminder (`"go through active tasks and close released ones"`) with configurable `close_released_prompt` / `close_released_every_seconds` settings.
+- Shared reusable temporary project factory in `tests/kit.py` built on real `smk.project` layout.
+- Installer upgrade headlines now call out `Action required: STOP AFTER:` when the brief-hook requirement is enabled, with configurable `brief_hook.require_stop_after`.
+
+### Fixed
+
+- Fixed detached `task-loop` recurring rules (such as `kit-enhancements` and `status-sync`) being blocked by the master lock on `docs/ledger.jsonl`, including compatibility with preserved older `task_progress.py` plugins.
+- Added brief jittered retry-on-busy for `master.json.flock` to prevent transient lock failures during concurrent master/hook runs.
+- Collapsed/hidden resolved `waits: version X (closed)` tags on task rows in CLI `t-list` and Dashboard v2 (with tooltip on dependency badges).
+- Fixed eager `_load_file("master")` default evaluation in `smk/dashboard/shared.py` and updated `ARCHITECTURE.md` module inventory and dynamic upward-load checks.
+
 ## 12.4.0 - 2026-12-18
 
 ### Added

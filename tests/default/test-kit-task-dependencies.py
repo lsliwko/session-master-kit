@@ -186,16 +186,26 @@ class Dependencies(unittest.TestCase):
 			     patch.multiple(master, GUARD=str(root/"guard"), STATE=folder, session_pid=Mock(return_value=123),
 			                    master_blocks=Mock(return_value=None), read_lock=Mock(return_value={}), current_fence_token=Mock(return_value=0),
 			                    plugin_event=Mock(), load_plugins=Mock(return_value=[])), redirect_stdout(out):
-				item_commands.cmd_t_add("t-add", ["--title", "Draft", "--on", "author review Confirm draft", "Text"])
+				item_commands.cmd_t_add("t-add", ["--title", "Draft", "--on", "version 1.0.0, author review Confirm draft", "Text"])
 				ledger.t_list()
 				self.assertIn("waits: author review Confirm draft (open)", out.getvalue())
+				self.assertNotIn("version 1.0.0 (closed)", out.getvalue())
 				with self.assertRaises(master.KitError):
 					item_commands.cmd_t_dep_done("t-dep-done", ["1", "unknown"])
 				item_commands.cmd_t_dep_done("t-dep-done", ["1", "review"])
 				with self.assertRaises(master.KitError):
 					item_commands.cmd_t_dep_done("t-dep-done", ["1", "review"])
+				out.seek(0)
+				out.truncate()
 				ledger.t_list()
-				self.assertIn("Confirm draft (closed)", out.getvalue())
+				ledger.t_list(flat=True)
+				self.assertNotIn("waits:", out.getvalue())
+				ledger.item_show("t", 1)
+				self.assertIn("waits: version 1.0.0 (closed), author review Confirm draft (closed)", out.getvalue())
+				out.seek(0)
+				out.truncate()
+				ledger.t_list(full=True)
+				self.assertIn("version 1.0.0 (closed)", out.getvalue())
 				ledger.t_resume(1)
 				self.assertEqual(estimate(["1", "--state", "blocked", "--on", "author send Send draft", "--pct", "35"]), 0)
 				self.assertNotIn("hint:", out.getvalue())
@@ -256,10 +266,11 @@ class Dependencies(unittest.TestCase):
 			     patch.object(tasks.actions_core, "_load_task_priority_overrides", return_value={}), \
 			     patch.object(tasks.actions_core, "_load_task_model_overrides", return_value={}):
 				return {r["id"]: r for r in tasks._collect_tasks_detail(workers=workers, progress=({}, {}))[1]}
-		self.events[-1]["on"] = ["Q222", "T232"]
+		self.events[-1]["on"] = ["Q222", "T232", "version 1.0.0"]
 		self.events.extend([dict(kind="q", id=222, event="answer", text="yes"), dict(kind="t", id=232, event="status", text="blocked")])
 		rows = collect()
-		self.assertEqual(rows[233]["dependencies"], [dict(ref="Q222", state="closed"), dict(ref="T232", state="open")])
+		self.assertEqual(rows[233]["dependencies"], [dict(ref="Q222", state="closed"), dict(ref="T232", state="open"), dict(ref="version 1.0.0", state="closed")])
+		self.assertEqual(rows[233]["blocked_by"], ["T232"])
 		self.assertFalse(rows[233]["ready"])
 		self.assertTrue(rows[232]["untracked_block"])
 		self.assertFalse(collect([dict(tasks=[232])])[232]["untracked_block"])

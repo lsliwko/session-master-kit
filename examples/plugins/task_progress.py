@@ -1308,7 +1308,7 @@ def _loop_quota_snapshot(pq, prov, state, provider, config, threshold, now):
 
 
 LOOP_DEFAULTS = {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds": 120, "interval_seconds": 30, "stall_seconds": 1200,
-                 "repeat_seconds": 1800, "completion_quiet_seconds": 300, "unhandled_answer_seconds": 600}
+                 "repeat_seconds": 1800, "completion_quiet_seconds": 300, "unhandled_answer_seconds": 600, "task_review_seconds": 3600}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
 
@@ -1341,6 +1341,7 @@ def _loop_settings(config):
 		ok = isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < float("inf")
 		out[key] = (int(val) if key == "max_parallel" else val) if ok and (key != "max_parallel" or val >= 1) else default
 	out["completion_nudges"] = raw.get("completion_nudges") is not False
+	out["task_review_nudges"] = raw.get("task_review_nudges") is not False
 	out["keep_awake"] = raw.get("keep_awake") is not False
 	return out
 
@@ -1474,6 +1475,25 @@ def _nudge_dependencies(path, activity, ledger, now, post):
 		current[key] = last
 	if current != seen:
 		_write_json(path, current)
+
+
+def _nudge_task_review(path, activity, now, seconds, post):
+	"""Post one recurring task-review reminder in the leased tick, remembering successful posts across restarts."""
+	saved = _read_json(path)
+	last = _num(saved.get("last")) if isinstance(saved, dict) else None
+	if last is not None and 0 <= now - last < seconds:
+		return
+	for tid, meta in activity.get("titles", {}).items():
+		status = meta["ledger_status"].lower()
+		if not meta["open"] or status.startswith("paused"):
+			continue
+		row = activity["rows"].get(tid, {})
+		if (not status.startswith("done, pre-release") and row.get("state") == "in_progress"
+		        and _num(row.get("snooze_until"), 0) > now):
+			continue
+		if post("go through active tasks and close released ones"):
+			_write_json(path, {"last": now})
+		return
 
 
 def _agent_registry(procs_path, project_dir, agents=None):
@@ -2383,6 +2403,12 @@ def register(api):
 				_nudge_answers(M, lock["fence_token"], now, cfg["unhandled_answer_seconds"])
 			except Exception as ex:
 				error = error or "answer reminder failed (%s)" % _short_error(ex)
+			if cfg["task_review_nudges"]:
+				try:
+					_nudge_task_review(api.state_path("task-loop-review.json"), activity, now, cfg["task_review_seconds"],
+					                   lambda text: _post_master(text, lock["fence_token"]))
+				except Exception as ex:
+					error = error or "task review reminder failed (%s)" % _short_error(ex)
 			try:
 				M._submod("maintenance").master_model_step(lock, _post_master)
 			except Exception as ex:

@@ -86,7 +86,8 @@ def bind(dashboard_globals):
 		if key.startswith("__"):
 			continue
 		own = "shared" if key in names.SHARED else names.owner_of("dashboard.py", key)
-		if own and getattr(_module(own), key, None) is not value:
+		# Reading an unbound shared name would build the context before the caller's value is set.
+		if own and (own == "shared" or getattr(_module(own), key, None) is not value):
 			setattr(_module(own), key, value)
 
 

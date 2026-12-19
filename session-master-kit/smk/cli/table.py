@@ -171,6 +171,7 @@ COMMANDS = (
 	Command('copy-prewarm', "smk.cli.agent_commands:cmd_copy_prewarm", 'copy-prewarm JOB... [--source DIR]', ('copy-prewarm',)),
 	Command('copy-refresh', "smk.cli.agent_commands:cmd_copies", 'copy-refresh JOB [--target DIR] [--keep-both] [--write-markers]', ('copy-refresh',)),
 	Command('merge-copies', "smk.cli.agent_commands:cmd_copies", 'merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]', ('merge-copies',)),
+	Command('merge-patches', "smk.copies.patches:cli", 'merge-patches TARGET PATCH... [--forbid TERM]...', ('merge-patches',), report_plugins=False),
 	Command('optimize', "smk.cli.kit_commands:cmd_optimize", 'optimize [--list|--dry-run|--apply|--undo]', ('optimize',)),
 	Command('sweep-work', "smk.cli.agent_commands:cmd_sweep_work", 'sweep-work [--dry-run] [--grace-hours H] [--audit | --disposable | --dedupe]', ('sweep-work',)),
 	Command('results', "smk.cli.agent_commands:cmd_results", 'results [JOB] [--run N]', ('results',)),

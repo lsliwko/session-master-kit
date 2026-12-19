@@ -48,7 +48,7 @@ class IndexAPI(unittest.TestCase):
 		loader = _kit_loader(self.kit)
 		self.api = loader.load("test_v2", str(self.kit / "dashboard_api_v2.py"))
 		p = loader.load("test_providers", str(self.kit / "providers" / "__init__.py"))
-		self.api.bind({"P": p, "M": SimpleNamespace(PROJECT=str(self.project), STATE=str(self.state))})
+		self.api.bind({"P": p, "M": tkit.project_master(self.project, self.state, folder=self.kit, providers=p)})
 		self.env = p.child_env(str(self.project), str(self.state))
 		self.env.update(SESSION_MASTER_RAG_DIR=str(self.state / "rag"), CODE_SEARCH_DB=str(self.state / "custom.sqlite"))
 		self.env.pop("SESSION_MASTER_HELPER_LLM", None)

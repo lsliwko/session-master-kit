@@ -71,16 +71,23 @@ def _build():
 	_built[0] = True
 	g = globals()
 	before = {n for n in _NAMES if n in g}
-	from smk.base import platform_compat
-	g.setdefault("PC", platform_compat)
-	g.setdefault("M", _load_file("master"))
+	if "PC" not in g:
+		from smk.base import platform_compat
+		g["PC"] = platform_compat
+	if "M" not in g:
+		g["M"] = _load_file("master")
 	if "P" not in g:
 		g["P"] = getattr(g["M"], "P", None) or _providers()
-	g.setdefault("PQ", _optional("provider_quota"))
-	g.setdefault("MQ", _optional("model_quality"))
-	g.setdefault("PST", _optional("provider_self_test"))
-	g.setdefault("TP", _load_task_progress_plugin())
-	g.setdefault("CT", _optional("context_tuning"))
+	if "PQ" not in g:
+		g["PQ"] = _optional("provider_quota")
+	if "MQ" not in g:
+		g["MQ"] = _optional("model_quality")
+	if "PST" not in g:
+		g["PST"] = _optional("provider_self_test")
+	if "TP" not in g:
+		g["TP"] = _load_task_progress_plugin()
+	if "CT" not in g:
+		g["CT"] = _optional("context_tuning")
 	_made.update(n for n in _NAMES if n in g and n not in before)
 
 

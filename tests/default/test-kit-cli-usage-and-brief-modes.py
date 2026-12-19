@@ -81,6 +81,75 @@ class CliErrors(Iso):
 		self.assertIn("T1", r.stdout)
 
 
+class MergePatches(Iso):
+	"""Unified patches are validated as one ordered batch before the target changes."""
+
+	def put(self, folder, name, data):
+		path = os.path.join(folder, name)
+		with open(path, "wb") as f:
+			f.write(data)
+		return path
+
+	def patch(self, name, data):
+		return self.put(self.tmp.name, name + ".patch", data)
+
+	def contents(self, name):
+		with open(os.path.join(self.proj, name), "rb") as f:
+			return f.read()
+
+	def test_ordered_patches_with_shifted_hunks(self):
+		self.put(self.proj, "unit.py", b"FIRST = 1\r\nSECOND = 2\r\nTHIRD = 3\r\n")
+		self.put(self.proj, "old.txt", b"old")
+		first = self.patch("first", b"diff --git a/unit.py b/unit.py\n--- a/unit.py\n+++ b/unit.py\n"
+		                   b"@@ -1 +1,2 @@\n FIRST = 1\r\n+EXTRA = 0\r\n"
+		                   b"diff --git a/nested/added.py b/nested/added.py\nnew file mode 100644\n"
+		                   b"--- /dev/null\n+++ b/nested/added.py\n@@ -0,0 +1 @@\n+NAME = 'axb'\n")
+		second = self.patch("second", b"--- a/unit.py\n+++ b/unit.py\n@@ -3 +3 @@\n-THIRD = 3\r\n+THIRD = 4\r\n"
+		                    b"--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n\\ No newline at end of file\n"
+		                    b"diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n")
+		r = self.run_master("merge-patches", self.proj, first, second, "--forbid", "a.b", "--forbid", "missing")
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn("2 patch(es), 4 changed file(s)", r.stdout)
+		self.assertEqual(self.contents("unit.py"), b"FIRST = 1\r\nEXTRA = 0\r\nSECOND = 2\r\nTHIRD = 4\r\n")
+		self.assertEqual(self.contents("nested/added.py"), b"NAME = 'axb'\n")
+		self.assertEqual(self.contents("empty.txt"), b"")
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "old.txt")))
+		self.assertEqual(os.listdir(os.path.join(self.proj, "nested")), ["added.py"])
+
+	def test_conflict_names_patch_and_keeps_all_files(self):
+		self.put(self.proj, "one.txt", b"old\n")
+		self.put(self.proj, "two.txt", b"before\n")
+		first = self.patch("first", b"--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-old\n+new\n")
+		second = self.patch("conflict", b"--- a/two.txt\n+++ b/two.txt\n@@ -1 +1 @@\n-before\n+after\n"
+		                    b"--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-old\n+different\n")
+		r = self.run_master("merge-patches", self.proj, first, second)
+		self.assertNotEqual(r.returncode, 0)
+		self.assertIn(second, r.stderr)
+		self.assertIn("one.txt: conflict", r.stderr)
+		self.assertEqual((self.contents("one.txt"), self.contents("two.txt")), (b"old\n", b"before\n"))
+
+	def test_compile_and_literal_term_rejection(self):
+		self.put(self.proj, "unit.py", b"VALUE = 0\n")
+		before = set(os.listdir(self.proj))
+		for name, line, terms, error in (("syntax", b"VALUE = (", [], "py_compile failed for unit.py"),
+		                                  ("term", b"VALUE = 'ExClUde[1]'", ["--forbid", "exclude[1]"], "forbidden term 'exclude[1]'")):
+			with self.subTest(name=name):
+				patch = self.patch(name, b"--- a/unit.py\n+++ b/unit.py\n@@ -1 +1 @@\n-VALUE = 0\n+" + line + b"\n")
+				r = self.run_master("merge-patches", self.proj, patch, *terms)
+				self.assertNotEqual(r.returncode, 0)
+				self.assertIn(error, r.stderr)
+				self.assertEqual(self.contents("unit.py"), b"VALUE = 0\n")
+				self.assertEqual(set(os.listdir(self.proj)), before)
+
+	def test_unsafe_patch_path(self):
+		patch = self.patch("unsafe", b"--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+text\n")
+		r = self.run_master("merge-patches", self.proj, patch)
+		self.assertNotEqual(r.returncode, 0)
+		self.assertIn(patch, r.stderr)
+		self.assertIn("unsafe path", r.stderr)
+		self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "outside.txt")))
+
+
 class BriefModes(Iso):
 	"""T96: --register-only and --write."""
 

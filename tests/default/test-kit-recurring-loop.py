@@ -47,6 +47,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 sys.path.insert(0, %(kit)r)
 import master as m
+sys.argv = [m.__file__, "task-loop", "run"]
 spec = importlib.util.spec_from_file_location("tp_under_test", %(plugin)r)
 tp = importlib.util.module_from_spec(spec)
 sys.modules["tp_under_test"] = tp
@@ -61,6 +62,19 @@ def one_round(lock):
 m.owner_state = one_round
 m.session_pid = lambda *args: None  # detached task loop has no master session ancestor
 m.proc_start_time = lambda pid: (m.read_lock() or {}).get("lstart")
+if %(legacy)r:
+	rules = m._submod("recurring_nudges")
+	step = rules.loop_step
+	def legacy_step(now, owner=None):
+		# An installed plugin may still use the original loop_step(now) API.
+		assert m.session_pid() is None and owner["provider"] == "gemini" and real_state(owner) == "alive"
+		for lock in (dict(owner, fence_token=owner["fence_token"] + 1), None):
+			with patch.object(m, "read_lock", return_value=lock):
+				result = step(now)
+			assert "BLOCKED (master lock)" in result, result
+			assert not os.path.exists(os.path.join(m.STATE, "recurring-nudges.json"))
+		return step(now)
+	rules.loop_step = legacy_step
 with patch.dict(sys.modules, {"__main__": m}), patch.object(tp.time, "sleep", side_effect=lambda _: ended.append(True)), patch.object(tp.time, "time", lambda: %(now)r):
 	rc = cmd(["run"])
 print("RC", rc, [a[0] for a, _ in api.log.call_args_list if "recurring" in str(a[0])])
@@ -79,10 +93,10 @@ def run(*args, snippet=None):
 	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 
-def loop_pass():
+def loop_pass(at=NOW, legacy=False):
 	"""One round of the real task loop at the fixed clock; return its output."""
 	return run(snippet=PASS_SNIPPET % {"kit": KIT, "plugin": os.path.join(P, "examples", "plugins", "task_progress.py"), "plug": PLUG,
-	                                   "proj": P, "state": ST, "now": NOW})[1]
+	                                   "proj": P, "state": ST, "now": at, "legacy": legacy})[1]
 
 
 def tasks():
@@ -90,7 +104,7 @@ def tasks():
 	return run("t-list", "--full")[1]
 
 
-json.dump({"task_loop": {"recurring": [{"preset": "kit-enhancements"}]}}, open(CONF, "w"))
+json.dump({"task_loop": {"recurring": [{"preset": "kit-enhancements"}], "task_review_nudges": False}}, open(CONF, "w"))
 ok(run("claim", "boss")[0] == 0, "claim")
 lock = json.load(open(os.path.join(ST, "master.lock"))) if os.path.exists(os.path.join(ST, "master.lock")) else {}
 
@@ -118,6 +132,8 @@ ok("ranked, small, testable" in txt and "NOT part of this task" in txt and "[pri
 ok(json.load(open(STATE_FILE))["entries"]["kit-enhancements"]["last"] == NOW, "last run recorded with the fixed clock")
 out = loop_pass()
 ok("RC 0" in out and "added" not in out and tasks().count("recurring:kit-enhancements") == 1, "the next pass adds nothing", out + tasks())
+REVIEW_STATE = os.path.join(PLUG, "task-loop-review.json")
+ok(not os.path.exists(REVIEW_STATE), "configured off: no task review despite an open task")
 
 # the question-review nudge goes through the same gates
 json.dump({"task_loop": {"recurring": [{"preset": "question-review"}]}}, open(CONF, "w"))
@@ -125,14 +141,40 @@ os.remove(STATE_FILE)
 run("q-add", "--title", "Old one", "Is this still wanted?")
 INBOX = os.path.join(ST, "master-inbox.jsonl")
 nudges = lambda: sum("Question review:" in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
+reviews = lambda: sum("go through active tasks and close released ones" in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
 json.dump(pause, open(os.path.join(PLUG, "task-loop-pause.json"), "w"))
 loop_pass()
 ok(nudges() == 0 and not os.path.exists(STATE_FILE), "question review, paused: nothing posted, no state file")
+ok(reviews() == 0 and not os.path.exists(REVIEW_STATE), "task review, paused: nothing posted, no state file")
 os.remove(os.path.join(PLUG, "task-loop-pause.json"))
+json.dump({"provider_rules": {"claude": {"task_loop_enabled": False}}}, open(os.path.join(ST, "general-settings.json"), "w"))
+loop_pass()
+ok(reviews() == 0 and not os.path.exists(REVIEW_STATE), "task review, disabled loop: nothing posted, no state file")
+os.remove(os.path.join(ST, "general-settings.json"))
 out = loop_pass()
 ok("posted #" in out and nudges() == 1, "question review, running: one nudge in the inbox", out)
+ok(reviews() == 1 and json.load(open(REVIEW_STATE))["last"] == NOW, "task review, running: one prompt in the inbox", out)
 loop_pass()
 ok(nudges() == 1, "question review: the next pass adds nothing")
+ok(reviews() == 1, "task review: the next pass adds nothing")
+json.dump({}, open(CONF, "w"))
+loop_pass(NOW + 3600)
+ok(reviews() == 2, "task review: repeats hourly without recurring configuration")
+
+# A preserved older plugin calls loop_step without the owner argument, even after a kit update.
+ok(run("t-done", "1", "ok")[0] == 0, "close the first task")
+ENV["SESSION_MASTER_PROVIDER"] = "gemini"
+ENV["SESSION_MASTER_PID"] = ENV.pop("CLAUDE_SESSION_PID")
+ok(run("claim", "boss")[0] == 0, "Gemini master claim")
+json.dump({"task_loop": {"recurring": [{"preset": "kit-enhancements"}, {"id": "status-sync", "text": "Review status."}]}}, open(CONF, "w"))
+os.remove(STATE_FILE)
+out = loop_pass(legacy=True)
+ok("RC 0" in out and "added T2" in out and "added T3" in out and "BLOCKED (master lock)" not in out, "detached legacy loop creates both tasks", out)
+txt = tasks()
+ok(txt.count("recurring:kit-enhancements") == 1 and txt.count("recurring:status-sync") == 1, "both recurring tasks are open", txt)
+state = json.load(open(STATE_FILE))["entries"] if os.path.exists(STATE_FILE) else {}
+ok(len(state) == 2 and all(r.get("last") == NOW and not r.get("error") and not r.get("failure_count") for r in state.values()),
+   "detached Gemini loop records zero recurring failures", state)
 
 print("fails=%d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

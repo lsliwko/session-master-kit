@@ -914,8 +914,14 @@ def _release_notes(changelog, old, new):
 	return guides + notes, headlines, len(releases)
 
 
+# Blocking requirements have their own headlines so none are lost to the changelog highlight limit.
+_BLOCKING_HOOK_REQUIREMENTS = (
+	((12, 4, 0), "code, test and full-rules briefs now require a STOP AFTER: line (configurable via brief_hook.require_stop_after)"),
+)
+
+
 def _upgrade_notes(target, previous, dry):
-	"""Preview or save one local upgrade guide and print up to four short highlights plus the version range."""
+	"""Preview or save one local upgrade guide and print blocking requirements, highlights and the version range."""
 	current = _kit_version(M.KIT_DIR)
 	if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) for v in (previous, current)):
 		return
@@ -946,6 +952,9 @@ def _upgrade_notes(target, previous, dry):
 		else:
 			print("Upgrade notes: " + path)
 	print("  - " + title + (" (%d releases)." % count if count > 1 else "."))
+	for version, requirement in _BLOCKING_HOOK_REQUIREMENTS:
+		if old < version <= new:
+			print("  - %s  Action required: %s" % (".".join(map(str, version)), requirement))
 	selected = {}
 	for priority, version, summary in sorted(headlines, key=lambda item: item[0]):
 		selected.setdefault((priority, version), summary)

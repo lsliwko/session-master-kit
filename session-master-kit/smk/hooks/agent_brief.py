@@ -26,7 +26,10 @@ def names_rules(prompt):
 
 
 def needs_stop_after(prompt):
-	"""Code, test and full-rules briefs must name a concrete stopping point."""
+	"""Code, test and full-rules briefs must name a concrete stopping point by default."""
+	brief_hook = CONFIG.get("brief_hook")
+	if isinstance(brief_hook, dict) and brief_hook.get("require_stop_after") is False:
+		return False
 	kinds = re.search(r"""master\.py["']?\s+rules\s+--kind\s+([\w,-]+)""", prompt)
 	if not kinds:
 		kinds = re.search(r"(?im)^[ \t]*KIND:[ \t]*([\w,-]+)", prompt)

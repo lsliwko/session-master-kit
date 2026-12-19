@@ -44,7 +44,8 @@ def item_history(kind, n):
 def item_show(kind, n):
 	"""t-show / q-show: one task or question in full (open or done) plus its last 3 ledger events."""
 	active_waits = {}
-	head, opn, done = (views.t_load(active_waits) if kind == "t" else views.q_load())
+	dependencies = {}
+	head, opn, done = (views.t_load(active_waits, dependencies) if kind == "t" else views.q_load())
 	num = entries.t_num if kind == "t" else replay.q_num
 	found = [e for e in list(opn) + list(done) if num(e) == int(n)]
 	if kind == "q" and not found:
@@ -55,6 +56,9 @@ def item_show(kind, n):
 		raise KitError(f"{kind.upper()}{n} not found (see {kind}-list --all)")
 	block = _display_task_block(found[0], active_waits.get(int(n))) if kind == "t" else found[0]
 	print(block.rstrip("\n"))
+	wait = dependencies.get(int(n))
+	if wait:
+		print("- waits: " + ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait["on"]))
 	if kind == "q":
 		names = _picture_names(found[0])
 		if names:

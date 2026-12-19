@@ -390,6 +390,18 @@ def run_due(now, only=None, force=False, owner=None):
 	return lines, changed
 
 
+def _legacy_loop_owner():
+	"""Recover the captured fence of an installed task-loop plugin using the original loop_step(now) API."""
+	rec = M._read_json(os.path.join(M.STATE, "plugins", "task_progress", "task-loop.pid.json"), {})
+	lock = M.read_lock()
+	if not (isinstance(rec, dict) and rec.get("pid") == os.getpid() and rec.get("lstart") not in (None, "", "0")
+	        and rec["lstart"] == M.proc_start_time(os.getpid())
+	        and type(rec.get("fence_token")) is int and rec["fence_token"] > 0
+	        and isinstance(lock, dict) and lock.get("fence_token") == rec["fence_token"]):
+		raise KitError("BLOCKED (master lock): task-loop owner fence changed or cannot be verified")
+	return lock  # master pid, start time and fence are checked again under GUARD by the writer
+
+
 def loop_step(now=None, owner=None):
 	"""One round of the master's task loop (only while it is neither paused nor disabled): add the tasks of due entries.
 	Return one log line or None. Never raises. Without configuration nothing is read or written."""
@@ -400,6 +412,8 @@ def loop_step(now=None, owner=None):
 		now = time.time() if now is None else now
 		try:
 			with M.lease(os.path.join(M.STATE, "recurring-nudges.lease"), 30, "recurring", timeout=5):
+				if owner is None and sys.argv[1:] == ["task-loop", "run"]:
+					owner = _legacy_loop_owner()
 				lines, _ = run_due(now, owner=owner)
 		except TimeoutError:
 			return None

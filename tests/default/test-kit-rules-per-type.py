@@ -309,6 +309,17 @@ class TestBrief(Fx):
 		for bad in ("Do the job.", "Follow the rules --kind code", "Run `master.py rules --list`", "Run `master.py rules --kind code --list`", "Run `master.py rules --kind`"):
 			self.assertEqual(self.hook(bad), 2, bad)
 
+	def test_hook_stop_after_config(self):
+		"""Only an explicit false disables the STOP AFTER check; rules are still required."""
+		brief = "Run `master.py rules --kind code,test` first."
+		for settings in ({}, {"require_stop_after": True}, None, {"require_stop_after": None}):
+			self.config(brief_hook=settings)
+			self.assertEqual(self.hook(brief), 2, settings)
+		self.config(brief_hook={"require_stop_after": False})
+		self.assertEqual(self.hook(brief), 0)
+		self.assertEqual(self.hook("Read docs/hard-rules.md first (whole)."), 0)
+		self.assertEqual(self.hook("Do the job."), 2)
+
 
 if __name__ == "__main__":
 	unittest.main()

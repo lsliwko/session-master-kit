@@ -383,9 +383,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" :title="t.block_reason || t.waits_for || hint('state', t.state)">
             <span x-text="t.untracked_block && !(t.linked_questions || []).some(q => q.state === 'open') ? 'Blocked: no dependency, no agent' : t.blocked_by?.length ? 'Blocked' : taskStateLabel(t)"></span>
           </span>
-          <template x-for="dep in (t.dependencies || [])" :key="dep.ref">
-            <span class="badge text-wrap" :class="dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'" :title="dep.state === 'open' ? 'This dependency blocks the task' : 'This dependency is resolved'">
-              <span x-show="dep.state === 'open'">Waiting for </span>
+          <template x-for="dep in (t.dependencies || []).filter(dep => dep.state === 'open')" :key="dep.ref">
+            <span class="badge text-wrap bg-purple-lt" title="This dependency blocks the task">
+              <span>Waiting for </span>
               <a x-show="dependencyId(dep.ref)" :href="'#' + dep.ref" :title="dep.ref[0] === 'Q' ? questionRef(dependencyId(dep.ref)) : dep.ref" @click.prevent="openDependency(dep.ref)" x-text="dep.ref"></a>
               <span x-show="!dependencyId(dep.ref)" x-text="dep.ref"></span>
               <span x-text="' (' + dep.state + ')'"></span>
@@ -709,6 +709,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </div>
       <div class="small mb-2" x-data="{ links: () => taskQuestionLinks(modal.task, true) }" x-show="links().length">Questions
         <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
+      </div>
+      <div class="small mb-2" x-show="(modal.task.dependencies || []).length">Dependencies
+        <template x-for="dep in (modal.task.dependencies || [])" :key="dep.ref"><span class="badge" :class="dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'" :title="dep.state === 'open' ? 'This dependency blocks the task' : 'This dependency is satisfied'">
+          <a x-show="dependencyId(dep.ref)" :href="'#' + dep.ref" @click.prevent="openDependency(dep.ref)" x-text="dep.ref"></a><span x-show="!dependencyId(dep.ref)" x-text="dep.ref"></span>
+          <span x-text="' (' + dep.state + ')'"></span>
+        </span></template>
       </div>
       <div class="d-flex align-items-center gap-2 mb-2" x-show.important="modal.task.started || modal.task.progress_source !== 'none'"><div role="progressbar" aria-label="Progress of the task" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="taskPct(modal.task)" class="progress progress-sm flex-fill"><div class="progress-bar" :class="'bg-' + (modal.task.view ? modal.task.view.progress.color : 'blue')" :style="'width:' + taskPct(modal.task) + '%'"></div></div><span class="small text-nowrap" x-text="taskPct(modal.task) + '%' + (modal.task.progress_source === 'similar' ? ' · ' + sourceText('similar') : '') + (modal.task.over_estimate ? ' · over the estimate' : '')"></span></div>
       <div class="mb-2" x-show="modal.task.task"><div class="kpi-label">Task description</div><pre class="pre-wrap mb-0" x-text="modal.task.task"></pre></div>

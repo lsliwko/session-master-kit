@@ -262,5 +262,49 @@ print("retry, fencing and replay passed")
 ok(rc == 0 and "retry, fencing and replay passed" in out, "denied recurring writes persist backoff, recover on new fence and retain ordinary write protection", out)
 ok(count("recurring:retry") == 1 and count("recurring:partial") == 1, "recovery keeps exactly one open task per rule")
 
+# Hourly task review uses the loop's ledger/progress snapshot and persistent post receipt.
+tp = tkit.load_path("task_progress_review_test", os.path.join(P, "examples", "plugins", "task_progress.py"))
+review_file = os.path.join(ST, "task-loop-review.json")
+review_text = "go through active tasks and close released ones"
+posts = []
+activity = {"titles": {}, "rows": {}}
+
+def review(at, seconds=H, accepted=True):
+	def post(text):
+		if accepted:
+			posts.append(text)
+		return accepted
+	tp._nudge_task_review(review_file, activity, at, seconds, post)
+
+
+review(NOW)
+activity["titles"] = {1: {"open": False, "ledger_status": "done"},
+                      2: {"open": True, "ledger_status": "PAUSED: later"},
+                      3: {"open": True, "ledger_status": "in progress"}}
+activity["rows"] = {3: {"state": "in_progress", "snooze_until": NOW + H}}
+review(NOW)
+ok(not posts and not os.path.exists(review_file), "task review: empty, closed, paused and snoozed tasks do not trigger it")
+activity["titles"][4] = {"open": True, "ledger_status": "DONE, PRE-RELEASE: awaiting release"}
+review(NOW, accepted=False)
+ok(not posts and not os.path.exists(review_file), "task review: rejected fence does not record a post")
+review(NOW)
+ok(posts == [review_text] and json.load(open(review_file))["last"] == NOW, "task review: pre-release task triggers exact inbox text")
+review(NOW + H - 1)
+ok(len(posts) == 1, "task review: no repeat before one hour")
+del activity["titles"][4]
+review(NOW + H)
+ok(posts == [review_text] * 2, "task review: snooze expiry and exact hourly repeat")
+review(NOW + 2 * H, seconds=2 * H)
+ok(len(posts) == 2, "task review: configured interval applies")
+review(NOW + 3 * H, seconds=2 * H)
+ok(len(posts) == 3, "task review: configured interval reached")
+activity["titles"][3]["open"] = False
+review(NOW + 100 * H)
+ok(len(posts) == 3, "task review: no eligible tasks after closure")
+activity["titles"][5] = {"open": True, "ledger_status": "open"}
+review(NOW + 100 * H)
+review(NOW + 100 * H)
+ok(posts == [review_text] * 4, "task review: one catch-up after restart or long sleep")
+
 print("fails=%d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

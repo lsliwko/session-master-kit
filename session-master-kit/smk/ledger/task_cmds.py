@@ -189,7 +189,7 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
 		wait = dependencies.get(entries.t_num(e), {})
-		refs = ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait.get("on", ()))
+		refs = ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait.get("on" if full else "remaining", ()))
 		summary = " | waits: " + refs if refs else ""
 		if not (full or flat) and (replay.is_paused(e) or replay.is_prerelease(e) or replay.is_postrelease(e)):
 			reason = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", entries.q_field(e, "Status"))

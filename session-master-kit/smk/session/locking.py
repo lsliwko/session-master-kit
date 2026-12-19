@@ -1,5 +1,7 @@
 """Exclusive file locks with a wait limit, locked JSON updates and atomic JSON writes."""
 import json
+import os
+import time
 
 from smk.session.home import P
 from smk.base import platform_compat as PC
@@ -13,8 +15,19 @@ def lock_ex(f, wait=None):
 	busy, so the code after it never runs without the lock."""
 	sf = PC.state_files()
 	wait = wait if wait is not None else LOCK_WAIT if LOCK_WAIT is not None else sf.COMMAND_WAIT
-	if not PC.lock_ex(f, timeout=wait):
-		raise sf.LockTimeout("%s is locked by another process (waited %s)" % (getattr(f, "name", "lock file"), PC.format_seconds(wait)))
+	if os.path.basename(str(getattr(f, "name", ""))) == "master.json.flock":
+		end, attempt = time.monotonic() + wait, 0
+		while not PC.lock_try(f):
+			remaining = end - time.monotonic()
+			if remaining <= 0:
+				break
+			time.sleep(min(remaining, PC.backoff(attempt, 0.005, 0.025)))
+			attempt += 1
+		else:
+			return
+	elif PC.lock_ex(f, timeout=wait):
+		return
+	raise sf.LockTimeout("%s is locked by another process (waited %s)" % (getattr(f, "name", "lock file"), PC.format_seconds(wait)))
 
 
 lock_try = PC.lock_try	# non-blocking; lock_un = release

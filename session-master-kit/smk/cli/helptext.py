@@ -145,6 +145,9 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"merge-copies": """python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
                                                # 10.10.0: each copy's changes -> three-way merge into the target, in order (no git);
                                                # tests after each; stops at the first conflict/failure; rerun = resume; no commit""",
+	"merge-patches": """python3 -I session-master-kit/master.py merge-patches TARGET PATCH... [--forbid TERM]...
+                                               # apply unified text patches in order, compile touched Python files and check the
+                                               # resulting diff for literal case-insensitive terms before writing the target""",
 	"optimize": """python3 -I session-master-kit/master.py optimize [--list|--dry-run|--apply|--undo]  # system optimisations (config "system_optimisations", opt-in; applied at session start)""",
 	"sweep-work": """python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H] [--audit | --disposable | --dedupe]
                                                # removes work folders and project copies of finished agents (also at agent-done and once per

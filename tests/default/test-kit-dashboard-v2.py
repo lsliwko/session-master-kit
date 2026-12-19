@@ -139,6 +139,8 @@ for what, text, needles in (
 	("dependency waits are grouped together and link to task or question dialogs", APP + PAGE,
 	 ["label: DEPENDENCY_BLOCK_LABEL", "goToTasks('blocked')", "t.blocked_by", "modal.task.blocked_by", "openDependency(ref)",
 	  "this.openQuestion(id) : this.openTask(id)", "openDependency(location.hash.slice(1))", "x-model=\"modal.form.after\""]),
+	("task badges show open dependencies and the detail dialog keeps every dependency", PAGE,
+	 ["(t.dependencies || []).filter(dep => dep.state === 'open')", 'x-for="dep in (modal.task.dependencies || [])"', "dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'"]),
 	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
 	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'"]),
 	("task row: progress bar for started tasks, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="t.started || taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),

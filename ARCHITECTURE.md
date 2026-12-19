@@ -39,8 +39,9 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 | 1 | `project` | Folder selection, JSON5 configuration, project registry and `Project` record |
 | 0 | `base` | Platform operations, safe file writes, timestamps, command errors, module loading and callbacks |
 
-Modules import from their own package or a lower layer. The import test checks syntax trees without an exception list.
-Named service calls through the compatibility loader can cross package boundaries at the same level.
+Modules import from their own package or a lower layer. The import test checks syntax trees and the module inventory below.
+Named service calls through the compatibility loader can cross package boundaries at the same level. The test resolves
+legacy file targets to their layers and checks named host lookups against the registered callback dependencies.
 
 Entry files register callbacks for work that requires a higher layer. `master.py` registers plugin callbacks
 with `smk.base.signals`. `ledger.py` registers a resolver with `smk.ledger.host` for access to the active project's
@@ -57,11 +58,11 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `closing`, `demos`, `external`, `hints`, `launch`, `overview`, `registry`, `results`, `status_files`, `unregistered`, `workdirs` |
+| `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs` |
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
-| `copies` | `copies` |
-| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
+| `copies` | `copies`, `merge`, `patches` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
 | `install` | `install_check`, `installer`, `retired` |
 | `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `question_cmds`, `replay`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
@@ -70,7 +71,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
 | `search` | `catalog`, `code_search`, `data_index`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `queries`, `search_mcp` |
-| `session` | `file_locks`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `processes`, `running` |
+| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `tier_notice` |
 | `upkeep` | `agent_completion`, `archiver`, `artifacts`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
 | `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
 | `workers` | `cli`, `controller`, `records`, `runner` |
@@ -106,6 +107,8 @@ The launcher stages the exit record in the registry before appending it to histo
 `kit_loader.providers(KIT_DIR)` loads `providers/__init__.py` once per kit folder per process.
 It exposes the registry from `smk/providers/`. The registry loads `providers/base.py` and each
 `providers/<id>.py` by path. Provider instances use `self.P` to access shared helpers.
+The adapter files in `providers/` are `aider.py`, `claude.py`, `cline.py`, `copilot.py`, `cursor.py`, `gemini.py`,
+`gpt.py`, `kimi.py`, `kiro.py`, `ollama.py`, `opencode.py` and `windsurf.py`.
 
 For hook commands without extra arguments, `master.py` uses its `HOOKS` map and a short lock timeout.
 Handlers fail open on internal exceptions. The `hook` handler retries during installation and can still deny a tool request.

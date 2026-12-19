@@ -42,9 +42,9 @@ def load_copies():
 	with open(mod.__file__, encoding="utf-8") as f:
 		exec(compile(f.read(), mod.__file__, "exec"), mod.__dict__)
 	sf = mod.PC.state_files()
-	mod.M = types.SimpleNamespace(TOOLING={},
+	mod.M = tkit.project_master(PROJ, STATE, folder=KIT, TOOLING={},
 		read_procs=lambda: [], collect_status=lambda *args, **kwargs: False,
-		CONFIG={}, STATE=STATE, PROJECT=PROJ, GUARD=os.path.join(STATE, "guard"), lock_ex=mod.PC.lock_ex, session_pid=os.getpid,
+		GUARD=os.path.join(STATE, "guard"), lock_ex=mod.PC.lock_ex, session_pid=os.getpid,
 		master_blocks=lambda pid: "", _read_state_json=lambda p, kind: json.loads(read(p).decode("utf-8")) if os.path.exists(p) else kind(),
 		_write_state_json=lambda p, data: sf.write_json(p, data))
 	return mod

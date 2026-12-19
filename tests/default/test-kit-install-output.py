@@ -128,6 +128,28 @@ class InstallOutput(unittest.TestCase):
 		self.assertNotIn("Check every saved setting.", out.getvalue())
 		self.assertNotIn("###", out.getvalue())
 
+	def test_blocking_hook_requirements(self):
+		"""Show the full requirement before ordinary highlights whenever its release is crossed."""
+		source = self.root / "source" / tkit.KIT_FOLDER
+		tkit.write(source.parent / "CHANGELOG.md", "\n".join(
+			"## %s\n### Breaking changes\n- Retire option %s." % (version, version)
+			for version in ("12.5.0", "12.3.2", "12.3.1", "12.3.0", "12.2.1")))
+		headline = ("12.4.0  Action required: code, test and full-rules briefs now require a STOP AFTER: line "
+		            "(configurable via brief_hook.require_stop_after)")
+		for previous, current, dry, required in (("12.2.0", "12.4.0", True, True),
+		                                       ("12.2.0", "12.5.0", False, True),
+		                                       ("12.4.0", "12.5.0", True, False),
+		                                       ("12.2.0", "12.3.2", True, False)):
+			with self.subTest(previous=previous, current=current, dry=dry):
+				for folder in (source, source.parent):
+					tkit.write(folder / "VERSION", current)
+				out = io.StringIO()
+				with mock.patch.object(master, "KIT_DIR", str(source)), contextlib.redirect_stdout(out):
+					installer._upgrade_notes(str(self.root), previous, dry)
+				self.assertEqual(out.getvalue().count(headline), int(required))
+				if required:
+					self.assertLess(out.getvalue().index(headline), out.getvalue().index("Retire option"))
+
 	def test_existing_notes(self):
 		"""Preserve local edits and skip downgrades and invalid version names."""
 		source = self.root / "source" / tkit.KIT_FOLDER
