@@ -188,6 +188,30 @@ async function checkView() {
     return {paused, chips, questions: open === '2' && ids(view.questionsShown()) === '3'};
   })()`);
   for (const key of ['paused', 'chips', 'questions']) check('view filtered rows ' + key, filters[key] === true, JSON.stringify(filters));
+  const pinned = await js(`(() => {
+    const opts = view.layout.opts.questions = {project: 'other', limit: 1};
+    const item = (id, topic, extra) => ({id, topic, project_id: 'other', turn: 'author', ...extra});
+    view.panels[view.panelKey({id:'questions'})] = {data: {
+      open: [item(1, 'A'), item(2, 'B', {read: true, master_replied: true, bookmarked: true}),
+             item(3, 'A', {approval: true, master_replied: true}), item(4, '', {master_replied: true})],
+      other: [item(5, 'A', {turn: 'answered'}), item(6, 'A', {turn: 'answered', project_id: 'home'}),
+              item(7, 'B', {turn: 'closed'})]
+    }};
+    const groups = () => view.questionGroups().map(g => g.topic + ':' + g.rows.map(q => q.id).join()).join('|');
+    const limited = groups(), count = view.limitText(view.questionsShown(), 'questions', 'questions');
+    opts.limit = 0;
+    const all = groups();
+    opts.onlyBookmarks = true;
+    const bookmarks = groups();
+    opts.onlyBookmarks = false;
+    view.showClosed = true;
+    const closed = groups();
+    view.showClosed = false;
+    return {limited, count, all, bookmarks, closed};
+  })()`);
+  check('view pins all green replies once above topics, including read replies, before limiting ordinary rows',
+    pinned.limited === ':5,4,2|A:1' && pinned.count === 'Showing 4 of 5 questions' &&
+    pinned.all === ':5,4,2|A:1,3' && pinned.bookmarks === ':2' && pinned.closed === 'B:7', JSON.stringify(pinned));
   await js(`view.modal = {kind: 'question', question: {id: 7, revision: 1}, answer: 'unsent', topic: 'old', option: 'a'}; view.saveDialog()`);
   await loadView();
   await js(`(async () => {
@@ -917,7 +941,7 @@ async function checkReadReceipt(width, size, theme) {
   const row = `[...${panel}.querySelectorAll('.list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${title}))`;
   const action = `(${row})?.querySelector('button[aria-label^="Mark as"]')`;
   const state = `(${row})?.querySelector('.question-state button')`;
-  const first = `(${row}) === (${row})?.parentElement.querySelector('.list-group-item:has(a.fw-bold)')`;
+  const first = `(${row})?.parentElement === ${panel}.querySelector('.list-group')`;
   const counts = `JSON.stringify((({answers, questions, needs}) => [answers, questions, needs])(Alpine.$data(document.body).overview()))`;
   const [answers, open, needs] = JSON.parse(await js(counts));
   const tab = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
@@ -935,9 +959,9 @@ async function checkReadReceipt(width, size, theme) {
   if (!nameOK) return;
   await key('Enter', 13);
   const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
-    (${state})?.classList.contains('btn-success') && !(${first}) &&
+    (${state})?.classList.contains('btn-success') && (${first}) &&
     ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
-  check(name + ' Enter keeps Answered green, moves it below unread and clears its counts', marked,
+  check(name + ' Enter keeps Answered green in the first group and clears its counts', marked,
     marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
       expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
   if (!marked) return;

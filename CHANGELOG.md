@@ -10,6 +10,12 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.6.2 - 2026-12-19
+
+### Fixed
+
+- The Questions panel now shows every green **Answered** row above the topic groups, even after you mark it as read. Filters still apply. The row limit counts only the remaining questions.
+
 ## 12.6.1 - 2026-12-19
 
 ### Fixed

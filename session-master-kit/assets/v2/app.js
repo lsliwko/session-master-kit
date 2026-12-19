@@ -1126,8 +1126,9 @@ document.addEventListener('alpine:init', function () {
       questionGroups() {
         const groups = new Map();
         for (const q of this.limited(this.questionsShown(), 'questions')) {
-          const key = this.questionTopicKey(q);
-          if (!groups.has(key)) groups.set(key, { key, topic: q.topic, rows: [] });
+          const answered = this.questionHasReply(q);
+          const key = answered ? 'answered' : this.questionTopicKey(q);
+          if (!groups.has(key)) groups.set(key, { key, topic: answered ? '' : q.topic, rows: [] });
           groups.get(key).rows.push(q);
         }
         return Array.from(groups.values());
@@ -1712,7 +1713,16 @@ document.addEventListener('alpine:init', function () {
         this.act('POST', '/kit/upgrade', { server_id: this.meta.server_id }).then((d) => { if (d) this.kitUpdate = Object.assign({}, this.kitUpdate, d); });
       },
       rowLimit(id, key = 'limit', dflt = key === 'limit' && id === 'tasks' ? 0 : 25) { return this.opt(id, key, dflt); },
-      limited(rows, id, key, dflt) { const n = this.rowLimit(id, key, dflt); return n ? (rows || []).slice(0, n) : rows || []; },
+      limited(rows, id, key, dflt) {
+        const n = this.rowLimit(id, key, dflt);
+        if (id === 'questions' && rows) {
+          // Every green reply stays above the topic groups, outside the ordinary row limit.
+          const answered = [], others = [];
+          for (const q of rows) (this.questionHasReply(q) ? answered : others).push(q);
+          return answered.concat(n ? others.slice(0, n) : others);
+        }
+        return n ? (rows || []).slice(0, n) : rows || [];
+      },
       // "Showing N of M noun" when the row limit hides rows ("" otherwise).
       // One line per window that says where the token total comes from; the title lists why rows were not counted again.
       tokenTotals() {
@@ -1736,7 +1746,7 @@ document.addEventListener('alpine:init', function () {
         return !wanted || to === view ? '' : 'Viewing ' + this.projectLabel(view) + ' · Saving to ' + this.projectLabel(to);
       },
       limitText(rows, id, noun, key, dflt) {
-        const n = this.rowLimit(id, key, dflt), total = (rows || []).length;
+        const n = this.limited(rows, id, key, dflt).length, total = (rows || []).length;
         return n && total > n ? 'Showing ' + n + ' of ' + total + ' ' + noun : '';
       },
       sorted(rows, id) {

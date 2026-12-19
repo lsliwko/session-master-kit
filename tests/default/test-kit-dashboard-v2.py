@@ -131,6 +131,10 @@ ok("questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-
    and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
    and ":title=\"questionHasReply(q) ? 'Read the master reply'" in questions,
    "A master reply stays green after reading and keeps its tooltip")
+ok("const answered = this.questionHasReply(q)" in APP and "topic: answered ? '' : q.topic" in APP
+   and "answered.concat(n ? others.slice(0, n) : others)" in APP
+   and "this.limited(rows, id, key, dflt).length" in APP,
+   "All green replies appear before topic groups and the row limit applies only to remaining questions")
 
 for what, text, needles in (
 	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
