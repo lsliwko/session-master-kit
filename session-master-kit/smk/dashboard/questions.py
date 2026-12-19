@@ -140,7 +140,8 @@ def _collect_questions_detail(dependencies=None):
 			open_questions.append(first.replace("### ", "", 1))
 			thread = threads[shared.ledger.q_num(block)]
 			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
-			                             starter=thread["starter"], turn="author", revision=thread["revision"], can_bookmark=can_bookmark,
+			                             starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
+			                             revision=thread["revision"], can_bookmark=can_bookmark,
 			                             answer_handled=thread["answer_handled"], read=thread["read"],
 			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
 			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
@@ -157,7 +158,7 @@ def _collect_questions_detail(dependencies=None):
 			              **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
 			              **({"closure": thread["closure"]} if "closure" in thread else {}),
 			              "title": shared.ledger.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
-			              "answer_handled": thread["answer_handled"], "read": thread["read"],
+			              "answer_handled": thread["answer_handled"], "read": thread["read"], "master_replied": thread.get("master_replied", False),
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except Exception:

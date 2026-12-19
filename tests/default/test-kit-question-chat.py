@@ -354,10 +354,12 @@ class Conversations(unittest.TestCase):
 		F.cli("q-reply", n, "--project", "Planning", "--ask", "--default", "b", prompt, check=True)
 		detail = self.call(path)
 		self.assertEqual((detail["open"], detail["turn"], detail["starter"]), (True, "author", "author"))
+		self.assertTrue(detail["master_replied"])
 		self.assertEqual((detail["question"], detail["default"], detail["options"]),
 		                 (prompt, "(b) Detailed", ["(a) Brief", "(b) Detailed"]))
 		rows = self.call()
 		row = next(q for q in rows["open"] if q["id"] == n)
+		self.assertTrue(row["master_replied"])
 		self.assertEqual((row["question"], row["turn"], row["options"], row["read"]),
 		                 (prompt, "author", ["(a) Brief", "(b) Detailed"], False))
 		self.assertNotIn(n, [q["id"] for q in rows["other"]])
@@ -366,6 +368,7 @@ class Conversations(unittest.TestCase):
 		F.cli("q-edit", n, "--default", "a", check=True)
 		self.assertEqual(self.call(path)["default"], "(a) Brief")
 		F.cli("q-read", n, check=True)
+		self.assertTrue(self.call(path)["master_replied"])
 		self.assertIn("is not closed (nothing to reopen)", F.cli("q-reopen", n, "Duplicate?")[1])
 		self.call(path + "/answer", {"answer": "OK", "revision": detail["revision"]}, 409)
 		self.call(path + "/answer", {"answer": "OK"})
@@ -374,6 +377,7 @@ class Conversations(unittest.TestCase):
 		self.assertEqual([m["text"] for m in current["messages"]], ["What is planned?", prompt, "OK"])
 		self.assertIn("q-reply %d" % n, F.cli("q-list", "--master", check=True)[1])
 		waiting, = [q for q in self.call()["other"] if q["id"] == n]
+		self.assertFalse(waiting["master_replied"])
 		self.assertEqual((waiting["turn"], waiting["answer_handled"], waiting["read"]), ("master", False, True))
 		F.cli("q-reply", n, "Detailed format selected.", check=True)
 		answered, = [q for q in self.call()["other"] if q["id"] == n]
@@ -382,6 +386,21 @@ class Conversations(unittest.TestCase):
 		self.assertEqual((current["status"], current["open"], current["options"]), ("Answered", False, []))
 		F.cli("q-handled", n, check=True)
 		self.assertEqual(self.call(path)["turn"], "answered")
+
+	def test_master_replies_with_choices(self):
+		"""A response can ask for another decision. Repeating an old prompt alone is not a response."""
+		n = self.ledger.q_add("Pick one? (a) A (b) B", title="Pick", project="First", default="a")
+		path = "/%d" % n
+		self.assertFalse(self.call(path)["master_replied"])
+		self.call(path + "/answer", {"answer": "Why A?"})
+		F.cli("q-reopen", n, "--default", "a", "A fits. (a) A (b) B", check=True)
+		q = self.call(path)
+		self.assertEqual((q["master_replied"], q["turn"], q["options"]), (True, "author", ["(a) A", "(b) B"]))
+		self.assertTrue(next(r for r in self.call()["open"] if r["id"] == n)["master_replied"])
+		self.call(path + "/answer", {"answer": "B"})
+		self.assertFalse(self.call(path)["master_replied"])
+		F.cli("q-reopen", n, check=True)
+		self.assertFalse(self.call(path)["master_replied"])
 
 	def test_reopen_author_reply(self):
 		"""A plain reply only hints, and reopening promotes the latest or a replacement prompt."""

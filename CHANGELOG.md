@@ -10,6 +10,12 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 12.6.1 - 2026-12-19
+
+### Fixed
+
+- The Questions panel keeps the green **Answered** button after you read a master reply, including replies with one-click choices. **Your turn** appears below the button when a decision is still pending. Opening the conversation keeps the choices available.
+
 ## 12.6.0 - 2026-12-19
 
 ### Added

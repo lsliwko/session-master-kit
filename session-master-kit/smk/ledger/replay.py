@@ -48,6 +48,10 @@ def question_threads(events):
 			continue
 		if action == "set":
 			continue
+		# A master response can also ask the author to choose. Reopening the old prompt alone isn't a new reply.
+		thread["master_replied"] = action == "reply" or (
+			action == "reopen" and bool(ev.get("text")) and not thread.get("closure")
+			and thread["messages"][-1]["side"] == "author")
 		thread.pop("closure", None)	# a later event ends an earlier closure; only an explicit `closure` key on a close or answer event sets it (never read from text)
 		if action == "close":
 			thread["turn"] = "closed"

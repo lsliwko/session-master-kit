@@ -1300,6 +1300,9 @@ document.addEventListener('alpine:init', function () {
       taskQuestionRef(q) {
         return this.questionRef(q.id) + (q.state === 'open' ? ' (Open)' : ' (Answered or closed)');
       },
+      questionHasReply(q) {
+        return q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval);
+      },
       questionState(q) {
         return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
       },

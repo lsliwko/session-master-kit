@@ -101,6 +101,8 @@ Question summaries and details retain `tasks`, the task numbers recorded on the 
 
 When the current closure was recorded by `q-done`, the question carries `"closure": "master"`. Earlier records may omit this field. Absence alone does not establish a user decision.
 
+Question detail and panel rows include `master_replied`. A master reply can leave `turn` set to `author` when it includes a new decision. The dashboard shows the reply as Answered and keeps the author's choices available.
+
 Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
 Question summaries and details include `answer_handled`. It is `false` when a tracked author answer is outstanding, `true` when all tracked answers were handled and `null` when tracking has no answer for this question. Tracked answer messages carry `handled`, with `handled_at` and `handled_by` when handled.

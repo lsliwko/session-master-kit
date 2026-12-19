@@ -174,6 +174,7 @@ def get_question(_ctx, query, qid):
 	q = questions._question_detail(block, impact)
 	if shared.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
+	q["master_replied"] = thread.get("master_replied", False)
 	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
 	if "decision_export" in thread:
 		q["decision_export"] = thread["decision_export"]

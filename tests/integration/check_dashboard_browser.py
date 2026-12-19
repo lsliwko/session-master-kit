@@ -935,9 +935,9 @@ async function checkReadReceipt(width, size, theme) {
   if (!nameOK) return;
   await key('Enter', 13);
   const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
-    (${state})?.classList.contains('btn-outline-secondary') && !(${first}) &&
+    (${state})?.classList.contains('btn-success') && !(${first}) &&
     ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
-  check(name + ' Enter quiets Answered, moves it below unread and clears its counts', marked,
+  check(name + ' Enter keeps Answered green, moves it below unread and clears its counts', marked,
     marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
       expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
   if (!marked) return;
@@ -1085,14 +1085,15 @@ async function checkReplyAsks(width, size, theme) {
   const tabBefore = await js(tabCount);
   const ready = await js(`(() => {
     const row = ${row};
-    const answer = [...(row?.querySelectorAll('button') || [])].find(b => b.textContent === 'Answer' && b.offsetWidth);
+    const answer = row?.querySelector('.question-state button.btn-success');
+    if (answer?.innerText !== 'Answered' || !row.innerText.includes('Your turn')) return false;
     if (!answer || !row.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')) return false;
     window.replyDialogShown = false;
     document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.replyDialogShown = true; }, {once: true});
     answer.click();
     return true;
   })()`);
-  check(name + ' shows the active prompt and answer control', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
+  check(name + ' shows green Answered alongside the active prompt', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
   if (!ready) return;
   const dialog = '#dlg.show';
   const shown = await waitFor(`window.replyDialogShown === true &&
@@ -1116,7 +1117,7 @@ async function checkReplyAsks(width, size, theme) {
   const unreadOpen = await js(`Alpine.$data(document.body).overview().unreadQuestions`);
   await js(`(${readButton})?.click()`);
   const quiet = await waitFor(`(${readButton})?.innerText === 'Mark as Unread' &&
-    !!(${row})?.querySelector('button.btn-outline-secondary') && parseInt(${counter}.innerText, 10) === ${openCount} &&
+    (${row})?.querySelector('.question-state button.btn-success')?.innerText === 'Answered' && parseInt(${counter}.innerText, 10) === ${openCount} &&
     ${tabCount} === ${tabBefore - 1} && Alpine.$data(document.body).overview().unreadQuestions === ${unreadOpen - 1}`, 6000);
   check(name + ' read receipt quiets the author turn and preserves the open count', quiet);
   await js(`(${readButton})?.click()`);
@@ -1125,7 +1126,7 @@ async function checkReplyAsks(width, size, theme) {
   await js(`[...document.querySelectorAll('${dialog} button')].find(b => b.innerText === 'Submit answer').click()`);
   const cleared = await waitFor(`parseInt(${counter}.innerText, 10) === ${openCount - 1} &&
     ${tabCount} === ${tabBefore - 1} &&
-    !!(${row})?.innerText.includes('Waiting for master') &&
+    !!(${row})?.innerText.includes('Waiting for master') && !(${row})?.querySelector('.question-state button.btn-success') &&
     !!document.querySelector('${dialog} textarea[aria-label="Message"]')?.offsetWidth &&
     [...document.querySelectorAll('${dialog} button')].some(b => b.offsetWidth && b.innerText === 'Send follow-up')`, 6000);
   check(name + ' clears the counters and keeps the conversation ready for a follow-up', cleared,

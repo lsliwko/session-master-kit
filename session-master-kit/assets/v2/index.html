@@ -495,9 +495,10 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                 :aria-label="'Bookmark Q' + q.id" :aria-pressed="q.bookmarked" :class="q.bookmarked ? 'btn-primary' : 'btn-ghost-secondary'"
                 :title="q.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleQuestionBookmark(q)" x-text="q.bookmarked ? '★' : '☆'"></button>
         <div class="question-state d-flex flex-column gap-1 align-items-end">
-          <button type="button" class="btn btn-sm text-wrap" :class="q.read === true ? 'btn-outline-secondary' : q.turn === 'author' ? 'btn-primary' : q.turn === 'answered' ? 'btn-success' : 'btn-outline-secondary'"
-                  :title="q.turn === 'author' ? 'Answer this question' : q.turn === 'answered' ? 'Read the master reply' : 'Open conversation'"
-                  @click="openQuestion(q.id)" x-text="q.turn === 'author' ? 'Answer' : questionState(q)"></button>
+          <button type="button" class="btn btn-sm text-wrap" :class="questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-primary' : 'btn-outline-secondary'"
+                  :title="questionHasReply(q) ? 'Read the master reply' : q.turn === 'author' ? 'Answer this question' : 'Open conversation'"
+                  @click="openQuestion(q.id)" x-text="questionHasReply(q) ? 'Answered' : q.turn === 'author' ? 'Answer' : questionState(q)"></button>
+          <span class="small" x-show="q.turn === 'author' && questionHasReply(q)" x-text="questionState(q)"></span>
           <button type="button" class="btn btn-sm btn-ghost-secondary text-wrap" x-show="q.read != null" :aria-disabled="busy"
                   :aria-label="questionReadLabel(q) + ' for Q' + q.id" @click="toggleQuestionRead(q, $el)" x-text="questionReadLabel(q)"></button>
         </div></div></template>

@@ -127,9 +127,10 @@ ok('pt-2 pb-0 border-bottom-0' in questions and "group.topic && i === 0 ? 'pt-0'
 ok("other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false))" in APP
    and "concat(d.open, other.filter(q => q.turn === 'master'))" in APP,
    "Questions waiting for master appear once, including conversations with an unhandled answer")
-ok("q.read === true ? 'btn-outline-secondary' : q.turn === 'author' ? 'btn-primary' : q.turn === 'answered' ? 'btn-success'" in questions
-   and "answered: 'Answered'" in APP and ":title=\"q.turn === 'author' ? 'Answer this question'" in questions,
-   "An unread master reply has a green Answered button with a tooltip")
+ok("questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-primary'" in questions
+   and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
+   and ":title=\"questionHasReply(q) ? 'Read the master reply'" in questions,
+   "A master reply stays green after reading and keeps its tooltip")
 
 for what, text, needles in (
 	("Labels of the task states idle and prerelease", APP, ["if (s === 'idle') return 'Not started'", "if (s === 'prerelease') return 'Done (pre-release)'"]),
@@ -167,7 +168,7 @@ for what, text, needles in (
 	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
 	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
 	("T273 item 5: Answer button, answer box before the folded details", PAGE,
-	 ["openQuestion(q.id)\" x-text=\"q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
+	 ["openQuestion(q.id)\" x-text=\"questionHasReply(q) ? 'Answered' : q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
 	("Question rows and dialogs can toggle bookmarks, and the saved filter includes closed questions", APP + PAGE,
 	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Only Bookmarks",
 	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
