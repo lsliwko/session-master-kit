@@ -1,9 +1,9 @@
 // Session Master Kit configuration (JSON5: comments, trailing commas and unquoted keys are allowed).
 //
-// Install: copy this file to <project>/session-master-kit/session-master-config.json and keep only the settings you change.
-// Every setting is optional, and settings shown behind // are examples that stay off until you remove the slashes. The value shown is an example; where the built-in default differs, the comment names it.
-// Load order: <project>/.claude/ first, then <project>/session-master-kit/; keys of the later file replace the same keys of the
-// earlier one. In each folder the first existing name wins: session-master-config.json, session-master.json,
+// Copy only the settings you want to override into <project>/session-master-kit/session-master-config.json.
+// Every setting is optional. Some examples differ from the built-in defaults. Uncommented values take effect when copied.
+// Settings in <project>/session-master-kit/ override matching keys in the legacy provider folder.
+// Each folder uses the first existing file in this order: session-master-config.json, session-master.json,
 // session-master.example.json. Paths are relative to the project root unless they are absolute or start with "~".
 {
 	// Optional display name and default task and question label for the home project.
@@ -22,10 +22,11 @@
 
 	// ---- State and file locations -------------------------------------------------------------------------------------
 
-	// Folder for the machine-local state (master lock, inbox, process registry, indexes, stats ledger).
-	// Default: ~/.cache/claude-master/<project folder name>, with a short hash added when another project of that name owns it, so two
-	// projects of the same name never share an inbox or copies. Env SESSION_MASTER_DIR overrides it. Set it only for a fixed location.
-	// state_dir: "~/.cache/claude-master/myproject",
+	// Machine-local state holds the master lock, inbox, process registry, indexes and statistics.
+	// By default the kit chooses a per-project cache folder and disambiguates matching project names.
+	// SESSION_MASTER_DIR overrides state_dir. To choose individual files, see code_search.db,
+	// doc_search.db, helper_llm.embed_db and tooling.ledger_file below. Changing paths does not move files.
+	// state_dir: "~/.cache/session-master-kit/myproject",
 
 	// Files only the master session may write (hook-enforced). Path suffixes, relative to the project; a command line that mentions one and writes is blocked too.
 	protected_files: ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"],
@@ -75,7 +76,12 @@
 
 	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
 	// state folder) replace these per key. Default: {}.
-	general_settings: {},
+	general_settings: {
+		// Enable Ollama in Providers and choose a local model for Questions search and background
+		// embedding of Questions and Markdown in docs/. Docs queries use hybrid ranking only on request.
+		// These embeddings require a loopback Ollama address. Leave blank to disable them.
+		// ollama_embed_model: "all-minilm",
+	},
 
 	// Model name written on task/agent rows when MASTER_MODEL is not set. Default: none.
 	// master_model: "opus",
@@ -85,7 +91,7 @@
 	// The only command allowed to write into gate_dirs while the gate is on. Default: tools/install.py.
 	gate_install_command: "tools/install.py",
 	// Flag file that switches the gate on. Default: <state_dir>/install-gate.on. Env WRITE_GATE_FLAG overrides it.
-	// gate_flag: "~/.cache/claude-master/myproject/install-gate.on",
+	// gate_flag: "~/.cache/session-master-kit/myproject/install-gate.on",
 
 	// Context cap for sub-agents: "on" or "off" for the whole hook.
 	context_cap_hook: "on",
@@ -119,8 +125,9 @@
 	},
 
 	// Per-model master context limits computed from the session statistics (opt-in; `master.py context-tune` shows the inputs and
-	// the result, `context-tune --history` the trend). window_days: rolling window of the medians; change_threshold: the active limit
-	// moves only when the recommendation differs by more than this fraction; min_hard_limit: floor per model tier.
+	// the result, `context-tune --history` the trend). window_days sets the rolling window for medians. min_hard_limit sets each tier's floor.
+	// change_threshold flags a recommendation as `differs` when it differs from the active limit by more than this fraction.
+	// To activate a recommendation, use Apply in the dashboard or `master.py context-tune --apply MODEL`.
 	context_tuning: {
 		enabled: false, window_days: 7, change_threshold: 0.1,
 		min_hard_limit: { top: 200000, deep: 200000, mid: 150000, light: 100000, default: 200000 },
@@ -150,11 +157,19 @@
 	// Code index (code-search.py).
 	//   roots: folders/globs to scan; exclude_regex: regexes on relative paths to skip;
 	//   skip_fts_owners: classes whose constants stay out of full-text search (still found by `def`).
-	//   Further keys: extensions, exclude_dirs, include_regex, data_files, db (index file).
-	code_search: { roots: ["."], exclude_regex: ["generated/"], skip_fts_owners: [] },
+	//   Further keys: extensions, exclude_dirs, include_regex, data_files.
+	// Each db sets a SQLite file for the home project. Relative paths start at the project root.
+	// Registered projects keep separate indexes. CODE_SEARCH_DB overrides code_search.db.
+	code_search: {
+		roots: ["."], exclude_regex: ["generated/"], skip_fts_owners: [],
+		// db: ".smk/indexes/code.sqlite",  // default: code.sqlite in the search index folder
+	},
 
 	// Document index (doc-search.py): globs of the indexed files and path prefixes to leave out.
-	doc_search: { globs: ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], exclude: ["docs/agent-status/"] },
+	doc_search: {
+		globs: ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], exclude: ["docs/agent-status/"],
+		// db: ".smk/indexes/docs.sqlite",  // default: docs.sqlite in the search index folder
+	},
 
 	// Feedback ledger (feedback-ledger.py): one JSON file per reviewed item.
 	//   dir/glob: where the items are; target_field/saved_field: dotted paths of the item's target and save time;
@@ -162,7 +177,7 @@
 	//   verify: check command ({target}, {files} are filled in); verify_timeout: seconds.
 	// Example check command (none runs unless you set one): verify: "python3 tools/check.py {target} {files}".
 	feedback_ledger: {
-		dir: ".claude/feedback", glob: "*.json", target_field: "target", saved_field: "saved",
+		dir: ".smk/feedback", glob: "*.json", target_field: "target", saved_field: "saved",
 		actionable_fields: ["issues"], question_fields: ["questions"],
 		verify_timeout: 600,
 	},
@@ -181,7 +196,10 @@
 	// options {temperature: 0}, keep_alive null, think null, ipv4_only false (true = resolve the host over IPv4 only, no AF_UNSPEC fallback). Env SESSION_MASTER_HELPER_LLM=0 switches it off.
 	// backends: "auto" (cached quota order), or a list (ordered names of "ollama", "claude", "gemini", "gpt", "opencode", "aider", "copilot" for `helper ask`; empty = ollama plus every
 	// installed AI CLI the Providers settings do not switch off), backend_models: {} (model per backend; opencode only with free models).
-	helper_llm: { model: "", embed_model: "", search_timeout: 8 },
+	helper_llm: {
+		model: "", embed_model: "", search_timeout: 8,
+		// embed_db: ".smk/indexes/helper-embed.sqlite",  // shared embedding cache, default: <state_dir>/helper-embed.sqlite
+	},
 
 	// ---- Plugins -------------------------------------------------------------------------------------------------------
 
@@ -191,7 +209,7 @@
 
 	// File (strftime-free; YYYY-MM-DD is replaced by the date) that receives one JSON line per command a plugin runs.
 	// Default: none.
-	// plugin_command_log: "~/.cache/claude-master/myproject/plugin-cmds-YYYY-MM-DD.jsonl",
+	// plugin_command_log: "~/.cache/session-master-kit/myproject/plugin-cmds-YYYY-MM-DD.jsonl",
 
 	// ---- Task and question views ---------------------------------------------------------------------------------------
 
@@ -319,7 +337,9 @@
 		status_dir: "docs/agent-status",                                      // one status file per agent job
 		questions_file: "docs/open-questions.md",                             // view of the question ledger
 		tasks_file: "docs/open-tasks.md",                                     // view of the task ledger
-		ledger_file: "docs/ledger.jsonl",                                     // append-only task/question ledger
+		// Tasks and questions share one JSONL file. MASTER_LEDGER_FILE overrides this setting.
+		// Without either setting the kit uses ledger.jsonl beside questions_file.
+		ledger_file: "docs/ledger.jsonl",
 		max_load: 12,                                                         // warn and defer task-loop starts above this 1-minute load
 		after_demo_timeout_seconds: 3600,                                     // execution time per command after the demo closes
 		max_heavy_agents: 0,                                                  // optional count warning for brief/agent-add; 0 disables it

@@ -421,6 +421,54 @@ class Metrics(unittest.TestCase):
                 self.assertTrue(row["last_check"] >= row["last_refresh"] > "")
                 self.assertGreaterEqual(row["p95_command_ms"], 0)
 
+    def test_rag_read_window(self):
+        """Each tool and route gets its latest 1,024 successful reads after project filtering."""
+        base = {"db": "code.sqlite", "tool": "code-search", "ms": 4, "result_count": 1}
+        rows = [dict(base, ms=5000, result_count=8, ts=1, index={"reused": 2, "changed": 1, "removed": 0}),
+                dict(base, via="mcp", ms=11), dict(base, via="http", ms=12),
+                dict(base, tool="doc-search", db="docs.sqlite", ms=13)]
+        rows.extend(dict(base, ms=2, result_count=0) for _ in range(512))
+        rows.extend([base] * 512)
+        rows.extend([dict(base, ok=False), dict(base, result_count="invalid"),
+                     {"db": "code.sqlite", "tool": "code-search", "ms": 800, "index": {"reused": 1, "changed": 0, "removed": 0}},
+                     dict(base, project_id="other", ms=1026)])
+        with tempfile.TemporaryDirectory() as state, patch.object(dashboard.M, "STATE", state):
+            Path(state, "sqlite-metrics.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            stats = dashboard._collect_sqlite_stats(project_id="home")
+            combined = dashboard._collect_sqlite_stats()
+        self.assertEqual(stats["recorded_metric_rows"], len(rows) - 1)
+        reads = stats["rag_reads"]
+        row = reads["code-search"]
+        self.assertEqual((row["read_count"], row["matched_reads"], row["empty_reads"], row["result_rows"]), (1024, 512, 512, 512))
+        self.assertEqual((row["avg_command_ms"], row["p95_command_ms"], row["yield_pct"]), (3, 4, 50))
+        self.assertEqual((row["checks"], row["reuse_pct"]), (2, 75))
+        self.assertTrue(row["last_refresh"])
+        self.assertEqual(reads["code-search via MCP"]["avg_command_ms"], 11)
+        self.assertEqual(reads["code-search via REST API"]["avg_command_ms"], 12)
+        self.assertEqual(reads["doc-search"]["avg_command_ms"], 13)
+        self.assertEqual(combined["rag_reads"]["code-search"]["avg_command_ms"], 4)
+
+    def test_sqlite_memory_badge(self):
+        """Only a declared memory database or a SQLite memory target gets the badge."""
+        import sqlite3
+        from contextlib import closing
+        rows = []
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = str(Path(tmp) / "memory.sqlite")
+            for target in (":memory:", "file::memory:?cache=shared", "file:search?cache=private&mode=memory", disk):
+                with closing(sqlite3.connect(target, uri=True)) as conn:
+                    path = conn.execute("PRAGMA database_list").fetchone()[2]
+                    self.assertEqual(bool(path), target == disk)
+                    journal = conn.execute("PRAGMA journal_mode=MEMORY").fetchone()[0]
+                    rows.append(dict(name=target, path=target, journal_mode=journal))
+        rows.extend([dict(name="scratch", in_memory=True), dict(name="temporary", path=""),
+                     dict(name=":memory:", shm_bytes=1024), dict(name="cache", path="file:cache?mode=ro&cache=shared"),
+                     dict(name="other", path="/tmp/file:db?mode=memory"), dict(name="unknown", in_memory="false")])
+        panel = api._panel_sqlite({"sqlite": {"dbs": rows}}, [])
+        self.assertEqual([db["in_memory"] for db in panel["dbs"]], [True] * 3 + [False, True] + [False] * 5)
+        self.assertNotIn("in_memory", rows[0])
+        self.assertIn('x-show="db.in_memory === true">Memory</span>', (KIT / "assets/v2/index.html").read_text(encoding="utf-8"))
+
     def test_sqlite_errors_match_listed_databases_and_count_failures(self):
         """Failed queries of an unlisted database are not in the totals; a table that cannot be counted marks its database as an error."""
         import sqlite3

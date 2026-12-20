@@ -53,6 +53,44 @@ class QuestionRead(unittest.TestCase):
 			lock.release.assert_not_called()
 			run.assert_not_called()
 
+	def test_cached_question_answer(self):
+		"""A real child can reuse the dashboard's facts, without exposing them on the command line."""
+		api = self.client.api
+		module = self.ledger.api.fact_cache
+		cache = module.Cache()
+		self.addCleanup(cache.close)
+		handle, run = api.handle, subprocess.run
+		n = self.ledger.q_add("Proceed?", title="Cache")
+		path = f"/questions/{n}"
+
+		def request(handler, method, ctx):
+			"""Provide the cache normally owned by the HTTP server."""
+			return handle(handler, method, dict(ctx, fact_cache=cache))
+
+		def writer(args, **kwargs):
+			"""Fail the subprocess if it rebuilds the initial facts instead of reading them."""
+			self.assertEqual(json.loads(kwargs["input"])[-1]["fact_cache"], list(cache.descriptor()))
+			self.assertNotIn(cache.descriptor()[1], str(args))
+			args = list(args)
+			probe = """
+    from smk.ledger import records
+    original = records.active
+    def project(state, *args, **kw):
+        assert state.n > %d
+        return original(state, *args, **kw)
+    records.active = project
+""" % self.ledger.api.fact_cache.revisions.load(F.ENV["MASTER_LEDGER_FILE"]).n
+			args[3] = args[3].replace("    if action == 'answer':", probe + "    if action == 'answer':")
+			return run(args, **kwargs)
+
+		with patch.object(api, "handle", request), patch.object(module, "_ram_directory", return_value=None):
+			self.assertTrue(self.request(path)["open"])
+			self.assertIsNotNone(cache.descriptor())
+			with patch.object(subprocess, "run", side_effect=writer) as child:
+				self.request(path + "/answer", {"answer": "Yes", "revision": 1}, method="POST")
+				child.assert_called_once()
+			self.assertFalse(self.request(path)["open"])
+
 	def test_busy_writer(self):
 		"""Expire the guard wait in the real writer without a timed race or a real delay."""
 		run = subprocess.run

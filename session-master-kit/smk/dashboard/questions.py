@@ -1,8 +1,10 @@
 """Question rows of the snapshot (detail, impact, links to tasks)."""
+from collections import Counter
 import re
 
 from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
+from smk.dashboard import question_search
 
 
 def has_choices(text):
@@ -40,6 +42,9 @@ def search_questions(query, project=""):
 	phrase = " ".join(query.casefold().split())
 	words = set(re.findall(r"\w+", phrase))
 	ranked = []
+	candidates = []
+	corpus = {}
+	semantic = question_search.configured() if words and not re.fullmatch(r"q\d+", phrase) else None
 	for block in opened + answered + list(author.values()):
 		n = ledger.q_num(block)
 		thread = threads[n]
@@ -53,10 +58,17 @@ def search_questions(query, project=""):
 		fields.extend(message["text"] for message in thread["messages"])
 		matched, best, phrase_match, heading_matches = set(), (0, False), False, 0
 		snippet = ""
+		if semantic:
+			length, counts = 0, Counter()
 		for i, field in enumerate(fields):
 			plain = " ".join(field.split())
 			folded = plain.casefold()
-			hits = words.intersection(re.findall(r"\w+", folded))
+			tokens = re.findall(r"\w+", folded)
+			hits = words.intersection(tokens)
+			if semantic:
+				length += len(tokens)
+				if hits:
+					counts.update(token for token in tokens if token in hits)
 			exact = phrase in folded
 			matched.update(hits)
 			phrase_match |= exact
@@ -68,12 +80,20 @@ def search_questions(query, project=""):
 				start = folded.find(phrase) if exact else min(folded.find(word) for word in hits)
 				left = max(0, start - 60)
 				snippet = ("…" if left else "") + plain[left:left + 240] + ("…" if len(plain) > left + 240 else "")
-		if matched or phrase_match:
+		if matched or phrase_match or semantic:
 			row = {"id": n, "title": title, "topic": topic, "project": label, "turn": thread["turn"], "snippet": snippet}
 			if shared.M.PROJECTS:
 				row["project_id"] = project_id
+		if semantic:
+			corpus[n] = length, counts
+			candidates.append((row, fields[5:]))
+		if matched or phrase_match:
 			ranked.append(((len(matched), phrase_match, heading_matches, n), row))
-	return [row for _, row in sorted(ranked, key=lambda entry: entry[0], reverse=True)]
+	ranked.sort(key=lambda entry: entry[0], reverse=True)
+	keywords = [row for _, row in ranked]
+	if semantic and candidates:
+		return question_search.combine(semantic, query, keywords, candidates, corpus)
+	return keywords
 
 
 def _parse_md_fields(block):

@@ -197,7 +197,31 @@ class ConfigFiles(Project):
 			text = f.read()
 		self.assertGreater(text.count("//"), 40)
 		self.assertIn("// state_dir:", text)	# documented, but off in the sample
+		self.assertNotRegex(text, r"(?i)\.claude[/\\]|claude-master[/\\]")
+		self.assertEqual(cfg["tooling"]["ledger_file"], "docs/ledger.jsonl")
+		example = P.json5_loads(text.replace("// db:", "db:").replace("// embed_db:", "embed_db:"))
+		for section, field in (("code_search", "db"), ("doc_search", "db"), ("helper_llm", "embed_db")):
+			self.assertNotIn(field, cfg[section])
+			self.assertTrue(example[section][field].endswith(".sqlite"))
 		self.assertFalse(os.path.exists(os.path.join(ROOT, "session-master.example.json")))
+
+	def test_custom_ledger_file(self):
+		"""Commands read and write the configured file, and the hook protects it and its history."""
+		self.write(os.path.join(self.kit, "session-master-config.json"), '{tooling: {ledger_file: "~/store/main.jsonl"}}')
+		self.env.update(SESSION_MASTER_NO_TASK_LOOP="1", SMK_QUOTA_CACHE_ONLY="1", SESSION_MASTER_HELPER_LLM="0")
+		for args in (("claim", "cfgtest"), ("t-add", "--title", "Configured", "Test path"), ("t-show", "1")):
+			rc, out = self.master(*args)
+			self.assertEqual(rc, 0, out)
+		self.assertIn("Configured", out)
+		path = os.path.join(self.env["HOME"], "store", "main.jsonl")
+		self.assertTrue(os.path.isfile(path))
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "docs", "ledger.jsonl")))
+		for target in (path, path + ".history/part.jsonl"):
+			request = {"tool_name": "Write", "tool_input": {"file_path": target}}
+			proc = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "master.py"), "hook"],
+			                      cwd=self.proj, env=dict(self.env, SESSION_MASTER_FENCE_TOKEN="0"), input=json.dumps(request),
+			                      capture_output=True, text=True, timeout=15)
+			self.assertIn("BLOCKED (master lock)", proc.stdout + proc.stderr)
 
 
 @unittest.skipIf(WINDOWS, "POSIX shell scripts")

@@ -25,7 +25,11 @@ does not move the cursor. Task and question writes accept the key in the existin
 `home`. Runs without an identifiable project appear only in All projects. Usage
 and model outcomes are filtered before grouping, including both usage charts.
 SQLite summary and database detail reads include shared databases and the selected
-project's code and documentation indexes.
+project's code and documentation indexes. For each RAG tool and route, the SQLite
+panel computes read counts, yield and timing over the latest 1,024 successful
+reads in the selected scope. Empty results count as reads. Failed requests and
+index-only events do not use a slot. Index reuse and last refresh use all
+retained index checks.
 
 The top bar sets `layout.opts[panel].project` on every project-aware panel,
 including hidden panels. The saved view uses an empty string for All projects
@@ -66,7 +70,8 @@ Error codes and statuses:
 | 404 | `not_found` | unknown resource, task, question, provider, panel, agent or database |
 | 405 | `method_not_allowed` | known path, other method; `Allow` header lists the methods |
 | 408 | `timeout` | request body read timed out |
-| 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), server restarting |
+| 409 | `busy` | another index update is in progress |
+| 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), server restarting, or an index that belongs to another project or requires a full update |
 | 413 | `too_large` | body over 16384 bytes |
 | 415 | `unsupported_media_type` | non-empty body without `Content-Type: application/json` |
 | 422 | `unprocessable` | the action was refused by its validation (empty title, blank answer, ...) |
@@ -92,7 +97,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 | `GET /tasks/{id}?view=current` | The dialog reads current fields, progress and actions without `history` or `trace`. The first recorded start and older notes become available on expansion. |
 | `GET /tasks/{id}?view=history` | A fresh dialog with the task trace and up to 20 progress reports. Replace the whole dialog record on success. A concurrent change during the progress scan returns `409` and the section can be reopened to retry. |
 | `GET /questions` | `{open, other, preview_lines}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures`, `approval`, `preview_question` and `options`. `other` holds author threads and closed summaries, including bookmarked archives. |
-| `GET /questions/search?q=...` | `{items}` containing ranked question matches across titles, topics, project labels, question/task references and saved messages (including archives). Each item includes `id`, `title`, `topic`, `project`, `turn` and a matching text `snippet`, plus `project_id` for registered projects. Supply one nonblank query of up to 4000 characters and optionally `project=KEY` for a registered project in the serving ledger. Search ranks distinct matching words, then phrase matches, title/topic matches and descending question number. |
+| `GET /questions/search?q=...` | `{items}` containing ranked question matches across titles, topics, project labels, question/task references and saved messages (including archives). Each item includes `id`, `title`, `topic`, `project`, `turn` and a matching text `snippet`, plus `project_id` for registered projects. Supply one nonblank query of up to 4000 characters and optionally `project=KEY` for a registered project in the serving ledger. Keyword search always runs. It ranks distinct matching words, then phrase matches, title/topic matches and descending question number. With qualifying local embedding matches, the search combines BM25 and semantic ranks as described below. |
 | `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `earlier_pictures`, `earlier_picture_count`, `picture_round`, `has_pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. `pictures` lists only the pictures that are new in the newest round (`new: true`, `round`: the round number, 1 before the first author answer); `earlier_pictures` lists the metadata of the others (`new: false`, `round` when known) without loading them, `earlier_picture_count` is their number and `has_pictures` is true when either list is not empty. A picture-approval question lists every option in `pictures`. All pictures keep their stable `index` for `GET /questions/{id}/pictures/{index}`. A review message includes `decision` with `action`, `note` and, for individual approvals, `option` and `picture`. When `all_pictures: true`, a single approval covers the set and the decision lists its filenames in `pictures`. |
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
@@ -160,6 +165,29 @@ Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `mod
 `processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
+
+The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`), `model` and `note`. It reflects the last eligible search and current provider availability. The note explains how to enable local embeddings when keyword search is in use.
+With Ollama enabled, set `general_settings.ollama_embed_model` to a local embedding model such as `all-minilm` to let `GET /questions/search` find close paraphrases even without shared words. The item format stays the same. Questions and hybrid docs search require a loopback Ollama address and a locally installed model for embeddings. They fall back to keyword search if the model is blank (the default), unavailable or tagged as remote, or the address is outside loopback.
+
+When local embeddings find related conversations, the search ranks all keyword matches using BM25 (`k1 = 1.2`, `b = 0.75`). Each conversation in the selected project scope counts as one document, including archived conversations and those with no matching words. BM25 ties retain the original keyword order. The semantic list contains up to five distinct conversations ranked by cosine similarity, with higher question numbers first on ties.
+
+Equal-weight reciprocal rank fusion adds `1 / (60 + rank)` for each list containing the question, with ranks starting at 1. Higher totals come first. Ties favor BM25 order. Every keyword match keeps its snippet and each question appears once. Exact question IDs such as `Q2` bypass embeddings. Disabled, unavailable, failed or empty semantic searches return the original keyword results in their original order.
+
+The same setting lets a background worker prepare embeddings for Markdown files in the docs folder. During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
+
+### Docs benchmark
+
+To compare retrieval methods, build the [docs index](#code-and-docs-indexes) and put labeled queries in the home project's `tools/rag/eval/doc-search-cases.json`.
+
+```json
+[
+  {"query": "restore defaults", "expected": [{"path": "docs/settings.md", "contains": "Reset preferences"}]}
+]
+```
+
+The background worker scores the same queries with BM25, local semantic search and hybrid search. A query counts once if any of the first three results matches an expected path and contains the associated phrase in the heading or displayed 1,500-character excerpt. The phrase match ignores case. Multiple expected answers are alternatives. The worker checks for changes every 15 minutes and runs model comparisons after the embedding queue drains. It uses the existing index and never records live search text.
+
+The `sqlite` panel reads the cached `docs_benchmark` aggregate. The object contains `total`, `measured_at` (UTC), `model`, `note`, and a `{hits, pct}` pair per method under `keyword`, `semantic` and `hybrid`. An incomplete model run leaves both model scores `null`. A measured zero remains visible. A missing or invalid index or malformed fixture returns only a diagnostic `note`. The whole field is `null` without a fixture or when filtering by another project.
 
 The live `ledger` panel returns `{files}` with one row per ledger. The serving ledger covers all project labels.
 Each row includes an opaque `id` and a display `name`. Open `GET /ledgers/{id}/file` to read the active JSONL file as plain text.
@@ -267,7 +295,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional string `reason` for master questions only; other keys give `400` | `200` |
 | `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
-| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
+| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `ollama_embed_model`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
 | `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Limits dialog opens |
@@ -311,6 +339,8 @@ or `python3 -I session-master-kit/doc-search.py index`. The two indexes can be u
 | `GET /index/docs` | `search_docs` | REST `q` and MCP `query` take the search text. `op` defaults to `q`. For `section`, supply `file` and use the query for the heading. For `toc` or `usage`, use the query for the project-relative file. Use `tool`, `decision` or `local` for catalog searches. Only `decision` accepts `since=YYYY-MM-DD` (inclusive). |
 | `GET /index/{code\|docs}/status` | | `{index, files, age_seconds, stale}`. Age is measured from the last full scan. The CLI considers it stale after 15 seconds. |
 | `POST /index/{code\|docs}/update` | | Body contains `server_id` and optionally `paths` (1–100 files). Returns `{index, changed, reused, removed}` after the incremental scan. |
+
+Docs queries (`op=q`) default to BM25 and retain any configured helper reranking. To combine keyword and local semantic ranks for one request, pass `hybrid=true` in REST, `"hybrid": true` in MCP or `--hybrid` on the CLI. The CLI option is mutually exclusive with `--helper` and `--no-helper`. If local embeddings are unavailable, the hybrid request returns BM25 results.
 
 For `op=local`, supply `adapter` with a name configured in that project's [query allowlist](INSTRUCTIONS.md#project-catalog).
 Index updates count each catalog source role separately. Status counts primary index files.

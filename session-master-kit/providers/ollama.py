@@ -45,6 +45,7 @@ class OllamaProvider(Provider):
 	MODEL_LIST_NOTES = {"unavailable": "Ollama model probe unavailable"}
 	HELPER_PRIORITY = 0
 	HELPER_HTTP = True	# the helper talks to the Ollama HTTP API (chat + embeddings), not to a CLI
+	EMBED_MODEL_SETTING = "ollama_embed_model"
 	_DEFAULT_URL = "http://127.0.0.1:11434"
 	_TAGS_PATH = "/api/tags"	# lists the installed models
 
@@ -283,6 +284,47 @@ class OllamaProvider(Provider):
 			return "unavailable", []
 
 	# ---- helper LLM requests (REQUEST: see Provider.helper_models in base.py) ----
+
+	def _local_embedding_request(self, url, deadline):
+		"""Return a direct, loopback-only JSON transport. Never use a proxy or follow a redirect with private text."""
+		import http.client
+		import ipaddress
+		from urllib.parse import urlsplit
+		parts = urlsplit(url)
+		host = "127.0.0.1" if parts.hostname == "localhost" else parts.hostname
+		if (parts.scheme not in ("http", "https") or parts.username is not None or parts.query or parts.fragment
+				or not ipaddress.ip_address(host).is_loopback):
+			raise ValueError("Expected a local Ollama server")
+		connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+		port = parts.port
+
+		def request(method, path, payload=None):
+			"""Keep all requests within one search budget."""
+			left = deadline - time.monotonic()
+			if left <= 0:
+				raise TimeoutError()
+			conn = connection(host, port, timeout=left)
+			try:
+				body = json.dumps(payload).encode() if payload is not None else None
+				conn.request(method, parts.path.rstrip("/") + path, body, {"Content-Type": "application/json"})
+				with conn.getresponse() as response:
+					if response.status != 200:
+						raise ValueError(str(response.status))
+					return json.loads(response.read(8 * 1024 * 1024))
+			finally:
+				conn.close()
+		return request
+
+	def _local_embedding_tag(self, request, model):
+		"""Require an installed local model and return its cache identity. Never send text to a cloud tag."""
+		for row in request("GET", self._TAGS_PATH).get("models", []):
+			name = row.get("name") or row.get("model") or ""
+			if name not in (model, model + ":latest"):
+				continue
+			if row.get("remote_host") or row.get("remote_model") or re.search(r"[:-]cloud(?:$|:)", name, re.I):
+				continue
+			return name + "@" + str(row.get("digest") or "")
+		return None
 
 	def helper_models(self, request):
 		"""Return the model names of GET /api/tags."""

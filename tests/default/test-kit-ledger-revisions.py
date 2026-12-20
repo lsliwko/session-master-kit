@@ -96,6 +96,26 @@ class Revisions(unittest.TestCase):
 		self.assertEqual(state.values["Q1/1"]["text"], "turn 1")
 		self.assertEqual(state.values["Q1/2"]["text"], "turn 2")
 
+	def test_repeated_read_rechecks_bytes_and_lazy_history(self):
+		"""Equal sequence numbers and lengths cannot hide replacements or damaged inputs."""
+		read = ledger._Read()
+		self.write("turn", {"Q1": {"last": 3}, "Q1/1": {"text": "old"}})
+		with patch.object(ledger, "SEGMENT_BYTES", 1):
+			self.write("read", {"Q1/read": {"text": "one"}})
+		self.assertEqual(read.load(self.path).values["Q1/1"]["text"], "old")
+		self.path.write_bytes(self.path.read_bytes().replace(b"one", b"two"))
+		current = read.load(self.path)
+		self.assertEqual(current.values["Q1/read"]["text"], "two")
+		self.assertEqual(current.values["Q1/1"]["text"], "old")
+		part, = self.path.parent.glob("*.history/*.jsonl")
+		good = part.read_bytes()
+		part.write_bytes(good.replace(b"old", b"bad"))
+		with self.assertRaisesRegex(KitError, "Damaged ledger history"):
+			read.load(self.path)
+		part.write_bytes(good)
+		part.with_suffix(".snapshot").write_bytes(b"broken")
+		self.assertIsNot(read.load(self.path), current)
+
 	def test_crash_during_seal(self):
 		"""Verify an interrupted history seal preserves the prior state and allows retry."""
 		self.write("add", {"Q4": {"turn": "author"}})

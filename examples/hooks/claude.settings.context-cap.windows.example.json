@@ -1,5 +1,5 @@
 {
-  "_comment": "Opt-in (9.1.0): merge into .claude/settings.json. Warns sub-agents whose context passes the cap (default 200k tokens) to write their status file and hand over. Cap: .claude/session-master-config.json \"context_cap\": {\"tokens\": 200000} or env CONTEXT_CAP_TOKENS.",
+  "_comment": "Opt-in (9.1.0): merge into .claude/settings.json. Warns sub-agents whose context passes the cap (default 200k tokens) to write their status file and hand over. Cap: session-master-kit/session-master-config.json \"context_cap\": {\"tokens\": 200000} or env CONTEXT_CAP_TOKENS.",
   "hooks": {
     "PostToolUse": [
       { "hooks": [

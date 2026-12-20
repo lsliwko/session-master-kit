@@ -964,6 +964,13 @@ def _test_summary(ok, log):
 	return text
 
 
+def _registry_task_id(value):
+	"""Accept a task prefix in registry links while keeping ordinary numeric conversion."""
+	if isinstance(value, str) and value.startswith(("T", "t")) and value[1:].isdecimal():
+		return int(value[1:])
+	return int(value)
+
+
 def _record_check(attempt, ok, text):
 	"""Add one "check" event per task of the batch for a test run: scope (default pack or targeted), outcome and batch id.
 
@@ -971,7 +978,7 @@ def _record_check(attempt, ok, text):
 	try:
 		led = M._submod("ledger")
 		jobs = attempt["jobs"]
-		tasks = {int(x) for e in M.read_procs() if e.get("kind") == "agent" and any(j in (e.get("agent"), e.get("agent_id")) for j in jobs)
+		tasks = {_registry_task_id(x) for e in M.read_procs() if e.get("kind") == "agent" and any(j in (e.get("agent"), e.get("agent_id")) for j in jobs)
 		         for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()}
 		if tasks and led.ledger_mode():
 			led.ledger_append([{"kind": "t", "id": n, "event": "check", "batch": attempt["batch"], "scope": attempt["scope"],
@@ -1023,7 +1030,8 @@ def _record_merge(job, rec, changes):
 	"""T282: add a "merge" event (agent, counts, changed paths) to the ledger of every task the agent was registered for (t-trace)."""
 	try:
 		led = M._submod("ledger")
-		tasks = [int(x) for e in M.read_procs() if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) for x in e.get("tasks") or []]
+		tasks = [_registry_task_id(x) for e in M.read_procs() if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))
+		         for x in e.get("tasks") or []]
 		if tasks and led.ledger_mode():
 			led.ledger_append([{"kind": "t", "id": n, "event": "merge", "agent": job, "files": rec["files"], "plus": rec["plus"], "minus": rec["minus"],
 			                    "paths": [c["path"] for c in changes][:100]} for n in sorted(set(tasks))])

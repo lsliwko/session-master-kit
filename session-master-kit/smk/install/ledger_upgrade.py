@@ -1,14 +1,17 @@
 """One-time conversion of the project ledger under the install recovery marker."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import datetime
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 
 from smk.base import platform_compat
 from smk.base.errors import KitError
+from smk.ledger import places
 
 state_files = platform_compat.state_files()
 
@@ -291,6 +294,104 @@ def _facts(events):
 	return items, next_ids, charges, answers, receipts, sorted(closed, key=lambda r: r[0])
 
 
+def _check_schema(db):
+	"""Only discard known tables whose rows the converter can represent without loss."""
+	tables = {
+		"task_progress": ("task_id", {"task_id", "state", "updated_at", "updated_by"}, _PROGRESS - {"id", "ts", "actor"}),
+		"task_progress_history": ("id", {"id", "task_id", "state", "ts", "actor"},
+		                          _PROGRESS - {"revision", "updated_at", "updated_by"}),
+		"task_progress_corrections": ("history_id", {"history_id", "task_id", "rule"}, _CORRECTION),
+	}
+	if (db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1)
+	        or db.execute("PRAGMA application_id").fetchone()[0] != 0
+	        or db.execute("PRAGMA quick_check").fetchall() != [("ok",)]):
+		raise KitError("unsupported or damaged progress database")
+	found = set()
+	for kind, name in db.execute("SELECT type, name FROM sqlite_master WHERE type != 'index'"):
+		if kind == "table" and name == "sqlite_sequence":
+			continue
+		if kind != "table" or name not in tables:
+			raise KitError(f"unexpected {kind} {name}")
+		found.add(name)
+		key, required, allowed = tables[name]
+		columns = {r[1]: r[6] for r in db.execute(f"PRAGMA table_xinfo({name})")}
+		if not required <= columns.keys() <= allowed or any(columns.values()):
+			raise KitError(f"unsupported columns in {name}")
+		# Duplicate corrections would collapse into one entry in Conversion.progress.
+		invalid = " OR ".join(f"{field} IS NULL" for field in required)
+		if db.execute(f"SELECT 1 FROM {name} WHERE {invalid} OR typeof({key}) != 'integer' OR {key} < 1 "
+		              "OR typeof(task_id) != 'integer' OR task_id < 1 LIMIT 1").fetchone():
+			raise KitError(f"incomplete progress row or invalid ID in {name}")
+		if db.execute(f"SELECT 1 FROM {name} GROUP BY {key} HAVING count(*) > 1 LIMIT 1").fetchone():
+			raise KitError(f"duplicate IDs in {name}")
+	if not {"task_progress", "task_progress_history"} <= found:
+		raise KitError("missing progress tables")
+	current = {r[0] for r in db.execute("SELECT task_id FROM task_progress")}
+	if not current or current != {r[0] for r in db.execute("SELECT DISTINCT task_id FROM task_progress_history")}:
+		raise KitError("incomplete progress history or current state")
+
+
+def _disk_revisions(path):
+	"""Read every sealed record, even when a snapshot would skip its segment."""
+	from smk.ledger import revisions
+	parts, data = revisions._parts(path)
+	if not data and path.stat().st_size:
+		raise KitError("overlapping active ledger and sealed history")
+	# glob can silently omit inaccessible directories.
+	folder = Path(str(path) + ".history")
+	try:
+		files = sorted(p for p in folder.iterdir() if p.suffix == ".jsonl")
+	except FileNotFoundError:
+		files = []
+	if files != parts or folder.is_symlink() or path.is_symlink():
+		raise KitError("ambiguous ledger history")
+	for part in [*parts, None]:
+		if part and part.is_symlink():
+			raise KitError(f"linked ledger segment {part}")
+		last = None
+		for line in (revisions._verified(part) if part else data).splitlines():
+			row = json.loads(line, object_pairs_hook=_object)
+			last = row["n"]
+			yield row
+		if part and last != int(part.name.split("-")[1]):
+			raise KitError(f"incomplete ledger segment {part}")
+
+
+class _ProgressCheck(Conversion):
+	"""Repeat the original conversion at its exact position in the installed ledger."""
+
+	def emit(self, row):
+		"""Compare complete revisions, including metadata, priority changes and corrections."""
+		actual = next(self.stream, None)
+		if json.dumps(actual, sort_keys=True, allow_nan=False) != json.dumps(row, sort_keys=True, allow_nan=False):
+			raise KitError(f"progress differs at ledger revision {row['n']}")
+		if row["op"] == "progress":
+			self.imported.update((k, v["revision"]) for k, v in row["put"].items() if k.endswith("/progress"))
+		self.state.apply(actual)
+
+	def verify(self, db, path):
+		"""Allow subsequent work while requiring the entire original import to be present."""
+		from smk.ledger import revisions
+		for row in self.stream:
+			if any(k.endswith("/progress") or "/correction/" in k for k in row["put"]):
+				self.stream = chain((row,), self.stream)
+				break
+			self.state.apply(row)
+		self.imported = set()
+		self.progress(db)
+		for row in self.stream:
+			if row["op"] == "progress-state":
+				raise KitError("unexpected additional progress import")
+			for key, value in row["put"].items():
+				if "/correction/" in key and key in self.state.values:
+					raise KitError(f"conflicting correction {key}")
+				if row["op"] == "progress" and key.endswith("/progress") and (key, value.get("revision")) in self.imported:
+					raise KitError(f"duplicate imported revision for {key}")
+			self.state.apply(row)
+		if vars(self.state) != vars(revisions.load(path)):
+			raise KitError("ledger snapshot disagrees with progress history")
+
+
 class Upgrade:
 	"""Keep original output files until the installer clears its recovery marker."""
 
@@ -300,9 +401,9 @@ class Upgrade:
 		self.config = config
 		self.recovery = Path(dest) / ".state" / "ledger-upgrade"
 		tooling = config.get("tooling", {})
-		self.questions = self.root / tooling.get("questions_file", "docs/open-questions.md")
-		self.tasks = self.root / tooling.get("tasks_file", "docs/open-tasks.md")
-		self.path = self.root / (tooling.get("ledger_file") or self.questions.with_name("ledger.jsonl"))
+		self.questions = self.root / Path(tooling.get("questions_file", "docs/open-questions.md")).expanduser()
+		self.tasks = self.root / Path(tooling.get("tasks_file", "docs/open-tasks.md")).expanduser()
+		self.path = Path(places.configured_ledger(self.root, tooling, self.questions))
 		self.hashes = Path(str(self.path) + ".views.json")
 		quality = config.get("model_quality")
 		location = quality.get("file") if isinstance(quality, dict) else None
@@ -311,9 +412,11 @@ class Upgrade:
 		self.plugin = Path(dest) / "plugins" / "task_progress.py"
 		self.plugin_update = None
 		self.db = None
+		self.db_path = self.state / "plugins" / "task_progress" / "task_progress.db"
+		self.original_db = None
 
-	def _progress_update(self):
-		"""Replace only a stock progress writer at the standard project-local path."""
+	def _progress_plugins(self):
+		"""Resolve configured progress plugin paths in loader order."""
 		config = self.config.get("plugins") or {}
 		if "task_progress" in (config.get("disabled") or ()) or (
 		        isinstance(config.get("enabled"), list) and "task_progress" not in config["enabled"]):
@@ -321,6 +424,11 @@ class Upgrade:
 		dirs = config.get("dirs") or [str(self.plugin.parent)]
 		candidates = [self.root / Path(d).expanduser() / self.plugin.name for d in dirs]
 		candidates += [self.root / Path(p).expanduser() for p in config.get("files") or () if Path(p).name == self.plugin.name]
+		return candidates
+
+	def _progress_update(self):
+		"""Replace only a stock progress writer at the standard project-local path."""
+		candidates = self._progress_plugins() or ()
 		path = next((p for p in candidates if p.is_file()), None)
 		if not path:
 			return None
@@ -366,10 +474,106 @@ class Upgrade:
 		                     (self.state / "task-priorities.json", ".lock"),
 		                     (self.state / "task-overrides.json", ".lock"), (self.quality, ".flock")):
 			stack.enter_context(state_files.locked(str(path), suffix=suffix))
-		db = self.state / "plugins" / "task_progress" / "task_progress.db"
+		db = self.db_path
 		if db.is_file():
+			try:
+				self.original_db = self._db_identity(allow_wal=True)
+			except (OSError, KitError, RuntimeError):
+				self.original_db = None  # Migration can read sources that must never be removed.
 			self.db = stack.enter_context(closing(sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True)))
 			self.db.execute("BEGIN IMMEDIATE")
+
+	def _check_owner(self):
+		"""A database used by a local plugin or another project is not ours to remove."""
+		from smk.project import folders
+		try:
+			owner = json.loads((self.state / folders.OWNER_FILE).read_bytes(), object_pairs_hook=_object)["path"]
+		except FileNotFoundError:
+			owner = self.root
+		if not owner or not folders._same_project(owner, self.root):
+			raise KitError("different state owner")
+		candidates = self._progress_plugins()
+		if candidates is None:
+			raise KitError("disabled progress plugin")
+		for path in set(candidates) | {self.plugin}:
+			try:
+				info = path.lstat()
+			except FileNotFoundError:
+				continue
+			source = Path(__file__).resolve().parents[3] / "examples" / "plugins" / self.plugin.name
+			if path != self.plugin or not stat.S_ISREG(info.st_mode) or path.parent.is_symlink():
+				raise KitError(f"custom progress plugin {path}")
+			data = path.read_bytes()
+			if b"task_progress.db" in data or b"def ledger_changes(" not in data or data != source.read_bytes():
+				raise KitError(f"custom progress plugin {path}")
+
+	def _db_identity(self, *, allow_wal=False):
+		"""Check the exact file again after SQLite releases it, before removing it."""
+		path = self.db_path
+		info = path.lstat()
+		if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self.state.is_symlink()
+		        or path.resolve(strict=True) != self.state.resolve(strict=True) / path.relative_to(self.state)):
+			raise KitError("linked or nonstandard database path")
+		sidecars = {}
+		for suffix in ("-wal", "-shm", "-journal"):
+			try:
+				entry = Path(str(path) + suffix).lstat()
+			except FileNotFoundError:
+				continue
+			if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+				raise ValueError(f"linked or nonstandard SQLite {suffix} file")
+			sidecars[suffix] = entry.st_size
+		if sidecars and (not allow_wal or sidecars.keys() != {"-wal", "-shm"}
+		                 or sidecars["-shm"] < 32768 or 0 < sidecars["-wal"] < 32):
+			raise KitError("unexpected SQLite sidecars")
+		return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns), bool(sidecars)
+
+	def cleanup_progress(self):
+		"""Best-effort cleanup only after a successful install, including a v2 reinstall."""
+		path = self.db_path
+		try:
+			try:
+				original = self._db_identity(allow_wal=True) if self.db is None else self.original_db
+			except FileNotFoundError:
+				return
+			with ExitStack() as stack:
+				if self.db is None:
+					for target in (self.state / "master.json", self.path):
+						stack.enter_context(state_files.locked(str(target), wait=0, suffix=".flock"))
+				else:
+					# The migration still holds both file locks. Recheck with exclusive SQLite access.
+					self.db.close()
+				self._check_owner()
+				if original is None:
+					raise KitError("unsafe database before migration")
+				before, wal = original
+				uri = path.absolute().as_uri() + "?mode=rw"
+				if wal and self.db is None:
+					# Use normal locking first so SQLite can checkpoint and release both sidecars
+					# on last close, just as the migration connection does on an upgrade.
+					if original != self._db_identity(allow_wal=True):
+						raise KitError("database changed before WAL recovery")
+					with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+						db.execute("BEGIN IMMEDIATE")
+						if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+							raise KitError("unexpected WAL files on a non-WAL database")
+				# Remaining sidecars can indicate another open connection. A checkpoint
+				# can change file contents, but must never replace the database itself.
+				current, _ = self._db_identity()
+				if before[:2] != current[:2] or (not wal and before != current):
+					raise KitError("database changed or was unsafe to remove before migration")
+				with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+					db.execute("PRAGMA locking_mode=EXCLUSIVE")
+					db.execute("BEGIN EXCLUSIVE")
+					_check_schema(db)
+					_ProgressCheck(_disk_revisions(self.path)).verify(db, self.path)
+				if self._db_identity()[0] != current:
+					raise KitError("database changed during verification")
+				path.unlink()
+		except Exception as ex:
+			print(f"Kept progress database {path}: {ex}")
+		else:
+			print(f"Removed verified legacy progress database {path}")
 
 	def restore(self):
 		"""Restore original output files from checksum-verified recovery copies."""

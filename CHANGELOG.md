@@ -10,6 +10,28 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 13.2.0 - 2026-12-20
+
+### Added
+
+- Questions search can find paraphrases with a local Ollama embedding model. Enable Ollama and set `general_settings.ollama_embed_model` to combine semantic and BM25 rankings. Exact question IDs bypass the model. Keyword search still works when the model is unavailable.
+- Agents can request hybrid docs search with `--hybrid` on the CLI, `"hybrid": true` in MCP or `hybrid=true` in REST. Standard docs queries keep their existing ranking.
+- The **SQLite** panel shows docs scan progress, the active Questions search mode and a **Memory** badge for in-memory databases. Projects with [labeled docs queries](DASHBOARD-API.md#docs-benchmark) can compare top-three accuracy for BM25, semantic and hybrid search. Unavailable scores appear as dashes.
+- The configuration template uses provider-neutral folder examples and documents how to choose files for the code and docs indexes, embedding cache and shared ledger. Changing a path leaves existing files in place.
+
+### Changed
+
+- The dashboard prepares embeddings for questions and Markdown under `docs/` in the background. Newly answered questions take priority.
+- The **SQLite** panel calculates RAG usage and timing over the latest 1,024 successful reads per tool and route in the selected scope.
+- Saving an answer reuses verified ledger data from the same revision through a temporary SQLite cache, reducing repeated reads.
+- After a successful migration or reinstall, the installer removes the legacy `task_progress.db` only when the version 2 ledger contains the complete progress history, saved state and corrections. It checks sealed segments even when a snapshot is available.
+
+### Fixed
+
+- Task history preserves failed checks when a pass and a failure share a timestamp. Merge records, check records and traces accept task IDs with a `T` prefix.
+- Related-question hints respect the project and topic. Decision exports preserve literal equals signs.
+- Dismissing a dashboard notification no longer activates the panel underneath it. The **Drift** tooltip in Open Tasks explains automatic reconciliation by the task loop.
+
 ## 13.1.0 - 2026-12-20
 
 ### Added

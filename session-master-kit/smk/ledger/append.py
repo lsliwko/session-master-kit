@@ -38,7 +38,7 @@ class _Write:
 		self.outcome = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None):
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None, _read=None):
 	"""OUTCOME (a dict, optional) receives {"handled": [Q numbers newly receipted], "already": [Q numbers that had nothing to receipt]} for q handled
 	events, worked out under the lock. Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
@@ -58,6 +58,7 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 		raise ValueError("A dashboard answer can only answer one question")
 	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add, recurring_owner)
 	w.outcome = outcome
+	w.read = _read
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
@@ -117,7 +118,7 @@ def _do_append(w, operation=None):
 	changes, saved_questions = _compose(w)
 	if not changes:
 		return w.nid
-	state = revisions.load(w.lp)
+	state = w.read.take_state(w.lp) if w.read else revisions.load(w.lp)
 	first = changes[0]
 	if first["kind"] == "t" and first["event"] in ("add", "set", "block"):
 		from smk.ledger.progress import pending
@@ -197,7 +198,11 @@ def _collect(w):
 	w.edits = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "edit"]
 	w.handled = {ev["id"]: ev for ev in evs if ev["kind"] == "q" and ev["event"] == "handled"}
 	check_items = any(ev["kind"] == "q" or ev["event"] == "dep_done" for ev in evs)
-	w.old = store.ledger_events(False) if (host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or any(ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs)) else []
+	if host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or any(
+	        ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs):
+		w.old = w.read.events() if w.read else store.ledger_events(False)
+	else:
+		w.old = []
 	w.receipts = _handled_events(w.old, w.handled, w.actor, w.outcome) if w.handled else []
 
 

@@ -72,7 +72,7 @@ def write_view(kind):
 	_write_views((kind,))
 
 
-def _write_views(kinds, report=None):
+def _write_views(kinds, report=None, *, _read=None):
 	"""Refresh each view once, in request order, from one locked ledger read."""
 	def _write_one(kind, opn, closed, author, views):
 		"""Keep any hand edit before replacing the view and recording its hash."""
@@ -93,7 +93,7 @@ def _write_views(kinds, report=None):
 	def _do_write():
 		"""Publish the hashes of all completed replacements, even if a later one fails."""
 		places.ledger_mode()
-		events = store.ledger_events()
+		events = _read.events() if _read else store.ledger_events()
 		order = dict.fromkeys(kinds)
 		if "q" in order and "t" not in order and any(ev.get("kind") == "t" and ev.get("on") for ev in events):
 			order["t"] = None	# tasks wait for questions: their Status follows
@@ -158,10 +158,10 @@ Q_HEAD = ("# Questions\n\n"
 Q_HEAD = host.up("CONFIG").get("questions_head") or Q_HEAD	# 10.0.0: head of a NEW questions view (an existing file keeps its own head)
 
 
-def q_load():
+def q_load(*, _read=None):
 	"""Return the questions view from the ledger."""
 	view_check("q")
-	opn, ans = replay.ledger_replay("q", store.ledger_events())
+	opn, ans = replay.ledger_replay("q", _read.events() if _read else store.ledger_events())
 	return _view_head(places.q_path(), Q_HEAD), opn, ans
 
 
@@ -192,10 +192,11 @@ T_HEAD = ("# Open tasks\n\n"
 T_HEAD = host.up("CONFIG").get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW tasks view
 
 
-def t_load(active_waits=None, dependencies=None):
+def t_load(active_waits=None, dependencies=None, *, _read=None):
 	"""Return (head, open entries, done entries), optionally including wait data from the same ledger replay."""
 	view_check("t")
-	opn, done = replay.ledger_replay("t", store.ledger_events(), active_waits=active_waits, dependencies=dependencies)
+	events = _read.events() if _read else store.ledger_events()
+	opn, done = replay.ledger_replay("t", events, active_waits=active_waits, dependencies=dependencies)
 	return _view_head(places.t_path(), T_HEAD), opn, done
 
 

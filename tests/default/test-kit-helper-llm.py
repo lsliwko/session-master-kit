@@ -167,6 +167,18 @@ class HelperTest(unittest.TestCase):
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "1"
 		self.assertTrue(H.helper_config({})["enabled"])
 
+	def test_custom_embedding_cache(self):
+		"""Opening an empty batch creates only the selected file and parents without making a model request."""
+		with mock.patch.dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp):
+			for value, expected in (("indexes/embed.db", os.path.join(self.proj, "indexes", "embed.db")),
+			                        ("~/nested/cache.db", os.path.join(self.tmp, "nested", "cache.db"))):
+				raw = {"helper_llm": {"enabled": False, "embed_model": "test", "embed_db": value}}
+				cfg = H.helper_config(raw, self.state, self.proj)
+				self.assertEqual(cfg["embed_db"], expected)
+				self.assertEqual(H.cached_embeddings(cfg, self.state, [], 0), [])
+				self.assertTrue(os.path.isfile(expected))
+		self.assertFalse(os.path.exists(os.path.join(self.state, "helper-embed.sqlite")))
+
 	def test_search_mode(self):
 		"""Embedding model -> embed, only a chat model -> chat, search false or no model -> None."""
 		self.assertEqual(H.search_mode(self.cfg(model="m", embed_model="e")), "embed")

@@ -165,7 +165,7 @@ class _Values(MutableMapping):
 			del self.values_by_key[key]
 
 
-def _snapshot(archives):
+def _snapshot(archives, reader=None):
 	"""Try snapshots newest first. A snapshot must describe this exact history prefix."""
 	for i in reversed(range(len(archives))):
 		try:
@@ -185,15 +185,17 @@ def _snapshot(archives):
 			state = State()
 			state.n, state.versions, state.next_ids = doc["n"], doc["versions"], doc["next_ids"]
 			state.values = _Values(archives[:i + 1], doc) if doc["past"] else doc["values"]
+			if reader is not None and i == len(archives) - 1:
+				reader.snapshot = raw
 			return state, i + 1
 		except (OSError, ValueError, TypeError, KeyError):
 			continue
 	return State(), 0
 
 
-def _restore(archives, data, metrics=None):
+def _restore(archives, data, metrics=None, *, reader=None):
 	"""Only replay segments after the last verified snapshot and the active tail."""
-	state, start = _snapshot(archives)
+	state, start = _snapshot(archives, reader)
 	if metrics is not None:
 		metrics.update(snapshot_n=state.n, snapshot=archives[start - 1].with_suffix(".snapshot") if start else None)
 	for part in archives[start:]:
@@ -206,6 +208,37 @@ def _restore(archives, data, metrics=None):
 def load(path, *, metrics=None):
 	"""Load current values without reading sealed history during normal startup."""
 	return _restore(*_parts(path, metrics=metrics), metrics=metrics)
+
+
+class _Read:
+	"""One command's last restore. Recheck every input, including any lazy historical turns."""
+
+	def __init__(self):
+		"""Start without a reusable revision."""
+		self.key = None
+
+	def load(self, path):
+		"""Reuse only identical bytes and the newest verified snapshot. Always redo recovery."""
+		archives, data = _parts(path)
+		key = (path, archives, data)
+		if self.key == key and (not archives or self._same_snapshot(archives[-1])):
+			for part in self.past:
+				_verified(part)
+			return self.state
+		self.key = self.snapshot = None
+		self.state = _restore(archives, data, reader=self)
+		if not archives or self.snapshot is not None:
+			self.key = key
+			values = self.state.values
+			self.past = {part for part, _ in values.missing.values()} if isinstance(values, _Values) else ()
+		return self.state
+
+	def _same_snapshot(self, part):
+		"""An unavailable snapshot requires the normal fallback through sealed history."""
+		try:
+			return state_files._read_bytes(str(part.with_suffix(".snapshot"))) == self.snapshot
+		except OSError:
+			return False
 
 
 def history(path, key=None, at=None):

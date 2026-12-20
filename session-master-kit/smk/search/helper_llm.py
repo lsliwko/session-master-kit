@@ -69,6 +69,7 @@ import tempfile
 import time
 
 from smk.base import platform_compat as PC
+from smk.search import paths
 try:
 	import smk_kit_loader as _KL
 except ImportError:
@@ -78,7 +79,6 @@ KIT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file
 LOG_FILE = "helper-llm.jsonl"
 DOWN_FILE = "helper-llm-down.json"
 LOCK_FILE = "helper-llm.lock"
-EMBED_DB = "helper-embed.sqlite"
 LOG_MAX_BYTES = 262144
 SNIPPET_CHARS = 600	# characters of one candidate sent to the helper (heading/signature first)
 
@@ -119,7 +119,7 @@ def _providers():
 	return _PROVIDERS[0]
 
 
-def helper_config(config, state=None):
+def helper_config(config, state=None, project=None):
 	"""Return the "helper_llm" settings of the kit CONFIG merged over DEFAULTS, with the env switch applied.
 
 	A bare boolean is short for {"enabled": BOOL}. Values of the wrong type keep their default. SESSION_MASTER_HELPER_LLM=0/off/false
@@ -130,6 +130,8 @@ def helper_config(config, state=None):
 	if isinstance(raw, bool):
 		raw = {"enabled": raw}
 	cfg = dict(DEFAULTS)
+	if state is not None or isinstance(raw, dict) and raw.get("embed_db"):
+		cfg["embed_db"] = paths.embedding(project or os.getcwd(), config or {}, state or ".")
 	cfg["enabled_source"] = "default"
 	cfg["options"] = dict(DEFAULTS["options"])
 	cfg["backends"] = []
@@ -658,10 +660,11 @@ def run_chat(cfg, state, config, prompt, system=None, model=None, timeout=None, 
 
 # ---- embedding cache -----------------------------------------------------------------------------------------------
 
-def _embed_db(state):
-	"""Open (and create) the embedding cache <state>/helper-embed.sqlite."""
-	os.makedirs(state, exist_ok=True)
-	c = sqlite3.connect(os.path.join(state, EMBED_DB), timeout=10)
+def _embed_db(state, path=None, timeout=10):
+	"""Open the embedding cache, creating its parent folder if needed."""
+	path = path or paths.embedding(".", {}, state)
+	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+	c = sqlite3.connect(path, timeout=timeout)
 	c.execute("pragma journal_mode=wal")
 	c.execute("create table if not exists emb(key text primary key, model text, dim int, vec blob, ts real)")
 	return c
@@ -672,7 +675,7 @@ def _key(model, text):
 	return hashlib.sha1((model + "\0" + text).encode("utf-8", "replace")).hexdigest()
 
 
-def cached_embeddings(cfg, state, texts, deadline, batch=16):
+def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, db_timeout=10):
 	"""Return one vector per text of TEXTS, from the cache or embedded now (new ones are stored); raise HelperError.
 
 	DEADLINE is a time.monotonic() value; past it the remaining texts are not sent and HelperError("timeout") is raised.
@@ -680,7 +683,7 @@ def cached_embeddings(cfg, state, texts, deadline, batch=16):
 	model = cfg["embed_model"]
 	keys = [_key(model, t) for t in texts]
 	out = {}
-	c = _embed_db(state)
+	c = _embed_db(state, cfg.get("embed_db"), timeout=db_timeout)
 	try:
 		for i in range(0, len(keys), 500):
 			part = keys[i:i + 500]
@@ -694,7 +697,7 @@ def cached_embeddings(cfg, state, texts, deadline, batch=16):
 			if left <= 0:
 				raise HelperError("timeout")
 			idx = todo[j:j + batch]
-			vecs = embed(cfg, [texts[i] for i in idx], timeout=left)
+			vecs = (embed_fn or embed)(cfg, [texts[i] for i in idx], timeout=left)
 			for i, v in zip(idx, vecs):
 				out[keys[i]] = v
 				c.execute("insert or replace into emb values(?,?,?,?,?)", (keys[i], model, len(v), array.array("f", v).tobytes(), _now()))
@@ -952,9 +955,11 @@ def _index_texts(project, config, state, docs, code, limit):
 	"""Return the texts `helper index` embeds: doc sections and/or code symbols from the search indexes (missing indexes skipped)."""
 	P = _providers()
 	rag = (P.env_rag_dir() if P is not None else None) or os.path.join(state, "rag")
+	projects = P.project_registry(KIT_DIR) if P and config.get("projects") else None
+	files = paths.indexes(project, config, rag, projects, projects.current() if projects else "home")
 	texts = []
 	if docs:
-		p = os.path.join(rag, "docs.sqlite")
+		p = files["doc"]
 		if os.path.isfile(p):
 			c = sqlite3.connect(p, timeout=10)
 			try:
@@ -964,8 +969,7 @@ def _index_texts(project, config, state, docs, code, limit):
 		else:
 			print("helper index: no doc index at %s (run doc-search.py index first)" % p)
 	if code:
-		cs = config.get("code_search") if isinstance(config.get("code_search"), dict) else {}
-		p = os.environ.get("CODE_SEARCH_DB") or (os.path.join(project, cs["db"]) if cs.get("db") else os.path.join(rag, "code.sqlite"))
+		p = files["code"]
 		if os.path.isfile(p):
 			c = sqlite3.connect(p, timeout=10)
 			try:
@@ -980,7 +984,7 @@ def _index_texts(project, config, state, docs, code, limit):
 def cli(args, config, state, project):
 	"""Run `master.py helper status|ask|index ...`; return the exit code (2 = usage, 3 = helper off or failed)."""
 	args = list(args)
-	cfg = helper_config(config, state)
+	cfg = helper_config(config, state, project)
 	sub = args.pop(0) if args else "status"
 	try:
 		if sub == "status":
@@ -1064,7 +1068,7 @@ def cli(args, config, state, project):
 			ms = (time.monotonic() - t0) * 1000.0
 			log_event(state, "index", ms, True, n=len(texts))
 			print("helper index: %d text(s) embedded or cached with %s in %s -> %s" % (len(texts), cfg["embed_model"], PC.format_seconds(ms / 1000.0),
-			      os.path.join(state, EMBED_DB)))
+			      cfg["embed_db"]))
 			return 0
 		raise ValueError(sub)
 	except ValueError as ex:

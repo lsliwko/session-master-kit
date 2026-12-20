@@ -54,7 +54,7 @@ import argparse, bisect, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
-from smk.search import catalog, queries
+from smk.search import catalog, paths, queries
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -200,14 +200,9 @@ def load_config(root, cfg_file=None):
 
 def db_path():
     """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder."""
-    if PROJECTS and PROJECTS.current() != "home":
-        p = os.path.join(PROJECTS.index(PROJECTS.current()), "code.sqlite")
-    elif os.environ.get("CODE_SEARCH_DB"):
-        p = os.environ["CODE_SEARCH_DB"]
-    elif CFG.get("db"):
-        p = os.path.join(ROOT, CFG["db"])
-    else:
-        p = os.path.join(rag_dir(os.path.abspath(ROOT)), "code.sqlite")
+    key = PROJECTS.current() if PROJECTS else "home"
+    rag = PROJECTS.rag if PROJECTS else rag_dir(os.path.abspath(ROOT))
+    p = paths.indexes(ROOT, {"code_search": CFG}, rag, PROJECTS, key)["code"]
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     return p
 
@@ -545,12 +540,13 @@ def _helper_setup(use):
         return None
     finally:
         sys.dont_write_bytecode = prev
-    cfg = H.helper_config(conf, H.state_dir(main, conf))
+    state = PROJECTS.state if PROJECTS else H.state_dir(main, conf)
+    cfg = H.helper_config(conf, state, PROJECTS.folder("home") if PROJECTS else main)
     if use:
         cfg["search"] = True
     if H.search_mode(cfg) is None:
         return None
-    return H, cfg, H.state_dir(main, conf), conf
+    return H, cfg, state, conf
 
 
 def fmt_data(r):
@@ -905,12 +901,8 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         st = PROJECTS.state if PROJECTS else _registry().state_dir(main, {"state_dir": sd})
         os.makedirs(st, exist_ok=True)
         mp = os.path.join(st, "sqlite-metrics.jsonl")
-        try:
-            rel = PC.posix_path(os.path.relpath(db_path(), st))
-            if rel.startswith(".."):
-                rel = os.path.basename(db_path())
-        except Exception:
-            rel = "rag/code.sqlite"
+        rag = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_rag_dir() or os.path.join(st, "rag")
+        rel = paths.metric_name(db_path(), st, "code", rag)
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
         if PROJECTS:
             rec["project_id"] = PROJECTS.current()
@@ -924,7 +916,7 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         with sf.locked(mp, sf.HOOK_WAIT):  # parallel writers lose no line (Windows appends are not atomic)
             with open(mp, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-            PC.trim_jsonl_by_kind(mp)  # over 256 KB: last 1000 rows of every (tool, via) kind
+            PC.trim_jsonl_by_kind(mp)
     except Exception:
         pass
 

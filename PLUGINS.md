@@ -54,11 +54,11 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
     session-master-config.json             # "plugins": {...}
-~/.cache/claude-master/<project folder name>/     # state dir (env CLAUDE_MASTER_DIR overrides)
+~/.cache/claude-master/<project folder name>/     # state dir (override with SESSION_MASTER_DIR, legacy alias CLAUDE_MASTER_DIR)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
   deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py, master_notes.py,
-  fast_handover.py, host_telemetry.py, provider_quota_plugin.py
+  fast_handover.py, host_telemetry.py, provider_quota_plugin.py, rag_index.py
 ```
 
 Config keys in `session-master-kit/session-master-config.json`, object `"plugins"`:
@@ -335,7 +335,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 The kit's tests (`tests/default/test-kit-plugins.py`, `tests/default/test-kit-plugins-e2e.py`) use real `python3 -I master.py` calls in a temporary project; nothing is mocked. The recipe:
 
 1. Create a temp directory with a project folder (`.claude/`, `docs/agent-status/`), copy the kit's `session-master-kit/` into it (or `master.py install`), put the plugin under `session-master-kit/plugins/`.
-2. Use a temp state dir so the real one is untouched: environment `CLAUDE_PROJECT_DIR` (project), `CLAUDE_MASTER_DIR` (state dir), `CLAUDE_SESSION_PID` (any live pid, e.g. the test's own), `MASTER_NO_CAFFEINE=1`, `MASTER_NO_STATS=1`; remove `MASTER_NO_PLUGINS` from the environment.
+2. Set `SESSION_MASTER_PROJECT_DIR` to the temporary project, `SESSION_MASTER_DIR` to a temporary state directory and `SESSION_MASTER_PID` to the test process ID. Set `MASTER_NO_CAFFEINE=1` and `MASTER_NO_STATS=1`. Remove `MASTER_NO_PLUGINS` from the environment.
 3. Call `master.py` with `subprocess` and assert on exit code, stdout and stderr.
 4. For `hook_check`, pipe a PreToolUse JSON into `master.py hook`: exit 2 and `BLOCKED (plugin)` on stderr = denied; exit 0 = not denied; stdout containing `permissionDecision` = allowed.
 
@@ -354,8 +354,8 @@ shutil.copytree(os.path.join(KIT, "session-master-kit"), os.path.join(P, "sessio
 PD = os.path.join(P, "session-master-kit", "plugins")
 os.makedirs(PD)
 shutil.copy("my_feature.py", PD)        # the plugin under test
-ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=os.path.join(T, "state"),
-           CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1")
+ENV = dict(os.environ, SESSION_MASTER_PROJECT_DIR=P, SESSION_MASTER_DIR=os.path.join(T, "state"),
+           SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1")
 ENV.pop("MASTER_NO_PLUGINS", None)
 M = os.path.join(P, "session-master-kit", "master.py")
 fails = 0
@@ -415,6 +415,7 @@ Notes for the move:
 
 ## 8. Installing a newer kit with plugins
 
+- **Upgrading from before 13.0.0?** Stop the dashboard and task loop before installation and restart them with the upgraded kit. The installer converts the ledger automatically. Earlier versions cannot read the converted ledger. See the [13.0.0 upgrade notes](CHANGELOG.md#1300---2026-12-19).
 - Preview with `python3 -I <new kit>/session-master-kit/master.py install <project> --dry-run`. The plugin report skips exact matches and identifies missing configured plugins, missing optional examples, project-only files, outdated copies and local edits. Use the printed `--diff` command to review readable files.
 - `claim` compares project files with the SHA-256 hashes saved in `plugin-examples.json` in the target state folder. An outdated copy still matches an earlier shipped example. An unknown baseline calls for manual comparison. Only a successful install from a checkout with examples refreshes the hashes. The drift report is read-only for plugin files.
 - Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It updates the installed kit and its `VERSION` file while preserving `briefs/`, the project configuration and project plugins, except for the stock task progress plugin replaced during ledger migration. The preview compares the files before that migration.
@@ -457,7 +458,7 @@ First debugging steps: `master.py plugins` (state and registrations per plugin),
 
 ## 11. Hook entries
 
-The plugin callbacks and Claude Code events run only when the matching hook entry is in `.claude/settings.json`. Copy the entries you need from `examples/hooks/claude.settings.plugin-hooks.example.json` (Windows: `examples/hooks/claude.settings.plugin-hooks.windows.example.json`); each entry is optional and independent.  A project without these entries still works; those callbacks then never run.
+The plugin callbacks and Claude Code events run only when the matching hook entry is in `.claude/settings.json`. Copy only missing entries you need from `examples/hooks/claude.settings.plugin-hooks.example.json` (Windows: `examples/hooks/claude.settings.plugin-hooks.windows.example.json`). The standard hook template already runs `master.py session-hook` on `SessionStart`. Skip that entry if present.
 
 | Hook event | Entry command | Runs | Output |
 |---|---|---|---|
@@ -504,7 +505,7 @@ Actions run the same code as the CLI command. The plugin host suppresses console
 | `api.after_demo(cmd)` | `master.py after-demo CMD` | queue number | refused (None): empty command or one starting with `-` |
 | `api.lock(name, timeout=10.0)` | - | context manager yielding True/False | lock file `<state dir>/plugins/<plugin>/<name>.lock`, kit lock helpers (flock; Windows `msvcrt.locking`). False after `timeout` seconds: the block still runs, check the value |
 | `api.sqlite(name)` | - | `sqlite3.Connection` | see below |
-| `api.notify(text, title=None)` | - | True / False | logs the message to the plugin's `plugin.log`; always False (no desktop popup) |
+| `api.notify(text, title=None)` | - | `False` | logs the message to the plugin's `plugin.log` without a desktop popup |
 | `api.run(args, timeout=10, cwd=None, env=None)` | - | dict | see below |
 
 ### api.run(args, timeout=10, cwd=None, env=None)

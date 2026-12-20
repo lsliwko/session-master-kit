@@ -306,6 +306,30 @@ class LedgerPanel(unittest.TestCase):
 		self.assertEqual(int(headers["Content-Length"]), output.tell())
 		return output.getvalue()
 
+	def test_configured_ledger_locations(self):
+		"""Runtime, upgrade and dashboard agree even when the ledger lives outside the project."""
+		from smk.dashboard import machine
+		from smk.install.ledger_upgrade import Upgrade
+		from smk.ledger import host
+		root = self.path.parent
+		project = root / "site"
+		project.mkdir()
+		with patch.dict(os.environ, HOME=str(root), USERPROFILE=str(root)):
+			del os.environ["MASTER_LEDGER_FILE"]
+			for name, expected in (("state/nested.jsonl", project / "state/nested.jsonl"),
+			                       ("~/custom.jsonl", root / "custom.jsonl"), (str(self.path), self.path)):
+				tooling = {"ledger_file": name}
+				with host.read_scope(REPO=str(project), TOOLING=tooling):
+					upgrade = Upgrade(project, project / "session-master-kit", {"tooling": tooling}, root)
+					self.assertEqual(upgrade.path, expected)
+					self.assertEqual(Path(self.ledger.ledger_path()), expected)
+					expected.parent.mkdir(exist_ok=True)
+					self.rev.append(expected, ts=stamp(NOW), by="worker", project="home", op="advance", put={"next/T": 2})
+					self.assertEqual(self.preview(self.panel()), expected.read_bytes())
+					with patch.object(self.rev, "load", wraps=self.rev.load) as load:
+						machine.panels((str(project), str(root), {"tooling": tooling}), ["tasks"])
+						load.assert_called_once_with(str(expected))
+
 	def test_large_ledger_link(self):
 		"""The entire ledger remains readable above the ordinary question preview limit."""
 		paths = shared.submod("question_paths")

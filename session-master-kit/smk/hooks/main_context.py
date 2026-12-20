@@ -13,6 +13,7 @@ if not P._CONTEXT_TUNING_MODULE:
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 from smk import project as _project  # noqa: E402
 from smk.providers.protocol import audit_ids
+from smk.search import paths
 from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, _FULL_CFG = _REC.path, _REC.config
@@ -463,12 +464,14 @@ def unread_inbox_notice(session_id=None):
 
 def shared_rag_notice():
 	"""Remind master and sub-agents to query and update the shared SQLite RAG store when present."""
-	rag_dir = os.path.join(STATE, "rag")
-	dbs = [n for n in ("docs.sqlite", "code.sqlite") if os.path.isfile(os.path.join(rag_dir, n))]
+	rag_dir = P.env_rag_dir() or os.path.join(STATE, "rag")
+	projects = _REC.registry
+	files = paths.indexes(PROJECT, _FULL_CFG, rag_dir, projects, projects.current() if projects else "home")
+	dbs = [files[k] for k in ("doc", "code") if os.path.isfile(files[k])]
 	if not dbs:
 		return None
 	return (
-		f"SHARED SQLITE RAG ({rag_dir}: {', '.join(dbs)}): query `python3 -I session-master-kit/doc-search.py q|section` "
+		f"SHARED SQLITE RAG ({', '.join(dbs)}): query `python3 -I session-master-kit/doc-search.py q|section` "
 		f"and `code-search.py q|def|outline|callers` before reading large docs/code; after editing docs or source files, "
 		f"re-index with `doc-search.py index` / `code-search.py index` so all agents share fresh references."
 	)

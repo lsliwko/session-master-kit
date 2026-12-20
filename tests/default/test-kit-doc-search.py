@@ -534,14 +534,14 @@ class Metrics(Base):
         self.assertEqual(row["index"], {"reused": 3, "changed": 1, "removed": 0})
 
     def test_metrics_rotation(self):
-        """A metrics file above 256 KiB is cut to its last 1000 rows."""
+        """The latest 1,024 reads survive rotation and an index-only event."""
         os.makedirs(self.state, exist_ok=True)
         with open(os.path.join(self.state, "sqlite-metrics.jsonl"), "w") as f:
             for i in range(4000):
-                f.write(json.dumps({"ts": i, "tool": "doc-search", "op": "q", "ms": 1, "ok": True, "pad": "p" * 40}) + "\n")
+                f.write(json.dumps({"ts": i, "db": "docs.sqlite", "tool": "doc-search", "op": "q", "ms": 1, "ok": True, "result_count": 1}) + "\n")
         self.index()
         rows = self.metrics()
-        self.assertLessEqual(len(rows), 1001)
+        self.assertEqual([r["ts"] for r in rows[:-1]], list(range(4000 - 1024, 4000)))
         self.assertEqual(rows[-1]["op"], "index")
 
     def test_unwritable_state_does_not_break_search(self):
@@ -566,6 +566,15 @@ class Metrics(Base):
 
 class StateDir(Base):
     """Index location rules."""
+
+    def test_config_db(self):
+        """A custom file relative to the project wins over the default index directory."""
+        self.set_config({"db": "private/search/manual.db"})
+        self.run_ds("index", cwd=os.path.join(self.proj, "docs"))
+        self.assertTrue(os.path.isfile(os.path.join(self.proj, "private", "search", "manual.db")))
+        self.assertFalse(os.path.exists(os.path.join(self.rag, "docs.sqlite")))
+        self.assertEqual(self.metrics()[0]["db"], "rag/doc/manual.db")
+        self.assertIn("guide.md", self.q("q", "quokka"))
 
     def test_state_dir_rag_default(self):
         """Without CLAUDE_RAG_DIR the index lives in <state dir>/rag."""

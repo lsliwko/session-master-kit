@@ -55,6 +55,19 @@ def ledger(*events):
 	lf.append(LEDGER, *events)
 
 
+trace = tkit.load("task_trace", folder=KIT).trace
+for ts in ("2026-01-01T12:00:00", ""):
+	failed = dict(kind="t", id=1, event="check", scope="default", outcome="failed", batch="a", ts=ts)
+	passed = dict(failed, batch="b", outcome="passed")
+	targeted = dict(passed, scope="targeted")
+	for first, second, expected in ((passed, failed, "no rerun recorded"), (failed, passed, None),
+	                                (targeted, failed, "no rerun recorded"), (failed, targeted, "only targeted checks rerun")):
+		notes = trace(1, events=[first, second], procs=[])["batch_notes"]
+		ok(not notes if expected is None else len(notes) == 1 and expected in notes[0],
+		   "%s pass %s failure with timestamp %r" % (second["scope"] if first is failed else first["scope"],
+		                                           "after" if first is failed else "before", ts), notes)
+
+
 run("ledger-import")
 run("t-add", "--title", "Linked later", "Wait for a decision")
 run("q-add", "--title", "Which colour?", "Red or blue?")	# not tied to the task at creation
@@ -121,8 +134,23 @@ open(os.path.join(STATE, "copies", "agent-c", "repo", "h.txt"), "w").write("new\
 status = os.path.join(P, "agent-c.md")
 open(status, "w").write("STATUS: DONE\n")
 run("agent-add", "--from", "me", "agent-c", "work", "--status", status, "--task", "4", "--no-work-dir")
+registry = os.path.join(STATE, "procs.json")
+with open(registry, encoding="utf-8") as f:
+	entries = json.load(f)
+next(e for e in entries if e.get("agent") == "agent-c")["tasks"] = ["t4", "T4"]
+with open(registry, "w", encoding="utf-8") as f:
+	json.dump(entries, f)
 rc, out = run("merge-copies", "agent-c", "--target", TARGET, "--test", sys.executable + " -c pass")
+recorded = [e["event"] for e in lf.facts(LEDGER) if e["kind"] == "t" and e["id"] == 4]
+ok(recorded.count("check") == recorded.count("merge") == 1, "prefixed task links record both events once", recorded)
+archive = os.path.join(STATE, "archive")
+os.makedirs(archive, exist_ok=True)
+with open(os.path.join(archive, "procs-2026-01.jsonl"), "w", encoding="utf-8") as f:
+	for i, task in enumerate((4, "4", "T4", "t4", "T5", "bad")):
+		f.write(json.dumps(dict(kind="agent", agent="archived-%d" % i, tasks=[task])) + "\n")
 j4 = json.loads(run("t-trace", "4", "--json")[1])
+ok(sorted(row["agent"] for row in j4["agents"]) == ["agent-c", "archived-0", "archived-1", "archived-2", "archived-3"],
+   "trace matches numeric and prefixed task IDs in both registries", j4["agents"])
 ok(rc == 0 and j4["checks"] and j4["checks"][0]["scope"] == "targeted" and j4["checks"][0]["outcome"] == "passed", "targeted pass recorded: " + out.strip()[-80:])
 ok(not j4["missing"] or "no checks recorded" not in j4["missing"], "checks no longer reported missing")
 sys.exit(1 if tkit.failures() else 0)

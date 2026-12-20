@@ -4,9 +4,15 @@ import re
 
 from smk.session import home
 from smk.base import platform_compat as PC
+from smk.ledger import host, places
 
 
 PROTECTED_FILES = tuple(home.CONFIG.get("protected_files", ["docs/handover.md", "docs/open-questions.md", "docs/open-tasks.md", "docs/ledger.jsonl"]))
+# A project can move its ledger while retaining the template's protected_files list.
+with host.read_scope(REPO=home.REPO, TOOLING=home.TOOLING):
+	_ledger = home.rel_repo_path(places.ledger_path())
+if _ledger != "docs/ledger.jsonl" and _ledger not in PROTECTED_FILES:
+	PROTECTED_FILES += (_ledger,)
 if home.CONFIG.get("handover_file") and home.CONFIG["handover_file"] not in PROTECTED_FILES:
 	PROTECTED_FILES += (home.CONFIG["handover_file"],)
 # Existing project configurations predate the optional improvement ledger.
@@ -29,7 +35,7 @@ def _protected_spelling(stmt, cwd, files):
 
 	def fix(m):
 		"""The configured spelling for a word naming a protected file, else the word."""
-		w = PC.posix_path(m.group(0))
+		w = os.path.expanduser(PC.posix_path(m.group(0)))
 		return keys.get(PC.path_key(w if os.path.isabs(w) else os.path.join(cwd, w)), m.group(0))
 	return re.sub(r"[^\s'\"<>|;&()=]+", fix, stmt)
 
@@ -72,5 +78,6 @@ def is_protected_path(path):
 	"""True when PATH (any separators, relative to the project or absolute) is one of PROTECTED_FILES (compared as normalised absolute paths)."""
 	if re.match(r"^[A-Za-z]:[\\/]", path) and not PC.is_windows():	# a drive path cannot be resolved against this project: compare the ending
 		return any(PC.posix_path(path).lower().endswith("/" + p.lower()) for p in PROTECTED_FILES)
-	ap = PC.path_key(path if os.path.isabs(path) or re.match(r"^[A-Za-z]:[\\/]", path) else os.path.join(home.REPO, PC.posix_path(path)))
+	path = os.path.expanduser(PC.posix_path(path))
+	ap = PC.path_key(os.path.join(home.REPO, path))
 	return protected_target(ap, {PC.path_key(os.path.join(home.REPO, p)) for p in PROTECTED_FILES})

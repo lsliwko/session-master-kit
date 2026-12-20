@@ -4,15 +4,22 @@ from smk.base.errors import KitError
 from smk.ledger import host
 
 
+def configured_ledger(project, tooling, questions=None):
+	"""Resolve a project's ledger without inheriting the serving dashboard's environment overrides."""
+	path = tooling.get("ledger_file")
+	if path:
+		return os.path.join(project, os.path.expanduser(path))
+	if not questions:
+		questions = os.path.join(project, os.path.expanduser(tooling.get("questions_file", "docs/open-questions.md")))
+	return os.path.join(os.path.dirname(questions), "ledger.jsonl")
+
+
 def ledger_path():
 	"""Return the ledger file: $MASTER_LEDGER_FILE, else tooling `ledger_file`, else ledger.jsonl next to the questions file."""
 	p = os.environ.get("MASTER_LEDGER_FILE")
 	if p:
 		return p
-	rel = host.up("TOOLING").get("ledger_file")
-	if rel:
-		return rel if os.path.isabs(rel) else os.path.join(host.up("REPO"), rel)
-	return os.path.join(os.path.dirname(q_path()), "ledger.jsonl")
+	return configured_ledger(host.up("REPO"), host.up("TOOLING"), os.environ.get("MASTER_QUESTIONS_FILE"))
 
 
 def ledger_mode():
@@ -24,7 +31,8 @@ def ledger_mode():
 
 def q_path():
 	"""Return the questions markdown file ($MASTER_QUESTIONS_FILE or tooling `questions_file`)."""
-	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(host.up("REPO"), host.up("TOOLING").get("questions_file", "docs/open-questions.md"))
+	return os.environ.get("MASTER_QUESTIONS_FILE") or os.path.join(
+		host.up("REPO"), os.path.expanduser(host.up("TOOLING").get("questions_file", "docs/open-questions.md")))
 
 
 def rel_repo(path):
@@ -37,4 +45,5 @@ def rel_repo(path):
 
 def t_path():
 	"""Return the tasks markdown file ($MASTER_TASKS_FILE or tooling `tasks_file`)."""
-	return os.environ.get("MASTER_TASKS_FILE") or os.path.join(host.up("REPO"), host.up("TOOLING").get("tasks_file", "docs/open-tasks.md"))
+	return os.environ.get("MASTER_TASKS_FILE") or os.path.join(
+		host.up("REPO"), os.path.expanduser(host.up("TOOLING").get("tasks_file", "docs/open-tasks.md")))

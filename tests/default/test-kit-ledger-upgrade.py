@@ -62,15 +62,20 @@ class LedgerUpgrade(unittest.TestCase):
 				self.assertEqual(installer.install_kit(str(self.root), dry=True), 0)
 			return out.getvalue()
 
+		db = self.progress_db()
 		before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 		text = preview()
 		self.assertIn("would convert legacy data to version 2 in " + str(self.path), text)
+		self.assertIn("would check " + str(db), text)
 		self.assertIn("/history/main.jsonl.views.json", text)
 		self.assertIn("/history/main.jsonl.flock", text)
 		self.assertNotIn("/docs/ledger.jsonl.flock", text)
 		self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
 		self.convert()
-		self.assertNotIn("would convert", preview())
+		text = preview()
+		self.assertNotIn("would convert", text)
+		self.assertIn("would check " + str(db), text)
+		self.assertEqual(db.read_bytes(), before[db])
 		self.path.write_bytes(b"")
 		self.assertNotIn("would convert", preview())
 		self.path.unlink()
@@ -193,6 +198,9 @@ class LedgerUpgrade(unittest.TestCase):
 			self.assertEqual(conn.execute("SELECT accumulated_seconds FROM task_progress").fetchone(), (2100,))
 			self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (0,))
 			self.assertEqual(len(list(revisions.history(self.path, "T8/progress"))), 5)
+		self.upgrade.discard()
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertFalse(db.exists())
 
 	def test_conflicts_leave_the_input_intact(self):
 		"""Verify migration conflicts preserve input records and leave views unwritten."""
@@ -245,6 +253,204 @@ class LedgerUpgrade(unittest.TestCase):
 		self.assertEqual(path.read_bytes(), custom)
 		self.assertEqual(self.path.read_bytes(), before)
 
+	def progress_db(self):
+		"""Create legacy history, a correction and a distinct saved state."""
+		path = self.upgrade.db_path
+		path.parent.mkdir(parents=True, exist_ok=True)
+		with contextlib.closing(sqlite3.connect(path)) as db:
+			db.executescript("""
+				PRAGMA user_version=1;
+				CREATE TABLE task_progress_history(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id, state, ts, actor, note);
+				CREATE TABLE task_progress(task_id, state, updated_at, updated_by, revision, importance, progress_pct);
+				CREATE TABLE task_progress_corrections(history_id, task_id, rule, before_state, after_state);
+				INSERT INTO task_progress_history VALUES(10,8,'idle',1,'owner','first'),(11,8,'blocked',2,'worker','later');
+				INSERT INTO task_progress_corrections VALUES(11,8,'repair','idle','blocked');
+				INSERT INTO task_progress VALUES(8,'blocked',2,'worker',11,'high',40);
+			""")
+		return path
+
+	def install_progress(self):
+		"""Exercise install completion without copying the kit or running its self-test."""
+		with mock.patch.object(installer, "_copy_kit"), mock.patch.object(installer, "kit_payload", return_value=[]), \
+		     contextlib.redirect_stdout(io.StringIO()) as out:
+			self.assertEqual(installer._install_checked(str(self.root), str(self.dest), False, False, io.StringIO()), 0)
+		return out.getvalue()
+
+	def persisted_wal(self, path, pct=40, empty=False):
+		"""Capture committed files before SQLite's last close, then restore the inactive set."""
+		files = [Path(str(path) + suffix) for suffix in ("", "-wal", "-shm")]
+		with contextlib.closing(sqlite3.connect(path)) as db:
+			db.execute("PRAGMA journal_mode=WAL")
+			db.execute("PRAGMA wal_autocheckpoint=0")
+			db.execute("UPDATE task_progress SET progress_pct=?", (pct,))
+			db.commit()
+			if empty:
+				db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+			snapshot = [p.read_bytes() for p in files]
+		self.assertEqual(bool(snapshot[1]), not empty)
+		self.assertTrue(snapshot[2])
+		for p, data in zip(files, snapshot):
+			p.write_bytes(data)
+
+	def test_cleanup_persisted_wal(self):
+		"""Verify committed WAL changes on upgrade and both WAL shapes on reinstall."""
+		path = self.progress_db()
+		self.persisted_wal(path, 60)
+		saved = {p: p.read_bytes() for p in path.parent.iterdir()}
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertEqual(revisions.load(self.path).values["T8/progress"]["progress_pct"], 60)
+		for empty in (False, True):
+			for p, data in saved.items():
+				p.write_bytes(data)
+			if empty:
+				self.persisted_wal(path, 60, empty=True)
+			self.assertIn("Removed verified", self.install_progress())
+			self.assertFalse(path.exists())
+			self.assertEqual(list(path.parent.glob("task_progress.db-*")), [])
+
+	def test_cleanup_preserves_active_or_changed_wal(self):
+		"""An open WAL reader and a later committed edit both prevent removal."""
+		path = self.progress_db()
+		self.convert()
+		self.upgrade.discard()
+		with contextlib.closing(sqlite3.connect(path)) as reader:
+			reader.execute("PRAGMA journal_mode=WAL")
+			reader.execute("SELECT * FROM task_progress").fetchall()
+			self.assertIn("Kept progress database", self.install_progress())
+			self.assertTrue(path.exists())
+		self.persisted_wal(path, 75)
+		self.assertIn("Kept progress database", self.install_progress())
+		with contextlib.closing(sqlite3.connect(path)) as db:
+			self.assertEqual(db.execute("SELECT progress_pct FROM task_progress").fetchone(), (75,))
+
+	def test_cleanup_after_migration(self):
+		"""Remove only the verified database after switching the stock writer."""
+		path = self.progress_db()
+		self.persisted_wal(path, empty=True)
+		plugin = self.upgrade.plugin
+		plugin.parent.mkdir(parents=True, exist_ok=True)
+		plugin.write_bytes(b'connection = api.sqlite("task_progress.db")')
+		rows(self.state / "plugin-examples.json", {plugin.name: hashlib.sha256(plugin.read_bytes()).hexdigest()})
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertFalse(path.exists())
+		self.assertEqual(list(path.parent.glob("task_progress.db-*")), [])
+		self.assertIn(b"def ledger_changes(", plugin.read_bytes())
+		state = revisions.load(self.path)
+		self.assertEqual(state.values["T8/correction/11"]["rule"], "repair")
+		self.assertEqual(state.values["T8/progress"]["progress_pct"], 40)
+		self.assertEqual(len(list(revisions.history(self.path, "T8/progress"))), 3)
+		self.assertNotIn("progress database", self.install_progress())
+
+	def test_cleanup_sealed_import(self):
+		"""An older install may have sealed the import and added newer progress."""
+		path = self.progress_db()
+		state = self.convert()
+		self.upgrade.discard()
+		with mock.patch.object(revisions, "SEGMENT_BYTES", 1):
+			revisions.append(self.path, by="owner", project="home", ts="later", op="progress",
+			                 put={"T8/progress": dict(state.values["T8/progress"], progress_pct=90, revision=state.n + 1)})
+		part, = Path(str(self.path) + ".history").glob("*.jsonl")
+		original, tail = part.read_bytes(), self.path.read_bytes()
+		part.write_bytes(original.replace(b"first", b"other"))
+		self.assertIn("Kept progress database", self.install_progress())
+		self.assertTrue(path.exists())
+		part.write_bytes(original)
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertFalse(path.exists())
+		self.assertEqual((part.read_bytes(), self.path.read_bytes()), (original, tail))
+
+	def test_cleanup_requires_every_revision(self):
+		"""Identical latest progress cannot compensate for a missing or changed import."""
+		path = self.progress_db()
+		self.convert()
+		self.upgrade.discard()
+		before = path.read_bytes()
+		original = self.path.read_bytes()
+		for change in ("history", "state", "correction", "priority", "missing", "truncated", "duplicate", "overwritten"):
+			with self.subTest(change=change):
+				items = [json.loads(line) for line in original.splitlines()]
+				if change == "history":
+					items[-3]["put"]["T8/progress"]["note"] = "different"
+				elif change == "state":
+					items[-1]["put"]["T8/progress"]["progress_pct"] = 50
+				elif change == "correction":
+					del items[-2]["put"]["T8/correction/11"]
+				elif change == "priority":
+					items[-1]["put"]["T8"]["importance"] = "low"
+				elif change == "missing":
+					del items[-3]
+					for n, item in enumerate(items, 1):
+						item["n"] = n
+				elif change == "truncated":
+					items.pop()
+				elif change == "duplicate":
+					items.append(dict(items[-3], n=len(items) + 1))
+				else:
+					items.append(dict(items[-2], n=len(items) + 1, put={"T8/correction/11": {"rule": "other"}}))
+				rows(self.path, *items)
+				self.assertIn("Kept progress database", self.install_progress())
+				self.assertEqual(path.read_bytes(), before)
+
+	def test_cleanup_rejects_custom_or_conflicting_data(self):
+		"""Unknown fields, newer schemas and duplicate corrections must survive."""
+		path = self.progress_db()
+		self.convert()
+		self.upgrade.discard()
+		original = path.read_bytes()
+		for sql in ("ALTER TABLE task_progress ADD COLUMN private_note TEXT", "CREATE TABLE local_data(value)",
+		            "DROP TABLE task_progress_history", "DELETE FROM task_progress", "DELETE FROM task_progress_corrections",
+		            "PRAGMA user_version=99", "UPDATE task_progress_history SET note='newer' WHERE id=10",
+		            "INSERT INTO task_progress_corrections SELECT * FROM task_progress_corrections"):
+			with self.subTest(sql=sql):
+				path.write_bytes(original)
+				with contextlib.closing(sqlite3.connect(path)) as db:
+					db.executescript(sql)
+				before = path.read_bytes()
+				self.assertIn("Kept progress database", self.install_progress())
+				self.assertEqual(path.read_bytes(), before)
+		path.write_bytes(original)
+		self.upgrade.plugin.parent.mkdir(parents=True, exist_ok=True)
+		self.upgrade.plugin.write_text("# local writer", encoding="utf-8")
+		self.assertIn("Kept progress database", self.install_progress())
+		self.assertEqual(path.read_bytes(), original)
+
+	def test_cleanup_rejects_wrong_owner_or_disabled_plugin(self):
+		"""A matching ledger alone cannot authorize removing another owner's database."""
+		path = self.progress_db()
+		self.convert()
+		self.upgrade.discard()
+		before = path.read_bytes()
+		rows(self.state / "project.json", {"path": str(self.root / "other")})
+		self.assertIn("different state owner", self.install_progress())
+		rows(self.state / "project.json", {"path": str(self.root)})
+		rows(self.dest / "session-master-config.json", dict(self.config, plugins={"disabled": ["task_progress"]}))
+		self.assertIn("disabled progress plugin", self.install_progress())
+		self.assertEqual(path.read_bytes(), before)
+
+	def test_cleanup_busy_or_inaccessible(self):
+		"""An active transaction, sidecar or access error defers cleanup to a later install."""
+		path = self.progress_db()
+		self.convert()
+		self.upgrade.discard()
+		before = path.read_bytes()
+		with contextlib.closing(sqlite3.connect(path)) as db:
+			db.execute("BEGIN IMMEDIATE")
+			self.assertIn("Kept progress database", self.install_progress())
+			self.assertTrue(path.exists())
+		with mock.patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("denied")):
+			self.assertIn("Kept progress database", self.install_progress())
+		with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+			self.assertIn("Kept progress database", self.install_progress())
+		for suffix in ("-wal", "-shm", "-journal"):
+			sidecar = Path(str(path) + suffix)
+			sidecar.write_bytes(b"pending")
+			self.assertIn("Kept progress database", self.install_progress())
+			self.assertEqual(sidecar.read_bytes(), b"pending")
+			sidecar.unlink()
+		self.assertEqual(path.read_bytes(), before)
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertFalse(path.exists())
+
 	def test_install_recovers_interrupted_switch(self):
 		"""Verify installation recovers an interrupted migration and clears its recovery marker."""
 		self.convert()
@@ -259,6 +465,8 @@ class LedgerUpgrade(unittest.TestCase):
 	def test_install_restores_partial_write(self):
 		"""Verify failed installation restores the ledger and views after a partial migration write."""
 		from smk.install.ledger_upgrade import state_files
+		db = self.progress_db()
+		original = db.read_bytes()
 		write = state_files.write_file
 		before = self.path.read_bytes()
 		self.upgrade.tasks.parent.mkdir(parents=True)
@@ -276,6 +484,7 @@ class LedgerUpgrade(unittest.TestCase):
 			code = installer._install_checked(str(self.root), str(self.dest), False, False, marker)
 		self.assertEqual(code, 1)
 		self.assertIn("injected failure", err.getvalue())
+		self.assertEqual(db.read_bytes(), original)
 		self.assertEqual(marker.getvalue(), "")
 		self.assertEqual(self.path.read_bytes(), before)
 		self.assertEqual(self.upgrade.tasks.read_bytes(), b"prior view")

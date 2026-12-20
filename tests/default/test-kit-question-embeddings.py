@@ -1,0 +1,247 @@
+"""Exercise the optional Questions search with a temporary kit, synthetic ledger and no network."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dashfix as F
+from dash_request import Client
+
+
+class LocalQuestions(unittest.TestCase):
+	"""Exercise the production route, provider policy, SQLite status and cache."""
+
+	@classmethod
+	def setUpClass(cls):
+		"""Install a disposable multi-project ledger with an archived reply."""
+		shutil.copytree(Path(F.SRC) / "session-master-kit", F.KIT,
+		                ignore=shutil.ignore_patterns("__pycache__", ".state", "plugins"))
+		Path(F.ENV["HOME"]).mkdir()
+		Path(F.TMP, "other").mkdir()
+		Path(F.KIT, "session-master-config.json").write_text(json.dumps({
+			"projects": {"other": {"folder": "../other"}},
+			"helper_llm": {"embed_db": "test-vectors.sqlite"},
+		}), encoding="utf-8")
+		F.write_jsonl(F.ENV["MASTER_LEDGER_FILE"], [])
+		os.environ.update(F.ENV, SESSION_MASTER_OLLAMA_HOST="http://127.0.0.1:11434")
+		cls.client = Client(F.KIT)
+		from smk.ledger import records, revisions
+		from smk.dashboard import shared
+		cls.provider = shared.P.get_provider("ollama")
+		state, rows = revisions.State(), []
+		for n, event, title, msg, project in [
+			(1, "add", "Parking", "Car repair", "home"),
+			(2, "add", "Maintenance", "Who services vehicles?", "home"),
+			(2, "answer", "", "Our mechanic fixes broken automobiles.", "home"),
+			(3, "add", "Repairs", "Repair the bridge.", "home"),
+			(4, "add", "Automobiles", "Our private mechanic.", "other"),
+		]:
+			fields = dict(kind="q", id=n, event=event, text=msg, date="2020-01-01", project_id=project)
+			if title:
+				fields.update(title=title)
+			row = records.command(state, [fields])
+			state.apply(row)
+			rows.append(row)
+		rows.append(revisions.entry(state, by="fixture", project="home", ts="2020-01-02",
+		                            op="archive", put={"archive/Q2": {"project_id": "home"}}))
+		Path(F.ENV["MASTER_LEDGER_FILE"]).write_bytes(b"".join(revisions.encode(row) for row in rows))
+
+	def setUp(self):
+		"""Reset local settings and replace the provider transport, keeping real model selection and vector handling."""
+		from smk.dashboard import question_search
+		question_search._last = None, ""
+		self.save()
+		self.sent = []
+		self.tags = [{"name": "all-minilm:latest", "digest": "one"}]
+		self.answer = lambda text: [1, 0] if "mechanic" in text or text == "car repair" else [0, 1]
+
+		def request(method, path, payload=None):
+			"""Return model metadata and deterministic embeddings."""
+			if method == "GET":
+				return {"models": self.tags}
+			self.sent.extend(payload["input"])
+			return {"embeddings": [self.answer(text) for text in payload["input"]]}
+
+		mock = patch.object(self.provider, "_local_embedding_request", return_value=request)
+		self.transport = mock.start()
+		self.addCleanup(mock.stop)
+
+	def save(self, **changes):
+		"""Write the same local override read by the dashboard."""
+		self.settings = dict(ollama_embed_model="all-minilm", enabled_providers=["ollama"], follow_master_only=False)
+		self.settings.update(changes)
+		Path(F.STATE).mkdir(exist_ok=True)
+		Path(F.STATE, "general-settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
+
+	def status(self):
+		"""Read the SQLite panel summary without collecting unrelated panels."""
+		from smk.dashboard import api_panels
+		return api_panels._panel_sqlite({"general_settings": self.settings}, [])["question_search"]
+
+	def search(self, query="car repair"):
+		"""Search the home project via the API."""
+		path = "/api/v2/questions/search?" + urlencode({"q": query, "project": "home"})
+		code, _, result = self.client.request("GET", path)
+		self.assertEqual(code, 200, result)
+		return json.loads(result)["data"]["items"]
+
+	def test_semantic_and_cache(self):
+		"""No word overlap, archived answer, project filter, exact match, priority and cache reuse."""
+		self.assertEqual(self.status()["mode"], "keyword")
+		rows = self.search()
+		# The first rank in each list ties. The lexical hit wins the tie, then the paraphrase, then the partial.
+		self.assertEqual([r["id"] for r in rows], [1, 2, 3])
+		self.assertIn("mechanic", rows[1]["snippet"])
+		self.assertEqual(rows[1]["turn"], "closed")
+		self.assertFalse(any("private" in text for text in self.sent))
+		self.assertTrue(Path(F.PROJ, "test-vectors.sqlite").is_file())
+		self.assertEqual(self.status()["mode"], "hybrid")
+		self.assertEqual(self.status()["model"], "all-minilm")
+		self.sent.clear()
+		self.assertEqual(self.search(), rows)
+		self.assertEqual(self.sent, ["car repair"])
+		self.tags[0]["digest"] = "updated"
+		self.sent.clear()
+		self.assertEqual(self.search(), rows)
+		self.assertGreater(len(self.sent), 1)
+
+	def test_overlap_and_duplicates(self):
+		"""The same partial match can move up, retaining its snippet and appearing only once."""
+		self.save(ollama_embed_model="")
+		keywords = self.search()
+		self.assertEqual([r["id"] for r in keywords], [1, 3])
+		self.save()
+		self.tags[0]["digest"] = "overlap"
+		self.answer = lambda text: [1, 0]
+		rows = self.search()
+		self.assertEqual([r["id"] for r in rows], [3, 1, 2])
+		self.assertEqual(rows[:2], keywords[::-1])
+		self.assertEqual(self.search(), rows)
+
+	def test_bm25_order_and_empty_semantic_fallback(self):
+		"""BM25 prefers the shorter of two threads with one hit. With no semantic hits restore keyword order."""
+		from smk.dashboard import question_search
+		self.save(ollama_embed_model="")
+		keywords = self.search("repair")
+		self.assertEqual([r["id"] for r in keywords], [3, 1])
+		self.save()
+		self.tags[0]["digest"] = "length"
+		self.answer = lambda text: [1, 0] if "mechanic" in text or text == "repair" else [0, 1]
+		with patch.object(question_search, "_bm25", wraps=question_search._bm25) as bm25:
+			rows = self.search("repair")
+			corpus = bm25.call_args[0][1]
+			self.assertEqual(set(corpus), {1, 2, 3})  # include archived non-match, exclude the other project
+			self.assertEqual(corpus[2][1], {})
+		self.assertEqual([r["id"] for r in rows], [1, 2, 3])
+		self.tags[0]["digest"] = "unrelated"
+		self.answer = lambda text: [1, 0] if text == "repair" else [0, 1]
+		self.assertEqual(self.search("repair"), keywords)
+
+	def test_bm25_statistics(self):
+		"""Rare terms beat common terms and repeated terms saturate. Equal scores follow keyword order."""
+		from smk.dashboard import question_search
+		corpus = {1: (10, {"common": 2}), 2: (10, {"rare": 1}), 3: (10, {"common": 1}),
+		          4: (10, {"common": 1}), 5: (10, {})}
+		ranked = question_search._bm25([{"id": n} for n in (4, 3, 1, 2)], corpus)
+		self.assertEqual([r["id"] for r in ranked], [2, 1, 4, 3])
+
+	def test_rrf_weights_and_rank_offset(self):
+		"""These two rank pairs switch order at k=61 and k=60 respectively, testing one-based ranks and k=60."""
+		from smk.dashboard import question_search
+		lexical = [{"id": n} for n in range(1, 21)]
+		for first, fifth, expected in ((13, 8, [13, 8]), (20, 14, [14, 20])):
+			semantic = [{"id": n} for n in (first, 21, 22, 23, fifth)]
+			rows = question_search._fuse(lexical, semantic)
+			self.assertEqual([r["id"] for r in rows[:2]], expected)
+			self.assertCountEqual([r["id"] for r in rows], range(1, 24))
+
+	def test_semantic_only(self):
+		"""A query without keyword matches can still find a paraphrase."""
+		self.save(ollama_embed_model="")
+		self.assertEqual(self.search("fixing cars"), [])
+		self.save()
+		self.answer = lambda text: [1, 0] if "mechanic" in text or text == "fixing cars" else [0, 1]
+		self.assertEqual([r["id"] for r in self.search("fixing cars")], [2])
+
+	def test_exact_id_after_hybrid(self):
+		"""The SQLite note distinguishes an exact ID lookup from a previous hybrid search."""
+		self.search()
+		self.assertEqual(self.status()["mode"], "hybrid")
+		self.sent.clear()
+		self.assertEqual(self.search("Q2")[0]["id"], 2)
+		self.assertFalse(self.sent)
+		self.assertIn("Exact question IDs use keywords only", self.status()["note"])
+
+	def test_keywords_only(self):
+		"""Defaults, disabled provider, follow-master and exact ids must not contact the provider."""
+		self.assertEqual(self.search("Q2")[0]["id"], 2)
+		for policy in ({"ollama_embed_model": ""}, {"enabled_providers": ["claude"]}, {"follow_master_only": True}):
+			self.save(**policy)
+			self.assertEqual([row["id"] for row in self.search()], [1, 3])
+		self.transport.assert_not_called()
+
+	def test_unavailable(self):
+		"""Check full keyword fallback with cloud tags, missing model, malformed vectors and connection errors."""
+		self.save(ollama_embed_model="")
+		expected = self.search()
+		self.save()
+		for tags in ([], [{"name": "all-minilm", "remote_host": "elsewhere"}]):
+			self.tags = tags
+			self.assertEqual(self.search(), expected)
+			self.assertEqual(self.status()["mode"], "keyword")
+			self.assertIn("unavailable", self.status()["note"])
+		self.assertFalse(self.sent)
+		self.tags = [{"name": "all-minilm"}]
+		for bad in (None, [], [0, 0], [float("nan")]):
+			self.answer = lambda text: bad
+			self.assertEqual(self.search(), expected)
+			self.assertIn("failed", self.status()["note"])
+		for error in (ConnectionRefusedError(), TimeoutError()):
+			self.transport.return_value = unittest.mock.Mock(side_effect=error)
+			self.assertEqual(self.search(), expected)
+			self.assertEqual(self.status()["mode"], "keyword")
+
+	def test_nonlocal(self):
+		"""Reject redirects to non-loopback hosts and userinfo before a request can send text."""
+		for url in ("http://127.example.invalid", "http://localhost@server", "http://192.0.2.1", "https://a@localhost"):
+			with self.assertRaises(ValueError):
+				type(self.provider)._local_embedding_request(self.provider, url, 0)
+
+	def test_contention(self):
+		"""A concurrent search or a busy SQLite writer must not queue a dashboard request."""
+		from smk.dashboard import question_search
+		with question_search._busy:
+			self.assertEqual([row["id"] for row in self.search()], [1, 3])
+			self.assertIn("busy", self.status()["note"])
+		self.transport.assert_called_once()  # panel transport validation only
+		self.assertFalse(self.sent)
+		conn = sqlite3.connect(Path(F.PROJ, "test-vectors.sqlite"))
+		try:
+			conn.execute("BEGIN IMMEDIATE")
+			self.tags[0]["digest"] = "needs-write"
+			self.assertEqual([row["id"] for row in self.search()], [1, 3])
+			self.assertIn("cache", self.status()["note"])
+		finally:
+			conn.close()
+
+	def test_discovery(self):
+		"""A stale successful search cannot mask a stopped daemon or a removed model."""
+		self.search()
+		self.assertEqual(self.status()["mode"], "hybrid")
+		provider = {"id": "ollama", "model_discovery": "unavailable"}
+		self.settings["providers_catalog"] = [provider]
+		self.assertEqual(self.status()["mode"], "keyword")
+		self.assertIn("Start", self.status()["note"])
+		provider.update(model_discovery="available", installed_models=["different-model"])
+		self.assertEqual(self.status()["mode"], "keyword")
+		self.assertIn("Install", self.status()["note"])
+
+
+if __name__ == "__main__":
+	unittest.main(argv=[sys.argv[0]])

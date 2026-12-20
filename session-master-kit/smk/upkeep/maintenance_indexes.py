@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from smk.search import paths
+
 M = globals().get("M")	# injected by master._submod()
 
 ASIDE = ".damaged"	# suffix of a damaged index that was moved aside
@@ -25,11 +27,8 @@ STUCK_S = 3600	# a watcher round ends after 20 minutes at the latest (two index 
 def search_indexes():
 	"""Return {real path: (script, path)} of the code and docs index, resolved like code-search.py and doc-search.py do."""
 	rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
-	conf = M.CONFIG.get("code_search") if isinstance(M.CONFIG.get("code_search"), dict) else {}
-	code = os.environ.get("CODE_SEARCH_DB") or conf.get("db") or os.path.join(rag, "code.sqlite")
-	paths = (("code-search.py", code), ("doc-search.py", os.path.join(rag, "docs.sqlite")))
-	full = [(script, os.path.join(M.PROJECT, str(path))) for script, path in paths]
-	return {os.path.realpath(path): (script, path) for script, path in full}
+	files = paths.indexes(M.PROJECT, M.CONFIG, rag)
+	return {os.path.realpath(path): (kind + "-search.py", path) for kind, path in files.items()}
 
 
 def _meta(path, dry=False):

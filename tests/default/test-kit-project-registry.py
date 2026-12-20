@@ -286,6 +286,30 @@ class Projects(unittest.TestCase):
 			self.assertEqual(sum(r["daily_tokens"] for r in total["by_task_group"]), 36 + 11 + 99 + 51)
 			self.assertIsNone(parts[None]["stats"][0]["project_id"])
 
+	def test_custom_database_files(self):
+		"""Only the named external databases are visible. Home overrides cannot redirect another project's searches."""
+		from smk.search import paths
+		m, registry = self.m, self.m.PROJECTS
+		with tempfile.TemporaryDirectory() as folder:
+			root = Path(folder).resolve()
+			code, doc, cache = root / "code" / "index.db", root / "doc" / "index.db", root / "helper" / "cache"
+			for file in (code, doc, cache, doc.with_name("unrelated.sqlite")):
+				file.parent.mkdir(exist_ok=True)
+				with contextlib.closing(sqlite3.connect(file)) as db:
+					db.execute("create table sample(id integer)")
+			conf = {"code_search": {"db": "unused"}, "doc_search": {"db": str(doc)}, "helper_llm": {"embed_db": "~/helper/cache"}}
+			metrics = [dict(db="rag/code/index.db", ms=4), dict(db="rag/doc/index.db", ms=9)]
+			with mock.patch.dict(os.environ, HOME=str(root), USERPROFILE=str(root), CODE_SEARCH_DB=str(code)), \
+			     mock.patch.dict(m.CONFIG, conf), mock.patch.object(m, "STATE", str(root / "state")), \
+			     mock.patch.object(registry, "rag", str(root / "rag")), mock.patch("smk.dashboard.shared.reporting.jsonl", return_value=metrics):
+				files = paths.indexes(m.PROJECT, m.CONFIG, registry.rag, registry, "extra")
+				for kind, name in (("code", "code.sqlite"), ("doc", "docs.sqlite")):
+					self.assertEqual(Path(files[kind]), Path(registry.index("extra")) / name)
+				rows = self.d._collect_sqlite_stats(project_id="home")["dbs"]
+				self.assertEqual({Path(r["path"]): r["avg_query_ms"] for r in rows}, {code: 4, doc: 9, cache: None})
+				other = self.d._collect_sqlite_stats(project_id="extra")["dbs"]
+				self.assertEqual([Path(r["path"]) for r in other], [cache])
+
 	def test_project_databases(self):
 		"""Private indexes retain their own query timings and each project sees the shared database."""
 		d, m = self.d, self.m

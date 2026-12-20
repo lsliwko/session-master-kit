@@ -37,14 +37,15 @@ def query_options(kind, params, *, http=False):
 	if op == "decision" and "since" in params:
 		options["since"] = queries.date(params["since"])
 		optional.add("since")
-	if op == "writers" and "no_init" in params:
-		flag = params["no_init"]
+	boolean = {("code", "writers"): "no_init", ("docs", "q"): "hybrid"}.get((kind, op))
+	if boolean and boolean in params:
+		flag = params[boolean]
 		if http and flag in ("true", "false"):
 			flag = flag == "true"
 		if type(flag) is not bool:
-			raise ValueError("no_init must be a boolean")
-		options["no_init"] = flag
-		optional.add("no_init")
+			raise ValueError(f"{boolean} must be a boolean")
+		options[boolean] = flag
+		optional.add(boolean)
 	if op == "show":
 		optional.update(("pick", "lines"))
 	if params.keys() - optional != fields:
@@ -80,7 +81,7 @@ def _inside(root, path):
 		return False
 
 
-def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None, no_init=False, since=None, adapter=None):
+def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None, no_init=False, since=None, adapter=None, hybrid=False):
 	"""Call the same command functions as the CLI against one read-only WAL snapshot."""
 	allowed = functools.lru_cache(maxsize=1024)(allowed)
 
@@ -95,6 +96,8 @@ def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=No
 	argv = [op, "--no-index"]
 	if no_init:
 		argv.append("--no-init")
+	if hybrid:
+		argv.append("--hybrid")
 	if since:
 		argv.extend(["--since", since])
 	if op == "show":

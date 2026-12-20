@@ -38,10 +38,8 @@ def resolve(key, home, rows):
 def _work(project, state, config):
 	"""Replay the selected project's ledger using this installation's readers."""
 	ledger = shared.ledger
-	from smk.ledger import host, records, replay, revisions
-	tooling = config.get("tooling") or {}
-	q = os.path.join(project, tooling.get("questions_file", "docs/open-questions.md"))
-	path = os.path.join(project, tooling.get("ledger_file") or os.path.join(os.path.dirname(q), "ledger.jsonl"))
+	from smk.ledger import host, places, records, replay, revisions
+	path = places.configured_ledger(project, config.get("tooling") or {})
 	author = {}
 	if os.path.isfile(path):
 		# Token events require activity lookups in the serving project's cache. This view only shows ledger status.

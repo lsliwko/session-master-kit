@@ -304,6 +304,8 @@ ok('class="small text-secondary" :class="!d(p.id) && \'d-none\'" x-text="d(p.id)
 ok(all(re.search(r'class="' + cls + r'" :class="!d\(p\.id\) && \'invisible\'"', PAGE) for cls in ("chart", "chart-heat")),
    "Token Usage hides both previous charts while an uncached selection loads")
 CSS = read("assets", "v2", "app.css")
+ok(".smk-toasts > .alert { pointer-events: auto; }" in CSS and 'aria-label="Dismiss" @click="dismissToast(t.id)"' in PAGE,
+   "Toast alerts accept clicks on Dismiss despite the transparent container")
 ok('x-text="questionProject(q)"' in questions.split('x-for="(q, i) in group.rows"', 1)[1].split('</div></template>', 1)[0]
    and 'x-text="[questionProject(q), q.topic, questionState(q)]' in questions
    and 'questionProject(modal.question)' in PAGE and "const project = this.projectOf(q)" in APP

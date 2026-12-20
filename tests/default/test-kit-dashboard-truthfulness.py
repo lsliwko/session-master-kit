@@ -191,6 +191,23 @@ class PageSource(unittest.TestCase):
 			healthy = api_reads.get_panels({"server_id": "s"}, query)["panels"]
 		self.assertEqual({k: "data" in v for k, v in healthy.items()}, {"questions": True, "processes": True})
 
+	def test_docs_scan_refresh(self):
+		"""Scan progress changes the SQLite panel version even with the same cached statistics."""
+		query = {"ids": ["sqlite"]}
+		snap = {"generated_at": "t", "sqlite": {"dbs": []}}
+		with patch.object(api_core, "_snapshot", return_value=snap), \
+		     patch("smk.dashboard.embedding_queue.docs_progress") as progress:
+			for value in (None, dict(processed=0, total=None), dict(processed=0, total=4), dict(processed=3, total=4), None):
+				progress.return_value = value
+				panel = api_reads.get_panels({}, query)["panels"]["sqlite"]
+				self.assertEqual(panel["data"]["docs_scan"], value)
+				query["known"] = ["sqlite=" + panel["version"]]
+			self.assertTrue(api_reads.get_panels({}, query)["panels"]["sqlite"]["unchanged"])
+		self.assertNotIn("docs_scan", snap["sqlite"])
+		self.assertIn('x-if="q().docs_scan"', PAGE)
+		self.assertIn("'progress-bar-indeterminate': scan().total == null", PAGE)
+		self.assertIn('100 * scan().processed / scan().total', PAGE)
+
 	def test_progress_needs_a_running_worker(self):
 		"""A percent from the clock is shown only with a RUNNING or FINISHING worker; WAITING-only, registered and absent workers show none."""
 		pct = APP[APP.index("timeDerived(t) {"):APP.index("dbColor(status)")]
@@ -233,6 +250,7 @@ class PageSource(unittest.TestCase):
 
 	def test_page_shows_the_evidence(self):
 		"""Drift codes, stale heartbeats and the recurring error are rendered."""
+		self.assertIn('''<summary title="The task loop automatically rechecks these differences and fixes those it can verify."><strong x-text="'Drift · ''', PAGE)
 		self.assertIn("DRIFT_TEXT[code] || code", PAGE)
 		self.assertIn("HEARTBEAT_STALE_SECONDS", PAGE)
 		self.assertIn("loop().recurring_error", PAGE)

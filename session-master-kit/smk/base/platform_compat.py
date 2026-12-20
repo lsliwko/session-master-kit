@@ -1533,8 +1533,25 @@ def replace_atomic(src, dst, retries=5):
 			time.sleep(backoff(attempt, 0.02, 0.25))
 
 
-def trim_jsonl_by_kind(path, keep=1000, max_bytes=262144):
-	"""Cut the JSONL file PATH once it is over MAX_BYTES: keep the last KEEP rows of every (tool, via) kind, in file order.
+RAG_READ_WINDOW = 1024
+
+
+def _metric_kind(row):
+	"""Keep unsuccessful and index-only events from displacing reads in each dashboard row."""
+	if not isinstance(row, dict):
+		return None
+	via = row.get("via")
+	try:
+		float(row.get("ms"))
+		int(row.get("result_count"))
+		read = bool(row.get("ok", True) and posix_path(str(row.get("db") or "")).lstrip("./"))
+	except (TypeError, ValueError, OverflowError):
+		read = False
+	return (str(row.get("project_id", "home")), str(row.get("tool")), via if via in ("mcp", "http") else None, read)
+
+
+def trim_jsonl_by_kind(path, keep=RAG_READ_WINDOW, max_bytes=262144):
+	"""Above MAX_BYTES, keep the last KEEP rows per project, tool, route and event kind in file order.
 
 	Rare kinds (MCP or REST rows among many command-line rows) survive the cut. The caller holds the file lock."""
 	if os.path.getsize(path) <= max_bytes:
@@ -1544,13 +1561,14 @@ def trim_jsonl_by_kind(path, keep=1000, max_bytes=262144):
 	seen, kept = {}, set()
 	for i in range(len(lines) - 1, -1, -1):
 		try:
-			row = json.loads(lines[i])
-			kind = (row.get("tool"), row.get("via")) if isinstance(row, dict) else None
+			kind = _metric_kind(json.loads(lines[i]))
 		except ValueError:
 			kind = None
 		seen[kind] = seen.get(kind, 0) + 1
 		if seen[kind] <= keep:
 			kept.add(i)
+	if len(kept) == len(lines):
+		return
 	tmp = "%s.%d.tmp" % (path, os.getpid())
 	with open(tmp, "w", encoding="utf-8") as f:
 		f.writelines(lines[i] for i in sorted(kept))

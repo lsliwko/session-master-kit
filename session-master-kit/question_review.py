@@ -48,6 +48,7 @@ def candidates(now, min_age_hours=DEFAULT_MIN_AGE_HOURS, stale_days=DEFAULT_STAL
 	"""Return (rows, total): the open questions (and answered ones not yet handled) older than MIN_AGE_HOURS since their last change, oldest change first.
 	A row is {n, title, asked, changed (ages in seconds), hints [texts]}; TOTAL counts all such questions."""
 	led = M._submod("ledger")
+	topics = M._submod("question_topics")
 	events = led.ledger_events(False) if events is None else events
 	threads = led.question_threads(events)
 	open_blocks = led.ledger_replay("q", events)[0]
@@ -68,11 +69,10 @@ def candidates(now, min_age_hours=DEFAULT_MIN_AGE_HOURS, stale_days=DEFAULT_STAL
 		linked = sorted(t for t, f in facts.items() if n in f.get("q", ()))
 		if linked and not any(t in open_tasks for t in linked):
 			hints.append("all linked tasks are finished (%s)" % ", ".join("T%d" % t for t in linked))
-		topic = th.get("topic")
-		newer = [m for m in open_numbers if m > n and topic and (threads.get(m) or {}).get("topic") == topic
-		         and (threads.get(m) or {}).get("project") == th.get("project")]
+		key = topics._key(th)
+		newer = [m for m in open_numbers if m > n and key and topics._key(threads.get(m)) == key]
 		if newer:
-			hints.append("a newer open question on the topic \"%s\": %s" % (topic, ", ".join("Q%d" % m for m in newer[:3])))
+			hints.append("a newer open question on the topic \"%s\": %s" % (th["topic"], ", ".join("Q%d" % m for m in newer[:3])))
 		if now - first > stale_days * 86400:
 			hints.append("asked more than %g days ago" % stale_days)
 		if n in unhandled:

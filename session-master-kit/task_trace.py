@@ -89,16 +89,16 @@ def _check_text(e):
 def _batch_notes(checks):
 	"""Notes on merge batches: a failed batch belongs to all its jobs, and a later targeted pass is not a full pass."""
 	notes = []
-	failed = [c for c in checks if c.get("outcome") == "failed" and c.get("scope") == "default"]
-	for c in failed:
-		later = [d for d in checks if d.get("batch") != c["batch"] and d.get("scope") == "targeted" and d.get("outcome") == "passed"
-		         and (d.get("ts") or "") >= (c.get("ts") or "")]
-		full = [d for d in checks if d.get("batch") != c["batch"] and d.get("scope") == "default" and d.get("outcome") == "passed"
-		        and (d.get("ts") or "") >= (c.get("ts") or "")]
-		if full:
+	for i, c in enumerate(checks):
+		if c.get("outcome") != "failed" or c.get("scope") != "default":
+			continue
+		# Checks arrive in revision order, even when timestamps are tied or absent.
+		passed = [d.get("scope") for d in checks[i + 1:] if d.get("batch") != c["batch"] and d.get("outcome") == "passed"
+		          and (d.get("ts") or "") >= (c.get("ts") or "")]
+		if "default" in passed:
 			continue
 		note = "batch %s failed" % c["batch"]
-		note += ", only targeted checks rerun" if later else ", no rerun recorded"
+		note += ", only targeted checks rerun" if "targeted" in passed else ", no rerun recorded"
 		notes.append(note + " (shared by %s; not blamed on one job)" % ", ".join(c.get("jobs") or ["its jobs"]))
 	return notes
 
@@ -204,7 +204,7 @@ def trace(n, events=None, procs=None):
 
 	matched, seen_runs = [], set()	# registry entries of this task; one entry per (agent, run id)
 	for e in (procs if procs is not None else _all_procs()):
-		linked = [int(x) for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()]
+		linked = [int(str(x).lstrip("Tt")) for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()]
 		ident = (e.get("agent"), e.get("run_id") or None)
 		# an entry explicitly linked only to other tasks joins this one only through token events of its own run id
 		if n in linked or (e.get("agent") in names and (not linked or (ident[1] and ident in tokens))):

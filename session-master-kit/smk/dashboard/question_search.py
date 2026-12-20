@@ -1,0 +1,194 @@
+"""Optional semantic matches for Questions. Keyword search remains independent of the model and cache."""
+from collections import Counter
+import math
+import sqlite3
+import threading
+import time
+
+from smk.dashboard import shared
+from smk.search import helper_llm, paths
+
+_BUDGET = 2.0
+_busy = threading.Lock()
+_last = (None, "")  # (state, endpoint, model) and last fallback reason, never the query or any message
+
+
+def _model(settings):
+	"""Read the opt-in model only from the dedicated Ollama setting."""
+	value = settings.get("ollama_embed_model")
+	return value.strip() if isinstance(value, str) else ""
+
+
+def _target(model):
+	"""Identify the configuration that produced a result without retaining search content."""
+	return shared.M.STATE, shared.P.ollama_base_url(), model
+
+
+def configured():
+	"""Read effective provider policy without collecting the dashboard or probing other providers."""
+	try:
+		settings = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)
+		model = _model(settings)
+		if not model:
+			return None
+		enabled = [p for p in settings.get("enabled_providers") or [] if p in shared.P.PROVIDERS]
+		if settings.get("follow_master_only", True) or not enabled:
+			master = (shared.M.read_lock() or {}).get("provider") or shared.P.env_provider_hint() or shared.P.DEFAULT_PROVIDER
+			enabled = [master.strip().lower()]
+		if "ollama" in enabled:
+			return _target(model)
+	except Exception:
+		pass  # damaged or incomplete settings cannot opt a search in
+	return None
+
+
+def status(settings):
+	"""Report effective mode in SQLite using existing provider discovery and the last search, with no model calls."""
+	model = _model(settings)
+	result = {"mode": "keyword", "model": model, "note": ""}
+	provider = next((p for p in settings.get("providers_catalog", []) if p.get("id") == "ollama"), {})
+	if "ollama" not in (settings.get("enabled_providers") or []):
+		result["note"] = "Enable Ollama in Providers and select a local embedding model."
+	elif not model:
+		result["note"] = "Select an embedding model under Ollama in Providers."
+	else:
+		try:
+			key = _target(model)
+			shared.P.get_provider("ollama")._local_embedding_request(key[1], 0)
+		except Exception:
+			result["note"] = "Set Ollama to a local loopback address."
+			return result
+		last, reason = _last
+		if provider.get("model_discovery") == "unavailable":
+			result["note"] = "Start local Ollama and retry."
+		elif provider.get("model_discovery") in ("available", "empty") and not {model, model + ":latest"}.intersection(provider.get("installed_models") or []):
+			result["note"] = f"Install {model} in local Ollama or select a different model."
+		elif last != key:
+			result["note"] = "Run a Questions search to verify local embeddings."
+		elif reason:
+			result["note"] = reason
+		else:
+			result.update(mode="hybrid", note="Related results combine BM25 keyword ranks and local embeddings. Exact question IDs use keywords only.")
+	return result
+
+
+def passages(title, topic, messages):
+	"""Use the same bounded text for scheduled indexing and interactive search."""
+	heading = (title + " " + topic).strip()[:180]
+	for msg in messages or [""]:
+		plain = " ".join(msg.split())
+		text = (heading + "\n" + plain).strip()[:helper_llm.SNIPPET_CHARS]
+		if text:
+			yield text, plain or heading
+
+
+def local_vectors(key, texts, deadline, query=None):
+	"""Cache local passages by installed model digest. Never store the optional query."""
+	state, url, model = key
+	provider = shared.P.get_provider("ollama")
+	request = provider._local_embedding_request(url, deadline)
+	tag = provider._local_embedding_tag(request, model)
+	if not tag:
+		return None
+
+	def valid(vector, dim=None):
+		"""Reject an empty, malformed or incompatible vector, including corrupt cache entries."""
+		return (dim is None or len(vector) == dim) and any(vector) and all(math.isfinite(x) for x in vector)
+
+	def embed(_cfg, texts, timeout=None):
+		"""Reject incomplete, empty or non-finite output before it reaches the shared cache."""
+		nonlocal dimension
+		vectors = provider.helper_embed(request, texts, model)
+		if not vectors or len(vectors) != len(texts):
+			raise ValueError("Invalid embedding count")
+		for v in vectors:
+			if not valid(v, dimension):
+				raise ValueError("Invalid embedding")
+			dimension = len(v)
+		return vectors
+
+	dimension = None
+	reference = embed(None, [query])[0] if query is not None else None
+	cfg = {"embed_model": tag, "embed_db": paths.embedding(shared.M.PROJECT, shared.M.CONFIG, state)}
+	vectors = helper_llm.cached_embeddings(cfg, state, texts, deadline, batch=32, embed_fn=embed, db_timeout=0)
+	if not all(valid(v, dimension) for v in vectors):
+		raise sqlite3.DatabaseError("Invalid cached embeddings")
+	return reference, vectors
+
+
+def _matches(key, query, candidates):
+	"""Find semantically related messages, including those with no shared search words."""
+	deadline = time.monotonic() + _BUDGET
+	entries = [(text, row, plain) for row, messages in candidates
+	           for text, plain in passages(row["title"], row["topic"], messages)]
+	texts = list(dict.fromkeys(text for text, _, _ in entries))
+	data = local_vectors(key, texts, deadline, query)
+	if data is None:
+		return [], f"{key[2]} is unavailable locally. Select an installed embedding model."
+	reference, vectors = data
+	scores = {text: helper_llm._cosine(reference, v) for text, v in zip(texts, vectors)}
+	if time.monotonic() > deadline:
+		raise TimeoutError()
+	hits = []
+	seen = set()
+	# Avoid filling five places with unrelated matches when a few passages are much closer than the rest.
+	cutoff = max(0.45, max(scores.values(), default=0) - 0.15)
+	for text, row, plain in sorted(entries, key=lambda item: (scores[item[0]], item[1]["id"]), reverse=True):
+		if scores[text] < cutoff or len(hits) == 5:
+			break
+		if row["id"] not in seen:
+			hits.append(dict(row, snippet=row["snippet"] or plain[:240]))
+			seen.add(row["id"])
+	return hits, ""
+
+
+def _bm25(keywords, corpus):
+	"""Rank keyword matches over all in-scope conversations. Equal scores retain the original keyword order."""
+	k1, b = 1.2, 0.75
+	size = len(corpus)
+	average = sum(length for length, _ in corpus.values()) / size
+	frequency = Counter(word for _, counts in corpus.values() for word in counts)
+	idf = {word: math.log1p((size - df + 0.5) / (df + 0.5)) for word, df in frequency.items()}
+
+	def score(row):
+		"""Use the complete thread length and only the query term counts collected during keyword search."""
+		length, counts = corpus[row["id"]]
+		norm = k1 * (1 - b + b * length / average)
+		return math.fsum(idf[word] * count * (k1 + 1) / (count + norm) for word, count in counts.items())
+
+	return sorted(keywords, key=score, reverse=True)
+
+
+def _fuse(lexical, semantic):
+	"""Equal-weight reciprocal rank fusion. Insert lexical rows first to preserve snippets and break ties."""
+	rows, scores = {}, Counter()
+	for ranking in (lexical, semantic):
+		for rank, row in enumerate(ranking, 1):
+			n = row["id"]
+			rows.setdefault(n, row)
+			scores[n] += 1 / (60 + rank)
+	return [rows[n] for n in sorted(rows, key=scores.get, reverse=True)]
+
+
+def combine(key, query, keywords, candidates, corpus):
+	"""Fuse BM25 and semantic ranks only when local search finds qualifying conversations."""
+	global _last
+	if not _busy.acquire(blocking=False):
+		_last = key, "Local search is busy. Retry shortly."
+		return keywords
+	try:
+		hits, reason = _matches(key, query, candidates)
+	except (TimeoutError, helper_llm.HelperError):
+		reason = "Local search timed out. Retry to continue filling the cache."
+	except OSError:
+		reason = "Local Ollama is unavailable. Start it and retry."
+	except sqlite3.Error:
+		reason = "Embedding cache unavailable. Check the cache path and retry."
+	except Exception:
+		reason = f"{key[2]} failed. Select a working local embedding model."
+	finally:
+		_busy.release()
+	_last = key, reason
+	if reason or not hits:
+		return keywords
+	return _fuse(_bm25(keywords, corpus), hits)

@@ -34,7 +34,7 @@ def _agent_message_write(job, body):
 
 
 @contextmanager
-def _question_writer(ticket, *, auto_export=False):
+def _question_writer(ticket, *, auto_export=False, cache=None):
 	"""In the one-shot child, bound individual lock waits and flush a private receipt before views and inbox."""
 	from smk.session import locking
 	from smk.base import platform_compat as PC
@@ -42,10 +42,11 @@ def _question_writer(ticket, *, auto_export=False):
 	from smk.base.flat import submod
 	locking.LOCK_WAIT = 5.0 if auto_export else 2.0
 	submod("ledger")
-	from smk.ledger import append
+	from smk.ledger import append, fact_cache
 	append.question_published.set(lambda n: print(f"\n{ticket}:{n}", file=sys.stderr, flush=True))
 	try:
-		yield
+		with fact_cache.using(fact_cache.Cache(cache) if cache else None):
+			yield
 	except (PC.state_files().LockTimeout, KitError) as ex:
 		# Ownership checks and exports can wrap a lock timeout in a command error.
 		if not any(isinstance(e, PC.state_files().LockTimeout) for e in (ex, ex.__context__)):
@@ -59,7 +60,10 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	env, _ = actions_core._master_env()
 	ticket = os.urandom(16).hex()
 	payload = [ticket, action, n, text, project, revision]
-	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None:
+	cache = shared.ledger.fact_cache.current.get() if action == "answer" else None
+	if cache is not None:
+		payload.append({"fact_cache": cache.descriptor()})
+	elif topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None:
 		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto})
 	script = (
 		"import json, sys\n"
@@ -69,7 +73,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"from smk.dashboard.actions_questions import _question_writer\n"
 		"ticket, action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
 		"options = extra[0] if extra else {}\n"
-		"with command_errors(), _question_writer(ticket, auto_export=action == 'export' and options.get('auto') is not None):\n"
+		"with command_errors(), _question_writer(ticket, cache=options.get('fact_cache'), auto_export=action == 'export' and options.get('auto') is not None):\n"
 		"    from smk.base.flat import submod\n"
 		"    from smk.ledger import api as ledger\n"
 		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True)\n"

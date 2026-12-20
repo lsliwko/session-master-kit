@@ -88,6 +88,7 @@ class Provider(object):
 	ALIASES = ()	# other names users write for this provider (helper backends, plugin arguments); providers.canonical_provider()
 	HELPER_PRIORITY = None	# position in the default backend order (None = not a default backend)
 	HELPER_HTTP = False	# the helper's HTTP backend (local model server API) instead of a CLI
+	EMBED_MODEL_SETTING = ""	# dashboard settings key for local search embeddings, if supported
 
 	# ---- hooks ----
 	PROTOCOLS = ()	# hook wire formats this provider owns (the first provider's first one is the default format)

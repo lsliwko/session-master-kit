@@ -149,6 +149,12 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 	ACTIVE_WAITS receives the unmet references and open questions for each task the wait currently blocks.
 	DEPENDENCIES receives the current stored waits, including paused and satisfied waits. ANNOUNCED receives their released task IDs.
 	AUTHOR receives the author-started conversations outside the open queue."""
+	# Task waits also depend on time, running jobs and the installed version.
+	if kind == "q" and isinstance(events, store._AnswerEvents) and all(
+	        arg is None for arg in (waits, active_waits, dependencies, announced, author, threads)):
+		if events.questions is None:
+			events.questions = _replay(kind, events)
+		return events.questions
 	return _replay(kind, events, waits, active_waits, dependencies, announced, author, threads)
 
 

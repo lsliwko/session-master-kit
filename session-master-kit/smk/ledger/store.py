@@ -8,7 +8,7 @@ from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
-from smk.ledger import places, records, revisions
+from smk.ledger import fact_cache, places, records, revisions
 
 
 _LEDGER_WARNED = set()
@@ -26,9 +26,43 @@ def _is_event(ev):
 	return isinstance(ev, dict) and "kind" in ev and "id" in ev and "event" in ev
 
 
+class _AnswerEvents(list):
+	"""Private facts and question blocks for one answer. Slices and proposed edits are plain lists."""
+
+	questions = None
+
+
+class _AnswerRead:
+	"""Keep derived facts only while the same state is current."""
+
+	def __init__(self):
+		"""Create an independent reader for each answer, including nested answers."""
+		self.reader = revisions._Read()
+		self.state = None
+
+	def events(self):
+		"""Project the verified revision once."""
+		state = self.reader.load(places.ledger_path())
+		if state is not self.state:
+			cache = fact_cache.current.get()
+			rows = cache.writer_events(self.reader) if cache else None
+			self.rows = _AnswerEvents(rows if rows is not None else records.active(state))
+			self.state = state
+		return self.rows
+
+	def take_state(self, path):
+		"""Detach the rechecked state before handing it to the writer and progress plugin."""
+		reader, self.reader = self.reader, revisions._Read()
+		self.state = self.rows = None
+		return reader.load(path)
+
+
 def ledger_events(warn=True, *, metrics=None):
 	"""Read the current facts from the single revision store. Invalid history fails closed."""
 	path = places.ledger_path()
+	cache = fact_cache.current.get()
+	if metrics is None and cache is not None:
+		return cache.events(path)
 	info = {} if metrics is not None else None
 	state = revisions.load(path, metrics=info)
 	if metrics is not None:

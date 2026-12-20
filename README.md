@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 13.1.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 13.2.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -38,13 +38,13 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 **2. Add your rules.** Switch to the target project, copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md`, and fill in your constraints. Paste the [agent rules](INSTRUCTIONS.md#project-rules-to-paste) into `AGENTS.md` or `CLAUDE.md`, and add the [session start lines](INSTRUCTIONS.md#session-start) to your start instructions.
 
 <details>
-<summary><b>Other ways to install</b> (global command, manual copy, configuration, search)</summary>
+<summary><b>Other ways to install</b> (global command, manual install, configuration, search)</summary>
 
 <br>
 
 - **Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup . --dry-run` to preview, `smk setup .` to apply, and `smk dashboard` to open the dashboard.
-- **Manual copy.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run`, then omit `--dry-run` to copy the kit into `<project>/session-master-kit/` without editing hooks. Your `plugins/`, `briefs/`, and `session-master-config.json` stay untouched. Merge your host's hook template from the [table below](#supported-agents).
-- **Configuration.** Copy `session-master-config.json` to `session-master-kit/session-master-config.json` (JSON5 with comments on every key).
+- **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. Your `plugins/`, `briefs/`, and `session-master-config.json` stay untouched. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
+- **Configuration.** Copy only the settings you want to override from the [JSON5 template](session-master-config.json) into `<project>/session-master-kit/session-master-config.json`. Some examples differ from the built-in defaults.
 - **Search.** `smk setup --mcp` registers `search_docs` and `search_code`. Hosts without MCP can use the dashboard's [HTTP search](DASHBOARD-API.md#code-and-docs-indexes).
 - **Read-only tour.** `python3 -I examples/tour.py` prints a sample task trace without touching project files.
 
@@ -154,6 +154,7 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - **Inspect** open work with `status-all`, `t-list`, `t-trace N`, and `report`, or in the dashboard alongside context size, hourly tokens, cost, active processes, and file locks.
 - **Review a task** by opening its current details, then expand **History** for the sequence of changes.
 - **Check the ledger** in the **Ledger** panel. Review revision counts, snapshot activity, and lock timings, or open the active JSONL file in a new tab.
+- **Compare search results** in the **SQLite** panel. [Label example queries](DASHBOARD-API.md#docs-benchmark) to see how often keyword, semantic and hybrid search find the expected guidance in the first three results.
 - **Ask and answer** via numbered threads. The master asks with `q-add`, you record questions with `q-ask`, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
 - **Edit and automate** tasks, priorities, answers, model tiers, and quota settings in the UI, or read the same data via `dashboard.py --json` and the [REST API](DASHBOARD-API.md).
 
@@ -229,7 +230,8 @@ Place a Python file in `session-master-kit/plugins/` to add commands, observe ev
 ## Data, privacy, and limits
 
 - **Kit data vs model providers.** Project documents (such as `docs/ledger.jsonl`) and briefs live in the project folder, while runtime state lives under `~/.cache/claude-master/<project>/` by default. The kit sends no telemetry. Your coding host and model providers apply their own data policies when you send prompts through them.
-- **Optional network access.** The dashboard listens on `127.0.0.1` only and refuses foreign `Host` or `Origin` headers, while its web page loads front-end libraries from a public CDN. Optional features that reach external hosts (such as OpenCode's OpenRouter free-request count and `update.sh`) are documented in [Providers and quotas](INSTRUCTIONS.md#providers-and-quotas) and [root-folder scripts](INSTRUCTIONS.md#root-folder-scripts).
+- **Dashboard network access.** The dashboard listens on `127.0.0.1` only and refuses foreign `Host` or `Origin` headers. The page loads libraries from a public CDN. The server checks GitHub’s public `main/VERSION` file and caches successful checks for an hour.
+- **Providers and updates.** [Quota refreshes](INSTRUCTIONS.md#providers-and-quotas) can contact providers through signed-in CLIs or APIs, including OpenRouter. The helper LLM can send prompts or search text to its configured backend, including a remote Ollama host. Questions and hybrid docs search use only local Ollama models over loopback for embeddings. [`update.sh`](INSTRUCTIONS.md#root-folder-scripts) downloads kit updates.
 - **Command audit.** Off by default. When enabled, it records redacted metadata (timestamps, event types, hashed IDs, command shapes, and failure flags) while omitting commands, paths, prompts, and tool output. See [Command audit](INSTRUCTIONS.md#command-audit).
 - **Enforcement and trust.** Written rules rely on model compliance. Hooks guard only protected paths, `master_only_commands`, and brief references, and unusual commands can slip past pattern checks. Plugins run inside `master.py` without sandboxing.
 - **Lifecycle and OS limits.** Archiving a session leaves its process and tab open, and newly merged hooks may require restarting the host session. Process inspection and shell defaults vary across macOS, Linux, and Windows. See [Known limits](INSTRUCTIONS.md#known-limits).

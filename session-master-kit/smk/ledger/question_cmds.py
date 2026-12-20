@@ -289,16 +289,17 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 	CLOSURE "master" (q-done only, with track=False) stores the event key `closure`="master": the explicit marker of a close without an answer."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
-	_, opn, _ = views.q_load()
+	read = store._AnswerRead()
+	_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)
-	waiting = _waiting_tasks()
+	waiting = _waiting_tasks(read)
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	answer = {"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": store.ts_now(),
 	          "answer_type": atype or answer_type(text, host.up("q_default")(e))}
 	author_chat = False
 	blocked = []
 	if places.ledger_mode():
-		evs = store.ledger_events(False)
+		evs = read.events()
 		add = next((x for x in evs if x.get("kind") == "q" and x.get("event") in ("add", "ask") and str(x.get("id")) == str(n)), {})
 		author_chat = add.get("event") == "ask"
 		if author_chat:
@@ -317,18 +318,18 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
 		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
-		append.ledger_append([answer, *ends], dashboard_answer=dashboard)
+		append.ledger_append([answer, *ends], dashboard_answer=dashboard, _read=read)
 	if track and (dashboard or answer.get("answer_id")):
-		_notice_answer(n, text, answer, decision, dashboard)
-	views._write_views(("t", "q") if blocked else ("q",))	# 10.2.0: the tasks this question blocked stop waiting
+		_notice_answer(n, text, answer, decision, dashboard, read)
+	views._write_views(("t", "q") if blocked else ("q",), _read=read)	# 10.2.0: the tasks this question blocked stop waiting
 	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat else " and moved to Answered"))
-	_print_freed(waiting)
+	_print_freed(waiting, read)
 	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.q_path()))
 
 
-def _notice_answer(n, text, answer, decision, dashboard):
+def _notice_answer(n, text, answer, decision, dashboard, read=None):
 	"""Post saved author input without relying on a particular master fence."""
-	project = store.project_ids(store.ledger_events(False)).get(("q", str(n)))
+	project = store.project_ids(read.events() if read else store.ledger_events(False)).get(("q", str(n)))
 	notice = (f"Picture review for Q{n}: {decision['action']}. See master.py q-show {n}." if decision
 	          else f"Answer for Q{n}: " + " ".join(text.split())[:200] + f". See master.py q-show {n}.")
 	try:
@@ -372,13 +373,13 @@ def q_review(n, action, option=None, note="", revision=None, *, dashboard=False)
 	q_answer(n, text, revision=threads[n]["revision"] if revision is None else revision, decision=decision, dashboard=dashboard)
 
 
-def _waiting_tasks():
+def _waiting_tasks(read=None):
 	"""Return the numbers of the open tasks that are BLOCKED by t-block now."""
-	return {entries.t_num(e) for e in views.t_load()[1] if replay.wait_reason(e)}
+	return {entries.t_num(e) for e in views.t_load(_read=read)[1] if replay.wait_reason(e)}
 
 
-def _print_freed(before):
+def _print_freed(before, read=None):
 	"""Print which of the tasks BEFORE (numbers that were BLOCKED by t-block) are free now."""
-	free = sorted(entries.t_num(e) for e in views.t_load()[1] if entries.t_num(e) in before and not replay.is_held(e)) if before else []
+	free = sorted(entries.t_num(e) for e in views.t_load(_read=read)[1] if entries.t_num(e) in before and not replay.is_held(e)) if before else []
 	if free:
 		print("no longer blocked: " + ", ".join(f"T{n}" for n in free))

@@ -98,6 +98,7 @@
 }
 /* T273: dialogs, messages */
 .smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }
+.smk-toasts > .alert { pointer-events: auto; }
 /* Loading sign of a panel without data; phone layout: one-line header with a menu, panels as tall as their content, table rows stacked. */
 .panel-waiting .panel-body::before { content: 'Loading…'; display: block; padding: .5rem; color: var(--tblr-secondary); }
 .menu-toggle { display: none; }

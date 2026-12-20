@@ -42,6 +42,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		effective = saved_provs
 
 	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:provider_limits._MAX_INSTRUCTIONS_LEN]
+	embed_model = raw.get("ollama_embed_model")
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = shared.P.model_tiers(shared.M.CONFIG, raw)
@@ -114,6 +115,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"configured_models": [] if is_local else list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip())),
 			"installed_models": installed_models,
 			"is_local": is_local,
+			"embed_model_setting": prov.EMBED_MODEL_SETTING,
 			"detected": provider_limits._detect_provider_available(pid),
 			"selected_model": prov.selected_model(),
 			"model_list_note": prov.MODEL_LIST_NOTES.get(model_discovery, ""),
@@ -155,6 +157,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"master_provider": mp,
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
+		"ollama_embed_model": embed_model.strip() if isinstance(embed_model, str) else "",
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
 		"default_model_tiers": shared.P.model_tiers(shared.M.CONFIG),
@@ -188,6 +191,7 @@ def _save_general_settings_locked(
 	delegation_instructions=None,
 	apply_default_rules=None,
 	model_tiers=None,
+	ollama_embed_model=None,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = shared.M.read_lock() or {}
@@ -234,6 +238,11 @@ def _save_general_settings_locked(
 	elif "follow_master_only" not in doc:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
+
+	if ollama_embed_model is not None:
+		if not isinstance(ollama_embed_model, str) or not re.fullmatch(r"[\w./:@+_-]{0,120}", ollama_embed_model.strip()):
+			return False, {"error": "Enter an Ollama model ID or leave it blank"}
+		doc["ollama_embed_model"] = ollama_embed_model.strip()
 
 	# Merge only the submitted tiers so other providers and partial overrides survive.
 	if model_tiers is not None:

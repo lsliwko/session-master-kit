@@ -250,9 +250,9 @@ def hint(data):
     if not sid:
         return ""
     rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
-    db = os.environ.get("CODE_SEARCH_DB") or M.CONFIG.get("code_search", {}).get("db")
-    files = {"doc": os.path.join(rag, "docs.sqlite"),
-             "code": os.path.join(M.PROJECT, db) if db else os.path.join(rag, "code.sqlite")}
+    from smk.search import paths
+    projects = getattr(M, "PROJECTS", None)
+    files = paths.indexes(M.PROJECT, M.CONFIG, rag, projects, projects.current() if projects else "home")
     folder = os.path.join(M.STATE, "index-hints")
     search_dir = (M.CONFIG.get("reread_guard") or {}).get("search_dir") or M.KIT_REL
     hints = []

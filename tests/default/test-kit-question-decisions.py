@@ -318,6 +318,15 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertNotIn("BLOCKED", F.cli("t-show", 1, check=True)[1])
 		self.assertNotEqual(F.cli("q-add", "--title", "No choices", "--approval", "Review?")[0], 0)
 
+	def test_topic_export_literal_underline(self):
+		"""Setext heading underlines in prompts and decisions remain literal text."""
+		n = self.add("Choice", "Pick one\n===", "--topic", "Choices")
+		F.cli("q-answer", n, "First\n===", check=True)
+		F.cli("q-export", n, check=True)
+		saved = self.text(Path(F.PROJ) / f"decisions-Q{n}.md")
+		self.assertIn("> Pick one\n> " + r"\=\=\=", saved)
+		self.assertIn("> First\n> " + r"\=\=\=", saved)
+
 	def test_topic_export(self):
 		"""Exports combine both conversation directions and archived decisions within one project."""
 		topic = "Plan [spring]"

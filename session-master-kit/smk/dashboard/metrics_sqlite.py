@@ -2,9 +2,12 @@
 import os
 import sqlite3
 import time
+from collections import deque
 
 from smk.base import timefmt
+from smk.base.platform_compat import RAG_READ_WINDOW
 from smk.dashboard import shared
+from smk.search import paths
 
 
 def _registry():
@@ -44,7 +47,9 @@ def _read_sqlite_metrics(project_id=None):
 			continue
 		if project_id and row.get("project_id", "home") != project_id:
 			continue
-		db_key = _registry().PC.posix_path(str(row.get("db") or "")).lstrip("./")
+		db_key = _registry().PC.posix_path(str(row.get("db") or ""))
+		if db_key.startswith("./"):
+			db_key = db_key[2:]  # preserve dot-prefixed folders such as .cache/
 		if getattr(shared.M, "PROJECTS", None) and db_key in ("code.sqlite", "docs.sqlite"):
 			# External index directories record the basename only.
 			key = row.get("project_id", "home")
@@ -72,21 +77,21 @@ def _read_sqlite_metrics(project_id=None):
 		# Result counts measure search yield, not SQLite's internal pager-cache hit rate.
 		try:
 			result_count = max(0, int(row["result_count"]))
-		except (KeyError, TypeError, ValueError):
+		except (KeyError, TypeError, ValueError, OverflowError):
 			result_count = None
 		tool = rec["tool"]
 		index = row.get("index")
 		if ok and tool in ("doc-search", "code-search") and (result_count is not None or isinstance(index, dict)):
-			stats = rag_reads.setdefault(tool + {"mcp": " via MCP", "http": " via REST API"}.get(row.get("via"), ""), {
-				"read_count": 0, "matched_reads": 0, "empty_reads": 0, "result_rows": 0, "ms": [],
-				"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
-			})
+			name = tool + {"mcp": " via MCP", "http": " via REST API"}.get(row.get("via"), "")
+			if name not in rag_reads:
+				rag_reads[name] = {
+					"reads": deque(maxlen=RAG_READ_WINDOW),
+					"checks": 0, "reused": 0, "changed": 0, "removed": 0, "last_check": "", "last_refresh": "",
+				}
+			stats = rag_reads[name]
 			if result_count is not None:
 				rec["result_count"] = result_count
-				stats["read_count"] += 1
-				stats["matched_reads" if result_count else "empty_reads"] += 1
-				stats["result_rows"] += result_count
-				stats["ms"].append(ms)
+				stats["reads"].append((ms, result_count))
 			fields = ("reused", "changed", "removed")
 			if isinstance(index, dict) and all(type(index.get(k)) is int and index[k] >= 0 for k in fields):
 				stats["checks"] += 1
@@ -103,11 +108,36 @@ def _read_sqlite_metrics(project_id=None):
 			total_errors += 1
 		bucket["recent"].append(rec)
 		all_ms.append(ms)
+	for stats in rag_reads.values():
+		reads = stats.pop("reads")
+		stats["read_count"] = len(reads)
+		stats["matched_reads"] = sum(count > 0 for _, count in reads)
+		stats["empty_reads"] = len(reads) - stats["matched_reads"]
+		stats["result_rows"] = sum(count for _, count in reads)
+		stats["ms"] = [ms for ms, _ in reads]
 	return by_db, all_ms, total_errors, rag_reads, metric_rows
 
 
 _DISCOVER_CACHE = {}	# (state folder, search index folder) -> (found at, [(name, path)])
 _DISCOVER_TTL_S = 30.0	# the folder walk is the cost of a snapshot; a new database shows up within this time (sizes and rows stay live)
+
+
+def _configured_sqlite_files():
+	"""Map exact index and cache paths to panel names and owners, including files outside state."""
+	m = shared.M
+	projects = getattr(m, "PROJECTS", None)
+	rag = _registry().env_rag_dir() or os.path.join(m.STATE, "rag")
+	files = {}
+	for key in projects.rows if projects else ("home",):
+		folder = projects.index(key) if projects else rag
+		for kind, path in paths.indexes(m.PROJECT, m.CONFIG, rag, projects, key).items():
+			name = paths.metric_name(path, m.STATE, kind, folder)
+			if projects and "/" not in name:
+				name = ("rag/" if key == "home" else "rag/projects/%s/" % key) + name
+			files[os.path.normcase(os.path.realpath(path))] = (name, path, key)
+	cache = paths.embedding(m.PROJECT, m.CONFIG, m.STATE)
+	files[os.path.normcase(os.path.realpath(cache))] = (paths.metric_name(cache, m.STATE, "helper"), cache, None)
+	return files
 
 
 def _discover_sqlite_dbs():
@@ -118,10 +148,12 @@ def _discover_sqlite_dbs():
 		stamp = None
 	key = (shared.M.STATE, _registry().env_rag_dir(), stamp)
 	hit = _DISCOVER_CACHE.get(key)
-	if hit and time.time() - hit[0] < _DISCOVER_TTL_S:
-		return list(hit[1])
-	found = _walk_sqlite_dbs()
-	_DISCOVER_CACHE[key] = (time.time(), list(found))
+	if not hit or time.time() - hit[0] >= _DISCOVER_TTL_S:
+		hit = _DISCOVER_CACHE[key] = (time.time(), _walk_sqlite_dbs())
+	# Never walk a configured file's parent. It can hold unrelated databases.
+	files = _configured_sqlite_files()
+	found = [(name, path) for name, path in hit[1] if os.path.normcase(os.path.realpath(path)) not in files]
+	found.extend((name, path) for name, path, _ in files.values() if os.path.isfile(path))
 	return found
 
 
@@ -370,11 +402,13 @@ def _collect_sqlite_stats(project_id=None):
 		}
 	dbs = []
 	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
+	configured = _configured_sqlite_files()
 	for rel, full in _discover_sqlite_dbs():
 		if getattr(shared.M, "PROJECTS", None):
 			# Only project indexes are private. The coordination databases serve every registered folder.
-			owner = None
-			if os.path.basename(full) in ("code.sqlite", "docs.sqlite"):
+			entry = configured.get(os.path.normcase(os.path.realpath(full)))
+			owner = entry[2] if entry else None
+			if not entry and os.path.basename(full) in ("code.sqlite", "docs.sqlite"):
 				folder = os.path.normcase(os.path.realpath(os.path.dirname(full)))
 				owner = next((k for k in shared.M.PROJECTS.rows if folder == shared.M.PROJECTS.index(k)), None)
 				if owner is None and rel.startswith("rag/projects/"):
@@ -384,7 +418,9 @@ def _collect_sqlite_stats(project_id=None):
 		d = _inspect_sqlite_db(rel, full)
 		if "size_bytes" not in d:	# the file vanished between discovery and inspection
 			continue
-		m = metrics_by_db.get(rel) or metrics_by_db.get(os.path.basename(full))
+		m = metrics_by_db.get(rel)
+		if not m and not getattr(shared.M, "PROJECTS", None) and not rel.startswith(("rag/code/", "rag/doc/", "helper/")):
+			m = metrics_by_db.get(os.path.basename(full))
 		if m and m["ms"]:
 			ms_list = m["ms"]
 			shown_ms.extend(ms_list)

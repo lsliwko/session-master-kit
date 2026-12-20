@@ -30,6 +30,7 @@ def schema(kind):
               "limit": {"type": "integer", "minimum": 1, "maximum": INDEX["MAX_LIMIT"]}}
     fields["adapter"] = {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$", "description": "Required for local only."}
     if kind == "docs":
+        fields["hybrid"] = {"type": "boolean", "description": "For q only, combine BM25 and local semantic matches when available."}
         fields["since"] = {"type": "string", "format": "date", "description": "Inclusive lower date bound for decision."}
         fields["file"] = {**string, "description": "Project-relative path with forward slashes, required for section only."}
     else:

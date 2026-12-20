@@ -1,0 +1,163 @@
+"""Warm the optional local embedding cache without adding work to a question writer."""
+from contextlib import contextmanager
+from itertools import chain, islice
+import json
+import os
+from threading import Event, Lock, Thread
+import time
+
+from smk.dashboard import doc_benchmark, question_search, shared
+
+
+_POLL = 5
+_SWEEP = 15 * 60
+_BATCH = 16
+_lock = Lock()
+_progress = None
+_benchmark = None
+
+
+def docs_benchmark():
+	"""Return cached aggregate scores without reading the index or querying a model."""
+	worker = _benchmark
+	return worker.result if worker else None
+
+
+def docs_progress():
+	"""Copy the live file counts without making the panel wait for scanning or inference."""
+	with _lock:
+		return dict(_progress) if _progress else None
+
+
+def _report(stop, processed=None, total=None):
+	"""Reject late updates from a stopped worker after a server restart."""
+	global _progress
+	with _lock:
+		if stop is None or not stop.is_set():
+			_progress = None if processed is None else dict(processed=processed, total=total)
+
+
+def _changes(previous):
+	"""Read only appended revisions from either CLI or dashboard. Treat a new segment as a fresh tail."""
+	path = shared.ledger.ledger_path()
+	try:
+		with open(path, "rb") as f:
+			stat = os.fstat(f.fileno())
+			current = (stat.st_size, stat.st_mtime_ns)
+			if previous is None or current == previous:
+				return current, set()
+			if stat.st_size > previous[0]:
+				f.seek(previous[0])
+			tail = f.read(stat.st_size - f.tell())
+	except FileNotFoundError:
+		return (0, 0), set()
+	# Only consume complete lines. Retry an unfinished final revision on the next poll.
+	end = tail.rfind(b"\n") + 1
+	current = (stat.st_size - len(tail) + end, stat.st_mtime_ns)
+	ids = set()
+	for line in tail[:end].splitlines():
+		if not line:
+			continue
+		for ref in json.loads(line)["put"]:
+			if ref.startswith("archive/"):
+				ref = ref[8:]
+			if ref.startswith("Q") and ref[1:].isdecimal():
+				ids.add(int(ref[1:]))
+	return current, ids
+
+
+def _documents(sources, stop):
+	"""Show discovery first. Leave the final file in progress until its last batch finishes."""
+	_report(stop, 0)
+
+	def progress(processed, total):
+		"""Count files whose chunks have all been yielded."""
+		if processed < total:
+			_report(stop, processed, total)
+
+	yield from sources.doc_texts(progress=progress)
+
+
+class _Queue:
+	"""Serve changed question IDs before the next batch of the regular scan."""
+
+	def __init__(self, key, stop):
+		"""Start with a catch-up scan after startup or a settings change."""
+		self.key = key
+		self.stop = stop
+		self.cursor = None
+		self.poll = self.sweep = 0
+		self.pending = set()
+		self.priority = iter(())
+		self.bulk = iter(())
+
+	def step(self, now):
+		"""Process at most one batch and return the interruptible delay until the next tick."""
+		from smk.dashboard import embedding_sources as sources
+		if now >= self.poll:
+			cursor, changes = _changes(self.cursor)
+			if self.cursor and cursor != self.cursor and cursor[0] <= self.cursor[0]:
+				# A seal can move revisions between polls into history. Catch up from the snapshot.
+				self.sweep = 0
+				self.bulk = iter(())
+				_report(self.stop)
+			self.cursor = cursor
+			self.pending.update(changes)
+			self.poll = now + _POLL
+		batch = list(islice(self.priority, _BATCH))
+		if not batch and self.pending:
+			self.priority = iter(sources.question_texts(self.pending))
+			self.pending = set()
+			batch = list(islice(self.priority, _BATCH))
+		if not batch:
+			batch = list(islice(self.bulk, _BATCH))
+			if not batch and now >= self.sweep:
+				_report(self.stop)
+				self.bulk = chain(sources.question_texts(), _documents(sources, self.stop))
+				self.sweep = now + _SWEEP
+				batch = list(islice(self.bulk, _BATCH))
+		if not batch or self.stop.is_set():
+			_report(self.stop)
+			return _POLL
+		sources.warm_batch(self.key, batch)
+		return 0.25
+
+
+def _run(stop):
+	"""Cancel pending passages when disabled and retry unavailable local providers after a pause."""
+	global _benchmark
+	_benchmark = benchmark = doc_benchmark.Worker()
+	queue = None
+	while not stop.is_set():
+		key = None
+		try:
+			key = question_search.configured()
+			if queue is None or key != queue.key:
+				_report(stop)
+				queue = _Queue(key, stop) if key else None
+			delay = queue.step(time.monotonic()) if queue else _POLL
+		except Exception:
+			# Cache entries survive a failed batch. Revisit the current records on the next pass.
+			_report(stop)
+			queue = None
+			delay = 60
+		if not stop.is_set() and benchmark.step(key, ready=delay == _POLL, interval=_SWEEP, backoff=delay > _POLL):
+			delay = 0.25
+		stop.wait(delay)
+	benchmark.close()
+
+
+@contextmanager
+def running():
+	"""Keep the worker within a single server lifetime, including automatic restarts."""
+	global _benchmark
+	stop = Event()
+	worker = Thread(target=_run, args=(stop,), name="dashboard-embeddings", daemon=True)
+	worker.start()
+	try:
+		yield
+	finally:
+		stop.set()
+		_benchmark = None
+		_report(None)
+		worker.join(timeout=3)

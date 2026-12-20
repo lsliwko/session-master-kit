@@ -3,10 +3,12 @@ import html
 import os
 import re
 import time
+from urllib.parse import parse_qs, unquote
 
 from smk.base import timefmt
 from smk.dashboard import api_core
 from smk.dashboard import questions
+from smk.dashboard import question_search
 from smk.dashboard import render
 from smk.dashboard import shared
 
@@ -397,10 +399,27 @@ def _panel_savings(snap, _args):
 	return {"savings": savings, "note": note}
 
 
+def _sqlite_in_memory(db):
+	"""Use the reported storage flag or SQLite connection target. Journal mode can describe a disk file."""
+	if "in_memory" in db:
+		return db["in_memory"] is True
+	path = db.get("path")
+	if not isinstance(path, str) or not path.startswith("file:"):
+		return path == ":memory:"
+	target, _, query = path[5:].partition("#")[0].partition("?")
+	return unquote(target) == ":memory:" or parse_qs(query).get("mode") == ["memory"]
+
+
 def _panel_sqlite(snap, _args):
 	"""SQLite summary; per-database tables, indexes and recent queries are served by GET /sqlite/databases/{name}."""
+	from smk.dashboard import embedding_queue
 	sq = dict(snap.get("sqlite") or {})
+	sq["question_search"] = question_search.status(snap.get("general_settings") or {})
+	sq["docs_scan"] = embedding_queue.docs_progress()
+	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
 	sq["dbs"] = [{k: v for k, v in db.items() if k not in ("tables", "indexes", "recent_queries")} for db in sq.get("dbs") or []]
+	for db in sq["dbs"]:
+		db["in_memory"] = _sqlite_in_memory(db)
 	return sq
 
 

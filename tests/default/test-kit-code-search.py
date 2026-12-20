@@ -782,15 +782,15 @@ class Metrics(Base):
         self.assertEqual((row["op"], row["ok"]), ("outline", False))
 
     def test_metrics_rotation(self):
-        """A metrics file above 256 KiB is cut to its last 1000 rows."""
+        """The latest 1,024 reads survive rotation and an index-only event."""
         os.makedirs(self.state, exist_ok=True)
         p = os.path.join(self.state, "sqlite-metrics.jsonl")
         with open(p, "w") as f:
             for i in range(4000):
-                f.write(json.dumps({"ts": i, "db": "rag/code.sqlite", "tool": "code-search", "op": "q", "ms": 1, "ok": True, "pad": "p" * 40}) + "\n")
+                f.write(json.dumps({"ts": i, "db": "rag/code.sqlite", "tool": "code-search", "op": "q", "ms": 1, "ok": True, "result_count": 0}) + "\n")
         self.index()
         rows = self.metrics()
-        self.assertLessEqual(len(rows), 1001)
+        self.assertEqual([r["ts"] for r in rows[:-1]], list(range(4000 - 1024, 4000)))
         self.assertEqual(rows[-1]["op"], "index")
 
     def test_unwritable_state_does_not_break_search(self):

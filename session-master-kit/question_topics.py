@@ -19,7 +19,7 @@ def topic_arg(value):
 
 def _literal(text):
 	"""Escape Markdown punctuation that could turn a topic or message into active markup."""
-	return re.sub(r"([\\`*_{}\[\]<>()#+.!|&~>-])", r"\\\1", text)
+	return re.sub(r"([\\`*_{}\[\]<>()#+.!|&~>=-])", r"\\\1", text)
 
 
 def _decisions(threads, topic, project):

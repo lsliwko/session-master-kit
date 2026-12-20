@@ -714,7 +714,7 @@ def _install_checked(target, dest, prune, self_test, marker):
 	from smk.project import folders
 	with ExitStack() as stack:
 		try:
-			upgrade = _project_upgrade(target, dest)
+			project = upgrade = _project_upgrade(target, dest)
 			state = str(upgrade.state)
 			marker.seek(0)
 			recover = marker.read().strip() and (upgrade.recovery / "ready").exists()
@@ -734,7 +734,10 @@ def _install_checked(target, dest, prune, self_test, marker):
 		except (Exception, KeyboardInterrupt) as ex:
 			print(f"install: cannot prepare ledger upgrade: {ex}", file=sys.stderr)
 			return 1
-		return _install_files(target, dest, prune, self_test, marker, upgrade)
+		code = _install_files(target, dest, prune, self_test, marker, upgrade)
+		if code == 0:
+			project.cleanup_progress()
+		return code
 
 
 def _install_files(target, dest, prune, self_test, marker, upgrade):
@@ -1032,6 +1035,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 					print(f"Ledger: would convert legacy data to version 2 in {upgrade.path}")
 				else:
 					print(f"Ledger: would import available legacy records into {upgrade.path} (version 2)")
+			if upgrade.db_path.is_file():
+				print(f"Ledger: would check {upgrade.db_path} and remove it only after verifying the complete import")
 		except (KitError, OSError) as ex:
 			print(f"WARNING: cannot preview ledger conversion ({ex})", file=sys.stderr)
 	_ignore_local_files(upgrade.root, dry, upgrade)

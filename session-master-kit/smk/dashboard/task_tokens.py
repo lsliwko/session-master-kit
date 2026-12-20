@@ -152,9 +152,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 		evs = []
 	if not evs and events is None:
 		try:
-			lrel = (shared.M.CONFIG.get("tooling") or {}).get("ledger_file") or "docs/ledger.jsonl"
-			lpath = lrel if os.path.isabs(lrel) else os.path.join(shared.M.PROJECT, lrel)
-			evs = shared.reporting.jsonl(lpath)
+			evs = shared.reporting.jsonl(shared.ledger.ledger_path())
 		except Exception:
 			evs = []
 

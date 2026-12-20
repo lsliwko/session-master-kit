@@ -229,6 +229,27 @@ class Routes(unittest.TestCase):
 		self.call("GET", "/sqlite/databases/missing", expected=404)
 		self.call("GET", "/tasks")
 
+	def test_ollama_question_embedding_setting(self):
+		"""Selecting or clearing a model preserves provider choices and overrides the project default."""
+		key = "ollama_embed_model"
+		rows = self.call("GET", "/panels/providers")["providers"]
+		self.assertEqual([(pc["id"], pc["embed_model_setting"]) for pc in rows if pc.get("embed_model_setting")], [("ollama", key)])
+		path = Path(F.STATE) / "general-settings.json"
+		settings = self.call("PATCH", "/settings", {"follow_master_only": True})
+		self.assertEqual(settings[key], "")
+		self.assertNotIn("ollama", settings["enabled_providers"])
+		with patch.dict(self.client.api.D.M.CONFIG, general_settings={key: "from-project"}):
+			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "from-project")
+			saved = self.call("PATCH", "/settings", {key: "  all-minilm:latest  "})
+			self.assertEqual(saved["enabled_providers"], settings["enabled_providers"])
+			self.assertEqual(saved[key], "all-minilm:latest")
+			for bad in (False, 1, [], "not a model", "x" * 121):
+				self.call("PATCH", "/settings", {key: bad}, 422)
+			self.call("PATCH", "/settings", {"delegation_instructions": "New"})
+			self.assertEqual(json.loads(path.read_text(encoding="utf-8"))[key], saved[key])
+			self.assertEqual(self.call("PATCH", "/settings", {key: ""})[key], "")
+			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "")
+
 	def test_limits(self):
 		"""Validate the whole plan before writing. No provider or native settings are changed."""
 		ct = self.client.api.D.CT

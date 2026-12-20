@@ -112,15 +112,16 @@ class SearchWays(unittest.TestCase):
 		self.assertTrue(self.rows("doc-search", "http"))
 
 	def test_trim_keeps_rare_rows(self):
-		"""A metrics file over the limit with 5000 command-line rows keeps its 3 MCP and 3 REST rows of each tool."""
+		"""Trimming a busy CLI stream retains five calls per tool on each other route and a separate project."""
 		self.state.mkdir(parents=True, exist_ok=True)
 		now, lines = time.time(), []
 		for i in range(5000):
-			lines.append({"ts": now, "db": "rag/code.sqlite", "tool": "code-search", "op": "def", "ms": 1, "ok": True, "n": i})
+			lines.append({"ts": now, "db": "rag/code.sqlite", "tool": "code-search", "op": "def", "ms": 1, "ok": True, "result_count": 1, "n": i})
 			if i % 1000 == 0:
 				for tool in ("code-search", "doc-search"):
 					for via in ("mcp", "http"):
 						lines.append({"ts": now, "db": "rag/x.sqlite", "tool": tool, "op": "q", "ms": 1, "ok": True, "via": via, "n": i})
+		lines.extend([dict(lines[-1], ok=False), dict(lines[-1], project_id="other")])
 		self.metrics.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
 		self.assertGreater(self.metrics.stat().st_size, 262144)
 		subprocess.run([sys.executable, "-I", str(self.kit / "code-search.py"), "def", "Sample"], cwd=self.proj, env=self.env,
@@ -129,8 +130,10 @@ class SearchWays(unittest.TestCase):
 			for via in ("mcp", "http"):
 				self.assertEqual(len(self.rows(tool, via)), 5 if via else 0, (tool, via))
 		cli = [r for r in self.rows("code-search", None)]
-		self.assertLessEqual(len(cli), 1001)
-		self.assertGreater(len(cli), 900)
+		self.assertEqual(len(cli), 1024 + 2)
+		self.assertEqual(cli[0]["n"], 5000 - 1023)
+		self.assertFalse(cli[-3]["ok"])
+		self.assertEqual(cli[-2]["project_id"], "other")
 
 	def test_dashboard_shows_four_rows(self):
 		"""The dashboard's SQLite data lists the four rows after one search each."""

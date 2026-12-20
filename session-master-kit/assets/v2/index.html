@@ -241,6 +241,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           </div></template>
           <div class="small text-secondary" x-show="inUse(pc) || pc.quota_view.show_details" :title="resetTitle(pc)" x-text="quotaDetails(pc).join(' · ')"></div>
           <div class="small" x-show="inUse(pc)"><span class="text-secondary">Models: </span><template x-for="m in pc.models" :key="m"><span class="badge bg-secondary-lt me-1" title="Model of this provider" x-text="m"></span></template><span class="text-secondary" x-text="pc.models_note"></span></div>
+          <template x-if="pc.embed_model_setting">
+            <form class="mt-2" x-data="{ draft: null }" :data-dirty="draft === null ? null : '1'"
+                  @submit.prevent="if (draft !== null && !busy) settings({ [pc.embed_model_setting]: draft.trim() }).then(saved => {
+                    if (saved) { s()[pc.embed_model_setting] = saved[pc.embed_model_setting]; draft = null }
+                  })">
+              <label class="form-label" :for="pc.id + '-embed-model'">Questions and docs embedding model</label>
+              <div class="input-group input-group-sm">
+                <input :id="pc.id + '-embed-model'" class="form-control" maxlength="120" placeholder="all-minilm" :aria-describedby="pc.id + '-embed-help'"
+                       :disabled="busy" :value="draft ?? s()[pc.embed_model_setting] ?? ''" @input="draft = $event.target.value">
+                <button class="btn btn-primary" type="submit" :disabled="busy || draft === null">Save</button>
+              </div>
+              <small :id="pc.id + '-embed-help'" class="text-secondary">Enable <span x-text="pc.label"></span> and enter a local embedding model. Leave blank for keyword search.</small>
+            </form>
+          </template>
           <div class="small text-secondary" x-show="inUse(pc) && (pc.quality_summary||{}).count" x-text="'Quality: avg ' + (pc.quality_summary||{}).avg_quality + ' over ' + (pc.quality_summary||{}).count + ' tasks'"></div>
         </div></template>
       </div>
@@ -365,7 +379,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <template x-if="d('tasks')?.verification"><div class="execution-check" x-data="{ check: () => d('tasks').verification }">
     <time :class="!check().last_verified && 'text-warning'" x-text="check().last_verified ? 'Last verified ' + new Date(check().last_verified * 1000).toLocaleString() : 'Not verified: no execution report'"></time>
     <strong x-show="check().last_verified && (check().stale || now / 1000 - check().last_verified > 120)">Stale</strong>
-    <details x-show="check().drift.length"><summary><strong x-text="'Drift · ' + check().drift.length"></strong></summary>
+    <details x-show="check().drift.length"><summary title="The task loop automatically rechecks these differences and fixes those it can verify."><strong x-text="'Drift · ' + check().drift.length"></strong></summary>
       <template x-for="(item, i) in check().drift" :key="i"><div x-text="[item.task ? 'T' + item.task : '', item.agent, item.reason].filter(Boolean).join(' · ')"></div></template>
     </details>
   </div></template>
@@ -698,16 +712,45 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'sqlite' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
+      <template x-if="q().question_search"><div class="small text-break mb-1" data-question-search>
+        <strong>Questions search</strong>
+        <span x-text="q().question_search.mode === 'hybrid' ? 'Keyword + semantic · ' + q().question_search.model : 'Keyword'"></span>
+        <span class="text-secondary" x-text="q().question_search.note"></span>
+      </div></template>
+      <template x-if="q().docs_scan"><div class="small mb-2" x-data="{ scan: () => q().docs_scan }">
+        <strong>Docs scan</strong>
+        <span x-text="scan().total == null ? 'Gathering files…' : scan().processed + ' of ' + scan().total + ' files'"></span>
+        <div role="progressbar" aria-label="Docs scan" aria-valuemin="0" :aria-valuemax="scan().total || null"
+             :aria-valuenow="scan().total ? scan().processed : null" class="progress mt-1">
+          <div class="progress-bar" :class="{ 'progress-bar-indeterminate': scan().total == null }"
+               :style="{ width: (scan().total ? 100 * scan().processed / scan().total : 0) + '%' }"></div>
+        </div>
+      </div></template>
       <div class="small text-secondary" x-text="'SQLite ' + (q().sqlite_version || '') + ' · ' + (q().db_count || 0) + ' databases · ' + fmtBytes(q().total_bytes) + ' (WAL ' + fmtBytes(q().total_wal_bytes) + ') · ' + fmtK(q().total_rows) + ' rows · wasted ' + (q().wasted_pct || 0) + '% · queries ' + (q().total_queries || 0) + ' (errors ' + (q().total_errors || 0) + ') · avg ' + fmtMs(q().avg_query_ms || 0) + ' · p95 ' + fmtMs(q().p95_query_ms || 0)"></div>
       <table class="table table-sm table-hover mt-2"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
         <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
-          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
+          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a>
+            <span class="badge bg-blue-lt" title="SQLite stores this database in RAM." x-show="db.in_memory === true">Memory</span></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
           <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="dbReasons(db).join('\n') || hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
       <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="db.name + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
       <div class="small text-secondary mb-2" x-show="!(q().dbs || []).length">No databases.</div>
       <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
         <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
           <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
+      <template x-if="q().docs_benchmark"><div class="small mt-2 text-break" x-data="{ bench: () => q().docs_benchmark }" data-docs-benchmark>
+        <strong>Docs benchmark · Top 3 accuracy</strong>
+        <template x-if="bench().total"><div>
+          <div class="text-secondary">Queries with expected guidance in the first three results</div>
+          <div class="d-flex flex-wrap gap-3 my-1">
+            <template x-for="mode in ['keyword', 'semantic', 'hybrid']" :key="mode">
+              <div><span x-text="mode === 'keyword' ? 'Keyword (BM25)' : cap(mode)"></span>
+                <strong x-text="bench()[mode] ? fmtPct(bench()[mode].pct) + ' (' + bench()[mode].hits + '/' + bench().total + ')' : '—'"></strong></div>
+            </template>
+          </div>
+          <span class="text-secondary" x-text="new Date(bench().measured_at).toLocaleString() + (bench().model ? ' · ' + bench().model : '')"></span>
+        </div></template>
+        <span class="text-secondary" x-text="bench().note"></span>
+      </div></template>
     </div></template>
   </div></div>
 </div>

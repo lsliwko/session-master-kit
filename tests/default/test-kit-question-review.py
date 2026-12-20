@@ -195,5 +195,17 @@ os.remove(STATE_FILE) if os.path.exists(STATE_FILE) else None
 n = count_posts()
 ok(step(at + 600 * 24 * H) == "None" and count_posts() == n, "very large min_age_hours: nothing old enough")
 
+# The renamed home project and a registered project can share a display label.
+os.mkdir(os.path.join(T, "other"))
+projects = {"other": {"folder": "../other"}}
+config(project_name="First", projects=projects)
+run("q-add", "--title", "Before rename", "--topic", "Plan", "Keep the plan?")
+config(project_name="other", projects=projects)
+run("q-add", "--title", "After rename", "--topic", "Plan", "Change the plan?")
+rc, out = run("q-add", "--title", "Other project", "--topic", "Plan", "--project", "other", "Which plan?")
+ok(rc == 0 and "added Q19" in out, "created a separate project question with the same label", out)
+rc, out = run(py="rows, _ = m._submod('question_review').candidates(%r)\nprint([(r['n'], r['hints']) for r in rows if r['n'] in (17, 18)])" % at)
+ok(rc == 0 and "Q18" in out and "Q19" not in out, "topic hints follow project IDs across label changes", out)
+
 print("fails=%d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)
