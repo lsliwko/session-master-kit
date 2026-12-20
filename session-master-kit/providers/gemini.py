@@ -282,7 +282,7 @@ class GeminiProvider(Provider):
 				except subprocess.TimeoutExpired as exc:
 					raw, errors = exc.output or b"", exc.stderr or b""
 					stats["status"] = "TIMEOUT"
-					print("agy: time limit reached, stopped process group", file=sys.stderr)
+					print("agy: time limit reached, worker exited", file=sys.stderr)
 				stamp = os.urandom(6).hex()
 				for suffix, data in ((".err", errors), (".json", raw)):
 					path = log.with_suffix(suffix)

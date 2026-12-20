@@ -208,6 +208,36 @@ class Progress(unittest.TestCase):
 		with patch.object(shared, "TP", None):
 			self.assertEqual(task_tokens._load_task_progress_db(), ({}, {}))
 
+	def test_live_task_preferences(self):
+		"""Both panels share one preference read and match standalone collectors with or without progress."""
+		from smk.ledger import records, revisions
+		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])
+		self.assertIsNotNone(tp)
+		events = [dict(kind="t", id=1, event="add", title="Open", importance="high", pref_model="custom"),
+		          dict(kind="t", id=2, event="add", title="Closed", pref_provider="codex"),
+		          dict(kind="t", id=2, event="done", text="Finished"),
+		          dict(kind="t", id=3, event="add", title="Default")]
+		revisions.publish(self.path, records.command(revisions.State(), events))
+		def preferences(rows):
+			"""Compare just the task fields shared by live and standalone panels."""
+			return [(r["id"], r["importance"], r["override_provider"], r["override_model"]) for r in rows]
+		for plugin in (None, tp):
+			with self.subTest(progress=plugin is not None), patch.object(shared, "TP", plugin), \
+			     patch.object(snapshot_live, "_task_loop_status", return_value=None):
+				with patch.object(shared.ledger.progress, "tasks", wraps=shared.ledger.progress.tasks) as read:
+					live = snapshot_live._collect_live()
+					read.assert_called_once_with()
+				rows = preferences(live["tasks_detail"] + live["recent_done_tasks"])
+				self.assertEqual(rows, [(1, "high", "", "custom"), (3, "medium", "", ""), (2, "medium", "codex", "")])
+				self.assertEqual(rows, preferences(dashboard._collect_tasks_detail()[1] + dashboard._collect_recent_done_tasks()))
+
+	def test_empty_task_preferences(self):
+		"""An empty map is a valid snapshot and must not trigger a fallback read."""
+		with patch.object(shared, "TP", None), patch.object(snapshot_live, "_task_loop_status", return_value=None), \
+		     patch.object(shared.ledger.progress, "tasks", return_value={}) as read:
+			snapshot_live._collect_live()
+			read.assert_called_once_with()
+
 	def test_release_keeps_manual_block(self):
 		"""A dependency release does not alter an independent progress hold."""
 		tp = self.plugin(ROOT / "examples/plugins", enabled=["task_progress"])

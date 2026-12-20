@@ -195,7 +195,14 @@ for what, text, needles in (
 panels = re.search(r"const PANELS = \[([\s\S]*?)\n\];", APP).group(1)
 panel_ids = re.findall(r"\bid: '([a-z-]+)'", panels)
 expected = ("questions tasks context providers usage-recent usage-history models efficiency task-groups "
-            "sqlite activities refusals agents notes test-timings processes locks").split()
+            "sqlite activities refusals agents notes test-timings processes locks ledger").split()
+ok(all(key in PAGE for key in ("stats.active_bytes", "stats.lines?", "stats.snapshot_mtime", "stats.since_snapshot",
+                               "stats.lines_per_second", "stats.interval_s", "stats.samples", "No local lock samples.",
+                               "stats.wait_avg_ms", "stats.wait_p95_ms", "stats.hold_avg_ms", "stats.hold_p95_ms")),
+   "Ledger shows file and snapshot counts, a rate interval and separate sampled wait and hold times")
+ok(all(key in PAGE for key in ("stats in (d('ledger')?.files || [])", ':key="stats.id"', 'x-text="stats.name"',
+                               "stats.active_bytes != null", "'/api/v2/ledgers/' + stats.id + '/file'")),
+   "Each ledger section links its own active file by ID")
 ok(panel_ids[:len(expected)] == expected and len(panel_ids) == len(set(panel_ids))
    and "const ORDER" not in APP and "const defaults = PANELS.map(p => p.id)" in APP,
    "the panel table supplies the default order and names each panel once")

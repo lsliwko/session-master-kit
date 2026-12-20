@@ -10,6 +10,27 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 13.1.0 - 2026-12-20
+
+### Added
+
+- The dashboard's **Ledger** panel shows file size, revision count, activity since the last verified snapshot, and sampled lock wait and hold times. Click the filename to read the active JSONL file in a new tab.
+- The task API accepts `?view=current` for current details and `?view=history` for the trace and recent progress reports. Requests without a view retain the existing response.
+
+### Changed
+
+- The dashboard opens current task details first and loads history on demand. Live task summaries share preference and status lookups. Paired task and question updates share a ledger read.
+- Installation previews show planned ledger conversions and local ignore rules. Master claims report missing plugins only when configured or previously installed.
+- The session guide and brief templates separate the steps for starting a session, dispatching workers, and following up on their results.
+
+### Fixed
+
+- Failed or unverified successors leave a handoff visible in `status-all`. Completion reminders recognize recorded zero usage and closed ledger tasks.
+- A worker timeout preserves the worker's identity when cleanup cannot confirm that its process group stopped. The launcher returns 124 and leaves the run available for recovery.
+- Cleanup remembers finished runs across large registries and distinguishes new runs that reuse a name.
+- Hook updates preserve user commands that mention a kit hook. Filtered inboxes point to the command that lists all messages.
+- Terminal output filters control characters in messages and fallback diagnostics. Blocker dates reflect the last recorded change to the displayed note.
+
 ## 13.0.1 - 2026-12-20
 
 ### Fixed

@@ -95,6 +95,25 @@ async function checkView() {
   }
   await loadView();
   check('view first visit starts with empty browser preferences', await js(`localStorage.length === 0`));
+  const dialog = await js(`(async () => {
+    const original = window.fetch, requests = [];
+    window.fetch = (path, init) => { requests.push(path); return original(path, init); };
+    view.openModal = (kind, data) => { view.modal = {kind, ...data}; };
+    await view.openTask(1);
+    const first = requests.length === 1 && !view.modal.task.history && !view.modal.task.trace;
+    await Promise.all([view.loadTaskHistory(), view.loadTaskHistory()]);
+    await view.loadTaskHistory();
+    const loaded = requests.length === 2 && Array.isArray(view.modal.task.history) && !!view.modal.task.trace;
+    await view.openTask(2);
+    const pending = view.loadTaskHistory();
+    view.modal = {kind: 'question'};
+    await pending;
+    window.fetch = original;
+    return {first, loaded, detached: !view.modal.task};
+  })()`);
+  check('view task opens without history', dialog.first, JSON.stringify(dialog));
+  check('view task expansions share one history read', dialog.loaded);
+  check('view delayed history leaves a new dialog alone', dialog.detached);
   check('view leaves unlisted panels in their original order after the defaults', await js(`(() => {
     window.Sortable = {create() {}};
     const grid = document.getElementById('grid');
@@ -354,7 +373,7 @@ async function checkPanels() {
     order: await js(`Alpine.$data(document.body).PANELS.filter(p => !p.hidden).map(p => p.id)`),
     hidden: ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'].sort(),
     heights: {questions: 'large', tasks: 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
-      efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium'},
+      efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium', ledger: 'medium'},
     wide: ['sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
     runningOnly: true, showAll: false, onlyBookmarks: false, refreshConfigured: true, filtersClear: true,
   };
@@ -430,7 +449,8 @@ async function checkPanels() {
   }
   await open(1280, 720);
   const before = await js(`document.body.innerText.includes(${JSON.stringify(marker)})`);
-  const beforeWarning = await js(`!!document.querySelector('[data-master-model-warning]')`);
+  // open() waits for tasks. Providers arrive in the second refresh phase.
+  const beforeWarning = await waitFor(`!!document.querySelector('[data-master-model-warning]')`, 15000);
   console.log('CHANGE');
   const answer = await lines.next();
   await js(`window.__noReload = true`);

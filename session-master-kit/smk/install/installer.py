@@ -210,8 +210,8 @@ def _notes_plugin_installed(target):
 
 def _provider_handover_skill(provider, label, notes=False):
 	"""Return the generated takeover skill text; step 5 names q-requests/improvements only when NOTES (master_notes installed) is true."""
-	step5 = ("5. At handover, whenever capacity opens, after each completion or blocker and before ending a turn, check `master.py t-list`."
-	         + (" With master_notes installed, review `q-requests` and promote or dismiss each request. Check `master.py improvements next` and run `master.py improvements queue` to link actionable notes to tasks before selecting work." if notes else ""))
+	step5 = ("5. " + ("With master_notes enabled, review `q-requests`, promote or dismiss each, then run `improvements next` and `improvements queue` before choosing work. " if notes else "")
+	         + "Reuse a fresh `t-list` for immediate selection. Refresh after queue processing, new input, changes, completions or blockers, when capacity opens and before stopping.")
 	rel = PROVIDER_HANDOVER_SKILLS[provider][0]
 	name = os.path.basename(os.path.dirname(rel)) if rel.endswith("/SKILL.md") else os.path.splitext(os.path.basename(rel))[0]
 	return "\n".join((
@@ -221,11 +221,13 @@ def _provider_handover_skill(provider, label, notes=False):
 		"# Session-master handover — " + label, "",
 		"Use this when taking over a stalled master session, switching providers, or handing the master role to another session.", "",
 		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `docs/open-tasks.md`.",
-		"2. Identify this session using the host application's session name and provider. Claim master with `python3 -I session-master-kit/master.py claim <session-name>`.",
-		"3. Review the claim output for older live sessions and unread inbox posts. Do not assume a provider's session is stopped just because its UI looks idle; communicate through `master.py post` and verify process status where possible.",
-		"4. Reconcile shared state: run `inbox`, `status-all`, `t-list`, `q-list` (author turns), and `q-list --master` (master turns). Read `q-show N` before `q-reply N RESPONSE`. For (master decides), use `q-reply N --project NAME RESPONSE`. Use `q-reopen N QUESTION` to request detail. Dashboard text cannot replace required approvals in chat. Acknowledge inbox posts only after reading them. Check `file-locks` before editing shared files. Write every command out as `python3 -I session-master-kit/master.py CMD`: a shell variable that holds the whole command (`$M inbox`) fails in zsh; for several commands define a function, `m() { python3 -I session-master-kit/master.py \"$@\"; }`, in the same shell call.",
-		step5 + " " + 'A new request that touches an existing task that is not started (open or paused): extend it with `master.py t-amend N "extra instructions"`, do not add a task. Use `t-add` only when the existing task is running or done.',
-		"6. Start the highest-priority runnable task, including linked improvements, without waiting for a prompt. If input or approval is pending, continue independent work. Respect stop requests and safety rules. Otherwise keep going until no authorized work can advance. Start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (benchmarks with `--quiet`): it waits while a session of another project on this machine does one. Log takeover findings and decisions and rewrite `docs/handover.md` after major changes.",
+		"2. Use the host session name and provider. Claim once. If fast_handover is already enabled, `python3 -I session-master-kit/master.py handover-start <session-name> --with-stats` includes the five reads in step 4. Otherwise use `python3 -I session-master-kit/master.py claim <session-name>` and run those reads separately.",
+		"   Use `python3 -I session-master-kit/master.py CMD` or define `m() { python3 -I session-master-kit/master.py \"$@\"; }` in the same shell call. A command string like `$M inbox` fails in zsh.",
+		"3. Verify ownership. On UNKNOWN keep the lock and retry with host process access. Contact older live sessions via `post` and check their processes even if the UI looks idle. Monitor work with `proc-wait` in the background.",
+		"4. Verify `inbox`, `status-all`, `t-list`, `q-list` (author turns) and `q-list --master` (your replies). The plugin can mask errors. Retry missing or failed reads separately without reclaiming. After `t-progress`, use `t-list` if exact coverage matters. The plugin adds procs, disk and a bounded file scan. Omitting `--with-stats` can start detached stats.",
+		"   Read posts before `ack N`. Check `file-locks` before shared edits. Read `q-show N` before `q-reply N RESPONSE` (add `--project NAME` for Master decides). Follow up with `q-reopen N QUESTION`. Keep required chat and picture approvals. Use `q-handled N` after acting on an answer.",
+		step5 + ' Use `t-amend N "extra instructions"` for related open or paused tasks only before work starts. Use `t-add` for new work or if the related task is running or done.',
+		"6. Start the highest-priority runnable work, including linked improvements, without prompting. Continue independent work while awaiting input or approval. Respect stops and safety limits. Continue until no authorized work can advance. Use `heavy run -- COMMAND` for long tests and `heavy run --quiet -- COMMAND` for benchmarks. Log findings and decisions. Rewrite `docs/handover.md` after major changes.",
 		"7. When handing off, post a concise status with completed work, checks, blockers, and the next action. The receiving session must claim master and reconcile its inbox before proceeding.", "",
 		"Provider notes: " + " ".join(p.SKILL_NOTE for p in _PM.providers() if p.SKILL_NOTE),
 		""))
@@ -699,15 +701,21 @@ def _providers_py_users(target, limit=10, max_size=200000, max_files=2000):
 	return found
 
 
+def _project_upgrade(target, dest):
+	"""Use the target's configured ledger paths and state for preview and installation."""
+	from smk.install.ledger_upgrade import Upgrade
+	from smk.project import folders
+	config = M.P.load_config(target, dest)
+	return Upgrade(target, dest, config, folders.state_dir(target, config, use_environment=False))
+
+
 def _install_checked(target, dest, prune, self_test, marker):
 	"""Keep legacy writers out of the snapshot until code and data have switched together."""
-	from smk.install.ledger_upgrade import Upgrade
 	from smk.project import folders
 	with ExitStack() as stack:
 		try:
-			cfg = M.P.load_config(target, dest)
-			state = folders.state_dir(target, cfg, use_environment=False)
-			upgrade = Upgrade(target, dest, cfg, state)
+			upgrade = _project_upgrade(target, dest)
+			state = str(upgrade.state)
 			marker.seek(0)
 			recover = marker.read().strip() and (upgrade.recovery / "ready").exists()
 			if recover or upgrade.needed():
@@ -939,7 +947,44 @@ def _upgrade_notes(target, previous, dry):
 		print("  - Check project plugins with master.py plugins --check.")
 	log = os.path.join(target, "docs", "smk-upgrade-log.md")
 	if os.path.isfile(log):
-		print("Project upgrade log: " + log)
+		print("Existing project upgrade log (maintained by the project, unchanged by the installer): " + log)
+
+
+def _ignore_local_files(root, dry, upgrade=None):
+	"""Append only project-relative lock, view cache and Claude backup rules."""
+	import stat
+	path = root / ".gitignore"
+	rules = []
+	files = ((upgrade.path, ".flock"), (upgrade.hashes, ""), (upgrade.quality, ".flock")) if upgrade else ()
+	for file, suffix in files:
+		try:
+			name = file.relative_to(root)
+		except ValueError:
+			continue
+		if ".." not in name.parts and not any(c in str(name) for c in "\r\n"):
+			rules.append("/" + re.sub(r"([\\*?\[])", r"\\\1", name.as_posix()) + suffix)
+	rules.extend(("/.claude/settings.json.bak", "/.claude/settings.json.bak.[0-9]*"))
+	try:
+		info = path.lstat() if os.path.lexists(path) else None
+		if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+			raise ValueError("linked or non-regular file")
+		data = path.read_bytes() if info else b""
+		if b"\0" in data:
+			raise ValueError("unexpected file encoding")
+		existing = set(data.splitlines())
+		add = [r for r in rules if r.encode() not in existing and r[1:].encode() not in existing]
+		if not add:
+			return
+		if not dry:
+			nl = b"\r\n" if b"\r\n" in data else b"\n"
+			prefix = nl if data and not data.endswith(b"\n") else b""
+			with path.open("ab" if info else "xb") as stream:
+				if info and not os.path.samestat(info, os.fstat(stream.fileno())):
+					raise ValueError("file changed during install")
+				stream.write(prefix + nl.join(r.encode() for r in add) + nl)
+		print(("Would add to " if dry else "Added to ") + str(path) + ": " + ", ".join(add))
+	except (OSError, ValueError) as ex:
+		print(f"WARNING: cannot update {path} ({ex}). Ignore these local files: " + ", ".join(rules), file=sys.stderr)
 
 
 def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=True):
@@ -978,6 +1023,18 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 			return code
 		if folder:
 			M._submod("machine_runs").register_project(target, folder)
+	upgrade = _project_upgrade(target, dest)
+	if dry:
+		from smk.base.errors import KitError
+		try:
+			if upgrade._data_needed():
+				if upgrade.path.exists() or upgrade.archives():
+					print(f"Ledger: would convert legacy data to version 2 in {upgrade.path}")
+				else:
+					print(f"Ledger: would import available legacy records into {upgrade.path} (version 2)")
+		except (KitError, OSError) as ex:
+			print(f"WARNING: cannot preview ledger conversion ({ex})", file=sys.stderr)
+	_ignore_local_files(upgrade.root, dry, upgrade)
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
 	       and not is_forwarder(os.path.join(target, d, "master.py"))]
 	if old:
@@ -1254,8 +1311,17 @@ def _kit_hook_id(command):
 		except ValueError:
 			pass
 		return None
-	m = re.search(r"session-master-kit/([\w.-]+\.py)\"?(.*)$", str(command or "").replace("\\", "/"))
+	if not isinstance(command, str) or not re.match(r"(?:python3?|py)\s", command):
+		return None
+	m = re.search(r"session-master-kit/([\w.-]+\.py)\"?(.*)$", command.replace("\\", "/"))
 	return (m.group(1), m.group(2).strip()) if m else None
+
+
+def _broader_matcher(current, expected):
+	"""Only a strict superset of literal tool names covers another matcher across groups."""
+	literal = r"\w+(?:\|\w+)*"
+	return (isinstance(current, str) and isinstance(expected, str) and re.fullmatch(literal, current)
+	        and re.fullmatch(literal, expected) and set(expected.split("|")) < set(current.split("|")))
 
 
 def _merge_hooks(settings, template):
@@ -1297,11 +1363,19 @@ def _merge_hooks(settings, template):
 			if "hooks" not in entry:
 				commands([current], [entry])
 				continue
-			groups = [g for g in current if g.get("matcher") == entry.get("matcher")]
-			if not groups:
-				current.append(entry)
-			else:
-				commands([group.get("hooks") for group in groups], entry["hooks"])
+			matcher = entry.get("matcher")
+			pending = []
+			# Only an exact group may receive new commands. Wider groups can supply existing ones.
+			groups = [g.get("hooks") for g in current if g.get("matcher") == matcher] or [pending]
+			for group in current:
+				if _broader_matcher(group.get("matcher"), matcher):
+					hooks = group.get("hooks", [])
+					validate(hooks)
+					groups.append([h for h in hooks if h.get("type", "command") == "command"
+					               and re.match(r"(?:python3?|py)\s", str(h.get("command", "")))])
+			commands(groups, entry["hooks"])
+			if pending:
+				current.append(dict(entry, hooks=pending))
 	return settings
 
 
@@ -1451,6 +1525,10 @@ def _setup(args, kit):
 		print("merge and back up" if original is not None else "create", path)
 	if opts.mcp:
 		search.plan_mcp(root, selected, changes, _unique_object, _merge_mcp_entry, _PM.json5_loads)
+	# Setup from an installed kit skips install_kit but can still create a settings backup.
+	backup = dest == kit and changes.get(root / ".claude" / "settings.json", (None,))[0] is not None
+	if backup:
+		_ignore_local_files(root, True)
 	if opts.dry_run:
 		return 0
 	if not opts.yes and input("Apply changes? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -1458,6 +1536,8 @@ def _setup(args, kit):
 		return 1
 	if dest != kit and install_kit(str(root), report_hooks=False):
 		return 2
+	if backup:
+		_ignore_local_files(root, False)
 	for path, (original, data) in changes.items():
 		_save_hooks(path, original, data)
 	_ask_system_optimisations(root, dest, opts.yes)

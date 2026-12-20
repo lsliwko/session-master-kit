@@ -513,6 +513,45 @@ class WorkSweep(unittest.TestCase):
 			alive.assert_called_once_with(proc)
 		self.assertTrue(self.work.is_dir())
 
+	def test_many_finished_agents(self):
+		"""Remember finished runs between sweeps, including agent-done, and retry retained work only when due."""
+		now = 100000
+		rows = M.read_procs() + [dict(kind="agent", agent="old-%d" % i, done=True) for i in range(500)]
+		M.write_procs(rows)
+		with patch.object(M, "t_load", return_value=("", ["### T1 | open"], [])):
+			self.assertIsNone(self.sweep.loop_step(now=now))
+			self.assertTrue(self.work.is_dir())
+		with patch.object(self.sweep, "collect", wraps=self.sweep.collect) as collect:
+			self.assertIsNone(self.sweep.loop_step(now=now + 1))
+			collect.assert_not_called()
+			rows.append(dict(kind="agent", agent="explicit", done=True))
+			M.write_procs(rows)
+			self.sweep.complete("explicit", out=lambda line: None)
+			collect.reset_mock()
+			self.assertIsNone(self.sweep.loop_step(now=now + 2))
+			collect.assert_not_called()
+		new = self.root / "new"
+		rows.append(dict(kind="agent", agent="new", done=True))
+		for tick, run in enumerate(("first", "second"), 3):
+			rows[-1]["run_id"] = run
+			M.write_procs(rows)
+			new.mkdir()
+			self.assertIn("removed 1 folder(s)", self.sweep.loop_step(now=now + tick))
+			self.assertFalse(new.exists())
+			self.assertTrue(self.work.is_dir())
+		self.assertIn("removed 1 folder(s)", self.sweep.loop_step(now=now + 86400))
+		self.assertFalse(self.work.exists())
+
+	def test_name_only_sweep_state(self):
+		"""Adopt old notices without sweeping early or hiding the next run under the same name."""
+		self.sweep._write_state({"last": 100000, "noticed": ["follow-up"]})
+		self.assertIsNone(self.sweep.loop_step(now=100001))
+		self.assertTrue(self.work.is_dir())
+		self.add()
+		self.status.write_bytes(b"another report\nSTATUS: DONE\n")
+		self.assertIn("removed 1 folder(s)", self.sweep.loop_step(now=100002))
+		self.assertFalse(self.work.exists())
+
 	def test_reregistration_protects_finished_jobs_folder(self):
 		"""Re-registering with the old report survives both a previously collected sweep and the next loop sweep."""
 		ctx = self.sweep.Context()

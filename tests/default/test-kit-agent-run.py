@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Offline agent jobs with a fake Codex and fake git on an isolated PATH."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -440,6 +442,81 @@ print("diagnostic output", file=sys.stderr)
 		proc.wait.assert_called_once_with(timeout=0.25)
 		with self.assertRaises(subprocess.TimeoutExpired):
 			PC.wait_worker(proc, time.monotonic() - 1, lambda: None)
+		self.check_worker_timeout_evidence(runner)
+
+	def check_worker_timeout_evidence(self, runner):
+		"""Only publish a timeout once both the worker and its private group have stopped."""
+		with mock.patch.dict(os.environ, self.env), contextlib.ExitStack() as stack:
+			master = runner.M
+			pc = master.PC
+			use = stack.enter_context
+			use(mock.patch.multiple(pc, lower_priority=mock.Mock(), kill_agent_children=mock.Mock(), lock_process_start=lambda pid: "start",
+			                        stop_requests=lambda: contextlib.nullcontext(lambda: None)))
+			use(mock.patch.multiple(master, session_pid=lambda: 42, proc_start_time=lambda pid: "start"))
+			use(mock.patch.object(runner.launch, "check_quota"))
+			use(mock.patch.object(runner.observations, "pulse", return_value=contextlib.nullcontext()))
+			use(mock.patch.object(runner.identity, "process_identity", return_value={"lstart": "worker"}))
+			use(mock.patch.object(runner.identity, "identity_state", return_value="alive"))
+			use(mock.patch.object(master._submod("agent_messages"), "pending_followups", return_value=[]))
+			use(mock.patch.object(master.P.get_provider("gpt"), "agent_startup", return_value={}))
+			use(mock.patch.object(time, "monotonic", return_value=100))
+			spawn = use(mock.patch.object(subprocess, "Popen"))
+			kill = use(mock.patch.object(pc, "kill_agent_tree"))
+			gone = use(mock.patch.object(pc, "group_gone"))
+			emit = use(mock.patch.object(runner.signals, "emit"))
+			observe = use(mock.patch.object(runner.registry, "observe_run", return_value={}))
+			for job in ("normal", "confirmed", "double", "group"):
+				with self.subTest(job=job), contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+					master.write_procs([dict(kind="agent", agent=job, owner="test", project_id="home")])
+					proc = spawn.return_value = mock.Mock(pid=43, returncode=None, stdin=None, stdout=None, stderr=None)
+
+					def wait(timeout):
+						"""Simulate the deadline and the separate five-second cleanup wait."""
+						if job != "normal" and (timeout < 1 or job == "double"):
+							raise subprocess.TimeoutExpired("worker", timeout)
+						proc.returncode = 0 if job == "normal" else -9
+						return proc.returncode
+
+					proc.wait.side_effect = wait
+					gone.return_value = job == "confirmed"
+					for spy in (kill, gone, emit, observe):
+						spy.reset_mock()
+					rc = runner.main([job, str(self.brief), "--provider", "gpt", "--limit", "0.002"])
+					self.assertEqual(rc, 0 if job == "normal" else 124)
+					self.assertEqual(proc.wait.call_count, 1 if not rc else 2)
+					if rc:
+						proc.wait.assert_called_with(timeout=5)
+					self.assertEqual(kill.call_count, int(job != "normal"))
+					self.assertEqual(gone.call_count, int(job in ("confirmed", "group")))
+					self.assertNotIn("stopped process group", err.getvalue())
+					entry, = self.registry()
+					self.assertIsNone(entry["launcher_pid"])
+					history = [row for row in self.stats() if row["job"] == job]
+					events = [call.args[0] for call in emit.call_args_list]
+					ended = [call for call in observe.call_args_list if call.kwargs.get("ended")]
+					if job in ("normal", "confirmed"):
+						self.assertTrue(entry["worker_exit"])
+						self.assertEqual([(row["status"], row["exit"]) for row in history], [("SUCCESS" if not rc else "TIMEOUT", rc)])
+						self.assertEqual(events, ["worker_started", "worker_exited"])
+						self.assertEqual(len(ended), 1)
+						continue
+					self.assertIn("worker exit unconfirmed" if job == "double" else "group stop unconfirmed", err.getvalue())
+					self.assertNotIn("exit 124", out.getvalue())
+					self.assertEqual((entry["worker_pid"], entry["worker_lstart"]), (43, "worker"))
+					self.assertIsNone(entry["worker_exit"])
+					self.assertIsNone(entry["worker_rc"])
+					self.assertFalse(entry.get("pending_history"))
+					self.assertFalse(history)
+					self.assertEqual(events, ["worker_started"])
+					self.assertFalse(ended)
+					for state in ("alive", "unknown", "dead"):
+						with mock.patch.object(runner.processes, "identity_state", return_value=state), self.assertRaisesRegex(ValueError, "worker group"):
+							runner._recover(job)
+					gone.return_value = True
+					with mock.patch.object(runner.processes, "identity_state", return_value="dead"):
+						runner._recover(job)
+						runner._recover(job)
+					self.assertEqual([row["status"] for row in self.stats() if row["job"] == job], ["INTERRUPTED"])
 
 	def test_invalid_startup(self):
 		"""Reject an invalid deadline before launch and bound even a header without newlines."""

@@ -83,6 +83,21 @@ class CloseReminder(unittest.TestCase):
 		posts = [p["text"] for p in self.inbox() if MARK in p["text"]]
 		self.assertEqual(len(posts), 1, posts)
 
+	def test_finished_nudge_skips_prerelease(self):
+		"""Finished-agent reminders name only actionable tasks, even with missing or ledger-origin progress."""
+		self.book.seed([(17, "in_progress", 990, "high")])
+		self.book.update(17, state="in_progress", origin="ledger", now=990)
+		base.lf.append(self.book.path, dict(kind="t", event="prerelease", id=17))
+		self.set_agents([agent("closed", [15, 17, 8], "STATUS: DONE", done=True),
+		                 agent("mixed", [15, 17, 8, 12], "STATUS: DONE", done=True)])
+		expected = ["agent mixed finished; T12 still open: review its report, t-done or start the follow-up"]
+		with self.subTest(delivery="snapshot"):
+			(_, lines), _ = self.run_in(tp._loop_snapshot, self.api, self.master, self.owner)
+			self.assertEqual([line for line in lines if " finished; " in line], expected)
+		with self.subTest(delivery="inbox"):
+			self.run_clock(["run"], until=1040, interval=20)
+			self.assertEqual([p["text"] for p in self.inbox() if " finished; " in p["text"]], expected)
+
 	def test_completion_nudges_respect_activity_and_processes(self):
 		"""The periodic loop nudges once per quiet agent and leaves the registry untouched."""
 		for name, body, mtime in (("report", "DONE: The update is ready for review.\n", 500), ("final", "STATUS: DONE\nChecks follow\n", 500),
@@ -153,6 +168,42 @@ class CloseReminder(unittest.TestCase):
 		self.handed_off()
 		self.run_clock(["run"], until=1100, interval=20)
 		self.assertEqual(len([p for p in self.inbox() if "brief jobA --continue" in p["text"]]), 1, self.inbox())
+
+	def test_handoff_actions_are_independent(self):
+		"""Only the exact run's token count and a verified, explicit successor settle their respective actions."""
+		self.handed_off()
+		first = agent("jobA", [16, 15], status="jobA.md", run_id="one")
+		second = agent("jobB", [16], "STATUS: DONE", status="jobB.md", continues=["./jobA.md"])
+		self.master.agent_runs = lambda: [dict(run_id="one", tokens=0), dict(run_id="two", seconds=10),
+		                                  dict(project_id="other", run_id="two", tokens=12)]
+		for run, successor, tokens, follow in (
+				("one", second, False, False),
+				("two", second, True, False),
+				("one", dict(second, final="", worker_pid=77, worker_lstart="start"), False, False),
+				("one", dict(second, continues=[]), False, True),
+				("one", dict(second, project_id="other"), False, True),
+				("one", dict(second, final="STATUS: FAILED"), False, True),
+				("two", dict(second, final="", done=True), True, True)):
+			with self.subTest(run=run, successor=successor):
+				self.set_agents([dict(first, run_id=run), successor])
+				(_, lines), _ = self.run_in(tp._loop_snapshot, self.api, self.master, self.owner)
+				notes = [line for line in lines if line.startswith("agent jobA handed off")]
+				self.assertEqual(len(notes), int(tokens or follow))
+				if notes:
+					self.assertIn("T16 still open", notes[0])
+					self.assertEqual("agent-done jobA" in notes[0], tokens)
+					self.assertEqual("brief jobA --continue" in notes[0], follow)
+
+	def test_handoff_inbox_skips_resolved_tasks(self):
+		"""A measured handoff without tasks still needs a successor, while closed and pre-release tasks need neither step."""
+		self.master.agent_runs = lambda: [dict(run_id="one", tokens=12)]
+		self.set_agents([agent("jobA", [], "STATUS: HANDOFF", run_id="one"),
+		                 agent("jobB", [15, 8], "STATUS: HANDOFF")])
+		self.run_clock(["run"], until=1100, interval=20)
+		notes = [p["text"] for p in self.inbox() if "handed off" in p["text"]]
+		self.assertEqual(len(notes), 1)
+		self.assertIn("brief jobA --continue", notes[0])
+		self.assertNotIn("agent-done", notes[0])
 
 	def test_link_by_progress_writer(self):
 		"""An agent linked only by `t-est --by` (updated_by) counts as the task's agent."""

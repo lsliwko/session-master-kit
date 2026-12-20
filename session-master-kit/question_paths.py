@@ -113,15 +113,22 @@ class QuestionPaths:
 			parts.append({"text": text[pos:]})
 		return parts
 
-	def preview(self, reference):
-		"""Read a bounded browser preview of a scoped path."""
+	def preview_path(self, reference, *, regular_only=False):
+		"""Validate a local browser preview target before opening it."""
 		result = self.resolve(reference)
 		if result is None:
 			raise ValueError("This path no longer exists or is unavailable.")
 		path, original = result
+		if regular_only and (not path.is_file() or path != original.parent.resolve() / original.name):
+			raise ValueError("Expected a regular file.")
 		parts = _scoped_parts(original, (self.project, self.roots[0], self.home, self.roots[1]))
 		if any(_private_part(part) for part in (*parts, *_scoped_parts(path, self.roots))):
 			raise ValueError("This path is unavailable for browser preview.")
+		return path
+
+	def preview(self, reference):
+		"""Read a bounded browser preview of a scoped path."""
+		path = self.preview_path(reference)
 		if path.is_dir():
 			with PC.picture_path(str(path), directory=True) as names:
 				names = sorted(name for name in names if not _private_part(name))

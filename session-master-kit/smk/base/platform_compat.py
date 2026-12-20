@@ -110,6 +110,11 @@ def latest_agent_status(path, decorated=False):
 	return None
 
 
+def terminal_text(text):
+	"""Blank C0, DEL and C1 controls in external text, keeping tabs and line feeds."""
+	return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", text)
+
+
 def text_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, **k):
 	"""open() that reads and writes text as UTF-8 by default on Windows (its default encodings differ); plain open() elsewhere."""
 	if not is_windows():
@@ -1058,25 +1063,40 @@ def stop_requests():
 				signal.signal(number, handler)
 
 
+class WorkerStopUnconfirmed(Exception):
+	"""An agent timeout needs recovery before another worker can start."""
+
+
 @contextlib.contextmanager
 def owned_process(args, **kwargs):
 	"""Keep the private group leader unreaped until cancellation has stopped the group."""
 	token = (kwargs.get("env") or {}).get("SMK_AGENT_RUN_TOKEN")
 	proc = subprocess.Popen(args, **kwargs, **group_kwargs())
+	timed_out = False
 	try:
 		yield proc
+	except subprocess.TimeoutExpired:
+		timed_out = True
+		raise
 	finally:
 		if proc.returncode is None:
 			if token:
 				kill_agent_tree(proc, token)
 			else:
 				kill_tree(proc)
-			proc.wait(timeout=5)
+			try:
+				proc.wait(timeout=5)
+			except subprocess.TimeoutExpired as exc:
+				if token:
+					raise WorkerStopUnconfirmed("stop requested, worker exit unconfirmed") from exc
+				raise
 		elif token:
 			kill_agent_children(token)
 		for stream in (proc.stdin, proc.stdout, proc.stderr):
 			if stream is not None:
 				stream.close()
+		if timed_out and token and not group_gone(proc.pid):
+			raise WorkerStopUnconfirmed("worker exited, process group stop unconfirmed")
 
 
 def wait_worker(proc, deadline, stop, capture=False):

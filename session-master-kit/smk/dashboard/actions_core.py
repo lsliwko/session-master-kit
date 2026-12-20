@@ -66,14 +66,16 @@ def _validated_only_provider(value, override_provider=""):
 	return only
 
 
-def _load_task_model_overrides():
+def _load_task_model_overrides(tasks=None):
 	"""Preferred providers and models for open and closed tasks."""
-	progress = shared.ledger.progress
+	if tasks is None:
+		tasks = shared.ledger.progress.tasks()
 	return {n: dict(provider=t.get("pref_provider") or "", model=t.get("pref_model") or "")
-	        for n, t in progress.tasks().items() if t.get("pref_provider") or t.get("pref_model")}
+	        for n, t in tasks.items() if t.get("pref_provider") or t.get("pref_model")}
 
 
-def _load_task_priority_overrides():
+def _load_task_priority_overrides(tasks=None):
 	"""Read priority even when the optional plugin is disabled."""
-	progress = shared.ledger.progress
-	return {n: t["importance"] for n, t in progress.tasks().items() if t.get("importance")}
+	if tasks is None:
+		tasks = shared.ledger.progress.tasks()
+	return {n: t["importance"] for n, t in tasks.items() if t.get("importance")}

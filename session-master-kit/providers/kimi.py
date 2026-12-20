@@ -300,7 +300,7 @@ class KimiProvider(Provider):
 					record(worker_pid=proc.pid)
 					rc = pc.wait_worker(proc, deadline, stop)
 			except subprocess.TimeoutExpired:
-				print("kimi: time limit reached, stopped process group", file=sys.stderr)
+				print("kimi: time limit reached, worker exited", file=sys.stderr)
 				return 124, {}, {"status": "TIMEOUT"}
 		try:
 			with log.open(encoding="utf-8") as lines:

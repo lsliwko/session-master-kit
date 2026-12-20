@@ -690,16 +690,55 @@ def _agent_handoff(entry, project_dir):
 	return _facts(entry, project_dir)["state"] == "HANDOFF"
 
 
-def _handoff_lines(agents, titles, project_dir):
-	"""One line per agent in the handoff state whose job is still open (no linked task, or an open one): start its successor."""
+def _handoff_lines(agents, titles, project_dir, master=None):
+	"""Request only the outstanding accounting and continuation steps for each open handoff."""
+	def project_key(entry, value):
+		"""Only comparable project and run or path identifiers can settle a reminder."""
+		project = entry.get("project_id", "home")
+		if isinstance(project, str) and project and isinstance(value, str) and value:
+			return project, value
+
+	def status_path(path):
+		"""Resolve relative registry paths against the project before comparing them."""
+		if isinstance(path, str) and path.strip():
+			return os.path.normpath(os.path.join(project_dir, path))
+
+	taken = set()
+	for successor in agents:
+		prior = successor.get("continues")
+		if not isinstance(prior, list) or not prior:
+			continue
+		facts = _facts(successor, project_dir)
+		if facts["active"] or (facts["state"] == "DONE" and facts["source"] == "status"):
+			own = status_path(successor.get("status"))
+			for predecessor in prior:
+				path = status_path(predecessor)
+				if path != own and (key := project_key(successor, path)):
+					taken.add(key)
+
+	recorded = None
 	lines = []
 	for e in agents:
 		job, linked = e.get("agent") or e.get("agent_id"), _tasks_of(e)
-		open_ids = [t for t in linked if (titles.get(t) or {}).get("open")]
-		if job and (open_ids or not linked) and _agent_handoff(e, project_dir):
-			lines.append("agent %s handed off at its context limit%s: record its tokens (master.py agent-done %s --tokens N), then start its "
-			             "successor: master.py brief %s --continue" % (
-			             	job, "; %s still open" % ", ".join("T%d" % t for t in open_ids) if open_ids else "", job, job))
+		open_ids = [t for t in linked if (titles.get(t) or {}).get("open") and not _ledger_closed(titles[t])]
+		if not job or (linked and not open_ids) or not _agent_handoff(e, project_dir):
+			continue
+		run = project_key(e, e.get("run_id"))
+		if run and recorded is None and callable(getattr(master, "agent_runs", None)):
+			try:
+				recorded = {project_key(r, r.get("run_id")) for r in master.agent_runs()
+				            if type(r.get("tokens")) is int and r["tokens"] >= 0}
+			except Exception as ex:
+				recorded = set()
+				lines.append(WARNING_PREFIX + "run usage unreadable (%s)" % _short_error(ex))
+		steps = []
+		if not run or not recorded or run not in recorded:
+			steps.append("record its tokens (master.py agent-done %s --tokens N)" % job)
+		if project_key(e, status_path(e.get("status"))) not in taken:
+			steps.append("start its successor: master.py brief %s --continue" % job)
+		if steps:
+			note = "; %s still open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
+			lines.append("agent %s handed off at its context limit%s: %s" % (job, note, ", then ".join(steps)))
 	return lines
 
 
@@ -1475,14 +1514,13 @@ def _rows_by_id(rows):
 
 
 def _finished_lines(finished, running, titles, rows):
-	"""Nudge lines for finished agents whose linked task is still open, idle or active, and has no running agent (so nobody works
-	on it; a blocked or terminal progress state gets no nudge)."""
+	"""Nudge finished agents about actionable open tasks with no running agent, excluding prerelease tasks."""
 	progress = _rows_by_id(rows)
 	busy = {t for e in running for t in _tasks_of(e)}
 	lines = []
 	for e in finished:
 		job = e.get("agent") or e.get("agent_id")
-		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy
+		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and not _ledger_closed(titles[t]) and t not in busy
 		            and (progress.get(t, {}).get("state", "idle") in ("in_progress", "idle")
 		                 or progress.get(t, {}).get("origin") == "ledger"
 		                 or progress.get(t, {}).get("origin") == "loop" and progress[t]["state"] in ("review", "blocked")
@@ -1917,7 +1955,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 			warnings.append(WARNING_PREFIX + "machine resource check failed (%s)" % _short_error(ex))
 	nudge_titles = {tid: meta for tid, meta in titles.items() if not meta.get("ledger_status", "").lower().startswith("blocked: waits for ")}
 	# Handoffs without linked tasks still surface.
-	end_lines = (_handoff_lines(agents, nudge_titles, project_dir) + close_lines + _finished_lines(finished, running, nudge_titles, rows)
+	end_lines = (_handoff_lines(agents, nudge_titles, project_dir, master) + close_lines + _finished_lines(finished, running, nudge_titles, rows)
 	             + _orphan_lines(agents, running, nudge_titles))
 	lines = _loop_lines(tasks, len(working), slots, cfg["stall_seconds"], end_lines, limit_note, blockers, limit)
 	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):

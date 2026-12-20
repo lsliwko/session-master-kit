@@ -63,12 +63,101 @@ class InboxArchive(unittest.TestCase):
 			self.assertIn("None", out.getvalue())
 			self.assertIn("worker:", out.getvalue())
 
+	def test_terminal_controls(self):
+		"""Fold raw posts and render both views without executing embedded terminal controls."""
+		text = "café\t👩\u200d💻\n\x1b]8;;link\x07go\x1b]8;;\x1b\\\r\b\x9b2J\x7f"
+		visible = "café\t👩\u200d💻\n ]8;;link go ]8;; \\   2J "
+		posts = [dict(ROW, text=f"{text}T{i}", ts="t\x00", **{"from": "a\x1b", "to": "b\x9c"}) for i in range(1, 4)]
+		self.sf.append_jsonl(str(self.live), posts, ensure_ascii=False)
+		before = self.live.read_bytes()
+		for full in (False, True):
+			with contextlib.redirect_stdout(io.StringIO()) as out:
+				self.m.inbox(full=full)
+			output = out.getvalue()
+			self.assertNotRegex(output, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+			if full:
+				for i in range(1, 4):
+					self.assertIn(f"#{i + 3} t  a  [to b ]: {visible}T{i}", output)
+			else:
+				self.assertIn(f'#4-#6 t  a : "{visible}Tn" x3 (T1,T2,T3)', output)
+			self.assertIn("master.py ack 6", output)
+		self.assertEqual(self.live.read_bytes(), before)
+		self.assertEqual(self.m.read_inbox()[0][-1]["text"], text + "T3")
+
+	def test_terminal_controls_in_recipient_echoes(self):
+		"""Display the safe recipient while filtering by the original value."""
+		target = "équipe\x1b[2J\x9c"
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.m.inbox(target)
+			n = self.m.post("agent", "hello", to=target)
+			self.m.inbox(target)
+		self.assertIn("inbox empty (2 handled) for équipe [2J ", out.getvalue())
+		self.assertIn(f"posted #{n} (to équipe [2J ); now message the same text to: équipe [2J ", out.getvalue())
+		self.assertIn("[to équipe [2J ]: hello", out.getvalue())
+		self.assertEqual(self.m.read_inbox()[0][-1]["to"], target)
+
+	def test_terminal_controls_in_warning(self):
+		"""Keep the original corrupt row and warn once without replaying its control characters."""
+		raw = "invalid\t\x1b]title\x07\x9b2J"
+		before = self.live.read_bytes() + raw.encode() + b"\n"
+		self.live.write_bytes(before)
+		with contextlib.redirect_stderr(io.StringIO()) as err:
+			posts, cur = self.m.read_inbox()
+			self.m.read_inbox()
+		self.assertEqual(err.getvalue().count("invalid\t ]title  2J"), 1)
+		self.assertEqual((cur, posts[-1]["inbox_id"], posts[-1]["raw"].rstrip("\n")), (2, 4, raw))
+		self.assertEqual(self.live.read_bytes(), before)
+
 	def test_filtered_handled_count(self):
 		"""Filtering out another recipient's post leaves the handled count unchanged."""
 		self.sf.append_jsonl(str(self.live), [dict(ROW, to="bob"), dict(ROW, handled=True)])
 		with contextlib.redirect_stdout(io.StringIO()) as out:
 			self.m.inbox("alice")
-		self.assertIn("inbox empty (3 handled) for alice", out.getvalue())
+		self.assertEqual("inbox empty (3 handled) for alice", out.getvalue().strip())
+
+	def test_empty_inbox_has_no_hint(self):
+		"""An empty inbox has no acknowledgement or review prompt."""
+		self.live.unlink()
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.m.inbox("A")
+			self.m.inbox()
+		self.assertEqual(out.getvalue().splitlines(), ["inbox empty (0 handled) for A", "inbox empty (0 handled)"])
+
+	def test_filtered_inbox_hint(self):
+		"""Even the last visible ID can cross an unread post for another recipient."""
+		self.cursor.write_text("0")
+		for recipients in ("AB", "ABA"):
+			self.sf.rewrite_jsonl(str(self.live), [dict(ROW, to=r) for r in recipients])
+			for full in (False, True):
+				with self.subTest(recipients=recipients, full=full), contextlib.redirect_stdout(io.StringIO()) as out:
+					self.m.inbox("A", full=full)
+					output = out.getvalue()
+					self.assertEqual(output.count("[to A]"), recipients.count("A"))
+					self.assertNotIn("[to B]", output)
+					self.assertNotIn("ack ", output)
+					self.assertIn("master.py inbox", output)
+					self.assertIn("before acknowledging", output)
+					self.assertEqual(self.cursor.read_text(), "0")
+
+	def test_mixed_inbox_ack(self):
+		"""Only the unfiltered view suggests advancing the shared cursor across all recipients."""
+		self.sf.append_jsonl(str(self.live), [dict(ROW, to="A"), dict(ROW, to="B"), dict(ROW, to="A", handled=True)])
+		for full in (False, True):
+			with contextlib.redirect_stdout(io.StringIO()) as out:
+				self.m.inbox("A", full=full)
+			lines = out.getvalue().splitlines()
+			self.assertEqual([line.split()[0] for line in lines if line.startswith("#")], ["#4"])
+			self.assertNotIn("ack ", out.getvalue())
+			with contextlib.redirect_stdout(io.StringIO()) as out:
+				self.m.inbox(full=full)
+			lines = out.getvalue().splitlines()
+			self.assertEqual([line.split()[0] for line in lines if line.startswith("#")], ["#3", "#4", "#5"])
+			self.assertIn("master.py ack 6", out.getvalue())
+			self.assertEqual(self.cursor.read_text(), "2")
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.m.ack(4)
+		posts, cur = self.m.read_inbox()
+		self.assertEqual([p["to"] for p in posts[cur:] if not p.get("handled")], ["B"])
 
 	def test_cursor_beside_inbox(self):
 		"""A .jsonl component in the state folder survives both reading and updating the cursor."""

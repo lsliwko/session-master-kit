@@ -24,25 +24,25 @@ def ledger_import():
 	if not (os.path.exists(places.q_path()) or os.path.exists(places.t_path())):
 		print("no questions/tasks markdown to import")
 		return
-	files = [p for p in (places.q_path(), places.t_path()) if os.path.exists(p)]
-	for p in files:
+	files = {k: p for k, p in (("q", places.q_path()), ("t", places.t_path())) if os.path.exists(p)}
+	for p in files.values():
 		if not os.path.exists(p + ".pre-ledger.bak"):
 			shutil.copyfile(p, p + ".pre-ledger.bak")
 	evs = markdown_events(places.q_path(), places.t_path())
-	before = {p: views._read_markdown(p) for p in files}
+	before = {p: views._read_markdown(p) for p in files.values()}
 	if evs:
 		append.ledger_append(evs)
 	else:
 		store.master_only_write(places.rel_repo(places.ledger_path()))
 		os.makedirs(os.path.dirname(places.ledger_path()) or ".", exist_ok=True)
 		open(places.ledger_path(), "ab").close()	# an empty ledger switches the project to ledger mode
-	for k in ("q", "t"):
-		p = places.q_path() if k == "q" else places.t_path()
-		if p in before:
-			views.write_view(k)
-			if views._read_markdown(p) != before[p]:
-				print(f"WARNING: {places.rel_repo(p)} differs from the old file after the import "
-				      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
+
+	def report(p):
+		"""Compare each regenerated file while its result is available."""
+		if p in before and views._read_markdown(p) != before[p]:
+			print(f"WARNING: {places.rel_repo(p)} differs from the old file after the import "
+			      f"(the entries could not be rebuilt exactly); the old file is {os.path.basename(p)}.pre-ledger.bak", file=sys.stderr)
+	views._write_views(files, report)
 	print(f"imported {len(evs)} event(s) into {places.rel_repo(places.ledger_path())}; backups: *.pre-ledger.bak")
 
 

@@ -96,7 +96,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		raise KitError("--approval needs one to three distinct --picture paths and no --default.")
 	if (topic or approval) and not places.ledger_mode():
 		raise KitError("Topics and approvals need the ledger. Run master.py ledger-import first.")
-	head, opn, ans = views.q_load()
+	_, opn, _ = views.q_load()
 	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
 	extra = {}
 	if places.ledger_mode():
@@ -155,9 +155,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	n = append.ledger_append(changes, new_kind="q", question_block=question_block)
 	if not default and opts and not approval:
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
-	if prov.get("blocks"):
-		views.write_view("t")
-	views.q_save(head, opn, ans)
+	views._write_views(("t", "q") if prov.get("blocks") else ("q",))
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
 	if approval:
 		print("Approval: all pictures together" if all_pictures else "Approval: choose one picture (" + "/".join("ABC"[:len(pictures)]) + ")")
@@ -291,7 +289,7 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 	CLOSURE "master" (q-done only, with track=False) stores the event key `closure`="master": the explicit marker of a close without an answer."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
-	head, opn, ans = views.q_load()
+	_, opn, _ = views.q_load()
 	e = append.q_find(n, opn)
 	waiting = _waiting_tasks()
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
@@ -322,12 +320,7 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard)
 	if track and (dashboard or answer.get("answer_id")):
 		_notice_answer(n, text, answer, decision, dashboard)
-	if blocked:	# 10.2.0: the tasks this question blocked stop waiting
-		views.write_view("t")
-	opn.remove(e)
-	e = re.sub(r"(?m)^- Status: .*$", f"- Status: answered {d}", e).rstrip("\n") + f"\n- Answer: {entries._message_lines(text)}\n"
-	ans.append(e)
-	views.q_save(head, opn, ans)
+	views._write_views(("t", "q") if blocked else ("q",))	# 10.2.0: the tasks this question blocked stop waiting
 	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat else " and moved to Answered"))
 	_print_freed(waiting)
 	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.q_path()))

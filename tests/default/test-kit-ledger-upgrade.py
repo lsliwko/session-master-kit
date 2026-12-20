@@ -54,6 +54,32 @@ class LedgerUpgrade(unittest.TestCase):
 			self.upgrade.apply()
 		return revisions.load(self.path)
 
+	def test_install_preview(self):
+		"""Detect an actual legacy ledger without changing the project or assuming a version range."""
+		def preview():
+			"""Exercise the same preview used by setup and install."""
+			with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(installer, "running_processes"):
+				self.assertEqual(installer.install_kit(str(self.root), dry=True), 0)
+			return out.getvalue()
+
+		before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+		text = preview()
+		self.assertIn("would convert legacy data to version 2 in " + str(self.path), text)
+		self.assertIn("/history/main.jsonl.views.json", text)
+		self.assertIn("/history/main.jsonl.flock", text)
+		self.assertNotIn("/docs/ledger.jsonl.flock", text)
+		self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
+		self.convert()
+		self.assertNotIn("would convert", preview())
+		self.path.write_bytes(b"")
+		self.assertNotIn("would convert", preview())
+		self.path.unlink()
+		self.assertIn("would import available legacy records", preview())
+		rows(self.path.parent / "archive" / "ledger-2001-01.jsonl", self.task)
+		self.assertIn("would convert", preview())
+		rows(Path(str(self.path) + ".history") / "part.jsonl", {"v": 2})
+		self.assertNotIn("would convert", preview())
+
 	def test_history(self):
 		"""Verify migration preserves archived history, question turns, waits, receipts and ID counters."""
 		rows(self.path.parent / "archive" / "ledger-2001-01.jsonl",

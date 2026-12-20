@@ -8,7 +8,7 @@ const VERSION_CHECK_MS = 60000;
 const LIBS = { Alpine: 'Alpine.js', bootstrap: 'Tabler', echarts: 'ECharts', Sortable: 'SortableJS' };
 const CDN_HOST = 'cdn.jsdelivr.net';
 const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpine's reactive state)
-const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings'];	// matches LIVE_PANELS of the API
+const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
 const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
 let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
@@ -212,6 +212,7 @@ const PANELS = [
   { id: 'test-timings', title: 'Test and CI durations', height: 'small', hidden: true },
   { id: 'processes', title: 'Processes', height: 'small', hidden: true },
   { id: 'locks', title: 'File locks', height: 'small', hidden: true },
+  { id: 'ledger', title: 'Ledger' },
 ];
 
 const OVERVIEW = ['context', 'questions', 'tasks', 'providers'];	// panel data behind the strip at the top and the tab title; read also while such a panel is hidden
@@ -1201,7 +1202,22 @@ document.addEventListener('alpine:init', function () {
       chipHint(c) { return c.indexOf('Q: ') === 0 ? 'Quality of the result, 1 (poor) to 5 (very good)' : 'Complexity of the task'; },
       prioColor(p) { return { critical: 'red', high: 'orange', medium: 'blue', low: 'secondary' }[p] || 'secondary'; },
       async openTask(id) {
-        try { this.openModal('task', { task: await api('GET', '/tasks/' + id) }); } catch (e) { this.toast(e.message, 'danger'); }
+        const request = this.taskRequest = (this.taskRequest || 0) + 1, previous = this.modal;
+        try {
+          const task = await api('GET', '/tasks/' + id + '?view=current');
+          if (request === this.taskRequest && this.modal === previous) this.openModal('task', { task, loadingHistory: false });
+        } catch (e) { if (request === this.taskRequest && this.modal === previous) this.toast(e.message, 'danger'); }
+      },
+      async loadTaskHistory() {
+        const m = this.modal;
+        if (m.kind !== 'task' || m.loadingHistory || m.task.history) return;
+        m.loadingHistory = true;
+        m.error = '';
+        try {
+          const task = await api('GET', '/tasks/' + m.task.id + '?view=history');
+          if (this.modal === m) m.task = task;
+        } catch (e) { if (this.modal === m) m.error = e.message; }
+        finally { m.loadingHistory = false; }
       },
       // the server lists the actions a task allows in its state
       can(t, action) { return (t.actions || []).indexOf(action) >= 0 && !(action === 'prioritize' && t.importance === 'critical'); },
@@ -1220,7 +1236,7 @@ document.addEventListener('alpine:init', function () {
       },
       reopenTask(t) { this.askConfirm('Reopen T' + t.id, 'Reopen T' + t.id + ' ' + t.title + '?', 'Reopen', () => this.taskAction(t.id, 'reopen')); },
       async editTask(id) {
-        try { this.openTaskForm(await api('GET', '/tasks/' + id)); } catch (e) { this.toast(e.message, 'danger'); }
+        try { this.openTaskForm(await api('GET', '/tasks/' + id + '?view=current')); } catch (e) { this.toast(e.message, 'danger'); }
       },
       // Ledger rows of the task dialog: label -> text (same facts as the classic dialog).
       taskRows(t) {

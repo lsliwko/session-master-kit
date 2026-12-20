@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -70,6 +71,26 @@ ok(inst._merge_mcp_entry(json.loads(json.dumps(custom))) == custom, "_merge_mcp_
 tmpl = json.loads((KIT / "templates" / "hooks.claude.example.json").read_text(encoding="utf-8"))
 merged = inst._merge_hooks({}, tmpl)
 ok(inst._merge_hooks(json.loads(json.dumps(merged)), tmpl) == merged, "_merge_hooks twice equals once (idempotent)")
+exact = merged["hooks"]["PreToolUse"][0]
+echo = {"type": "command", "command": "echo session-master-kit/master.py hook", "timeout": 77}
+settings = {"hooks": {"PreToolUse": [dict(exact, hooks=[deepcopy(echo)])]}}
+ok(inst._merge_hooks(settings, tmpl)["hooks"]["PreToolUse"][0] == dict(exact, hooks=[echo] + exact["hooks"]),
+   "an exact matcher keeps an echo mentioning a kit hook and adds the real hooks")
+wide = deepcopy(merged)
+group = wide["hooks"]["PreToolUse"][0]
+group["matcher"] += "|Extra"
+ok(inst._merge_hooks(deepcopy(wide), tmpl) == wide, "a wider matcher keeps one copy of each command")
+gate = group["hooks"].pop()
+group["hooks"][0]["timeout"] = 77
+group["hooks"].insert(0, {"type": "command", "command": "echo session-master-kit/master.py hook"})
+partial = deepcopy(wide)
+partial["hooks"]["PreToolUse"][0]["hooks"][1]["command"] = "python session-master-kit/master.py hook"
+wide["hooks"]["PreToolUse"].append(dict(merged["hooks"]["PreToolUse"][0], hooks=[gate]))
+ok(inst._merge_hooks(partial, tmpl) == wide, "keep user hooks and options, refresh the wider command and add the missing gate at template scope")
+for matcher in ("Edit|Write", group["matcher"] + ".*"):
+	narrow = dict(group, matcher=matcher)
+	pre = inst._merge_hooks({"hooks": {"PreToolUse": [deepcopy(narrow)]}}, tmpl)["hooks"]["PreToolUse"]
+	ok(pre == [narrow] + merged["hooks"]["PreToolUse"], "keep a narrower or regex matcher separate: " + matcher)
 mixed = inst._merge_hooks(json.loads(json.dumps(FOREIGN)), tmpl)
 pre = mixed["hooks"]["PreToolUse"]
 ok(sum(1 for g in pre if g.get("matcher") == "Edit|Write|MultiEdit|Bash") == 1, "a group with the same matcher is extended, not duplicated")

@@ -1,6 +1,8 @@
 """Snapshot cache, live part and the full collection of one snapshot."""
 import copy
+import hashlib
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 
 from smk.base import timefmt
 from smk.base import task_waits
+from smk.dashboard import actions_core
 from smk.dashboard import metrics_output
 from smk.dashboard import metrics_usage_rows
 from smk.dashboard import provider_limits
@@ -39,6 +42,16 @@ def _with_proc_table(build):
 		with shared.M.proc_table_snapshot():
 			return build()
 	return build()
+
+
+def ledger_file(path):
+	"""Identify the configured file across refreshes without accepting a path from the browser."""
+	key = hashlib.sha256(os.fsencode(os.path.abspath(path))).hexdigest()[:20]
+	try:
+		name = str(Path(path).absolute().relative_to(shared.M.PROJECT))
+	except ValueError:
+		name = os.path.basename(path)
+	return dict(id=key, name=name)
 
 
 def _collect_live():
@@ -95,11 +108,16 @@ def _collect_live():
 	progress = task_tokens._load_task_progress_db([e for e in registry if e.get("kind") == "agent"])
 	task_usage = task_tokens._collect_task_usage_by_id(stats_rows=stats_rows)
 	dependencies = {}
-	open_tasks, tasks_detail = tasks._collect_tasks_detail(task_usage=task_usage, dependencies=dependencies, workers=active_agents.values(), progress=progress)
-	recent_done_tasks = tasks._collect_recent_done_tasks(task_usage=task_usage, progress=progress)
+	preferences = shared.ledger.progress.tasks()
+	priorities = actions_core._load_task_priority_overrides(preferences)
+	models = actions_core._load_task_model_overrides(preferences)
+	open_tasks, tasks_detail = tasks._collect_tasks_detail(task_usage=task_usage, dependencies=dependencies, workers=active_agents.values(),
+	                                                     progress=progress, prio_overrides=priorities, model_overrides=models)
+	recent_done_tasks = tasks._collect_recent_done_tasks(task_usage=task_usage, progress=progress, model_overrides=models)
 	open_questions, questions_detail, other_questions = questions._collect_questions_detail(dependencies)
 	ledger = shared.ledger
-	events = ledger.ledger_events(False)
+	ledger_metrics = ledger_file(ledger.ledger_path())
+	events = ledger.ledger_events(False, metrics=ledger_metrics)
 	questions._add_task_question_links(tasks_detail + recent_done_tasks, questions_detail, other_questions, events)
 	if shared.M.PROJECTS:
 		owners = ledger.project_ids(events)
@@ -162,6 +180,7 @@ def _collect_live():
 		"questions_detail": questions_detail,
 		"other_questions": other_questions,
 		"file_locks": _live_file_locks(),
+		"ledger_metrics": [ledger_metrics],
 		"task_loop": loop,
 		"_lock": lock, "_agents": active_agents, "_inbox": (inbox_posts, inbox_cur), "_stats_rows": stats_rows, "_stats_sig": stats_sig,
 	}

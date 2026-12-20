@@ -82,7 +82,7 @@ from smk.ledger.replay import (
 )
 from smk.ledger.views import (
 	question_task_waits, _read_markdown, _view_head, _sha_file, _views_file, view_check, write_view, ledger_hint, _field_date, Q_HEAD, q_load,
-	_legacy_q_load, q_save, T_HEAD, t_load, _legacy_t_load, t_save
+	_legacy_q_load, q_save, T_HEAD, t_load, _legacy_t_load, t_save, _write_views
 )
 from smk.ledger.archive import (
 	archived_question_paths, archived_question_events, archived_questions, _question_releases, _finish_question_releases, task_only_providers,

@@ -60,11 +60,14 @@ def _decode(line):
 		raise KitError(f"Unreadable ledger revision ({exc})") from exc
 
 
-def replay(lines, state=None):
+def replay(lines, state=None, *, metrics=None):
 	"""Replay a stream from its start or from the end of a verified snapshot."""
 	state = state or State()
 	for line in lines:
-		state.apply(_decode(line))
+		row = _decode(line)
+		state.apply(row)
+		if metrics is not None and state.n == 1:
+			metrics["first_ts"] = row["ts"]
 	return state
 
 
@@ -81,9 +84,11 @@ def _active(path):
 SEGMENT_BYTES = 4 * 1024 * 1024
 
 
-def _parts(path):
+def _parts(path, *, metrics=None):
 	"""Read active first. A concurrent seal can make it overlap the last archive."""
 	data = _active(path)
+	if metrics is not None:
+		metrics["active_bytes"] = len(data) if data or Path(path).is_file() else None
 	folder = Path(str(path) + ".history")
 	archives = sorted(folder.glob("*.jsonl"))
 	end = 0
@@ -186,19 +191,21 @@ def _snapshot(archives):
 	return State(), 0
 
 
-def _restore(archives, data):
+def _restore(archives, data, metrics=None):
 	"""Only replay segments after the last verified snapshot and the active tail."""
 	state, start = _snapshot(archives)
+	if metrics is not None:
+		metrics.update(snapshot_n=state.n, snapshot=archives[start - 1].with_suffix(".snapshot") if start else None)
 	for part in archives[start:]:
-		replay(_verified(part).splitlines(), state)
+		replay(_verified(part).splitlines(), state, metrics=metrics)
 		if state.n != int(part.name.split("-")[1]):
 			raise KitError(f"Incomplete ledger history at {part}")
-	return replay(data.splitlines(), state)
+	return replay(data.splitlines(), state, metrics=metrics)
 
 
-def load(path):
+def load(path, *, metrics=None):
 	"""Load current values without reading sealed history during normal startup."""
-	return _restore(*_parts(path))
+	return _restore(*_parts(path, metrics=metrics), metrics=metrics)
 
 
 def history(path, key=None, at=None):

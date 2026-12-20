@@ -177,11 +177,11 @@ def unreg_lines(claim_view=False, rows=None):
 		unreg = [stem(p) for p, t, q, k in rows if k == "UNREGISTERED"]
 		nost = [stem(p) for p, t, q, k in rows if k != "UNREGISTERED"]
 		quiet = [stem(p) for p, t, q, k in rows if q]
-		print(f"UNREGISTERED: {len(unreg)} agent status file(s) changed in 24 h without a final STATUS line and not in the registry"
+		print(PC.terminal_text(f"UNREGISTERED: {len(unreg)} agent status file(s) changed in 24 h without a final STATUS line and not in the registry"
 		      + (": " + ", ".join(unreg[:12]) + (" ..." if len(unreg) > 12 else "") if unreg else "")
 		      + (f"; marked done but NO STATUS LINE: {', '.join(nost[:12])}" if nost else "")
 		      + (f"; QUIET > 1 h: {', '.join(quiet[:12])}" if quiet else "") + " -> `master.py status-all`; register live ones with agent-add"
-		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else ""))
+		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else "")))
 		return len(rows)
 	for p, t, q, k in rows:
 		rel = PC.posix_path(home.rel_repo_path(p))
@@ -189,5 +189,5 @@ def unreg_lines(claim_view=False, rows=None):
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
 		line = PC.latest_agent_status(p, decorated=True) or status_files.status_last(p)
 		label = "DONE " if k == "NO STATUS LINE" else "QUIET > 1 h " if q else ""
-		print(f"{stem(p)} {label}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}")
+		print(PC.terminal_text(f"{stem(p)} {label}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}"))
 	return len(rows)

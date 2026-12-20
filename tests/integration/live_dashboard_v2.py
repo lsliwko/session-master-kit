@@ -296,10 +296,19 @@ try:
 	ok(err_ok(call("POST", "/api/v2/tasks", {"title": ""}, ORIGIN), 422, "unprocessable"), "empty title is 422")
 	st, tnew, _h = call("GET", "/api/v2/tasks/%s" % new_id)
 	ver = tnew["data"].get("edit_version")
+	detail = "/api/v2/tasks/T%s?view=" % new_id
+	initial = call("GET", detail + "current")[1]["data"]
+	ok(initial["edit_version"] == ver and not {"history", "trace"}.intersection(initial), "task dialog opens without history")
 	ok(err_ok(call("PATCH", "/api/v2/tasks/%s" % new_id, {"title": "x", "version": "stale"}, ORIGIN), 409, "conflict"), "PATCH with a stale version is 409")
 	st, _b, _h = call("PATCH", "/api/v2/tasks/%s" % new_id, {"title": "Renamed over v2", "description": "d2", "version": ver}, ORIGIN)
 	ok(st == 200 and "Renamed over v2" in cli("t-list")[1], "PATCH /tasks/{id} edits the task")
+	ok(call("GET", detail + "current")[1]["data"]["title"] == "Renamed over v2", "dialog sees a dashboard edit")
 	cli("t-prerelease", str(new_id), "ready")
+	current = call("GET", detail + "current")[1]["data"]
+	expanded = call("GET", detail + "history")[1]["data"]
+	ok(current["state"] == expanded["state"] == "prerelease" and current["actions"] == ["resume", "close"],
+	   "dialog sees a separate CLI commit before the next panel refresh")
+	ok("history" in expanded and expanded["trace"]["timeline"], "dialog expands history on request")
 	st, pres, _h = call("GET", "/api/v2/panels?ids=tasks")
 	pre = [t for t in pres["data"]["panels"]["tasks"]["data"]["open"] if t["id"] == new_id]
 	ok(bool(pre) and pre[0]["state"] == "prerelease", "pre-release task is listed open with state prerelease")

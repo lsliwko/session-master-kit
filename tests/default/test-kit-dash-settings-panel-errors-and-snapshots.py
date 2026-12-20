@@ -307,6 +307,29 @@ with open(ledger, "ab") as stream:
 _prog, hist = D._load_task_progress_db()
 ok(len(hist.get(7, [])) == 20 and any(r["note"] == "old" for r in hist.get(1, [])), "D25 each task keeps its own newest history rows (T1: %d, T7: %d)" % (len(hist.get(1, [])), len(hist.get(7, []))))
 
+# A dialog read must observe commits and resets even while the panel snapshot is warm.
+from smk.dashboard import task_dialog
+with patch.object(task_dialog.task_tokens, "_progress_history", side_effect=AssertionError("eager history")):
+	first = V2.get_task({}, {"view": ["current"]}, 1)
+ok(first["note"] == "old" and "trace" not in first and "history" not in first, "dialog opens from current progress")
+with open(ledger, "rb") as stream:
+	original = stream.read()
+try:
+	value = dict(state.values["T1/progress"], note="changed")
+	revisions.append(ledger, by="worker", project="home", ts="now", op="progress", put={"T1/progress": value})
+	with patch.object(revisions, "_restore", side_effect=AssertionError("unexpected reload")):
+		changed = V2.get_task({}, {"view": ["current"]}, 1)
+	ok(changed["note"] == "changed" and first["note"] == "old", "an appended revision leaves previous readers intact")
+	with open(ledger, "wb") as stream:
+		stream.write(original)
+	ok(V2.get_task({}, {"view": ["history"]}, 1)["history"][0]["note"] == "old", "a reset discards later reports")
+	with open(ledger, "wb") as stream:
+		stream.write(original.replace(b'"note":"old"', b'"note":"alt"'))
+	ok(V2.get_task({}, {"view": ["current"]}, 1)["note"] == "alt", "equal-length replacement at the same revision")
+finally:
+	with open(ledger, "wb") as stream:
+		stream.write(original)
+
 # ---- D32: show prints the observation ----
 buf = io.StringIO()
 with redirect_stdout(buf):

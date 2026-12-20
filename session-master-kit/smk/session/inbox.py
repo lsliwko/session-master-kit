@@ -173,7 +173,7 @@ def read_inbox(locked=False, dry_run=False, *, wait=None):
 			l = raw.decode("utf-8", "replace")
 			if i not in _INBOX_WARNED:
 				_INBOX_WARNED.add(i)
-				print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, l[:60]), file=sys.stderr)
+				print("WARNING: inbox line %d is not a valid post (kept as a placeholder): %s" % (i, PC.terminal_text(l[:60])), file=sys.stderr)
 			p = {"ts": "", "from": "?", "pid": None, "text": "(unreadable post, inbox line %d)" % i, "corrupt": True, "raw": l[:2000]}
 		if home.PROJECTS:
 			p.setdefault("project_id", "home")
@@ -239,7 +239,7 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 		if not to and lock and lock.get("pid") and lock.get("pid") == entry["pid"]:	# the poster IS the master: nobody to forward to
 			print(f"posted #{n}; you are the master: the post waits in the inbox for older or other sessions (`master.py inbox`)")
 		else:
-			print(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}")
+			print(PC.terminal_text(f"posted #{n}" + (f" (to {to})" if to else "") + f"; now message the same text to: {target}"))
 	signals.emit("inbox_post", n=n, sender=sender, text=text, master=(lock or {}).get("name"), inbox_path=master_lock.INBOX)	# 10.1.0
 	return n
 
@@ -275,7 +275,7 @@ def inbox_collapse(unread, full=False, lock=None):
 			done.add(key)
 			ids = ",".join(re.findall(r"\bT\d+\b", " ".join(x["text"] for _, x in g))[:12])
 			lines.append(f"{tag}#{g[0][0]}-#{g[-1][0]} {g[-1][1]['ts']} {e['from']}: \"{key[2][:80]}\" x{len(g)}" + (f" ({ids}{',...' if len(g) > 12 else ''})" if ids else ""))
-	return len(own), lines
+	return len(own), [PC.terminal_text(line) for line in lines]
 
 
 def inbox(recipient=None, full=False):
@@ -287,13 +287,16 @@ def inbox(recipient=None, full=False):
 		unread = [(i, e) for i, e in unread if e.get("to") == recipient]
 	own, lines = inbox_collapse(unread, full, master_lock.read_lock())
 	if not lines:
-		print(f"inbox empty ({handled} handled)" + (f" for {recipient}" if recipient else "") + (f"; {own} own post(s) skipped" if own else ""))
+		print(PC.terminal_text(f"inbox empty ({handled} handled)" + (f" for {recipient}" if recipient else "") + (f"; {own} own post(s) skipped" if own else "")))
 		return
 	for l in lines:
 		print(l)
 	if own:
 		print(f"({own} own post(s) skipped; inbox --full shows all)")
-	print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
+	if recipient:
+		print("-> Review the unfiltered inbox (master.py inbox) before acknowledging posts.")
+	else:
+		print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
 def _advance_handled(posts, cur):

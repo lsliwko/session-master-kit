@@ -143,12 +143,12 @@ def similar_tasks(title, task, entries, limit=3):
 	return [(n, t) for _, n, t in sorted(found)[:limit]]
 
 
-def editable_task_ids(imported_paused=False):
+def editable_task_ids(imported_paused=False, *, events=None, started=None):
 	"""Exclude previous work even after a task is paused, marked idle or reopened. With imported_paused a task that
 	ledger-import read as PAUSED counts as not started."""
 	ids = set()
 	idle = ("open", "idle")
-	for ev in store.ledger_events(False):
+	for ev in store.ledger_events(False) if events is None else events:
 		if ev.get("kind") != "t" or not str(ev.get("id")).isdigit():
 			continue
 		n, event = int(ev["id"]), ev.get("event")
@@ -162,7 +162,7 @@ def editable_task_ids(imported_paused=False):
 			ids.discard(n)
 	if ids:
 		from smk.ledger import progress
-		ids.difference_update(progress.started_ids())
+		ids.difference_update(progress.started_ids() if started is None else started)
 	return ids
 
 

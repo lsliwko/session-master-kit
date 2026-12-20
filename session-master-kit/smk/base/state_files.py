@@ -175,6 +175,7 @@ class locked:
 					raise lock_timeout(self.path, began, f)
 				time.sleep(PC.backoff(n, 0.005, 0.1))
 				n += 1
+			self.began, self.acquired = began, time.monotonic()
 			record_lock(f, identity)
 		except BaseException:
 			f.close()

@@ -76,6 +76,40 @@ class StatusList(unittest.TestCase):
 			self.assertTrue(self.master.tooling_main("status-all", args))
 		return out.getvalue()
 
+	def test_terminal_controls(self):
+		"""Clean the displayed status excerpt while preserving the handoff and the original file."""
+		raw = "STATUS: HANDOFF\t日本語\x1b[2J\x9dtitle\x07!\n".encode()
+		path = self.status("worker", raw)
+		self.status("other", b"progress\x1b[31m!\n")
+		self.master.write_procs([self.agent("worker", tasks=[3]), self.agent("other", orphaned=True)])
+		for args in ((), ("--full",)):
+			out = self.view(*args)
+			self.assertIn("worker HANDOFF", out)
+			self.assertIn(" | STATUS: HANDOFF\t日本語 [2J title !", out)
+			self.assertIn("master.py brief worker --continue", out)
+			self.assertIn(" | progress [31m!", out)
+			self.assertNotRegex(out, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+		self.assertEqual(path.read_bytes(), raw)
+
+	def test_terminal_controls_in_fallback_rows(self):
+		"""Keep missing-file diagnostics and unregistered reports readable without changing the input."""
+		from smk.agents import unregistered
+		raw = "still working\t日本語\x1b[31m!\x9c\n".encode()
+		path = self.status("unknown", raw)
+		self.master.write_procs([dict(self.agent("absent"), owner="lead\x1b[2J")])
+		for args in ((), ("--full",)):
+			out = self.view(*args)
+			self.assertIn("(lead [2J), no status file", out)
+			if args:
+				self.assertIn("unknown UNREGISTERED", out)
+				self.assertIn(" | still working\t日本語 [31m! ", out)
+			self.assertNotRegex(out, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+		self.assertEqual(path.read_bytes(), raw)
+		with redirect_stdout(io.StringIO()) as summary:
+			unregistered.unreg_lines(claim_view=True, rows=[("file\x1b[2J.md", 0, False, "UNREGISTERED")])
+		self.assertIn("file [2J", summary.getvalue())
+		self.assertIn("master.py status-all", summary.getvalue())
+
 	def test_terminal_markers_and_followups(self):
 		"""Read latest markers across later notes, token lines and Markdown."""
 		for marker in (b"STATUS: DONE (2025-04-05)", b"**STATUS: DONE**", b"- **STATUS:** DONE", b"2. STATUS: DONE"):
@@ -140,7 +174,7 @@ class StatusList(unittest.TestCase):
 		self.tasks.write_text("# Tasks\n\n## Open\n\n### T3 | Verify\n- Status: open\n\n## Done\n", encoding="utf-8")
 		row = dict(state="blocked", note="Needs sample data", updated_at=1000)
 		self.assertNotIn("Needs sample data", self.view())
-		lf.put(self.ledger, {"T3/progress": row})
+		lf.put(self.ledger, {"T3/progress": row}, op="progress-state")
 		self.assertIn("T3 [blocked: Needs sample data]", self.view())
 		registered = patch.object(self.master, "load_plugins", return_value=[{"state": "loaded", "task_progress": object(), "status": [], "name": "task_progress", "warnings": []}])
 		registered.start()
@@ -150,12 +184,55 @@ class StatusList(unittest.TestCase):
 		with redirect_stdout(out):
 			self.master.tooling_main("t-list", [])
 		self.assertIn("T3 [blocked: Needs sample data]", out.getvalue())
+		self.assertNotIn("note from", out.getvalue())
 		lf.put(self.ledger, {"T3/progress": dict(row, note="paused until after review", origin="pause")})
 		plugin = tkit.load_path("status_progress", ROOT / "examples/plugins/task_progress.py")
 		book = lf.Progress(self, self.project, plugin)
 		book.change(3, "resume", ts="2025-01-01T00:00:00Z")
 		self.assertEqual(book.row(3)["note"], "")
 		self.assertNotIn("paused until after review", self.view())
+
+	def test_blocker_note_time(self):
+		"""Keep the note's own time across estimates and show replacements beside dependency waits."""
+		from smk.base import timefmt
+		_, revisions = lf.modules()
+
+		def record(stamp, note, updated):
+			"""Write a progress revision with a separate general update time."""
+			row = dict(state="blocked", note=note, updated_at=updated)
+			revisions.append(self.ledger, by="master", project="home", ts=stamp, op="progress", put={"T3/progress": row})
+
+		def listing(*args):
+			"""Capture t-list with a fixed local day."""
+			out = io.StringIO()
+			local, today = time.localtime, timefmt.parse_local("2025-05-03T12:00:00")
+			with redirect_stdout(out), patch.object(time, "localtime", side_effect=lambda ts=None: local(today if ts is None else ts)):
+				self.master.tooling_main("t-list", list(args))
+			return out.getvalue()
+
+		record("2025-05-01T08:13:00", "Needs sample data", 1000)
+		record("2025-05-03T09:00:00", "Needs sample data", 2000)
+		self.assertNotIn("note from", self.view())
+		before = self.ledger.read_bytes()
+		self.assertIn("[blocked: Needs sample data (note from 2025-05-01)]", listing())
+		self.assertIn("- BLOCKED: Needs sample data (note from 2025-05-01)", listing("--full"))
+		self.assertEqual(before, self.ledger.read_bytes())
+		record("2025-05-03T08:13:00", "Needs review", 3000)
+		self.assertIn("[blocked: Needs review (note from 08:13)]", listing("--flat"))
+		lf.append(self.ledger, dict(kind="t", id=4, event="add", title="Prepare"),
+		          dict(kind="t", id=3, event="block", on=["T4"], reason="Waiting for data", date="2025-05-03"))
+		text = listing()
+		self.assertIn("retry when T4 closes or reaches pre-release", text)
+		self.assertIn("Needs review (note from 08:13) —", text)
+		record("2025-05-03", "Check input", 4000)
+		self.assertIn("Check input (note from 2025-05-03)", listing())
+		record("unknown", "Verify input", 5000)
+		record("2025-05-03T12:00:00", "Verify input", 6000)
+		self.assertIn("Verify input —", listing())
+		record("2025-05-03T12:15:00", "", 7000)
+		self.assertNotIn("note from", listing())
+		record("2025-05-03T12:30:00", "Verify input", 8000)
+		self.assertIn("Verify input (note from 12:30)", listing())
 
 	def test_relink_running_agent(self):
 		"""Adding a task link to a foreground run preserves its launch and observed model."""
@@ -234,7 +311,7 @@ class StatusList(unittest.TestCase):
 		self.assertNotIn("QUIET", full)
 
 	def test_handoffs_need_open_tasks_and_no_successor(self):
-		"""An open handoff stays visible until a successor is registered or all linked tasks close."""
+		"""An unverified successor leaves an open handoff actionable in both views."""
 		for name in ("waiting", "replaced", "closed", "in-place"):
 			self.status(name, b"STATUS: HANDOFF\n- handed over the report\n")
 		self.status("in-place", b"STATUS: HANDOFF\n- 2025-04-06 11:00 successor briefed: continue.md\n")
@@ -251,12 +328,46 @@ class StatusList(unittest.TestCase):
 		self.assertIn("brief waiting --continue", short)
 		self.assertIn("t3-successor UNKNOWN", short)
 		self.assertIn("in-place UNKNOWN", short)
-		self.assertNotIn("replaced HANDOFF", short)
+		self.assertIn("replaced HANDOFF", short)
+		self.assertIn("brief replaced --continue", short)
 		self.assertNotIn("closed HANDOFF", short)
 		full = self.view("--full")
 		self.assertIn("closed HANDOFF", full)
 		self.assertIn("replaced HANDOFF", full)
-		self.assertNotIn("brief replaced --continue", full)
+		self.assertIn("brief replaced --continue", full)
+		self.assertNotIn("brief closed --continue", full)
+
+	def test_only_verified_successors_cover_handoffs(self):
+		"""A failed attempt or a registration alone cannot settle a handoff."""
+		pending = ("failed", "conflict", "registered", "unproven", "elsewhere")
+		covered = ("live", "completed", "retried")
+		agents = []
+		for name in pending + covered:
+			self.status(name, b"STATUS: HANDOFF\n")
+			agents.append(self.agent(name, tasks=[1, 3]))
+		paths = {e["agent"]: e["status"] for e in agents}
+		self.status("bad", b"STATUS: FAILED\n")
+		self.status("ok", b"STATUS: DONE\n")
+		self.status("exit", b"STATUS: DONE\n")
+		agents.extend([
+			self.agent("bad", continues=[paths["failed"], paths["retried"]]),
+			self.agent("exit", continues=[paths["conflict"]], worker_rc=1, worker_exit=True),
+			self.agent("queued", continues=[paths["registered"]], what="registered by master.py brief"),
+			self.agent("bare", continues=[paths["unproven"]], done=True),
+			self.agent("other", continues=[paths["elsewhere"]], project_id="other", outcome="DONE"),
+			self.agent("working", continues=[paths["live"]], worker_pid=123, worker_lstart="stamp"),
+			self.agent("ok", continues=["./" + paths["completed"], paths["retried"]]),
+		])
+		self.master.write_procs(agents)
+		with patch.object(self.master, "owner_state", return_value="alive"):
+			short, full = self.view(), self.view("--full")
+		for state in ("bad FAILED", "exit FAILED", "queued REGISTERED", "working RUNNING"):
+			self.assertIn(state, short)
+		for name in pending + covered:
+			self.assertEqual(name + " HANDOFF" in short, name in pending, name)
+			self.assertIn(name + " HANDOFF", full)
+			for view in (short, full):
+				self.assertEqual("brief " + name + " --continue" in view, name in pending, name)
 
 	def test_periodic_closes_only_proven_inactive_unkept_reports(self):
 		"""Log the close count, keep live/held reports, and retry after the blockers clear."""

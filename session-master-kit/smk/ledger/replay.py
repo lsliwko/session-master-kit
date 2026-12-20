@@ -149,6 +149,11 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 	ACTIVE_WAITS receives the unmet references and open questions for each task the wait currently blocks.
 	DEPENDENCIES receives the current stored waits, including paused and satisfied waits. ANNOUNCED receives their released task IDs.
 	AUTHOR receives the author-started conversations outside the open queue."""
+	return _replay(kind, events, waits, active_waits, dependencies, announced, author, threads)
+
+
+def _replay(kind, events, waits=None, active_waits=None, dependencies=None, announced=None, author=None, threads=None, *, question_view=None):
+	"""A paired refresh can supply its own question replay for task dependency checks."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	author_ids = set()
 	actions_done = {}
@@ -279,7 +284,7 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 			state[n] = "open"
 			closed.remove(n)
 	if waits:	# BLOCKED is derived from unmet dependencies
-		busy, open_questions = _open_numbers(events, blocks, state, waits)
+		busy, open_questions = _open_numbers(events, blocks, state, waits, question_view()[0] if question_view else None)
 		owners = store.project_ids(events) if host.up("PROJECTS") else {}
 		for n, (on, note, d) in waits.items():
 			left = [x for x in on if busy(x, actions_done.get(n, ()))]
@@ -365,10 +370,12 @@ def _finished_jobs(jobs):
 	return finished
 
 
-def _open_numbers(events, blocks, state, waits):
+def _open_numbers(events, blocks, state, waits, opened=None):
 	"""Return the dependency predicate and open question references. A task dependency lasts until pre-release or closure.
 	A number without events counts as closed when it was archived (watermark), else as open."""
-	questions = {"Q%d" % q_num(b) for b in ledger_replay("q", events)[0]}
+	if opened is None:
+		opened = ledger_replay("q", events)[0]
+	questions = {"Q%d" % q_num(b) for b in opened}
 	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in events if ev.get("event") in ("add", "ask")}
 	marks = {str(ev.get("kind")).upper(): int(format._num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
 	version = _release_version(host.up("kit_version")()) if any(ref.startswith("version ") for refs, _, _ in waits.values() for ref in refs) else None

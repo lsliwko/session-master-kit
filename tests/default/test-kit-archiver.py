@@ -192,7 +192,9 @@ class Archiver(unittest.TestCase):
 		self.assertEqual(rc, 0, err)
 		self.assertIn("T3", out, "an archived id was reused: " + out)
 		snap = tree()
-		cli("archive-state", "--only", "ledger", "--older-than", "1")
+		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "1")
+		self.assertEqual(rc, 0, err)
+		self.assertIn("archived 0 closed item", out)
 		self.assertEqual(tree(), snap, "second ledger run changed files")
 
 	def test_ledger_truncated_line_loses_no_other_event(self):

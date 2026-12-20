@@ -73,9 +73,9 @@ def rows(state=None):
 	return [row(values, tid) for tid in sorted(int(k[1:-9]) for k in values if re.fullmatch(r"T\d+/progress", k))]
 
 
-def started_ids():
+def started_ids(state=None):
 	"""A reset or reopen must never make prior work editable."""
-	return {r["task_id"] for r in rows() if r.get("ever_started") or r["state"] != "idle"
+	return {r["task_id"] for r in rows(state) if r.get("ever_started") or r["state"] != "idle"
 	        or (r.get("progress_pct") or 0) > 0 or (r.get("accumulated_seconds") or 0) > 0}
 
 

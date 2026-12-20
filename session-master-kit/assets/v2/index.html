@@ -663,6 +663,34 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></div>
 </div>
 
+<div data-panel="ledger" :class="panelClass('ledger')" x-show="!isHidden('ledger')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Ledger</h3>
+    <div class="card-actions">
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'ledger' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <template x-for="stats in (d('ledger')?.files || [])" :key="stats.id"><section class="mb-3">
+      <h4 class="text-break mb-2">
+        <template x-if="stats.active_bytes != null"><a :href="'/api/v2/ledgers/' + stats.id + '/file'" target="_blank" rel="noopener" x-text="stats.name"></a></template>
+        <span x-show="stats.active_bytes == null" x-text="stats.name"></span>
+      </h4>
+      <dl class="row mb-2">
+        <dt class="col-6">Active file</dt><dd class="col-6" x-text="stats.active_bytes == null ? '—' : fmtBytes(stats.active_bytes)"></dd>
+        <dt class="col-6">Total lines</dt><dd class="col-6" x-text="stats.lines?.toLocaleString() ?? '—'"></dd>
+        <dt class="col-6">Last verified snapshot</dt><dd class="col-6 text-break" x-text="stats.snapshot_mtime || (stats.since_snapshot == null ? 'None' : '—')" title="Snapshot file modification time (UTC)"></dd>
+        <dt class="col-6">Lines since snapshot</dt><dd class="col-6" x-text="stats.since_snapshot?.toLocaleString() ?? '—'"></dd>
+        <dt class="col-6">Average lines/s</dt><dd class="col-6"><span x-text="stats.lines_per_second == null ? '—' : Number(stats.lines_per_second.toPrecision(4))"></span>
+          <div class="small text-secondary" x-show="stats.interval_s != null" x-text="(stats.since_snapshot == null ? 'Since first revision' : 'Since snapshot') + ' · ' + fmtDur(stats.interval_s)"></div></dd>
+      </dl>
+      <table class="table table-sm mb-2"><thead><tr><th>Ledger lock</th><th>Average</th><th>p95</th></tr></thead><tbody>
+        <tr><td>Wait</td><td x-text="fmtMs(stats.wait_avg_ms)"></td><td x-text="fmtMs(stats.wait_p95_ms)"></td></tr>
+        <tr><td>Hold</td><td x-text="fmtMs(stats.hold_avg_ms)"></td><td x-text="fmtMs(stats.hold_p95_ms)"></td></tr>
+      </tbody></table>
+      <div class="small text-secondary" x-text="stats.samples ? stats.samples + ' local samples (latest ' + stats.sample_limit + ' retained)' : 'No local lock samples.'"></div>
+      <div class="small text-secondary">Sampled outer ledger file locks only. Excludes timeouts and other guards.</div>
+    </section></template>
+  </div></div>
+</div>
+
 <div data-panel="sqlite" :class="panelClass('sqlite')" x-show="!isHidden('sqlite')">
   <div class="card"><div class="card-header"><h3 class="card-title">SQLite</h3>
     <div class="card-actions d-flex gap-2 align-items-center">
@@ -775,14 +803,17 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="mb-2" x-show="modal.task.extra_instructions"><div class="kpi-label">Extra instructions</div><pre class="pre-wrap mb-0" x-text="modal.task.extra_instructions"></pre></div>
       <div class="mb-2" x-show="modal.task.excerpt"><div class="kpi-label" x-text="modal.task.state === 'done' ? 'Completion summary' : 'Recent progress'"></div><pre class="pre-wrap mb-0" x-text="modal.task.excerpt"></pre></div>
       <dl class="row g-0 small"><template x-for="(r, i) in taskRows(modal.task)" :key="i"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9 task-wait" x-text="r[1]"></dd></div></template></dl>
-      <details class="mb-2" x-show="(modal.task.fields || []).filter(f => f.key !== 'Task').length || (modal.task.history || []).length || modal.task.cli"><summary class="small text-secondary">Ledger fields, progress reports and command line</summary>
+      <details class="mb-2" @toggle="if ($event.target.open) loadTaskHistory()"><summary class="small text-secondary">Ledger fields, progress reports and command line</summary>
+      <div class="small" role="status" x-show="modal.loadingHistory">Loading progress reports…</div>
       <dl class="row g-0 small"><template x-for="f in (modal.task.fields || []).filter(f => !['Task', 'Extra instructions'].includes(f.key))" :key="f.key"><div class="d-contents"><dt class="col-3" x-text="f.key"></dt><dd class="col-9" x-text="f.value"></dd></div></template></dl>
       <table class="table table-sm" x-show="(modal.task.history || []).length"><thead><tr><th>Time</th><th>By</th><th>State</th><th>%</th><th>Est</th><th>Rem</th><th>Note</th></tr></thead>
         <tbody><template x-for="(h, i) in (modal.task.history || [])" :key="i"><tr><td x-text="h.time"></td><td x-text="h.actor"></td><td x-text="h.state"></td><td x-text="h.progress_pct != null ? h.progress_pct + '%' : '—'"></td>
           <td x-text="fmtDur(h.est_seconds)"></td><td x-text="fmtDur(h.remaining_seconds)"></td><td x-text="h.note"></td></tr></template></tbody></table>
       <div class="small text-secondary">Report progress from the command line:</div><pre class="pre-wrap" x-text="modal.task.cli"></pre>
       </details>
-      <details class="mb-2" x-show="modal.task.trace"><summary class="small text-secondary">History</summary>
+      <details class="mb-2" @toggle="if ($event.target.open) loadTaskHistory()"><summary class="small text-secondary">History</summary>
+        <div class="small" role="status" x-show="modal.loadingHistory">Loading history…</div>
+        <div class="small" x-show="modal.task.history && !modal.task.trace">No history recorded.</div>
         <div class="small" x-show="modal.task.trace"><template x-for="(r, i) in ((modal.task.trace || {}).timeline || [])" :key="i"><div><span class="text-secondary" x-text="r.time + ' ' + r.kind"></span> <span x-text="r.text"></span></div></template>
           <div class="text-warning" x-show="((modal.task.trace || {}).missing || []).length" x-text="'Missing: ' + ((modal.task.trace || {}).missing || []).join('; ')"></div></div>
       </details>

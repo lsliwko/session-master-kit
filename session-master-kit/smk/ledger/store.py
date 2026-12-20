@@ -1,6 +1,9 @@
 """Ledger projection, project write lock, atomic publication and ownership checks."""
+import hashlib
+import math
 import os
 import threading
+import time
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
@@ -23,9 +26,14 @@ def _is_event(ev):
 	return isinstance(ev, dict) and "kind" in ev and "id" in ev and "event" in ev
 
 
-def ledger_events(warn=True):
+def ledger_events(warn=True, *, metrics=None):
 	"""Read the current facts from the single revision store. Invalid history fails closed."""
-	return records.active(revisions.load(places.ledger_path()))
+	path = places.ledger_path()
+	info = {} if metrics is not None else None
+	state = revisions.load(path, metrics=info)
+	if metrics is not None:
+		metrics.update(_ledger_metrics(state.n, info))
+	return records.active(state)
 
 
 def project_ids(events):
@@ -86,18 +94,76 @@ def _ledger_flock_path():
 	return places.ledger_path() + ".flock"
 
 
-def _with_ledger_lock(fn):
+_LOCK_SAMPLES = 128
+
+
+def _sample_path(lock_path=None):
+	"""Keep timings local to this state directory and ledger, including file overrides."""
+	key = hashlib.sha256(os.fsencode(os.path.abspath(lock_path or _ledger_flock_path()))).hexdigest()[:16]
+	return os.path.join(host.up("STATE"), "ledger-lock-" + key + ".json")
+
+
+def _samples(rows):
+	"""Bound the window and reject incomplete, negative and non-finite pairs."""
+	return [row for row in rows[-_LOCK_SAMPLES:] if isinstance(row, list) and len(row) == 2
+	        and all(type(v) in (int, float) and 0 <= v < 2**63 for v in row)]
+
+
+def _record_lock(path, lock):
+	"""After release, save one outer acquisition without waiting for another sampler."""
+	try:
+		pair = [(lock.acquired - lock.began) * 1000, (time.monotonic() - lock.acquired) * 1000]
+		PC.state_files().update_json(_sample_path(path), lambda rows: _samples(rows + [pair]),
+		                             default=[], wait=0, fsync=False)
+	except Exception:
+		pass	# Diagnostics must never mask the command's result or exception.
+
+
+def _ledger_metrics(total, info):
+	"""Measure growth since the verified snapshot, or after revision one before the first snapshot."""
+	try:
+		stamp = info["snapshot"].stat().st_mtime if info["snapshot"] else None
+	except OSError:
+		stamp = None
+	since = total - info["snapshot_n"] if info["snapshot_n"] else None
+	start = stamp if since is not None else timefmt.parse_local(info.get("first_ts"))
+	now = time.time()
+	elapsed = now - start if start is not None and start < now else None
+	growth = since if since is not None else total - 1
+	rows = _samples(PC.state_files().read_json(_sample_path(), default=[], kind=list))
+	result = dict(active_bytes=info["active_bytes"], lines=total, since_snapshot=since,
+	              snapshot_mtime=timefmt.format_utc(stamp) if stamp is not None else None,
+	              interval_s=elapsed, lines_per_second=growth / elapsed if elapsed else None,
+	              samples=len(rows), sample_limit=_LOCK_SAMPLES)
+	for index, name in enumerate(("wait", "hold")):
+		values = sorted(row[index] for row in rows)
+		result[name + "_avg_ms"] = sum(values) / len(values) if values else None
+		result[name + "_p95_ms"] = values[math.ceil(.95 * len(values)) - 1] if values else None
+	return result
+
+
+def _with_ledger_lock(fn, *, sample_if=None):
 	"""Acquire co-located ledger flock (re-entrant within the same process) and run fn(); a lock that stays busy raises state_files.LockTimeout."""
 	with _LEDGER_THREAD_LOCK:
 		if _LEDGER_LOCK_HELD[0] > 0:
 			return fn()
 		wait = host.get("LOCK_WAIT", None)	# set in a hook
-		with PC.state_files().locked(_ledger_flock_path(), PC.state_files().COMMAND_WAIT if wait is None else wait, suffix=""):
-			_LEDGER_LOCK_HELD[0] += 1
-			try:
-				return fn()
-			finally:
-				_LEDGER_LOCK_HELD[0] -= 1
+		path = _ledger_flock_path()
+		lock = None
+		sample = True
+		try:
+			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT if wait is None else wait, suffix="") as lock:
+				_LEDGER_LOCK_HELD[0] += 1
+				try:
+					result = fn()
+					if sample_if is not None:
+						sample = sample_if(result)
+					return result
+				finally:
+					_LEDGER_LOCK_HELD[0] -= 1
+		finally:
+			if lock is not None and sample:
+				_record_lock(path, lock)
 
 
 def kit_checkout_guard(path):

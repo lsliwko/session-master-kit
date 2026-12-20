@@ -11,11 +11,14 @@ from smk.dashboard import shared
 from smk.dashboard import task_tokens
 
 
-def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progress=None):
+def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progress=None, prio_overrides=None, model_overrides=None,
+                          *, current=None, block=None, active_waits=None):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from the project ledger."""
 	progress_by_id, history_by_id = progress or task_tokens._load_task_progress_db()
-	prio_overrides = actions_core._load_task_priority_overrides()
-	model_overrides = actions_core._load_task_model_overrides()
+	if prio_overrides is None:
+		prio_overrides = actions_core._load_task_priority_overrides()
+	if model_overrides is None:
+		model_overrides = actions_core._load_task_model_overrides()
 	imp_rank_map = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
 	worker_starts = {}
@@ -38,11 +41,14 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 	tasks_detail = []
 	block_reasons = {}
 	try:
-		active_waits = {}
+		active_waits = {} if active_waits is None else active_waits
 		dependencies = {} if dependencies is None else dependencies
 		ledger = shared.ledger
-		_, opn_t, _ = ledger.t_load(active_waits, dependencies)
-		editable = ledger.editable_task_ids()
+		if current is None:
+			_, opn_t, _ = ledger.t_load(active_waits, dependencies)
+			editable = ledger.editable_task_ids()
+		else:
+			opn_t, editable = [block], current.editable
 		for block in sorted(opn_t, key=ledger.t_num):
 			first = block.splitlines()[0] if block else ""
 			open_tasks.append(first.replace("### ", "", 1))
@@ -155,7 +161,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 				item["elapsed_seconds"] = max(item["elapsed_seconds"], item["agent_elapsed_s"])
 			item["running_models"] = worker_models.get(tid, [])
 			item["devices"] = sorted(worker_devices.get(tid, ()))
-			task_tokens._apply_started_progress(item, min(starts) if starts else None)
+			task_tokens._apply_started_progress(item, min(starts) if starts else None, current.durations if current else None)
 			ov_pm = model_overrides.get(str(tid)) or {}
 			item["override_provider"] = str(ov_pm.get("provider") or "")
 			item["override_model"] = str(ov_pm.get("model") or "")
@@ -169,19 +175,21 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 	except OSError:	# an unreadable ledger is a failed panel, not an empty one
 		raise
 	except Exception:
-		pass
+		if current is not None:
+			raise
 	return open_tasks, tasks_detail
 
 
-def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=None):
+def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=None, model_overrides=None, *, current=None, block=None):
 	"""Collect recently completed tasks with progress/timing metadata so the dashboard stays informative when open_tasks == 0.
 	With ONLY (a task number) collect just that completed task, however old, and let read errors propagate so a failure is not taken for absence."""
 	progress_by_id, history_by_id = progress or task_tokens._load_task_progress_db()
-	model_overrides = actions_core._load_task_model_overrides()
+	if model_overrides is None:
+		model_overrides = actions_core._load_task_model_overrides()
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
 	done_events = {}
 	try:
-		for ev in shared.ledger.ledger_events(False):
+		for ev in shared.ledger.ledger_events(False) if current is None else current.events:
 			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
 	except OSError:
 		raise
@@ -190,7 +198,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			raise
 	done_detail = []
 	try:
-		_, _, done_t = shared.ledger.t_load()
+		done_t = shared.ledger.t_load()[2] if current is None else [block]
 		picked = [b for b in done_t if shared.ledger.t_num(b) == only][-1:] if only is not None else reversed(done_t[-limit:])
 		for block in picked:
 			tid = shared.ledger.t_num(block)

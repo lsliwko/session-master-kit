@@ -69,13 +69,20 @@ def compare(project, kit, config, record_path, examples=None):
 	else:
 		current = previous
 	paths = _plugins(project, kit, config)
+	installed = record.get("_installed")
+	installed = installed if isinstance(installed, list) else older
 	rows, outdated = [], {}
 	for name in sorted(paths.keys() | current.keys()):
 		path = paths.get(name)
 		compare_path = None
 		base = previous.get(name)
 		if not path or not os.path.lexists(path):
-			reason = "missing" if name in paths else "missing (optional example)"
+			if name in paths or name in installed:
+				reason = "missing"
+			elif examples is None:
+				continue  # Claims omit optional examples never seen in the project.
+			else:
+				reason = "missing (optional example)"
 		elif name not in current:
 			reason = "local only" if checkout or previous else "unknown baseline"
 		else:
@@ -97,6 +104,9 @@ def compare(project, kit, config, record_path, examples=None):
 	# Retain proof of an unchanged old copy across upgrades, without promoting local edits to examples.
 	if not checkout or None in current.values():
 		return rows, None
+	present = sorted(name for name in current if paths.get(name) and os.path.isfile(paths[name]))
+	if present:
+		current["_installed"] = present
 	if outdated:
 		current["_outdated"] = outdated
 	return rows, current

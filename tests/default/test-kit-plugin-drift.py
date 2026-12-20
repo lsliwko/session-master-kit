@@ -81,13 +81,25 @@ class PluginDrift(unittest.TestCase):
 				self.assertFalse(self.record.exists())
 				settings.write_bytes(template.read_bytes())
 
+	def test_optional_claim(self):
+		"""Keep absent examples in previews and warn only for relevant files on claim."""
+		for i in range(11):
+			(self.examples / ("extra%d.py" % i)).write_bytes(b"shipped")
+		self.assertEqual(self.report(False).count("missing (optional example)"), 11)
+		before = self.record.read_bytes()
+		self.assertEqual(self.hint(), "")
+		config = {"plugins": {"enabled": ["extra0"], "files": ["extra1.py"]}}
+		self.assertEqual(self.hint(config).strip(), "Project plugin drift: missing: extra0.py, extra1.py")
+		self.assertEqual(self.record.read_bytes(), before)
+
 	def test_upgrade(self):
 		"""Retain evidence for unchanged copies through repeated previews, upgrades and claims."""
 		example, plugin = self.examples / "sample.py", self.plugins / "sample.py"
 		example.write_bytes(b"one")
 		plugin.write_bytes(b"one")
 		self.assertEqual(self.report(False), "")
-		self.assertEqual(json.loads(self.record.read_text()), {"sample.py": hashlib.sha256(b"one").hexdigest()})
+		self.assertEqual(json.loads(self.record.read_text()), {"sample.py": hashlib.sha256(b"one").hexdigest(),
+		                                                      "_installed": ["sample.py"]})
 		self.assertEqual(self.hint(), "")
 		for step, version in enumerate((b"two", b"two", b"three")):
 			example.write_bytes(version)
@@ -159,6 +171,7 @@ class PluginDrift(unittest.TestCase):
 			with redirect_stdout(io.StringIO()) as preview:
 				self.assertEqual(self.installer.install_kit(str(self.root), dry=True, report_hooks=False), 0)
 			self.assertIn("task_progress.py [equals the example of the previous install (outdated)]", preview.getvalue())
+			self.assertNotIn("would convert", preview.getvalue())
 			self.assertEqual(progress.read_bytes(), stock)
 			self.assertEqual(self.record.read_bytes(), before)
 			self.assertIn("has local edits", preview.getvalue())

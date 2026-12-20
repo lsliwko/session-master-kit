@@ -117,13 +117,22 @@ def status_all(full=False):
 	procs = running.read_procs()
 	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
 	closed = {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}
-	succeeded = {(e.get("project_id", "home"), status_files._norm_status(p)) for e in agents for p in e.get("continues", [])
-	             if status_files._norm_status(p) != status_files._norm_status(e.get("status"))}
+	resolved = [(e, registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state)) for e in agents]
+	succeeded = set()
+	for e, facts in resolved:
+		prior = e.get("continues")
+		project = e.get("project_id", "home")
+		if not isinstance(prior, list) or not prior or not isinstance(project, str) or not project:
+			continue
+		if facts["active"] or (facts["state"] == "DONE" and facts["source"] == "status"):
+			own = status_files._norm_status(e.get("status"))
+			for p in prior:
+				if isinstance(p, str) and p.strip() and (path := status_files._norm_status(p)) != own:
+					succeeded.add((project, path))
 	rows = []
 	active_paths = set()
-	for e in agents:
+	for e, facts in resolved:
 		path = status_files._norm_status(e.get("status"))
-		facts = registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state)
 		st, line = facts["state"], facts["reason"] or facts["line"]
 		if st == "DONE" and not full:
 			continue
@@ -153,12 +162,14 @@ def status_all(full=False):
 		if sp and os.path.exists(sp):
 			if st == "DONE" and e.get("done") and not status_files._looks_finished(sp):
 				st = "DONE NO STATUS LINE"
-			print(f"{e['agent']} {st}{tags} ({e['owner']}), status {timefmt.ago(os.path.getmtime(sp))} old | {(line or status_files.status_last(sp))[:140]}{hint}")
+			row = f"{e['agent']} {st}{tags} ({e['owner']}), status {timefmt.ago(os.path.getmtime(sp))} old | {(line or status_files.status_last(sp))[:140]}{hint}"
+			print(PC.terminal_text(row))
 			if full:
-				print(f"    status file: {sp}")
+				print(PC.terminal_text(f"    status file: {sp}"))
 		else:
 			path = sp if full else e.get("status")
-			print(f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + path if path else ''}{' | ' + line[:140] if line else ''}{hint}")
+			row = f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + path if path else ''}{' | ' + line[:140] if line else ''}{hint}"
+			print(PC.terminal_text(row))
 	free = [e for e, st, _, _ in rows if st in registry.execution.RESERVED + ("QUIET",) and not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {sum(st in registry.execution.RESERVED + ('QUIET',) for _, st, _, _ in rows)} reserved agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
@@ -169,7 +180,7 @@ def status_all(full=False):
 	_submod("ledger").print_unhandled_answers()
 	if full:
 		for primary, notes in sorted(helpers.items()):
-			print(f"{os.path.splitext(os.path.basename(primary))[0]} helper files: {', '.join(sorted(notes))}")
+			print(PC.terminal_text(f"{os.path.splitext(os.path.basename(primary))[0]} helper files: {', '.join(sorted(notes))}"))
 		try:
 			closing.close_lines()
 		except Exception:

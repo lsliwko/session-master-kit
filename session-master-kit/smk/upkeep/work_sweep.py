@@ -567,21 +567,35 @@ def run(dry=False, grace_hours=None, out=print):
 	return summary_line(n, size, failed)
 
 
+def _notices(st, agents):
+	"""Keep notices for registered runs only. Older state recorded just the job names."""
+	runs = {name: sorted(str(e.get("run_id") or e.get("added") or "") for e in entries)
+	        for name, entries in agents.items()}
+	saved = st.get("noticed", {})
+	if isinstance(saved, list):
+		saved = {n: runs[n] for n in saved if isinstance(n, str) and n in runs
+		         and all(_agent_state(e) == "DONE" for e in agents[n])}
+	if not isinstance(saved, dict):
+		saved = {}
+	noticed = {n: ids for n, ids in runs.items() if saved.get(n) == ids}
+	return runs, noticed
+
+
 def complete(name, out=print):
 	"""Called by agent-done: remove the folders of the agent NAME when `decide` allows it; otherwise print why they stay (the sweep
 	tries again). Never raises."""
 	try:
 		workers.sweep(M)
 		cfg = settings()
+		ctx = Context() if cfg["enabled"] else None
 		st = _read_state()
-		st.setdefault("noticed", [])
-		if name not in st["noticed"]:
-			st["noticed"].append(name)
-			st["noticed"] = st["noticed"][-500:]
+		runs, noticed = _notices(st, ctx.agents if ctx is not None else _agents())
+		if name in runs and name not in noticed:
+			noticed[name] = runs[name]
+			st["noticed"] = noticed
 			_write_state(st)
-		if not cfg["enabled"]:
+		if ctx is None:
 			return
-		ctx = Context()
 		ctx.at_done = True	# the result of this run counts only now: a later sweep goes by status, tasks and keep-list
 		mine, _ = collect(ctx, job_key=M._job_key(name))
 		mine.sort(key=lambda i: i["kind"] == "work")	# the decision on the work folder is the last line
@@ -607,13 +621,17 @@ def loop_step(now=None):
 			return None
 		now = time.time() if now is None else now
 		st = _read_state()
-		noticed = [n for n in st.get("noticed") or [] if isinstance(n, str)]
 		agents = _agents()
-		fresh = [n for n, es in agents.items() if n not in noticed and all(_agent_state(e) == "DONE" for e in es)]
+		runs, noticed = _notices(st, agents)
+		fresh = {n: runs[n] for n, es in agents.items() if n not in noticed and all(_agent_state(e) == "DONE" for e in es)}
 		due = now - float(st.get("last") or 0) >= cfg["interval_hours"] * 3600
 		if not fresh and not due:
+			if agents and isinstance(st.get("noticed"), list):
+				st["noticed"] = noticed
+				_write_state(st)
 			return None
-		st["noticed"] = (noticed + fresh)[-500:]
+		noticed.update(fresh)
+		st["noticed"] = noticed
 		if due:
 			st["last"] = now
 		_write_state(st)	# before the work: a crash or a slow sweep is not repeated every round

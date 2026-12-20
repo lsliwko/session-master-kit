@@ -88,11 +88,30 @@ def active_seconds(interval, activity, idle=IDLE_GAP_SECONDS):
 	return int(sum(y - x for x, y in zip(pts, pts[1:]) if y - x <= idle))
 
 
-def status_activity(agent):
+def status_index():
+	"""Index the registry once, newest status path first for each agent name and ID."""
+	paths = {}
+	try:
+		for e in reversed(host.up("read_procs")()):
+			if e.get("kind") != "agent" or not isinstance(e.get("status"), str) or not e["status"]:
+				continue
+			p = e["status"]
+			p = p if os.path.isabs(p) else os.path.join(host.up("REPO"), p)
+			for key in (e.get("agent"), e.get("agent_id")):
+				if isinstance(key, str):
+					entries = paths.setdefault(key, [])
+					if p not in entries:
+						entries.append(p)
+	except Exception:
+		pass
+	return paths
+
+
+def status_activity(agent, lookup=status_index):
 	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing).
 	10.8.1: the status file registered for the agent (procs.json "status", e.g. docs/agent-status/<job>-YYYYMMDD.md) first, then
 	<status_dir>/<agent>.md."""
-	for path in _status_paths(agent):
+	for path in _status_paths(agent, lookup):
 		try:
 			with open(path) as f:
 				return [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
@@ -104,22 +123,13 @@ def status_activity(agent):
 _STATUS_PATHS = {}
 
 
-def _status_paths(agent):
+def _status_paths(agent, lookup=status_index):
 	"""Candidate status files of AGENT (registry lookups cached for 60 s per agent name)."""
 	key = str(agent)
 	hit = _STATUS_PATHS.get(key)
 	if hit and time.time() - hit[0] < 60:
 		return hit[1]
-	out = []
-	try:
-		for e in reversed(host.up("read_procs")()):
-			if e.get("kind") == "agent" and key in (e.get("agent"), e.get("agent_id")) and e.get("status"):
-				p = e["status"]
-				p = p if os.path.isabs(p) else os.path.join(host.up("REPO"), p)
-				if p not in out:
-					out.append(p)
-	except Exception:
-		pass
+	out = list(lookup().get(key, ()))
 	out.append(os.path.join(host.up("REPO"), host.up("TOOLING").get("status_dir", "docs/agent-status"), key + ".md"))
 	_STATUS_PATHS[key] = (time.time(), out)
 	return out

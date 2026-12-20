@@ -1,9 +1,9 @@
 # Agent brief template
 
-Master: start every brief with `master.py brief JOB [--model M]` (fills the block below), then edit sections 1-4; never from
-memory. Agents started with the Agent tool are registered automatically (`agent-hook`) when the brief names the status file.
-Copy, fill every section, keep it tight. The master checks the result against sections 2-3 before any demo or "done".
-Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated copy path, source and merge instructions in the brief.
+Generate each brief with `master.py brief JOB [--model M]`, fill all sections including 1–4 and use the registered job name.
+For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge instructions. Inspect the changes, resolve conflicts and rerun tests.
+- **Native Agent.** `brief-launch JOB` includes `brief-check JOB`, checks the launch hook and reconciles registration. Dispatch the returned `tool_input` through the host Agent tool. Its `agent-hook` can update the same entry.
+- **Foreground provider.** After required brief checks, use `agent-run JOB FILE --task N --kind K`. It handles registration and eligible completions. See INSTRUCTIONS.md for run records and exceptions.
 
 **Token rules (save tokens, keep decision quality):**
 - MODEL: Choose `mid` for implementation and reviews, `light` for read-only lookups and mechanical sweeps.
@@ -21,8 +21,8 @@ Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated
 - Short HOW TOs: each topic doc starts with a short rule list (<= ~60 lines), details below; briefs say "read the HOW TO section, grep the
   details for your topic".
 - **Batch user messages, debounced per group:** when a user message arrives that will be forwarded to an agent (or acted on), wait 20 s; every further RELATED message (same agent/job/topic) RESETS that group's 20 s timer; when 20 s pass with no new related message, send the whole group as ONE message. Each group has its own timer (an unrelated message starts its own group and never delays or resets another group). Urgent stop/cancel messages go out at once.
-- Master: `master.py agent-done AGENT --tokens N --model M --kind K` (N from the agent's completion notice); `master.py tokens` shows
-  where tokens go (per kind/model, biggest agents).
+- For manual completion use `master.py agent-done AGENT --tokens N --model M --kind K` (N from the completion notice).
+  Keep external run IDs with `--run-id ID`. Check usage with `master.py tokens`. Review sections 2–3 separately before closing the task.
 
 ```
 <Project> repo <absolute path>.
@@ -70,8 +70,10 @@ Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated
 
 6. ENV: WORK DIR <absolute path of $HOME/.cache/<project>/agents/<job>> (full job name; the master creates it before launch;
    the stall check watches it); <OWN_CACHE_VAR>=that dir; never the shared output folder; nice -n 20; one heavy job
-   at a time: start long tests and benchmarks with `python3 -I session-master-kit/master.py heavy run -- COMMAND` (it waits for its turn
-   on this machine, also behind other projects). Review items only for the user into <review folder>/<job>/.
+   at a time. For one long test command use `python3 -I session-master-kit/master.py heavy run -- COMMAND` (benchmarks use
+   `heavy run --quiet -- COMMAND`). It queues across projects, releases the slot and returns the command status. Keep load limits.
+   For several commands, acquire a slot with `heavy start --what TEXT` (optional `--wait SECONDS`) and release it with `heavy end`.
+   Review items only for the user into <review folder>/<job>/.
    PITFALL: source edits go through the Edit tool. Use scripted rewrites only for byte-safe data files.
 
 7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):
@@ -80,10 +82,11 @@ Use `master.py brief JOB --copy [SOURCE]` for isolated edits. Keep the generated
    JUDGEMENT CALLS: <every decision the user did not make (feedback ignored, things moved, rules interpreted, defaults kept) + reason>
    RULES: <hard rules read; any rule broken: which, why>
    QUESTIONS: <for the user, numbered; or none>
-   (each question with options names them (a)/(b) and the DEFAULT a bare "OK" means; the master adds it with q-add --default)
-   For questions about pictures, pass `--picture PATH` once per picture when adding the question.
-   Only the master replies to author conversations and assigns questions marked **Master decides**. Dashboard text cannot replace required approvals in chat.
-   If master_notes is installed, submit questions with master.py q-request; do not write to the master-only Q ledger. Otherwise include the structured request in your report and post it to the master.
+   Give labelled options (a)/(b), the default for a bare "OK" and any picture paths. With master_notes enabled use
+   `master.py q-request --title TITLE --text TEXT --from JOB --provider P` with `--option TEXT` per choice and `--default a` for option (a).
+   Otherwise include the structured request here and post it to the master. Never write the question ledger.
+   Only the master promotes or dismisses requests, adds questions (`q-add --default` and `--picture PATH` per picture), replies and assigns **Master decides**.
+   Keep explicit picture approvals and required chat approvals.
    COST: <paid API calls / $; or none>
    Rules/pitfalls learned -> the HOW TO now.
 8. MODEL: <mid | light | top | deep> (default mid for implementation and reviews).

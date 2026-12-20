@@ -145,7 +145,7 @@ class UpdateFromArchive(unittest.TestCase):
 		rc, out = self.run_update(Path(self.zip).as_uri(), "--no-self-test")
 		self.assertEqual(rc, 0, out)
 		self.assertIn("--no-self-test", self.install.call_args[0][0])
-		with patch.object(CLI, "download_kit") as download, self.assertRaisesRegex(SystemExit, "usage: update"):
+		with patch.object(CLI, "download_kit") as download, self.assertRaisesRegex(SystemExit, r"(?s)usage: update.*--rollback was removed"):
 			self.run_update("file:///missing.zip", "--rollback")
 		download.assert_not_called()
 		self.install.assert_not_called()

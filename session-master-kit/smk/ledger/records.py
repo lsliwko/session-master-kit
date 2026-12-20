@@ -302,12 +302,14 @@ def facts(state):
 	return out
 
 
-def active(state):
+def active(state, events=None):
 	"""Limit active views to unarchived items, retaining author metadata and issued IDs."""
 	archived = {k[8:] for k in state.values if k.startswith("archive/")}
+	if events is None:
+		events = facts(state)
 	if not archived:
-		return facts(state)
-	rows = [e for e in facts(state) if e["event"] in ("read", "bookmark") or
+		return events
+	rows = [e for e in events if e["event"] in ("read", "bookmark") or
 	        KINDS.get(e["kind"], "") + str(e["id"]) not in archived]
 	for kind, prefix in KINDS.items():
 		if any(key.startswith(prefix) for key in archived):

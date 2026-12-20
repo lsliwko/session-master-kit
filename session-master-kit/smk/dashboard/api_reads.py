@@ -121,7 +121,11 @@ def _find_task(snap, tid):
 
 
 def get_task(_ctx, _query, tid):
-	"""One task with history, field table, open flag and the CLI command that reports progress for it."""
+	"""Return a full task by default or a current or expanded task dialog."""
+	if _query and _query.get("view") in (["current"], ["history"]):
+		from smk.dashboard import task_dialog
+		task, is_open, done = task_dialog.read(api_core._parse_id(tid, "T"), _query["view"] == ["history"])
+		return _task_response(task, is_open, done, view=api_panels._task_view(task, estimate_hint=False))
 	snap = api_core._live_snapshot()
 	task, is_open = _find_task(snap, tid)
 	# Archived answers have no row in the live Questions panel. Resolve them only on opening the task.
@@ -136,7 +140,16 @@ def get_task(_ctx, _query, tid):
 		trace = shared.submod("task_trace").trace(int(task.get("id")))
 	except Exception:
 		trace = None
-	return dict(task, open=is_open, trace=trace, view=api_panels._task_view(task), actions=api_panels._task_actions(task) if is_open else ["reopen"], outstanding=api_panels._outstanding_work(task) if is_open and task.get("state") == "review" else [], times=api_panels._task_times(task, api_panels._done_epochs()),
+	return _task_response(dict(task, trace=trace), is_open, api_panels._done_epochs(), view=api_panels._task_view(task))
+
+
+def _task_response(task, is_open, done, *, view):
+	"""Include the same action, timing and display fields in both dialog and API reads."""
+	times = api_panels._task_times(task, done)
+	if "history" not in task:
+		times["started"] = "See History"
+	return dict(task, open=is_open, view=view, actions=api_panels._task_actions(task) if is_open else ["reopen"],
+	            outstanding=api_panels._outstanding_work(task) if is_open and task.get("state") == "review" else [], times=times,
 	            cli=f'python3 -I session-master-kit/master.py t-est {task.get("id")} --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"')
 
 

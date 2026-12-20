@@ -1,4 +1,5 @@
 """Token and time totals per task and the rows of the token tables; value lists of the ledger fields."""
+from functools import lru_cache
 import os
 from smk.ledger import host
 from smk.ledger import places
@@ -13,6 +14,7 @@ def task_token_summary(events, cut=None):
 	counts); "tokens_known" / "tokens_missing" count the events with and without a count, so a total with a gap is not shown as
 	complete. A run (same run id) that carries seconds in several events counts them once, the first."""
 	out = {}
+	lookup = lru_cache(maxsize=1)(timing.status_index)	# One lazy registry read for all uncached agents in this summary.
 	timed = set()	# (task, run id) whose seconds are already counted
 	for ev in events:
 		if ev.get("kind") != "t" or ev.get("event") != "tokens":
@@ -52,7 +54,7 @@ def task_token_summary(events, cut=None):
 			s.setdefault("intervals", []).append([end - sec, end])
 			s.setdefault("activity", [])
 			if ev.get("agent"):	# only real activity (status-file milestones) counts; a token event end is not activity
-				s["activity"].extend(timing.status_activity(ev["agent"]))
+				s["activity"].extend(timing.status_activity(ev["agent"], lookup))
 	for s in out.values():
 		s["tokens_missing"] += sum(r[1] for r in s.pop("_runs", {}).values() if not r[0])	# runs still without any count
 		union = timing.merge_intervals(s.get("intervals", []))

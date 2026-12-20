@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline regressions for dashboard pricing, task clocks and request-time usage."""
 import datetime
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import sys
@@ -258,6 +260,162 @@ class DashboardAccounting(unittest.TestCase):
 			_, rows = D._collect_tasks_detail(task_usage=D._collect_task_usage_by_id([]))
 		self.assertEqual((rows[0]["state"], rows[0]["paused"], rows[0]["elapsed_seconds"]), ("review", True, 120))
 		self.assertIn("Paused in ledger", API._task_view(rows[0])["parts"])
+
+
+class LedgerPanel(unittest.TestCase):
+	"""Run the panel against private, deterministic revision and lock fixtures."""
+
+	def setUp(self):
+		"""Use a separate ledger and state directory for each test."""
+		self.ledger = shared.ledger
+		from smk.ledger import host, revisions, store
+		self.store, self.rev = store, revisions
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.path = Path(folder.name) / "ledger.jsonl"
+		for scope in (host.read_scope(STATE=folder.name), patch.object(shared.M, "PROJECT", folder.name),
+		              patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path))):
+			scope.__enter__()
+			self.addCleanup(scope.__exit__, None, None, None)
+
+	def panel(self):
+		"""Feed the existing replay result into the same panel dispatch as the live dashboard."""
+		from smk.dashboard import snapshot_live
+		metrics = snapshot_live.ledger_file(self.ledger.ledger_path())
+		with patch.object(self.store.time, "time", return_value=NOW):
+			self.ledger.ledger_events(False, metrics=metrics)
+		return API.panel_data({"ledger_metrics": [metrics]}, "ledger")["files"][0]
+
+	def preview(self, row, status=200, query=""):
+		"""Dispatch the same GET used by the file link without a server or desktop."""
+		headers, statuses = {}, []
+		output = io.BytesIO()
+
+		def write(chunk):
+			"""Fail if the dashboard tries to send the whole large file at once."""
+			self.assertLessEqual(len(chunk), 65536)
+			return output.write(chunk)
+
+		handler = SimpleNamespace(path="/api/v2/ledgers/" + row["id"] + "/file" + query, headers={}, wfile=SimpleNamespace(write=write),
+		                          send_response=statuses.append, send_header=headers.__setitem__, end_headers=lambda: None)
+		API.handle(handler, "GET", {})
+		self.assertEqual(statuses, [status])
+		self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+		self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+		self.assertEqual((headers["Cache-Control"], headers["X-Content-Type-Options"]), ("no-store", "nosniff"))
+		self.assertEqual(int(headers["Content-Length"]), output.tell())
+		return output.getvalue()
+
+	def test_large_ledger_link(self):
+		"""The entire ledger remains readable above the ordinary question preview limit."""
+		paths = shared.submod("question_paths")
+		self.rev.append(self.path, ts=stamp(NOW), by="worker", project="home", op="advance",
+		                put={"next/T": 2}, note="x" * paths.PREVIEW_MAX_BYTES)
+		row = self.panel()
+		self.assertGreater(row["active_bytes"], paths.PREVIEW_MAX_BYTES)
+		self.assertEqual(self.preview(row), self.path.read_bytes())
+		body, _ = paths.QuestionPaths(shared.M.PROJECT).preview(str(self.path))
+		self.assertIn(b"preview limit", body)
+
+	def test_file_rows_and_preview(self):
+		"""Keep metrics separate and restrict a link to the configured ledger even after a change."""
+		args = dict(by="worker", project="home", op="advance", put={"next/T": 2})
+		self.rev.append(self.path, ts=stamp(NOW - 100), **args)
+		first = self.panel()
+		other = self.path.with_name("other ledger.jsonl")
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(other)):
+			self.rev.append(other, ts=stamp(NOW - 10), **args)
+			self.rev.append(other, ts=stamp(NOW - 5), **args)
+			self.store._with_ledger_lock(lambda: None)
+			second = self.panel()
+			self.assertEqual(self.preview(second), other.read_bytes())
+			self.preview(first, 404)
+		rows = API.panel_data({"ledger_metrics": [first, second]}, "ledger")["files"]
+		self.assertEqual([(r["name"], r["lines"], r["samples"], r["lines_per_second"]) for r in rows],
+		                 [(self.path.name, 1, 0, 0), (other.name, 2, 1, .1)])
+		self.assertEqual(self.preview(first), self.path.read_bytes())
+		self.preview(second, 404)
+		self.preview(first, 404, "?path=other%20ledger.jsonl")
+		self.preview(first, 404, "?project=all")
+		self.path.unlink()
+		self.preview(first, 404)
+		self.path.mkdir()
+		self.preview(first, 404)
+		self.path.rmdir()
+		if os.name != "nt":
+			self.path.symlink_to(other)
+			self.preview(first, 404)
+
+	def test_rate_and_snapshot_fallback(self):
+		"""Count revisions even when they overwrite one record or the newest snapshot fails verification."""
+		empty = self.panel()
+		self.assertEqual((empty["lines"], empty["active_bytes"], empty["since_snapshot"], empty["lines_per_second"]), (0, None, None, None))
+		args = dict(by="worker", project="home", op="advance", put={"next/T": 2})
+		self.rev.append(self.path, ts=stamp(NOW - 100), **args)
+		self.rev.append(self.path, ts=stamp(NOW - 90), **args)
+		first = self.panel()
+		self.assertEqual((first["lines"], first["since_snapshot"], first["interval_s"], first["lines_per_second"]), (2, None, 100, .01))
+		with patch.object(self.rev, "SEGMENT_BYTES", 1):
+			self.rev.append(self.path, ts=stamp(NOW - 40), **args)
+			self.rev.append(self.path, ts=stamp(NOW - 10), **args)
+		old, new = sorted(Path(str(self.path) + ".history").glob("*.snapshot"))
+		os.utime(old, (NOW - 50, NOW - 50))
+		os.utime(new, (NOW - 20, NOW - 20))
+		with patch.object(self.rev, "_verified", side_effect=AssertionError("unnecessary history read")):
+			current = self.panel()
+		self.assertEqual((current["active_bytes"], current["lines"], current["since_snapshot"]), (self.path.stat().st_size, 4, 1))
+		self.assertEqual((current["snapshot_mtime"], current["interval_s"], current["lines_per_second"]),
+		                 (self.store.timefmt.format_utc(NOW - 20), 20, .05))
+		new.write_bytes(b"invalid")
+		fallback = self.panel()
+		self.assertEqual((fallback["lines"], fallback["since_snapshot"], fallback["interval_s"], fallback["lines_per_second"]), (4, 2, 50, .04))
+		os.utime(old, (NOW + 1, NOW + 1))
+		self.assertIsNone(self.panel()["lines_per_second"])
+
+	def test_lock_measurements(self):
+		"""Use separate clocks for waiting and holding. Nested calls and failed acquisitions supply no additional sample."""
+		lock = self.store._with_ledger_lock
+		empty = self.panel()
+		self.assertEqual((empty["samples"], empty["wait_avg_ms"], empty["hold_p95_ms"]), (0, None, None))
+		files = self.store.PC.state_files()
+		with patch.object(files, "locked", side_effect=files.LockTimeout("busy")), self.assertRaises(files.LockTimeout):
+			lock(lambda: None)
+		with patch.object(files.time, "monotonic", return_value=1) as clock:
+			def acquire(_file):
+				"""Advance by a quarter second on the first acquisition."""
+				clock.return_value = max(1.25, clock.return_value)
+				return True
+
+			def work():
+				"""Complete a nested call three quarters of a second later."""
+				clock.return_value = 2
+				return lock(lambda: 7)
+
+			with patch.object(files.PC, "lock_try", side_effect=acquire):
+				self.assertEqual(lock(work), 7)
+		one = self.panel()
+		self.assertEqual((one["samples"], one["wait_avg_ms"], one["hold_p95_ms"]), (1, 250, 750))
+		with patch.object(files, "update_json", side_effect=OSError("unwritable")):
+			self.assertEqual(lock(lambda: 42), 42)
+			with self.assertRaisesRegex(ValueError, "unchanged"):
+				lock(lambda: int("unchanged"))
+		self.assertEqual(self.panel()["samples"], 1)
+
+	def test_sample_window(self):
+		"""Use nearest-rank percentiles and skip damaged data without growing the sample file."""
+		path = Path(self.store._sample_path())
+		path.write_text(json.dumps([[n, 2 * n] for n in range(1, 21)] + [[-1, 4], ["bad", 0], None, [10**400, 0]]), encoding="utf-8")
+		stats = self.panel()
+		self.assertEqual((stats["samples"], stats["wait_avg_ms"], stats["wait_p95_ms"]), (20, 10.5, 19))
+		self.assertEqual((stats["hold_avg_ms"], stats["hold_p95_ms"]), (21, 38))
+		limit = stats["sample_limit"]
+		path.write_text(json.dumps([[9999, 9999]] + [[1, 2]] * (limit - 1)), encoding="utf-8")
+		self.store._with_ledger_lock(lambda: None)
+		rows = json.loads(path.read_text(encoding="utf-8"))
+		self.assertEqual(len(rows), limit)
+		self.assertNotIn([9999, 9999], rows)
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path) + ".other"):
+			self.assertEqual(self.panel()["samples"], 0)
 
 
 if __name__ == "__main__":

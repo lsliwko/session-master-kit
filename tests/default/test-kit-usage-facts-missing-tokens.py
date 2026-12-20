@@ -5,6 +5,7 @@ import os
 import datetime
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,6 +44,24 @@ def _trace(events, procs):
 
 class UsageFactsMissingTokens(unittest.TestCase):
 	"""Missing measurements stay unknown; recorded zero and recorded counts keep their value."""
+
+	def test_status_paths_share_one_registry_read(self):
+		"""One summary resolves names, IDs and fallback paths with one registry read."""
+		from smk.ledger import host, timing
+		with tempfile.TemporaryDirectory() as tmp, patch.dict(timing._STATUS_PATHS, clear=True):
+			for name, minute in (("new", 1), ("old", 2), ("fallback", 3)):
+				Path(tmp, name + ".md").write_text(f"- 2026-01-01 00:0{minute} mark\n", encoding="utf-8")
+			rows = [{"kind": "agent", "agent": "job", "agent_id": "alias", "status": n + ".md"} for n in ("old", "new", "missing")]
+			rows.append({"kind": "agent", "agent": "other", "status": 1})
+			events = [_tok(60, agent=name) for name in ("job", "alias", "fallback")]
+			with patch.object(M, "read_procs", return_value=rows) as read, host.read_scope(REPO=tmp, TOOLING={"status_dir": "."}):
+				result = M.task_token_summary(events)[1]
+				self.assertEqual(result["activity"], [timing.format._epoch("2026-01-01 00:0%d" % n) for n in (1, 1, 3)])
+				self.assertEqual(M.task_token_summary(events)[1], result)
+				read.assert_called_once_with()
+				timing._STATUS_PATHS.clear()
+				read.side_effect = OSError("registry unavailable")
+				self.assertEqual(M.task_token_summary(events)[1]["activity"], result["activity"][-1:])
 
 	def test_usagefacts_time_only_event_is_unknown_not_zero(self):
 		"""A time-only record keeps the numeric shape (0) but the note says unknown and has no model entry."""

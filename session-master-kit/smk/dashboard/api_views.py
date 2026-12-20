@@ -26,11 +26,12 @@ PANELS = (
 	("sqlite", "SQLite", api_panels._panel_sqlite),
 	("refusals", "Safety refusals by agent", api_panels._panel_refusals),
 	("test-timings", "Test and CI durations", api_panels._panel_test_timings),
+	("ledger", "Ledger", lambda snap, args: {"files": snap.get("ledger_metrics") or []}),
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
-LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings")
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings", "ledger")
 _VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
-_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes"}
+_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes", "ledger"}
 _VIEW_OPTIONS = {
 	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
 	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",

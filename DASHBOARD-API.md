@@ -89,6 +89,8 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
 | `GET /tasks` | `{open, recent_done, projects, in_review, ready_to_merge}` (list form, without `history`, `fields`, `task`, with `view`, see below; `in_review` counts open tasks in review, `ready_to_merge` counts review tasks with an empty `outstanding` list. The list appears on task rows and details and names open questions, registered workers, pauses and waits) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
+| `GET /tasks/{id}?view=current` | The dialog reads current fields, progress and actions without `history` or `trace`. The first recorded start and older notes become available on expansion. |
+| `GET /tasks/{id}?view=history` | A fresh dialog with the task trace and up to 20 progress reports. Replace the whole dialog record on success. A concurrent change during the progress scan returns `409` and the section can be reopened to retry. |
 | `GET /questions` | `{open, other, preview_lines}` for this endpoint and the Questions panel. Both lists include `topic`, `bookmarked`, `can_bookmark` and `exchange_count`. Only `open` contains questions awaiting the author, including `has_pictures`, `approval`, `preview_question` and `options`. `other` holds author threads and closed summaries, including bookmarked archives. |
 | `GET /questions/search?q=...` | `{items}` containing ranked question matches across titles, topics, project labels, question/task references and saved messages (including archives). Each item includes `id`, `title`, `topic`, `project`, `turn` and a matching text `snippet`, plus `project_id` for registered projects. Supply one nonblank query of up to 4000 characters and optionally `project=KEY` for a registered project in the serving ledger. Search ranks distinct matching words, then phrase matches, title/topic matches and descending question number. |
 | `GET /questions/{id}` | one open, answered or archived question (`3` or `Q3`) with `starter`, `turn`, `topic`, `revision`, `bookmarked`, `can_bookmark`, `exchange_count`, ordered `messages` (each has `side`, `time`, `text`), `open`, `pictures`, `earlier_pictures`, `earlier_picture_count`, `picture_round`, `has_pictures`, `approval` and, when open, `options` (quick answers parsed from `(a) ...`) and `cli`. Candidate pictures include an `option` letter. `pictures` lists only the pictures that are new in the newest round (`new: true`, `round`: the round number, 1 before the first author answer); `earlier_pictures` lists the metadata of the others (`new: false`, `round` when known) without loading them, `earlier_picture_count` is their number and `has_pictures` is true when either list is not empty. A picture-approval question lists every option in `pictures`. All pictures keep their stable `index` for `GET /questions/{id}/pictures/{index}`. A review message includes `decision` with `action`, `note` and, for individual approvals, `option` and `picture`. When `all_pictures: true`, a single approval covers the set and the decision lists its filenames in `pictures`. |
@@ -155,9 +157,25 @@ Question messages also carry ordered `parts` for display. Each part has plain `t
 Question rows and details include `display_question` when the panel text differs from `question`. Use `display_question` if present and `question` otherwise. Panel text and message parts use bullet characters for list markers and place labelled options on separate lines. Render both as plain text with whitespace preserved.
 
 Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `models`, `activities`, `tasks`, `questions`, `notes`,
-`processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
+`processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
+
+The live `ledger` panel returns `{files}` with one row per ledger. The serving ledger covers all project labels.
+Each row includes an opaque `id` and a display `name`. Open `GET /ledgers/{id}/file` to read the active JSONL file as plain text.
+The dashboard streams the file up to its size at open. The route accepts no query parameters. Only the configured ledger is
+available, subject to the dashboard's path restrictions. Missing files and unknown IDs return `404`.
+
+All metrics below belong to the individual file. `active_bytes` measures the current JSONL file.
+`lines` counts revisions across all segments. `snapshot_mtime` is the UTC modification time of the latest verified snapshot file.
+`since_snapshot` counts subsequent revisions, including any sealed after that snapshot. Both snapshot fields are null without a verified snapshot.
+`lines_per_second` divides that count by `interval_s` through collection time. Before the first snapshot the interval starts at revision one's
+timestamp and the count excludes that first line. Missing timestamps and nonpositive intervals give null rates.
+
+`samples` counts the latest available outer file lock acquisitions, up to `sample_limit` (128) per ledger in this state directory.
+`wait_avg_ms` and `wait_p95_ms` cover the file lock attempt through acquisition. `hold_avg_ms` and `hold_p95_ms` cover acquisition through
+release. Percentiles use nearest rank. All four are null without samples. The ledger wrapper records pairs after release on a best-effort basis.
+Timeouts, nested calls, thread and master guards, direct lock users and writers in other state directories are outside this sample.
 
 `task-groups` returns `{rows, totals}`. `totals.daily` and `totals.weekly` hold `measured` (`tokens`, `runs`), `estimated` (`tokens`, `rows`), `duplicates` (`tokens`, `rows`, `reasons`: text -> `{rows, tokens}`), `unassigned` (`tokens`, `runs`, `master_tokens`), `assigned.tokens` and `total` (= measured + estimated = assigned + unassigned), for the project filter of the request.
 `refusals` returns `{groups: [{project_id, agent, events: [{time, tool, gate}]}]}` with the newest refusal first within each group.

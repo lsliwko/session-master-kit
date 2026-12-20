@@ -346,7 +346,10 @@ def cmd_update(args):
 	"""Update PROJECT's kit from the newest GitHub archive (unless --no-pull: from this checkout), then `master.py install PROJECT`."""
 	opts, rest = split_opts(args, ("--dir", "--sha256"), ("--no-pull",) + INSTALL_FLAGS)
 	if rest or ("--sha256" in opts and opts.get("--no-pull")):
-		sys.exit("usage: update [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]")
+		usage = "usage: update [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]"
+		if "--rollback" in rest:
+			usage += "\n  --rollback was removed. Failed installs still restore automatically."
+		sys.exit(usage)
 	project = project_dir(opts.get("--dir"))
 	if os.path.realpath(project) == os.path.realpath(CHECKOUT):
 		sys.exit("%s is the kit checkout itself; give the installed project with --dir PROJECT" % project)

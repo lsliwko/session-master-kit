@@ -684,14 +684,20 @@ def active_rows():
 	key = (path, os.stat(path).st_mtime_ns)
 	if key in _ACTIVE_CACHE:
 		return _ACTIVE_CACHE[key]
-	state = progress.load()
+	rows = active_rows_from(progress.load())
+	_ACTIVE_CACHE.clear()
+	_ACTIVE_CACHE[key] = rows
+	return rows
+
+
+def active_rows_from(state):
+	"""Return recorded durations from the caller's ledger revision."""
+	from smk.ledger import progress
 	rows = []
 	for r in progress.rows(state):
 		if r["state"] == "done" and (r.get("accumulated_seconds") or 0) > 0:
 			task = state.values["T%d" % r["task_id"]]
 			rows.append((task.get("project") or "", task.get("category") or "", float(r["accumulated_seconds"])))
-	_ACTIVE_CACHE.clear()
-	_ACTIVE_CACHE[key] = rows
 	return rows
 
 

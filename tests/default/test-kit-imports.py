@@ -121,7 +121,7 @@ HOST_CALLBACKS = {
 	"question_cmds": "CONFIG P PROJECT PROJECTS plugin_event post project_for_tasks q_default q_ok q_options read_lock",
 	"replay": "PROJECTS STATE kit_version q_options read_procs status_final",
 	"stats": "LEDGER",
-	"store": "KIT_FOLDER LOCK_WAIT P PROJECT TOOLING _under master_blocks session_pid",
+	"store": "KIT_FOLDER LOCK_WAIT P PROJECT STATE TOOLING _under master_blocks session_pid",
 	"task_cmds": "CONFIG GUARD KIT_DIR P PROJECT PROJECTS STATE ack_matching kit_version lock_ex plugin_event plugin_report read_lock session_provider verify_owner_fence",
 	"timing": "REPO TOOLING read_procs",
 	"token_sums": "CONFIG",

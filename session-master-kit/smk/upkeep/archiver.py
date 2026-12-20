@@ -97,7 +97,9 @@ def _archive_ledger(cutoff_ep, dry_run=False):
 	L = M._submod("ledger")
 	if dry_run or not hasattr(L, "_with_ledger_lock"):
 		return _archive_ledger_locked(cutoff_ep, dry_run)
-	return L._with_ledger_lock(lambda: _archive_ledger_locked(cutoff_ep, dry_run))
+	# An empty archive must leave the entire state directory unchanged, including diagnostics.
+	return L._with_ledger_lock(lambda: _archive_ledger_locked(cutoff_ep, dry_run),
+	                           sample_if=lambda result: result["archived_items"] > 0)
 
 
 def _archive_ledger_locked(cutoff_ep, dry_run=False):
@@ -160,8 +162,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 		revisions.append(lp, by=lock.get("name") or "master", ts=ts, project=next(iter(put.values()))["project_id"],
 		                 op="archive", put=put, kit=M.kit_version(), fence=M.current_fence_token())
 		M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
-		L.write_view("t")
-		L.write_view("q")
+		L._write_views(("t", "q"))
 	return {"archived_items": len(arch_keys), "archived_events": arch_ev_count,
 	        "kept_events": len(events) - arch_ev_count, "files": []}
 

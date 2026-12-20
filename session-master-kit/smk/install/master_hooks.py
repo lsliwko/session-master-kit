@@ -20,31 +20,6 @@ else:
 	from smk.install import installer
 
 
-def _covered_commands(settings, definitions):
-	"""Keep commands already attached to a broader list of literal tool names in their original group."""
-	key = next((k for k in ("hooks", "session-master") if k in definitions), None)
-	current = settings.get(key, {}) if key else settings
-	events = definitions[key] if key else definitions
-	for event, entries in events.items():
-		for entry in entries[:]:
-			matcher = entry.get("matcher") or ""
-			if not re.fullmatch(r"\w+(?:\|\w+)*", matcher):
-				continue
-			for group in current.get(event, []):
-				existing = group.get("matcher") or ""
-				if not re.fullmatch(r"\w+(?:\|\w+)*", existing) or not set(matcher.split("|")) < set(existing.split("|")):
-					continue
-				for hook in entry.get("hooks", [])[:]:
-					script = installer._kit_hook_id(hook.get("command"))
-					for old in group.get("hooks", []):
-						if script and installer._kit_hook_id(old.get("command")) == script:
-							old["command"] = hook["command"]
-							entry["hooks"].remove(hook)
-							break
-			if entry.get("hooks") == []:
-				entries.remove(entry)
-
-
 def _definitions(root, kit, host, provider):
 	"""Read the trusted template and bind standalone commands to the same project for installation and inspection."""
 	template = kit / "templates" / ("hooks." + provider.hook_template(host) + ".example.json")
@@ -84,7 +59,6 @@ def merge_file(root, kit, host, provider):
 			raise ValueError("missing hook script " + key[0])
 	original = path.read_bytes() if path.exists() else None
 	settings = json.loads(original, object_pairs_hook=installer._unique_object) if original is not None else {}
-	_covered_commands(settings, definitions)
 	merged = installer._merge_hooks(settings, definitions)
 	result = "unchanged"
 	if original is None or merged != json.loads(original):
@@ -202,8 +176,7 @@ def _entries(settings, key):
 
 def _covers(current, expected):
 	"""Recognize the installer's broader literal matchers without evaluating project regular expressions."""
-	return current == expected or (re.fullmatch(r"\w+(?:\|\w+)*", current) and re.fullmatch(r"\w+(?:\|\w+)*", expected)
-	                               and set(expected.split("|")) < set(current.split("|")))
+	return current == expected or installer._broader_matcher(current, expected)
 
 
 def _hook_rows(host, path, template, settings, records, activity, now):

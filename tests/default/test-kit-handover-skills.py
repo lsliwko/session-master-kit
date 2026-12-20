@@ -50,6 +50,34 @@ class TestProviderHandoverSkills(unittest.TestCase):
 		self.assertIn("improvements next", content)
 		self.assertEqual(installer.PROVIDER_HANDOVER_SKILLS["kimi"], (".kimi-code/skills/handover-session-master/SKILL.md", "Kimi Code"))
 
+	def test_takeover_paths(self):
+		"""Both notes variants retain the optional shortcut, individual reads and ownership checks."""
+		for notes in (False, True):
+			text = installer._provider_handover_skill("gpt", "OpenAI Codex", notes=notes)
+			for fragment in ("fast_handover", "handover-start <session-name> --with-stats", "master.py claim <session-name>",
+			                 "UNKNOWN", "proc-wait", "`inbox`", "`status-all`", "`t-list`", "`t-progress`", "`q-list`",
+			                 "`q-list --master`", "ack N", "file-locks", "q-show N", "q-handled N"):
+				self.assertIn(fragment, text)
+			self.assertEqual("improvements queue" in text, notes)
+			if notes:
+				self.assertLess(text.index("improvements queue"), text.rindex("`t-list`"))
+
+	def test_role_templates(self):
+		"""The sample skill delegates startup to one checklist and the brief separates dispatch from worker instructions."""
+		templates = Path(KIT, "templates")
+		skill = (templates / "skill-template.md").read_text(encoding="utf-8")
+		checklist = (templates / "master-handoff.md").read_text(encoding="utf-8").split("## Claim checklist")[1].split("## Work cycle")[0]
+		self.assertIn("Claim checklist", skill)
+		for command in ("todo-open.py", "q-list --master", "handover-start"):
+			self.assertNotIn(command, skill)
+			self.assertIn(command, checklist)
+		master, worker = (templates / "brief-template.md").read_text(encoding="utf-8").split("```\n")[:2]
+		for fragment in ("brief-launch JOB", "tool_input", "agent-run JOB FILE"):
+			self.assertIn(fragment, master)
+			self.assertNotIn(fragment, worker)
+		for fragment in ("heavy run -- COMMAND", "q-request", "post", "JUDGEMENT CALLS"):
+			self.assertIn(fragment, worker)
+
 	def test_codex_hook_example_does_not_require_undocumented_project_env(self):
 		"""Check: codex hook example does not require undocumented project env."""
 		with open(os.path.join(KIT, "templates", "hooks.codex.example.json"), encoding="utf-8") as f:

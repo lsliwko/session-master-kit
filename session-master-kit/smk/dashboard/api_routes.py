@@ -17,6 +17,7 @@ from smk.dashboard import api_reads
 from smk.dashboard import api_views
 from smk.dashboard import machine
 from smk.dashboard import shared
+from smk.dashboard import snapshot_live
 
 
 _INDEX_LOCK = threading.Lock()
@@ -90,6 +91,33 @@ def post_index_update(ctx, body, kind, handler=None):
 	return 200, _index_call(kind, "update", paths=paths, project=body.get("project"))
 
 
+def get_ledger_file(handler, query, file_id):
+	"""Stream only the configured active file, bounded to its size at open."""
+	path = os.path.abspath(shared.ledger.ledger_path())
+	paths = shared.submod("question_paths")
+	headers = {"Cross-Origin-Resource-Policy": "same-origin"}
+	with contextlib.ExitStack() as stack:
+		try:
+			if query or file_id != snapshot_live.ledger_file(path)["id"]:
+				raise ValueError("Unknown ledger")
+			target = paths.QuestionPaths(shared.M.PROJECT).preview_path(path, regular_only=True)
+			stream = stack.enter_context(shared.PC.picture_path(str(target)))
+			remaining = os.fstat(stream.fileno()).st_size
+		except (ValueError, OSError):
+			return _send(handler, 404, b"This ledger file is unavailable for preview.\n", paths.PREVIEW_TEXT, headers)
+		try:
+			_send_headers(handler, 200, remaining, paths.PREVIEW_TEXT, headers)
+			while remaining:
+				chunk = stream.read(min(remaining, 65536))
+				if not chunk:
+					handler.close_connection = True
+					return
+				handler.wfile.write(chunk)
+				remaining -= len(chunk)
+		except OSError:
+			handler.close_connection = True
+
+
 _SEG = r"([^/]+)"
 ROUTES = (
 	("GET", r"/meta", api_reads.get_meta),
@@ -97,6 +125,7 @@ ROUTES = (
 	("PATCH", r"/view-settings", api_views.patch_view_settings),
 	("GET", r"/panels", api_reads.get_panels),
 	("GET", r"/panels/" + _SEG, api_reads.get_panel),
+	("GET", r"/ledgers/([a-f0-9]{20})/file", get_ledger_file),
 	("GET", r"/usage/tokens", api_reads.get_usage),
 	("GET", r"/tasks", api_reads.get_tasks),
 	("POST", r"/tasks", api_actions.post_task),
@@ -150,16 +179,21 @@ def _match(method, route):
 	raise api_core.ApiError(404, "not_found", "no such API resource")
 
 
-def _send(handler, status, body, content_type, headers=None):
-	"""Write one complete response."""
+def _send_headers(handler, status, length, content_type, headers):
+	"""Send the common headers for a fixed-length response."""
 	handler.send_response(status)
 	handler.send_header("Content-Type", content_type)
-	handler.send_header("Content-Length", str(len(body)))
+	handler.send_header("Content-Length", str(length))
 	handler.send_header("Cache-Control", "no-store")
 	handler.send_header("X-Content-Type-Options", "nosniff")
 	for key, value in (headers or {}).items():
 		handler.send_header(key, value)
 	handler.end_headers()
+
+
+def _send(handler, status, body, content_type, headers=None):
+	"""Write one complete response."""
+	_send_headers(handler, status, len(body), content_type, headers)
 	if body:
 		handler.wfile.write(body)
 
@@ -295,6 +329,8 @@ def handle(handler, method, ctx):
 		if index and method != "GET" and split.query:
 			raise api_core.ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
+			if fn is get_ledger_file:
+				return fn(handler, split.query, *args)
 			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
 			data = _project_read(fn, ctx, query, args) if "project" in query and not index and fn is not api_reads.get_question_search else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):

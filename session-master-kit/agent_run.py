@@ -477,7 +477,7 @@ def _run(opts, queued=()):
 							record(**observed)
 						rc = M.PC.wait_worker(proc, deadline, opts.stop)
 			except subprocess.TimeoutExpired:
-				print(f"{args[0]}: time limit reached, stopped process group", file=sys.stderr)
+				print(f"{args[0]}: time limit reached, worker exited", file=sys.stderr)
 				rc = 124
 		stats = _run_stats(provider, log)
 		stats["status"] = "TIMEOUT" if rc == 124 else "FAILED" if rc else "SUCCESS"
@@ -523,6 +523,11 @@ def _run_chain(opts):
 				messages.finish_followups(queued, reason)
 				print(f"Automatic follow-up skipped. {reason}", file=sys.stderr)
 				return rc
+	except M.PC.WorkerStopUnconfirmed as exc:
+		# Leave the worker identity for _recover. No terminal receipt or follow-up yet.
+		_record(opts.job, dict(launcher_pid=None), expected_run=opts.claim)
+		print(f"agent-run: {opts.job}: timeout, {exc}", file=sys.stderr)
+		return 124
 	except BaseException as exc:
 		entry = messages._entry(opts.job) or {}
 		if opts.claim and entry.get("run_id") == opts.claim and entry.get("launcher_pid") == os.getpid():

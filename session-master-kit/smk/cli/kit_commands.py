@@ -33,7 +33,11 @@ def cmd_install(name, a):
 	"""install PROJECT [--dry-run] [--prune] [--no-self-test]: install or upgrade the kit in a project."""
 	rest = [x for x in a if x not in ("--dry-run", "--prune", "--no-self-test")]
 	if len(rest) != 1 or rest[0].startswith("-"):
-		sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune] [--no-self-test]\n  missing or wrong: PROJECT (the project folder)\n")
+		sys.stderr.write("usage: master.py install PROJECT [--dry-run] [--prune] [--no-self-test]\n")
+		if "--rollback" in rest:
+			sys.stderr.write("  --rollback was removed. Failed installs still restore automatically.\n")
+		else:
+			sys.stderr.write("  missing or wrong: PROJECT (the project folder)\n")
 		sys.exit(2)
 	sys.exit(_submod("installer").install_kit(rest[0], dry="--dry-run" in a, prune="--prune" in a,
 	                     self_test="--no-self-test" not in a))

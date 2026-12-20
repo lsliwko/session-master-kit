@@ -22,15 +22,20 @@ def _load_task_progress_db(agents=None):
 	if callable(getattr(shared.TP, "current_progress", None)):
 		rows = shared.TP.current_progress(rows, shared.M, agents)
 	views = {r["task_id"]: shared.TP.compute_view(r, now=now) for r in rows}
+	return views, _progress_history(state.n)
+
+
+def _progress_history(through, tid=None):
+	"""Return the latest twenty progress reports per requested task."""
 	history = {}
-	for r in progress.history(through=state.n):
+	for r in shared.ledger.progress.history(tid=tid, through=through):
 		history.setdefault(r["task_id"], deque(maxlen=20)).appendleft({
 			"time": timefmt.format_local(r["updated_at"], "%Y-%m-%d %H:%M"),
 			"actor": r.get("updated_by") or "", "state": r.get("state") or "",
 			"progress_pct": r.get("progress_pct"), "est_seconds": r.get("est_seconds"),
 			"remaining_seconds": r.get("remaining_seconds"), "note": r.get("note") or "",
 		})
-	return views, {n: list(entries) for n, entries in history.items()}
+	return {n: list(entries) for n, entries in history.items()}
 
 
 def _infer_provider_from_model(model_name):
@@ -81,7 +86,7 @@ def _charge_origin(ev):
 	return "replaced" if ev.get("_run_replaced") else "ledger"
 
 
-def _collect_task_usage_by_id(stats_rows=None):
+def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 	"""Return {task_id: {completed_model, completed_provider, completed_session, tokens_total, ...}}
 	combining explicit ledger `tokens`/`done` events with session-stats.jsonl correlation."""
 	if stats_rows is None:
@@ -142,10 +147,10 @@ def _collect_task_usage_by_id(stats_rows=None):
 
 	# Read ledger events (kind == "t")
 	try:
-		evs = shared.ledger.ledger_events(False)
+		evs = shared.ledger.ledger_events(False) if events is None else events
 	except Exception:
 		evs = []
-	if not evs:
+	if not evs and events is None:
 		try:
 			lrel = (shared.M.CONFIG.get("tooling") or {}).get("ledger_file") or "docs/ledger.jsonl"
 			lpath = lrel if os.path.isabs(lrel) else os.path.join(shared.M.PROJECT, lrel)
@@ -154,7 +159,7 @@ def _collect_task_usage_by_id(stats_rows=None):
 			evs = []
 
 	if stats_rows or evs:
-		ledger_rows = shared.reporting.jsonl(shared.M.LEDGER)
+		ledger_rows = shared.reporting.jsonl(shared.M.LEDGER) if runs is None else runs
 		links = metrics_runs._run_links(stats_rows, ledger_rows)
 		labels, matched = metrics_runs._match_token_runs(stats_rows, ledger_rows, links)
 		evs = metrics_runs._task_events_with_run_tokens(evs, ledger_rows, matched, stats_rows, labels, links)
@@ -368,7 +373,7 @@ def _task_excerpt(item, result=None):
 	return "\n".join(reversed(notes))[-600:]
 
 
-def _apply_started_progress(item, worker_start=None):
+def _apply_started_progress(item, worker_start=None, durations=None):
 	"""Mark a task whose work began (`started`) and, when nobody gave an estimate or a percentage, show a bar from the median time of
 	similar finished tasks (progress_source "similar"). A typed estimate or percentage is never replaced; nothing is stored."""
 	state, elapsed = item.get("state"), int(item.get("elapsed_seconds") or 0)
@@ -377,7 +382,7 @@ def _apply_started_progress(item, worker_start=None):
 	item["est_source"] = "typed" if item.get("est_seconds") else ""
 	if item["started"] and not item.get("est_seconds") and item.get("progress_source") == "none":
 		try:
-			est, scope = shared.reporting.similar_estimate(item.get("project"), item.get("category"))
+			est, scope = shared.reporting.similar_estimate(item.get("project"), item.get("category"), rows=durations)
 		except Exception:
 			return
 		if worker_start and state == "in_progress":

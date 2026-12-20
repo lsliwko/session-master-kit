@@ -186,7 +186,7 @@ def _row_project(row):
 	return key or label or _repo_name()
 
 
-def _task_view(t):
+def _task_view(t, *, estimate_hint=True):
 	"""Display parts of a task card: progress (percent, text, source, colour), detail parts, model chips and token chip."""
 	fmt_dur, fmt_k = render._fmt_dur, render._fmt_k
 	state, source = t.get("state") or "idle", t.get("progress_source") or "none"
@@ -206,7 +206,7 @@ def _task_view(t):
 		parts.append("Stalls snoozed until " + timefmt.format_local(t["snooze_until"], "%Y-%m-%d %H:%M:%S"))
 	if t.get("paused") and state in ("in_progress", "review"):
 		parts.append("Paused in ledger")
-	if est and not similar and state not in ("done", "failed", "review"):
+	if estimate_hint and est and not similar and state not in ("done", "failed", "review"):
 		try:
 			hint = shared.reporting.estimate_hint(t.get("category"), est)
 		except Exception:
@@ -268,11 +268,11 @@ def _task_view(t):
 	        "parts": parts, "models": _task_models(t), "tokens": tokens, "chips": chips}
 
 
-def _done_epochs():
+def _done_epochs(events=None):
 	"""{task id: epoch of its last "done" ledger event}; imported events without a timestamp are left out."""
 	try:
 		led = shared.ledger
-		return {int(ev["id"]): t for ev in led.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "done"
+		return {int(ev["id"]): t for ev in (led.ledger_events(False) if events is None else events) if ev.get("kind") == "t" and ev.get("event") == "done"
 		        and not ev.get("imported") and (t := led.epoch(ev.get("ts"))) is not None}
 	except Exception:
 		return {}

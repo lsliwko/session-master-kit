@@ -12,11 +12,8 @@ from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import format
-from smk.ledger import timing
-from smk.ledger import token_sums
-from smk.ledger import item_facts
-from smk.ledger import replay
-from smk.ledger import views
+from smk.ledger import timing, token_sums
+from smk.ledger import item_facts, replay, revisions, views
 from smk.ledger import archive
 from smk.ledger import append
 from smk.ledger import chat
@@ -127,6 +124,35 @@ def list_task_waits():
 			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)} | retry when {task_waits.manual(notes[n])['retry_when']}")
 
 
+def _blocker_note_labels(notes):
+	"""Date only the revision that wrote the displayed note. Estimates can carry it forward."""
+	wanted = {f"T{tid}/progress": tid for tid, note in notes.items() if task_waits.manual(note)["reason"] != "No reason recorded"}
+	if not wanted:
+		return {}
+	previous, labels = {}, {}
+	today = timefmt.format_local(fmt="%Y-%m-%d")
+	for revision in revisions.history(places.ledger_path()):
+		for key in wanted.keys() & revision["put"].keys():
+			tid = wanted[key]
+			note = revision["put"][key].get("note") or ""
+			if note == previous.get(tid):
+				continue
+			previous[tid] = note
+			labels.pop(tid, None)
+			if revision["op"] in ("progress-state", "snooze") or " ".join(note.split()) != notes[tid]:
+				continue
+			stamp = revision["ts"].strip()
+			when = timefmt.parse_local(stamp)
+			if when is None:
+				stamp = revision.get("date")
+				when = timefmt.parse_local(stamp, "%Y-%m-%d")
+			if when is not None:
+				date = timefmt.format_local(when, "%Y-%m-%d")
+				label = timefmt.format_local(when, "%H:%M") if date == today and ":" in stamp[11:16] else date
+				labels[tid] = f" (note from {label})"
+	return labels
+
+
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
@@ -164,6 +190,7 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 	tok = lambda e: (" | tokens: " + timing.tokens_note(summ[entries.t_num(e)], timing.span_text(spans.get(entries.t_num(e))))) if entries.t_num(e) in summ else ""
 	notes = {}
 	prog = item_facts.progress_states(blocked_notes=notes)
+	labels = _blocker_note_labels({n: notes[n] for n in map(entries.t_num, opn) if n in notes})
 	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
 		wait = dependencies.get(entries.t_num(e), {})
@@ -189,9 +216,10 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 			state = entries.q_field(display, "Status")
 		elif state == "blocked" and tid in notes:
 			hold = task_waits.manual(notes[tid])
-			state = "blocked: " + hold["reason"]
+			reason = hold["reason"] + labels.get(tid, "")
+			state = "blocked: " + reason
 			if full:
-				block = hold["reason"]
+				block = reason
 		# Explain only current holds. Closed dependencies remain visible in the full history.
 		retry = None
 		if tid in active_waits:
@@ -203,7 +231,7 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		hint = "retry when " + retry["retry_when"] if retry else ""
 		if tid in active_waits and tid in notes and notes[tid] != " ".join(status.split()):
 			hold = task_waits.manual(notes[tid])
-			hint += f" | {hold['reason']} — {hold['retry_when']}"
+			hint += f" | {hold['reason']}{labels.get(tid, '')} — {hold['retry_when']}"
 		if full:
 			print(display + (f"- BLOCKED: {block}\n" if block else "") + (f"- waits: {refs}\n" if refs else "")
 			      + (f"- {hint}\n" if hint else ""))

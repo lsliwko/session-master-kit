@@ -1,4 +1,5 @@
 """Markdown views generated from the ledger: head, hash check, write, load and save of the questions and tasks files."""
+from functools import lru_cache
 import json
 import os
 import re
@@ -68,18 +69,18 @@ def view_check(kind):
 
 def write_view(kind):
 	"""Atomically regenerate the markdown view from the ledger under the co-located ledger flock."""
-	def _do_write():
-		"""Regenerate the view file of KIND from the ledger (keeps a backup copy when the file was edited by hand)."""
-		places.ledger_mode()
+	_write_views((kind,))
+
+
+def _write_views(kinds, report=None):
+	"""Refresh each view once, in request order, from one locked ledger read."""
+	def _write_one(kind, opn, closed, author, views):
+		"""Keep any hand edit before replacing the view and recording its hash."""
 		path, headdef, tail = (places.q_path(), Q_HEAD, "Answered") if kind == "q" else (places.t_path(), T_HEAD, "Done")
-		events = store.ledger_events()
-		author = {} if kind == "q" else None
-		opn, closed = replay.ledger_replay(kind, events, author=author)
 		head = _view_head(path, None)
 		text = (head or headdef) + "\n## Open\n\n" + "\n".join(opn) + f"\n## {tail}\n\n" + "\n".join(closed)
 		if author:
 			text += "\n## From author\n\n" + "\n".join(author.values())
-		views = host.up("_read_json")(_views_file(), {})
 		key = os.path.abspath(path)
 		cur = _sha_file(path)
 		if cur and (head is None or (views.get(key) and cur != views[key])):
@@ -87,10 +88,49 @@ def write_view(kind):
 			shutil.copyfile(path, path + ".hand-edit.bak")
 		store._atomic_write_bytes(path, text.encode("utf-8"))
 		views[key] = _sha_file(path)
-		store._atomic_write_bytes(_views_file(), (json.dumps(views, indent=1) + "\n").encode("utf-8"))
+		return path
+
+	def _do_write():
+		"""Publish the hashes of all completed replacements, even if a later one fails."""
+		places.ledger_mode()
+		events = store.ledger_events()
+		order = dict.fromkeys(kinds)
+		if "q" in order and "t" not in order and any(ev.get("kind") == "t" and ev.get("on") for ev in events):
+			order["t"] = None	# tasks wait for questions: their Status follows
+		author = {}
+
+		@lru_cache(maxsize=1)
+		def questions():
+			"""Task waits may need the open questions before the question file is written."""
+			return replay.ledger_replay("q", events, author=author)
+
+		hashes = _views_file()
+		views = host.up("_read_json")(hashes, {})
+
+		def publish():
+			"""Save only hashes recorded after a successful view replacement."""
+			store._atomic_write_bytes(hashes, (json.dumps(views, indent=1) + "\n").encode("utf-8"))
+
+		written = False
+		try:
+			for kind in order:
+				if kind == "q":
+					path = _write_one(kind, *questions(), author, views)
+				else:
+					blocks = replay._replay(kind, events, question_view=questions if "q" in order else None)
+					path = _write_one(kind, *blocks, None, views)
+				written = True
+				if report:
+					report(path)
+		except BaseException:
+			if written:
+				try:
+					publish()
+				except Exception as ex:
+					print(f"WARNING: could not save view hashes: {ex}", file=sys.stderr)
+			raise
+		publish()
 	store._with_ledger_lock(_do_write)
-	if kind == "q" and any(ev.get("kind") == "t" and ev.get("on") for ev in store.ledger_events(False)):	# tasks wait for questions: their Status follows
-		write_view("t")
 
 
 def ledger_hint():
