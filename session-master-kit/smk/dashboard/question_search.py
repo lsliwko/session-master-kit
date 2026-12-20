@@ -6,17 +6,11 @@ import threading
 import time
 
 from smk.dashboard import shared
-from smk.search import helper_llm, paths
+from smk.search import embedding_model, helper_llm, paths
 
 _BUDGET = 2.0
 _busy = threading.Lock()
-_last = (None, "")  # (state, endpoint, model) and last fallback reason, never the query or any message
-
-
-def _model(settings):
-	"""Read the opt-in model only from the dedicated Ollama setting."""
-	value = settings.get("ollama_embed_model")
-	return value.strip() if isinstance(value, str) else ""
+_last = (None, "", False)  # target, fallback reason, needs setup. Never retain queries or messages.
 
 
 def _target(model):
@@ -24,31 +18,47 @@ def _target(model):
 	return shared.M.STATE, shared.P.ollama_base_url(), model
 
 
-def configured():
+def switches(settings):
+	"""Both searches keep keywords and default to adding local semantic ranks when available."""
+	return {name: settings.get(name, True) is True for name in ("semantic_docs", "semantic_questions")}
+
+
+def embedding_plan():
 	"""Read effective provider policy without collecting the dashboard or probing other providers."""
 	try:
 		settings = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)
-		model = _model(settings)
-		if not model:
-			return None
+		flags = switches(settings)
+		model = embedding_model(settings)
+		if not model or not any(flags.values()):
+			return None, False, False
 		enabled = [p for p in settings.get("enabled_providers") or [] if p in shared.P.PROVIDERS]
 		if settings.get("follow_master_only", True) or not enabled:
 			master = (shared.M.read_lock() or {}).get("provider") or shared.P.env_provider_hint() or shared.P.DEFAULT_PROVIDER
 			enabled = [master.strip().lower()]
 		if "ollama" in enabled:
-			return _target(model)
+			return _target(model), flags["semantic_questions"], flags["semantic_docs"]
 	except Exception:
 		pass  # damaged or incomplete settings cannot opt a search in
-	return None
+	return None, False, False
+
+
+def configured():
+	"""Return a Questions target only when hybrid ranking is enabled for Questions."""
+	key, questions, _ = embedding_plan()
+	return key if questions else None
 
 
 def status(settings):
 	"""Report effective mode in SQLite using existing provider discovery and the last search, with no model calls."""
-	model = _model(settings)
-	result = {"mode": "keyword", "model": model, "note": ""}
+	model = embedding_model(settings)
+	result = {"mode": "keyword", "model": model, "note": "", "needs_setup": True}
+	flags = switches(settings)
+	if not any(flags.values()):
+		result.update(needs_setup=False, note="Both searches use keywords only.")
+		return result
 	provider = next((p for p in settings.get("providers_catalog", []) if p.get("id") == "ollama"), {})
 	if "ollama" not in (settings.get("enabled_providers") or []):
-		result["note"] = "Enable Ollama in Providers and select a local embedding model."
+		result["note"] = "Enable Ollama in Providers to use a local embedding model."
 	elif not model:
 		result["note"] = "Select an embedding model under Ollama in Providers."
 	else:
@@ -58,17 +68,21 @@ def status(settings):
 		except Exception:
 			result["note"] = "Set Ollama to a local loopback address."
 			return result
-		last, reason = _last
+		last, reason, needs_setup = _last
 		if provider.get("model_discovery") == "unavailable":
 			result["note"] = "Start local Ollama and retry."
 		elif provider.get("model_discovery") in ("available", "empty") and not {model, model + ":latest"}.intersection(provider.get("installed_models") or []):
 			result["note"] = f"Install {model} in local Ollama or select a different model."
+		elif not flags["semantic_questions"]:
+			result.update(needs_setup=False, note="Questions use keywords only.")
 		elif last != key:
+			result["needs_setup"] = False
 			result["note"] = "Run a Questions search to verify local embeddings."
 		elif reason:
+			result["needs_setup"] = needs_setup
 			result["note"] = reason
 		else:
-			result.update(mode="hybrid", note="Related results combine BM25 keyword ranks and local embeddings. Exact question IDs use keywords only.")
+			result.update(mode="hybrid", needs_setup=False, note="Related results combine BM25 keyword ranks and local embeddings. Exact question IDs use keywords only.")
 	return result
 
 
@@ -174,21 +188,25 @@ def combine(key, query, keywords, candidates, corpus):
 	"""Fuse BM25 and semantic ranks only when local search finds qualifying conversations."""
 	global _last
 	if not _busy.acquire(blocking=False):
-		_last = key, "Local search is busy. Retry shortly."
+		_last = key, "Local search is busy. Retry shortly.", False
 		return keywords
+	needs_setup = False
 	try:
 		hits, reason = _matches(key, query, candidates)
+		needs_setup = bool(reason)  # configured model not installed locally
 	except (TimeoutError, helper_llm.HelperError):
 		reason = "Local search timed out. Retry to continue filling the cache."
 	except OSError:
+		needs_setup = True
 		reason = "Local Ollama is unavailable. Start it and retry."
 	except sqlite3.Error:
 		reason = "Embedding cache unavailable. Check the cache path and retry."
 	except Exception:
+		needs_setup = True
 		reason = f"{key[2]} failed. Select a working local embedding model."
 	finally:
 		_busy.release()
-	_last = key, reason
+	_last = key, reason, needs_setup
 	if reason or not hits:
 		return keywords
 	return _fuse(_bm25(keywords, corpus), hits)

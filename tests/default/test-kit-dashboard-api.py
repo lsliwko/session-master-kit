@@ -130,6 +130,31 @@ class Routes(unittest.TestCase):
 		self.assertEqual(self.client.request("GET", "/api/v2/meta", {"If-None-Match": headers["ETag"]})[0], 304)
 		self.assertEqual(self.client.request("POST", "/api/v2/tasks", {"Origin": "http://other.invalid"})[0], 403)
 
+	def test_search_setup_inbox(self):
+		"""Only the local dashboard can request setup. Verify delivery, errors and stale state."""
+		from smk.dashboard import api_core, settings as dashboard_settings, shared
+		path = "/sqlite/ask-master"
+		body = {"server_id": self.call("GET", "/meta")["server_id"]}
+		before = self.call("GET", "/inbox")["total"]
+		self.call("POST", path, {}, 409)
+		self.assertEqual(self.client.request("POST", "/api/v2" + path, {"Content-Type": "application/json"}, json.dumps(body).encode())[0], 403)
+		settings = {"enabled_providers": ["ollama"]}
+		with patch.object(api_core, "_snapshot", side_effect=AssertionError("usage snapshot")), \
+		     patch.object(dashboard_settings, "_read_general_settings", return_value=settings):
+			self.call("POST", path, body, 409)  # configured but not yet verified
+			settings["providers_catalog"] = [{"id": "ollama", "model_discovery": "empty"}]
+			with patch.object(shared.M, "post", side_effect=OSError):
+				self.call("POST", path, body, 503)
+			result = self.call("POST", path, body, 201)
+		inbox = self.call("GET", "/inbox")
+		self.assertEqual(inbox["total"], before + 1)
+		msg = inbox["items"][0]
+		self.assertEqual(msg["id"], result["inbox_post"])
+		self.assertEqual(msg["from"], "dashboard")
+		self.assertTrue(msg["unread"])
+		self.assertIn("Install all-minilm", msg["text"])
+		self.assertIn("start local Ollama", msg["text"])
+
 	def test_project_view_settings(self):
 		"""All project controls can persist distinct digests and can reset to All together."""
 		route = "/view-settings"
@@ -229,17 +254,65 @@ class Routes(unittest.TestCase):
 		self.call("GET", "/sqlite/databases/missing", expected=404)
 		self.call("GET", "/tasks")
 
+	def test_sqlite_independent_of_transcripts(self):
+		"""Summary, refresh and database details stay available while token reporting is unavailable."""
+		from smk.dashboard import api_core, shared
+		with patch.object(api_core, "_snapshot", side_effect=AssertionError("usage snapshot")), \
+		     patch.object(shared.M, "PROJECTS", Mock(rows={"home": {}, "other": {}}, index=lambda k: os.path.join(F.STATE, "rag", k))):
+			with patch("smk.dashboard.metrics_sqlite._collect_sqlite_stats", return_value={"dbs": [{"name": "example", "tables": []}]}) as collect:
+				row = self.call("GET", "/panels/sqlite?project=other")
+				collect.assert_called_once_with(project_id="other")
+				self.assertNotIn("tables", row["dbs"][0])
+				self.assertIsNone(row["docs_benchmark"])
+				refresh = self.call("GET", "/panels?ids=sqlite&project=other")
+				self.assertTrue(refresh["generated_at"])
+				self.assertEqual(refresh["panels"]["sqlite"]["data"], row)
+				self.assertEqual(self.call("GET", "/sqlite/databases/example?project=home")["tables"], [])
+				collect.assert_called_with(project_id="home")
+				self.call("GET", "/panels?ids=sqlite&project=missing", expected=400)
+				self.call("GET", "/sqlite/databases/example?project=missing", expected=400)
+
+	def test_sqlite_scan_pending(self):
+		"""An unfinished directory walk still exposes root files and is shared across state writes."""
+		from smk.dashboard import metrics_sqlite as sql
+		root = Path(F.STATE, "added.db")
+		nested = Path(F.STATE, "extra", "nested.sqlite")
+		nested.parent.mkdir(exist_ok=True)
+		nested.touch()
+		self.addCleanup(nested.unlink)
+		self.addCleanup(root.unlink, missing_ok=True)
+		with patch.object(sql, "_DISCOVER_ASYNC", True), patch.object(sql, "_DISCOVER_CACHE", {}), \
+		     patch.object(sql, "_DISCOVER_RUNNING", {}), patch.object(sql.threading, "Thread") as thread:
+			first = sql._discover_sqlite_dbs()
+			self.assertTrue(first.pending)
+			root.touch()
+			second = sql._discover_sqlite_dbs()
+			self.assertIn(str(root), dict(second).values())
+			thread.assert_called_once()
+			worker = thread.call_args.kwargs
+			worker["target"](*worker["args"])
+			root.unlink()
+			complete = sql._discover_sqlite_dbs()
+			self.assertFalse(complete.pending)
+			self.assertIn(str(nested), dict(complete).values())
+			self.assertNotIn(str(root), dict(complete).values())
+			thread.assert_called_once()
+
 	def test_ollama_question_embedding_setting(self):
 		"""Selecting or clearing a model preserves provider choices and overrides the project default."""
+		from smk.dashboard import settings as dashboard_settings
 		key = "ollama_embed_model"
 		rows = self.call("GET", "/panels/providers")["providers"]
 		self.assertEqual([(pc["id"], pc["embed_model_setting"]) for pc in rows if pc.get("embed_model_setting")], [("ollama", key)])
 		path = Path(F.STATE) / "general-settings.json"
 		settings = self.call("PATCH", "/settings", {"follow_master_only": True})
-		self.assertEqual(settings[key], "")
+		self.assertEqual(settings[key], "all-minilm")
+		self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "all-minilm")
+		self.assertNotIn(key, json.loads(path.read_text(encoding="utf-8")))
 		self.assertNotIn("ollama", settings["enabled_providers"])
 		with patch.dict(self.client.api.D.M.CONFIG, general_settings={key: "from-project"}):
 			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "from-project")
+			self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "from-project")
 			saved = self.call("PATCH", "/settings", {key: "  all-minilm:latest  "})
 			self.assertEqual(saved["enabled_providers"], settings["enabled_providers"])
 			self.assertEqual(saved[key], "all-minilm:latest")
@@ -248,7 +321,64 @@ class Routes(unittest.TestCase):
 			self.call("PATCH", "/settings", {"delegation_instructions": "New"})
 			self.assertEqual(json.loads(path.read_text(encoding="utf-8"))[key], saved[key])
 			self.assertEqual(self.call("PATCH", "/settings", {key: ""})[key], "")
+			self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "")
 			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "")
+
+	def test_semantic_switches(self):
+		"""Separate project defaults and local switches survive saves and reject non-boolean input."""
+		from smk.dashboard import embedding_queue, question_search, settings
+		path = Path(F.STATE, "general-settings.json")
+		if path.exists():
+			self.addCleanup(path.write_bytes, path.read_bytes())
+		else:
+			self.addCleanup(path.unlink, missing_ok=True)
+		path.write_text(json.dumps({"follow_master_only": False, "enabled_providers": ["ollama"]}), encoding="utf-8")
+		with patch.dict(self.client.api.D.M.CONFIG, general_settings={"semantic_docs": False}), \
+		     patch.object(embedding_queue, "settings_changed") as changed:
+			for bad in (None, 1, "false", []):
+				self.call("PATCH", "/settings", {"semantic_questions": bad}, 422)
+			self.assertFalse(settings._read_general_settings(search_only=True)["semantic_docs"])
+			self.call("PATCH", "/settings", {"semantic_questions": True})
+			changed.assert_not_called()
+			saved = self.call("PATCH", "/settings", {"semantic_docs": True, "semantic_questions": False})
+			changed.assert_called_once()
+			self.assertTrue(saved["semantic_docs"])
+			self.assertFalse(saved["semantic_questions"])
+			self.assertIsNone(question_search.configured())
+			self.assertEqual(question_search.embedding_plan()[1:], (False, True))
+			saved = self.call("PATCH", "/settings", {"semantic_docs": False})
+			self.assertFalse(saved["semantic_questions"])
+			self.assertIsNone(question_search.embedding_plan()[0])
+
+	def test_model_refresh_on_saved_target_change(self):
+		"""Only successful changes of the effective local target wake the existing worker."""
+		from smk.dashboard import embedding_queue, question_search, settings
+		key = "ollama_embed_model"
+		path = Path(F.STATE, "general-settings.json")
+		if path.exists():
+			self.addCleanup(path.write_bytes, path.read_bytes())
+		else:
+			self.addCleanup(path.unlink, missing_ok=True)
+		path.write_text(json.dumps({"follow_master_only": True}), encoding="utf-8")
+		with patch.object(embedding_queue, "settings_changed") as changed, patch.object(settings, "_read_general_settings", return_value={}):
+			self.call("PATCH", "/settings", {key: "other"})
+			changed.assert_not_called()
+			self.call("PATCH", "/settings", {"enabled_providers": ["ollama"]})
+			changed.assert_called_once()
+			changed.reset_mock()
+			self.call("PATCH", "/settings", {key: " other "})
+			self.call("PATCH", "/settings", {key: "bad model"}, 422)
+			with patch.object(question_search.shared.P, "write_atomic", side_effect=OSError("disk full")):
+				self.call("PATCH", "/settings", {key: "new"}, 422)
+			changed.assert_not_called()
+			self.assertEqual(question_search.configured()[2], "other")
+			self.call("PATCH", "/settings", {key: "new"})
+			changed.assert_called_once()
+			self.assertEqual(question_search.configured()[2], "new")
+			changed.reset_mock()
+			self.call("PATCH", "/settings", {key: ""})
+			changed.assert_called_once()
+			self.assertIsNone(question_search.configured())
 
 	def test_limits(self):
 		"""Validate the whole plan before writing. No provider or native settings are changed."""
@@ -291,6 +421,7 @@ class Routes(unittest.TestCase):
 			self.assertNotIn("after", ctx)
 			run.side_effect = None
 			self.assertEqual(api.post_server_action(ctx, body, "restart", handler)[0], 202)
+			self.assertEqual(run.call_args[0][0], ctx["command"] + ["--json", "--startup-check"])
 			self.assertEqual(ctx["after"], "restart")
 
 	def test_priority_and_block(self):
@@ -463,11 +594,28 @@ class Routes(unittest.TestCase):
 			files = d._kit_signature()
 			self.assertEqual([p for p, _, _ in files], [str(source)])
 			d._check_restart(["fixture"], files)
-			self.assertEqual(run.call_args[0][0], ["fixture", "--json"])
+			self.assertEqual(run.call_args[0][0], ["fixture", "--json", "--startup-check"])
 			source.write_text("def broken(:")
 			with self.assertRaises(SyntaxError):
 				d._check_restart(["fixture"], d._kit_signature())
 			run.assert_called_once()
+
+	def test_startup_check(self):
+		"""Check the replacement API before binding a socket, even if snapshot collection would stall."""
+		from smk.dashboard import server
+		flags = ["--json", "--startup-check"]
+		with patch.object(server.snapshot, "collect_snapshot", side_effect=AssertionError("collected panels")) as collect, \
+		     patch.object(server, "_bind_server", side_effect=AssertionError("started listener")), \
+		     patch.object(server.shared, "_load") as load:
+			self.assertEqual(server.main(flags), 0)
+			load.assert_called_once_with("dashboard_api_v2")
+			load.return_value.bind.assert_called_once()
+			load.side_effect = ImportError("bad API")
+			with self.assertRaises(ImportError):
+				server.main(flags)
+			collect.assert_not_called()
+			with self.assertRaisesRegex(AssertionError, "collected panels"):
+				server.main(["--json"])
 
 	def test_pending_asset_bytes(self):
 		"""A CRLF asset is served byte for byte until the install is complete."""

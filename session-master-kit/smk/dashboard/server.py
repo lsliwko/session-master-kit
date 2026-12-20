@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from smk.base.errors import KitError
 from smk.session import identity
 from smk.dashboard import embedding_queue
+from smk.dashboard import metrics_sqlite
 from smk.dashboard import ownership
 from smk.dashboard import render
 from smk.dashboard import restart
@@ -185,6 +186,11 @@ def serve(port=None, args=()):
 	version_stamp, kit_version = snapshot_cache._file_sig(*shared.M.VERSION_PATHS), shared.M.kit_version()
 	api_v2 = shared._load("dashboard_api_v2")	# the page + /api/v2 REST API (DASHBOARD-API.md)
 	api_v2.bind(globals())
+	if "--startup-check" in args:
+		# Resolve the lazy modules used by the listener and panels without reading the underlying data.
+		if not callable(shared.ledger.fact_cache.Cache) or not callable(shared.reporting.jsonl):
+			raise KitError("dashboard: missing ledger or reporting support")
+		return
 	v2_ctx = {"server_id": server_id, "kit_version": kit_version, "version_stamp": version_stamp, "command": command, "write_lock": write_lock,
 	          "restarting": restarting, "shutting_down": shutting_down}
 
@@ -408,6 +414,9 @@ def main(argv=None):
 		for line in shared.PST.lines(result):
 			print(line)
 		return 1 if any(p["status"] == "GAP" for p in result["providers"]) else 0
+	if "--startup-check" in a:
+		serve(args=a)
+		return 0
 	if "--json" in a or "--once" in a:	# --once: the startup check a server of kit 10.10.0 or older runs on this file before it restarts
 		print(json.dumps(snapshot.collect_snapshot(), indent=2))
 		return 0
@@ -421,6 +430,7 @@ def main(argv=None):
 			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
 			return 0
 	snapshot_parts._FAST_COPIES_STATE["async"] = True
+	metrics_sqlite._DISCOVER_ASYNC = True
 	try:
 		serve(port, a)
 	except OSError as ex:

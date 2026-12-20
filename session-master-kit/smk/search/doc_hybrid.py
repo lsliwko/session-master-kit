@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from smk.search import helper_llm, paths
+from smk.search import embedding_model, helper_llm, paths
 
 _BUDGET = 2.0
 
@@ -18,8 +18,8 @@ def _target(state, config):
 	"""Honor the same effective provider selection and dedicated model as the background warmer."""
 	registry = helper_llm._providers()
 	settings = registry.saved_settings(state, config)
-	model = settings.get("ollama_embed_model")
-	if not isinstance(model, str) or not model.strip():
+	model = embedding_model(settings)
+	if not model or settings.get("semantic_docs", True) is not True:
 		return None
 	enabled = [name for name in settings.get("enabled_providers") or [] if name in registry.PROVIDERS]
 	if settings.get("follow_master_only", True) or not enabled:
@@ -29,7 +29,7 @@ def _target(state, config):
 			master = None
 		enabled = [(master or registry.env_provider_hint() or registry.DEFAULT_PROVIDER).strip().lower()]
 	if "ollama" in enabled:
-		return registry.get_provider("ollama"), registry.ollama_base_url(), model.strip()
+		return registry.get_provider("ollama"), registry.ollama_base_url(), model
 	return None
 
 

@@ -414,9 +414,16 @@ def _panel_sqlite(snap, _args):
 	"""SQLite summary; per-database tables, indexes and recent queries are served by GET /sqlite/databases/{name}."""
 	from smk.dashboard import embedding_queue
 	sq = dict(snap.get("sqlite") or {})
-	sq["question_search"] = question_search.status(snap.get("general_settings") or {})
-	sq["docs_scan"] = embedding_queue.docs_progress()
+	settings = snap.get("general_settings") or {}
+	sq.update(question_search.switches(settings))
+	sq["question_search"] = question_search.status(settings)
+	sq["docs_scan"] = embedding_queue.docs_progress() if sq["semantic_docs"] else None
 	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
+	bench = sq["docs_benchmark"]
+	if bench and bench.get("model") and (not sq["semantic_docs"] or
+	                                   (settings and bench["model"] != sq["question_search"]["model"])):
+		sq["docs_benchmark"] = dict(bench, model=None, semantic=None, hybrid=None,
+		                            note="Waiting for local embeddings." if sq["semantic_docs"] else "Docs use keywords only.")
 	sq["dbs"] = [{k: v for k, v in db.items() if k not in ("tables", "indexes", "recent_queries")} for db in sq.get("dbs") or []]
 	for db in sq["dbs"]:
 		db["in_memory"] = _sqlite_in_memory(db)

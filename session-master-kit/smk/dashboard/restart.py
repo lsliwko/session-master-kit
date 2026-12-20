@@ -42,7 +42,8 @@ def _check_restart(command, sources=()):
 	for path, _size, _mtime in sources:
 		with open(path, "rb") as f:
 			compile(f.read(), path, "exec")
-	subprocess.run(command + ["--json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+	# Older installations understand --json and would otherwise start a second listener.
+	subprocess.run(command + ["--json", "--startup-check"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
 
 
 def _postpone_if_busy(ctx):

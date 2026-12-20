@@ -160,9 +160,10 @@ ROUTES = (
 	("POST", r"/index/(code|docs)/update", post_index_update),
 	("GET", r"/kit/update", api_reads.get_kit_update),
 	("POST", r"/kit/upgrade", api_actions.post_kit_upgrade),
+	("POST", r"/sqlite/ask-master", api_actions.post_search_setup),
 	("POST", r"/server/(restart|shutdown)", api_actions.post_server_action),
 )
-_NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, post_index_update, api_reads.post_question_open_path)
+_NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup, post_index_update, api_reads.post_question_open_path)
 
 
 def _match(method, route):

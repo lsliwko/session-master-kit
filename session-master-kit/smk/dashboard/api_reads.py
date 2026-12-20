@@ -3,15 +3,18 @@ import os
 import re
 import urllib.parse
 
+from smk.base import timefmt
 from smk.dashboard import actions_questions
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
 from smk.dashboard import api_views
 from smk.dashboard import kit_update
 from smk.dashboard import machine
+from smk.dashboard import metrics_sqlite
 from smk.dashboard import provider_limits
 from smk.dashboard import questions
 from smk.dashboard import render
+from smk.dashboard import settings
 from smk.dashboard import shared
 from smk.dashboard import snapshot
 from smk.dashboard import snapshot_live
@@ -53,6 +56,17 @@ def _scope(snap, query, panels=None):
 	return snapshot.project_snapshot(snap, key, panels)
 
 
+def _panel_snapshot(query, ids):
+	"""Read database metrics without waiting for unrelated usage statistics."""
+	panels = {spec.partition(":")[0] for spec in ids}
+	if "sqlite" in panels and panels.difference(api_views.LIVE_PANELS) == {"sqlite"}:
+		base = {"generated_at": timefmt.format_local()} if len(panels) == 1 else api_core._live_snapshot()
+		snap = _scope(base, query, panels - {"sqlite"})
+		return dict(snap, sqlite=metrics_sqlite._collect_sqlite_stats(project_id=snap.get("_project_id")),
+		            general_settings=settings._read_general_settings(search_only=True))
+	return _scope(api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot(), query, panels)
+
+
 def get_panels(ctx, query):
 	"""Aggregate panel read with the current page version and server id."""
 	ids = [s for s in (query.get("ids", [""])[0] or "").split(",") if s] or [pid for pid, _t, _f in api_views.PANELS if pid != "usage"]
@@ -64,11 +78,11 @@ def get_panels(ctx, query):
 		if sep and spec:
 			known[spec] = ver
 	try:
-		snap = api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot()
+		snap = _panel_snapshot(query, ids)
+	except api_core.ApiError:
+		raise
 	except Exception as ex:	# a failed collector: each requested panel gets the error entry and the page keeps its last data
 		snap, failure = None, ex
-	if snap is not None:
-		snap = _scope(snap, query, {spec.partition(":")[0] for spec in ids})
 	panels = {}
 	for spec in ids:
 		try:
@@ -90,7 +104,7 @@ def get_panels(ctx, query):
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
 	spec = urllib.parse.unquote(spec)
-	return api_views.panel_data(_scope(api_core._live_snapshot() if spec in api_views.LIVE_PANELS else api_core._snapshot(), _query, {spec.partition(":")[0]}), spec)
+	return api_views.panel_data(_panel_snapshot(_query, [spec]), spec)
 
 
 def get_usage(_ctx, query):
@@ -401,7 +415,8 @@ def _db_description(db):
 def get_database(_ctx, _query, name):
 	"""One SQLite database with tables, indexes, recent queries and a one-line description of its content."""
 	name = urllib.parse.unquote(name)
-	for db in (_scope(api_core._snapshot(), _query, {"sqlite"}).get("sqlite") or {}).get("dbs") or []:
+	project = _scope({}, _query, {"sqlite"}).get("_project_id")
+	for db in metrics_sqlite._collect_sqlite_stats(project_id=project)["dbs"]:
 		if db.get("name") == name:
 			return dict(db, description=_db_description(db))
 	raise api_core.ApiError(404, "not_found", "unknown database " + name)

@@ -81,7 +81,7 @@ def _inside(root, path):
 		return False
 
 
-def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None, no_init=False, since=None, adapter=None, hybrid=False):
+def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=None, no_init=False, since=None, adapter=None, hybrid=None):
 	"""Call the same command functions as the CLI against one read-only WAL snapshot."""
 	allowed = functools.lru_cache(maxsize=1024)(allowed)
 
@@ -96,8 +96,8 @@ def _query(tool, db, kind, op, allowed, q, limit, file=None, pick=None, lines=No
 	argv = [op, "--no-index"]
 	if no_init:
 		argv.append("--no-init")
-	if hybrid:
-		argv.append("--hybrid")
+	if hybrid is not None:
+		argv.append("--hybrid" if hybrid else "--no-hybrid")
 	if since:
 		argv.extend(["--since", since])
 	if op == "show":

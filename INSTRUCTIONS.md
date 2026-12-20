@@ -132,7 +132,10 @@ State lives in `~/.cache/claude-master/<project folder name>/`. `claim` and `ins
 The file is `session-master-kit/session-master-config.json` (JSON5; the older names `session-master.json` and `session-master.example.json` and the location `.claude/` are still read). `.claude/` is read first, then `session-master-kit/`; keys of the later file replace the same keys of the earlier one. In each folder the first existing of the three names is used. Every key is optional. The main keys:
 
 - `protected_files`: files only the master writes (default `docs/handover.md`, the questions file, the tasks file and `docs/ledger.jsonl`).
-- `general_settings.ollama_embed_model` selects a local embedding model for Questions search and background indexing of questions and Markdown in `docs/`. Enable Ollama in **Providers** and choose an installed model there or set its name here. Dashboard settings override the file. Embedding requests require a loopback address. Leave the model blank to disable these embeddings. [Docs queries](#search) use them only on request.
+- `general_settings.ollama_embed_model` defaults to `all-minilm` when omitted, including on upgrade. With Ollama enabled, the dashboard uses the installed model over loopback for Questions search and background indexing of questions and Markdown in `docs/`. The kit never downloads the model.
+- **SQLite → Semantic search for docs** and **Semantic search for Questions** control each source independently. Both default to on (`general_settings.semantic_docs` and `general_settings.semantic_questions`). Each adds semantic matches when available. Keyword search is always on.
+  - **Upgrading with Ollama enabled?** To keep keyword search only, set `ollama_embed_model` to `""` before upgrading. Saved settings under **Providers → Ollama → Questions and docs embedding model** override the file. A saved blank disables embeddings and a custom model stays selected.
+  - **Changing models.** Choose **Save** to review the old and new model names. **Cancel** leaves the saved setting unchanged. After confirmation, the dashboard scans only the sources with semantic search enabled in the background when Ollama is enabled and the model is available locally. It reuses matching embeddings cached for that model and generates the rest. Clearing the field switches to keyword search only.
 - `master_only_commands`: regexes of Bash commands only the master may run (builds into a shared output folder, demos, deploys).
 - `private_marker`: text that makes such a command acceptable for anyone (for example `BUILD_DIR=` for a session's own output folder).
 - `hard_rules_file`: text every agent brief must contain (default `docs/hard-rules.md`). `brief_hook_exempt_types`: read-only agent types that need no brief rules.
@@ -1118,9 +1121,9 @@ All search tools use only the standard library (SQLite full-text index). A query
 
 ### Docs (`doc-search.py`)
 
-`python3 -I session-master-kit/doc-search.py index` builds the initial index. Use `q "question" [-k 3] [--cap 1500] [--hybrid|--helper|--no-helper]`, `section FILE "Heading"`, `toc FILE` or `stats`. Configure `doc_search.globs` and `doc_search.exclude` to select files.
+`python3 -I session-master-kit/doc-search.py index` builds the initial index. Use `q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid|--helper|--no-helper]`, `section FILE "Heading"`, `toc FILE` or `stats`. Configure `doc_search.globs` and `doc_search.exclude` to select files.
 
-Queries use BM25 keyword ranking by default, with optional helper reranking. For a paraphrase, try an exact identifier or use `--hybrid` to combine BM25 and local semantic ranks for one query. Hybrid search uses cached section embeddings and falls back to BM25 if the model or cache is unavailable. See [Configuration](#configuration). One-line table rows come back whole.
+Ordinary docs queries and `--hybrid` combine BM25 and local semantic ranks when **Semantic search for docs** is on. Use `--no-hybrid` or `--no-helper` for BM25 alone, or `--helper` for helper reranking. Hybrid search uses cached section embeddings and falls back to BM25 if the model or cache is unavailable. See [Configuration](#configuration). One-line table rows come back whole.
 
 ### Project catalog
 
@@ -1225,7 +1228,7 @@ The pre-tool hook checks for the corresponding SQLite file on recursive source a
 
 `session-master-kit/search-mcp.py` serves `search_docs` and `search_code`. Preview registration with `smk setup --mcp --dry-run`. Run `smk setup --mcp` to review and apply the changes. Existing server definitions take precedence. Setup backs up each changed file and combines hook and server edits in Gemini CLI settings.
 
-For a docs query (`op=q`), pass `"hybrid": true` to `search_docs` or `hybrid=true` to `GET /api/v2/index/docs` to include local semantic matches.
+For a docs query (`op=q`), pass `"hybrid": false` to `search_docs` or `hybrid=false` to `GET /api/v2/index/docs` for BM25 alone. Omitting the option or supplying `true` respects the docs switch.
 
 | Host | Project file |
 | --- | --- |
@@ -1622,7 +1625,7 @@ a matching server ID and project. A dashboard started before this format may nee
 - **Providers.** Per-provider settings (enabled, model tiers, rules, context limits, quota thresholds), quota override and clear, and the global delegation instructions. The master's provider row shows the current model warning when `task_loop.master_model_check` is enabled. See [Providers and quotas](#providers-and-quotas).
 - **Notes.** Active master improvements show creation time and a **Comment** button that appends a timestamped instruction without changing the status.
 - **Upgrade.** The live dashboard checks the public `main/VERSION` file on GitHub and caches a valid version for one hour or a failed check for 60 seconds. **Upgrade** appears when the published version is newer. The button queues one pending local upgrade task and never runs the installer.
-- **Restart and shutdown.** Choose **Restart** to load the current kit files on the same port after the `dashboard.py --json` startup check passes. **Shutdown** asks for confirmation and ends the server. Both actions need a same-origin request with `server_id`.
+- **Restart and shutdown.** Choose **Restart** to load the current kit files on the same port. The startup check loads the project and dashboard API in a separate process without collecting panel data or opening a listener. **Shutdown** asks for confirmation and ends the server. Both actions need a same-origin request with `server_id`.
 - **Automatic restart.** The server reads the installed `VERSION` every 30 seconds. After the same new version appears in two consecutive checks with no install pending, it compiles the Python files and runs the startup check. It gives active requests up to five seconds, releases the listener and starts the replacement on the existing port with the same project environment and log. If the replacement fails to start, the old server resumes listening and reports the cause in the header and log. It tries each new version once. Local Python file edits within the running version still use the five-second file watcher and startup check. The watcher includes project plugins loaded by the dashboard. If the one-minute load exceeds `tooling.max_load` before the check or at timeout, the watcher displays `Dashboard restart postponed (busy)` and retries at the next scheduled check without consuming the version attempt. Set `dashboard_auto_restart` to `false` in the kit configuration or set `SESSION_MASTER_DASHBOARD_AUTO_RESTART=0` in the dashboard environment to disable automatic restarts.
 - **Page reload.** A visible tab checks for changes during panel refreshes and through a version check once a minute, including with refresh off. An open dialog or unsaved input delays the reload and the header offers **Reload**. Each server and page version pair can trigger one automatic reload per tab. Browser and project view preferences survive the reload.
 - **Dialogs.** Dialogs are modal; automatic refresh pauses while one is open, and the page asks the browser's leave-page confirmation on a manual reload.
@@ -1754,7 +1757,7 @@ For the default pack alone, `bash tests/default/test-kit.sh --summary` prints to
 Run these tools from a checkout. Use a private results directory outside the checkout. The tools perform no publication steps.
 
 Before a release, set the root `VERSION`, copy it to `session-master-kit/VERSION` and put the new
-`## X.Y.Z - YYYY-MM-DD` heading first in `CHANGELOG.md`, below `## Unreleased` if present.
+`## X.Y.Z - YYYY-MM-DD` heading first in `CHANGELOG.md`.
 `preflight.py run` checks that heading against `VERSION` and updates the version line in `README.md`
 before computing the checkout fingerprint. Include the updated README in the release.
 

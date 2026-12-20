@@ -5,11 +5,14 @@ import os
 import re
 
 from smk.base import timefmt
-from smk.dashboard import provider_limits
+from smk.dashboard import embedding_queue, provider_limits, question_search
 from smk.dashboard import shared
+from smk.search import embedding_model
+
+_UNSET = object()
 
 
-def _read_general_settings(master_provider=None, usage_stats=None, native_providers=()):
+def _read_general_settings(master_provider=None, usage_stats=None, native_providers=(), search_only=False):
 	"""Load project general settings (allowed session providers, per-provider task rules & instructions)."""
 	lock = shared.M.read_lock() or {}
 	mp = (master_provider or lock.get("provider") or shared.P.env_provider_hint() or shared.P.DEFAULT_PROVIDER).strip().lower()
@@ -42,7 +45,16 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		effective = saved_provs
 
 	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:provider_limits._MAX_INSTRUCTIONS_LEN]
-	embed_model = raw.get("ollama_embed_model")
+	embed_model = embedding_model(raw)
+	switches = question_search.switches(raw)
+	if search_only:
+		catalog = []
+		if embed_model and any(switches.values()):
+			for prov in shared.P.iter_providers():
+				if prov.NAME in effective and prov.LOCAL and prov.EMBED_MODEL_SETTING:
+					discovery, models = prov.local_models()
+					catalog.append(dict(id=prov.NAME, model_discovery=discovery, installed_models=list(models)))
+		return dict(enabled_providers=effective, ollama_embed_model=embed_model, providers_catalog=catalog, **switches)
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = shared.P.model_tiers(shared.M.CONFIG, raw)
@@ -157,7 +169,8 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"master_provider": mp,
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
-		"ollama_embed_model": embed_model.strip() if isinstance(embed_model, str) else "",
+		"ollama_embed_model": embed_model,
+		**switches,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
 		"default_model_tiers": shared.P.model_tiers(shared.M.CONFIG),
@@ -192,6 +205,8 @@ def _save_general_settings_locked(
 	apply_default_rules=None,
 	model_tiers=None,
 	ollama_embed_model=None,
+	semantic_docs=_UNSET,
+	semantic_questions=_UNSET,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = shared.M.read_lock() or {}
@@ -239,6 +254,11 @@ def _save_general_settings_locked(
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
 
+	for name, value in (("semantic_docs", semantic_docs), ("semantic_questions", semantic_questions)):
+		if value is not _UNSET:
+			if not isinstance(value, bool):
+				return False, {"error": f"{name} must be a boolean"}
+			doc[name] = value
 	if ollama_embed_model is not None:
 		if not isinstance(ollama_embed_model, str) or not re.fullmatch(r"[\w./:@+_-]{0,120}", ollama_embed_model.strip()):
 			return False, {"error": "Enter an Ollama model ID or leave it blank"}
@@ -377,6 +397,10 @@ def _save_general_settings_locked(
 
 	doc["updated_at"] = timefmt.format_local()
 
+	check_target = (ollama_embed_model is not None or enabled_providers is not None or follow_master_only is not None
+	                or semantic_docs is not _UNSET or semantic_questions is not _UNSET)
+	if check_target:
+		previous = question_search.embedding_plan()
 	path = provider_limits._general_settings_path()
 	try:
 		os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -384,6 +408,8 @@ def _save_general_settings_locked(
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 
+	if check_target and previous != question_search.embedding_plan():
+		embedding_queue.settings_changed()
 	gs = _read_general_settings(master_provider=mp)
 	if damaged:
 		return True, {"ok": True, "general_settings": gs, "warning": "the old settings file was unreadable and is kept as " + os.path.basename(damaged)}

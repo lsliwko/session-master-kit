@@ -744,12 +744,14 @@ document.addEventListener('alpine:init', function () {
         const batches = new Map();
         for (const id of ids) {
           const panel = PANELS.find(p => p.id === id), query = this.projectParam(id);
-          if (!batches.has(query)) batches.set(query, new Set());
-          const specs = batches.get(query);
+          // Refresh search progress independently of transcript statistics, keeping its project filter.
+          const key = id === 'sqlite' ? id : query;
+          if (!batches.has(key)) batches.set(key, { query, specs: new Set() });
+          const { specs } = batches.get(key);
           specs.add(this.spec(panel));
           for (const extra of panel.also || []) specs.add(extra);
         }
-        const results = await Promise.all(Array.from(batches, ([query, specs]) => {
+        const results = await Promise.all(Array.from(batches.values(), ({query, specs}) => {
           const versions = [...specs].filter(s => known[s + query]).map(s => s + '=' + known[s + query].version);
           return this.loadBatch([...specs], versions, seq, query, timeoutMs);
         }));
@@ -1550,6 +1552,30 @@ document.addEventListener('alpine:init', function () {
         this.act('PATCH', '/settings', body);
       },
       settings(body, okText) { return this.act('PATCH', '/settings', body, okText); },
+      async setSemanticSearch(key, box) {
+        const on = box.checked;
+        const saved = await this.settings({ [key]: on });
+        if (!saved) { box.checked = !on; return; }
+        for (const panel of [this.d('sqlite'), this.d('providers')?.settings]) {
+          if (panel) panel[key] = saved[key];
+        }
+      },
+      confirmEmbeddingModel(pc, draft, reset) {
+        if (draft === null || this.busy || this.modal.kind || this.hiding) return;
+        const key = pc.embed_model_setting, before = this.d('providers').settings[key] || '', model = draft.trim();
+        if (model === before) { reset(); return; }
+        const change = model ? 'Change the embedding model from ' + (before || 'keyword search only') + ' to ' + model + '?'
+                             : 'Clear ' + before + ' and switch Questions and docs to keyword search only?';
+        const search = this.d('sqlite') || this.d('providers').settings;
+        const targets = [search.semantic_questions !== false && 'Questions', search.semantic_docs !== false && 'docs'].filter(Boolean).join(' and ');
+        const detail = !model ? '' : targets
+          ? ' With ' + pc.label + ' enabled and the model available locally, the dashboard will re-embed ' + targets + ' in the background. It reuses matching cached embeddings.'
+          : ' Both semantic searches are off. No re-embedding will start.';
+        this.askConfirm('Change embedding model', change + detail, model ? 'Change model' : 'Use keywords only', async () => {
+          const saved = await this.settings({ [key]: model }, model ? 'Embedding model saved.' : 'Keyword search only.');
+          if (saved) { this.d('providers').settings[key] = saved[key]; reset(); }
+        });
+      },
       openTiers(pc) {
         const settings = this.d('providers').settings;
         this.openModal('tiers', { pc: pc, tiers: { ...pc.model_tiers }, efforts: { ...pc.model_tier_efforts },

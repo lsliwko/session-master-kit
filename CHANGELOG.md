@@ -8,7 +8,23 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
-## Unreleased
+## 13.2.1 - 2026-12-20
+
+### Added
+
+- When local semantic search needs setup, the SQLite panel offers **Ask Master for installation**. The button sends the master an inbox request to set up Ollama and the embedding model.
+
+### Changed
+
+- With Ollama enabled, Questions and docs now use the local `all-minilm` embedding model when `general_settings.ollama_embed_model` is absent, including after an upgrade. An explicit empty string disables embeddings. Existing model choices are preserved.
+- Keyword search always runs. Questions and docs can add local semantic matches independently. Both `semantic_questions` and `semantic_docs` default to true. Docs queries now combine rankings automatically when local embeddings are available. Use `--no-hybrid` on the command line or `hybrid=false` in MCP or REST for keyword results alone.
+- The dashboard asks for confirmation before saving an embedding model change. Saving a new model wakes the background worker immediately, even during a retry delay. It refreshes the enabled collections and reuses matching cached vectors.
+- The changelog opens with the latest dated release.
+
+### Fixed
+
+- Dashboard restart checks load the API without waiting for a full usage report.
+- The SQLite panel loads separately from usage reports. It shows known databases while it checks nested folders in the background.
 
 ## 13.2.0 - 2026-12-20
 

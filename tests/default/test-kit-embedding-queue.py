@@ -21,11 +21,12 @@ class EmbeddingQueue(unittest.TestCase):
 		self.addCleanup(tmp.cleanup)
 		self.path = Path(tmp.name) / "ledger.jsonl"
 		self.stop = Event()
+		self.wake = Event()
 		self.sources = Mock()
 		self.sources.question_texts.side_effect = lambda ids=None: ["initial"] if ids is None else sorted(map(str, ids))
 		self.sources.doc_texts.side_effect = self.docs
 		self.calls = []
-		self.sources.warm_batch.side_effect = lambda key, batch: self.calls.append((key, batch))
+		self.sources.warm_batch.side_effect = lambda key, batch, modes: self.calls.append((key, batch))
 		shared = Mock()
 		shared.ledger.ledger_path.return_value = self.path
 		for override in (patch.object(queue, "shared", shared),
@@ -111,7 +112,7 @@ class EmbeddingQueue(unittest.TestCase):
 			progress(1, 1)
 
 		self.sources.doc_texts.side_effect = long_file
-		self.sources.warm_batch.side_effect = lambda key, batch: self.calls.append(queue.docs_progress())
+		self.sources.warm_batch.side_effect = lambda key, batch, modes: self.calls.append(queue.docs_progress())
 		for now in range(3):
 			self.work.step(now)
 		self.assertEqual(self.calls, [{"processed": 0, "total": 1}] * 2)
@@ -140,29 +141,76 @@ class EmbeddingQueue(unittest.TestCase):
 			if len(observations) == 4:
 				self.stop.set()
 
-		with patch.object(queue.question_search, "configured", side_effect=keys), patch.object(self.stop, "wait", tick):
-			queue._run(self.stop)
+		with patch.object(queue.question_search, "embedding_plan", side_effect=lambda: (next(keys), True, True)), patch.object(self.wake, "wait", tick):
+			queue._run(self.stop, self.wake)
 		self.assertEqual([key for key, _ in self.calls], ["one", "two"])
 		self.assertEqual(self.calls[0][1], self.calls[1][1])
 		self.assertEqual([bool(row) for row in observations], [False, True, True, False])
 
+	def test_switch_sources(self):
+		"""A switch retires pending passages even if the model stays the same. Only docs feed semantic benchmarks."""
+		plans = [("x", False, True), ("x", True, False), (None, False, False)]
+		benchmark = Mock()
+		benchmark.step.return_value = False
+		with patch.object(queue.question_search, "embedding_plan", side_effect=plans), \
+		     patch.object(queue.doc_benchmark, "Worker", return_value=benchmark), \
+		     patch.object(self.wake, "wait", side_effect=lambda delay: self.stop.set() if benchmark.step.call_count == 3 else None):
+			queue._run(self.stop, self.wake)
+		self.assertEqual(self.calls, [("x", [f"doc{i}" for i in range(16)]), ("x", ["initial"])])
+		self.assertEqual([call.args[0] for call in benchmark.step.call_args_list], ["x", None, None])
+		self.assertIsNone(queue.docs_progress())
+
 	def test_error(self):
 		"""A provider failure clears progress and delays the next background attempt."""
 		self.sources.warm_batch.side_effect = TimeoutError
-		with patch.object(queue.question_search, "configured", return_value="x"), \
-		     patch.object(self.stop, "wait", side_effect=lambda delay: self.stop.set()) as wait:
-			queue._run(self.stop)
+		with patch.object(queue.question_search, "embedding_plan", return_value=("x", True, True)), \
+		     patch.object(self.wake, "wait", side_effect=lambda delay: self.stop.set()) as wait:
+			queue._run(self.stop, self.wake)
 		wait.assert_called_once_with(60)
 		self.assertIsNone(queue.docs_progress())
+
+	def test_model_change_during_backoff(self):
+		"""An interrupted retry starts a fresh pass over both sources and drains every batch."""
+		model = ["unavailable"]
+		delays = []
+
+		def warm(key, texts, modes):
+			"""The old model cannot serve any passages."""
+			if key == "unavailable":
+				raise TimeoutError
+			self.calls.extend((key, text) for text in texts)
+
+		def tick(delay):
+			"""Simulate a save while the worker waits after a model failure."""
+			delays.append(delay)
+			self.assertFalse(self.wake.is_set())
+			if len(delays) == 1:
+				model[0] = "replacement"
+				queue.settings_changed()
+				self.assertTrue(self.wake.is_set())
+			elif delay == queue._POLL or len(delays) >= 5:
+				self.stop.set()
+
+		self.sources.warm_batch.side_effect = warm
+		with patch.object(queue, "_wake", self.wake), patch.object(queue.question_search, "embedding_plan", side_effect=lambda: (model[0], True, True)), \
+		     patch.object(self.wake, "wait", tick):
+			queue._run(self.stop, self.wake)
+		self.assertEqual(delays, [60, 0.25, 0.25, queue._POLL])
+		self.assertEqual(self.calls, [("replacement", s) for s in ["initial"] + [f"doc{i}" for i in range(21)]])
 
 	def test_restart(self):
 		"""Leaving the server closes the worker and suppresses its late progress updates."""
 		with patch.object(queue, "Thread") as thread:
 			with queue.running():
-				stop = thread.call_args[1]["args"][0]
+				stop, wake = thread.call_args[1]["args"]
+				queue.settings_changed()
+				self.assertTrue(wake.is_set())
+				wake.clear()
 				queue._report(stop, 1, None)
 				self.assertEqual(queue.docs_progress(), {"processed": 1, "total": None})
 			self.assertTrue(stop.is_set())
+			self.assertTrue(wake.is_set())
+			self.assertIsNone(queue._wake)
 			thread.return_value.join.assert_called_once()
 			queue._report(stop, 2, 12)
 			self.assertIsNone(queue.docs_progress())

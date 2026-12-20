@@ -1,6 +1,7 @@
 """Metrics: SQLite databases of the project, guard savings and their statistics."""
 import os
 import sqlite3
+import threading
 import time
 from collections import deque
 
@@ -118,7 +119,10 @@ def _read_sqlite_metrics(project_id=None):
 	return by_db, all_ms, total_errors, rag_reads, metric_rows
 
 
-_DISCOVER_CACHE = {}	# (state folder, search index folder) -> (found at, [(name, path)])
+_DISCOVER_CACHE = {}	# one (state folder, search index folder) -> (completed at, [(name, path)])
+_DISCOVER_LOCK = threading.Lock()
+_DISCOVER_RUNNING = {}
+_DISCOVER_ASYNC = False
 _DISCOVER_TTL_S = 30.0	# the folder walk is the cost of a snapshot; a new database shows up within this time (sizes and rows stay live)
 
 
@@ -140,24 +144,55 @@ def _configured_sqlite_files():
 	return files
 
 
-def _discover_sqlite_dbs():
-	"""Discover SQLite database files under M.STATE (and the external search index folder, SESSION_MASTER_RAG_DIR); the walk is repeated at most every _DISCOVER_TTL_S seconds."""
+class _DatabaseFiles(list):
+	"""Database paths and whether nested discovery was pending when these paths were read."""
+	pending = False
+
+
+def _refresh_databases(key, done):
+	"""Publish one complete directory walk, timing the next refresh from completion."""
 	try:
-		stamp = os.stat(shared.M.STATE).st_mtime_ns	# a file added to the state folder is found at once
-	except OSError:
-		stamp = None
-	key = (shared.M.STATE, _registry().env_rag_dir(), stamp)
-	hit = _DISCOVER_CACHE.get(key)
-	if not hit or time.time() - hit[0] >= _DISCOVER_TTL_S:
-		hit = _DISCOVER_CACHE[key] = (time.time(), _walk_sqlite_dbs())
+		paths = _walk_sqlite_dbs()
+		with _DISCOVER_LOCK:
+			_DISCOVER_CACHE.clear()
+			_DISCOVER_CACHE[key] = (time.monotonic(), paths)
+	finally:
+		with _DISCOVER_LOCK:
+			_DISCOVER_RUNNING.pop(key, None)
+			done.set()
+
+
+def _discover_sqlite_dbs():
+	"""The server can reuse a previous walk while refreshing it. One-shot reports wait for the full list."""
+	key = (shared.M.STATE, _registry().env_rag_dir())
+	with _DISCOVER_LOCK:
+		hit = _DISCOVER_CACHE.get(key)
+		done = _DISCOVER_RUNNING.get(key)
+		start = done is None and (not hit or time.monotonic() - hit[0] >= _DISCOVER_TTL_S)
+		if start:
+			done = _DISCOVER_RUNNING[key] = threading.Event()
+	if start:
+		if _DISCOVER_ASYNC:
+			threading.Thread(target=_refresh_databases, args=(key, done), daemon=True).start()
+		else:
+			_refresh_databases(key, done)
+	if done is not None and (not hit or not _DISCOVER_ASYNC):
+		done.wait(0.1 if _DISCOVER_ASYNC else None)
+	with _DISCOVER_LOCK:
+		previous = _DISCOVER_CACHE.get(key, (None, []))[1]
+		pending = key in _DISCOVER_RUNNING
+	# State files change frequently. Check top-level additions immediately without invalidating the recursive walk.
+	known = {path: name for name, path in previous if os.path.isfile(path)}
+	known.update((path, name) for name, path in _walk_sqlite_dbs(shallow=True))
 	# Never walk a configured file's parent. It can hold unrelated databases.
 	files = _configured_sqlite_files()
-	found = [(name, path) for name, path in hit[1] if os.path.normcase(os.path.realpath(path)) not in files]
+	found = _DatabaseFiles((name, path) for path, name in known.items() if os.path.normcase(os.path.realpath(path)) not in files)
+	found.pending = pending
 	found.extend((name, path) for name, path, _ in files.values() if os.path.isfile(path))
 	return found
 
 
-def _walk_sqlite_dbs():
+def _walk_sqlite_dbs(shallow=False):
 	"""Walk M.STATE (and the external search index folder) for SQLite database files."""
 	found = []
 	seen = set()
@@ -169,7 +204,7 @@ def _walk_sqlite_dbs():
 		if not root or not os.path.isdir(root):
 			continue
 		for dirpath, dirnames, filenames in os.walk(root):
-			dirnames[:] = sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d == "agents"))	# agent working copies are not live databases
+			dirnames[:] = [] if shallow else sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d == "agents"))	# agent working copies are not live databases
 			for fn in sorted(filenames):
 				low = fn.lower()
 				if low.endswith(("-wal", "-shm", "-journal")):
@@ -403,7 +438,8 @@ def _collect_sqlite_stats(project_id=None):
 	dbs = []
 	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
 	configured = _configured_sqlite_files()
-	for rel, full in _discover_sqlite_dbs():
+	files = _discover_sqlite_dbs()
+	for rel, full in files:
 		if getattr(shared.M, "PROJECTS", None):
 			# Only project indexes are private. The coordination databases serve every registered folder.
 			entry = configured.get(os.path.normcase(os.path.realpath(full)))
@@ -467,6 +503,7 @@ def _collect_sqlite_stats(project_id=None):
 	probe_vals = [d["probe_avg_ms"] for d in dbs if d.get("probe_avg_ms") is not None]
 	return {
 		"sqlite_version": sqlite3.sqlite_version,
+		"discovery_pending": getattr(files, "pending", False),
 		"db_count": len(dbs),
 		"total_bytes": total_bytes,
 		"total_size_bytes": total_size_bytes,

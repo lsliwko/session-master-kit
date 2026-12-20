@@ -58,7 +58,7 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Query | At most 16384 characters and 100 fields. Four concurrent index workers, each with an 8 MiB response limit. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
-| Protected actions | `POST /server/*`, `/kit/upgrade`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
+| Protected actions | `POST /server/*`, `/kit/upgrade`, `/sqlite/ask-master`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
 Error codes and statuses:
@@ -166,14 +166,21 @@ Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `mod
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
 
+The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
+
 The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`), `model` and `note`. It reflects the last eligible search and current provider availability. The note explains how to enable local embeddings when keyword search is in use.
-With Ollama enabled, set `general_settings.ollama_embed_model` to a local embedding model such as `all-minilm` to let `GET /questions/search` find close paraphrases even without shared words. The item format stays the same. Questions and hybrid docs search require a loopback Ollama address and a locally installed model for embeddings. They fall back to keyword search if the model is blank (the default), unavailable or tagged as remote, or the address is outside loopback.
+
+When `question_search.needs_setup` is true, **Ask Master for installation** sends a request to the master inbox to set up local Ollama and an embedding model. The dashboard leaves installation and configuration to the master. The button stays hidden when both switches are off, while verification is pending or the search is temporarily busy.
+
+With Ollama and `semantic_questions` enabled, `GET /questions/search` can find paraphrases even without shared words. The item format stays the same. If `general_settings.ollama_embed_model` is absent, the kit uses `all-minilm`. Send `{"ollama_embed_model":""}` to `PATCH /settings` to disable embeddings. Questions and hybrid docs search fall back to keyword search if the model is blank, unavailable or tagged as remote, or the address is outside loopback.
 
 When local embeddings find related conversations, the search ranks all keyword matches using BM25 (`k1 = 1.2`, `b = 0.75`). Each conversation in the selected project scope counts as one document, including archived conversations and those with no matching words. BM25 ties retain the original keyword order. The semantic list contains up to five distinct conversations ranked by cosine similarity, with higher question numbers first on ties.
 
 Equal-weight reciprocal rank fusion adds `1 / (60 + rank)` for each list containing the question, with ranks starting at 1. Higher totals come first. Ties favor BM25 order. Every keyword match keeps its snippet and each question appears once. Exact question IDs such as `Q2` bypass embeddings. Disabled, unavailable, failed or empty semantic searches return the original keyword results in their original order.
 
-The same setting lets a background worker prepare embeddings for Markdown files in the docs folder. During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
+When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Clearing the model stops further batches.
+
+During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
 
 ### Docs benchmark
 
@@ -295,7 +302,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional string `reason` for master questions only; other keys give `400` | `200` |
 | `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
-| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `ollama_embed_model`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
+| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `ollama_embed_model`, `semantic_docs`, `semantic_questions`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
 | `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Limits dialog opens |
@@ -303,7 +310,8 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `DELETE /providers/{id}/quota` | none | `200` |
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
 | `POST /kit/upgrade` | `server_id` | `200` |
-| `POST /server/restart\|shutdown` | `server_id` | `202`; restart first checks the new code with `dashboard.py --json` |
+| `POST /sqlite/ask-master` | `server_id` | `201` with `inbox_post` and `message`, or `409` if setup is no longer needed |
+| `POST /server/restart\|shutdown` | `server_id` | `202`; restart first loads the project and API in a separate process without collecting panel data |
 
 Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent message detail returns `run_id`, `running`, `master_online`, `mode` (`live` or `followup`), `tool` (empty for follow-ups), `automatic` and `messages` in send order. Each message has `id`, `time`, `text`, `mode`, `automatic`, `state` and `reason`. A send queues 1–4000 characters of nonblank text, including when the master is offline. An optional `warning` indicates an inbox write failure after the ledger was saved. The master can inspect the queue with `master.py agent-message list`. When `automatic` is true, the foreground launcher resumes after successful exit and records `forwarded` or `failed`. The master records receipts for manual forwarding.
 
@@ -340,7 +348,7 @@ or `python3 -I session-master-kit/doc-search.py index`. The two indexes can be u
 | `GET /index/{code\|docs}/status` | | `{index, files, age_seconds, stale}`. Age is measured from the last full scan. The CLI considers it stale after 15 seconds. |
 | `POST /index/{code\|docs}/update` | | Body contains `server_id` and optionally `paths` (1–100 files). Returns `{index, changed, reused, removed}` after the incremental scan. |
 
-Docs queries (`op=q`) default to BM25 and retain any configured helper reranking. To combine keyword and local semantic ranks for one request, pass `hybrid=true` in REST, `"hybrid": true` in MCP or `--hybrid` on the CLI. The CLI option is mutually exclusive with `--helper` and `--no-helper`. If local embeddings are unavailable, the hybrid request returns BM25 results.
+Docs queries (`op=q`) combine BM25 and local semantic ranks when `semantic_docs` is on and embeddings are available. Omitting `hybrid` or supplying `true` follows this setting. To use BM25 alone for one request, pass `hybrid=false` in REST, `"hybrid": false` in MCP, or `--no-hybrid` or `--no-helper` on the CLI. The CLI options `--hybrid`, `--no-hybrid`, `--helper` and `--no-helper` are mutually exclusive.
 
 For `op=local`, supply `adapter` with a name configured in that project's [query allowlist](INSTRUCTIONS.md#project-catalog).
 Index updates count each catalog source role separately. Status counts primary index files.

@@ -63,16 +63,30 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.api.sent, [self.query])
 
 	def test_cmd_q(self):
-		"""A configured embedding model requires explicit opt-in on each request."""
-		for flags in (["--no-helper"], [], ["--hybrid"]):
+		"""Ordinary queries blend both rankings. Both keyword-only spellings skip model calls."""
+		for flags in (["--no-helper"], ["--no-hybrid"], [], ["--hybrid"]):
 			args = self.cli.parse_args(["q", self.query] + flags)
 			with redirect_stdout(io.StringIO()) as output:
 				args.f(args, c=self.db)
-			self.assertEqual("Transport" in output.getvalue(), "--hybrid" in flags)
-		self.assertEqual(self.api.sent, [self.query])
-		for other in ("--helper", "--no-helper"):
+			self.assertEqual("Transport" in output.getvalue(), not flags or "--hybrid" in flags)
+		self.assertEqual(self.api.sent, [self.query, self.query])
+		for other in ("--helper", "--no-helper", "--no-hybrid"):
 			with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
 				self.cli.parse_args(["q", self.query, "--hybrid", other])
+
+	def test_semantic_switch(self):
+		"""A docs opt-out wins over explicit hybrid requests, independently of Questions."""
+		self.api.save(semantic_docs=False, semantic_questions=True)
+		for flags in ([], ["--hybrid"], ["--helper"]):
+			args = self.cli.parse_args(["q", self.query] + flags)
+			with redirect_stdout(io.StringIO()) as output, patch.object(self.cli, "_helper_module") as helper:
+				self.assertEqual(args.f(args, c=self.db), len(self.keyword))
+				helper.assert_not_called()
+			self.assertIn("Repairs", output.getvalue())
+			self.assertNotIn("Transport", output.getvalue())
+		self.api.transport.assert_not_called()
+		self.api.save(semantic_docs=True, semantic_questions=False)
+		self.assertEqual(self.rank()[0][0][3], "Transport")
 
 	def test_semantic_only(self):
 		"""Match a synonym even when the keyword list is empty, and ignore the passage after an edit."""
@@ -99,9 +113,9 @@ class HybridDocs(unittest.TestCase):
 					params["hybrid"] = str(option).lower() if http else option
 				op, options = index.query_options("docs", params, http=http)
 				result = index._query(self.cli, self.db, "docs", op, lambda path: path.startswith("docs/"), **options)
-				self.assertEqual("Transport" in result["text"], bool(option))
-				self.assertEqual(result["count"], 3 if option else 2)
-		self.assertEqual(self.api.sent, [self.query, self.query])
+				self.assertEqual("Transport" in result["text"], option is not False)
+				self.assertEqual(result["count"], 3 if option is not False else 2)
+		self.assertEqual(self.api.sent, [self.query] * 4)
 
 	def test_transport_validation(self):
 		"""Accept only a boolean for docs q and advertise it only on search_docs."""

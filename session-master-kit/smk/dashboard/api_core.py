@@ -43,7 +43,7 @@ TASK_STATE_ACTIONS = {
 TASK_DEFAULT_ACTIONS = ("start", "pause", "prioritize", "close")	# idle, blocked, failed
 TASK_LIST_OMIT = ("history", "fields", "task", "extra_instructions")	# long fields: served by GET /tasks/{id} only
 SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
-                 "delegation_instructions", "apply_default_rules", "ollama_embed_model")
+                 "delegation_instructions", "apply_default_rules", "ollama_embed_model", "semantic_docs", "semantic_questions")
 _MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None}
 
 

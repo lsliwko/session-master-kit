@@ -6,7 +6,7 @@ Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nea
 Indexing the home directory or one of its ancestors requires --force-root.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by timestamp, size and content (--default-globs restores the configured globs)
-  doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--helper|--no-helper]   top sections (heading path, file:lines, text)
+  doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid|--helper|--no-helper]   top sections (heading path, file:lines, text)
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
   doc-search.py toc FILE [-n 100]                         headings with line numbers and sizes
   doc-search.py tool TEXT [-k 8]                          find a tool by purpose
@@ -21,9 +21,9 @@ last explicit `index`); `--no-index` skips it. A db that was never built is not 
 Default indexed files: AGENTS.md, CLAUDE.md, README.md, docs/**/*.md except docs/agent-status/ and the questions/tasks files.
 Configure in <project>/session-master-kit/session-master-config.json (or .claude/session-master-config.json): "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
 (--glob on the command line overrides the globs). The root is also searched when `q`/`section` run from a sub folder.
-By default `q` ranks matches by BM25 with optional reranking configured in "helper_llm". Use --no-helper for BM25
-alone or --helper for the configured reranker. With --hybrid, `q` combines BM25 and local Ollama ranks using cached
-document embeddings. It returns BM25 results alone when local embeddings are unavailable.
+By default `q` combines BM25 and cached local Ollama matches when available. If unavailable, it keeps keyword results
+and any configured helper reranking. Use --no-hybrid or --no-helper for BM25 alone, --helper for the configured
+reranker or --hybrid to skip helper fallback. Set semantic_docs to false in general_settings for keyword search only.
 DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
 name> (the kit's state dir).
 Run with `python3 -I`.
@@ -335,6 +335,8 @@ def helper_rerank(rows, question, k, use):
     """
     if use is False or len(rows) < 2 or not (_CONF.get("helper_llm") or os.environ.get("SESSION_MASTER_HELPER_LLM")):
         return rows[:k]
+    if _registry().saved_settings(STATE, _CONF).get("semantic_docs", True) is not True:
+        return rows[:k]
     H = _helper_module()
     if H is None:
         return rows[:k]
@@ -361,13 +363,15 @@ def helper_pool(k, use):
 def cmd_q(a, c=None):
     """Print matching sections and return their count for CLI, MCP and REST callers."""
     c = c or ready(a)
-    if a.hybrid:
+    keyword = search(c, a.question, helper_pool(a.k, False if a.hybrid else a.helper))
+    rows = keyword[:a.k]
+    semantic = None
+    if a.helper is None:
         from smk.search import doc_hybrid
         home = PROJECTS.folder("home") if PROJECTS else PROJECT
-        keyword = search(c, a.question, a.k)
-        _, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE)
-    else:
-        rows = helper_rerank(search(c, a.question, helper_pool(a.k, a.helper)), a.question, a.k, a.helper)
+        semantic, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE)
+    if semantic is None and not a.hybrid:
+        rows = helper_rerank(keyword, a.question, a.k, a.helper)
     if not rows:
         print("no match (run `index`?)")
     for path, l1, l2, head, txt, s in rows:
@@ -453,9 +457,9 @@ def parse_args(argv=None):
     p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("question"); p.add_argument("-k", type=int, default=3); p.add_argument("--cap", type=int, default=1500)
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--hybrid", action="store_true", help="combine BM25 with local semantic matches when available")
+    mode.add_argument("--hybrid", action="store_true", help="combine BM25 with enabled local semantic matches, skipping helper fallback")
     mode.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
-    mode.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
+    mode.add_argument("--no-helper", "--no-hybrid", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
     p = sp.add_parser("section"); p.add_argument("file"); p.add_argument("heading"); p.add_argument("--cap", type=int, default=6000); p.set_defaults(f=cmd_section)
     queries.add(sp, "toc", cmd_toc, queries.MAX_LIMIT)
     for name, default in (("tool", 8), ("usage", 8), ("decision", 10), ("local", 10)):

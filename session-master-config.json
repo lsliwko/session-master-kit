@@ -77,10 +77,12 @@
 	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
 	// state folder) replace these per key. Default: {}.
 	general_settings: {
-		// Enable Ollama in Providers and choose a local model for Questions search and background
-		// embedding of Questions and Markdown in docs/. Docs queries use hybrid ranking only on request.
-		// These embeddings require a loopback Ollama address. Leave blank to disable them.
-		// ollama_embed_model: "all-minilm",
+		// With Ollama enabled, Questions and docs use this local model over loopback.
+		// Omit the key to use all-minilm or set it to "" to disable embeddings.
+		// Install the model separately. Keyword search always runs. Choose where to add semantic matches.
+		ollama_embed_model: "all-minilm",
+		semantic_docs: true,
+		semantic_questions: true,
 	},
 
 	// Model name written on task/agent rows when MASTER_MODEL is not set. Default: none.

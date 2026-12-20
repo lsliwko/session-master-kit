@@ -55,7 +55,7 @@ class LocalQuestions(unittest.TestCase):
 	def setUp(self):
 		"""Reset local settings and replace the provider transport, keeping real model selection and vector handling."""
 		from smk.dashboard import question_search
-		question_search._last = None, ""
+		question_search._last = None, "", False
 		self.save()
 		self.sent = []
 		self.tags = [{"name": "all-minilm:latest", "digest": "one"}]
@@ -74,7 +74,7 @@ class LocalQuestions(unittest.TestCase):
 
 	def save(self, **changes):
 		"""Write the same local override read by the dashboard."""
-		self.settings = dict(ollama_embed_model="all-minilm", enabled_providers=["ollama"], follow_master_only=False)
+		self.settings = dict(enabled_providers=["ollama"], follow_master_only=False)
 		self.settings.update(changes)
 		Path(F.STATE).mkdir(exist_ok=True)
 		Path(F.STATE, "general-settings.json").write_text(json.dumps(self.settings), encoding="utf-8")
@@ -91,9 +91,34 @@ class LocalQuestions(unittest.TestCase):
 		self.assertEqual(code, 200, result)
 		return json.loads(result)["data"]["items"]
 
+	def test_switches(self):
+		"""Questions always retain keyword matches, while setup follows whichever source is enabled."""
+		from smk.dashboard import api_panels, embedding_queue
+		self.assertTrue(all(api_panels._panel_sqlite({}, [])[key] for key in ("semantic_docs", "semantic_questions")))
+		self.save(semantic_questions=False)
+		self.assertEqual([r["id"] for r in self.search()], [1, 3])
+		self.transport.assert_not_called()
+		self.assertEqual(self.status()["mode"], "keyword")
+		self.save(semantic_docs=False)
+		self.assertEqual([r["id"] for r in self.search()], [1, 2, 3])
+		previous = dict(model="all-minilm", keyword={"hits": 1}, semantic={"hits": 2}, hybrid={"hits": 3})
+		with patch.object(embedding_queue, "docs_benchmark", return_value=previous):
+			panel = api_panels._panel_sqlite({"general_settings": self.settings}, [])
+		self.assertFalse(panel["semantic_docs"])
+		self.assertTrue(panel["semantic_questions"])
+		self.assertIsNone(panel["docs_benchmark"]["semantic"])
+		self.assertIsNone(panel["docs_benchmark"]["hybrid"])
+		self.assertEqual(panel["docs_benchmark"]["keyword"], previous["keyword"])
+		self.save(semantic_questions=False, ollama_embed_model="")
+		self.assertTrue(self.status()["needs_setup"])
+		self.save(semantic_questions=False, semantic_docs=False, ollama_embed_model="")
+		self.assertFalse(self.status()["needs_setup"])
+
 	def test_semantic_and_cache(self):
 		"""No word overlap, archived answer, project filter, exact match, priority and cache reuse."""
+		self.assertNotIn("ollama_embed_model", self.settings)
 		self.assertEqual(self.status()["mode"], "keyword")
+		self.assertFalse(self.status()["needs_setup"])
 		rows = self.search()
 		# The first rank in each list ties. The lexical hit wins the tie, then the paraphrase, then the partial.
 		self.assertEqual([r["id"] for r in rows], [1, 2, 3])
@@ -102,6 +127,7 @@ class LocalQuestions(unittest.TestCase):
 		self.assertFalse(any("private" in text for text in self.sent))
 		self.assertTrue(Path(F.PROJ, "test-vectors.sqlite").is_file())
 		self.assertEqual(self.status()["mode"], "hybrid")
+		self.assertFalse(self.status()["needs_setup"])
 		self.assertEqual(self.status()["model"], "all-minilm")
 		self.sent.clear()
 		self.assertEqual(self.search(), rows)
@@ -179,7 +205,7 @@ class LocalQuestions(unittest.TestCase):
 		self.assertIn("Exact question IDs use keywords only", self.status()["note"])
 
 	def test_keywords_only(self):
-		"""Defaults, disabled provider, follow-master and exact ids must not contact the provider."""
+		"""Explicit opt-out, disabled provider, follow-master and exact ids must not contact the provider."""
 		self.assertEqual(self.search("Q2")[0]["id"], 2)
 		for policy in ({"ollama_embed_model": ""}, {"enabled_providers": ["claude"]}, {"follow_master_only": True}):
 			self.save(**policy)
@@ -196,6 +222,7 @@ class LocalQuestions(unittest.TestCase):
 			self.assertEqual(self.search(), expected)
 			self.assertEqual(self.status()["mode"], "keyword")
 			self.assertIn("unavailable", self.status()["note"])
+			self.assertTrue(self.status()["needs_setup"])
 		self.assertFalse(self.sent)
 		self.tags = [{"name": "all-minilm"}]
 		for bad in (None, [], [0, 0], [float("nan")]):
@@ -218,7 +245,9 @@ class LocalQuestions(unittest.TestCase):
 		from smk.dashboard import question_search
 		with question_search._busy:
 			self.assertEqual([row["id"] for row in self.search()], [1, 3])
-			self.assertIn("busy", self.status()["note"])
+			status = self.status()
+			self.assertIn("busy", status["note"])
+			self.assertFalse(status["needs_setup"])
 		self.transport.assert_called_once()  # panel transport validation only
 		self.assertFalse(self.sent)
 		conn = sqlite3.connect(Path(F.PROJ, "test-vectors.sqlite"))
@@ -227,6 +256,7 @@ class LocalQuestions(unittest.TestCase):
 			self.tags[0]["digest"] = "needs-write"
 			self.assertEqual([row["id"] for row in self.search()], [1, 3])
 			self.assertIn("cache", self.status()["note"])
+			self.assertFalse(self.status()["needs_setup"])
 		finally:
 			conn.close()
 
@@ -238,9 +268,18 @@ class LocalQuestions(unittest.TestCase):
 		self.settings["providers_catalog"] = [provider]
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.assertIn("Start", self.status()["note"])
+		self.assertTrue(self.status()["needs_setup"])
 		provider.update(model_discovery="available", installed_models=["different-model"])
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.assertIn("Install", self.status()["note"])
+		self.assertTrue(self.status()["needs_setup"])
+
+	def test_missing_setup(self):
+		"""Disabled provider or unset model offers setup without probing the provider."""
+		for policy in ({"ollama_embed_model": ""}, {"enabled_providers": []}):
+			self.save(**policy)
+			self.assertTrue(self.status()["needs_setup"])
+		self.transport.assert_not_called()
 
 
 if __name__ == "__main__":

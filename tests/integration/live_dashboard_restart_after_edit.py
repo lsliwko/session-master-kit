@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as project:
 		port = sock.getsockname()[1]
 	origin = "http://127.0.0.1:%d" % port
 	command = [sys.executable, "-I", str(script)]
-	for flag in ("--help", "--json", "--once"):	# the startup check of a restart; --once comes from servers of kit 10.10.0 or older
+	for flag in ("--help", "--json", "--once"):	# older servers use --json or --once as a restart check
 		subprocess.run(command + [flag], cwd=project, timeout=60, check=True, stdout=subprocess.DEVNULL)
 	with subprocess.Popen(command + ["--port", str(port)], cwd=project, stderr=subprocess.DEVNULL) as server:
 		try:
@@ -83,6 +83,16 @@ with tempfile.TemporaryDirectory() as project:
 			restart(origin, current, 503)
 			assert wait_for_server(origin) == current
 			script.write_text(source, encoding="utf-8")
+			api = kit / "dashboard_api_v2.py"
+			api_source = api.read_text(encoding="utf-8")
+			api.write_text(api_source + '\nraise ImportError("bad API")\n', encoding="utf-8")
+			restart(origin, current, 503)
+			assert wait_for_server(origin) == current
+			api.write_text(api_source, encoding="utf-8")
+			# Panel collection is independent of listener readiness.
+			snapshot = kit / "smk/dashboard/snapshot.py"
+			with snapshot.open("a", encoding="utf-8") as target:
+				target.write('\ndef collect_snapshot(live=None):\n\traise RuntimeError("panel unavailable")\n')
 			template = kit / "assets/v2/index.html"
 			template.write_text(template.read_text(encoding="utf-8").replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
 			restart(origin, current, 202)

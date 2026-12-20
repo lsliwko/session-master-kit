@@ -69,6 +69,13 @@ class EmbeddingSources(unittest.TestCase):
 
 	def test_disabled(self):
 		"""A queued batch cannot use a stale configuration."""
+		self.api.save(semantic_questions=False)
+		with self.assertRaises(ValueError):
+			self.sources.warm_batch(self.key, ["text"], (True, True))
+		self.api.transport.assert_not_called()
+		self.sources.warm_batch(self.key, ["docs"], (False, True))
+		self.assertEqual(self.api.sent, ["docs"])
+		self.api.transport.reset_mock()
 		self.api.save(ollama_embed_model="")
 		with self.assertRaises(ValueError):
 			self.sources.warm_batch(self.key, ["text"])

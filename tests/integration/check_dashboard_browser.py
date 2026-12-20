@@ -425,7 +425,11 @@ async function checkPanels() {
       const clipped = await js(`(${selectorLayout})()`);
       check(`${L} ${theme}: project selector layout has no clipping or overlap`, clipped === '', clipped);
       await checkPanelControls(L, theme);
-      if (theme === 'light') await checkQuestionSearch(L);
+      if (theme === 'light') {
+        await checkSemanticSearch(L);
+        await checkEmbeddingModel(L);
+        await checkQuestionSearch(L);
+      }
       await checkDecisionExport(L, theme);
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
@@ -1029,8 +1033,121 @@ async function checkCompactions(size, theme) {
     `closed ${closed} focus on ${closed ? await js(`document.activeElement.outerHTML.slice(0, 80)`) : ''}`);
 }
 
+async function checkSemanticSearch(size) {
+  const name = size + ': question search and docs semantic switches';
+  await waitFor("!!document.querySelector('#semantic-questions') && !!Alpine.$data(document.body).d('providers')", 6000);
+  const result = await js(`(async () => {
+    const view = Alpine.$data(document.body), ask = view.askConfirm;
+    const docs = document.querySelector('#semantic-docs'), questions = document.querySelector('#semantic-questions');
+    if (!docs?.checked || !questions?.checked) return 'defaults';
+    let prompt;
+    view.askConfirm = (title, body) => { prompt = body; };
+    try {
+      for (const [box, d, q, expected] of [
+        [docs, false, true, 're-embed Questions in'],
+        [questions, false, false, 'No re-embedding'],
+        [docs, true, false, 're-embed docs in'],
+        [questions, true, true, 're-embed Questions and docs in']
+      ]) {
+        box.click();
+        while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
+        await view.refresh();
+        await Alpine.nextTick();
+        const panel = view.d('sqlite');
+        if (panel.semantic_docs !== d || panel.semantic_questions !== q ||
+            docs.checked !== d || questions.checked !== q) return box.id + ' refresh';
+        if (!!document.querySelector('[data-question-search] button') !== (d || q)) return 'setup ' + d + q;
+        view.confirmEmbeddingModel({label:'Ollama', embed_model_setting:'ollama_embed_model'}, 'test-model');
+        if (!prompt?.includes(expected)) return prompt || 'no prompt';
+      }
+      return true;
+    } finally {
+      view.askConfirm = ask;
+    }
+  })()`);
+  check(name, result === true, JSON.stringify(result));
+}
+
+async function checkEmbeddingModel(size) {
+  await waitFor("!!Alpine.$data(document.body).d('providers')", 6000);
+  const result = await js(`(async () => {
+    const view = Alpine.$data(document.body), save = view.settings, opts = view.layout.opts.providers;
+    const settings = view.d('providers').settings, original = settings.ollama_embed_model;
+    const dialog = document.querySelector('#dlg'), writes = [];
+    view.layout.opts.providers = { ...opts, showAll: true };
+    view.settings = async body => { writes.push(body.ollama_embed_model); return body; };
+    await Alpine.nextTick();
+    const field = document.querySelector('#ollama-embed-model');
+    const submit = async value => {
+      field.value = value;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      await Alpine.nextTick();
+      field.form.requestSubmit();
+      await Alpine.nextTick();
+    };
+    const event = name => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(name)), 3000);
+      dialog.addEventListener(name, () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    const respond = async (model, confirm, expected) => {
+      const shown = event('shown.bs.modal');
+      await submit(model);
+      await shown;
+      const body = dialog.querySelector('.modal-body');
+      const ok = expected.every(text => body.textContent.includes(text)) && !body.querySelector('b') &&
+        body.scrollWidth <= body.clientWidth + 1;
+      const hidden = event('hidden.bs.modal');
+      const button = dialog.querySelector(confirm ? '.modal-footer .btn-primary' : '.modal-footer [data-bs-dismiss]');
+      button.click();
+      if (confirm) button.click();
+      await hidden;
+      await Alpine.nextTick();
+      return ok;
+    };
+    try {
+      if (!field || !original) return 'no model field';
+      await submit(' ' + original + ' ');
+      if (writes.length || view.modal.kind) return 'unchanged model';
+      if (!await respond('<b>draft</b>', false, [original, '<b>draft</b>']) || writes.length ||
+          settings.ollama_embed_model !== original) return 'cancel';
+      if (!await respond(' next-model ', true, [original, 'next-model', 'Questions and docs', 'cached']) ||
+          field.value !== 'next-model' || writes.join() !== 'next-model') return 'confirm';
+      if (!await respond('', true, ['next-model', 'keyword search only']) || field.value !== '' ||
+          writes.length !== 2 || writes[1] !== '') return 'disable';
+      return true;
+    } finally {
+      view.settings = save;
+      settings.ollama_embed_model = original;
+      view.layout.opts.providers = opts;
+    }
+  })()`);
+  check(size + ': question search model confirmation, cancel, single save and disable', result === true, JSON.stringify(result));
+}
+
 async function checkQuestionSearch(size) {
   const name = size + ': question search';
+  await waitFor("!!document.querySelector('[data-question-search] button')", 6000);
+  const setup = await js(`(async () => {
+    const view = Alpine.$data(document.body), original = view.act;
+    const state = view.d('sqlite').question_search, button = () => document.querySelector('[data-question-search] button');
+    const initial = state.needs_setup;
+    let sent = 0;
+    try {
+      if (button()?.innerText !== 'Ask Master for installation') return false;
+      view.act = async (method, path, body) => {
+        if (method === 'POST' && path === '/sqlite/ask-master' && body.server_id === view.meta.server_id) sent++;
+        return {};
+      };
+      button().click();
+      await Alpine.nextTick();
+      button().click();
+      if (sent !== 1 || !button().disabled || button().innerText !== 'Request sent') return false;
+      state.needs_setup = false;
+      await Alpine.nextTick();
+      return !button();
+    } finally { view.act = original; state.needs_setup = initial; }
+  })()`);
+  check(name + ' offers setup only when needed and posts once', setup === true, JSON.stringify(setup));
   const panel = 'document.querySelector(\'[data-panel="questions"]\')';
   const searchButton = `[...(${panel}).querySelectorAll('button')].find(b => b.textContent.trim() === 'Search')`;
   const toggle = `[...(${panel}).querySelectorAll('label')].find(l => l.textContent.includes('Show last search results')).querySelector('input')`;

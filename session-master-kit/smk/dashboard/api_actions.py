@@ -13,6 +13,8 @@ from smk.dashboard import api_panels
 from smk.dashboard import api_reads
 from smk.dashboard import kit_update
 from smk.dashboard import provider_limits
+from smk.dashboard import question_search
+from smk.dashboard import restart
 from smk.dashboard import settings
 from smk.dashboard import shared
 
@@ -261,13 +263,28 @@ def post_server_action(ctx, body, action, handler=None):
 	if shared.M.install_pending():
 		raise api_core.ApiError(409, "conflict", "a kit install is running or was interrupted; the current server keeps running")
 	try:
-		subprocess.run(ctx["command"] + ["--json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+		restart._check_restart(ctx["command"])
 	except subprocess.TimeoutExpired as ex:
 		raise api_core.ApiError(503, "unavailable", "dashboard startup check " + shared.PC.subprocess_error(ex) + "; the current server keeps running")
 	except (OSError, subprocess.SubprocessError):
 		raise api_core.ApiError(503, "unavailable", "the new dashboard failed its startup check; the current server keeps running")
 	ctx["after"] = "restart"
 	return 202, {"action": "restart"}
+
+
+def post_search_setup(ctx, body, handler=None):
+	"""Send a local semantic search setup request to the master inbox."""
+	api_core._require_server(ctx, handler, body)
+	search = question_search.status(settings._read_general_settings(search_only=True))
+	if not search["needs_setup"]:
+		raise api_core.ApiError(409, "conflict", "Search setup status changed. Refresh the SQLite panel.")
+	text = ("Please set up semantic search for Questions and docs. " + search["note"]
+	        + " Install and start local Ollama and configure a local embedding model as needed. Verify semantic search.")
+	try:
+		number = shared.M.post("dashboard", text, quiet=True)
+	except OSError:
+		raise api_core.ApiError(503, "unavailable", "Could not send the request to the master inbox.")
+	return 201, {"inbox_post": number, "message": f"Installation request sent to the master inbox (#{number})."}
 
 
 def post_kit_upgrade(ctx, body, handler=None):

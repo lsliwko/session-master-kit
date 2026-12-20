@@ -15,6 +15,14 @@ _BATCH = 16
 _lock = Lock()
 _progress = None
 _benchmark = None
+_wake = None
+
+
+def settings_changed():
+	"""Break the current worker's polling or retry delay after an embedding target change."""
+	wake = _wake
+	if wake is not None:
+		wake.set()
 
 
 def docs_benchmark():
@@ -81,9 +89,11 @@ def _documents(sources, stop):
 class _Queue:
 	"""Serve changed question IDs before the next batch of the regular scan."""
 
-	def __init__(self, key, stop):
+	def __init__(self, key, stop, questions=True, docs=True):
 		"""Start with a catch-up scan after startup or a settings change."""
 		self.key = key
+		self.questions = questions
+		self.docs = docs
 		self.stop = stop
 		self.cursor = None
 		self.poll = self.sweep = 0
@@ -94,7 +104,7 @@ class _Queue:
 	def step(self, now):
 		"""Process at most one batch and return the interruptible delay until the next tick."""
 		from smk.dashboard import embedding_sources as sources
-		if now >= self.poll:
+		if self.questions and now >= self.poll:
 			cursor, changes = _changes(self.cursor)
 			if self.cursor and cursor != self.cursor and cursor[0] <= self.cursor[0]:
 				# A seal can move revisions between polls into history. Catch up from the snapshot.
@@ -113,51 +123,58 @@ class _Queue:
 			batch = list(islice(self.bulk, _BATCH))
 			if not batch and now >= self.sweep:
 				_report(self.stop)
-				self.bulk = chain(sources.question_texts(), _documents(sources, self.stop))
+				self.bulk = chain(sources.question_texts() if self.questions else (),
+				                  _documents(sources, self.stop) if self.docs else ())
 				self.sweep = now + _SWEEP
 				batch = list(islice(self.bulk, _BATCH))
 		if not batch or self.stop.is_set():
 			_report(self.stop)
 			return _POLL
-		sources.warm_batch(self.key, batch)
+		sources.warm_batch(self.key, batch, (self.questions, self.docs))
 		return 0.25
 
 
-def _run(stop):
+def _run(stop, wake):
 	"""Cancel pending passages when disabled and retry unavailable local providers after a pause."""
 	global _benchmark
 	_benchmark = benchmark = doc_benchmark.Worker()
 	queue = None
 	while not stop.is_set():
-		key = None
+		wake.clear()
+		docs_key = None
 		try:
-			key = question_search.configured()
-			if queue is None or key != queue.key:
+			key, questions, docs = question_search.embedding_plan()
+			docs_key = key if docs else None
+			if queue is None or (key, questions, docs) != (queue.key, queue.questions, queue.docs):
 				_report(stop)
-				queue = _Queue(key, stop) if key else None
+				queue = _Queue(key, stop, questions, docs) if key else None
 			delay = queue.step(time.monotonic()) if queue else _POLL
 		except Exception:
 			# Cache entries survive a failed batch. Revisit the current records on the next pass.
 			_report(stop)
 			queue = None
 			delay = 60
-		if not stop.is_set() and benchmark.step(key, ready=delay == _POLL, interval=_SWEEP, backoff=delay > _POLL):
+		if not stop.is_set() and not wake.is_set() and benchmark.step(docs_key, ready=delay == _POLL, interval=_SWEEP, backoff=delay > _POLL):
 			delay = 0.25
-		stop.wait(delay)
+		if not stop.is_set():
+			wake.wait(delay)
 	benchmark.close()
 
 
 @contextmanager
 def running():
 	"""Keep the worker within a single server lifetime, including automatic restarts."""
-	global _benchmark
+	global _benchmark, _wake
 	stop = Event()
-	worker = Thread(target=_run, args=(stop,), name="dashboard-embeddings", daemon=True)
+	_wake = wake = Event()
+	worker = Thread(target=_run, args=(stop, wake), name="dashboard-embeddings", daemon=True)
 	worker.start()
 	try:
 		yield
 	finally:
+		_wake = None
 		stop.set()
+		wake.set()
 		_benchmark = None
 		_report(None)
 		worker.join(timeout=3)

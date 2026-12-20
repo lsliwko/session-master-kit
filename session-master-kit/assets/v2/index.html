@@ -243,16 +243,14 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <div class="small" x-show="inUse(pc)"><span class="text-secondary">Models: </span><template x-for="m in pc.models" :key="m"><span class="badge bg-secondary-lt me-1" title="Model of this provider" x-text="m"></span></template><span class="text-secondary" x-text="pc.models_note"></span></div>
           <template x-if="pc.embed_model_setting">
             <form class="mt-2" x-data="{ draft: null }" :data-dirty="draft === null ? null : '1'"
-                  @submit.prevent="if (draft !== null && !busy) settings({ [pc.embed_model_setting]: draft.trim() }).then(saved => {
-                    if (saved) { s()[pc.embed_model_setting] = saved[pc.embed_model_setting]; draft = null }
-                  })">
+                  @submit.prevent="confirmEmbeddingModel(pc, draft, () => { draft = null })">
               <label class="form-label" :for="pc.id + '-embed-model'">Questions and docs embedding model</label>
               <div class="input-group input-group-sm">
-                <input :id="pc.id + '-embed-model'" class="form-control" maxlength="120" placeholder="all-minilm" :aria-describedby="pc.id + '-embed-help'"
+                <input :id="pc.id + '-embed-model'" class="form-control" maxlength="120" placeholder="Keyword search only" :aria-describedby="pc.id + '-embed-help'"
                        :disabled="busy" :value="draft ?? s()[pc.embed_model_setting] ?? ''" @input="draft = $event.target.value">
                 <button class="btn btn-primary" type="submit" :disabled="busy || draft === null">Save</button>
               </div>
-              <small :id="pc.id + '-embed-help'" class="text-secondary">Enable <span x-text="pc.label"></span> and enter a local embedding model. Leave blank for keyword search.</small>
+              <small :id="pc.id + '-embed-help'" class="text-secondary">Enable <span x-text="pc.label"></span> to use this local model. Clear and save for keyword search only.</small>
             </form>
           </template>
           <div class="small text-secondary" x-show="inUse(pc) && (pc.quality_summary||{}).count" x-text="'Quality: avg ' + (pc.quality_summary||{}).avg_quality + ' over ' + (pc.quality_summary||{}).count + ' tasks'"></div>
@@ -712,10 +710,28 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'sqlite' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
+      <div class="d-flex flex-wrap column-gap-3 small">
+        <label class="form-check mb-0">
+          <input class="form-check-input" type="checkbox" id="semantic-docs" :checked="q().semantic_docs !== false"
+                 :disabled="busy" @change="setSemanticSearch('semantic_docs', $el)">
+          <span class="form-check-label">Semantic search for docs</span>
+        </label>
+        <label class="form-check mb-0">
+          <input class="form-check-input" type="checkbox" id="semantic-questions" :checked="q().semantic_questions !== false"
+                 :disabled="busy" @change="setSemanticSearch('semantic_questions', $el)">
+          <span class="form-check-label">Semantic search for Questions</span>
+        </label>
+      </div>
+      <div class="small text-secondary mb-2">Keyword search is always on. Each checked option adds semantic matches when available.</div>
       <template x-if="q().question_search"><div class="small text-break mb-1" data-question-search>
         <strong>Questions search</strong>
         <span x-text="q().question_search.mode === 'hybrid' ? 'Keyword + semantic · ' + q().question_search.model : 'Keyword'"></span>
         <span class="text-secondary" x-text="q().question_search.note"></span>
+        <template x-if="q().question_search.needs_setup">
+          <button type="button" class="btn btn-sm btn-outline-primary" x-data="{ sent: false }"
+                  :disabled="busy || sent" @click="if (!busy && !sent) act('POST', '/sqlite/ask-master', { server_id: meta.server_id }).then(saved => { sent = !!saved })"
+                  x-text="sent ? 'Request sent' : 'Ask Master for installation'"></button>
+        </template>
       </div></template>
       <template x-if="q().docs_scan"><div class="small mb-2" x-data="{ scan: () => q().docs_scan }">
         <strong>Docs scan</strong>
@@ -733,7 +749,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <span class="badge bg-blue-lt" title="SQLite stores this database in RAM." x-show="db.in_memory === true">Memory</span></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
           <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="dbReasons(db).join('\n') || hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
       <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="db.name + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
-      <div class="small text-secondary mb-2" x-show="!(q().dbs || []).length">No databases.</div>
+      <div class="small text-secondary mb-2" x-show="q().discovery_pending">Checking for more databases…</div>
+      <div class="small text-secondary mb-2" x-show="!q().discovery_pending && !(q().dbs || []).length">No databases.</div>
       <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
         <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
           <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
@@ -1076,7 +1093,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
   <template x-if="modal.kind === 'confirm'"><div class="d-contents">
     <div class="modal-header"><h5 class="modal-title" x-text="modal.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
-    <div class="modal-body" x-text="modal.text"></div>
+    <div class="modal-body text-break" x-text="modal.text"></div>
     <div class="modal-footer"><button class="btn" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" x-text="modal.okLabel" @click="confirmGo()"></button></div>
   </div></template>
 
