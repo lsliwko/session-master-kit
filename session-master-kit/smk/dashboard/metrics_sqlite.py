@@ -8,6 +8,7 @@ from collections import deque
 from smk.base import timefmt
 from smk.base.platform_compat import RAG_READ_WINDOW
 from smk.dashboard import shared
+from smk.ledger.fact_cache import DATABASE_NAME as FACT_CACHE_NAME
 from smk.search import paths
 
 
@@ -257,7 +258,9 @@ def _inspect_sqlite_db(rel, full):
 		probe_ms = round((time.perf_counter() - tp0) * 1000.0, 3)
 
 		# Row counts are recomputed when the files changed, but at most every _SQLITE_RECOUNT_S seconds while a WAL keeps changing.
-		if cached and (cached.get("cache_key") == cache_key or time.time() - cached.get("at", 0.0) < _SQLITE_RECOUNT_S):
+		# The one-row cache can fill without changing the file size or a coarse timestamp.
+		if cached and rel != FACT_CACHE_NAME and (
+				cached.get("cache_key") == cache_key or time.time() - cached.get("at", 0.0) < _SQLITE_RECOUNT_S):
 			info = dict(cached["info"])
 		else:
 			objs = conn.execute(
@@ -421,7 +424,7 @@ def _sqlite_status(db):
 	return ("warn" if reasons else "ok"), reasons
 
 
-def _collect_sqlite_stats(project_id=None):
+def _collect_sqlite_stats(project_id=None, *, fact_cache=None):
 	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
 	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics(project_id) if project_id else _read_sqlite_metrics()
 	rag_reads = {}
@@ -439,6 +442,11 @@ def _collect_sqlite_stats(project_id=None):
 	shown_ms = []	# query timings of the listed databases only, so the totals match the rows
 	configured = _configured_sqlite_files()
 	files = _discover_sqlite_dbs()
+	# The dashboard owns one transient file. Never scan its temporary directory.
+	cache_path = fact_cache.database_path() if fact_cache is not None else None
+	if cache_path is not None and cache_path.is_file() and not cache_path.is_symlink():
+		files[:] = [(name, path) for name, path in files if name != cache_path.name and path != str(cache_path)]
+		files.append((cache_path.name, str(cache_path)))
 	for rel, full in files:
 		if getattr(shared.M, "PROJECTS", None):
 			# Only project indexes are private. The coordination databases serve every registered folder.
@@ -485,7 +493,10 @@ def _collect_sqlite_stats(project_id=None):
 			d["query_source"] = "probe"
 			d["recent_queries"] = []
 		d["status"], d["status_reasons"] = _sqlite_status(d)
-		if getattr(shared.M, "PROJECTS", None):
+		if cache_path is not None and full == str(cache_path):
+			d["project_id"] = None
+			d["shared"] = True
+		elif getattr(shared.M, "PROJECTS", None):
 			d["project_id"] = owner
 			d["shared"] = owner is None
 		dbs.append(d)

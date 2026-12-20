@@ -8,6 +8,13 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 13.2.2 - 2026-12-20
+
+### Fixed
+
+- The SQLite panel now lists the dashboard’s temporary ledger cache as `shared_objects_cache.sqlite` and shows its details. The cache was previously named `facts.sqlite` and was missing from the panel.
+- Dashboard statistics refresh faster on large Codex histories by skipping unrelated messages and tool outputs before JSON decoding. Request totals, timings, compactions and agent links are preserved.
+
 ## 13.2.1 - 2026-12-20
 
 ### Added

@@ -20,6 +20,7 @@ from smk.dashboard import snapshot
 from smk.dashboard import snapshot_live
 from smk.dashboard import task_tokens
 from smk.dashboard import tasks
+from smk.ledger.fact_cache import DATABASE_NAME as FACT_CACHE_NAME
 
 
 def get_meta(ctx, _query):
@@ -56,14 +57,31 @@ def _scope(snap, query, panels=None):
 	return snapshot.project_snapshot(snap, key, panels)
 
 
-def _panel_snapshot(query, ids):
+def _panel_snapshot(query, ids, ctx):
 	"""Read database metrics without waiting for unrelated usage statistics."""
 	panels = {spec.partition(":")[0] for spec in ids}
-	if "sqlite" in panels and panels.difference(api_views.LIVE_PANELS) == {"sqlite"}:
-		base = {"generated_at": timefmt.format_local()} if len(panels) == 1 else api_core._live_snapshot()
+	if "sqlite" in panels:
+		if len(panels) == 1:
+			base = {"generated_at": timefmt.format_local()}
+		elif panels.difference(api_views.LIVE_PANELS) == {"sqlite"}:
+			base = api_core._live_snapshot()
+		else:
+			base = api_core._snapshot()
 		snap = _scope(base, query, panels - {"sqlite"})
-		return dict(snap, sqlite=metrics_sqlite._collect_sqlite_stats(project_id=snap.get("_project_id")),
-		            general_settings=settings._read_general_settings(search_only=True))
+		project = snap.get("_project_id")
+		# A new read probe changes panel versions. Reuse it for the lifetime of the aggregate snapshot.
+		source = base.get("sqlite")
+		previous, probes = ctx.get("sqlite_probes", (None, {}))
+		if source is not previous:
+			probes = {}
+			if source is not None:
+				ctx["sqlite_probes"] = (source, probes)
+		if project not in probes:
+			probes.setdefault(project, metrics_sqlite._collect_sqlite_stats(project_id=project, fact_cache=ctx.get("fact_cache")))
+		sqlite = probes[project]
+		if "general_settings" not in snap:
+			snap = dict(snap, general_settings=settings._read_general_settings(search_only=True))
+		return dict(snap, sqlite=sqlite)
 	return _scope(api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot(), query, panels)
 
 
@@ -78,7 +96,7 @@ def get_panels(ctx, query):
 		if sep and spec:
 			known[spec] = ver
 	try:
-		snap = _panel_snapshot(query, ids)
+		snap = _panel_snapshot(query, ids, ctx)
 	except api_core.ApiError:
 		raise
 	except Exception as ex:	# a failed collector: each requested panel gets the error entry and the page keeps its last data
@@ -104,7 +122,7 @@ def get_panels(ctx, query):
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
 	spec = urllib.parse.unquote(spec)
-	return api_views.panel_data(_panel_snapshot(_query, [spec]), spec)
+	return api_views.panel_data(_panel_snapshot(_query, [spec], _ctx), spec)
 
 
 def get_usage(_ctx, query):
@@ -409,6 +427,8 @@ DB_KINDS = (	# (tables that must all exist, one-line description of what the dat
 def _db_description(db):
 	"""One plain line saying what a database keeps, from the tables it really has; "" for an unknown database."""
 	have = {t.get("name") for t in db.get("tables") or []}
+	if db.get("name") == FACT_CACHE_NAME and "facts" in have:
+		return "Temporary cache of verified ledger objects shared by the dashboard and question writers."
 	return next((text for needed, text in DB_KINDS if all(n in have for n in needed)), "")
 
 
@@ -416,7 +436,7 @@ def get_database(_ctx, _query, name):
 	"""One SQLite database with tables, indexes, recent queries and a one-line description of its content."""
 	name = urllib.parse.unquote(name)
 	project = _scope({}, _query, {"sqlite"}).get("_project_id")
-	for db in metrics_sqlite._collect_sqlite_stats(project_id=project)["dbs"]:
+	for db in metrics_sqlite._collect_sqlite_stats(project_id=project, fact_cache=_ctx.get("fact_cache"))["dbs"]:
 		if db.get("name") == name:
 			return dict(db, description=_db_description(db))
 	raise api_core.ApiError(404, "not_found", "unknown database " + name)

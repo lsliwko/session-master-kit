@@ -815,6 +815,26 @@ class GptProvider(Provider):
 		"""Return the normalized events of a Codex session JSONL file (INCLUDE_TIMING: turn events; INCLUDE_AGENTS: sub-agent links)."""
 		return self._parse_codex(path, include_timing, include_agents) if fmt == "codex" else []
 
+	# Rollouts can contain large tool outputs and message bodies. Only skip known
+	# unused records in the native wire order. Other layouts use the JSON parser.
+	_IGNORED_ROLLOUT = re.compile(
+		rb'^\{"timestamp":"[0-9T:.Z+\-]+",(?:"ordinal":[0-9]+,)?"type":"(?:world_state"|'
+		rb'response_item","payload":\{"type":"(?:message|reasoning|additional_tools|custom_tool_call|custom_tool_call_output)"|'
+		rb'event_msg","payload":\{"type":"(?:agent_message|user_message|patch_apply_end|exec_command_end|item_completed|image_generation_end)")')
+
+	def _rollout_lines(self, f):
+		"""Read ignored payloads in bounded chunks. Preserve CR-only files as well as LF and CRLF."""
+		while line := f.readline(256 * 1024):
+			if self._IGNORED_ROLLOUT.match(line):
+				while line and not line.endswith(b"\n") and b"\r" not in line:
+					line = f.readline(256 * 1024)
+				_, _, line = line.partition(b"\r")
+				if not line:
+					continue
+			if not line.endswith(b"\n"):
+				line += f.readline()
+			yield from line.splitlines()
+
 	def _parse_codex(self, path, include_timing=False, include_agents=False):
 		"""Return normalized Codex events, including compaction boundaries (empty when unreadable)."""
 		events = []
@@ -823,13 +843,13 @@ class GptProvider(Provider):
 		model = ""
 		effort = ""
 		try:
-			f = open(path, encoding="utf-8", errors="replace")
+			f = open(path, "rb", buffering=256 * 1024)
 		except OSError:
 			return events
 		with f:
-			for line in f:
+			for line in self._rollout_lines(f):
 				try:
-					r = json.loads(line)
+					r = json.loads(line.decode("utf-8", errors="replace"))
 				except ValueError:
 					continue
 				if not isinstance(r, dict):

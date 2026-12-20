@@ -463,6 +463,36 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 		finally:
 			os.unlink(path)
 
+	def test_codex_rollout_large_records(self):
+		"""Native payloads can be skipped before JSON decoding without losing requests, timings or agent links."""
+		gpt = P.provider("gpt")
+		stamp = "2026-12-10T20:00:01.000Z"
+		records = [
+			dict(timestamp=stamp, type="session_meta", payload=dict(id="session", model="gpt-5")),
+			dict(timestamp=stamp, ordinal=3, type="response_item", payload=dict(type="custom_tool_call_output", output="x"*700000)),
+			dict(timestamp=stamp, type="event_msg", payload=dict(type="item_completed", text="y"*300000)),
+			dict(timestamp=stamp, type="event_msg", payload=dict(type="task_started")),
+			dict(timestamp=stamp, type="event_msg", payload=dict(type="sub_agent_activity", kind="started", agent_thread_id="child")),
+			dict(timestamp=stamp, type="response_item", payload=dict(type="function_call", name="spawn_agent", call_id="a", arguments="{}")),
+			dict(timestamp=stamp, type="response_item", payload=dict(type="function_call_output", call_id="a", output='{"agent_id":"child"}')),
+			dict(timestamp=stamp, type="compacted", payload={}),
+			dict(payload=dict(type="token_count", info=dict(last_token_usage=dict(input_tokens=3))), type="event_msg", timestamp=stamp),
+		]
+		lines = [json.dumps(r, separators=(",", ":")).encode() for r in records]
+		with tempfile.TemporaryDirectory() as root:
+			path = os.path.join(root, "rollout.jsonl")
+			for sep in (b"\n", b"\r\n", b"\r"):
+				with open(path, "wb") as out:
+					out.write(sep.join(lines))
+				with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+					events = gpt._parse_codex(path, include_agents=True, include_timing=True)
+				self.assertEqual([e["kind"] for e in events], ["session_meta", "session_meta", "task_started",
+				                 "agent_started", "tool_use_only", "tool_result", "compaction", "request"])
+				self.assertEqual(events[5]["agent_id"], "child")
+				self.assertEqual(events[-1]["input"], 3)
+				if sep != b"\r":
+					self.assertLess(max(len(c.args[0]) for c in loads.call_args_list), 1000)
+
 	def test_codex_transcript_parse_and_context(self):
 		"""A Codex transcript is detected, its context counts cached input once and its calls become tool events."""
 		with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as f:

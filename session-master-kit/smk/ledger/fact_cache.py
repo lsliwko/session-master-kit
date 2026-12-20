@@ -18,6 +18,7 @@ from smk.project import folders
 
 
 current = ContextVar("question_fact_cache", default=None)
+DATABASE_NAME = "shared_objects_cache.sqlite"
 
 
 @contextmanager
@@ -77,6 +78,14 @@ class Cache:
 		path = self.path
 		return (str(path), self._secret.hex()) if path else None
 
+	def database_path(self):
+		"""Let the dashboard inspect its empty cache before the first question read."""
+		if self._reader or self._closed:
+			return None
+		if self.path is None:
+			self._save(None, None)
+		return self.path
+
 	def get(self, key):
 		"""Locked, missing, corrupt, or out-of-date entries are ordinary cache misses."""
 		path = self.path
@@ -96,7 +105,8 @@ class Cache:
 		"""A single row bounds the cache across edits. Each operation owns its connection."""
 		with closing(sqlite3.connect(path, timeout=0)) as db, db:
 			db.execute("CREATE TABLE IF NOT EXISTS facts (id INTEGER PRIMARY KEY, source BLOB, data BLOB, tag BLOB)")
-			db.execute("INSERT OR REPLACE INTO facts VALUES(1, ?, ?, ?)", (key, data, tag))
+			if key is not None:
+				db.execute("INSERT OR REPLACE INTO facts VALUES(1, ?, ?, ?)", (key, data, tag))
 
 	def _save(self, key, rows):
 		"""Never queue dashboard requests behind cache maintenance."""
@@ -105,8 +115,13 @@ class Cache:
 		try:
 			if self._closed:
 				return
-			data = revisions.encode(rows)
-			tag = hmac.digest(self._secret, key + data, "sha256")
+			if key is None:
+				if self.path:
+					return
+				data = tag = None
+			else:
+				data = revisions.encode(rows)
+				tag = hmac.digest(self._secret, key + data, "sha256")
 			if self.path:
 				try:
 					self._write(self.path, key, data, tag)
@@ -129,7 +144,7 @@ class Cache:
 					if not platform_compat.lock_try(guard):
 						self._discard()
 						continue
-					path = folder / "facts.sqlite"
+					path = folder / DATABASE_NAME
 					self._write(path, key, data, tag)
 					self.path = path
 					return

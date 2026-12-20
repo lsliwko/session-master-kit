@@ -91,6 +91,47 @@ class QuestionRead(unittest.TestCase):
 				child.assert_called_once()
 			self.assertFalse(self.request(path)["open"])
 
+	def test_shared_object_cache_panel(self):
+		"""Inspect only this dashboard's live, temporary cache, including its first write and shutdown."""
+		api = self.client.api
+		module = self.ledger.api.fact_cache
+		cache = module.Cache()
+		self.addCleanup(cache.close)
+		handle = api.handle
+		name = "shared_objects_cache.sqlite"
+		detail = "/sqlite/databases/" + name
+		n = self.ledger.q_add("Private cache payload?", title="Cache")
+
+		def request(handler, method, ctx):
+			"""Provide the cache normally owned by the HTTP server."""
+			return handle(handler, method, dict(ctx, fact_cache=cache))
+
+		with patch.object(api, "handle", request), patch.object(module, "_ram_directory", return_value=None):
+			panel = self.request("/panels/sqlite")
+			path, secret = cache.descriptor()
+			self.assertEqual(Path(path).name, name)
+			row, = [db for db in panel["dbs"] if db["name"] == name]
+			self.assertTrue(row["shared"])
+			self.assertEqual(row["total_rows"], 0)
+			self.assertEqual(row["size_bytes"], Path(path).stat().st_size)
+			self.assertNotIn("tables", row)
+			Path(path).with_name("unrelated.sqlite").touch()
+			self.request(f"/questions/{n}")
+			summary = self.request("/panels?ids=sqlite&project=other")["panels"]["sqlite"]["data"]
+			self.assertEqual(summary["db_count"], len(summary["dbs"]))
+			self.assertEqual(summary["total_rows"], sum(db["total_rows"] for db in summary["dbs"]))
+			row, = [db for db in summary["dbs"] if db["name"] == name]
+			self.assertEqual(row["total_rows"], 1)
+			info = self.request(detail + "?project=home")
+			self.assertEqual(info["tables"], [{"name": "facts", "rows": 1}])
+			self.assertIn("ledger", info["description"])
+			self.assertNotIn(secret, str((summary, info)))
+			self.assertNotIn("Private cache payload", str((summary, info)))
+			self.request("/sqlite/databases/unrelated.sqlite", status=404)
+			cache.close()
+			self.assertFalse(Path(path).exists())
+			self.request(detail, status=404)
+
 	def test_busy_writer(self):
 		"""Expire the guard wait in the real writer without a timed race or a real delay."""
 		run = subprocess.run

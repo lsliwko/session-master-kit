@@ -166,6 +166,8 @@ Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `mod
 content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
 data collection; every write drops it.
 
+The `sqlite` panel tracks `shared_objects_cache.sqlite` across project filters. This temporary database holds one verified ledger snapshot shared by the dashboard and question writers. Its `facts` table starts empty and the dashboard removes the file on shutdown. `GET /sqlite/databases/shared_objects_cache.sqlite` returns metadata and counts without the cached contents.
+
 The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
 
 The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`), `model` and `note`. It reflects the last eligible search and current provider availability. The note explains how to enable local embeddings when keyword search is in use.

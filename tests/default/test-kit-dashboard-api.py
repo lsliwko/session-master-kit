@@ -261,14 +261,14 @@ class Routes(unittest.TestCase):
 		     patch.object(shared.M, "PROJECTS", Mock(rows={"home": {}, "other": {}}, index=lambda k: os.path.join(F.STATE, "rag", k))):
 			with patch("smk.dashboard.metrics_sqlite._collect_sqlite_stats", return_value={"dbs": [{"name": "example", "tables": []}]}) as collect:
 				row = self.call("GET", "/panels/sqlite?project=other")
-				collect.assert_called_once_with(project_id="other")
+				collect.assert_called_once_with(project_id="other", fact_cache=None)
 				self.assertNotIn("tables", row["dbs"][0])
 				self.assertIsNone(row["docs_benchmark"])
 				refresh = self.call("GET", "/panels?ids=sqlite&project=other")
 				self.assertTrue(refresh["generated_at"])
 				self.assertEqual(refresh["panels"]["sqlite"]["data"], row)
 				self.assertEqual(self.call("GET", "/sqlite/databases/example?project=home")["tables"], [])
-				collect.assert_called_with(project_id="home")
+				collect.assert_called_with(project_id="home", fact_cache=None)
 				self.call("GET", "/panels?ids=sqlite&project=missing", expected=400)
 				self.call("GET", "/sqlite/databases/example?project=missing", expected=400)
 
