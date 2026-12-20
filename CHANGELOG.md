@@ -10,6 +10,12 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 
 ## Unreleased
 
+## 13.0.1 - 2026-12-20
+
+### Fixed
+
+- The **Export decisions** switch on a Questions topic now waits up to five seconds for a busy writer. Topics in projects with the same display name keep separate settings.
+
 ## 13.0.0 - 2026-12-19
 
 ### Breaking changes and migration

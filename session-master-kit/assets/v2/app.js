@@ -1149,7 +1149,8 @@ document.addEventListener('alpine:init', function () {
         return visible.filter(q => this.inProject(q, 'questions')).sort((a, b) => (a.read === true) - (b.read === true));
       },
       topicTask(topic) { return topic?.startsWith('T') ? this.dependencyId(topic) : 0; },
-      questionTopicKey(q) { return q?.topic ? JSON.stringify([this.projectOf(q), q.topic]) : ''; },
+      // Match question_topics._key even when two stored project labels have the same display name.
+      questionTopicKey(q) { return q?.topic ? JSON.stringify([q.project_id || q.project || this.meta.project, q.topic]) : ''; },
       questionGroups() {
         const groups = new Map();
         for (const q of this.limited(this.questionsShown(), 'questions')) {

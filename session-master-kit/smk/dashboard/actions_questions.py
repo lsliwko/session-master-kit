@@ -34,13 +34,13 @@ def _agent_message_write(job, body):
 
 
 @contextmanager
-def _question_writer(ticket):
+def _question_writer(ticket, *, auto_export=False):
 	"""In the one-shot child, bound individual lock waits and flush a private receipt before views and inbox."""
 	from smk.session import locking
 	from smk.base import platform_compat as PC
 	from smk.base.errors import KitError
 	from smk.base.flat import submod
-	locking.LOCK_WAIT = 2.0
+	locking.LOCK_WAIT = 5.0 if auto_export else 2.0
 	submod("ledger")
 	from smk.ledger import append
 	append.question_published.set(lambda n: print(f"\n{ticket}:{n}", file=sys.stderr, flush=True))
@@ -68,9 +68,9 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"from smk.cli import command_errors\n"
 		"from smk.dashboard.actions_questions import _question_writer\n"
 		"ticket, action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
-		"with command_errors(), _question_writer(ticket):\n"
+		"options = extra[0] if extra else {}\n"
+		"with command_errors(), _question_writer(ticket, auto_export=action == 'export' and options.get('auto') is not None):\n"
 		"    from smk.base.flat import submod\n"
-		"    options = extra[0] if extra else {}\n"
 		"    from smk.ledger import api as ledger\n"
 		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True)\n"
 		"    elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False)\n"

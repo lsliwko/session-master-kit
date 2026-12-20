@@ -217,6 +217,35 @@ async function checkView() {
   check('view cached page receives one automatic reload for a server value', !!versions.loop);
   check('view a changed server id also reloads', versions.server === true);
   await loadView();
+  const exports = await js(`(async () => {
+    Object.assign(view.meta, {projects: {}, project_folder: 'demo', project_name: 'Demo'});
+    view.layout.opts.questions = {limit: 0};
+    const row = (id, project, enabled) => ({id, project, topic: 'Review', revision: 1, decision_export: {enabled}});
+    let enabled = false;
+    const reload = () => {
+      view.panels.questions = {data: {open: [row(1, 'demo', false), row(2, 'Demo', enabled)], other: []}};
+      view.refreshQuestion();
+    };
+    reload();
+    view.modal = {kind: 'question', question: row(2, 'Demo', false), answer: 'draft'};
+    window.fetch = async (url, init) => {
+      if (url !== '/api/v2/questions/2/export' || init.method !== 'POST') throw Error('unexpected request');
+      enabled = JSON.parse(init.body).auto === 'on';
+      return new Response(JSON.stringify({ok: true, data: {decision_export: {enabled}}}));
+    };
+    view.refresh = () => {}; // Observe the saved state before delivering the next panel.
+    const state = () => view.questionGroups().map(g => g.rows[0].decision_export.enabled).concat(view.modal.question.decision_export.enabled);
+    await view.toggleDecisionExport(view.modal.question, {checked: true});
+    const saved = state();
+    reload();
+    const refreshed = state();
+    await view.toggleDecisionExport(view.questionRow(2), {checked: false});
+    reload();
+    return [saved, refreshed, state(), view.modal.answer];
+  })()`);
+  check('view export switches keep distinct stored projects across refresh',
+    JSON.stringify(exports) === '[[false,true,true],[false,true,true],[false,false,false],"draft"]', JSON.stringify(exports));
+  await loadView();
   const filters = await js(`(() => {
     view.meta.projects = {home: 'Home', other: 'Other'};
     view.layout.opts.tasks = {group: 'paused', project: 'home'};
