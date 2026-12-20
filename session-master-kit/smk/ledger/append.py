@@ -38,7 +38,7 @@ class _Write:
 		self.outcome = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None, _read=None):
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None, _read=None, bookmark_new=False):
 	"""OUTCOME (a dict, optional) receives {"handled": [Q numbers newly receipted], "already": [Q numbers that had nothing to receipt]} for q handled
 	events, worked out under the lock. Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
@@ -59,6 +59,7 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	w = _Write(evs, new_kind, question_block, require_question, automatic_receipt, reuse_brief_task, dashboard_answer, before_add, recurring_owner)
 	w.outcome = outcome
 	w.read = _read
+	w.bookmark_new = bookmark_new
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
@@ -328,6 +329,8 @@ def _compose(w):
 	if w.question_block is not None:
 		w.question_block["on"] = [f"Q{w.nid}"]
 	extra = [w.question_block] if w.question_block is not None else []
+	if w.bookmark_new:
+		extra.append({"kind": "q", "id": w.nid, "event": "bookmark", "bookmarked": True})
 	if w.new_kind == "q" and w.evs[0]["event"] == "add":
 		question = w.evs[0]
 		extra.extend({"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": w.nid, "date": question["asked"]}

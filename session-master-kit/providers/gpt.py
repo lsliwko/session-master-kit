@@ -34,6 +34,10 @@ class GptProvider(Provider):
 	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
 	SUBAGENT_CLI = "codex exec"
+	NATIVE_AGENT_LAUNCHES = {
+		"native_fresh": ("spawn_agent", {"fork_turns": "none"}),
+		"native_inherited": ("spawn_agent", {"fork_turns": "all"}),
+	}
 	EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 	TIERS = {"top": "gpt-6.3-astra", "mid": "gpt-6.2-sol", "light": "gpt-6-luna", "deep": "gpt-6.3-astra"}
 	PRICING = {

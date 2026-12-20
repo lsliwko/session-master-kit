@@ -104,7 +104,9 @@ def _run_hook(name):
 	from importlib import import_module
 	from smk.session import locking
 	from smk.hooks import entry
-	locking.LOCK_WAIT = import_module("smk.base.platform_compat").state_files().HOOK_WAIT
+	sf = import_module("smk.base.platform_compat").state_files()
+	locking.LOCK_WAIT = sf.HOOK_WAIT
+	sf.LOCK_COMMAND = name if name in HOOKS else "unknown"
 	mod, func = HOOKS[name]
 	try:
 		handler = getattr(import_module("smk.hooks." + mod), func)

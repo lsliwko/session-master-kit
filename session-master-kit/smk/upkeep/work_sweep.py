@@ -412,12 +412,12 @@ def _copies_root_of(ctx, path):
 	return next((r for r in roots if os.path.isdir(r) and _inside(path, r)), None)
 
 
-def collect(ctx, job_key=None):
-	"""Return (items, unknown) for all folders or one job key. Only a full sweep lists unknown folders.
+def collect(ctx, job_keys=None):
+	"""Return (items, unknown) for all folders or the selected job keys. Only a full sweep lists unknown folders.
 	Decide copies before work folders and retain the full registries for protection checks."""
 	items, seen = [], set()
 	for job in sorted(ctx.copies):
-		if job_key is not None and M._job_key(job) != job_key:
+		if job_keys is not None and M._job_key(job) not in job_keys:
 			continue
 		path = (ctx.copies[job] or {}).get("path")
 		if not path or not os.path.lexists(path):
@@ -428,7 +428,7 @@ def collect(ctx, job_key=None):
 	root = M._work_root()
 	work = {}
 	for name, entries in ctx.agents.items():
-		if job_key is not None and M._job_key(name) != job_key:
+		if job_keys is not None and M._job_key(name) not in job_keys:
 			continue
 		path = next((e["work_dir"] for e in reversed(entries) if e.get("work_dir")), None) or (os.path.join(root, name) if root else None)
 		if path:
@@ -441,7 +441,7 @@ def collect(ctx, job_key=None):
 		items.append({"kind": "work", "job": name, "path": path, "ok": ok, "reason": why})
 		seen.add(os.path.realpath(path))
 	unknown = []
-	if job_key is None and root and os.path.isdir(root):
+	if job_keys is None and root and os.path.isdir(root):
 		unknown = [os.path.join(root, n) for n in sorted(os.listdir(root)) if os.path.realpath(os.path.join(root, n)) not in seen]
 	for it in items:
 		it["bytes"] = ctx.sizes.get(it["path"], 0)
@@ -597,7 +597,7 @@ def complete(name, out=print):
 		if ctx is None:
 			return
 		ctx.at_done = True	# the result of this run counts only now: a later sweep goes by status, tasks and keep-list
-		mine, _ = collect(ctx, job_key=M._job_key(name))
+		mine, _ = collect(ctx, job_keys={M._job_key(name)})
 		mine.sort(key=lambda i: i["kind"] == "work")	# the decision on the work folder is the last line
 		for it in mine:
 			if it["ok"]:
@@ -636,9 +636,8 @@ def loop_step(now=None):
 			st["last"] = now
 		_write_state(st)	# before the work: a crash or a slow sweep is not repeated every round
 		ctx = Context(now=now)
-		items, _ = collect(ctx)
-		if not due:
-			items = [i for i in items if any(i["job"] == f or M._job_key(i["job"]) == M._job_key(f) for f in fresh)]
+		keys = None if due else {M._job_key(name) for name in fresh}
+		items, _ = collect(ctx, job_keys=keys)
 		n, size, failed, lines = apply(ctx, items)
 		results = [line if line.startswith("work dir kept (results save failed:") else line.partition("\n")[2] for line in lines]
 		return "\n".join(filter(None, [summary_line(n, size, failed), *results])) or None

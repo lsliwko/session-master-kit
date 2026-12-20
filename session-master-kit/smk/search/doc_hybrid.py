@@ -1,5 +1,4 @@
 """Optional local docs retrieval. Embed only the query and reuse warmed, digest-matched sections."""
-import array
 from contextlib import closing
 import heapq
 import json
@@ -11,7 +10,7 @@ import time
 
 from smk.search import embedding_model, helper_llm, paths
 
-_BUDGET = 2.0
+_BUDGET = 5.0
 
 
 def _target(state, config):
@@ -43,17 +42,11 @@ def _cached(c, cache, tag, deadline):
 		if time.monotonic() >= deadline:
 			raise TimeoutError()
 		keys = [helper_llm._key(tag, helper_llm.doc_chunk_text(row[3], row[4])) for row in rows]
-		sql = "select key, dim, vec from emb where model=? and key in (%s)" % ",".join("?" * len(keys))
-		found = {}
-		for key, dim, blob in cache.execute(sql, [tag, *keys]):
-			if isinstance(blob, bytes) and len(blob) == dim * 4 and dim:
-				vector = array.array("f", blob)
-				norm = math.hypot(*vector)
-				if norm and math.isfinite(norm):
-					found[key] = vector, norm
+		found = dict(helper_llm.cached_units(cache, tag, keys))
 		for row, key in zip(rows, keys):
-			if key in found:
-				yield (tuple(row), *found[key])
+			if found.get(key) is not None:
+				# Keep the prepared snapshot shape used by document consolidation.
+				yield tuple(row), found[key], 1.0
 
 
 def prepare(c, *, project, config, state, deadline=None):
@@ -93,14 +86,13 @@ def _fuse(keyword, semantic, k):
 
 def _scores(rows, query, deadline):
 	"""Compute cosine similarity for compatible, finite vectors in stable index order."""
-	norm = math.hypot(*query)
-	if not norm or not math.isfinite(norm):
-		return
-	for i, (row, vector, length) in enumerate(rows):
+	query = helper_llm.unit_vector(query)
+	sumprod = getattr(math, "sumprod", None)
+	for i, (row, vector, _) in enumerate(rows):
 		if i % 100 == 0 and time.monotonic() >= deadline:
 			raise TimeoutError()
 		if len(vector) == len(query):
-			score = sum(map(operator.mul, query, vector)) / (norm * length)
+			score = sumprod(query, vector) if sumprod else sum(map(operator.mul, query, vector))
 			if math.isfinite(score):
 				yield (*row, score)
 

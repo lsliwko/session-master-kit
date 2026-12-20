@@ -1,6 +1,7 @@
 """Optional semantic matches for Questions. Keyword search remains independent of the model and cache."""
 from collections import Counter
 import math
+import operator
 import sqlite3
 import threading
 import time
@@ -8,7 +9,7 @@ import time
 from smk.dashboard import shared
 from smk.search import embedding_model, helper_llm, paths
 
-_BUDGET = 2.0
+_BUDGET = 5.0
 _busy = threading.Lock()
 _last = (None, "", False)  # target, fallback reason, needs setup. Never retain queries or messages.
 
@@ -23,13 +24,13 @@ def switches(settings):
 	return {name: settings.get(name, True) is True for name in ("semantic_docs", "semantic_questions")}
 
 
-def embedding_plan():
+def embedding_plan(*, rebuild=False):
 	"""Read effective provider policy without collecting the dashboard or probing other providers."""
 	try:
 		settings = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)
 		flags = switches(settings)
 		model = embedding_model(settings)
-		if not model or not any(flags.values()):
+		if not model or (not rebuild and not any(flags.values())):
 			return None, False, False
 		enabled = [p for p in settings.get("enabled_providers") or [] if p in shared.P.PROVIDERS]
 		if settings.get("follow_master_only", True) or not enabled:
@@ -98,18 +99,14 @@ def passages(title, topic, messages):
 			yield text, plain or heading
 
 
-def local_vectors(key, texts, deadline, query=None):
-	"""Cache local passages by installed model digest. Never store the optional query."""
+def local_vectors(key, texts, deadline, query=None, *, refresh=False):
+	"""Return the uncached unit query and local unit passage vectors."""
 	state, url, model = key
 	provider = shared.P.get_provider("ollama")
 	request = provider._local_embedding_request(url, deadline)
 	tag = provider._local_embedding_tag(request, model)
 	if not tag:
 		return None
-
-	def valid(vector, dim=None):
-		"""Reject an empty, malformed or incompatible vector, including corrupt cache entries."""
-		return (dim is None or len(vector) == dim) and any(vector) and all(math.isfinite(x) for x in vector)
 
 	def embed(_cfg, texts, timeout=None):
 		"""Reject incomplete, empty or non-finite output before it reaches the shared cache."""
@@ -118,17 +115,20 @@ def local_vectors(key, texts, deadline, query=None):
 		if not vectors or len(vectors) != len(texts):
 			raise ValueError("Invalid embedding count")
 		for v in vectors:
-			if not valid(v, dimension):
+			if (dimension is not None and len(v) != dimension) or not any(v) or not all(map(math.isfinite, v)):
 				raise ValueError("Invalid embedding")
 			dimension = len(v)
 		return vectors
 
 	dimension = None
-	reference = embed(None, [query])[0] if query is not None else None
+	reference = helper_llm.unit_vector(embed(None, [query])[0]) if query is not None else None
 	cfg = {"embed_model": tag, "embed_db": paths.embedding(shared.M.PROJECT, shared.M.CONFIG, state)}
-	vectors = helper_llm.cached_embeddings(cfg, state, texts, deadline, batch=32, embed_fn=embed, db_timeout=0)
-	if not all(valid(v, dimension) for v in vectors):
-		raise sqlite3.DatabaseError("Invalid cached embeddings")
+	vectors = helper_llm.cached_embeddings(cfg, state, texts, deadline, batch=32, embed_fn=embed, db_timeout=0, compact=True,
+	                                      refresh=refresh)
+	for v in vectors:
+		if dimension is not None and len(v) != dimension:
+			raise sqlite3.DatabaseError("Invalid cached embeddings")
+		dimension = len(v)
 	return reference, vectors
 
 
@@ -142,7 +142,10 @@ def _matches(key, query, candidates):
 	if data is None:
 		return [], f"{key[2]} is unavailable locally. Select an installed embedding model."
 	reference, vectors = data
-	scores = {text: helper_llm._cosine(reference, v) for text, v in zip(texts, vectors)}
+	sumprod = getattr(math, "sumprod", None)
+	scores = {}
+	for text, vector in zip(texts, vectors):
+		scores[text] = sumprod(reference, vector) if sumprod else sum(map(operator.mul, reference, vector))
 	if time.monotonic() > deadline:
 		raise TimeoutError()
 	hits = []

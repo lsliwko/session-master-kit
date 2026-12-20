@@ -50,11 +50,11 @@ def doc_texts(progress=None):
 			progress(count, len(files))
 
 
-def warm_batch(key, texts, modes=None):
+def warm_batch(key, texts, modes=None, *, rebuild=False):
 	"""Cache a deduplicated batch, leaving retries and backoff to the background queue."""
-	target, questions, docs = question_search.embedding_plan()
+	target, questions, docs = question_search.embedding_plan(rebuild=rebuild)
 	if not key or key != target or (modes is not None and modes != (questions, docs)):
 		raise ValueError("Local embedding settings changed")
 	texts = list(dict.fromkeys(texts))
-	if texts and question_search.local_vectors(key, texts, time.monotonic() + _BATCH_BUDGET) is None:
+	if texts and question_search.local_vectors(key, texts, time.monotonic() + _BATCH_BUDGET, refresh=rebuild) is None:
 		raise ValueError("Local embedding model unavailable")

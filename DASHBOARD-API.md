@@ -58,7 +58,7 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Query | At most 16384 characters and 100 fields. Four concurrent index workers, each with an 8 MiB response limit. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
-| Protected actions | `POST /server/*`, `/kit/upgrade`, `/sqlite/ask-master`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
+| Protected actions | `POST /server/*`, `/kit/upgrade`, `/sqlite/ask-master`, `/sqlite/embeddings/rebuild`, `/sqlite/consolidations/run`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
 Error codes and statuses:
@@ -178,6 +178,8 @@ The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`
 
 The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
 
+**Force rebuild embeddings** queues one pass over eligible Markdown and all Questions, including archives. The worker uses the configured local model for both sources even if a search switch is off. It skips cached vectors and replaces each batch after successful inference. Search settings stay unchanged. The panel exposes `embedding_rebuild.running` and a completion or failure message in `embedding_rebuild.message`.
+
 The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`), `model` and `note`. It reflects the last eligible search and current provider availability. The note explains how to enable local embeddings when keyword search is in use.
 
 When `question_search.needs_setup` is true, **Ask Master for installation** sends a request to the master inbox to set up local Ollama and an embedding model. The dashboard leaves installation and configuration to the master. The button stays hidden when both switches are off, while verification is pending or the search is temporarily busy.
@@ -188,7 +190,7 @@ When local embeddings find related conversations, the search ranks all keyword m
 
 Equal-weight reciprocal rank fusion adds `1 / (60 + rank)` for each list containing the question, with ranks starting at 1. Higher totals come first. Ties favor BM25 order. Every keyword match keeps its snippet and each question appears once. Exact question IDs such as `Q2` bypass embeddings. Disabled, unavailable, failed or empty semantic searches return the original keyword results in their original order.
 
-When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Each background batch has a 15-second budget. Interactive searches keep their two-second budget. Clearing the model stops further batches.
+When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Each background batch has a 15-second budget. Interactive Docs and Questions searches allow five seconds for semantic ranking before falling back to keyword results. Clearing the model stops further batches.
 
 During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
 
@@ -333,7 +335,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /tasks/{id}/reopen` | none | `200`; closed tasks only |
 | `POST /workers/{id}/pause\|continue` | none | `202` with `worker_id` and message when the controller request is recorded. The Processes panel reports the observed worker state. A terminal or stopping worker, or continuation during a device hold, returns `409`. |
 | `POST /agents/{name}/messages` | `run_id`, `mode` from the displayed run and plain `text` | `201` with `message_id` and refreshed history. A changed mode or inactive or replaced run returns `409`. |
-| `POST /questions` | `text`, optional `project` and `topic` | `201` with `question_id`. Omitting `project` uses the configured default or `(master decides)`. |
+| `POST /questions` | `text`, optional `project`, `topic` and `bookmarked` (boolean) | `201` with `question_id`. Omitting `project` uses the configured default or `(master decides)`. `bookmarked: true` saves the bookmark in the same write as the question. |
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
 | `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
 | `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
@@ -353,6 +355,8 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
 | `POST /kit/upgrade` | `server_id` | `200` |
 | `POST /sqlite/ask-master` | `server_id` | `201` with `inbox_post` and `message`, or `409` if setup is no longer needed |
+| `POST /sqlite/embeddings/rebuild` | `server_id` | `202` with a queue confirmation in `message`, `409` if the worker is unavailable or already rebuilding, or `503` if Ollama or its embedding model is disabled. |
+| `POST /sqlite/consolidations/run` | `server_id` | Check cached local embeddings once. Send up to five unseen groups to the master inbox. Respect excluded pairs and leave daily settings, schedule and documents unchanged. Returns `200` with `status` (`ok` or `partial`), `sent` (zero for no new matches) and `message`. Returns `409` during an index update or another manual check and `503` if the scan or delivery is unavailable. |
 | `POST /server/restart\|shutdown` | `server_id` | `202`; restart first loads the project and API in a separate process without collecting panel data |
 
 Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent message detail returns `run_id`, `running`, `master_online`, `mode` (`live` or `followup`), `tool` (empty for follow-ups), `automatic` and `messages` in send order. Each message has `id`, `time`, `text`, `mode`, `automatic`, `state` and `reason`. A send queues 1–4000 characters of nonblank text, including when the master is offline. An optional `warning` indicates an inbox write failure after the ledger was saved. The master can inspect the queue with `master.py agent-message list`. When `automatic` is true, the foreground launcher resumes after successful exit and records `forwarded` or `failed`. The master records receipts for manual forwarding.

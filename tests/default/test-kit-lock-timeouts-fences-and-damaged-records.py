@@ -186,6 +186,23 @@ class LockOwners(unittest.TestCase):
 			self.assertEqual(SF.lock_info(owner.path)["owner_state"], "unknown")
 		self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["state", "state.lock"])
 
+	def test_master_timeout_with_busy_log(self):
+		"""Direct guard callers record a bounded observation even without the CLI. A busy log drops the next one."""
+		folder = os.path.dirname(self.path)
+		path, log = os.path.join(folder, "master.json"), os.path.join(folder, "hook-errors.log")
+		with SF.locked(path, suffix=".flock"), mock.patch.object(time, "time", return_value=1012):
+			for busy in (False, True):
+				with SF.locked(log) if busy else contextlib.nullcontext():
+					clock = iter([5])
+					with mock.patch.object(time, "monotonic", side_effect=lambda: next(clock, 35)), self.assertRaises(SF.LockTimeout) as error:
+						with SF.locked(path, wait=30, suffix=".flock"):
+							self.fail("entered")
+					self.assertEqual(error.exception.details["waited_seconds"], 30)
+		lines = get(log).decode().splitlines()
+		self.assertEqual(len(lines), 1)
+		self.assertIn("waited_seconds=30.000 recorded_owner_pid=47 owner_state=alive acquired=1000 held_seconds=12", lines[0])
+		self.assertNotIn("start-A", lines[0])
+
 	def test_recycled_stale_and_invisible(self):
 		"""No identity observation permits a second writer, including on the special master guard."""
 		from smk.session import locking
@@ -351,14 +368,34 @@ class GuardLock(Case):
 
 	def test_command_error_text(self):
 		"""A command that waited too long ends with one line and a non-zero exit code."""
-		code = "import runpy,sys;sys.path.insert(0,sys.argv[1]);sys.argv=[sys.argv[1]+'/master.py','post','--from','me','text'];import platform_compat as p;" \
+		code = "import runpy,sys;sys.path.insert(0,sys.argv[1]);sys.argv=[sys.argv[1]+'/master.py','post','--from','private-name','private-text'];import platform_compat as p;" \
 		       "sys.modules['smk_platform_compat']=p;p.state_files().COMMAND_WAIT=0.2;runpy.run_path(sys.argv[0],run_name='__main__')"
-		with held(M.GUARD):
+		with SF.locked(M.LOCK, suffix=".flock"):
 			r = subprocess.run([sys.executable, "-I", "-c", code, KIT], cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 		self.assertEqual(r.returncode, 1)
 		self.assertIn(b"ERROR: ", r.stderr)
 		self.assertIn(b"is locked by another process", r.stderr)
 		self.assertNotIn(b"Traceback", r.stderr)
+		log = get(os.path.join(STATE, "hook-errors.log")).decode()
+		self.assertEqual(len(log.splitlines()), 1)
+		self.assertIn("LockTimeout lock=master.json.flock command=post waiter_pid=", log)
+		self.assertIn("recorded_owner_pid=%d " % os.getpid(), log)
+		self.assertRegex(log, r"acquired=\d+.* held_seconds=\d+")
+		self.assertIn("waited_seconds=", log)
+		for secret in ("private-", "--from", STATE, "lstart"):
+			self.assertNotIn(secret, log)
+
+	def test_guard_diagnostic_failures(self):
+		"""A failed diagnostic cannot replace a timeout or allow entry. Probes and previews stay silent."""
+		from smk.session import locking
+		with SF.locked(M.LOCK, suffix=".flock"), mock.patch.object(SF, "log_error", side_effect=PermissionError()) as log:
+			for dry_run, wait in ((True, 0.01), (False, 0), (False, 0.01)):
+				with self.assertRaises(SF.LockTimeout) as error, locking.master_guard(M.GUARD, dry_run, wait):
+					self.fail("entered")
+				self.assertEqual(error.exception.details["pid"], os.getpid())
+				self.assertIn("is locked by another process", str(error.exception))
+			log.assert_called_once()
+		self.assertIsNone(SF.lock_info(M.GUARD))
 
 	def test_stored_post_is_not_an_error(self):
 		"""A lock that is busy only after the post was stored does not fail the post (a repeated call would store it twice)."""

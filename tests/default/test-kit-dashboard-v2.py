@@ -194,6 +194,18 @@ for what, text, needles in (
 ):
 	ok(all(n in text for n in needles), "parity: " + what)
 
+tiers = PAGE.split("modal.kind === 'tiers'", 1)[1].split("</form>", 1)[0]
+ok(PAGE.count("setAgentLaunchMode(") == 1 and "setAgentLaunchMode(modal.pc.id, $event.target)" in tiers and
+   "agent_launch_modes[modal.pc.id]" in tiers and "agent_launch_modes: { [id]: select.value }" in APP,
+   "only the provider's tier dialog reads and saves its launch preference")
+ok(all(part in tiers for part in ('for="agent-launch"', 'id="agent-launch"', 'aria-describedby="agent-launch-help"',
+                                   'id="agent-launch-help"', 'value="auto"', 'value="native_fresh"',
+                                   'value="native_inherited"', 'value="process"')) and 'select:not(#agent-launch)' in APP,
+   "the labeled launch selector saves independently of unsaved model changes")
+ok(all(f'value="{mode}" :disabled="!(modal.pc.native_agent_modes || []).includes({mode!r})"' in tiers
+       for mode in ("native_fresh", "native_inherited")),
+   "each native launch option checks its provider capability")
+
 # --- static: the panel table defines the default order and widths
 panels = re.search(r"const PANELS = \[([\s\S]*?)\n\];", APP).group(1)
 panel_ids = re.findall(r"\bid: '([a-z-]+)'", panels)

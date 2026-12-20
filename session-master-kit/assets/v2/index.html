@@ -259,27 +259,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div></template>
       </div>
       <details class="mt-2" :open="opt('providers','settingsOpen',false)" @toggle="setOpt('providers','settingsOpen',$event.target.open)">
-      <summary class="text-secondary">Settings: agent launches, quota thresholds, default rules, delegation instructions</summary>
-      <fieldset class="mt-2">
-        <legend class="form-label">New agents in this project</legend>
-        <div class="small text-secondary mb-2" id="agent-launch-help">
-          Codex defaults to fresh native context. Claude and all other providers default to Auto, which lets the host choose.
-          Claude also supports fresh native context. Only Codex can inherit the conversation.
-          Native requests for a different provider or an unsupported mode fall back to a separate process.
-        </div>
-        <div class="row g-2">
-          <template x-for="pc in providerRows()" :key="pc.id"><div class="col-sm-6">
-            <label class="form-label small mb-1" :for="'agent-launch-' + pc.id" x-text="pc.label"></label>
-            <select class="form-select form-select-sm" :id="'agent-launch-' + pc.id" aria-describedby="agent-launch-help"
-                    :disabled="busy" :value="s().agent_launch_modes[pc.id]" @change="setAgentLaunchMode(pc.id, $event.target)">
-              <option value="auto">Auto</option>
-              <option value="native_fresh">Native · fresh context</option>
-              <option value="native_inherited">Native · inherit conversation</option>
-              <option value="process">Separate process</option>
-            </select>
-          </div></template>
-        </div>
-      </fieldset>
+      <summary class="text-secondary">Settings: quota thresholds, default rules, delegation instructions</summary>
       <div class="row g-2 mt-2 align-items-end">
         <div class="col-auto"><label class="form-label" for="quota-warn">Warn below %</label><input id="quota-warn" type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.warn_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { warn_below_pct: Number($event.target.value) }) })"></div>
         <div class="col-auto"><label class="form-label" for="quota-skip">Skip below %</label><input id="quota-skip" type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.block_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { block_below_pct: Number($event.target.value) }) })"></div>
@@ -504,7 +484,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('questions')" x-effect="syncProjectSelect($el, 'questions')" @change="setOpt('questions','project',$event.target.value)"></select>
       <button class="btn btn-sm" @click="openQuestionSearch()">Search</button>
-      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: defaultProjectChoice(), topic: '' })">+ Add question</button>
+      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: defaultProjectChoice(), topic: '', bookmarked: false })">+ Add question</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <div class="d-flex flex-wrap gap-3 mb-1">
@@ -748,12 +728,25 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </label>
       </div>
       <div class="small text-secondary mb-2">Keyword search is always on. Each checked option adds semantic matches when available.</div>
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <button type="button" class="btn btn-sm btn-outline-primary" id="force-rebuild-embeddings"
+                title="Regenerate both docs and Questions with the local model. Search settings stay unchanged."
+                :disabled="busy || q().embedding_rebuild?.running"
+                @click="act('POST', '/sqlite/embeddings/rebuild', { server_id: meta.server_id })"
+                x-text="q().embedding_rebuild?.running ? 'Rebuilding embeddings…' : 'Force rebuild embeddings'"></button>
+        <span class="small" role="status" x-text="q().embedding_rebuild?.message || ''"></span>
+      </div>
       <label class="form-check small mb-2" title="Compare cached local embeddings daily.&#10;Send up to five new groups.&#10;The master reviews each group.&#10;Remove only verified duplicates.&#10;Keep unique guidance. No automatic edits.">
         <input class="form-check-input" type="checkbox" id="suggest-doc-consolidations" :checked="q().suggest_doc_consolidations !== false"
                :disabled="busy" @change="setSemanticSearch('suggest_doc_consolidations', $el)">
         <span class="form-check-label">Suggest similar document consolidations</span>
       </label>
-      <button type="button" class="btn btn-link btn-sm p-0 mb-2" aria-haspopup="dialog" id="consolidation-history" @click="openConsolidations()">Consolidation history</button>
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <button type="button" class="btn btn-sm btn-outline-primary" id="run-consolidation-check" x-data="{ running: false }"
+                :disabled="busy || running" @click="if (!busy && !running) { running = true; act('POST', '/sqlite/consolidations/run', { server_id: meta.server_id }).finally(() => running = false) }"
+                x-text="running ? 'Checking…' : 'Run consolidation check now'"></button>
+        <button type="button" class="btn btn-link btn-sm p-0" aria-haspopup="dialog" id="consolidation-history" @click="openConsolidations()">Consolidation history</button>
+      </div>
       <template x-if="q().question_search"><div class="small text-break mb-1" data-question-search>
         <strong>Questions search</strong>
         <span x-text="q().question_search.mode === 'hybrid' ? 'Keyword + semantic · ' + q().question_search.model : 'Keyword'"></span>
@@ -1048,6 +1041,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <label class="form-label required" for="question-text">Question for the master</label>
       <textarea id="question-text" class="form-control" rows="4" required maxlength="4000" placeholder="Use the first line as the title" x-model="modal.answer"
                 @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
+      <label class="form-check mt-2 mb-0"><input id="question-bookmark" type="checkbox" class="form-check-input" x-model="modal.bookmarked"><span class="form-check-label">Bookmark this question</span></label>
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div>
     </div>
     <div class="modal-footer"><span class="small text-secondary me-auto text-break" x-show="saveNote('questions', modal.project)" x-text="saveNote('questions', modal.project)"></span><button type="button" class="btn" data-bs-dismiss="modal">Cancel</button>
@@ -1188,6 +1182,19 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <template x-if="modal.kind === 'tiers'"><form class="d-contents" @submit.prevent="submitTiers()">
     <div class="modal-header"><h5 class="modal-title" x-text="'Model tiers · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body"><p class="small text-secondary mb-2" x-text="['Allowance', modal.pc.quota_view.label].concat(modal.pc.quota_view.details).join(' · ')"></p>
+      <div class="mb-3">
+        <label class="form-label" for="agent-launch">New agents in this project</label>
+        <select class="form-select" id="agent-launch" aria-describedby="agent-launch-help" :disabled="busy"
+                :value="d('providers').settings.agent_launch_modes[modal.pc.id]" @change="setAgentLaunchMode(modal.pc.id, $event.target)">
+          <option value="auto">Auto</option>
+          <option value="native_fresh" :disabled="!(modal.pc.native_agent_modes || []).includes('native_fresh')">Native · fresh context</option>
+          <option value="native_inherited" :disabled="!(modal.pc.native_agent_modes || []).includes('native_inherited')">Native · inherit conversation</option>
+          <option value="process">Separate process</option>
+        </select>
+        <div class="small text-secondary mt-1" id="agent-launch-help">
+          This choice saves immediately. Auto lets the host choose. Unavailable native modes use a separate process.
+        </div>
+      </div>
       <p class="text-secondary">Top and deep require a linked task and a justification for registered briefs.</p>
       <div class="row g-3"><template x-for="[tier, use] in [['light','Scans, mechanical work'],['mid','Default coding'],['top','Master, complex coding'],['deep','Architecture, design']]" :key="tier">
         <div class="col-md-6"><div class="row g-2">

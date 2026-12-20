@@ -1,4 +1,4 @@
-"""Isolated task-loop-check command tests, without provider or process probes."""
+"""Isolated task-loop-check command tests."""
 import contextlib
 import io
 import json
@@ -90,6 +90,39 @@ class LoopCheck(unittest.TestCase):
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertIn("task-loop-check [--pause | --resume]", result.stderr + result.stdout)
 		self.assertEqual(result.stdout.count("task-loop-check [--pause"), 1, result.stdout)	# `COMMAND --help` prints the help once and runs nothing
+
+	def test_installed_check_reads_progress(self):
+		"""A fresh command must load its ledger host before reading progress."""
+		from smk.session import processes
+		pid = processes.session_pid(start=os.getpid()) or os.getpid()
+		owner = dict(self.owner, pid=pid, lstart=processes.proc_start_time(pid), provider="ollama")
+		(self.root / "master.json").write_text(json.dumps(owner))
+		env = dict(SESSION_MASTER_DIR=str(self.root), SESSION_MASTER_PID=str(pid), MASTER_QUESTIONS_FILE=str(self.root / "open-questions.md"),
+		           HOME=str(self.root), USERPROFILE=str(self.root))
+		result = subprocess.run([sys.executable, "-IB", str(kit / "master.py"), "task-loop-check"],
+		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=10)
+		self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+		self.assertEqual(json.loads(result.stdout)["pending"], [6, 1])
+
+	def test_first_background_snapshot_reads_progress(self):
+		"""The first background snapshot sees saved progress without a preceding ledger command."""
+		env = dict(SESSION_MASTER_DIR=str(self.root), MASTER_QUESTIONS_FILE=str(self.root / "open-questions.md"),
+		           HOME=str(self.root), USERPROFILE=str(self.root))
+		script = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import master
+from plugins import task_progress as plugin
+activity = {}
+_, lines = plugin._loop_snapshot(master._task_progress_api(), master, dict(provider="ollama"), activity=activity)
+print(json.dumps([lines, sorted(row["task_id"] for row in activity["stored"])]))
+"""
+		result = subprocess.run([sys.executable, "-IB", "-c", script, str(kit)],
+		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=10)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		lines, stored = json.loads(result.stdout)
+		self.assertNotIn("progress ledger unreadable", str(lines))
+		self.assertEqual(stored, [3, 4, 5, 6, 7])
 
 	def test_pending_order_and_stall_boundary(self):
 		"""Check: pending order and stall boundary."""
@@ -200,6 +233,7 @@ class LoopPush(unittest.TestCase):
 		"""Create the temp state folder and the snapshot used by the cases."""
 		LoopCheck.setUp(self)
 		# Dependency reminders have their own inbox tests. Count only task-loop posts here.
+		self.nudge_dependencies = tp._nudge_dependencies
 		dependencies = patch.object(tp, "_nudge_dependencies")
 		dependencies.start()
 		self.addCleanup(dependencies.stop)
@@ -413,6 +447,64 @@ class Hardening(unittest.TestCase):
 		self.assertIn("master.py agent-add --from lead slow", posts[0])
 		self.assertIn("--status slow.md --task N", posts[0])
 
+	def test_native_verification(self):
+		"""Only a unique live child verifies its brief and suppresses the hourly reminder."""
+		tp._nudge_dependencies.side_effect = self.nudge_dependencies
+		lease = {"token": "current"}
+		(self.root / "task-loop.lease").write_text(json.dumps(lease))
+		self.master.lease = lambda *a, **kw: contextlib.nullcontext(lease)
+		self.owner.update(name="lead", thread_id="parent")
+		self.master.PROJECT = str(self.root)
+		self.master.PROJECTS = None
+		path = self.root / "procs.json"
+		entry = dict(kind="agent", agent="t3-check-20300101", tasks=[3], owner="lead", provider="codex",
+		             what="registered by master.py brief")
+		path.write_text(json.dumps([entry]))
+		child = dict(agent_id="child", agent_path="/root/check", parent="parent", state="RUNNING")
+		provider = providers.get_provider("gpt")
+		with patch.object(providers, "iter_providers", return_value=[provider]), patch.object(provider, "native_agent_jobs") as probe:
+			for i, jobs in enumerate(([child], [dict(child, state="DONE")], [dict(child, state="UNKNOWN")], [dict(child, parent="other")],
+			                          [child, dict(child, agent_id="second")], [child, dict(child, state="DONE")], [])):
+				probe.return_value = jobs
+				start = 1000 + 3600 * i
+				self.run_clock(["run"], start=start, interval=30, until=start + 60)
+				self.assertEqual(probe.call_count, i + 1)
+				hourly = [p["text"].split()[0] for p in self.inbox() if "no agent." in p["text"]]
+				self.assertEqual(hourly.count("T3"), i, jobs)
+				self.assertEqual(hourly.count("T5"), i + 1)
+				stamp = json.loads((self.root / "reconcile.json").read_text())
+				self.assertEqual(stamp["verified_at"], start)
+				self.assertEqual(dict(task=3, reason="no-verified-worker") in stamp["drift"], i != 0, jobs)
+			start += 60
+			self.run_clock(["run"], start=start, until=start + 30)
+			self.assertEqual(sum("no agent." in p["text"] for p in self.inbox()), len(hourly))
+			stamp = json.loads((self.root / "reconcile.json").read_text())
+			self.assertEqual(stamp["verified_at"], start)
+			probe.side_effect = lambda *a, **kw: (self.root / "task-loop.lease").unlink()
+			self.run_clock(["run"], start=start + 60, until=start + 90)
+			self.assertEqual(json.loads((self.root / "reconcile.json").read_text()), stamp)
+		self.assertEqual(json.loads(path.read_text()), [entry])
+
+	def test_native_identity_and_precedence(self):
+		"""Provider IDs verify independent workers but never supersede process or status evidence."""
+		entries = [dict(kind="agent", agent=name, agent_id=name, provider="gpt", tasks=[3], **fields)
+		           for name, fields in (("live", {}), ("complete", {}), ("reported", dict(final="STATUS: HANDOFF")),
+		                                ("launch", dict(launcher_pid=8)), ("process", dict(worker_pid=9)),
+		                                ("run", dict(agent_run=True)))]
+		jobs = [dict(agent_id=e["agent_id"], parent="parent", state="DONE" if e["agent"] == "complete" else "RUNNING")
+		        for e in entries]
+		provider = providers.get_provider("gpt")
+		self.master.PROJECT = str(self.root)
+		self.master.PROJECTS = None
+		observed = tp._observe(entries, str(self.root), self.master, 1000)
+		with patch.object(providers, "iter_providers", return_value=[provider]), patch.object(provider, "native_agent_jobs", return_value=jobs):
+			sample = [facts for _, facts in tp._verification_pairs(observed, self.master, self.owner, 1000)]
+		self.assertEqual([facts["state"] for facts in sample], ["RUNNING", "UNKNOWN", "HANDOFF", "REGISTERED", "UNKNOWN", "UNKNOWN"])
+		self.assertEqual(sample[0]["drift"], [])
+		self.assertEqual(sample[1]["drift"], ["unverified"])
+		self.assertFalse(any(e.facts["active"] for e in observed))
+		self.assertEqual(tp._busy_tasks(observed[1:2], str(self.root)), {3})
+
 	def test_keep_awake_tracks_work_each_tick(self):
 		"""Renew for a running task, then a lone agent, and let the timer lapse when only pending and review tasks remain."""
 		self.master.caffeine = Mock()
@@ -436,6 +528,38 @@ class Hardening(unittest.TestCase):
 			self.master.CONFIG["task_loop"]["keep_awake"] = False
 			self.run_clock(["run"], start=1150, until=1180)
 			self.assertEqual(self.master.caffeine.call_count, 3)
+
+	def test_repair_precheck(self):
+		"""Skip both locks for unchanged rows and recheck a finished run after acquiring them."""
+		lease = {"token": "mine"}
+		(self.root / "task-loop.lease").write_text(json.dumps(lease))
+		self.master.lease = lambda *a, **kw: contextlib.nullcontext(lease)
+		path = self.root / "procs.json"
+		path.write_text("[]")
+		job = dict(kind="agent", agent="job", tasks=[3], run_id="bound", done=True)
+		self.book.update(3, state="in_progress", origin="agent", owner_run="bound", now=900)
+		with patch.object(tp, "_loop_snapshot", return_value=(None, [])) as snapshot:
+			self.run_clock(["run"], until=1030)
+		repair = snapshot.call_args.kwargs["repair"]
+		self.master.owner_state = Mock(return_value="alive")
+		titles = tp._load_ledger_titles(self.root, self.master)
+		rows = tp._read_progress_rows()
+		self.master.lock_ex.reset_mock()
+		with patch.object(tp, "_with_ledger_snapshot", wraps=tp._with_ledger_snapshot) as locked:
+			self.assertFalse(repair(titles, rows))
+			self.master.lock_ex.assert_not_called()
+			locked.assert_not_called()
+			path.write_text(json.dumps([job]))
+			self.master.lock_ex.side_effect = lambda guard: path.write_text("[]")
+			with patch.object(tp, "reconcile_owners") as reconcile:
+				self.assertFalse(repair(titles, rows))
+				reconcile.assert_not_called()
+			locked.assert_called_once()
+			self.assertEqual(self.book.row(3)["state"], "in_progress")
+			path.write_text(json.dumps([job]))
+			self.master.lock_ex.side_effect = None
+			self.assertEqual(repair(titles, rows), [3])
+			self.assertEqual(self.book.row(3)["state"], "review")
 
 	def test_repair_gates_and_registry(self):
 		"""Only an eligible lease holder repairs rows and completion checks read the shared registry."""
@@ -668,6 +792,53 @@ class Hardening(unittest.TestCase):
 		(self.root / "task-loop-pause.json").unlink()
 		(self.root / "task-loop-spawned.json").write_text(json.dumps({"time": 910}))
 		self.assertIn("not running", status())
+
+	def test_slow_tick_keeps_the_previous_heartbeat(self):
+		"""A long maintenance step is visible before completion. The heartbeat advances only at the end."""
+		pid = self.root / "task-loop.pid.json"
+		clock = SimpleNamespace(now=1000)
+		clock.time = clock.monotonic = lambda: clock.now
+		records = []
+
+		def maintenance():
+			"""Inspect the running round after one minute in maintenance."""
+			clock.now += 60
+			records.append(json.loads(pid.read_text()))
+
+		def sleep(seconds):
+			"""Inspect the completed round and stop the fixture."""
+			records.append(json.loads(pid.read_text()))
+			self.master.owner_state.return_value = "dead"
+
+		clock.sleep = sleep
+		original = self.master._submod
+		module = SimpleNamespace(loop_step=maintenance, master_model_step=lambda *_: records.append(json.loads(pid.read_text())))
+		self.master._submod = lambda name: module if name == "maintenance" else original(name)
+		with patch.object(tp, "time", clock), patch.dict(sys.modules, {"__main__": self.master}), patch("subprocess.Popen", Mock()):
+			self.assertEqual(self.cmds["task-loop"](["run"]), 0)
+		running, next_phase, finished = records
+		self.assertEqual((running["beat"], running["phase"], running["tick_started"]), (1000, "maintenance", 1000))
+		self.assertEqual((next_phase["beat"], next_phase["phase_started"]), (1000, 1060))
+		self.assertEqual(finished["beat"], 1060)
+		self.assertNotIn("phase", finished)
+		self.assertEqual(finished["last_phase_seconds"]["maintenance"], 60)
+		self.api.log.assert_any_call("task loop: slow tick (60.0 s), longest phase maintenance (60.0 s)")
+
+	def test_delay_warning_does_not_restart_or_signal(self):
+		"""Status and prompt distinguish a slow round from an overdue heartbeat ahead of the recovery threshold."""
+		path = self.root / "task-loop.pid.json"
+		rec = dict(pid=99, lstart="start", fence_token=4, beat=850)
+		path.write_text(json.dumps(rec))
+		self.assertIn("heartbeat overdue", self.run_in(self.cmds["task-loop"], ["status"])[1])
+		rec.update(tick_started=880, phase="agents", phase_started=900)
+		path.write_text(json.dumps(rec))
+		(self.root / "task-loop-wanted.json").write_text(json.dumps({"fence_token": 4, "ts": 0}))
+		message = "slow tick (120 s), agents for 100 s"
+		self.assertIn(message, self.run_in(self.cmds["task-loop"], ["status"])[1])
+		popen = Mock()
+		self.assertIn(tp.WARNING_PREFIX + message, self.run_in(self.prompt, "hi", {}, popen=popen)[0])
+		self.assertFalse(any(call.args[0][-2:] == ["task-loop", "run"] for call in popen.call_args_list))
+		self.master.terminate.assert_not_called()
 
 	def test_loop10_unchanged_lines_back_off(self):
 		"""LOOP-10: an unchanged push line is reposted at most every repeat_seconds (30 min), not every inbox gap."""

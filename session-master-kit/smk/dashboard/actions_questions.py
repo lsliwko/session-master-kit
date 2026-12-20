@@ -54,7 +54,7 @@ def _question_writer(ticket, *, auto_export=False, cache=None):
 		raise KitError(f"\n{ticket}:busy") from ex
 
 
-def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None):
+def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None, bookmark_new=False):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
 	from smk.dashboard import api_core
 	env, _ = actions_core._master_env()
@@ -63,8 +63,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	cache = shared.ledger.fact_cache.current.get() if action == "answer" else None
 	if cache is not None:
 		payload.append({"fact_cache": cache.descriptor()})
-	elif topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None:
-		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto})
+	elif topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None or bookmark_new:
+		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto, "bookmark_new": bookmark_new})
 	script = (
 		"import json, sys\n"
 		"sys.path.insert(0, sys.argv[1])\n"
@@ -90,7 +90,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"        topics, auto = submod('question_topics'), options.get('auto')\n"
 		"        try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
 		"        except OSError as ex: raise master.KitError('Could not export decisions: ' + str(ex))\n"
-		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'))}))\n"
+		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')))}))\n"
 	)
 	try:
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
@@ -104,7 +104,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		err = err.decode("utf-8", "replace")
 	# A stopped child can lose its reply on either side of the atomic replace.
 	interrupted = isinstance(proc, subprocess.TimeoutExpired) or proc.returncode < 0 or not (err if proc.returncode else proc.stdout or "").strip()
-	receipt = re.search(rf"(?m)^{ticket}:(\d+)\r?\n", err)
+	expected = n if n is not None else r"[1-9][0-9]*"
+	receipt = re.search(rf"(?m)^{ticket}:({expected})\r?\n", err)
 	if receipt:
 		n = int(receipt[1])
 		if interrupted or proc.returncode:
@@ -116,7 +117,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 			return True, data
 		if f"Q{n} saved. Inbox unavailable:" in err:
 			return True, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."}
-	if interrupted:
+	# Only exports can succeed without publishing a question to the ledger.
+	if interrupted or (action != "export" and not proc.returncode and not receipt):
 		raise api_core.ApiError(503, "unavailable", "Save outcome unknown. Check the latest questions before sending again.")
 	if f"{ticket}:busy" in err.splitlines():
 		raise api_core.ApiError(503, "busy", "Question not saved. The writer is busy. Try again shortly.")
@@ -126,10 +128,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		return True, {"question_id": n, "message": f"Q{n} closed."}
 	if action in ("answer", "review"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
-	data = json.loads(proc.stdout.splitlines()[-1])
 	if action in ("export", "bookmark", "read"):
-		return True, data
-	n = data["question_id"]
+		return True, json.loads(proc.stdout.splitlines()[-1])
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 
 

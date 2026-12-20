@@ -121,6 +121,27 @@ def test_agent_reported_outcomes():
 	assert list(live["_agents"]) == ["restarted"], live["_agents"]
 
 
+def test_worker_evidence_per_snapshot():
+	"""Processes, task progress and loop hints share one observation. A new snapshot reads the status again."""
+	from smk.agents import state
+	from smk.dashboard import shared, snapshot_live
+	path = os.path.join(TMP, "worker.md")
+	entry = dict(kind="agent", agent="worker", status=path, worker_pid=123, worker_lstart="known-start")
+	with patch.object(shared, "M", M), patch.object(shared, "TP", TP), patch.object(M, "read_procs", return_value=[entry]), \
+	     patch.object(M, "read_lock", return_value=dict(provider="claude")), patch.object(M, "owner_state", return_value="alive"), \
+	     patch.object(state, "resolve", wraps=state.resolve) as resolve, patch.object(TP, "project_progress", wraps=TP.project_progress) as project:
+		for report, expected in (("RUNNING", "RUNNING"), ("DONE", "FINISHING")):
+			with open(path, "w", encoding="utf-8") as f:
+				f.write("STATUS: %s\n" % report)
+			live = snapshot_live._collect_live()
+			assert live["procs"][0]["state"] == expected, live["procs"]
+			assert resolve.call_count == 1, resolve.call_count
+			tasks, loop = [call.args[2][0].facts for call in project.call_args_list]
+			assert tasks is loop and tasks["state"] == expected, (tasks, loop)
+			resolve.reset_mock()
+			project.reset_mock()
+
+
 if __name__ == "__main__":
 	fails = 0
 	for name, fn in sorted(globals().items()):

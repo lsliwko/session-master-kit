@@ -395,12 +395,12 @@ def active_child(e, rows, registered):
 	roots = set()
 	for key in ("launcher", "worker"):
 		row = by_pid.get(e.get(key + "_pid"))
-		if row and processes.same_start(e.get(key + "_lstart"), row["start"]):
+		if row and processes.same_start(e.get(key + "_lstart"), row.get("start")):
 			roots.add(row["pid"])
 	job = e["agent"]
 	for p in registered:
 		row = by_pid.get(p.get("pid"))
-		if p.get("kind") != "agent" and not p.get("ended") and row and processes.same_start(p.get("lstart"), row["start"]):
+		if p.get("kind") != "agent" and not p.get("ended") and row and processes.same_start(p.get("lstart"), row.get("start")):
 			if any(job in str(p.get(k) or "") for k in ("what", "log", "status")):
 				roots.add(row["pid"])
 	folders = workdirs.own_folders([e.get("work_dir")])
@@ -458,6 +458,13 @@ def agents_stalled(minutes=None):
 			continue
 		if st not in ("RUNNING", "UNKNOWN", "REGISTERED"):
 			continue
+		if st == "UNKNOWN" and e.get("done") and rows:
+			# A protected PID may still expose a start token proving that the worker has exited.
+			pid, start = e.get("worker_pid"), e.get("worker_lstart")
+			if type(pid) is int and pid > 1 and isinstance(start, str) and start.strip() not in ("", "0"):
+				current = next((r.get("start") for r in rows if r["pid"] == pid), None)
+				if isinstance(current, str) and current.strip() not in ("", "0") and not processes.same_start(start, current):
+					continue
 		if mt is not None:
 			if now - mt >= minutes * 60:
 				until = 0

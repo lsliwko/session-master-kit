@@ -224,8 +224,15 @@ ok(out.strip() == "None", "nothing removed: no log line", out)
 
 # --- the loop notices a finished agent once, without waiting for the interval ---
 agent("fresh-done", ended_days=0, file_days=0)
-rc, out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % (NOW + 61 * 3600))
+agent("unmerged-20261201", work_dir=w_unmerged, files=())
+rc, out = run(py="from unittest.mock import patch\n"
+                "s = m._submod('work_sweep')\n"
+                "with patch.object(s, 'decide', wraps=s.decide) as calls:\n"
+                "\tprint(s.loop_step(now=%r))\n"
+                "\tprint([(c.args[1], c.args[2]) for c in calls.call_args_list])" % (NOW + 61 * 3600))
 ok("removed 1 folder(s)" in out and not alive(os.path.join(ROOT, "fresh-done")), "loop step removes a newly finished agent's folder at once", out)
+expected = [("copy", "unmerged"), ("work", "fresh-done"), ("work", "unmerged"), ("work", "unmerged-20261201")]
+ok(rc == 0 and str(expected) in out and alive(c_unmerged), "fresh jobs check only matching copies and work folders, including dated aliases", out)
 
 # --- off switch ---
 write_config(enabled=False)

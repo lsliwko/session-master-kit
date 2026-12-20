@@ -21,6 +21,7 @@ PC = globals().get("PC")	# platform_compat, injected by platform_compat.state_fi
 
 COMMAND_WAIT = 30.0	# seconds a command waits for a lock before it fails
 HOOK_WAIT = 2.0	# seconds a hook waits for a lock before it goes on without writing
+LOCK_COMMAND = "unknown"	# only registered command names supplied by the dispatcher
 _READ_RETRY_SECONDS = 2.0	# Windows: how long a read is retried while another process replaces the file
 _SEQ = itertools.count()
 _REPORTED = {}	# path -> number of damaged lines already reported; name of a backup -> 1
@@ -132,7 +133,23 @@ def lock_info(path):
 	return lock_details(record)
 
 
-def lock_timeout(path, began, guard=None, lease=None):
+def log_error(folder, line, limit=65536):
+	"""Append a bounded diagnostic without waiting for the log or following redirected files."""
+	path = os.path.join(folder, "hook-errors.log")
+	for target in (path, path + ".lock"):
+		if os.path.lexists(target):
+			st = os.lstat(target)
+			if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+				return
+	data = (line + "\n").encode("utf-8")
+	with locked(path, 0):
+		with open(path, "ab") as f:
+			if f.tell() + len(data) > limit:
+				f.truncate(0)
+			f.write(data)
+
+
+def lock_timeout(path, began, guard=None, lease=None, *, log_master=False):
 	"""Build a one-line timeout with structured details. Do not retry the lock or read protected data after the deadline."""
 	waited = max(0.0, time.monotonic() - began)
 	if lease is None:
@@ -152,6 +169,16 @@ def lock_timeout(path, began, guard=None, lease=None):
 		                                     PC.format_seconds(info["held_seconds"]))
 	error = (LockTimeout if lease is None else TimeoutError)(message)
 	error.details = info
+	if log_master and os.path.basename(path) == "master.json.flock":
+		try:
+			# The record can predate the current holder. Never copy its free-form start token or the command arguments.
+			line = ("%s LockTimeout lock=master.json.flock command=%s waiter_pid=%d waited_seconds=%.3f "
+			        "recorded_owner_pid=%s owner_state=%s acquired=%s held_seconds=%s" %
+			        (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), LOCK_COMMAND[:64], os.getpid(), waited,
+			         info["pid"], info["owner_state"], info["acquired"], info["held_seconds"]))
+			log_error(os.path.dirname(path), line)
+		except Exception:
+			pass	# A busy or unwritable log must not replace the original error.
 	return error
 
 
@@ -172,7 +199,7 @@ class locked:
 			end, n = began + self.wait, 0
 			while not PC.lock_try(f):
 				if time.monotonic() >= end:
-					raise lock_timeout(self.path, began, f)
+					raise lock_timeout(self.path, began, f, log_master=self.wait > 0)
 				time.sleep(PC.backoff(n, 0.005, 0.1))
 				n += 1
 			self.began, self.acquired = began, time.monotonic()

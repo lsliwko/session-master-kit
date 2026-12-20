@@ -208,6 +208,13 @@ class DashboardCommands(unittest.TestCase):
 
 	def test_close_notifications(self):
 		"""Only successful closes trigger a post, and a failed post does not undo a close."""
+		def save_then_fail_post(cmd, **kwargs):
+			"""Acknowledge the question with the writer's ticket before simulating an inbox failure."""
+			if "post" in cmd:
+				raise OSError("no inbox")
+			receipt = f"\n{json.loads(kwargs['input'])[0]}:3\n" if "input" in kwargs else ""
+			return Mock(returncode=0, stdout="ok", stderr=receipt)
+
 		for close, args, expected in ((D._close_question, ("Q3", "  a\n b "), "a b"), (D._close_task, ("T2",), "Closed from dashboard (done)")):
 			with self.subTest(close=close.__name__):
 				self.run_cmd.reset_mock()
@@ -216,7 +223,7 @@ class DashboardCommands(unittest.TestCase):
 				self.assertEqual(self.run_cmd.call_count, 1)
 				self.run_cmd.side_effect = [OSError("unavailable")]
 				self.assertIn("unavailable", close(*args)[1])
-				self.run_cmd.side_effect = [Mock(returncode=0, stdout="ok", stderr=""), OSError("no inbox")]
+				self.run_cmd.side_effect = save_then_fail_post
 				self.assertTrue(close(*args)[0])
 				write, post = self.run_cmd.call_args_list[-2:]
 				if close is D._close_question:

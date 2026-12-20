@@ -32,6 +32,7 @@ class ClaudeProvider(Provider):
 	MASTER_DIR_ENVS = ("CLAUDE_MASTER_DIR",)
 	RAG_DIR_ENVS = ("CLAUDE_RAG_DIR",)
 	SUBAGENT_CLI = "claude -p"
+	NATIVE_AGENT_LAUNCHES = {"native_fresh": ("Agent", {})}
 	EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--effort"
 	PROJECT_DIRS = (".claude",)

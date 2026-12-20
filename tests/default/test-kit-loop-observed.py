@@ -64,6 +64,20 @@ class LoopObserved(unittest.TestCase):
 		out = self.observe({"pid": 7, "lstart": "s", "beat": NOW - 300}, config={"task_loop": {"interval_seconds": INTERVAL}})
 		self.assertEqual((out["state"], out["late"], out["hang_seconds"]), ("running", True, 600))
 
+	def test_delay_requires_a_running_loop_and_consistent_clocks(self):
+		"""Distinguish missing progress from a slow phase without trusting future times or a dead PID."""
+		rec = dict(pid=7, lstart="s", beat=NOW - 90)
+		self.assertIn("heartbeat overdue", self.observe(rec)["delay"])
+		rec.update(tick_started=NOW - 60, phase_started=NOW - 45, phase="quota")
+		out = self.observe(rec)
+		self.assertEqual((out["state"], out["tick_age"], out["phase_age"]), ("running", 60, 45))
+		self.assertIn("slow tick", out["delay"])
+		for owner in ("dead", "unknown"):
+			self.assertNotIn("delay", self.observe(rec, owner))
+		for invalid in (NOW + 1, NOW - 61, "bad", None):
+			self.assertNotIn("phase", self.observe(dict(rec, phase_started=invalid)))
+		self.assertNotIn("delay", self.observe(rec, stopped=True))
+
 	def test_stale_heartbeat_beyond_the_hang_limit(self):
 		"""The configured threshold marks a stale heartbeat without claiming the process has hung."""
 		for interval, limit in ((60, 600), (180, 1080)):

@@ -35,7 +35,7 @@ def pending_questions():
 	return hints + host.message_reminders(events)
 
 
-def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None):
+def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None, bookmark=False):
 	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates.
 	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`)."""
 	if not places.ledger_mode():
@@ -61,7 +61,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	if action == "ask":
 		ev.update(entries._named_home_owner(project))
 		ev.update(title=text.strip().splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
-		n = append.ledger_append([ev], new_kind="q")
+		n = append.ledger_append([ev], new_kind="q", bookmark_new=bookmark)
 		ev["id"] = n
 	else:
 		if (action == "set" and topic is None) or (action == "reply" and project is not None):

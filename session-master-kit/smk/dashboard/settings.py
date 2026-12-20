@@ -144,6 +144,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"quota": q,
 			"model_tiers": tiers,
 			"model_tier_efforts": cfg_efforts.get(pid, {}),
+			"native_agent_modes": list(prov.NATIVE_AGENT_LAUNCHES),
 			"effort_levels": prov.EFFORT_LEVELS,
 			"effort_levels_by_model": prov.model_effort_levels(),
 			"offered_models": prov.offered_models(),

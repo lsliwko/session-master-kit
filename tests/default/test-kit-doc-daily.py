@@ -34,7 +34,13 @@ class Daily(unittest.TestCase):
 		self.master.P.saved_settings.return_value = {}
 		self.master.P.context_limits.return_value = {"task_loop_enabled": True}
 		self.master._read_state_json.side_effect = lambda p, typ: json.loads(Path(p).read_text()) if Path(p).exists() else {}
-		self.master._write_state_json.side_effect = lambda p, d: Path(p).write_text(json.dumps(d))
+		def update(path, fn):
+			"""Apply the delivery callback to the latest saved state."""
+			result = fn(self.master._read_state_json(path, dict))
+			Path(path).write_text(json.dumps(result))
+			return result
+
+		self.master.locked_json_update.side_effect = update
 		self.progress = Mock(PAUSE_FILE="task-loop-pause.json")
 		self.progress._pause_state.return_value = False
 		self.progress._read_json.return_value = dict(pid=os.getpid(), lstart="test", token="lease", fence_token=1)
@@ -94,6 +100,14 @@ class Daily(unittest.TestCase):
 		self.assertEqual(self.api.run.call_count, 3)
 		self.assertIn("new overlap", self.api.post.call_args[0][0])
 		self.assertNotIn(PAIR["text"], self.api.post.call_args[0][0])
+
+	def test_manual_delivery_before_daily_post(self):
+		"""A manual check that posts during a daily scan must not cause a repeat."""
+		self.step()
+		(self.path / "doc-consolidate.json").write_text(json.dumps({"seen": [PAIR["id"]]}))
+		self.finish()
+		self.api.post.assert_not_called()
+		self.assertEqual(json.loads((self.path / "doc-consolidate.json").read_text())["date"], DAY.isoformat())
 
 	def test_blocked(self):
 		"""Unverified, paused, disabled, obsolete or stopped loops cannot start a worker."""

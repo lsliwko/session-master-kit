@@ -8,6 +8,34 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 14.1.0 - 2026-12-20
+
+This release adds manual embedding and consolidation controls, normalizes cached embeddings, gives the task loop native-agent evidence and records master lock timeouts and slow task-loop rounds.
+
+### Added
+
+- **SQLite → Force rebuild embeddings** regenerates vectors for eligible Markdown files and all Questions, including archives, with the configured local model. It works when a search switch is off, regenerates vectors that are already cached, replaces each batch only after inference succeeds and leaves search settings unchanged. The REST endpoint is `POST /api/v2/sqlite/embeddings/rebuild`; the `sqlite` panel reports `embedding_rebuild`.
+- **SQLite → Run consolidation check now** checks cached document embeddings once and sends up to five unseen groups to the master inbox. It respects excluded pairs and leaves the daily schedule, settings and documents unchanged. The REST endpoint is `POST /api/v2/sqlite/consolidations/run`.
+- **Add question** has a **Bookmark this question** option. `POST /api/v2/questions` accepts `bookmarked`, which saves the bookmark in the same write as the question.
+- A timed wait for `master.json.flock` that expires writes one advisory `LockTimeout` line to `<state_dir>/hook-errors.log`. The line gives the lock, registered command, waiting PID, wait time and the recorded owner's state and age, and omits command arguments, message text and paths. See [Lock diagnostics](INSTRUCTIONS.md#lock-diagnostics).
+- `task-loop status` shows the current phase and its elapsed time. After 60 seconds in one round, status and the next eligible prompt name a slow tick, and an overdue heartbeat is reported separately. Neither diagnostic restarts the loop or changes the recovery threshold.
+
+### Changed
+
+- Docs and Questions store unit vectors and normalize each query once, so the dot product gives cosine similarity regardless of the model's output scale. Older cached vectors convert without a model request at the first writable use, such as the background indexer or Questions search. Read-only Docs searches normalize them in memory. Float32 rounding can change the order of near ties. See [Embedding cache upgrades](INSTRUCTIONS.md#configuration).
+- Interactive Docs and Questions searches allow five seconds for semantic ranking before falling back to keyword results. Background batches keep their 15-second budget.
+- Periodic task verification and **Processes** share one native-agent matcher (`smk/agents/native.py`). A live match confirms activity for a registered native worker, and hourly reminders for linked tasks wait for the next verification sample. A native finish alone leaves the assignment reserved until the worker reports or the master closes it.
+- The launch mode for new agents moved from **Providers → Settings** into each provider's **Model tiers** dialog. It saves immediately, while **Save tiers** and **Use project defaults** apply only to models and effort.
+- Concurrent dashboard readers queued behind a write share one live collection, and task tiers are resolved once per collection.
+- The work sweep selects the folders of the requested jobs instead of collecting every folder first.
+
+### Fixed
+
+- An archived agent attempt uses its recorded result instead of rereading a status file that may have changed.
+- A finished agent whose worker PID was reused by an unrelated process is no longer reported as stalled when a start token proves the original worker exited.
+- Adding a question from the dashboard reports a failure when the writer exits without publishing the expected question number.
+- The standalone `task-loop-check` and the background loop's first snapshot load the ledger host before reading task progress, so both see the same ledger as the running loop.
+
 ## 14.0.0 - 2026-12-20
 
 This release lets each project choose how agents start, shows native agents in the dashboard, and adds optional search feedback. Read **Breaking changes** before upgrading if you edited `plugins/task_progress.py` or maintain plugins that register `loop_tick` callbacks.

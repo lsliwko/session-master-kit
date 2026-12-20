@@ -420,7 +420,8 @@ def _panel_sqlite(snap, _args):
 	sq.update(question_search.switches(settings))
 	sq["suggest_doc_consolidations"] = settings.get("suggest_doc_consolidations", True) is True
 	sq["question_search"] = question_search.status(settings)
-	sq["docs_scan"] = embedding_queue.docs_progress() if sq["semantic_docs"] else None
+	sq["embedding_rebuild"] = embedding_queue.rebuild_status()
+	sq["docs_scan"] = embedding_queue.docs_progress() if sq["semantic_docs"] or sq["embedding_rebuild"]["running"] else None
 	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
 	bench = sq["docs_benchmark"]
 	if bench and bench.get("model") and (not sq["semantic_docs"] or

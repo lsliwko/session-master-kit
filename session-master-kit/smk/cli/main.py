@@ -141,6 +141,7 @@ def main():
 		print(usage_text())
 		sys.exit(0)
 	c = table._BY_NAME.get(cmd)
+	PC.state_files().LOCK_COMMAND = c.name if c else "unknown"
 	if len(args) > 1 and args[1] in ("-h", "--help") and (c is None or c.help_flag):	# `COMMAND --help` prints the help, runs nothing
 		_print_help_of(cmd)
 	if c is not None and c.project_option and "--project" in args:
@@ -154,6 +155,8 @@ def main():
 		inbox.recover_archive()
 	if c is None:
 		loader.plugin_report()	# one line per failed/skipped plugin (stderr)
+		if cmd in loader.PLUGIN_CMDS:
+			PC.state_files().LOCK_COMMAND = cmd.strip()
 		if loader.plugin_command(cmd, args[1:]):
 			return
 		notice = loader.known_plugin_command_notice(cmd)

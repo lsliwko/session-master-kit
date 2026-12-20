@@ -24,7 +24,7 @@ def lock_ex(f, wait=None, *, record=True):
 		while not PC.lock_try(f):
 			remaining = end - time.monotonic()
 			if remaining <= 0:
-				raise sf.lock_timeout(path, began, f)
+				raise sf.lock_timeout(path, began, f, log_master=record and wait > 0)
 			time.sleep(min(remaining, PC.backoff(attempt, 0.005, 0.025)))
 			attempt += 1
 	elif not PC.lock_ex(f, timeout=wait):

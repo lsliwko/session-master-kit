@@ -50,7 +50,7 @@ def _scan(api):
 	return {"status": "failed"}
 
 
-def _deliver(api, state, report, day):
+def _deliver(post, state, report, day):
 	"""Send a single digest of new groups. Only a successful post consumes the IDs."""
 	seen = set(state.get("seen", []))
 	fresh = {}
@@ -78,11 +78,30 @@ def _deliver(api, state, report, day):
 		if status == "partial":
 			message += f" Partial scan ({embedded}/{total} sections)."
 		message += "\n- " + "\n- ".join(fresh.values())
-		if api.post(message) is not None:
+		if post(message) is not None:
 			seen.update(fresh)
 		else:
 			status = "post_failed"
 	return {"date": day, "status": status, "seen": sorted(seen), "embedded": embedded, "sections": total}
+
+
+def run_now(master):
+	"""Check the local project once, sharing delivery and seen IDs with the daily worker."""
+	from smk.search.doc_consolidate import scan
+	report = scan(master.PROJECT, master.CONFIG, master.STATE)
+	if report["status"] != "ok":
+		return report
+
+	def publish(state):
+		"""Recheck seen IDs under the delivery lock without changing the daily receipt."""
+		receipt = _deliver(lambda text: master.post("dashboard", text, quiet=True), state, report, None)
+		report["status"] = receipt["status"]
+		report["sent"] = len(receipt["seen"]) - len(state.get("seen", []))
+		if report["sent"]:
+			return dict(state, seen=receipt["seen"])
+
+	master.locked_json_update(os.path.join(master.STATE, "doc-consolidate.json"), publish)
+	return report
 
 
 def _scheduler(api):
@@ -110,8 +129,7 @@ def _scheduler(api):
 			scan_day, token, report = results.pop()
 			if (scan_day, token) == (day, lease):
 				# api.post redirects process output. Call it on the loop thread, never the scan thread.
-				receipt = _deliver(api, state, report, day)
-				master._write_state_json(path, receipt)
+				receipt = master.locked_json_update(path, lambda current: _deliver(api.post, current, report, day))
 				completed = day
 				api.log("daily docs review", day, receipt["status"])
 				return

@@ -1,4 +1,6 @@
 """Verify the background and live Questions paths share a local cache without any network."""
+import json
+import math
 from pathlib import Path
 import runpy
 import sys
@@ -28,15 +30,13 @@ class EmbeddingSources(unittest.TestCase):
 
 	def test_batch_deadline(self):
 		"""A slow 16-passage batch has a separate deadline from interactive searches."""
-		from smk.search import doc_hybrid
 		texts = [f"passage {i}" for i in range(16)]
 		with patch.object(self.sources.time, "monotonic", return_value=100):
 			self.sources.warm_batch(self.key, texts)
 			self.assertEqual(self.api.transport.call_args.args[1], 115)
 			self.assertEqual(self.api.sent, texts)
 			self.api.search()
-			self.assertEqual(self.api.transport.call_args.args[1], 102)
-		self.assertEqual(doc_hybrid._BUDGET, 2)
+			self.assertEqual(self.api.transport.call_args.args[1], 105)
 
 	def test_answers(self):
 		"""One targeted job covers the whole conversation, including its archived answer."""
@@ -79,6 +79,71 @@ class EmbeddingSources(unittest.TestCase):
 		page.write_text("# Guide\nIntro\n## Next\nUpdated", encoding="utf-8")
 		self.sources.warm_batch(self.key, self.sources.doc_texts())
 		self.assertEqual(self.api.sent, ["Guide > Next\n## Next\nUpdated"])
+
+	def test_force_rebuild(self):
+		"""Drive the protected action and worker against an already warm cache, without timers or a socket."""
+		from smk.dashboard import api_panels, embedding_queue as queue, question_search
+		page = Path(fixture["F"].PROJ, "docs", "rebuild.md")
+		page.parent.mkdir(exist_ok=True)
+		page.write_text("\n".join(f"# Section {i}\nExample" for i in range(18)), encoding="utf-8")
+		self.addCleanup(page.unlink)
+		texts = [*self.sources.question_texts(), *self.sources.doc_texts()]
+		self.assertTrue(any("mechanic" in text for text in texts))
+		self.assertTrue(any("Section 17" in text for text in texts))
+		self.sources.warm_batch(self.key, texts)
+		self.api.sent.clear()
+		self.sources.warm_batch(self.key, texts)
+		self.assertEqual(self.api.sent, [])
+		self.api.answer = lambda text: [3, 4]
+		client = self.api.client
+		route = "/api/v2/sqlite/embeddings/rebuild"
+		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
+		server = json.loads(client.request("GET", "/api/v2/meta")[2])["data"]["server_id"]
+		body = json.dumps({"server_id": server}).encode()
+		with patch.object(queue, "Thread") as thread, queue.running():
+			stop, wake = thread.call_args.kwargs["args"]
+			self.assertEqual(client.request("POST", route, {"Content-Type": "application/json"}, body)[0], 403)
+			self.assertEqual(client.request("POST", route, headers, b"{}")[0], 409)
+			extra = json.dumps({"server_id": server, "model": "other"}).encode()
+			self.assertEqual(client.request("POST", route, headers, extra)[0], 400)
+			self.api.save(ollama_embed_model="")
+			self.assertEqual(client.request("POST", route, headers, body)[0], 503)
+			self.api.save(semantic_docs=False, semantic_questions=False)
+			self.assertEqual(client.request("POST", route, headers, body)[0], 202)
+			self.assertTrue(wake.is_set())
+			self.assertTrue(queue.rebuild_status()["running"])
+			self.assertEqual(client.request("POST", route, headers, body)[0], 409)
+			self.assertEqual([row["id"] for row in self.api.search()], [1, 3])
+			self.assertEqual(self.api.sent, [])
+			with patch.object(wake, "wait", side_effect=lambda delay: stop.set() if delay >= queue._POLL else None):
+				queue._run(stop, wake)
+			self.assertCountEqual(self.api.sent, texts)
+			panel = api_panels._panel_sqlite({"general_settings": self.api.settings}, [])
+			self.assertFalse(panel["embedding_rebuild"]["running"])
+			self.assertIn("Rebuilt", panel["embedding_rebuild"]["message"])
+			self.assertEqual(question_search.embedding_plan(), (None, False, False))
+			self.api.sent.clear()
+			_, cached = question_search.local_vectors(self.key, texts, float("inf"))
+			self.assertEqual(len(cached), len(texts))
+			for vector in cached:
+				self.assertAlmostEqual(math.hypot(*vector), 1.0)
+				self.assertAlmostEqual(vector[0], 0.6)
+			self.assertEqual(self.api.sent, [])
+
+	def test_rebuild_failure(self):
+		"""A model failure unlocks the action without losing working vectors or retrying a forced pass."""
+		from smk.dashboard import embedding_queue as queue
+		self.sources.warm_batch(self.key, self.sources.question_texts())
+		self.api.answer = lambda text: []
+		with patch.object(queue, "Thread") as thread, queue.running():
+			stop, wake = thread.call_args.kwargs["args"]
+			self.assertTrue(queue.request_rebuild(self.key))
+			queue._rebuild_all(self.key, stop, wake)
+			self.assertIn("failed", queue.rebuild_status()["message"])
+			self.api.sent.clear()
+			self.sources.warm_batch(self.key, self.sources.question_texts())
+			self.assertEqual(self.api.sent, [])
+			self.assertTrue(queue.request_rebuild(self.key))
 
 	def test_disabled(self):
 		"""A queued batch cannot use a stale configuration."""

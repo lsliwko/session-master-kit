@@ -44,6 +44,7 @@ class Provider(object):
 	PROJECT_DIR_ENVS = ()	# legacy aliases of SESSION_MASTER_PROJECT_DIR
 	MASTER_DIR_ENVS = ()	# legacy aliases of SESSION_MASTER_DIR
 	SUBAGENT_CLI = ""	# one-shot command that runs a sub-agent ("" = none)
+	NATIVE_AGENT_LAUNCHES = {}	# supported launch mode -> (host tool, options)
 	LOCAL = False	# a local model server: no account quota, models come from local_models()
 	PROJECT_DIRS = ()	# project folders this host keeps (".x"): project markers; skills in <dir>/skills/*/SKILL.md load at start
 	INSTRUCTION_FILES = ()	# project files the host loads into every session (counted by start-load)

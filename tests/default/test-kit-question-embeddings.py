@@ -1,5 +1,8 @@
 """Exercise the optional Questions search with a temporary kit, synthetic ledger and no network."""
+import array
+from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -136,6 +139,71 @@ class LocalQuestions(unittest.TestCase):
 		self.sent.clear()
 		self.assertEqual(self.search(), rows)
 		self.assertGreater(len(self.sent), 1)
+
+	def test_vector_scores(self):
+		"""Compare non-unit, signed vectors with scalar cosine for fresh and cached passages."""
+		from smk.dashboard import question_search as search
+		from smk.search import helper_llm
+		self.tags[0]["digest"] = "scores"
+		query = [2.0, -1.0, 0.0]
+		vectors = [[10, -5, 0], [3, -1, 1], [1, -1, 0], [1, 0, 2], [-2, 1, 0]]
+		self.answer = lambda text: query if text == "probe" else vectors[int(text)]
+		candidates = [(dict(id=i, title="", topic="", snippet=""), [str(i)]) for i in range(len(vectors))]
+		scores = [helper_llm._cosine(query, v) for v in vectors]
+		expected = sorted((i for i, score in enumerate(scores) if score >= max(0.45, max(scores) - 0.15)),
+		                  key=scores.__getitem__, reverse=True)
+		key = search.configured()
+		for dot in (getattr(math, "sumprod", None), None):
+			with patch.object(math, "sumprod", dot, create=True):
+				rows, reason = search._matches(key, "probe", candidates)
+			self.assertEqual(reason, "")
+			self.assertEqual([row["id"] for row in rows], expected)
+		with patch.object(math, "hypot", wraps=math.hypot) as length:
+			reference, cached = search.local_vectors(key, ["0"], math.inf, "probe")
+			self.assertEqual(length.call_count, 1)
+		self.assertIsInstance(cached[0], array.array)
+		self.assertAlmostEqual(math.hypot(*reference), 1.0)
+		self.assertAlmostEqual(math.hypot(*cached[0]), 1.0)
+		cfg = dict(embed_model=self.tags[0]["name"] + "@scores", embed_db=str(Path(F.PROJ, "test-vectors.sqlite")))
+		self.assertIsInstance(helper_llm.cached_embeddings(cfg, F.STATE, ["0"], 0)[0], list)
+
+	def test_cache_upgrade(self):
+		"""Upgrade a legacy hit once, preserve other models and tolerate older positional inserts."""
+		from smk.search import helper_llm
+		cfg = dict(embed_model="legacy", embed_db=str(Path(F.PROJ, "legacy.sqlite")))
+		key = helper_llm._key("legacy", "text")
+		blob = array.array("f", [3, -4]).tobytes()
+		with closing(sqlite3.connect(cfg["embed_db"])) as db:
+			db.execute("create table emb(key text primary key, model text, dim int, vec blob, ts real)")
+			db.execute("insert into emb values(?, 'legacy', 2, ?, 42)", (key, blob))
+			db.execute("insert into emb values('other', 'alt', 2, ?, 1)", (blob,))
+			db.commit()
+			with patch.object(helper_llm, "embed", side_effect=AssertionError):
+				first = helper_llm.cached_embeddings(cfg, F.STATE, ["text"], 0)
+				model, dim, raw, stamp = db.execute("select model,dim,vec,ts from emb where key=?", (key,)).fetchone()
+				self.assertEqual((model, dim, stamp), ("legacy", 2, 42))
+				self.assertEqual(raw, array.array("f", [0.6, -0.8]).tobytes())
+				self.assertEqual(db.execute("select vec from emb where model='alt'").fetchone()[0], blob)
+				version = db.execute("pragma data_version").fetchone()
+				self.assertEqual(helper_llm.cached_embeddings(cfg, F.STATE, ["text"], 0), first)
+				self.assertEqual(db.execute("pragma data_version").fetchone(), version)
+				db.execute("insert or replace into emb values(?, 'legacy', 2, ?, 7)", (key, array.array("f", [0, 5]).tobytes()))
+				db.commit()
+				self.assertEqual(helper_llm.cached_embeddings(cfg, F.STATE, ["text"], 0), [[0, 1]])
+			db.execute("delete from emb")
+			self.assertEqual(db.execute("select count(*) from emb_unit").fetchone()[0], 0)
+
+	def test_bad_cache(self):
+		"""Corrupt or incompatible cached passages must fall back to the entire keyword result."""
+		self.tags[0]["digest"] = "corrupt"
+		self.assertEqual([r["id"] for r in self.search()], [1, 2, 3])
+		with closing(sqlite3.connect(Path(F.PROJ, "test-vectors.sqlite"))) as db:
+			for bad in ([], [1], [0, 0], [1, math.inf], [math.nan, 1]):
+				with self.subTest(bad=bad):
+					db.execute("update emb set vec=? where model=?", (array.array("f", bad).tobytes(), self.tags[0]["name"] + "@corrupt"))
+					db.commit()
+					self.assertEqual([r["id"] for r in self.search()], [1, 3])
+					self.assertIn("cache", self.status()["note"])
 
 	def test_explicit_model(self):
 		"""A saved model keeps working with its installed latest tag."""

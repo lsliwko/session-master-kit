@@ -1,10 +1,13 @@
 """Exercise agent docs ranking with a temporary project and a local model stub."""
+import array
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import math
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import sys
 import unittest
 from unittest.mock import patch
@@ -37,7 +40,16 @@ class HybridDocs(unittest.TestCase):
 		from smk.search import helper_llm
 		self.api = fixture["LocalQuestions"]()
 		self.addCleanup(self.api.doCleanups)
+		offline = patch("socket.socket.connect", side_effect=AssertionError("Unexpected network access"))
+		offline.start()
+		self.addCleanup(offline.stop)
 		self.api.setUp()
+		# Loading the MCP worker can reload the dashboard in the temporary kit.
+		warmer = question_search.shared.P.get_provider("ollama")
+		if warmer is not self.api.provider:
+			transport = patch.object(warmer, "_local_embedding_request", self.api.transport)
+			transport.start()
+			self.addCleanup(transport.stop)
 		self.api.tags[0]["digest"] = self.id()
 		embedding_sources.warm_batch(question_search.configured(),
 		                             [helper_llm.doc_chunk_text(*entry) for entry in self.entries[:3]])
@@ -49,6 +61,12 @@ class HybridDocs(unittest.TestCase):
 	def rank(self, **options):
 		"""Run a query using the same options as the docs CLI."""
 		return self.hybrid.rank(self.db, self.query, 3, self.keyword, **{**self.options, **options})
+
+	def test_query_deadline(self):
+		"""Cache lookup and query embedding share five seconds."""
+		with patch.object(self.hybrid.time, "monotonic", return_value=100):
+			self.assertTrue(self.rank()[0])
+		self.assertEqual([call.args[1] for call in self.api.transport.call_args_list], [105, 105])
 
 	def test_rank(self):
 		"""Semantic-only rows are discoverable. Equal-weight reciprocal ranks favor an overlap."""
@@ -63,6 +81,71 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.rank(prepared=prepared), (None, self.keyword))
 		self.assertEqual(self.rank(), (None, self.keyword))
 		self.assertEqual(self.api.sent, [self.query])
+
+	def test_score_parity(self):
+		"""Both dot products preserve cosine scores, ties and fused keyword order."""
+		self.api.answer = lambda _: [-3.0, 4.0]
+		prepared = self.hybrid.prepare(self.db, **self.options)
+		with patch.object(math, "sumprod", None, create=True):
+			fallback = self.rank(prepared=prepared)
+		self.assertEqual([(row[3], row[5]) for row in fallback[0]],
+		                 [("Parking", 0.8), ("Repairs", 0.8), ("Transport", -0.6)])
+		if hasattr(math, "sumprod"):
+			with patch.object(math, "sumprod", wraps=math.sumprod) as dot:
+				self.assertEqual(self.rank(prepared=prepared), fallback)
+				self.assertEqual(dot.call_count, 3)
+
+	def test_invalid_cached_vectors(self):
+		"""Truncated and zero vectors are skipped without losing healthy matches."""
+		_, tag, _ = self.hybrid.prepare(self.db, **self.options)
+		cache = sqlite3.connect(Path(fixture["F"].PROJ, "test-vectors.sqlite"))
+		self.addCleanup(cache.close)
+		helper = self.hybrid.helper_llm
+		for entry, blob in zip(self.entries, (b"bad", bytes(8))):
+			key = helper._key(tag, helper.doc_chunk_text(*entry))
+			cache.execute("update emb set vec=? where key=?", (blob, key))
+		cache.commit()
+		self.assertEqual([row[3] for row in self.rank()[0]], ["Repairs"])
+
+	def test_unit_cache(self):
+		"""Reuse verified vectors across readers and handle older writers replacing their bytes."""
+		expected = self.rank()
+		self.assertTrue(expected[0])
+		reader = sqlite3.connect(self.cli.db_path())
+		self.addCleanup(reader.close)
+		with patch.object(math, "hypot", wraps=math.hypot) as length:
+			self.assertEqual(self.hybrid.rank(reader, self.query, 3, self.keyword, **self.options), expected)
+			self.assertEqual(length.call_count, 1)  # query only
+		cache = sqlite3.connect(Path(fixture["F"].PROJ, "test-vectors.sqlite"))
+		self.addCleanup(cache.close)
+		_, tag, _ = self.hybrid.prepare(self.db, **self.options)
+		helper = self.hybrid.helper_llm
+		key = helper._key(tag, helper.doc_chunk_text(*self.entries[1]))
+		cache.execute("update emb set vec=? where key=?", (array.array("f", [3, 4]).tobytes(), key))
+		cache.commit()
+		with patch.object(math, "hypot", wraps=math.hypot) as length:
+			self.assertAlmostEqual(self.rank()[0][0][5], 0.6)
+			self.assertEqual(length.call_count, 2)
+
+	def test_legacy_cache(self):
+		"""Read-only search normalizes old rows without a migration or a request for the passages."""
+		_, tag, _ = self.hybrid.prepare(self.db, **self.options)
+		cache = sqlite3.connect(":memory:")
+		self.addCleanup(cache.close)
+		cache.execute("create table emb(key text primary key, model text, dim int, vec blob, ts real)")
+		helper = self.hybrid.helper_llm
+		for entry, model, vector in zip(self.entries, (tag, tag, "other", tag),
+		                                ([0, 1000], [3, 4], [1, 0], [1, 0, 0])):
+			key = helper._key(tag, helper.doc_chunk_text(*entry))
+			cache.execute("insert into emb values(?,?,?,?,0)", (key, model, len(vector), array.array("f", vector).tobytes()))
+		cache.execute("pragma query_only=on")
+		rows = list(self.hybrid._cached(self.db, cache, tag, math.inf))
+		self.assertEqual(len(rows), 3)
+		scores = list(self.hybrid._scores(rows, [30, 40], math.inf))
+		self.assertEqual([row[3] for row in scores], ["Parking", "Transport"])
+		self.assertAlmostEqual(scores[0][5], 0.8)
+		self.assertAlmostEqual(scores[1][5], 1.0)
+		self.assertEqual(self.api.sent, [])
 
 	def test_cmd_q(self):
 		"""Ordinary queries blend both rankings. Both keyword-only spellings skip model calls."""

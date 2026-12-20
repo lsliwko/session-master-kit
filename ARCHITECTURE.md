@@ -61,7 +61,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs` |
+| `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs` |
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
@@ -133,7 +133,7 @@ Actions can run master commands such as `t-pause` or call [`smk.ledger.api`](ses
 in a child process. `names.py` and `forward.py` map names from `dashboard.py`, `dashboard_metrics.py`,
 `dashboard_render.py`, `dashboard_api_v2.py` and `dashboard_index.py` to their implementations.
 
-Native child agents reach the dashboard through `native_agent_jobs(project_dir, now=None)` on the provider interface.
+`smk/agents/native.py` matches native children for the dashboard and periodic task verification using the provider method `native_agent_jobs(project_dir, now=None)`.
 The Codex, Claude Code and Antigravity adapters read recent transcripts and logs to report each child's identity and state.
 Other providers return `None`. Discovery leaves the registry, scheduling and worker capacity unchanged. The
 [REST API](DASHBOARD-API.md) describes the matching rules and read limits.

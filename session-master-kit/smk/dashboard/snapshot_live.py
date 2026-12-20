@@ -3,11 +3,11 @@ import copy
 import hashlib
 import os
 from pathlib import Path
-import re
 import threading
 import time
 from types import SimpleNamespace
 
+from smk.agents import native as native_jobs
 from smk.base import timefmt
 from smk.base import task_waits
 from smk.dashboard import actions_core
@@ -55,79 +55,13 @@ def ledger_file(path):
 
 
 def _native_jobs():
-	"""One observation per provider and child. Conflicting copies cannot prove liveness."""
-	projects = shared.M.PROJECTS
-	now = time.time()
-	jobs = {}
-	for key in projects.rows if projects else ("home",):
-		root = projects.folder(key) if projects else shared.M.PROJECT
-		for provider in shared.P.iter_providers():
-			try:
-				rows = provider.native_agent_jobs(root, now=now)
-			except Exception:
-				continue  # Optional provider data cannot prevent a live refresh.
-			for row in rows or ():
-				if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k] for k in ("agent_id", "parent", "state")):
-					continue
-				identity = key, provider.NAME, row["agent_id"]
-				job = dict(project_id=key, provider=provider.NAME, native_id=row["agent_id"],
-				           native_path=row.get("agent_path", ""), parent=row["parent"], state=row["state"])
-				known = jobs.setdefault(identity, job)
-				if any(known[k] != job[k] for k in ("native_path", "parent", "state")):
-					known["state"] = "UNKNOWN"
-				elif known["state"] == "DONE":
-					known["finished_at"] = max(known.get("finished_at") or 0, row.get("finished_at") or 0)
-	return jobs.values()
+	"""Collect observations for the dashboard's project context."""
+	return native_jobs.jobs(shared.M.PROJECT, shared.M.PROJECTS, shared.P, time.time())
 
 
 def _match_native_jobs(registry, lock, jobs):
-	"""Prefer provider IDs. Paths and exact brief slugs are local to one owner and parent thread."""
-	ids, paths, briefs = {}, {}, {}
-	for index, entry in enumerate(registry):
-		if entry.get("kind") != "agent":
-			continue
-		project = entry.get("project_id", "home")
-		provider = shared.P.canonical_provider(entry.get("provider") or lock.get("provider"))
-		if entry.get("agent_id"):
-			registered = ids.setdefault((project, provider, entry["agent_id"]), [])
-			if not entry.get("archived"):
-				registered.append(index)
-			continue
-		if (entry.get("archived") or entry.get("worker_pid") or entry.get("launcher_pid") or entry.get("agent_run")
-		        or not lock.get("name") or entry.get("owner") != lock["name"] or project != lock.get("project_id", "home")):
-			continue
-		marker = re.search(r"(?:^|\s)agent_path=(/root/[\w./-]+)(?:\s|$)", entry.get("what") or "")
-		if marker:
-			paths.setdefault((provider, marker[1]), []).append(index)
-		elif "registered by master.py brief" in (entry.get("what") or ""):
-			slug = re.sub(r"^t\d+-|-\d{8}$", "", entry["agent"], flags=re.I)
-			briefs.setdefault((provider, "/root/" + slug), []).append(index)
-	matches, extra = {}, []
-	parent = lock.get("thread_id") or lock.get("session_id")
-	counts = {}
-	for job in jobs:
-		key = job["project_id"], job["provider"], job["parent"], job["native_path"]
-		counts[key] = counts.get(key, 0) + 1
-	for job in jobs:
-		project, provider, path = job["project_id"], job["provider"], job["native_path"]
-		candidates = ids.get((project, provider, job["native_id"]))
-		if candidates == []:  # Only archived registrations own this ID.
-			continue
-		if candidates is None and path and job["parent"] == parent and project == lock.get("project_id", "home"):
-			if counts[project, provider, parent, path] == 1:
-				candidates = paths.get((provider, path)) or briefs.get((provider, path))
-				if candidates and len(candidates) != 1:
-					candidates = None
-		fields = dict(project_id=project, provider=provider, native_id=job["native_id"], native_path=path)
-		if job["state"] == "DONE":
-			fields["_finished_at"] = job.get("finished_at") or 0
-		if candidates:
-			if len(candidates) == 1:
-				matches[candidates[0]] = dict(fields, state=job["state"])
-			continue
-		extra.append(dict(fields, kind="agent", name=path or job["native_id"],
-		                  state=job["state"], source="native", devices=[], what="", status="", owner=""))
-	return matches, extra
+	"""Bind provider observations to the dashboard's registry."""
+	return native_jobs.match(registry, lock, jobs, shared.P)
 
 
 def _collect_live():
@@ -143,16 +77,18 @@ def _collect_live():
 	procs = []
 	active_agents = {}
 	registry = shared.M.read_procs()
+	agent_entries = [e for e in registry if e.get("kind") == "agent"]
+	agents = _observe_agents(agent_entries)
+	observed = {id(e): row.facts for e, row in zip(agent_entries, agents) if hasattr(row, "facts")}
 	matches, native_rows = _match_native_jobs(registry, lock, _native_jobs())
 	merge_finished = any("_finished_at" in row for row in native_rows) or any("_finished_at" in row for row in matches.values())
 	for index, e in enumerate(registry):
 		if e.get("archived"):
 			continue
 		agent = e.get("kind") == "agent"
-		facts = state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state) if agent else {}
+		facts = (observed.get(id(e)) or state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state)) if agent else {}
 		native = matches.get(index, {})
-		if (native and facts["state"] in ("REGISTERED", "UNKNOWN") and native["state"] != "UNKNOWN"
-		        and not (e.get("worker_pid") or e.get("launcher_pid") or e.get("agent_run"))):
+		if native and native["state"] != "UNKNOWN" and native_jobs.eligible(e, facts):
 			facts = dict(state=native["state"], active=native["state"] in state.LIVE, source="native")
 		st = facts["state"] if agent else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
 		active = facts.get("active")
@@ -201,7 +137,7 @@ def _collect_live():
 	stats_path = os.path.join(shared.M.STATE, "session-stats.jsonl")
 	stats_sig = snapshot_cache._file_sig(stats_path)
 	stats_rows = shared.reporting.jsonl(stats_path)
-	progress = task_tokens._load_task_progress_db([e for e in registry if e.get("kind") == "agent"])
+	progress = task_tokens._load_task_progress_db(agents)
 	task_usage = task_tokens._collect_task_usage_by_id(stats_rows=stats_rows)
 	dependencies = {}
 	preferences = shared.ledger.progress.tasks()
@@ -231,7 +167,7 @@ def _collect_live():
 	except shared.PC.state_files().LockTimeout:
 		inbox_posts, inbox_cur = [], None	# A busy inbox must not hold up the other live panels.
 	start_waits = {}
-	loop = _task_loop_status(lock, master_state, (inbox_posts, inbox_cur), start_waits=start_waits)
+	loop = _task_loop_status(lock, master_state, (inbox_posts, inbox_cur), start_waits=start_waits, agents=agents)
 	for task in tasks_detail:
 		task["live_workers"] = by_task.get((task.get("project_id", "home"), task["id"]), [])
 		# A deferred start is advisory. Keep the task's state, actions and progress clock.
@@ -291,8 +227,16 @@ def _live_file_locks():
 	return {k: v for k, v in locks.items() if v.get("pid") not in dead}
 
 
-def _task_loop_status(lock, master_state, inbox=None, start_waits=None):
-	"""Show the configured project cap and current start or wait hints without running the watchdog."""
+def _observe_agents(entries):
+	"""Resolve each agent entry once for the Processes, Tasks and task-loop passes of this snapshot. The plugin's projections keep the
+	raw facts apart from the entries; without them (no or an older plugin) the entries come back unchanged and each pass resolves its own."""
+	observe = getattr(shared.TP, "_observe", None)
+	return observe(entries, shared.M.REPO, shared.M) if callable(observe) else entries
+
+
+def _task_loop_status(lock, master_state, inbox=None, start_waits=None, agents=None):
+	"""Show the configured project cap and current start or wait hints without running the watchdog. AGENTS: this snapshot's
+	resolved registry, reused by the plugin instead of a second registry read."""
 	if start_waits is not None:
 		start_waits.clear()
 	if ("task-loop" not in getattr(shared.TP, "_smk_progress_commands", ("task-loop",))
@@ -323,7 +267,7 @@ def _task_loop_status(lock, master_state, inbox=None, start_waits=None):
 			status["recurring_error"] = "Recurring status unavailable"	# fixed text: the exception detail is not exposed
 	if master_state == "alive" and lock.get("provider"):
 		api = SimpleNamespace(project_dir=shared.M.REPO, state_dir=shared.M.STATE,
-		                      state_path=lambda name: os.path.join(shared.M.STATE, "plugins", "task_progress", name))
+		                      state_path=lambda name: os.path.join(shared.M.STATE, "plugins", "task_progress", name), observed_agents=agents)
 		try:
 			# Older project plugins expose only the grouped hints.
 			if start_waits is not None and callable(getattr(shared.TP, "loop_status_snapshot", None)):

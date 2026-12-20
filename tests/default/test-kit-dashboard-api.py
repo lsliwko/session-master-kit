@@ -290,6 +290,44 @@ class Routes(unittest.TestCase):
 				for field in ("semantic", "hybrid", "vs_bm25"):
 					self.assertIsNone(result[field])
 
+	def test_run_consolidation_check(self):
+		"""A manual check shares seen IDs with the daily worker and leaves its schedule intact."""
+		from smk.dashboard import api_routes, shared
+		from smk.search import doc_consolidate
+		route = "/sqlite/consolidations/run"
+		body = {"server_id": self.call("GET", "/meta")["server_id"]}
+		path = Path(F.STATE, "doc-consolidate.json")
+		state = {"date": "2026-01-01", "status": "ok", "seen": ["old"]}
+		report = dict(status="ok", embedded=3, sections=5, suggestions=[
+			dict(id="old", text="already sent"), dict(id="new", text="new overlap")])
+		with F.changed_files({str(path): json.dumps(state)}), patch.object(doc_consolidate, "scan") as scan:
+			self.call("GET", "/panels/sqlite")
+			self.call("POST", route, {}, 409)
+			self.call("POST", route, dict(body, project="other"), 400)
+			self.assertEqual(self.client.request("POST", "/api/v2" + route, {"Content-Type": "application/json"}, json.dumps(body).encode())[0], 403)
+			with api_routes._INDEX_LOCK:
+				self.assertEqual(self.call("POST", route, body, 409)["code"], "busy")
+			scan.assert_not_called()
+			scan.return_value = {"status": "unavailable", "reason": "Cache unavailable."}
+			self.assertEqual(self.call("POST", route, body, 503)["message"], "Cache unavailable.")
+			scan.assert_called_once_with(shared.M.PROJECT, shared.M.CONFIG, shared.M.STATE)
+			scan.side_effect = lambda *args: dict(report)
+			with patch.object(shared.M, "post", return_value=None):
+				self.call("POST", route, body, 503)
+			self.assertEqual(json.loads(path.read_text()), state)
+			before = self.call("GET", "/inbox")["total"]
+			first = self.call("POST", route, body)
+			self.assertEqual((first["status"], first["sent"]), ("partial", 1))
+			self.assertIn("3 of 5", first["message"])
+			again = self.call("POST", route, body)
+			self.assertEqual(again["sent"], 0)
+			self.assertIn("No new", again["message"])
+			self.assertEqual(json.loads(path.read_text()), dict(state, seen=["new", "old"]))
+			inbox = self.call("GET", "/inbox")
+			self.assertEqual(inbox["total"], before + 1)
+			self.assertIn("new overlap", inbox["items"][0]["text"])
+			self.assertNotIn("already sent", inbox["items"][0]["text"])
+
 	def test_sqlite_consolidations(self):
 		"""Only explicit successful completions appear, including archived tasks in the selected project."""
 		from smk.dashboard import api_core, shared
@@ -353,7 +391,11 @@ class Routes(unittest.TestCase):
 		with F.changed_files({path: None}):
 			initial = settings._read_general_settings()[key]
 			self.assertEqual(initial, {pid: "native_fresh" if pid == "gpt" else "auto" for pid in shared.P.PROVIDERS})
-			self.assertEqual(self.call("GET", "/panels/providers")["settings"][key], initial)
+			panel = self.call("GET", "/panels/providers")
+			self.assertEqual(panel["settings"][key], initial)
+			native = {"gpt": ["native_fresh", "native_inherited"], "claude": ["native_fresh"]}
+			self.assertEqual({pc["id"]: pc["native_agent_modes"] for pc in panel["providers"]},
+			                 {pid: native.get(pid, []) for pid in initial})
 			self.assertFalse(path.exists())
 			tiers = {"gpt": {"mid": "example-model"}, "claude": {"mid": "sonnet, high"}}
 			path.write_text(json.dumps({"model_tiers": tiers}), encoding="utf-8")

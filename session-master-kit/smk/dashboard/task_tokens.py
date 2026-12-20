@@ -235,6 +235,14 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 		agent_time = shared.ledger.task_token_summary(evs)	# T75: union of agent intervals (elapsed) and active time (idle gaps removed)
 	except Exception:
 		agent_time = {}
+	tiers = {}	# (model, provider) -> tier: the tier maps are parsed once per collection, not once per task row
+
+	def tier_of(model, provider=None):
+		"""_model_tier, computed once per name in this collection."""
+		if (model, provider) not in tiers:
+			tiers[model, provider] = _model_tier(model, provider)
+		return tiers[model, provider]
+
 	out = {}
 	for tid, st in per_task.items():
 		dev = st["done_ev"] or {}
@@ -254,9 +262,9 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 		agent_tiers = {}
 		if named_models:
 			completed_by = "agent"
-			ranked = sorted(named_models, key=lambda kv: (-_TIER_RANK.get(_model_tier(kv[0]), 0), -kv[1], kv[0]))
+			ranked = sorted(named_models, key=lambda kv: (-_TIER_RANK.get(tier_of(kv[0]), 0), -kv[1], kv[0]))
 			completed_model = ranked[0][0]
-			agent_tiers = {m: _model_tier(m) for m, _t in ranked}
+			agent_tiers = {m: tier_of(m) for m, _t in ranked}
 
 		explicit_done_prov = str(dev.get("provider") or "").strip().lower()
 		sess_prov = (sess_info.get("session_provider") or sess_info.get("fallback_provider") or "") if sess_info else ""
@@ -297,7 +305,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 
 		out[tid] = {
 			"completed_by": completed_by,
-			"completed_tier": _model_tier(completed_model, completed_provider),
+			"completed_tier": tier_of(completed_model, completed_provider),
 			"completed_agent_tiers": agent_tiers,
 			"completed_model": completed_model,
 			"completed_provider": completed_provider,

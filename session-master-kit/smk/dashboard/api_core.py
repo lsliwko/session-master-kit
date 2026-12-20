@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 
 from smk.dashboard import provider_limits
 from smk.dashboard import shared
@@ -45,7 +46,8 @@ TASK_LIST_OMIT = ("history", "fields", "task", "extra_instructions")	# long fiel
 SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
                  "delegation_instructions", "apply_default_rules", "ollama_embed_model", "semantic_docs", "semantic_questions",
                  "suggest_doc_consolidations", "agent_launch_modes")
-_MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None}
+_MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None,
+         "live_done": weakref.WeakKeyDictionary()}	# reader lock -> (live part, time) its last leader collected
 
 
 class ApiError(Exception):
@@ -135,12 +137,17 @@ def _live_snapshot():
 		with lock:
 			with _MEMO["lock"]:
 				if lock is not _MEMO["live_lock"]:
+					# Readers queued before the write share their leader's collection instead of queueing behind the next one.
+					done = _MEMO["live_done"].get(lock)
+					if done is not None and time.time() - done[1] < SNAPSHOT_MAX_AGE_S:
+						return done[0]
 					continue
 				snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
 			if snap is None:
 				with snapshot_cache.generation(writes):
 					snap = snapshot_live.live_snapshot()
 				with _MEMO["lock"]:
+					_MEMO["live_done"][lock] = snap, time.time()
 					if _MEMO["writes"] == writes:
 						_MEMO["live"], _MEMO["live_at"] = snap, time.time()
 			return snap

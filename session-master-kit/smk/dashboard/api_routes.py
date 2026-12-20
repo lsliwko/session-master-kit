@@ -29,7 +29,7 @@ _INDEX_BYTES = 8 * 1024 * 1024
 def _index_write():
 	"""Serialize index updates without queuing callers or holding the dashboard write lock."""
 	if not _INDEX_LOCK.acquire(blocking=False):
-		raise api_core.ApiError(409, "busy", "index update in progress")
+		raise api_core.ApiError(409, "busy", "An index update or consolidation check is already running.")
 	try:
 		yield
 	finally:
@@ -157,6 +157,8 @@ ROUTES = (
 	("GET", r"/agents/" + _SEG + r"/messages", api_reads.get_agent_messages),
 	("POST", r"/agents/" + _SEG + r"/messages", api_reads.post_agent_message),
 	("GET", r"/sqlite/consolidations", api_reads.get_consolidations),
+	("POST", r"/sqlite/embeddings/rebuild", api_actions.post_rebuild_embeddings),
+	("POST", r"/sqlite/consolidations/run", api_actions.post_consolidation_check),
 	("GET", r"/sqlite/databases/(.+)", api_reads.get_database),
 	("GET", r"/index/(code|docs)", get_index),
 	("GET", r"/index/(code|docs)/status", get_index_status),
@@ -166,7 +168,8 @@ ROUTES = (
 	("POST", r"/sqlite/ask-master", api_actions.post_search_setup),
 	("POST", r"/server/(restart|shutdown)", api_actions.post_server_action),
 )
-_NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup, post_index_update, api_reads.post_question_open_path)
+_NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup,
+                  api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, post_index_update, api_reads.post_question_open_path)
 
 
 def _match(method, route):
@@ -362,7 +365,7 @@ def handle(handler, method, ctx):
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)
-		lock = _index_write() if fn is post_index_update else ctx["write_lock"]
+		lock = _index_write() if fn in (post_index_update, api_actions.post_consolidation_check) else ctx["write_lock"]
 		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_question_read):
 			lock = _question_lock(lock)
 		with lock:

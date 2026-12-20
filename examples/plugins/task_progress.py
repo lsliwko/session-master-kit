@@ -679,6 +679,21 @@ def _observe(agents, project_dir, master, now=None):
 	return out
 
 
+def _verification_pairs(agents, master, owner, now):
+	"""Include native liveness in the verification sample without changing scheduling or completion."""
+	from smk.agents import native, state
+	matches = {}
+	if getattr(master, "PROJECT", None) and any(native.eligible(e, e.facts) for e in agents):
+		jobs = native.jobs(master.PROJECT, getattr(master, "PROJECTS", None), master.P, now)
+		matches, _ = native.match(agents, owner, jobs, master.P)
+	for index, entry in enumerate(agents):
+		facts = entry.facts
+		observed = matches.get(index, {}).get("state")
+		if observed in state.LIVE and native.eligible(entry, facts):
+			facts = dict(facts, state=observed, active=True, source="native", reason="", drift=[])
+		yield entry, facts
+
+
 def _agent_final(entry, project_dir):
 	"""Only a resolved terminal report can produce a finished-agent reminder."""
 	facts = _facts(entry, project_dir)
@@ -1272,6 +1287,7 @@ LOOP_DEFAULTS = {"max_parallel": 0, "stop_gap_seconds": 30, "inbox_gap_seconds":
                  "repeat_seconds": 1800, "completion_quiet_seconds": 300, "unhandled_answer_seconds": 600, "task_review_seconds": 3600}
 WARN_GAP_SECONDS = 1800	# a "task loop warning" / "task loop error" line repeats at most this often
 HEAL_GAP_SECONDS = 60	# the prompt hook restarts a missing or hung loop at most this often
+SLOW_TICK_SECONDS = 60	# diagnostic only, independent of process recovery
 
 
 _CFG_SEEN = {}
@@ -1319,6 +1335,26 @@ def _loop_hang_seconds(config):
 	return max(600, 6 * _loop_settings(config)["interval_seconds"])
 
 
+def _loop_progress(rec, now, config):
+	"""Describe a running round independently of the time since the preceding heartbeat."""
+	beat = _num(rec.get("beat"))
+	if beat is None or not 0 < beat <= now:
+		return {}
+	tick = _num(rec.get("tick_started"))
+	start = _num(rec.get("phase_started"))
+	phase = rec.get("phase")
+	out = {}
+	if (tick and start and beat <= tick <= start <= now and phase in (
+	        "owner check", "snapshot", "quota", "agents", "tasks", "verification", "reminders", "inbox",
+	        "work sweep", "maintenance", "recurring reminders", "model check", "update check")):
+		out.update(phase=phase, phase_age=now - start, tick_age=now - tick)
+		if now - tick >= SLOW_TICK_SECONDS:
+			out["delay"] = "slow tick (%.0f s), %s for %.0f s" % (now - tick, phase, now - start)
+	if "delay" not in out and now - beat >= min(60, _loop_settings(config)["interval_seconds"]) + SLOW_TICK_SECONDS:
+		out["delay"] = "heartbeat overdue (%.0f s since last heartbeat)" % (now - beat)
+	return out
+
+
 def loop_observed(state_dir, master, now=None):
 	"""Report process evidence, heartbeat age and stop requests separately. A stale heartbeat alone cannot prove a hang."""
 	now = time.time() if now is None else now
@@ -1348,6 +1384,8 @@ def loop_observed(state_dir, master, now=None):
 	else:
 		out["state"] = "running"
 		out["late"] = out["beat_age"] > _loop_settings(master.CONFIG)["interval_seconds"]
+	if out["state"] in ("running", "stale") and not out["stop_requested"]:
+		out.update(_loop_progress(rec, now, master.CONFIG))
 	return out
 
 
@@ -1425,11 +1463,15 @@ def _dependency_messages(activity, ledger, seen=()):
 		if not wait.get("on"):
 			if (state not in ("blocked", "in_progress") or meta.get("after")
 			        or meta["ledger_status"].lower().startswith(("paused", "done", "closed"))
-			        or _linked_agents(tid, row, meta, activity["agents"])):
+			        or _linked_agents(tid, row, meta, activity.get("verified_agents", activity["agents"]))):
 				continue
 			if questions is None:
 				questions = _question_tasks(ledger, events) if events else set()
 			if tid in questions:
+				continue
+			if activity.get("pending_native") and _linked_agents(tid, row, meta, activity["pending_native"]):
+				# Keep any previous receipt until the next verification sample.
+				yield f"hourly:{tid}", None, project, None
 				continue
 			note = " ".join((row.get("note") or meta["ledger_status"]).split())
 			yield (f"hourly:{tid}", f"T{tid} {meta['title']} ({state}): no dependency, no open question, no agent. "
@@ -1470,7 +1512,7 @@ def _nudge_dependencies(path, activity, ledger, now, post, rules=None):
 		last = _num(seen.get(key))
 		kind = "unowned" if cycle is None else "dependency_ready" if key.endswith(":ready") else "dependency_closed"
 		rule = (rules or {}).get(kind, {})
-		if not rule.get("enabled", True):
+		if text is None or not rule.get("enabled", True):
 			if last is not None:
 				current[key] = last
 			continue
@@ -1839,7 +1881,7 @@ def _loop_start_limit(master, project_dir):
 	return ""
 
 
-def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, repair=None, blockers=None):
+def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, repair=None, blockers=None, phase=None):
 	"""-> (skip reason or None, lines). Observe local state. Only the leased background tick supplies REPAIR.
 	When supplied, ACTIVITY receives the running agents and task activity for the background tick, even at low quota.
 	Fails open: an unreadable source (pause file, provider settings, progress ledger, ledger, registry, quota check) gives a
@@ -1867,6 +1909,8 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 		return "task loop disabled", []
 	rows = []
 	try:
+		if hasattr(master, "_submod"):
+			master._submod("ledger")
 		rows = _read_progress_rows()
 	except Exception as ex:
 		warnings.append(WARNING_PREFIX + "progress ledger unreadable (%s)" % _short_error(ex))
@@ -1896,6 +1940,8 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 		tid = row.get("task_id")
 		if row.get("state") == "blocked" and not str(row.get("note") or "").strip() and titles.get(tid, {}).get("open") and "note" in row:
 			warnings.append(WARNING_PREFIX + f"T{tid} blocked without a reason. Record one with t-est {tid} --note REASON")
+	if phase:
+		phase("quota")
 	quota = dict(kind="quota", reason="quota low or unconfirmed", retry_when="the quota check confirms capacity") if blockers is not None else None
 	try:
 		quota_ok = _loop_quota(api.state_dir, owner["provider"], master.CONFIG, settings, now, quota)
@@ -1904,7 +1950,12 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 		if quota is not None:
 			quota.update(reason="quota check failed (%s)" % _short_error(ex))
 		warnings.append(WARNING_PREFIX + "quota check failed (%s); no task pushes until it works" % _short_error(ex))
-	agents = _observe(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir, master, now)
+	if phase:
+		phase("agents")
+	observed = getattr(api, "observed_agents", None)	# the dashboard's resolutions of the same snapshot; other callers read afresh
+	agents = _observe(observed if isinstance(observed, list) else _agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir, master, now)
+	if phase:
+		phase("tasks")
 	if activity is not None:
 		activity["registry"] = agents
 	rows = project_progress(rows, titles, agents, project_dir, master)
@@ -2149,6 +2200,7 @@ def register(api):
 		if not master.P.context_limits(provider, master.CONFIG, settings)["task_loop_enabled"]:
 			print("skipped: task loop disabled")
 			return 0
+		master._submod("ledger")
 		rows = _read_progress_rows()
 		now = time.time()
 		agents = _observe(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir, master, now)
@@ -2465,13 +2517,14 @@ def register(api):
 				seen[job] = run
 				_write_json(path, seen)
 
-	def _loop_tick(M, lock, since, lease):
+	def _loop_tick(M, lock, since, lease, phase):
 		"""One loop round: revert tasks of finished agents, post due work and log routine notices. SINCE maps each line of
 		the previous round to the time it (re)appeared (None in the first round: every line counts as present all along). A
 		line already posted since it appeared repeats at most every repeat_seconds (an unchanged state); a new line, or one that
 		went away and came back (a changed state), is posted when its last post is older than inbox_gap_seconds. Warning and
 		error lines repeat at most every WARN_GAP_SECONDS. Inbox posts are recorded as pushed only after success.
 		-> (skip reason, lines, error or None, the new SINCE map)."""
+		phase("snapshot")
 		_reload_config(M)
 		stamp_path = api.state_path("reconcile.json")
 		last = _read_json(stamp_path) or {}
@@ -2492,20 +2545,24 @@ def register(api):
 				        and saved.get("token") == lease["token"] and not _install_pending()
 				        and _pause_state(api.state_path(PAUSE_FILE), lock) is False and _owner_verdict(M, fence)[0] == "ok")
 
-			if not due or not valid():
-				return False
-			with open(M.GUARD, "a+") as guard:
-				M.lock_ex(guard)
+			def needs_repair():
+				"""An unlocked negative skips this pass. Recheck positive results under both locks."""
 				registry = _read_json(procs)
 				if not isinstance(registry, list) or any(not isinstance(e, dict) or
 				        (e.get("kind") == "agent" and "tasks" in e and
 				         (not isinstance(e["tasks"], list) or len(_tasks_of(e)) != len(e["tasks"]))) for e in registry):
 					raise ValueError("incomplete agent registry")
+				return any(_repair(row, registry, project_dir, titles.get(row["task_id"], {})) for row in rows)
+
+			if not due or not valid() or not needs_repair():
+				return False
+			with open(M.GUARD, "a+") as guard:
+				M.lock_ex(guard)
 				def checked(current_titles):
 					"""Revalidate the ledger and lease before reconciling tasks that need repair."""
 					if not valid() or M._submod("ledger").ledger_damaged_lines() or titles != current_titles:
 						return False
-					if not any(_repair(row, registry, project_dir, titles.get(row["task_id"], {})) for row in rows):
+					if not needs_repair():
 						return False
 					return reconcile_owners(procs, project_dir, titles, now=now, fence=fence, valid=valid)
 				return _with_ledger_snapshot(project_dir, M, checked)
@@ -2513,10 +2570,12 @@ def register(api):
 		activity = {}
 		from contextlib import nullcontext
 		with M.proc_table_snapshot() if hasattr(M, "proc_table_snapshot") else nullcontext():
-			skip, lines = _loop_snapshot(api, M, lock, activity=activity, repair=repair)
+			skip, lines = _loop_snapshot(api, M, lock, activity=activity, repair=repair, phase=phase)
+		phase("verification")
 		rules = activity.get("nudges", {})
 		if due and "registry" in activity and not any("unreadable" in line or "repair deferred" in line for line in lines):
 			from smk.agents.state import reconcile
+			pairs = list(_verification_pairs(activity["registry"], M, lock, now))
 			raw = _read_json(os.path.join(api.state_dir, "procs.json"))
 			if raw is None and not os.path.exists(os.path.join(api.state_dir, "procs.json")):
 				raw = []
@@ -2527,8 +2586,9 @@ def register(api):
 			        and not _install_pending() and _pause_state(api.state_path(PAUSE_FILE), lock) is False
 			        and (not hasattr(M, "_submod") or not M._submod("ledger").ledger_damaged_lines())
 			        and _owner_verdict(M, lock["fence_token"])[0] == "ok"):
-				pairs = ((e, e.facts) for e in activity["registry"])
 				_write_json(stamp_path, reconcile(pairs, activity["stored"], activity["titles"], now, lock["fence_token"]))
+				activity["verified_agents"] = [entry for entry, facts in pairs if facts["active"]]
+		phase("reminders")
 		if cfg["keep_awake"] and os.environ.get("MASTER_NO_CAFFEINE") != "1" and (activity.get("tasks") or activity.get("agents")):
 			try:
 				M.caffeine(60, quiet=True)
@@ -2541,6 +2601,9 @@ def register(api):
 				lines.append(WARNING_PREFIX + "unassigned agent check failed (%s)" % _short_error(ex))
 		if activity.get("titles") and not skip:
 			try:
+				if "verified_agents" not in activity:
+					from smk.agents import native
+					activity["pending_native"] = [e for e in activity["registry"] if native.eligible(e, e.facts)]
 				_nudge_dependencies(api.state_path("task-loop-dependencies.json"), activity, M._submod("ledger"), now,
 				                    lambda text, project: _post_master(text, lock["fence_token"], project), rules)
 			except Exception as ex:
@@ -2556,6 +2619,7 @@ def register(api):
 				lines.extend(nudges.values())
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "agent completion check failed (%s)" % _short_error(ex))
+		phase("inbox")
 		since = {l: (since.get(l, now) if since is not None else float("-inf")) for l in lines}
 		seen = _notify_seen()
 		error = None
@@ -2580,6 +2644,7 @@ def register(api):
 					error = "inbox post failed (%s)" % _short_error(ex)
 					continue
 			_notify_mark([line] + _finished_keys([line]))
+		phase("work sweep")
 		try:
 			sweep = M._submod("work_sweep").loop_step()
 			if sweep:
@@ -2588,6 +2653,7 @@ def register(api):
 			failure = "work sweep failed (%s)" % _short_error(ex)
 			api.log("task loop: " + failure)
 			error = error or failure
+		phase("maintenance")
 		try:
 			upkeep = M._submod("maintenance").loop_step()
 			if upkeep:
@@ -2597,6 +2663,7 @@ def register(api):
 			api.log("task loop: " + failure)
 			error = error or failure
 		if skip not in ("paused", "task loop disabled"):
+			phase("recurring reminders")
 			try:
 				recurring = (M._submod("recurring_nudges").loop_step(now, owner=lock)	# opt-in task_loop.recurring: one dated task per due entry
 				             if isinstance(M.CONFIG.get("task_loop"), dict) and "recurring" in M.CONFIG["task_loop"] else None)
@@ -2619,6 +2686,7 @@ def register(api):
 					                   lambda text: _post_master(text, lock["fence_token"]), row["text"])
 				except Exception as ex:
 					error = error or "%s reminder failed (%s)" % (key, _short_error(ex))
+			phase("model check")
 			try:
 				M._submod("maintenance").master_model_step(lock, _post_master)
 			except Exception as ex:
@@ -2658,7 +2726,37 @@ def register(api):
 				       "started": time.time(), "beat": time.time(), "error": None, "skip": None}
 				_write_json(_pid_file(), rec)
 				since = None
+				marked = None
+
+				def phase(name):
+					"""Publish progress between phases. Only the end of a round advances beat."""
+					nonlocal marked
+					now = time.monotonic()
+					if marked is not None:
+						times[rec["phase"]] = round(now - marked, 3)
+					marked = now if name else None
+					if name:
+						rec.update(phase=name, phase_started=time.time())
+					else:
+						rec.update(beat=time.time(), last_phase_seconds=times)
+						for key in ("tick_started", "phase", "phase_started"):
+							rec.pop(key)
+					try:
+						current = _loop_record()
+						if (current and current["pid"] != rec["pid"]) or _lease_lost(lease_path, tok):
+							return
+						_write_json(_pid_file(), rec)
+						if not name and sum(times.values()) >= SLOW_TICK_SECONDS:
+							longest = max(times, key=times.get)
+							api.log("task loop: slow tick (%.1f s), longest phase %s (%.1f s)" %
+							        (sum(times.values()), longest, times[longest]))
+					except Exception:
+						pass
+
 				while True:
+					times = {}
+					rec["tick_started"] = time.time()
+					phase("owner check")
 					verdict, lock = _owner_verdict(M, fence)
 					if verdict not in ("ok", "unknown"):
 						return 0
@@ -2666,12 +2764,13 @@ def register(api):
 						if _loop_stopped(pause):
 							return 0
 						try:
-							rec["skip"], _, rec["error"], since = _loop_tick(M, lock, since, tok)
+							rec["skip"], _, rec["error"], since = _loop_tick(M, lock, since, tok, phase)
 						except Exception as ex:
 							rec["error"] = _short_error(ex)
 							print("task-loop: %s" % rec["error"], file=sys.stderr)
 					# Kit files changed (an install or update): once they stay unchanged for one more tick, start a fresh loop
 					# (it waits for this loop's lease) and end this one. Not while an install is pending.
+					phase("update check")
 					cur = _kit_signature()
 					if cur == kit_sig or _install_pending():
 						kit_pending = None
@@ -2686,11 +2785,7 @@ def register(api):
 								return 0
 					else:
 						kit_pending = cur
-					rec["beat"] = time.time()
-					try:
-						_write_json(_pid_file(), rec)
-					except Exception:
-						pass
+					phase(None)
 					interval = _loop_settings(M.CONFIG)["interval_seconds"]
 					saved = _read_json(api.state_path("reconcile.json")) or {}
 					age = time.time() - (_num(saved.get("verified_at")) or 0) if isinstance(saved, dict) else 60
@@ -2734,7 +2829,12 @@ def register(api):
 			return None
 		rec = _loop_record()
 		state = _loop_state(rec) if rec else "dead"
-		if state == "unknown" or (state == "alive" and rec.get("fence_token") == fence):
+		if state == "unknown":
+			return None
+		if state == "alive" and rec.get("fence_token") == fence:
+			delay = _loop_progress(rec, time.time(), M.CONFIG).get("delay")
+			if delay and _notify_ok("loop-delay", WARN_GAP_SECONDS):
+				return WARNING_PREFIX + delay
 			return None
 		if state == "hung":
 			_stop_loop_process(rec)
@@ -2817,6 +2917,12 @@ def register(api):
 			text = "running pid %d" % rec["pid"] + ("" if state == "alive" else " (%s)" % state)
 			if beat is not None:
 				text += " (heartbeat %s ago)" % _pc().format_seconds(max(0, time.time() - beat))
+			if state != "unknown" and not _loop_stopped(pause):
+				progress = _loop_progress(rec, time.time(), M.CONFIG)
+				if progress.get("delay"):
+					text += "; " + progress["delay"]
+				elif progress.get("phase"):
+					text += "; %s for %.1f s" % (progress["phase"], progress["phase_age"])
 		else:
 			spawned = _read_json(api.state_path("task-loop-spawned.json"))
 			when = _num(spawned.get("time")) if isinstance(spawned, dict) else None

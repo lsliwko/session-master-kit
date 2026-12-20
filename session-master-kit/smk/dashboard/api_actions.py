@@ -112,9 +112,11 @@ def post_worker_action(_ctx, body, wid, action):
 
 def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
-	if set(body) - {"text", "project", "topic"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()):
-		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project and topic")
-	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic")), status=201)
+	if set(body) - {"text", "project", "topic", "bookmarked"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
+	        or ("bookmarked" in body and type(body["bookmarked"]) is not bool):
+		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic and bookmarked")
+	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic"),
+	                                                          bookmark_new=body.get("bookmarked") is True), status=201)
 
 
 def patch_question_bookmark(_ctx, body, qid):
@@ -280,6 +282,42 @@ def post_server_action(ctx, body, action, handler=None):
 		raise api_core.ApiError(503, "unavailable", "the new dashboard failed its startup check; the current server keeps running")
 	ctx["after"] = "restart"
 	return 202, {"action": "restart"}
+
+
+def post_rebuild_embeddings(ctx, body, handler=None):
+	"""Queue one fresh pass over docs and Questions on the local embedding worker."""
+	from smk.dashboard import embedding_queue
+	api_core._require_server(ctx, handler, body)
+	if set(body) != {"server_id"}:
+		raise api_core.ApiError(400, "bad_request", "Expected only server_id.")
+	key, _, _ = question_search.embedding_plan(rebuild=True)
+	if not key:
+		raise api_core.ApiError(503, "unavailable", "Enable Ollama and select a local embedding model in Providers.")
+	if not embedding_queue.request_rebuild(key):
+		raise api_core.ApiError(409, "busy", "The embedding worker is unavailable or already rebuilding.")
+	return 202, {"message": "Queued an embedding rebuild for docs and Questions."}
+
+
+def post_consolidation_check(ctx, body, handler=None):
+	"""Run one local review without changing the daily schedule or editing documents."""
+	api_core._require_server(ctx, handler, body)
+	if set(body) != {"server_id"}:
+		raise api_core.ApiError(400, "bad_request", "Expected only server_id.")
+	from smk.upkeep import doc_consolidate
+	try:
+		report = doc_consolidate.run_now(shared.M)
+	except OSError:
+		raise api_core.ApiError(503, "unavailable", "Could not send or record consolidation suggestions.")
+	status = report["status"]
+	if status not in ("ok", "partial"):
+		raise api_core.ApiError(503, "unavailable", report.get("reason") or "Could not send consolidation suggestions.")
+	sent = report["sent"]
+	message = "No new consolidation matches."
+	if sent:
+		message = f"Sent {sent} consolidation suggestion{'s' if sent != 1 else ''} to the master inbox."
+	if status == "partial":
+		message += f" Checked {report['embedded']} of {report['sections']} sections."
+	return 200, {"status": status, "sent": sent, "message": message}
 
 
 def post_search_setup(ctx, body, handler=None):

@@ -221,12 +221,10 @@ def _launch_preference(provider):
 	if mode == "auto":
 		return None
 	if mode != "process" and provider == processes.session_provider():
-		if provider == "gpt":
-			fresh = mode == "native_fresh"
-			return dict(mode="native", context="fresh" if fresh else "inherited", tool="spawn_agent",
-			            options={"fork_turns": "none" if fresh else "all"})
-		if provider == "claude" and mode == "native_fresh":
-			return dict(mode="native", context="fresh", tool="Agent", options={})
+		prov = P.provider(provider)
+		if prov and mode in prov.NATIVE_AGENT_LAUNCHES:
+			tool, options = prov.NATIVE_AGENT_LAUNCHES[mode]
+			return dict(mode="native", context=mode.partition("_")[2], tool=tool, options=dict(options))
 	return dict(mode="process", tool="agent-run", options={})
 
 

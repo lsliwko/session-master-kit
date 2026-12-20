@@ -1015,7 +1015,7 @@ document.addEventListener('alpine:init', function () {
           return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic]);
         }
         if (this.modal.kind === 'agent') return this.modal.text;
-        return JSON.stringify(Array.from(document.querySelectorAll('#dlg .modal-body input, #dlg .modal-body textarea, #dlg .modal-body select'), function (el) { return [el.value, el.checked]; }));
+        return JSON.stringify(Array.from(document.querySelectorAll('#dlg .modal-body input, #dlg .modal-body textarea, #dlg .modal-body select:not(#agent-launch)'), function (el) { return [el.value, el.checked]; }));
       },
       isDirty() { return this.modal.kind && this.pristine !== null && this.inputsState() !== this.pristine; },
       // The open task or question dialog (and the typed answer) survives a page reload.
@@ -1027,7 +1027,7 @@ document.addEventListener('alpine:init', function () {
           if (m.kind === 'task') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'task', id: m.task.id }));
           else if (m.kind === 'question' || m.kind === 'addQuestion') {
             sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
-              topic: m.topic, option: m.option, revision: m.question?.revision,
+              topic: m.topic, bookmarked: m.bookmarked, option: m.option, revision: m.question?.revision,
               scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
           }
         } catch (e) { /* storage disabled: the unsaved-input warning still applies */ }
@@ -1039,12 +1039,13 @@ document.addEventListener('alpine:init', function () {
         if (s.kind === 'task') await this.openTask(s.id);
         else if (s.kind === 'question' || s.kind === 'addQuestion') {
           if (s.kind === 'question') await this.openQuestion(s.id);
-          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '' });
+          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '', bookmarked: false });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
             this.modal.answer = s.answer;
             if (s.topic !== undefined && (!s.id || s.revision === this.modal.question.revision)) this.modal.topic = s.topic;
             if (s.option && s.revision === this.modal.question?.revision) this.modal.option = s.option;
+            if (s.bookmarked === true && !s.id) this.modal.bookmarked = true;
             const body = document.querySelector('#dlg .modal-body');
             if (body) body.scrollTop = s.scroll;
           }, 100);	// after the snapshot: counts as typed
@@ -1509,7 +1510,7 @@ document.addEventListener('alpine:init', function () {
         const m = this.modal, q = m.question, text = m.answer;
         if (this.busy || this.hiding || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
-          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined })) {
+          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined })) {
             this.showClosed = false;
             this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
@@ -1586,6 +1587,7 @@ document.addEventListener('alpine:init', function () {
       },
       settings(body, okText) { return this.act('PATCH', '/settings', body, okText); },
       async setAgentLaunchMode(id, select) {
+        this.modal.error = '';
         const saved = await this.settings({ agent_launch_modes: { [id]: select.value } });
         const settings = this.d('providers').settings;
         if (saved) settings.agent_launch_modes = saved.agent_launch_modes;

@@ -90,6 +90,42 @@ class Fx(unittest.TestCase):
 
 class TestWatchdogLiveSigns(Fx):
 	"""Watchdog: a quiet status file is not announced while the agent shows live signs."""
+	def test_completed_worker_pid_reused(self):
+		"""A protected process can have a readable start token even when the liveness probe fails."""
+		def check():
+			"""Exercise the real state resolver and watchdog with synthetic process records."""
+			tkit.load_path("watchdog_master", self.M, register=True)
+			from smk.agents import overview
+			entry = dict(kind="agent", agent="job", added="2020-01-01 00:00:00", done=True, outcome="DONE",
+			             worker_pid=10001, worker_lstart="old")
+			row = dict(pid=10001, ppid=1, start="new", age=10, cmd="other")
+			with mock.patch.object(overview.running, "read_procs", return_value=[entry]), \
+			     mock.patch.object(overview.PC, "pid_alive", return_value=None) as alive, \
+			     mock.patch.object(overview.PC, "fresh_process_row", return_value=row), \
+			     mock.patch.object(overview.PC, "list_processes", return_value=[row]):
+				self.assertEqual(overview.agents_stalled(20), [])
+				entry["done"] = False
+				self.assertIn("no status file", overview.agents_stalled(20)[0][1])
+				entry["done"] = True
+				entry["worker_lstart"] = "0"
+				self.assertIn("no status file", overview.agents_stalled(20)[0][1])
+				entry["worker_lstart"] = "old"
+				del row["start"]
+				self.assertIn("no status file", overview.agents_stalled(20)[0][1])
+				for start in ("", "0", "old"):
+					row["start"] = start
+					self.assertIn("no status file", overview.agents_stalled(20)[0][1])
+				alive.return_value = True
+				row["age"] = 3000
+				self.assertEqual(overview.registry.agent_state(entry), "FINISHING")
+				self.assertIn(">45m", overview.agents_stalled(20)[0][1])
+				entry.update(done=False, outcome=None)
+				row["age"] = 1800
+				self.assertEqual(overview.registry.agent_state(entry), "RUNNING")
+				self.assertIn("no status file", overview.agents_stalled(20)[0][1])
+		result = fixture_cli.run([sys.executable, "-I", self.M], cwd=self.P, env=self.env, entry=check, capture_output=True, text=True)
+		self.assertEqual(result.returncode, 0, result.stderr)
+
 	def test_quiet_agent_is_announced(self):
 		"""Check: quiet agent is announced."""
 		self.stalled_agent("quietjob")
@@ -102,7 +138,8 @@ class TestWatchdogLiveSigns(Fx):
 		self.stalled_agent("longworker")
 		self.status("longworker", ["working"])
 		reg = os.path.join(self.state, "procs.json")
-		entries = json.loads(open(reg).read())
+		with open(reg) as f:
+			entries = json.load(f)
 		entries[0].update(worker_pid=10001, worker_lstart="worker")
 		put_json(reg, entries)
 		rows = [

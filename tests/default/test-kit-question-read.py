@@ -163,13 +163,29 @@ locking.lock_ex = busy
 			run.assert_called_once()
 
 	def test_writer_exits_without_reply(self):
-		"""An empty exit cannot confirm or reject an answer, even with a zero exit status."""
+		"""Neither a clean exit nor diagnostic output confirms an answer without a receipt."""
 		n = self.ledger.q_add("Choose", title="Interrupted")
-		for code in (0, 1, -9):
-			with self.subTest(code=code), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, "", "")) as writer:
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = ledger.read_bytes()
+		for code, out in ((0, ""), (1, ""), (-9, ""), (0, "diagnostic")):
+			proc = subprocess.CompletedProcess([], code, out, "")
+			with self.subTest(code=code, out=out), patch.object(subprocess, "run", return_value=proc) as writer:
 				error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1}, 503, "POST")
 				self.assertIn("outcome unknown", error["message"])
 				writer.assert_called_once()
+				self.assertEqual(ledger.read_bytes(), before)
+
+	def test_writer_receipt_question(self):
+		"""The receipt identifies a new question and must match an existing question."""
+		n = self.ledger.q_add("Choose", title="Receipt")
+		def wrong_id(args, **kwargs):
+			"""Return a ticket for a different question from the one in the response."""
+			ticket = json.loads(kwargs["input"])[0]
+			return subprocess.CompletedProcess(args, 0, json.dumps({"question_id": n}), f"{ticket}:{n + 1}\n")
+		with patch.object(subprocess, "run", side_effect=wrong_id):
+			error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1}, 503, "POST")
+			self.assertIn("outcome unknown", error["message"])
+			self.assertEqual(self.request("/questions", {"text": "New"}, 201, "POST")["question_id"], n + 1)
 
 	def test_timeout_after_publication(self):
 		"""Only the flushed receipt from this writer survives loss of the final response."""
@@ -188,6 +204,33 @@ locking.lock_ex = busy
 		self.assertEqual(self.request(f"/questions/{result['question_id']}")["messages"][0]["text"], "Once only")
 		after = ledger.read_bytes().splitlines()
 		self.assertEqual(after[:-1], before)
+
+	def test_bookmark_on_creation(self):
+		"""A new question is bookmarked in the same ledger write only when asked, and the flag persists."""
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = len(ledger.read_bytes().splitlines())
+		plain = self.request("/questions", {"text": "Plain"}, 201, "POST")["question_id"]
+		off = self.request("/questions", {"text": "Off", "bookmarked": False}, 201, "POST")["question_id"]
+		marked = self.request("/questions", {"text": "Marked", "bookmarked": True}, 201, "POST")["question_id"]
+		self.assertEqual(len(ledger.read_bytes().splitlines()) - before, 3)
+		self.assertEqual([self.request(f"/questions/{n}")["bookmarked"] for n in (plain, off, marked)], [False, False, True])
+		rows = {row["id"]: row for row in self.request("/questions")["other"]}
+		self.assertEqual([rows[n]["bookmarked"] for n in (plain, off, marked)], [False, False, True])
+		self.assertEqual(sum(row["title"] == "Marked" for row in rows.values()), 1)
+		self.request(f"/questions/{marked}/bookmark", {"bookmarked": False})
+		self.assertFalse(self.request(f"/questions/{marked}")["bookmarked"])
+		self.request("/questions", {"text": "Bad", "bookmarked": "yes"}, 400, "POST")
+
+	def test_bookmark_on_creation_survives_timeout(self):
+		"""A lost response after publication still leaves the question bookmarked once."""
+		run = subprocess.run
+		def interrupted(args, **kwargs):
+			"""Run the writer successfully, then simulate a timeout carrying its stderr receipt."""
+			proc = run(args, **kwargs)
+			raise subprocess.TimeoutExpired(args, kwargs["timeout"], stderr=proc.stderr.encode())
+		with patch.object(subprocess, "run", side_effect=interrupted):
+			n = self.request("/questions", {"text": "Lost reply", "bookmarked": True}, 201, "POST")["question_id"]
+		self.assertTrue(self.request(f"/questions/{n}")["bookmarked"])
 
 	def test_cli_and_hub(self):
 		"""Marking a question read and unread works through the CLI and the API, and does not change the inbox."""

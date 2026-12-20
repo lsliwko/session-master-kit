@@ -1,7 +1,6 @@
 """Module class for a thin hook script that is loaded in a process (tests, tools): the names of the hook code stay assignable and patchable on
 the script's module (the script answers reads by its module-level __getattr__), as before the code moved to smk/hooks."""
 import json
-import os
 import sys
 import types
 
@@ -43,15 +42,9 @@ def fail_open(where):
 	try:
 		from smk import project
 		from smk.base import platform_compat as PC, timefmt
-		path = os.path.join(project.current.state, "hook-errors.log")
 		kind = type(sys.exc_info()[1]).__name__
 		line = " ".join(("%s %s %s" % (timefmt.format_utc(), where, kind)).split())[:300]
-		data = (line + "\n").encode("utf-8")
-		with PC.state_files().locked(path, 0):
-			with open(path, "ab") as f:
-				if f.tell() + len(data) > LOG_LIMIT:
-					f.truncate(0)
-				f.write(data)
+		PC.state_files().log_error(project.current.state, line, LOG_LIMIT)
 	except Exception:
 		pass
 	return 0

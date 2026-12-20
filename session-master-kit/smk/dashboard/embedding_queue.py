@@ -16,6 +16,47 @@ _lock = Lock()
 _progress = None
 _benchmark = None
 _wake = None
+_rebuild = None
+_result = ""
+
+
+def request_rebuild(key):
+	"""Reserve one pass on the existing worker, including while it finishes a normal batch."""
+	global _rebuild, _result
+	with _lock:
+		if _wake is None or _rebuild is not None:
+			return False
+		_rebuild, _result = key, ""
+		_wake.set()
+		return True
+
+
+def rebuild_status():
+	"""Report the last manual pass without exposing a cache path or provider settings."""
+	with _lock:
+		return dict(running=_rebuild is not None, message=_result)
+
+
+def _rebuild_all(key, stop, wake):
+	"""Refresh both sources once, independently of the switches used for automatic scans."""
+	global _rebuild, _result
+	try:
+		from smk.dashboard import embedding_sources as sources
+		texts = chain(sources.question_texts(), _documents(sources, stop))
+		while not stop.is_set():
+			batch = list(islice(texts, _BATCH))
+			if not batch or stop.is_set():
+				break
+			sources.warm_batch(key, batch, rebuild=True)
+			wake.wait(0.25)
+			wake.clear()
+		message = "Rebuilt embeddings for docs and Questions."
+	except Exception:
+		message = "Embedding rebuild failed. Check the local model and cache, then retry."
+	_report(stop)
+	with _lock:
+		if not stop.is_set():
+			_rebuild, _result = None, message
 
 
 def settings_changed():
@@ -141,6 +182,15 @@ def _run(stop, wake):
 	queue = None
 	while not stop.is_set():
 		wake.clear()
+		with _lock:
+			requested = _rebuild
+		if requested is not None:
+			_report(stop)
+			benchmark.close()
+			_rebuild_all(requested, stop, wake)
+			if not stop.is_set():
+				_benchmark = benchmark = doc_benchmark.Worker()
+			continue
 		docs_key = None
 		try:
 			key, questions, docs = question_search.embedding_plan()
@@ -164,7 +214,7 @@ def _run(stop, wake):
 @contextmanager
 def running():
 	"""Keep the worker within a single server lifetime, including automatic restarts."""
-	global _benchmark, _wake
+	global _benchmark, _wake, _rebuild, _result
 	stop = Event()
 	_wake = wake = Event()
 	worker = Thread(target=_run, args=(stop, wake), name="dashboard-embeddings", daemon=True)
@@ -172,8 +222,10 @@ def running():
 	try:
 		yield
 	finally:
-		_wake = None
-		stop.set()
+		with _lock:
+			_wake = _rebuild = None
+			_result = ""
+			stop.set()
 		wake.set()
 		_benchmark = None
 		_report(None)

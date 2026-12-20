@@ -667,6 +667,11 @@ def _embed_db(state, path=None, timeout=10):
 	c = sqlite3.connect(path, timeout=timeout)
 	c.execute("pragma journal_mode=wal")
 	c.execute("create table if not exists emb(key text primary key, model text, dim int, vec blob, ts real)")
+	# Keep five-column inserts working for older writers. Trust a unit marker only
+	# while it matches the exact bytes, even after an in-place replacement.
+	c.execute("create table if not exists emb_unit(key text primary key, checksum blob) without rowid")
+	c.execute("create trigger if not exists emb_unit_delete after delete on emb "
+	          "begin delete from emb_unit where key=old.key; end")
 	return c
 
 
@@ -675,22 +680,64 @@ def _key(model, text):
 	return hashlib.sha1((model + "\0" + text).encode("utf-8", "replace")).hexdigest()
 
 
-def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, db_timeout=10):
+def unit_vector(vector):
+	"""Normalize before float32 storage so the provider's scale cannot overflow the cache."""
+	norm = math.hypot(*vector)
+	if not 0 < norm < math.inf:
+		raise ValueError("Invalid embedding")
+	return [x / norm for x in vector]
+
+
+def _mark_unit(c, key, blob):
+	"""Record a unit vector in the same transaction as its bytes."""
+	c.execute("insert or replace into emb_unit values(?,?)", (key, hashlib.sha256(blob).digest()))
+
+
+def cached_units(c, model, keys, *, migrate=False):
+	"""Read one batch. Legacy rows are normalized in memory and upgraded only by writable callers."""
+	marked = c.execute("select 1 from sqlite_master where type='table' and name='emb_unit'").fetchone()
+	source = "checksum from emb left join emb_unit using(key)" if marked else "null from emb"
+	sql = "select key,dim,vec,%s where model=? and key in (%s)" % (source, ",".join("?" * len(keys)))
+	for key, dim, blob, checksum in c.execute(sql, [model, *keys]).fetchall():
+		if not isinstance(dim, int) or dim <= 0 or not isinstance(blob, bytes) or len(blob) != dim * 4:
+			yield key, None
+			continue
+		vector = array.array("f", blob)
+		if checksum is None or checksum != hashlib.sha256(blob).digest():
+			try:
+				vector = array.array("f", unit_vector(vector))
+			except ValueError:
+				yield key, None
+				continue
+			if migrate:
+				# A concurrent rebuild may have replaced this row since the read.
+				unit = vector.tobytes()
+				if c.execute("update emb set vec=? where key=? and model=? and dim=? and vec=?",
+				             (unit, key, model, dim, blob)).rowcount:
+					_mark_unit(c, key, unit)
+		yield key, vector
+
+
+def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, db_timeout=10, compact=False, refresh=False):
 	"""Return one vector per text of TEXTS, from the cache or embedded now (new ones are stored); raise HelperError.
 
 	DEADLINE is a time.monotonic() value; past it the remaining texts are not sent and HelperError("timeout") is raised.
+	With compact=True keep unit vectors as float arrays. Fresh and cached results use the same precision.
+	With refresh=True skip cache reads and replace each batch only after inference succeeds.
 	"""
 	model = cfg["embed_model"]
 	keys = [_key(model, t) for t in texts]
 	out = {}
 	c = _embed_db(state, cfg.get("embed_db"), timeout=db_timeout)
 	try:
-		for i in range(0, len(keys), 500):
-			part = keys[i:i + 500]
-			for k, vec in c.execute("select key, vec from emb where key in (%s)" % ",".join("?" * len(part)), part):
-				a = array.array("f")
-				a.frombytes(vec)
-				out[k] = list(a)
+		lookup = [] if refresh else keys
+		for i in range(0, len(lookup), 500):
+			part = lookup[i:i + 500]
+			for k, vector in cached_units(c, model, part, migrate=True):
+				if vector is None:
+					raise sqlite3.DatabaseError("Invalid cached embeddings")
+				out[k] = vector if compact else list(vector)
+			c.commit()
 		todo = [i for i, k in enumerate(keys) if k not in out]
 		for j in range(0, len(todo), batch):
 			left = deadline - time.monotonic()
@@ -699,8 +746,11 @@ def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, d
 			idx = todo[j:j + batch]
 			vecs = (embed_fn or embed)(cfg, [texts[i] for i in idx], timeout=left)
 			for i, v in zip(idx, vecs):
-				out[keys[i]] = v
-				c.execute("insert or replace into emb values(?,?,?,?,?)", (keys[i], model, len(v), array.array("f", v).tobytes(), _now()))
+				vector = array.array("f", unit_vector(v))
+				out[keys[i]] = vector if compact else list(vector)
+				blob = vector.tobytes()
+				c.execute("insert or replace into emb values(?,?,?,?,?)", (keys[i], model, len(vector), blob, _now()))
+				_mark_unit(c, keys[i], blob)
 			c.commit()
 	finally:
 		c.close()

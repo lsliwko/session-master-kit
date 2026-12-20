@@ -18,7 +18,7 @@ def resolve(entry, project, root=None, line=None, now=None, probe=None):
 	if probe is None:
 		from smk.session.identity import identity_state
 		probe = lambda row: identity_state(row.get("pid"), row.get("lstart"))
-	if line is None:
+	if line is None and not entry.get("archived"):	# an archived attempt is settled without its status file
 		path = entry.get("status")
 		line = PC.latest_agent_status(os.path.join(project, path), decorated=True) if isinstance(path, str) and path else None
 	line = line or entry.get("final") or ""

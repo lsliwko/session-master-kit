@@ -82,6 +82,88 @@ class Reads(unittest.TestCase):
 				old.join()
 			self.assertEqual(api_core._live_snapshot()["questions_detail"], [{"id": 42}])
 
+	def queued_reader(self, collect):
+		"""Run a leader blocked in COLLECT, queue a second reader behind it, then write. Return (leader result, queued result)."""
+		entered, release, queued = threading.Event(), threading.Event(), threading.Event()
+		results = {}
+		def read(name):
+			"""One live panel read."""
+			try:
+				results[name] = api_core._live_snapshot()
+			except Exception as ex:
+				results[name] = ex
+		def gated():
+			"""Hold the first collection until the queued reader is waiting and the write has happened."""
+			if not entered.is_set():
+				entered.set()
+				self.assertTrue(release.wait(10))
+			return collect()
+		with patch.object(snapshot_live, "live_snapshot", side_effect=gated):
+			leader = threading.Thread(target=read, args=("leader",))
+			leader.start()
+			self.assertTrue(entered.wait(10))
+			api_core._check_ledger.side_effect = lambda: queued.set()	# runs under the memo lock just before the reader takes its lock
+			follower = threading.Thread(target=read, args=("queued",))
+			follower.start()
+			self.assertTrue(queued.wait(10))
+			api_core._check_ledger.side_effect = None
+			api_core._invalidate()	# the queued reader already holds the pre-write lock
+			release.set()
+			leader.join(10)
+			follower.join(10)
+		return results["leader"], results["queued"]
+
+	def test_live_queued_reader_shares_retired_leader(self):
+		"""A reader queued before a write takes its leader's collection instead of waiting for another one; later readers collect anew."""
+		calls = []
+		def collect():
+			"""Number each collection."""
+			calls.append(1)
+			return {"n": len(calls)}
+		self.assertEqual(self.queued_reader(collect), ({"n": 1}, {"n": 1}))
+		self.assertEqual(len(calls), 1)
+		with patch.object(snapshot_live, "live_snapshot", side_effect=collect):
+			self.assertEqual(api_core._live_snapshot(), {"n": 2})
+
+	def test_live_queued_reader_after_leader_error(self):
+		"""A failed leader leaves nothing to share: the queued reader collects after the write and gets no error."""
+		calls = []
+		def collect():
+			"""Fail first, then succeed."""
+			calls.append(1)
+			if len(calls) == 1:
+				raise ValueError("leader")
+			return {"fresh": True}
+		leader, queued = self.queued_reader(collect)
+		self.assertIsInstance(leader, ValueError)
+		self.assertEqual(queued, {"fresh": True})
+		self.assertEqual(len(calls), 2)
+
+	def test_live_queued_reader_expired_result(self):
+		"""A leader's collection older than the snapshot age is not shared."""
+		calls = []
+		def collect():
+			"""Number each collection."""
+			calls.append(1)
+			return {"n": len(calls)}
+		with patch.object(api_core, "SNAPSHOT_MAX_AGE_S", 0):
+			self.assertEqual(self.queued_reader(collect), ({"n": 1}, {"n": 2}))
+		self.assertEqual(len(calls), 2)
+
+	def test_task_usage_tiers_once(self):
+		"""Tiers of the task rows match _model_tier and are computed once per model in a collection."""
+		events = [dict(kind="t", id=n, event="tokens", tokens=100 + n, model=model, agent="job%d" % n)
+		          for n, model in enumerate(("claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5-5"), 1)]
+		real = task_tokens._model_tier
+		with patch.object(task_tokens, "_model_tier", side_effect=real) as tier:
+			out = task_tokens._collect_task_usage_by_id(stats_rows=[], events=events, runs=[])
+		self.assertEqual(len(out), 4)
+		for row in out.values():
+			self.assertEqual(row["completed_tier"], real(row["completed_model"], row["completed_provider"]))
+			self.assertEqual(row["completed_agent_tiers"], {row["completed_model"]: real(row["completed_model"])})
+		self.assertEqual(tier.call_count, len({c.args for c in tier.call_args_list}))
+		self.assertLessEqual(tier.call_count, 4)
+
 	def test_live_panels_during_usage(self):
 		"""Live and SQLite reads finish before the two usage charts share one delayed calculation."""
 		from concurrent.futures import ThreadPoolExecutor
