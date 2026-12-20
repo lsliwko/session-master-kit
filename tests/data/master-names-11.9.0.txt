@@ -1,6 +1,6 @@
-# Names of the kit module master (master.py and its parts) at release 11.9.0: module variables, functions, classes, imported standard modules, lazy exports.
-# Generated: load master.py as a module (spec, not registered) and list vars() plus the keys of _SUBMOD_EXPORTS and _LAZY_FUNCS, without dunder names.
-# tests/default/test-kit-master-names.py requires every name to be readable from the module; a name may disappear only by a line in master-names-removed.txt.
+# Names of the kit module master (master.py and its parts) at release 11.9.0. They cover module variables, functions, classes, imported standard modules and lazy exports.
+# The list comes from loading master.py as an unregistered module and taking vars() plus the keys of _SUBMOD_EXPORTS and _LAZY_FUNCS, without dunder names.
+# tests/default/test-kit-master-facade.py requires every name to be readable from the module. A name may disappear only through a line in master-names-removed.txt.
 AFTER_DONE
 AFTER_LOG
 AFTER_Q

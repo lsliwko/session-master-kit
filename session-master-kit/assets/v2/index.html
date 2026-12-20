@@ -130,7 +130,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <button type="button" class="btn btn-sm" @click="goToTasks('blocked')" title="Tasks blocked on dependencies"><i class="needs-dot" :class="o().blocked && 'bg-purple'"></i><span x-text="countText(o().blocked, 'task blocked', 'tasks blocked')"></span></button>
   <span class="badge bg-purple-lt" title="Tasks in review" x-text="'In review: ' + (o().inReview ?? '—')"></span>
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
-  <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running sub-agents of the master session"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
+  <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running registered and native agents"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
   <button type="button" class="btn btn-sm" @click="openInbox()" title="Opens the inbox: all messages to the master session, read and unread"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="'Inbox: ' + (o().inbox ?? '—') + ' unread'"></span></button>
 </nav>
@@ -162,18 +162,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="mt-2" x-show="opt('context','showSubagents',true) && (c().subagents || []).length">
         <div class="kpi-label" x-text="'Sub-agents (' + (c().subagents || []).length + ')'"></div>
         <div class="list-group list-group-flush">
-        <template x-for="a in limited(c().subagents, 'context', 'subagentsLimit', 5)" :key="a.name"><div class="list-group-item px-0 cursor-pointer" @click="openAgent(a)" title="Show messages and recent output">
-          <div class="d-flex gap-2 align-items-baseline flex-wrap"><a href="#" class="fw-bold text-break" @click.prevent.stop="openAgent(a)" x-text="projectTag(a) + a.name"></a><span class="small text-secondary" x-text="agentMeta(a)"></span>
+        <template x-for="a in limited(c().subagents, 'context', 'subagentsLimit', 5)" :key="a.native_id ? [a.project_id, a.provider, a.native_id].join(':') : a.name"><div class="list-group-item px-0" :class="!a.native_id && 'cursor-pointer'" @click="!a.native_id && openAgent(a)" :title="a.native_id ? '' : 'Show messages and recent output'">
+          <div class="d-flex gap-2 align-items-baseline flex-wrap"><a :href="a.native_id ? null : '#'" class="fw-bold text-break" @click.prevent.stop="!a.native_id && openAgent(a)" x-text="projectTag(a) + a.name"></a><span class="small text-secondary text-break" x-text="agentMeta(a)"></span>
             <span class="badge bg-orange-lt" x-show="['RUNNING', 'WAITING', 'FINISHING'].includes(a.state) && !(a.tasks || []).length" title="No task linked">Unassigned</span>
             <template x-for="device in (a.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
             <span class="badge ms-auto" :class="'bg-' + (['RUNNING', 'WAITING', 'FINISHING'].includes(a.state) ? 'blue' : 'secondary') + '-lt'" :title="hint('process', a.state)" x-text="cap(a.state)"></span></div>
+          <template x-if="!a.native_id"><div>
           <div role="progressbar" :aria-label="'Context used by ' + a.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(a.pct || 0)" class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : a.last_tokens >= a.soft ? 'bg-warning' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
           <div class="small text-secondary" x-text="'Started ' + (fmtStart(a.start) || '—') + ' · span ' + fmtDur(a.duration_s) + ' · active ' + activeText(a)"></div>
           <div class="small text-secondary"><span x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></span>
             <span class="badge bg-secondary-lt text-nowrap" x-show="a.compaction_count != null && !(a.compaction_count > 0 && a.compaction_key)" :title="compactionTitle(a.last_compaction)" x-text="compactionText(a.compaction_count)"></span>
             <button type="button" class="p-0 border-0 bg-transparent cursor-pointer" x-show="a.compaction_count > 0 && a.compaction_key" @click.stop="openCompactions(a.compaction_key, a.name)" :aria-label="compactionText(a.compaction_count) + ' of ' + a.name + ', show history'"><span class="badge bg-secondary-lt text-nowrap" :title="(compactionTitle(a.last_compaction) || '') + ' Click for the history.'" x-text="compactionText(a.compaction_count)"></span></button></div>
+          </div></template>
           <div class="small text-secondary" x-show="(a.tasks || []).length">Tasks: <template x-for="(t, i) in (a.tasks || [])" :key="t.id"><span><span x-show="i">, </span><a href="#" @click.prevent.stop="openTask(t.id)" x-text="'T' + t.id + (t.title ? ' ' + t.title : '')"></a></span></template></div>
-          <div class="small text-secondary text-break" :title="a.work_dir" x-text="'Work folder: ' + (a.work_dir ? a.work_dir + (a.work_dir_size ? ' (' + a.work_dir_size + ')' : '') : '—')"></div>
+          <div x-show="!a.native_id" class="small text-secondary text-break" :title="a.work_dir" x-text="'Work folder: ' + (a.work_dir ? a.work_dir + (a.work_dir_size ? ' (' + a.work_dir_size + ')' : '') : '—')"></div>
         </div></template></div></div>
       <div class="small text-secondary px-2 py-1" x-show="limitText(c().subagents, 'context', 'sub-agents', 'subagentsLimit', 5)"><span x-text="limitText(c().subagents, 'context', 'sub-agents', 'subagentsLimit', 5)"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'context' })">⚙ settings</a></div>
     </div></template>
@@ -257,14 +259,34 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div></template>
       </div>
       <details class="mt-2" :open="opt('providers','settingsOpen',false)" @toggle="setOpt('providers','settingsOpen',$event.target.open)">
-      <summary class="text-secondary">Settings: quota thresholds, default rules, delegation instructions</summary>
+      <summary class="text-secondary">Settings: agent launches, quota thresholds, default rules, delegation instructions</summary>
+      <fieldset class="mt-2">
+        <legend class="form-label">New agents in this project</legend>
+        <div class="small text-secondary mb-2" id="agent-launch-help">
+          Codex defaults to fresh native context. Claude and all other providers default to Auto, which lets the host choose.
+          Claude also supports fresh native context. Only Codex can inherit the conversation.
+          Native requests for a different provider or an unsupported mode fall back to a separate process.
+        </div>
+        <div class="row g-2">
+          <template x-for="pc in providerRows()" :key="pc.id"><div class="col-sm-6">
+            <label class="form-label small mb-1" :for="'agent-launch-' + pc.id" x-text="pc.label"></label>
+            <select class="form-select form-select-sm" :id="'agent-launch-' + pc.id" aria-describedby="agent-launch-help"
+                    :disabled="busy" :value="s().agent_launch_modes[pc.id]" @change="setAgentLaunchMode(pc.id, $event.target)">
+              <option value="auto">Auto</option>
+              <option value="native_fresh">Native · fresh context</option>
+              <option value="native_inherited">Native · inherit conversation</option>
+              <option value="process">Separate process</option>
+            </select>
+          </div></template>
+        </div>
+      </fieldset>
       <div class="row g-2 mt-2 align-items-end">
         <div class="col-auto"><label class="form-label" for="quota-warn">Warn below %</label><input id="quota-warn" type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.warn_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { warn_below_pct: Number($event.target.value) }) })"></div>
         <div class="col-auto"><label class="form-label" for="quota-skip">Skip below %</label><input id="quota-skip" type="number" min="0" max="100" class="form-control form-control-sm" :value="s().quota_thresholds.block_below_pct" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { block_below_pct: Number($event.target.value) }) })"></div>
         <div class="col-auto"><label class="form-check"><input type="checkbox" class="form-check-input" :checked="s().quota_thresholds.skip_exhausted" @change="settings({ quota_thresholds: Object.assign({}, s().quota_thresholds, { skip_exhausted: $event.target.checked }) })"><span class="form-check-label">Auto-skip exhausted</span></label></div>
         <div class="col-auto ms-auto btn-list">
           <button class="btn btn-sm" @click="loadDefaultRules()">Load default rules</button>
-          <button class="btn btn-sm" @click="settings({ follow_master_only: true }, 'Master provider only')">Default (master only)</button>
+          <button class="btn btn-sm" @click="settings({ follow_master_only: true }, 'Master provider only')">Master provider only</button>
         </div>
       </div>
       <div class="mt-2" x-data="{ text: null }" :data-dirty="text === null ? null : '1'">
@@ -276,7 +298,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </div>
       </details>
       <div class="alert mt-2 mb-2" :class="(s().quota_warnings||[]).length ? 'alert-warning' : 'alert-info'"
-           x-text="(s().cross_provider_allowed ? 'Multi-provider: the master can use models from ' + (s().enabled_providers||[]).join(', ') : 'Master provider only (default): ' + (s().master_provider || 'master')) + '. ' + (s().quota_warnings||[]).join(' ')"></div>
+           x-text="(s().cross_provider_allowed ? 'Multi-provider: the master can use models from ' + (s().enabled_providers||[]).join(', ') : 'Master provider only: ' + (s().master_provider || 'master')) + '. ' + (s().quota_warnings||[]).join(' ')"></div>
       <table class="table table-sm mb-0" x-show="opt('providers','showUsage',true)"><thead><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
         <tbody><template x-for="u in sorted(usageRows(), 'providers')" :key="u.id"><tr>
           <td x-text="u.label"></td><td x-text="u.sessions"></td><td x-text="fmtK(u.fresh)"></td><td x-text="fmtK(u.total_in)"></td><td x-text="fmtUsd(u.est_usd)"></td></tr></template></tbody></table>
@@ -366,6 +388,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm w-auto" aria-label="Only provider" title="Filter by the provider a task is bound to" @change="setOpt('tasks','onlyProvider',$event.target.value)">
         <option value="">Any provider</option><option value="*" :selected="opt('tasks','onlyProvider','') === '*'">Bound to a provider</option>
         <template x-for="p in meta.providers" :key="p.id"><option :value="p.id" :selected="p.id === opt('tasks','onlyProvider','')" x-text="'Only ' + p.label"></option></template></select>
+      <button type="button" id="task-loop-settings" class="btn btn-sm" aria-haspopup="dialog" :disabled="busy" @click="openNudges()">Task Loop</button>
       <button class="btn btn-sm btn-primary" @click="openTaskForm(null)">+ Add task</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="px-3 pt-2 small text-secondary" role="status" x-show="!taskError && (!d('tasks') || tasksRefreshing)"
@@ -598,6 +621,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(processesShown(), 'processes')" :key="i"><tr>
         <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
+          <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div>
           <div class="small text-break" x-show="r.run_id" x-text="[(r.tasks || []).map(n => 'T' + n).join(', '), r.run_id].filter(Boolean).join(' · ')"></div>
           <template x-for="device in (r.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
           <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
@@ -616,6 +640,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
         <tbody><template x-for="(r, i) in limited(processesDone(), 'processes')" :key="i"><tr>
           <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
+            <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div>
             <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
               <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
             </div></template></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
@@ -723,6 +748,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </label>
       </div>
       <div class="small text-secondary mb-2">Keyword search is always on. Each checked option adds semantic matches when available.</div>
+      <label class="form-check small mb-2" title="Compare cached local embeddings daily.&#10;Send up to five new groups.&#10;The master reviews each group.&#10;Remove only verified duplicates.&#10;Keep unique guidance. No automatic edits.">
+        <input class="form-check-input" type="checkbox" id="suggest-doc-consolidations" :checked="q().suggest_doc_consolidations !== false"
+               :disabled="busy" @change="setSemanticSearch('suggest_doc_consolidations', $el)">
+        <span class="form-check-label">Suggest similar document consolidations</span>
+      </label>
+      <button type="button" class="btn btn-link btn-sm p-0 mb-2" aria-haspopup="dialog" id="consolidation-history" @click="openConsolidations()">Consolidation history</button>
       <template x-if="q().question_search"><div class="small text-break mb-1" data-question-search>
         <strong>Questions search</strong>
         <span x-text="q().question_search.mode === 'hybrid' ? 'Keyword + semantic · ' + q().question_search.model : 'Keyword'"></span>
@@ -754,15 +785,25 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
         <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
           <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
+      <template x-if="q().docs_usefulness"><div class="small mt-2 text-break" x-data="{ live: () => q().docs_usefulness }">
+        <strong>Live Docs usefulness · Hybrid vs BM25 in the top 3</strong>
+        <div x-text="live().reports + ' reports from ' + live().eligible + ' paired searches · ' + fmtPct(live().coverage_pct) + ' coverage'"></div>
+        <strong x-text="live().reports ? 'Wins ' + live().wins + ' · Ties ' + live().ties + ' · Losses ' + live().losses : 'No results rated yet'"></strong>
+        <div class="text-secondary">Only reported documents count. With just three results shown, agents cannot report a hybrid miss.</div>
+      </div></template>
       <template x-if="q().docs_benchmark"><div class="small mt-2 text-break" x-data="{ bench: () => q().docs_benchmark }" data-docs-benchmark>
         <strong>Docs benchmark · Top 3 accuracy</strong>
         <template x-if="bench().total"><div>
-          <div class="text-secondary">Queries with expected guidance in the first three results</div>
+          <div class="text-secondary">Expected guidance in the first three results · <span x-text="bench().total + (bench().total === 1 ? ' query' : ' queries')"></span></div>
           <div class="d-flex flex-wrap gap-3 my-1">
             <template x-for="mode in ['keyword', 'semantic', 'hybrid']" :key="mode">
               <div><span x-text="mode === 'keyword' ? 'Keyword (BM25)' : cap(mode)"></span>
                 <strong x-text="bench()[mode] ? fmtPct(bench()[mode].pct) + ' (' + bench()[mode].hits + '/' + bench().total + ')' : '—'"></strong></div>
             </template>
+          </div>
+          <div class="d-flex flex-wrap column-gap-3 mb-1">
+            <span>Hybrid vs BM25</span>
+            <strong x-text="bench().vs_bm25 ? 'Wins ' + bench().vs_bm25.wins + ' · Losses ' + bench().vs_bm25.losses + ' · Ties ' + bench().vs_bm25.ties : '—'"></strong>
           </div>
           <span class="text-secondary" x-text="new Date(bench().measured_at).toLocaleString() + (bench().model ? ' · ' + bench().model : '')"></span>
         </div></template>
@@ -777,6 +818,53 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <!-- One modal; its content follows modal.kind. -->
 <div class="modal modal-blur fade" id="dlg" tabindex="-1" data-bs-backdrop="static" aria-hidden="true">
   <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
+  <template x-if="modal.kind === 'nudges'"><form class="d-contents" @submit.prevent="saveNudges()">
+    <div class="modal-header"><h5 class="modal-title">Task Loop</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close" :disabled="busy"></button></div>
+    <div class="modal-body">
+      <div x-show="!modal.rows && !modal.error" role="status">Loading reminders…</div>
+      <template x-for="section in [{kind:'reminder', label:'Inbox reminders'}, {kind:'task', label:'Scheduled tasks'}, {kind:'special', label:'Special conditions'}]" :key="section.kind">
+        <section class="mb-3" :data-nudges="section.kind" x-show="modal.rows && (section.kind === 'reminder' || modal.rows.some(r => r.kind === section.kind))">
+          <h4 class="mb-1" x-text="section.label"></h4>
+          <div class="small text-secondary" x-show="section.kind === 'task'">These schedules create dated tasks.</div>
+          <div class="small text-secondary" x-show="section.kind === 'special'">These reminders depend on events. You can turn them off but cannot delete them.</div>
+          <template x-for="(r, i) in (modal.rows || []).filter(item => item.kind === section.kind)" :key="r.id">
+            <div class="row g-2 align-items-center border-bottom pb-2 mb-2" :data-nudge="r.id">
+              <div class="col-auto">
+                <input class="form-check-input" type="checkbox" x-model="r.enabled" :disabled="busy" :aria-label="'Enable ' + (r.title || r.text || section.label + ' ' + (i + 1))">
+              </div>
+              <div class="col text-break">
+                <div x-show="r.title" class="fw-bold" x-text="r.title"></div>
+                <div class="small text-secondary" data-nudge-source x-text="r.source"></div>
+                <template x-if="r.kind === 'special'"><span x-text="r.text"></span></template>
+                <div class="small text-secondary" x-show="r.id.startsWith('plugin:')">Runs on the next loop tick after the interval.</div>
+                <div class="small text-secondary" x-show="r.id === 'doc_consolidation'">Shared with the SQLite panel</div>
+                <template x-if="r.kind !== 'special'">
+                  <textarea class="form-control form-control-sm" :id="'nudge-' + r.id" :aria-label="section.label + ' text ' + (i + 1)" rows="2" maxlength="3500" required x-model="r.text" :disabled="busy"></textarea>
+                </template>
+              </div>
+              <div class="col-12 col-sm-auto d-flex gap-2 align-items-center justify-content-end flex-wrap">
+                <span class="small text-secondary" x-text="r.timing || 'Every'"></span>
+                <template x-if="r.seconds !== null"><div class="input-group input-group-sm w-auto">
+                  <input class="form-control" type="number" required :step="Number.isInteger(r.seconds) ? 1 : 'any'" :min="r.id.startsWith('task:') ? 3600 / r.unit : Math.min(r.seconds, 1)" style="width:5rem" :aria-label="'Interval for ' + (r.title || r.text)" x-model.number="r.amount" :disabled="busy">
+                  <select class="form-select" :aria-label="'Time unit for ' + (r.title || r.text)" x-model.number="r.unit" :disabled="busy">
+                    <option value="1">seconds</option><option value="60">minutes</option><option value="3600">hours</option>
+                  </select>
+                </div></template>
+                <template x-if="r.kind !== 'special'"><button type="button" class="btn btn-sm btn-ghost-danger" :disabled="busy" :aria-label="'Delete ' + (r.title || r.text)" @click="modal.rows = modal.rows.filter(item => item.id !== r.id)">Delete</button></template>
+              </div>
+            </div>
+          </template>
+          <template x-if="section.kind === 'reminder'"><button type="button" class="btn btn-sm" :disabled="busy" @click="addNudge()">+ Add reminder</button></template>
+        </section>
+      </template>
+    </div>
+    <div class="modal-footer">
+      <div role="alert" class="text-danger me-auto text-break" x-show="modal.error" x-text="modal.error"></div>
+      <button type="button" class="btn" data-bs-dismiss="modal" :disabled="busy">Cancel</button>
+      <button type="submit" class="btn btn-primary" :disabled="busy || !modal.rows">Save changes</button>
+    </div>
+  </form></template>
+
   <template x-if="modal.kind === 'questionSearch'"><div class="d-contents">
     <div class="modal-header"><h5 class="modal-title">Question search</h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
@@ -1252,6 +1340,23 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </div></template>
     </div>
     <div class="modal-footer"><button type="button" class="btn" data-bs-dismiss="modal">Close</button></div>
+  </div></template>
+
+  <template x-if="modal.kind === 'consolidations'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title">Consolidation history</h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body text-break">
+      <div role="alert" class="alert alert-danger" x-show="modal.error" x-text="modal.error"></div>
+      <div role="status" class="text-secondary" x-show="!modal.error && !modal.entries?.length" x-text="modal.entries ? 'No document consolidations recorded yet.' : 'Loading…'"></div>
+      <ol class="list-group list-group-flush" aria-live="polite">
+        <template x-for="entry in (modal.entries || [])"><li class="list-group-item px-0">
+          <div class="small text-secondary mb-1" x-text="projectTag(entry) + 'T' + entry.task + ' · ' + entry.ts + ' · ' + entry.master"></div>
+          <div><strong>Document kept</strong> <span x-text="entry.kept"></span></div>
+          <div><strong>Duplicate material removed from</strong></div>
+          <ul class="mb-1"><template x-for="source in entry.sources"><li x-text="source"></li></template></ul>
+          <div><strong>Result</strong> <span x-text="entry.result"></span></div>
+        </li></template>
+      </ol>
+    </div>
   </div></template>
 
   <template x-if="modal.kind === 'db'"><div class="d-contents">

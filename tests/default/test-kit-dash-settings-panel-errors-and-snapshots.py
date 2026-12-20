@@ -287,9 +287,10 @@ ok(calls.count("live") == 2, "T274 a write drops the reused live part")
 D._maybe_refresh_stats, D._collect_hourly_tokens_24h, D._collect_live, D.M.proc_table_snapshot = real_stats, real_hourly, real_live, real_table
 ok("const LIVE = %s;" % json.dumps(list(V2.LIVE_PANELS)).replace('"', "'") in js, "T274 page and server name the same live panels")
 refresh = js.partition("async refresh() {")[2].partition("async load(")[0]
-ok(("await this.load(specs.filter((s) => LIVE.includes(s)), known, seq, READ_TIMEOUT_MS) "
-    "&& await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq, STATS_TIMEOUT_MS)") in " ".join(refresh.split()),
-   "T274 the page asks for the live panels first, then for the statistics")
+ok("await Promise.all([" in refresh and "this.load(specs.filter(s => LIVE.includes(s)), 'live', READ_TIMEOUT_MS)" in refresh
+   and "this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS)" in refresh
+   and "this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite')), 'stats', STATS_TIMEOUT_MS)" in refresh,
+   "T274 the page refreshes live panels, SQLite and statistics independently")
 ok("this.online = e.status > 0" in js, "T274 only a missing answer means offline; a failed statistics request shows its error text")
 
 # ---- D25: history of each task, not 200 rows over all tasks ----

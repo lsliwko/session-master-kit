@@ -139,9 +139,12 @@ def _entry(raw, index):
 	return out, None
 
 
-def settings(config=None):
+def settings(config=None, *, include_source=False):
 	"""Return (entries, warnings) of the `task_loop.recurring` list; invalid entries and repeated ids are skipped with a warning."""
 	cfg = M.CONFIG if config is None else config
+	if config is None and isinstance(cfg.get("task_loop"), dict) and "recurring" in cfg["task_loop"]:
+		from smk.upkeep import nudges
+		cfg = nudges.effective_config(cfg, M.P.saved_settings(M.STATE, cfg))
 	loop = cfg.get("task_loop") if isinstance(cfg, dict) else None
 	raw = loop.get("recurring") if isinstance(loop, dict) else None
 	if raw is None:
@@ -157,6 +160,8 @@ def settings(config=None):
 			warnings.append("task_loop.recurring: id %s is used twice, the second entry is ignored" % e["id"])
 		else:
 			seen.add(e["id"])
+			if include_source:
+				e["source"] = "system" if "preset" in item else "user"
 			entries.append(e)
 	return entries, warnings
 

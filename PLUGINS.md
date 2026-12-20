@@ -6,12 +6,14 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
 
 Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Installing a newer kit with plugins, 9 Troubleshooting, 10 Best practices, 11 Hook entries, 12 Actions and storage, 13 Data in events, 14 Master notes and sub-agent question requests, 15 Host telemetry, 16 Search index keeper. The kit manual is [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
+To write a first plugin, start with section 2. Before installing a newer kit, read section 8. Plugin API 11 plugins that use `loop_tick` also need [periodic plugin work](#55-periodic-plugin-work).
+
 All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
 ## 1. Purpose and trust model
 
 - **Purpose.** Project-specific behaviour (a deploy gate, a keep-awake process, an activity log, an extra claim warning, a project pitfall in every brief) lives in `session-master-kit/plugins/*.py`. `master.py` stays untouched.
-- **Trust.** A plugin is local project code. It runs inside the `master.py` Python process with the same permissions as `master.py` itself. Only files in the configured folders or `files` list are loaded. During ledger migration the installer updates the recognized stock task progress plugin. Review a plugin like any other script of the repository.
+- **Trust.** A plugin is local project code. It runs inside the `master.py` Python process with the same permissions as `master.py` itself. Only files in the configured folders or `files` list are loaded. Upgrades replace an enabled `task_progress.py` at its standard path with the shipped copy, including local edits, and the installer prints a warning (see [section 8](#8-installing-a-newer-kit-with-plugins)). Review a plugin like any other script of the repository.
 - **Isolation.** A plugin that fails to load is reported in one line and skipped. An exception inside a callback is reported in one line and never changes the result of the command that triggered it. `master.py` keeps working with a broken plugin.
 
 ## 2. Quick start
@@ -49,7 +51,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 <project>/
   session-master-kit/
     master.py, VERSION, ...         # kit files: replaced as a whole by `master.py install`
-    plugins/                        # default plugins folder; not part of the kit, never overwritten by an install
+    plugins/                        # project plugins including the optional task progress plugin
       deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
@@ -116,7 +118,8 @@ Module-level metadata (all optional):
 | `api.on_prompt(func)` | `func(prompt, data)` | `master.py prompt-hook` (UserPromptSubmit) | None, a string or a list of lines: added to the session context for this prompt (section 11) |
 | `api.on_session_start(func)` | `func(source, data)` | `master.py session-hook` (SessionStart; `source` = `startup`, `resume`, `clear`, `compact`) | same as `on_prompt`, added as SessionStart context |
 | `api.on_post_tool(func)` | `func(tool_name, tool_input, data)` | `master.py post-hook` (PostToolUse) for the tools of that entry's matcher; `data["tool_response"]` holds the result | return value ignored (observe only) |
-| `api.on(event, func)` | `func(payload)` | after the action of `event` succeeded | return value ignored. An unknown event name raises `ValueError` (plugin `FAILED`); a non-callable `func` raises `TypeError`. Events: 4.3; custom `plugin.<plugin>.<event>` names are accepted |
+| `api.on(event, func)` | `func(payload)` | after the action of `event` succeeds | For events other than `loop_tick`. The host ignores the return value. An unknown event raises `ValueError`. A non-callable `func` raises `TypeError`. See section 4.3 for built-in and custom events. |
+| `api.on("loop_tick", func, interval_seconds=N)` | `func(payload)` | on the first eligible task-loop tick, then when the interval has elapsed | Required positive whole seconds. See [periodic plugin work](#55-periodic-plugin-work). |
 | `api.emit(event, payload=None, **fields)` | - | any time after `register` | fires the custom event `plugin.<this plugin>.<event>` (event: lower-case letters, digits, `_`; else `ValueError`) to every `api.on` subscriber, payload rules of section 13; returns the number of callbacks called. Nested emits deeper than 5 are dropped |
 | `api.post(text)` | - | any time | post to the master inbox as `plugin:<name>`; post number or None (section 12) |
 | `api.ask(title, text, options=None, default=None)` | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session; use the optional master_notes q-request command for reviewable sub-agent requests) |
@@ -131,13 +134,13 @@ Module-level metadata (all optional):
 | `api.state_path(name)` | - | any time | path `<state dir>/plugins/<plugin>/<basename of name>`; the folder is created |
 | `api.log(*parts)` | - | any time | appends a timestamped line to `<state dir>/plugins/<plugin>/plugin.log`; write errors are swallowed |
 
-Attributes: `api.name` (plugin name), `api.version` (plugin API version, `10.2.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.state_dir`, `api.platform` (`sys.platform`).
+Attributes: `api.name` (plugin name), `api.version` (plugin API version, `11.0.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.state_dir`, `api.platform` (`sys.platform`).
 
 `on_claim`, `on_status`, `brief_pitfalls`, `hook_check`, `on_prompt`, `on_session_start`, `on_post_tool` may be registered several times per plugin; all callbacks run, in registration order, plugins in name order. A callback that is not callable raises `TypeError` at registration (plugin `FAILED`).
 
 ### 4.3 Events
 
-This is the complete list of plugin events and context callbacks. `api.on(event, func)` accepts the events of `PLUGIN_EVENTS` (rows with an `api.on` name) and custom `plugin.<plugin>.<event>` names. The payload is a read-only mapping (assignment raises `TypeError`); copy it with `dict(payload)` to store it. Every `api.on` payload has `event` and `time` (`YYYY-MM-DD HH:MM:SS`) next to the fields below. Fields ending in `_path` are absolute file paths, each with a `_size` field (bytes, None when the file is missing); see section 13.
+This is the complete list of plugin events and context callbacks. Only `loop_tick` requires the `interval_seconds` keyword. All other events reject it. `api.on` accepts the events of `PLUGIN_EVENTS` (rows with an `api.on` name) and custom `plugin.<plugin>.<event>` names. The payload is a read-only mapping (assignment raises `TypeError`); copy it with `dict(payload)` to store it. Every `api.on` payload has `event` and `time` (`YYYY-MM-DD HH:MM:SS`) next to the fields below. Fields ending in `_path` are absolute file paths, each with a `_size` field (bytes, None when the file is missing); see section 13.
 
 Effect: **observe** = return value ignored; **context** = returned text is added to the session context; **decision** = can deny or allow the tool call.
 
@@ -157,7 +160,7 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | spend alarm, mirror checks to CI |
 | `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | warn when the handover is stale |
 | `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | log master changes, notify |
-| `loop_tick` | Each task-loop round that reaches maintenance, before its interval check | `now` (epoch seconds) | observe | check whether a scheduled job is due |
+| `loop_tick` | The first eligible round that reaches maintenance and each round when the callback is due | `now` (epoch seconds) | observe | check a work queue |
 | `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | desktop notification for a new post |
 | `brief_written` | `brief JOB` (skeleton file written) | `job`, `model`, `board`, `placeholders`, `brief_path` | observe | lint the brief file |
 | `after_demo_queued` | `after-demo`, `api.after_demo` | `id`, `command`, `pid`, `owner`, `position`, `log_path`, `queue_path` | observe | show the queue length |
@@ -237,7 +240,7 @@ api.on_status(lambda: None)                                        # None or "" 
 
 ### 4.9 API versioning and requires
 
-The plugin API version is `api.version` (currently `10.2.0`). A plugin that uses `on_prompt`, `on_session_start`, `on_post_tool`, the actions of section 12 or an event introduced with them declares `requires = ">=10.1"`; one that subscribes to `t_tokens` or `ledger_event` declares `requires = ">=10.2"`. MINOR kit releases only add to the API; a MAJOR release may change it (the CHANGELOG lists what to adapt). `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=10.0"`.
+The plugin API version is `api.version` (currently `11.0.0`). Declare `requires = ">=11.0"` for `loop_tick` with `interval_seconds`. A plugin that uses `on_prompt`, `on_session_start`, `on_post_tool`, the actions of section 12 or an event introduced with them declares `requires = ">=10.1"`; one that subscribes to `t_tokens` or `ledger_event` declares `requires = ">=10.2"`. A new major plugin API version can change existing calls. `requires` is a comma-separated list of clauses with the operators `>=`, `>`, `<=`, `<`, `==`, `!=` and a version of one to three numbers; a bare version means `>=`. A malformed clause makes the plugin `FAILED` (`bad requires clause`). Declare the lowest API version your plugin needs, e.g. `requires = ">=10.0"`.
 
 ## 5. Worked examples
 
@@ -330,6 +333,25 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 | `unhandled_answer_seconds` | 600 | age at which an unhandled answer gets an inbox reminder. An unread original post suppresses reminders. A reminder can repeat after six hours |
 | `require_quota` | true | the loop pushes only with a fresh local quota snapshot (provider cache file, or `provider-quotas.json` under 300 s old) above `block_below_pct`. `false`: a provider without a snapshot (Claude Code keeps no local quota percentage) runs unless its local transcripts show an active rate limit; a fresh snapshot still decides |
 
+### 5.5 Periodic plugin work
+
+Plugin API 11 gives every `loop_tick` callback its own interval. Each registration must pass `interval_seconds`, and a registration without it fails to load. To check a queue every five minutes, save this example as `session-master-kit/plugins/queue_monitor.py` and run `python3 -I session-master-kit/master.py plugins --check`.
+
+```python
+requires = ">=11.0"
+
+def register(api):
+    def check_queue(event):
+        api.log("Queue check", event["now"])
+
+    api.on("loop_tick", check_queue, interval_seconds=300)
+```
+
+- **Migration.** Add `interval_seconds` to every `loop_tick` registration. Use a positive integer from 1 through 9007199254740991. Missing values, booleans, strings and fractions fail plugin registration. Use `interval_seconds=1` for a callback that should run on every ordinary round.
+- **Timing.** The first eligible tick can run the callback immediately. The host counts elapsed time from the start of each attempt, including failures, using a monotonic clock. A 45-second interval on a 30-second loop runs about every 60 seconds. Restarting the loop resets the timer. Store a completion record with `api.state_path` if repeating an action after a restart would be harmful.
+- **Dashboard.** Under **Open tasks → Task Loop → Special conditions**, this callback has source `plugin: queue_monitor`. Disable it or change its interval there. A registered row stays in the list while the plugin is loaded. To remove the callback, remove the registration and restart the loop.
+- **Identity.** The host uses the plugin name and function name, here `plugin:queue_monitor:check_queue`. Repeated function names receive suffixes such as `:2` in registration order. Use distinct, stable function names so overrides keep applying to the intended callbacks.
+
 ## 6. Testing a plugin
 
 The kit's tests (`tests/default/test-kit-plugins.py`, `tests/default/test-kit-plugins-e2e.py`) use real `python3 -I master.py` calls in a temporary project; nothing is mocked. The recipe:
@@ -418,11 +440,12 @@ Notes for the move:
 - **Upgrading from before 13.0.0?** Stop the dashboard and task loop before installation and restart them with the upgraded kit. The installer converts the ledger automatically. Earlier versions cannot read the converted ledger. See the [13.0.0 upgrade notes](CHANGELOG.md#1300---2026-12-19).
 - Preview with `python3 -I <new kit>/session-master-kit/master.py install <project> --dry-run`. The plugin report skips exact matches and identifies missing configured plugins, missing optional examples, project-only files, outdated copies and local edits. Use the printed `--diff` command to review readable files.
 - `claim` compares project files with the SHA-256 hashes saved in `plugin-examples.json` in the target state folder. An outdated copy still matches an earlier shipped example. An unknown baseline calls for manual comparison. Only a successful install from a checkout with examples refreshes the hashes. The drift report is read-only for plugin files.
-- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. It updates the installed kit and its `VERSION` file while preserving `briefs/`, the project configuration and project plugins, except for the stock task progress plugin replaced during ledger migration. The preview compares the files before that migration.
-- **Plugins written for 11.9 can keep using the plugin API.** The [compatibility layer](ARCHITECTURE.md#compatibility) also forwards legacy `master.py` attributes for reads, assignments and patching. `plugins` and `plugins --check` report `M.name`, `master.name` and `main.name` references to forwarded or unknown names. These `NOTE` lines leave the exit code unchanged. Use `api.*` for new plugins.
+- **Save local edits before upgrading.** If enabled, a differing `session-master-kit/plugins/task_progress.py` at the standard path is replaced with the shipped copy even when the ledger is current. This includes local edits. The installer warns before and after replacement and retains no backup after success. It preserves other project plugins, `briefs/` and the project configuration.
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. Reapply needed customizations. For plugin API 11, migrate every `loop_tick` subscription to [explicit interval registration](#55-periodic-plugin-work).
+- The [compatibility layer](ARCHITECTURE.md#compatibility) also forwards legacy `master.py` attributes for reads, assignments and patching. `plugins` and `plugins --check` report `M.name`, `master.name` and `main.name` references to forwarded or unknown names. These `NOTE` lines leave the exit code unchanged. Use `api.*` for new plugins.
 - Run `master.py plugins --check` after every install. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.
-- MINOR kit releases only add to the plugin API; the CHANGELOG of a MAJOR release lists the changes to adapt.
+- Check the plugin API version with `master.py plugin-api`. It is versioned separately from the kit.
 
 ## 9. Troubleshooting
 

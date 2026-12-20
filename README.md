@@ -8,15 +8,15 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 13.2.2** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 14.0.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
 **Session Master Kit coordinates multiple AI coding sessions on one repository.**
 
-When several coding sessions share a codebase without common state, they repeat edits, drop decisions after compaction, and force new sessions to rebuild context from chat logs.
+Coding sessions that share a codebase without common state repeat each other's edits, lose decisions after compaction, and make every new session rebuild context from chat logs.
 
-The kit stores tasks, questions, messages, handover notes, and token usage in plain files next to your code. One session acts as **master**, writes briefs for sub-agents across supported providers, reviews results, and closes tasks. The next session continues from those files, whichever supported provider runs it.
+The kit keeps tasks, questions, messages, handover notes, and token usage in plain files next to your code. One session acts as **master**. It writes briefs for sub-agents on any supported provider, reviews their results, and closes tasks. The next session picks up from the same files, whichever supported provider runs it.
 
 <img src="docs/dashboard-overview.png" alt="Dashboard: open questions, open tasks, context window with sub-agents, and token usage" width="100%">
 
@@ -43,7 +43,7 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 <br>
 
 - **Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup . --dry-run` to preview, `smk setup .` to apply, and `smk dashboard` to open the dashboard.
-- **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. Your `plugins/`, `briefs/`, and `session-master-config.json` stay untouched. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
+- **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. **Upgrades replace the enabled `plugins/task_progress.py` at its standard path, including local edits.** Save customizations before installing. The installer warns before and after replacement and keeps no backup after success. Other plugins, `briefs/` and `session-master-config.json` are preserved. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
 - **Configuration.** Copy only the settings you want to override from the [JSON5 template](session-master-config.json) into `<project>/session-master-kit/session-master-config.json`. Some examples differ from the built-in defaults.
 - **Search.** `smk setup --mcp` registers `search_docs` and `search_code`. Hosts without MCP can use the dashboard's [HTTP search](DASHBOARD-API.md#code-and-docs-indexes).
 - **Read-only tour.** `python3 -I examples/tour.py` prints a sample task trace without touching project files.
@@ -155,7 +155,11 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - **Review a task** by opening its current details, then expand **History** for the sequence of changes.
 - **Check the ledger** in the **Ledger** panel. Review revision counts, snapshot activity, and lock timings, or open the active JSONL file in a new tab.
 - **Inspect the shared cache** in the **SQLite** panel. Open `shared_objects_cache.sqlite` to see the size and tables of the temporary database the dashboard shares with question writers.
-- **Compare search results** in the **SQLite** panel. [Label example queries](DASHBOARD-API.md#docs-benchmark) to see how often keyword, semantic and hybrid search find the expected guidance in the first three results.
+- **Suggest similar document consolidations** in the **SQLite** panel is on by default. The task loop compares cached local document embeddings daily and sends up to five unseen groups of similar documents to the master’s inbox. Review each match and remove only verified duplicates, preserving unique guidance. The scan never edits documents.
+- For a false positive, the master can run `master.py doc-exclude docs/a.md docs/b.md`. Future scans keep these paths out of the same group. Both documents can still match other guides. Use `master.py doc-exclude --undo docs/a.md docs/b.md` to restore the comparison.
+- Open **SQLite → Consolidation history** to see completed consolidations, newest first. Each entry identifies the master, task, time, document kept, sources of duplicate material and result.
+- **Compare search results** in the **SQLite** panel. [Label example queries](DASHBOARD-API.md#docs-benchmark) to see how often keyword, semantic and hybrid search find the expected guidance in the first three results. Agents can also flag a useful result through optional Docs feedback, and the panel compares the top three hybrid and keyword results for those live reports.
+- **See native agents** in **Context** and **Processes**. Native agents on Codex, Claude and Antigravity are matched to their registered jobs, so each agent is counted once.
 - **Ask and answer** via numbered threads. The master asks with `q-add`, you record questions with `q-ask`, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
 - **Edit and automate** tasks, priorities, answers, model tiers, and quota settings in the UI, or read the same data via `dashboard.py --json` and the [REST API](DASHBOARD-API.md).
 
@@ -176,6 +180,10 @@ Measured on one multi-module project comparing sub-agents before and after the t
 ## Supported agents
 
 Different providers share one master lock, ledger, and inbox. The kit detects the active host automatically, and `SESSION_MASTER_PROVIDER` overrides it.
+
+On first install, an unconfigured project enables Claude Code, Codex and Ollama. Delegating work can send briefs and project content to another provider. Review [Providers](INSTRUCTIONS.md#providers-and-quotas) before delegating. If you use another host, enable it there or choose **Settings → Master provider only** to keep delegation with the current host. The kit warns when a provider has 5% of its quota left and skips it at 2%. Upgrades preserve your choices.
+
+**Providers → Settings** also sets how agents start. Codex starts fresh native agents by default, and Claude and the other providers use Auto. A native mode the host does not support falls back to a separate process.
 
 | Agent | Hook template in `session-master-kit/templates/` | Target settings file |
 |---|---|---|
@@ -227,6 +235,8 @@ Full list in the [command reference](INSTRUCTIONS.md#command-reference).
 ## Extend it
 
 Place a Python file in `session-master-kit/plugins/` to add commands, observe events, or block actions. Validate with `master.py plugins --check`. Ready-to-copy examples live in [`examples/plugins/`](examples/plugins/) (`task_progress`, `master_notes`, `provider_quota_plugin`, `fast_handover`, `deploy_gate`, `cloud_guard`, `disk_space_guard`, `activity_log`, `host_telemetry`, `keep_awake`, `rag_index`). With `master_notes`, the verified master appends fixes and improvement notes to the append-only `docs/master-improvement-ledger.jsonl`. Guide in [PLUGINS.md](PLUGINS.md).
+
+For periodic work, register `api.on("loop_tick", callback, interval_seconds=300)` with [plugin API 11](PLUGINS.md#55-periodic-plugin-work). Each callback needs an interval. **Open tasks → Task Loop** shows who supplied each row (`user`, `system` or `plugin: <name>`) and lets you change callback intervals or disable individual callbacks.
 
 ## Data, privacy, and limits
 

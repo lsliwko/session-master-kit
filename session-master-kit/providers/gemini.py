@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -68,7 +69,7 @@ class GeminiProvider(Provider):
 	CHART_LABEL = "Gemini"
 	DEFAULT_RULE = {
 		"complexity": "very_high",
-		"instructions": "Large-context codebase/doc research, visual/image work, web lookups, and synthesis.",
+		"instructions": "Most suitable for session master, huge context reads, GCP stacks",
 	}
 	QUOTA_SOURCE = "antigravity-log"
 	QUOTA_CACHE = ("agy-usage-cache.json", "agy", 120)	# written by _probe_gemini_agy_usage
@@ -653,6 +654,90 @@ class GeminiProvider(Provider):
 			return [os.path.expanduser(env)]
 		root = os.path.join(os.path.expanduser("~"), ".gemini", "tmp")
 		return [root] if os.path.isdir(root) else []
+
+	def native_agent_jobs(self, project_dir, now=None):
+		"""Join recent Antigravity launch results to child logs in the same brain and project."""
+		roots = [os.path.realpath(d) for d in self._brain_dirs() if os.path.isdir(d)]
+		if not roots:
+			return None
+		now = time.time() if now is None else now
+		project = os.path.realpath(project_dir)
+		files = []
+		for root in roots:
+			for folder in self._native_entries(root, directories=True):
+				cid = os.path.basename(folder)
+				if not re.fullmatch(r"[\w-]{1,128}", cid):
+					continue
+				path = os.path.join(folder, ".system_generated", "logs", "transcript.jsonl")
+				try:
+					info = os.lstat(path)
+					if stat.S_ISREG(info.st_mode) and info.st_mtime >= now - 86400 and os.path.realpath(path) == path:
+						files.append((info.st_mtime, path, root, cid))
+				except OSError:
+					continue
+		states, parents = {}, {}
+		for modified, path, root, cid in sorted(files, reverse=True)[:64]:
+			try:
+				with open(path, "rb") as stream:
+					first = json.loads(stream.readline(65536))
+					cwd = first["cwd"]
+					if not os.path.isabs(cwd) or os.path.realpath(cwd) != project or first.get("conversationId", cid) != cid:
+						continue
+					start = max(0, stream.seek(0, 2) - 131072)
+					stream.seek(start)
+					lines = stream.read(131072).split(b"\n")
+				if start:
+					lines.pop(0)  # possibly partial record
+				children, stamp = self._native_agy_records(lines, cid, cwd)
+				active = (isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)", stamp)
+				          and self._native_activity(stamp, modified, now))
+				states[root, cid] = "RUNNING" if active else "UNKNOWN"
+				for child in children:
+					if child != cid:
+						parents.setdefault((root, child), set()).add(cid)
+			except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+				continue
+		return [dict(provider=self.NAME, agent_id=key[1], parent=next(iter(ids)), state=states[key])
+		        for key, ids in parents.items() if key in states and len(ids) == 1]
+
+	def _native_agy_records(self, lines, cid, cwd):
+		"""Only consecutive results of unambiguous launch calls can identify children."""
+		children = set()
+		pending = 0
+		stamp = None
+		for line in lines:
+			if not line.strip():
+				continue
+			stamp = None
+			try:
+				row = json.loads(line)
+				if row.get("conversationId", cid) != cid or row.get("cwd", cwd) != cwd:
+					pending = 0
+					continue
+				if row.get("type") == "GENERIC" and pending:
+					pending -= 1
+					result = row.get("content")
+					if isinstance(result, str):
+						prefix = "Created the following subagent:"
+						if result.startswith(prefix):
+							result = result[len(prefix):]
+						result = json.loads(result)
+					child = result.get("conversationId")
+					if isinstance(child, str) and re.fullmatch(r"[0-9a-f-]{8,128}", child):
+						children.add(child)
+					continue
+				pending = 0
+				if row.get("type") != "PLANNER_RESPONSE":
+					continue
+				calls = row.get("tool_calls")
+				if not isinstance(calls, list) or not calls or not all(isinstance(c.get("name"), str) and c["name"].strip() for c in calls):
+					continue
+				if all(c["name"] == "invoke_subagent" for c in calls):
+					pending = len(calls)
+				stamp = row.get("created_at") or row.get("timestamp")
+			except (ValueError, TypeError, AttributeError, RecursionError):
+				pending = 0
+		return children, stamp
 
 	def _subagent_ids(self, path):
 		"""Find subagent conversationIds launched via invoke_subagent in an Antigravity transcript."""

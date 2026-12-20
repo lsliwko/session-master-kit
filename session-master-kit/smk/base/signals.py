@@ -6,9 +6,23 @@ emit() and show() do nothing and lines() returns an empty list."""
 _HOST = {}
 
 
-def register(event=None, show=None, lines=None, commands=None, hook=None, complete=None, totals=None):
-	"""Set callbacks for plugin events, display, built-in commands, hooks, agent cleanup and usage totals."""
-	_HOST.update(event=event, show=show, lines=lines, commands=commands, hook=hook, complete=complete, totals=totals)
+def register(event=None, show=None, lines=None, commands=None, hook=None, complete=None, totals=None,
+             nudge_rows=None, task_progress_api=None):
+	"""Set callbacks for plugin events, display, commands, hooks, cleanup, usage totals and task loop services."""
+	_HOST.update(event=event, show=show, lines=lines, commands=commands, hook=hook, complete=complete, totals=totals,
+	             nudge_rows=nudge_rows, task_progress_api=task_progress_api)
+
+
+def nudge_rows(config, settings):
+	"""Return resolved reminders, or no overrides when running without a host."""
+	func = _HOST.get("nudge_rows")
+	return func(config, settings) if func else []
+
+
+def task_progress_api():
+	"""Return the registered task loop API when available."""
+	func = _HOST.get("task_progress_api")
+	return func() if func else None
 
 
 def emit(event, **fields):

@@ -15,7 +15,9 @@ VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOLS = {
     "search_docs": ("docs", "Use `q` for ranked excerpts, `section` for a heading in a project-relative file, "
                     "`toc` for a file's headings, `tool` for tools, `usage` for examples by path, "
-                    "`decision` for decisions or `local` for a configured adapter."),
+                    "`decision` for decisions or `local` for a configured adapter. "
+                    "To compare the top three hybrid and keyword results, use q with limit 6. "
+                    "Optionally run the printed command with the number of a useful result (1-based)."),
     "search_code": ("code", "Use `q` for ranked symbol search, `def` to locate definitions, `outline` to list a class or file, "
                     "`callers` to find calls to a name, `callees` to find calls from a symbol, `uses` to find type references, "
                     "`hier` to inspect inheritance and interfaces, `show` for source at a definition (with `pick` and `lines`), "

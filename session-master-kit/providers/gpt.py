@@ -67,7 +67,7 @@ class GptProvider(Provider):
 	CHART_LABEL = "OpenAI / GPT"
 	DEFAULT_RULE = {
 		"complexity": "high",
-		"instructions": "Focused backend coding, algorithm & unit test implementation, build fixes, and code review.",
+		"instructions": "Most suitable for terminal tasks, GitHub PRs, focused coding, graphics creation, session master with native fresh agents",
 	}
 	MODEL_LIST_NOTES = {"empty": "no models listed by Codex", "unavailable": "Codex model probe unavailable"}
 	REVIEW_MODELS = ("codex-auto-review",)
@@ -327,8 +327,11 @@ class GptProvider(Provider):
 			def _read_stdout():
 				"""Reader thread: push the app-server's output lines into a queue; None marks the end."""
 				try:
-					for line in proc.stdout:
-						lines.put(line)
+					with proc.stdout as stdout:
+						for line in stdout:
+							lines.put(line)
+				except (OSError, ValueError):
+					pass
 				finally:
 					lines.put(None)
 			threading.Thread(target=_read_stdout, daemon=True).start()
@@ -622,6 +625,107 @@ class GptProvider(Provider):
 			return os.path.expanduser(env)
 		d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
 		return d if os.path.isdir(d) else None
+
+	def native_agent_jobs(self, project_dir, now=None):
+		"""Inspect recent rollout headers and child turn boundaries, including history forks."""
+		root = self._sessions_dir()
+		if not root or not os.path.isdir(root):
+			return None
+		root = os.path.realpath(root)
+		now = time.time() if now is None else now
+		folders = {root}
+		for clock in (time.localtime, time.gmtime):
+			for day in (now, now - 86400):
+				folder = os.path.join(root, time.strftime("%Y/%m/%d", clock(day)))
+				if os.path.realpath(folder) == os.path.normpath(folder):
+					folders.add(folder)
+		files = sorted((item for folder in folders for item in self._native_entries(folder)
+		                if item[0] >= now - 86400), reverse=True)
+		jobs = []
+		budget = [16 * 1024 * 1024]  # shared fallback for very large tool outputs after the start
+		for modified, path in files[:256]:  # Header budget includes other projects and main sessions.
+			if len(jobs) == 64:
+				break
+			try:
+				with open(path, "rb") as stream:
+					header = json.loads(stream.readline(65536))
+					meta = header["payload"]
+					spawn = meta["source"]["subagent"]["thread_spawn"]
+					aid, parent, name = meta["id"], spawn["parent_thread_id"], spawn["agent_path"]
+					if (header.get("type") != "session_meta" or not os.path.isabs(meta["cwd"])
+					        or os.path.realpath(meta["cwd"]) != os.path.realpath(project_dir)
+					        or not all(re.fullmatch(r"[\w-]{1,128}", s) for s in (aid, parent)) or aid == parent
+					        or not re.fullmatch(r"/root/[\w./-]{1,160}", name)):
+						continue
+					created = self._native_id_time(aid) or self.P._iso_to_epoch(meta.get("timestamp") or header.get("timestamp"))
+					state, finished = self._native_turn_state(stream, created, modified, now, budget)
+					jobs.append(dict(provider=self.NAME, agent_id=aid, parent=parent, agent_path=name, state=state,
+					                 finished_at=finished))
+			except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+				continue
+		return jobs
+
+	def _native_id_time(self, identity):
+		"""UUIDv7 session and turn IDs embed the original millisecond timestamp."""
+		if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", identity):
+			return int(identity[:13].replace("-", ""), 16) / 1000
+
+	def _native_turn_state(self, stream, created, modified, now, budget):
+		"""Replay rewrites envelope timestamps. Only a turn created since the fork can prove execution."""
+		head = stream.tell()
+		end = stream.seek(0, 2)
+		if end <= head or not created:
+			return "UNKNOWN", None
+		start = max(head, end - 262144)
+		stream.seek(start)
+		data = stream.read(end - start)
+		try:
+			if start > head and b"\n" not in data.rstrip(b"\r\n"):
+				size = min(start - head, budget[0], 1024 * 1024)
+				start -= size
+				budget[0] -= size
+				stream.seek(start)
+				data = stream.read(size) + data
+			last = json.loads(data.rstrip(b"\r\n").rsplit(b"\n", 1)[-1])
+			fresh = self._native_activity(last.get("timestamp"), modified, now)
+			pending = outcome = finished = None
+			while True:
+				lines = data.split(b"\n")
+				for line in reversed(lines[int(start > head):]):
+					if not any(key in line[:256] for key in (b'"task_started"', b'"turn_context"', b'"task_complete"', b'"turn_aborted"')):
+						continue
+					row = json.loads(line)
+					payload = row["payload"]
+					kind = payload.get("type") if row.get("type") == "event_msg" else row.get("type")
+					if kind not in ("task_started", "turn_context", "task_complete", "turn_aborted"):
+						continue
+					turn = payload.get("turn_id")
+					if not isinstance(turn, str) or not turn or (pending and turn != pending):
+						return "UNKNOWN", None
+					if not pending:
+						outcome = {"task_complete": "DONE", "turn_aborted": "CANCELLED"}.get(kind)
+						if outcome == "DONE":
+							finished = min(modified, self.P._iso_to_epoch(row.get("timestamp")) or modified)
+					pending = turn
+					# Older contexts can lack a timestamp. Require the same turn's start in that case.
+					issued = self._native_id_time(turn)
+					began = payload.get("started_at")
+					if issued is None and began is None:
+						continue
+					if issued is not None and not created <= issued <= now + 5:
+						return "UNKNOWN", None
+					if began is not None and (type(began) not in (int, float) or not int(created) <= began <= now + 5):
+						return "UNKNOWN", None
+					return outcome or ("RUNNING" if fresh else "UNKNOWN"), finished
+				if not fresh or start == head or not budget[0]:
+					return "UNKNOWN", None
+				size = min(start - head, budget[0], 1024 * 1024)
+				budget[0] -= size
+				start -= size
+				stream.seek(start)
+				data = stream.read(size) + lines[0][:65536]
+		except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+			return "UNKNOWN", None
 
 	def transcript_turn(self, path, thread, project):
 		"""Return the latest observed turn and whether the rollout ends with its completion."""

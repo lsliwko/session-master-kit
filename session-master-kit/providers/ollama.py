@@ -157,7 +157,7 @@ class OllamaProvider(Provider):
 		return "%s://%s:%s%s" % (scheme, h, port, ("/" + path) if path else "")
 
 	def _probe_models(self, timeout=0.5):
-		"""Return (status, models): available, empty, or unavailable for the local Ollama metadata endpoint."""
+		"""Return (status, models), distinguishing a loopback timeout from an unavailable endpoint."""
 		env_override = os.environ.get("SESSION_MASTER_OLLAMA_MODELS")
 		if env_override is not None:
 			out = []
@@ -251,7 +251,9 @@ class OllamaProvider(Provider):
 		Loopback servers get at most 2 s. A server elsewhere on the network (e.g. another machine running Ollama) gets at least 3 s
 		and at most 10 s, because a sleeping or busy host answers slower; the result is cached by probe_models().
 		"""
+		import socket
 		from urllib.parse import urlsplit
+		host = ""
 		try:
 			import urllib.request
 			host = urlsplit(url).hostname or ""
@@ -280,7 +282,9 @@ class OllamaProvider(Provider):
 				if nm not in out:
 					out.append(nm)
 			return ("available" if out else "empty"), out
-		except Exception:
+		except Exception as error:
+			if isinstance(getattr(error, "reason", error), (TimeoutError, socket.timeout)) and self._is_loopback_host(host):
+				return "timeout", []
 			return "unavailable", []
 
 	# ---- helper LLM requests (REQUEST: see Provider.helper_models in base.py) ----

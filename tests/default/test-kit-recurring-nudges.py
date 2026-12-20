@@ -92,6 +92,10 @@ rc, out = run("status")
 ok("recurring" not in out, "no config: status unchanged", out)
 
 config(ENTRY)
+with open(os.path.join(ST, "general-settings.json"), "w") as f:
+	json.dump({"task_loop_nudges": {"task:daily": {"enabled": False}}}, f)
+ok(step(NOW) == "None" and count() == 0, "a disabled dashboard schedule does not create a task")
+os.remove(os.path.join(ST, "general-settings.json"))
 r = step(NOW)
 ok(r.startswith("recurring: added T1") and count() == 1, "first run adds one task", r)
 txt = tasks()

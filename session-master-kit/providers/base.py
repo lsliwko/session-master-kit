@@ -12,6 +12,7 @@ to `PROVIDERS` in providers/__init__.py. See INSTRUCTIONS.md "How to add a provi
 from collections import OrderedDict
 from contextlib import closing
 import datetime
+import itertools
 import json
 import os
 from pathlib import Path
@@ -242,6 +243,30 @@ class Provider(object):
 	def discover(self, project_dir):
 		"""Return the session records of PROJECT_DIR: [{provider, sid, main_path, mtime, files: [(path, kind)]}]."""
 		return []
+
+	def native_agent_jobs(self, project_dir, now=None):
+		"""Recent native children as {provider, agent_id, parent, state, optional agent_path and finished_at epoch}, or None
+		when unsupported or unavailable. UNKNOWN means identity alone is verified. Never return transcript contents."""
+		return None
+
+	def _native_entries(self, folder, directories=False):
+		"""Bound directory work even in a large archive. Skip links and non-regular files."""
+		try:
+			with os.scandir(folder) as entries:
+				for entry in itertools.islice(entries, 512):
+					try:
+						if directories and entry.is_dir(follow_symlinks=False):
+							yield entry.path
+						elif not directories and entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+							yield entry.stat(follow_symlinks=False).st_mtime, entry.path
+					except OSError:
+						continue
+		except OSError:
+			return
+
+	def _native_activity(self, stamp, modified, now):
+		"""Both the event and the file must have been active in the last five minutes."""
+		return all(t and -5 <= now - t <= 300 for t in (self.P._iso_to_epoch(stamp), modified))
 
 	def transcript_dir(self, project_dir):
 		"""Return the folder where the host keeps the transcripts of PROJECT_DIR, or None."""

@@ -48,6 +48,60 @@ class CommandWorkflow(unittest.TestCase):
 		self.assertEqual(question["open"], question_open)
 		return question
 
+	def test_doc_exclude(self):
+		"""Exclude only one unordered pair in this project, without recording a consolidation."""
+		a, b, c = "docs/a.md", "docs/b.md", "docs/sub/c.md"
+		path = Path(F.STATE, "doc-exclusions.json")
+		with patch.dict(F.ENV, {"SESSION_MASTER_DASHBOARD_WRITE": "1"}):
+			self.assertNotEqual(F.cli("doc-exclude", a, b)[0], 0)
+		for other in (a, "docs/../b.md", "/docs/b.md"):
+			self.assertNotEqual(F.cli("doc-exclude", a, other)[0], 0)
+		self.assertFalse(path.exists())
+		self.cli("doc-exclude", b, a)
+		self.cli("doc-exclude", a, b)
+		self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"pairs": [[a, b]]})
+		other_state = str(Path(F.TMP, "other-state"))
+		with patch.dict(F.ENV, {"SESSION_MASTER_DIR": other_state, "CLAUDE_MASTER_DIR": other_state}):
+			self.assertNotEqual(F.cli("doc-exclude", a, c)[0], 0)
+			self.cli("claim", "another")
+			self.cli("doc-exclude", a, c)
+			other_path = Path(other_state, path.name)
+			self.assertEqual(json.loads(other_path.read_text(encoding="utf-8")), {"pairs": [[a, c]]})
+		self.cli("doc-exclude", b, c)
+		self.cli("doc-exclude", "--undo", b, a)
+		self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"pairs": [[b, c]]})
+		self.assertEqual(self.get("sqlite/consolidations")["entries"], [])
+
+	def test_doc_consolidation(self):
+		"""Only an explicit successful master completion records the documents in the ledger."""
+		self.cli("t-add", "--title", "Guides", "Consolidate overlapping guidance")
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		before = ledger.read_bytes()
+		kept = ("--kept", "docs/guide.md")
+		source = ("--consolidated", "docs/sub/notes.md")
+		for args in [kept, source, kept + kept + source, kept + source + source,
+		             kept + ("--consolidated", "docs/guide.md"), kept + ("--consolidated", "docs/../outside.md"),
+		             kept + ("--consolidated", "/docs/file.md"), kept + source + ("--outcome", "failed")]:
+			code, output = F.cli("t-done", 1, "Merged", *args)
+			self.assertNotEqual(code, 0, (args, output))
+			self.assertEqual(ledger.read_bytes(), before)
+		with patch.dict(F.ENV, {"SESSION_MASTER_DASHBOARD_WRITE": "1"}):
+			self.assertNotEqual(F.cli("t-done", 1, "Merged", *kept, *source)[0], 0)
+			self.assertEqual(ledger.read_bytes(), before)
+		self.assertEqual(self.get("sqlite/consolidations")["entries"], [])
+		self.cli("t-done", 1, "Merged", *kept, *source, "--consolidated", "docs/extra.md")
+		self.cli("t-reopen", 1)
+		self.cli("t-done", 1, "--", *kept, *source)
+		first, second = [e for e in lf.facts(ledger) if e["event"] == "done"]
+		self.assertEqual(first["doc_consolidation"], {"master": "workflow", "kept": kept[1],
+		                                             "sources": [source[1], "docs/extra.md"]})
+		self.assertEqual((first["id"], first["text"]), (1, "Merged"))
+		self.assertTrue(first["ts"])
+		self.assertNotIn("doc_consolidation", second)
+		self.assertEqual(second["text"], " ".join(kept + source))
+		self.assertEqual(self.get("sqlite/consolidations")["entries"], [
+			dict(first["doc_consolidation"], task=1, ts=first["ts"], project_id=first["project_id"], result="Merged")])
+
 	def test_decision_through_release_and_reopen(self):
 		"""Reopening restores a dependency, closing releases it, and task lists follow the final state."""
 		self.assertIn("T1", self.cli("t-add", "--title", "Export", "Build an export"))

@@ -76,6 +76,9 @@ def path_template(text, start):
 	parts, depth, i = [], 0, start
 	while i < len(text):
 		ch = text[i]
+		# A trailing projectParam(panel, true) adds a query string or nothing.
+		if depth == 0 and ch == "t" and re.match(r"this\.projectParam\('[^']+',\s*true\)\s*[,)]", text[i:]):
+			break
 		if ch == "'" and depth == 0:
 			end = text.index("'", i + 1)
 			parts.append(text[i + 1:end])
@@ -185,7 +188,7 @@ for what, text, needles in (
 	("tier dialog: labeled effort and model controls, disabled Auto and offline warnings", PAGE,
 	 ["'tier-effort-' + tier", '<option value="" :selected="!modal.efforts[tier]">Auto</option>', 'This CLI has no effort setting',
 	  'Model absent from the local model list', ':disabled="!tierEffortLevels(tier).length"', 'resetTiers()']),
-	("a hidden tab does not refresh; it refreshes when it becomes visible", APP, ["document.hidden) this.pending = true; else this.refresh()", "visibilitychange", "this.pending = false; this.refresh()"]),
+	("a hidden tab does not refresh; it refreshes when it becomes visible", APP, ["document.hidden) this.pending = true; else this.poll()", "visibilitychange", "this.pending = false; this.poll()"]),
 	("unsaved-change check, unload warning, dialog restore", APP, ["Discard unsaved changes?", "beforeunload", "restoreDialog", "saveDialog"]),
 	("panel options: reset, sub-agent/completed limits, efficiency toggles", PAGE, ["resetPanel(modal.pid)", "subagentsLimit", "recentLimit", "showRecent", "showDetails", "showColdCache"]),
 ):
@@ -343,7 +346,11 @@ ok("panel-waiting" in APP and ".panel-waiting .panel-body::before { content: 'Lo
 bars = re.findall(r"<div ([^>]*(?:=>[^>]*)*)class=\"progress ", PAGE)
 ok(len(bars) == PAGE.count('class="progress ') and all('role="progressbar"' in b and "aria-label=" in b and ":aria-valuenow=" in b for b in bars),
    "T274: every progress bar has a role, a name and a value (%d)" % len(bars))
-ok('@click.prevent.stop="openAgent(a)"' in PAGE and '@click.prevent.stop="openDb(db.name)"' in PAGE, "T274: agent and database rows open by keyboard (a link in the row)")
+context = PAGE.split('data-panel="context"', 1)[1].split('data-panel="', 1)[0]
+ok(any(''':href="a.native_id ? null : '#'"''' in link and '@click.prevent.stop="!a.native_id && openAgent(a)"' in link
+       for link in re.findall(r"<a\b[^>]*>", context)), "T274: only agents with output have a keyboard link to it")
+ok('<a href="#" @click.prevent.stop="openTask(t.id)"' in context, "T274: linked tasks open by keyboard on sub-agent rows")
+ok('<a href="#" @click.prevent.stop="openDb(db.name)"' in PAGE, "T274: database rows open by keyboard")
 ok("'shown.bs.modal', function () { focusField(dlg); }" in APP and "nameDialog(el)" in APP and "opener.focus(" in APP,
    "T274: the cursor starts in the first field of a dialog, fields and dialogs have names, the focus goes back on closing")
 ok("grid-row: auto" in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,

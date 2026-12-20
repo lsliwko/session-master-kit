@@ -25,6 +25,8 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
 	"inbox": """  python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes""",
 	"ack": """  python3 -I session-master-kit/master.py ack N        # master: mark inbox posts up to N as read""",
+	"doc-exclude": """  python3 -I session-master-kit/master.py doc-exclude [--undo] docs/a.md docs/b.md
+                                                 # Master only. Skip this pair in future consolidation suggestions. Use --undo to restore it.""",
 	"proc-add": """  python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)""",
 	"agent-add": """  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME]... [--run-id ID [--worker-pid PID --worker-start START] [--provider P] [--model M] [--effort LEVEL]] [--est DURATION] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none)""",
@@ -213,7 +215,8 @@ def plugin_api_cheatsheet():
 
 Registration methods on `api`:
   api.command(name, func, help="", args="", min_args=0)     # CLI subcommand: func(args_list) -> int|None
-  api.on(event, func)                                       # lifecycle callback: func(payload_ro)
+  api.on(event, func)                                       # lifecycle events except loop_tick
+  api.on("loop_tick", func, interval_seconds=300)            # required positive whole seconds, first eligible tick then when due
   api.emit(event, payload=None, **fields)                   # fire custom event plugin.<name>.<event>
   api.hook_check(func)                                      # PreToolUse: func(tool, tool_input, data) -> ("deny"|"allow", reason) | None
   api.on_prompt(func)                                       # UserPromptSubmit: func(prompt, data) -> str | None

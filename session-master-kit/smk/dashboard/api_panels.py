@@ -413,16 +413,20 @@ def _sqlite_in_memory(db):
 def _panel_sqlite(snap, _args):
 	"""SQLite summary; per-database tables, indexes and recent queries are served by GET /sqlite/databases/{name}."""
 	from smk.dashboard import embedding_queue
+	from smk.search import doc_feedback
 	sq = dict(snap.get("sqlite") or {})
+	sq["docs_usefulness"] = doc_feedback.summary(shared.M.STATE, snap.get("_project_id"))
 	settings = snap.get("general_settings") or {}
 	sq.update(question_search.switches(settings))
+	sq["suggest_doc_consolidations"] = settings.get("suggest_doc_consolidations", True) is True
 	sq["question_search"] = question_search.status(settings)
 	sq["docs_scan"] = embedding_queue.docs_progress() if sq["semantic_docs"] else None
 	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
 	bench = sq["docs_benchmark"]
 	if bench and bench.get("model") and (not sq["semantic_docs"] or
+	                                   ("enabled_providers" in settings and "ollama" not in (settings["enabled_providers"] or [])) or
 	                                   (settings and bench["model"] != sq["question_search"]["model"])):
-		sq["docs_benchmark"] = dict(bench, model=None, semantic=None, hybrid=None,
+		sq["docs_benchmark"] = dict(bench, model=None, semantic=None, hybrid=None, vs_bm25=None,
 		                            note="Waiting for local embeddings." if sq["semantic_docs"] else "Docs use keywords only.")
 	sq["dbs"] = [{k: v for k, v in db.items() if k not in ("tables", "indexes", "recent_queries")} for db in sq.get("dbs") or []]
 	for db in sq["dbs"]:

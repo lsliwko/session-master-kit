@@ -1,4 +1,4 @@
-# Names of the provider registry that differ from the 11.9.0 tree. One name per line, then ' # reason'; a name in the first block is absent now, in the second it is new, in the third it has another signature.
+# Names of the provider registry that differ from the 11.9.0 tree. Each line holds one name followed by ' # reason'. The first block lists names that are absent now, the second names that are new and the third names with another signature.
 [absent]
 _CONFIG_WARNED # project registry moved to the package smk.project
 _Json5Parser # project registry moved to the package smk.project
@@ -19,5 +19,7 @@ _project_config # project registry in smk.project
 _project_folders # project registry in smk.project
 _project_record # project registry in smk.project
 [signature]
+probe_ollama_models # report_timeout=True distinguishes a local timeout during embedding setup
 project_registry # new parameter home=None
+saved_settings # path selects the dashboard settings file when merging project defaults
 state_dir # installers can ignore the caller's state directory with use_environment=False

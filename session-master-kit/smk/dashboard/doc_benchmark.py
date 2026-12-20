@@ -139,20 +139,20 @@ class Worker:
 			if self.signature == signature and same_model:
 				return
 			rows = [doc_search.search(c, case["query"], 3) for case in cases]
-		hits = sum(_hit(case, found) for case, found in zip(cases, rows))
+		keyword_hits = [_hit(case, found) for case, found in zip(cases, rows)]
 		self.signature = signature
-		self.result = dict(measured_at=_now(), total=len(cases), keyword=_score(hits, len(cases)),
-		                   model=self.key[2] if self.key else None, semantic=None, hybrid=None,
+		self.result = dict(measured_at=_now(), total=len(cases), keyword=_score(sum(keyword_hits), len(cases)),
+		                   model=self.key[2] if self.key else None, semantic=None, hybrid=None, vs_bm25=None,
 		                   note="Waiting for local embeddings." if self.key else "Local embeddings disabled.")
 		if self.key:
-			self.pending = self._semantic(uri, root, rows)
+			self.pending = self._semantic(uri, root, rows, keyword_hits)
 
-	def _semantic(self, uri, root, rows):
+	def _semantic(self, uri, root, rows, keyword_hits):
 		"""Only publish model scores if every case ran against the same corpus."""
 		from smk.search import doc_hybrid
 		cases, corpus = self.signature
 		opts = dict(project=shared.M.PROJECT, config=shared.M.CONFIG, state=shared.M.STATE)
-		semantic = hybrid = 0
+		semantic = hybrid = wins = losses = 0
 		with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as c:
 			if _corpus(c, root) != corpus:
 				self.due = 0
@@ -162,16 +162,20 @@ class Worker:
 				self.result = dict(self.result, note="Local embeddings unavailable.")
 				return
 			self.tag = prepared[1]
-			for case, found in zip(cases, rows):
+			for case, found, keyword_hit in zip(cases, rows, keyword_hits):
 				yield True
 				related, mixed = doc_hybrid.rank(c, case["query"], 3, found, prepared=prepared, **opts)
-				if related is None:
+				if related is None or mixed is None:
 					self.result = dict(self.result, note="Local embeddings unavailable.")
 					return
 				semantic += _hit(case, related)
-				hybrid += _hit(case, mixed)
+				hybrid_hit = _hit(case, mixed)
+				hybrid += hybrid_hit
+				wins += hybrid_hit and not keyword_hit
+				losses += keyword_hit and not hybrid_hit
 			if _corpus(c, root) != corpus:
 				self.due = 0
 				return
 		self.result = dict(self.result, measured_at=_now(), note="", semantic=_score(semantic, len(cases)),
-		                   hybrid=_score(hybrid, len(cases)))
+		                   hybrid=_score(hybrid, len(cases)),
+		                   vs_bm25=dict(wins=wins, losses=losses, ties=len(cases) - wins - losses))

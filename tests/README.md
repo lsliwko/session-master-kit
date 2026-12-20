@@ -1,6 +1,6 @@
 # Running the test packs
 
-Use `./tests.sh --smoke` or `tests.bat --smoke` for the fast CI checks. The default launcher runs smoke and default. Add `--integration` to include the manual checks. Both launchers accept `--pack NAME` for one pack and `--jobs N` for the Python test workers. For example, run `./tests.sh --integration --jobs 8` on an eight-thread machine.
+Use `./tests.sh --smoke` or `tests.bat --smoke` for the fast CI checks. Without options the launcher runs the smoke and default packs. Add `--integration` to include the manual checks. Both launchers accept `--pack NAME` for one pack and `--jobs N` for the Python test workers. For example, run `./tests.sh --integration --jobs 8` on an eight-thread machine.
 
 The default budget follows available CPUs and process affinity, capped at 12 on Unix and 8 on Windows. Use a lower number on a busy machine. With one worker the packs run in sequence. With multiple workers smoke can run alongside the file tests. When both larger packs run, default gets a third of the slots (at least one) and integration gets the remainder. The shell checks and smoke have their own lightweight supervisors. Integration waits for both other packs before starting the checks in `SOLO`. The parent writes pack history once, in selection order, when the checkout already owns its state directory.
 

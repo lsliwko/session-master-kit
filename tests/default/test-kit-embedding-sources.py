@@ -3,6 +3,7 @@ from pathlib import Path
 import runpy
 import sys
 import unittest
+from unittest.mock import patch
 
 fixture = runpy.run_path(str(Path(__file__).with_name("test-kit-question-embeddings.py")))
 
@@ -24,6 +25,18 @@ class EmbeddingSources(unittest.TestCase):
 		from smk.dashboard import embedding_sources, question_search
 		self.sources = embedding_sources
 		self.key = question_search.configured()
+
+	def test_batch_deadline(self):
+		"""A slow 16-passage batch has a separate deadline from interactive searches."""
+		from smk.search import doc_hybrid
+		texts = [f"passage {i}" for i in range(16)]
+		with patch.object(self.sources.time, "monotonic", return_value=100):
+			self.sources.warm_batch(self.key, texts)
+			self.assertEqual(self.api.transport.call_args.args[1], 115)
+			self.assertEqual(self.api.sent, texts)
+			self.api.search()
+			self.assertEqual(self.api.transport.call_args.args[1], 102)
+		self.assertEqual(doc_hybrid._BUDGET, 2)
 
 	def test_answers(self):
 		"""One targeted job covers the whole conversation, including its archived answer."""

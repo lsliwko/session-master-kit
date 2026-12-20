@@ -1,5 +1,7 @@
 # GROUND RULES
 
+These rules apply to every agent for the whole job, together with the brief.
+
 - Write only in your working folder, the WORK DIR and the status file named in the brief.
   Delete only what you made. Stop only processes you started.
 - Git is read-only. Never run release, publish or upload scripts. Never change settings, hooks, logins

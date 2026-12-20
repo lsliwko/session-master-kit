@@ -137,6 +137,13 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			raise KitError("agent-add: ambiguous job or status file")
 		procs = [e for e in old if not _same_agent(e, name, status, agent_id, hook=by == "agent-hook")]
 		prior_run = prev[0] if len(prev) == 1 else {}
+		# A nested Agent call can quote its parent's status path. It cannot replace the registered dispatch.
+		if by == "agent-hook" and prior_run and not fresh and (
+			(prior_run.get("pid") and prior_run["pid"] != me)
+			or (start and not processes.same_start(prior_run.get("lstart"), start))
+			or (provider and prior_run.get("provider") and prior_run["provider"] != provider)
+			or (agent_id and prior_run.get("agent_id") and prior_run["agent_id"] != agent_id)):
+			return prior_run
 		if (prior_run.get("status") and (run_id or prior_run.get("external") or prior_run.get("agent_run"))
 		    and not fresh and not prior_run.get("done")):
 			if status_files._norm_status(status) != status_files._norm_status(prior_run["status"]):
@@ -183,7 +190,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				if pid and not (role == "worker" and prior_run.get("worker_exit")):
 					if processes.identity_state(pid, prior_run.get(role + "_lstart")) != "dead":
 						raise KitError(f"agent-add: cannot confirm previous {role} stopped")
-		aid = agent_id or next((p.get("agent_id") for p in prev if p.get("agent_id") and not fresh), None)
+		aid = agent_id or (prior_run.get("agent_id") if not fresh and not restarting else None)
 		if aid:
 			entry["agent_id"] = aid
 		if reservation and prev and not restarting and prior_run.get("run_id") != reservation:

@@ -89,6 +89,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 |---|---|
 | `GET /meta` | page bootstrap: `project`, `project_key`, `kit_version`, `server_id`, `page_version`, `restart_error`, `repository_url`, `refresh_seconds`, `providers` `[{id, label}]` (provider registry order), `panels` `[{id, title}]`, `usage_ranges` `[{id, label}]`, `task_categories`, `task_priorities`, `task_outcomes`, `quota_windows`, `complexity_levels`, `has_task_progress` |
 | `GET /view-settings` | saved project view preferences (`theme`, `layout`), or `{}` if none |
+| `GET /task-loop/nudges` | Effective project reminders as `{rows: [{id, kind, source, text, enabled, seconds, timing, title?}]}`. The kind is `reminder`, `task` or `special`. A fixed trigger or window has `seconds: null`. |
 | `GET /panels?ids=a,b&known=a=<v>,b=<v>` | aggregate read: `{generated_at, server_id, page_version, restart_error, panels: {spec: {version, data}}}`; a panel whose `known` version is current comes back as `{version, unchanged: true}` without data. Default `ids`: every panel but `usage`. A request for live panels only (`context`, `tasks`, `questions`, `processes`, `locks`) answers without the session statistics: the context token figures are the last recorded ones. A full read within 2 s reuses the live part. The page asks for the live panels first, then for the rest plus `context` |
 | `GET /panels/{spec}` | one panel's data |
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
@@ -105,6 +106,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 | `GET /compactions?session=master\|agent:NAME&limit=N` | compaction history of the master (default) or of a running sub-agent, loaded when the Dashboard's compaction count is clicked: `{session, provider, summary, entries, truncated}`. `entries` are newest first, at most `limit` (1 to 1000, default 100); each has `timestamp`, `pre_tokens`, `post_tokens`, `reduction_tokens`, `reduction_pct`, `trigger` (`automatic`, `manual` or `null`), `duration_ms` and `approximate` (sizes read from the nearest Codex token counts); unknown values are `null`. `summary` has `count`, `measured` (entries with both sizes), `avg_pre_tokens`, `avg_post_tokens`, `total_reduction_tokens` and `approximate`. `400` for a bad `session` or `limit`, `404` when the provider keeps no history for the session. No transcript text is returned |
 | `GET /agents/{name}/output` | recent agent messages and status text, known tool names and result lengths. Tool arguments and result bodies are omitted. Messages and status files can contain private text. |
 | `GET /agents/{name}/messages?run_id=...` | forwarding mode, availability and message history for one run. Omitting `run_id` selects the current registration |
+| `GET /sqlite/consolidations` | `{entries}` lists document consolidations recorded by the master on successful task completion, newest first, including archived tasks. Each entry has `task` (number), `ts`, `master`, `kept` (retained path), `sources` (array of paths), `result` and `project_id`. Use `?project=KEY` to filter. Suggestions and ordinary completions are excluded. A ledger read failure returns `503`. |
 | `GET /sqlite/databases/{name}` | one database with tables, indexes and recent queries; `status` is `ok`, `warn` or `error` and `status_reasons` holds one sentence per reason (also in the `sqlite` panel rows) |
 | `GET /kit/update` | installed and latest kit version, queued upgrade task |
 
@@ -163,10 +165,16 @@ Question rows and details include `display_question` when the panel text differs
 
 Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `models`, `activities`, `tasks`, `questions`, `notes`,
 `processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
-content hashes, so a client that sends its known versions gets only the panels that changed. Reads within 2 seconds share one
-data collection; every write drops it.
+content hashes, so a client that sends its known versions gets only the panels that changed.
+
+For independent refreshes, request live panels such as `GET /panels?ids=tasks,questions,context,ledger` and
+`GET /panels?ids=sqlite` separately from the usage charts. These reads can finish while statistics are still loading.
+Group both charts for the same project in one request, for example `GET /panels?ids=usage:24h:all,usage:7d:all`.
+Concurrent statistics requests share a calculation until a write invalidates it. Completed snapshots can be reused for two seconds.
 
 The `sqlite` panel tracks `shared_objects_cache.sqlite` across project filters. This temporary database holds one verified ledger snapshot shared by the dashboard and question writers. Its `facts` table starts empty and the dashboard removes the file on shutdown. `GET /sqlite/databases/shared_objects_cache.sqlite` returns metadata and counts without the cached contents.
+
+The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`). Send `{"suggest_doc_consolidations":false}` to `PATCH /settings` to turn off daily suggestions without changing search settings. The task loop compares cached local embeddings and sends up to five unseen groups of similar documents per day to the master's inbox for review. Only verified duplicates should be removed. Preserve unique guidance. The scan never edits documents.
 
 The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
 
@@ -174,15 +182,25 @@ The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`
 
 When `question_search.needs_setup` is true, **Ask Master for installation** sends a request to the master inbox to set up local Ollama and an embedding model. The dashboard leaves installation and configuration to the master. The button stays hidden when both switches are off, while verification is pending or the search is temporarily busy.
 
-With Ollama and `semantic_questions` enabled, `GET /questions/search` can find paraphrases even without shared words. The item format stays the same. If `general_settings.ollama_embed_model` is absent, the kit uses `all-minilm`. Send `{"ollama_embed_model":""}` to `PATCH /settings` to disable embeddings. Questions and hybrid docs search fall back to keyword search if the model is blank, unavailable or tagged as remote, or the address is outside loopback.
+With Ollama and `semantic_questions` enabled, `GET /questions/search` can find paraphrases even without shared words. The item format stays the same. If `general_settings.ollama_embed_model` is absent, the kit uses `qwen3-embedding:4b-q8_0`. Send `{"ollama_embed_model":""}` to `PATCH /settings` to disable embeddings. Questions and hybrid docs search fall back to keyword search if the model is blank, unavailable or tagged as remote, or the address is outside loopback.
 
 When local embeddings find related conversations, the search ranks all keyword matches using BM25 (`k1 = 1.2`, `b = 0.75`). Each conversation in the selected project scope counts as one document, including archived conversations and those with no matching words. BM25 ties retain the original keyword order. The semantic list contains up to five distinct conversations ranked by cosine similarity, with higher question numbers first on ties.
 
 Equal-weight reciprocal rank fusion adds `1 / (60 + rank)` for each list containing the question, with ranks starting at 1. Higher totals come first. Ties favor BM25 order. Every keyword match keeps its snippet and each question appears once. Exact question IDs such as `Q2` bypass embeddings. Disabled, unavailable, failed or empty semantic searches return the original keyword results in their original order.
 
-When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Clearing the model stops further batches.
+When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Each background batch has a 15-second budget. Interactive searches keep their two-second budget. Clearing the model stops further batches.
 
 During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
+
+### Optional live Docs reports
+
+When a result helps, use the command printed after the search. In `python3 -I session-master-kit/doc-search.py useful TOKEN N`, replace `N` with the section number counting from 1 in the displayed order. Submit at most one report per search. The command uses the original ranks and makes no model request. Skip it if nothing helped or you are unsure.
+
+The SQLite panel's `docs_usefulness` field counts successful hybrid searches offering feedback (`eligible`), accepted `reports` and `coverage_pct` (reports divided by eligible searches). The field is `null` until an eligible search runs. CLI, MCP and dashboard Docs queries qualify when the requested limit is at least three and both rankings are available. Keyword-only searches, fallback results and benchmark queries are excluded.
+
+For each report, the first occurrence of the selected file among each ranking's first three sections determines the outcome. Hybrid alone earns a `wins` count, BM25 alone a `losses` count and both or neither a `ties` count. Unanswered searches remain unmeasured. Agents can only rate displayed documents. With three results, a hybrid miss cannot be reported. Request more results (for example `-k 6`) to include lower-ranked sections. These voluntary reports describe the reported sample and do not estimate overall accuracy.
+
+The state file `docs-usefulness.json` stores cumulative counts by project, a signing key and a fixed 256-bit duplicate guard. It stores no query, path, rank pairs, tokens or event log. Reports may arrive in any order for the latest 256 eligible searches per project. Duplicate and expired reports fail explicitly.
 
 ### Docs benchmark
 
@@ -196,7 +214,7 @@ To compare retrieval methods, build the [docs index](#code-and-docs-indexes) and
 
 The background worker scores the same queries with BM25, local semantic search and hybrid search. A query counts once if any of the first three results matches an expected path and contains the associated phrase in the heading or displayed 1,500-character excerpt. The phrase match ignores case. Multiple expected answers are alternatives. The worker checks for changes every 15 minutes and runs model comparisons after the embedding queue drains. It uses the existing index and never records live search text.
 
-The `sqlite` panel reads the cached `docs_benchmark` aggregate. The object contains `total`, `measured_at` (UTC), `model`, `note`, and a `{hits, pct}` pair per method under `keyword`, `semantic` and `hybrid`. An incomplete model run leaves both model scores `null`. A measured zero remains visible. A missing or invalid index or malformed fixture returns only a diagnostic `note`. The whole field is `null` without a fixture or when filtering by another project.
+The `sqlite` panel reads the cached `docs_benchmark` aggregate. The object contains `total`, `measured_at` (UTC), `model`, `note`, and a `{hits, pct}` pair per method under `keyword`, `semantic` and `hybrid`. `vs_bm25` counts `wins` (only hybrid hits), `losses` (only BM25 hits) and `ties` (both hit or both miss) across the same `total` labeled queries. An incomplete model run leaves both model scores and `vs_bm25` `null`. A measured zero remains visible. A missing or invalid index or malformed fixture returns only a diagnostic `note`. The whole field is `null` without a fixture or when filtering by another project.
 
 The live `ledger` panel returns `{files}` with one row per ledger. The serving ledger covers all project labels.
 Each row includes an opaque `id` and a display `name`. Open `GET /ledgers/{id}/file` to read the active JSONL file as plain text.
@@ -230,10 +248,32 @@ Active workers with available controls also carry `action` (`pause` or `continue
 The Processes panel also includes `worker_capacity` for allowed devices. Each entry has `device` (config key), `label`, `used`, `max_workers`, `paused` and `until` (Unix seconds or null).
 Reservations include paused and frozen workers. They are shared across projects in the same state directory, so project filtering affects agent rows only.
 
-Context panel: `{master, context}`; each row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `soft`, `cap`), `tokens_total` /
+The running agent count and Context panel include active native children that the kit discovers on Codex, Claude Code and
+Antigravity. Discovery is unavailable for other providers. Processes also lists recent completed,
+cancelled and uncertain children when **Running only** is off. Native rows include `provider`, `native_id`, `native_path`
+(empty when unavailable) and `state`. An exact provider and agent ID joins a registration. For the current owner
+and parent thread, a unique explicit agent path or matching brief name within the project can also join a registration.
+Visible registrations take precedence over archived attempts. An ID found only in the archive stays hidden. Verified worker
+and final registry states take precedence. Native discovery supplies no PID, output link, transcript text or worker controls.
+It leaves the registry, scheduling and worker capacity unchanged. The Finished list keeps the 50 most recent completions
+across registered and native jobs. It uses registry end or exit times and native completion timestamps when available.
+
+`Provider.native_agent_jobs(project_dir, now=None)` returns recent child identities and states, or `None` for unsupported
+or unavailable sources. Codex checks child rollout headers and turn creation times to exclude replayed parent history.
+Claude checks sidechain identity and the latest assistant stop reason. A pending tool call indicates an unfinished Claude turn.
+Antigravity matches launch results to child logs with a unique parent in the same workspace and brain directory.
+It checks the newest 64 transcripts with a 64 KiB header and 128 KiB tail each. It reports `RUNNING` or `UNKNOWN`.
+All three require the exact project working directory and recent event and file activity (five minutes) for `RUNNING`.
+Uncertain observations are `UNKNOWN` and excluded from live counts. Discovery samples files modified within 24 hours.
+Claude checks up to 64 files in its project folder. Codex checks up to 256 headers of at most 64 KiB each in today's
+and yesterday's folders and the session root. It reads tails for up to 64 matching project children, with a 256 KiB tail
+per file and up to 16 MiB of additional reads shared across files. Older sessions or large gaps can leave a job unobserved.
+
+The Context panel returns `{master, context}`. Native rows omit gauges and compaction history.
+Each other row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `soft`, `cap`), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
 when the task is no longer open).
-`context` and each row of `context.subagents` carry `compaction_count` for that session (`0` for a readable transcript with no compactions,
+`context` and each row with a gauge carry `compaction_count` for that session (`0` for a readable transcript with no compactions,
 `null` when the count is unavailable) and `last_compaction` (`null` or `{timestamp, pre_tokens, post_tokens}` with `null` for unknown fields).
 The timestamp is ISO 8601 and the sizes are token counts. Claude and Codex transcripts supply the count when readable. Kit `post`
 compaction hook records supply a fallback for the matching session. A row with a history also has `compaction_key` (`master` or
@@ -304,7 +344,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional string `reason` for master questions only; other keys give `400` | `200` |
 | `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
-| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `model_tiers`, `ollama_embed_model`, `semantic_docs`, `semantic_questions`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
+| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `agent_launch_modes`, `model_tiers`, `ollama_embed_model`, `semantic_docs`, `semantic_questions`, `suggest_doc_consolidations`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `master_soft` (`null` removes it; at most `master_context`), `agent_context`, `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
 | `POST /providers/{id}/context-limits` | `models` `{model: {hard, soft} \| {recommended: true}}` | `200 {message, models, windows}`: makes the limits active for each model (applied limits win over the provider-wide ones and need no enabled tuning); `422` for invalid limits (not positive whole numbers, soft above hard, hard above the model window) or `recommended` without a recommendation, nothing is written then. `models` are the new `model_limits` rows; `windows` `[{path, model, old, new}]` lists the Claude native compaction windows that were moved (only when the settings file already holds one for the model) |
 | `POST /providers/{id}/context-limits-seen` | none | `200 {models}`: records the current recommendations of the provider's models as shown (`<state>/context-limits-seen.json`: provider, hard, soft, time); no limit changes. Sent when the Limits dialog opens |
@@ -332,6 +372,18 @@ Task rows include `linked_questions` with each question's numeric `id` and `stat
 Relative picture paths and message links use the question's registered project folder. Pictures must remain inside that folder or the user's Desktop after a project change. Open question rows and details expose `attachment_count` so a client can refresh explicit attachments without a change to the conversation revision.
 
 The open-path route reloads the question and checks the reference against its saved messages on every click. The path must resolve to an existing file or folder inside the question's project or the dashboard user's home. Scripts, executables, shortcuts and application bundles reveal their containing folder.
+
+Each Task Loop row has a server-assigned `source`. It is `user` for custom reminders and project-defined schedules, `system` for built-in presets and core services, or `plugin: <name>` for plugin reminders and callbacks. For example, `plugin: task_progress` identifies the task progress plugin. A registered `loop_tick` callback appears as a `special` row with an editable interval in seconds. Use the returned `id` when updating it.
+
+`PATCH /task-loop/nudges` accepts the complete `{rows}` list and returns the saved rows. Omit `source` or return it unchanged. Omit a regular reminder or dated task to remove it. Add a reminder with a unique ID matching `custom_[a-zA-Z0-9_-]{1,73}`, text of 1–3500 characters, a boolean `enabled` and a positive integer `seconds`. Schedules with IDs starting with `task:` require at least 3600 seconds. Keep fixed triggers unchanged. Special rows cannot be removed or rewritten. The `doc_consolidation` switch writes `suggest_doc_consolidations` in the shared settings. Invalid rows return 422 without saving changes.
+
+`PATCH /settings` accepts a partial map such as `{"agent_launch_modes":{"gpt":"native_inherited"}}`.
+The Providers panel returns the project's effective map in `settings.agent_launch_modes`. Until the project saves a
+choice, `gpt` uses `native_fresh` and `claude` and all other providers use `auto`, which lets the host choose. A saved
+value replaces the default for that provider only. Use `process` for a separate process.
+Claude also supports `native_fresh`. Only Codex supports `native_inherited`.
+Native requests for a different provider or an unsupported mode fall back to a separate process.
+Unknown providers or modes return `422` without saving changes.
 
 `PATCH /settings` accepts a tier value such as `{"model_tiers":{"claude":{"mid":"sonnet, high"}}}`. Use a bare model ID or
 append `, auto` to clear the effort. An unknown effort returns `422` with the allowed levels and leaves the saved settings intact.

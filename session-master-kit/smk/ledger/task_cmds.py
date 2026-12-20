@@ -13,7 +13,7 @@ from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import format
 from smk.ledger import timing, token_sums
-from smk.ledger import item_facts, replay, revisions, views
+from smk.ledger import item_facts, replay, views
 from smk.ledger import archive
 from smk.ledger import append
 from smk.ledger import chat
@@ -124,35 +124,6 @@ def list_task_waits():
 			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)} | retry when {task_waits.manual(notes[n])['retry_when']}")
 
 
-def _blocker_note_labels(notes):
-	"""Date only the revision that wrote the displayed note. Estimates can carry it forward."""
-	wanted = {f"T{tid}/progress": tid for tid, note in notes.items() if task_waits.manual(note)["reason"] != "No reason recorded"}
-	if not wanted:
-		return {}
-	previous, labels = {}, {}
-	today = timefmt.format_local(fmt="%Y-%m-%d")
-	for revision in revisions.history(places.ledger_path()):
-		for key in wanted.keys() & revision["put"].keys():
-			tid = wanted[key]
-			note = revision["put"][key].get("note") or ""
-			if note == previous.get(tid):
-				continue
-			previous[tid] = note
-			labels.pop(tid, None)
-			if revision["op"] in ("progress-state", "snooze") or " ".join(note.split()) != notes[tid]:
-				continue
-			stamp = revision["ts"].strip()
-			when = timefmt.parse_local(stamp)
-			if when is None:
-				stamp = revision.get("date")
-				when = timefmt.parse_local(stamp, "%Y-%m-%d")
-			if when is not None:
-				date = timefmt.format_local(when, "%Y-%m-%d")
-				label = timefmt.format_local(when, "%H:%M") if date == today and ":" in stamp[11:16] else date
-				labels[tid] = f" (note from {label})"
-	return labels
-
-
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
@@ -190,7 +161,7 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 	tok = lambda e: (" | tokens: " + timing.tokens_note(summ[entries.t_num(e)], timing.span_text(spans.get(entries.t_num(e))))) if entries.t_num(e) in summ else ""
 	notes = {}
 	prog = item_facts.progress_states(blocked_notes=notes)
-	labels = _blocker_note_labels({n: notes[n] for n in map(entries.t_num, opn) if n in notes})
+	labels = history._blocker_note_labels({n: notes[n] for n in map(entries.t_num, opn) if n in notes})
 	why, groups = {}, {}
 	for e in sorted(opn, key=lambda x: (replay.is_held(x), entries.t_num(x))):
 		wait = dependencies.get(entries.t_num(e), {})
@@ -538,7 +509,7 @@ def _current_session_model_provider():
 	return model, prov
 
 
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, _release=None, _resumes=()):
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, kept=None, consolidated=(), _release=None, _resumes=()):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
 	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
 	numbers = [n] if isinstance(n, int) else list(dict.fromkeys(n))
@@ -551,6 +522,17 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	cur_model, cur_prov = _current_session_model_provider()
 	evs_to_add = []
 	ev = {"kind": "t", "event": "done", "date": d, "text": text}
+	if kept is not None or consolidated:
+		if len(numbers) != 1 or outcome not in (None, "done") or superseded_by or duplicate_of:
+			raise KitError("Document consolidation requires one successfully completed task", code=2)
+		if not kept or not consolidated:
+			raise KitError("Supply --kept and at least one --consolidated path", code=2)
+		paths = [kept, *consolidated]
+		if any(not re.fullmatch(r"docs/(?:[\w-][\w. -]*/)*[\w-][\w. -]*\.md", path) for path in paths):
+			raise KitError("Use project-relative Markdown paths under docs/ with forward slashes", code=2)
+		if len({path.casefold() for path in paths}) != len(paths):
+			raise KitError("Document consolidation paths must be distinct", code=2)
+		ev["doc_consolidation"] = {"kept": kept, "sources": list(consolidated)}
 	try:
 		mq_path = os.path.join(host.up("KIT_DIR"), "model_quality.py")
 		if os.path.isfile(mq_path):

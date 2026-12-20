@@ -112,8 +112,8 @@ class PageSource(unittest.TestCase):
 		"""The live phase keeps the short bound; the statistics phase may take up to 90 s."""
 		self.assertIn("const STATS_TIMEOUT_MS = 90000;", APP)
 		refresh = APP[APP.index("async refresh()"):APP.index("async load(ids")]
-		self.assertIn("known, seq, READ_TIMEOUT_MS)", refresh)
-		self.assertIn("known, seq, STATS_TIMEOUT_MS);", refresh)
+		self.assertIn("'live', READ_TIMEOUT_MS)", refresh)
+		self.assertIn("'stats', STATS_TIMEOUT_MS)", refresh)
 		self.assertIn("undefined, false, timeoutMs)", APP)
 
 	def test_task_count_waits_for_a_valid_response(self):
@@ -128,18 +128,19 @@ class PageSource(unittest.TestCase):
 		self.assertLess(batch.index("!Array.isArray(p.data.open) || !Array.isArray(p.data.recent_done)"),
 		                batch.index("this.panels[s + query] = p"))
 		self.assertNotIn("throw new ApiFailure(200, 'incomplete', 'The dashboard returned incomplete task data.')", batch)	# malformed tasks fail alone; the healthy panels of the batch are kept
-		self.assertIn("if (tasks) this.taskError = this.error", batch)
+		self.assertIn("if (tasks) this.taskError = result.error", batch)
 		self.assertIn("if (tasks && seq === this.seq) this.tasksRefreshing = false", batch)
 
 	def test_header_time_is_staged_per_refresh(self):
 		"""The time is published only after every phase of the same refresh succeeded; a restore of an older value is gone."""
-		refresh = APP[APP.index("async refresh()"):APP.index("async load(ids")]
-		self.assertIn("this.stage = { seq: seq, at: '' };", refresh)
-		self.assertIn("if (ok) { this.error = ''; if (this.stage.seq === seq && this.stage.at) this.generatedAt = this.stage.at; }", refresh)
+		refresh = APP[APP.index("async refresh()"):APP.index("async loadBatch(")]
+		self.assertIn("results.clear();", refresh)
+		self.assertIn("if (states.every(s => s.ok))", refresh)
+		self.assertIn("this.generatedAt = states.map(s => s.at).sort()[0];", refresh)
 		self.assertNotIn("const shown", refresh)
 		batch = APP[APP.index("async loadBatch("):APP.index("serverChanged(server)")]
 		self.assertIn("if (seq !== this.seq) return false;", batch)	# an older sequence never stages or publishes
-		self.assertIn("if (!failed.length && this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;", batch)
+		self.assertIn("if (!failed.length) result.at = res.generated_at;", batch)
 		self.assertNotIn("this.generatedAt = res.generated_at;", batch.replace("if (!this.generatedAt && !failed.length) this.generatedAt = res.generated_at;", ""))
 
 	def test_failed_panel_keeps_last_data_and_retries(self):
@@ -154,10 +155,10 @@ class PageSource(unittest.TestCase):
 		self.assertIn("' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '')", batch)	# "last data" only when there is some
 		self.assertIn("if (!failed.length && !res.generated_at) throw new ApiFailure(200, 'incomplete'", batch)	# a missing time is reported and retried
 		self.assertIn('x-show="online && !generatedAt && !error">Loading data.', PAGE)	# a failed first load is not shown as loading forever
-		self.assertIn("if (failed.includes('tasks')) this.taskError = this.error;", batch)
-		self.assertLess(batch.index("this.error = 'panel '"), batch.index("return true;"))
-		refresh = APP[APP.index("async refresh()"):APP.index("async load(ids")]
-		self.assertIn("if (ok) { this.error = '';", refresh)	# cleared only when every batch succeeded
+		self.assertIn("if (failed.includes('tasks')) this.taskError = result.error;", batch)
+		self.assertLess(batch.index("result.error = 'panel '"), batch.index("return true;"))
+		refresh = APP[APP.index("async refresh()"):APP.index("async loadBatch(")]
+		self.assertLess(refresh.index("if (states.every(s => s.ok))"), refresh.index("this.error = '';"))
 		self.assertIn("this.schedule();", refresh)	# the failed panel is asked again at the next refresh
 
 	def test_server_answers_one_broken_panel_with_an_error_entry(self):

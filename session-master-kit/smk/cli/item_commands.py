@@ -447,7 +447,7 @@ def cmd_t_status(name, args):
 
 
 def cmd_t_done(name, args):
-	"""t-done N "RESULT" [--note TEXT] [--date D] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]: close a task."""
+	"""Close a task, optionally recording the documents consolidated by the master."""
 	if len(args) < 2:
 		return table.NO_MATCH
 	literal = None
@@ -459,6 +459,12 @@ def cmd_t_done(name, args):
 	date = options._opt(args, "--date")
 	outcome, sup, dup = options._opt(args, "--outcome"), options._opt(args, "--superseded-by"), options._opt(args, "--duplicate-of")	# 10.2.0
 	note_opt = options._opt(args, "--note")
+	kept = options._opt(args, "--kept")
+	if "--kept" in args:
+		sys.exit("t-done accepts only one --kept path")
+	sources = []
+	while "--consolidated" in args:
+		sources.append(options._opt(args, "--consolidated"))
 	rest = args[1:]
 	if rest and rest[0].startswith("-"):
 		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
@@ -470,7 +476,8 @@ def cmd_t_done(name, args):
 		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
 	numbers = list(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")))
 	_submod("ledger").t_done(numbers[0] if len(numbers) == 1 else numbers, result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
-	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None, auto_size=auto_size)
+	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None,
+	       auto_size=auto_size, kept=kept, consolidated=sources)
 
 
 def cmd_t_tokens(name, args):

@@ -64,7 +64,7 @@ class ClaudeProvider(Provider):
 	CHART_LABEL = "Claude Code"
 	DEFAULT_RULE = {
 		"complexity": "very_high",
-		"instructions": "Deep refactoring, architecture changes, complex debugging, and careful code edits.",
+		"instructions": "Most suitable for complex architecture and multi-file refactors",
 	}
 	HELPER_PRIORITY = 2
 	SKILL_PATH = ".claude/skills/handover-session-master/SKILL.md"
@@ -163,6 +163,47 @@ class ClaudeProvider(Provider):
 		"""Look up the named main transcript directly in the project's Claude transcript folder."""
 		path = os.path.join(self.transcript_dir(project_dir), session_id + ".jsonl")
 		return (path, "claude") if os.path.isfile(path) and not self.is_agent_transcript(path) else None
+
+	def native_agent_jobs(self, project_dir, now=None):
+		"""Read only project sidechains. A pending tool call gives evidence of an unfinished turn."""
+		root = self.transcript_dir(os.fspath(project_dir))
+		if not os.path.isdir(root):
+			return None
+		now = time.time() if now is None else now
+		files = []
+		for folder in self._native_entries(root, directories=True):
+			sub = os.path.join(folder, "subagents")
+			if not os.path.islink(sub):
+				files.extend((mt, path, os.path.basename(folder)) for mt, path in self._native_entries(sub) if mt >= now - 86400)
+			if len(files) >= 512:
+				break
+		jobs = []
+		for modified, path, parent in sorted(files, reverse=True)[:64]:
+			aid = self.transcript_agent_id(path)
+			if not all(re.fullmatch(r"[\w-]{1,128}", s) for s in (aid, parent)):
+				continue
+			try:
+				with open(path, "rb") as stream:
+					first = json.loads(stream.readline(65536))
+					if (first.get("isSidechain") is not True or first.get("agentId") != aid
+					        or first.get("sessionId") != parent or not os.path.isabs(first["cwd"])
+					        or os.path.realpath(first["cwd"]) != os.path.realpath(project_dir)):
+						continue
+					stream.seek(max(0, stream.seek(0, 2) - 65536))
+					last = json.loads(stream.read(65536).rstrip(b"\r\n").rsplit(b"\n", 1)[-1])
+				state = "UNKNOWN"
+				if (last.get("type") == "assistant" and last.get("agentId") == aid and last.get("sessionId") == parent
+				        and last.get("isSidechain") is True and last.get("cwd") == first["cwd"]):
+					stop = last["message"].get("stop_reason")
+					if stop in ("end_turn", "stop_sequence"):
+						state = "DONE"
+					elif stop == "tool_use" and self._native_activity(last.get("timestamp"), modified, now):
+						state = "RUNNING"
+				finished = min(modified, self.P._iso_to_epoch(last.get("timestamp")) or modified) if state == "DONE" else None
+				jobs.append(dict(provider=self.NAME, agent_id=aid, parent=parent, state=state, finished_at=finished))
+			except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+				continue
+		return jobs
 
 	def discover(self, project_dir):
 		"""Return the Claude Code session records of PROJECT_DIR: {provider, sid, main_path, mtime, files: [(path, kind)]}."""

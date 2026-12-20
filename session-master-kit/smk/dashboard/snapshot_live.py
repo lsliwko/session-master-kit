@@ -54,6 +54,82 @@ def ledger_file(path):
 	return dict(id=key, name=name)
 
 
+def _native_jobs():
+	"""One observation per provider and child. Conflicting copies cannot prove liveness."""
+	projects = shared.M.PROJECTS
+	now = time.time()
+	jobs = {}
+	for key in projects.rows if projects else ("home",):
+		root = projects.folder(key) if projects else shared.M.PROJECT
+		for provider in shared.P.iter_providers():
+			try:
+				rows = provider.native_agent_jobs(root, now=now)
+			except Exception:
+				continue  # Optional provider data cannot prevent a live refresh.
+			for row in rows or ():
+				if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k] for k in ("agent_id", "parent", "state")):
+					continue
+				identity = key, provider.NAME, row["agent_id"]
+				job = dict(project_id=key, provider=provider.NAME, native_id=row["agent_id"],
+				           native_path=row.get("agent_path", ""), parent=row["parent"], state=row["state"])
+				known = jobs.setdefault(identity, job)
+				if any(known[k] != job[k] for k in ("native_path", "parent", "state")):
+					known["state"] = "UNKNOWN"
+				elif known["state"] == "DONE":
+					known["finished_at"] = max(known.get("finished_at") or 0, row.get("finished_at") or 0)
+	return jobs.values()
+
+
+def _match_native_jobs(registry, lock, jobs):
+	"""Prefer provider IDs. Paths and exact brief slugs are local to one owner and parent thread."""
+	ids, paths, briefs = {}, {}, {}
+	for index, entry in enumerate(registry):
+		if entry.get("kind") != "agent":
+			continue
+		project = entry.get("project_id", "home")
+		provider = shared.P.canonical_provider(entry.get("provider") or lock.get("provider"))
+		if entry.get("agent_id"):
+			registered = ids.setdefault((project, provider, entry["agent_id"]), [])
+			if not entry.get("archived"):
+				registered.append(index)
+			continue
+		if (entry.get("archived") or entry.get("worker_pid") or entry.get("launcher_pid") or entry.get("agent_run")
+		        or not lock.get("name") or entry.get("owner") != lock["name"] or project != lock.get("project_id", "home")):
+			continue
+		marker = re.search(r"(?:^|\s)agent_path=(/root/[\w./-]+)(?:\s|$)", entry.get("what") or "")
+		if marker:
+			paths.setdefault((provider, marker[1]), []).append(index)
+		elif "registered by master.py brief" in (entry.get("what") or ""):
+			slug = re.sub(r"^t\d+-|-\d{8}$", "", entry["agent"], flags=re.I)
+			briefs.setdefault((provider, "/root/" + slug), []).append(index)
+	matches, extra = {}, []
+	parent = lock.get("thread_id") or lock.get("session_id")
+	counts = {}
+	for job in jobs:
+		key = job["project_id"], job["provider"], job["parent"], job["native_path"]
+		counts[key] = counts.get(key, 0) + 1
+	for job in jobs:
+		project, provider, path = job["project_id"], job["provider"], job["native_path"]
+		candidates = ids.get((project, provider, job["native_id"]))
+		if candidates == []:  # Only archived registrations own this ID.
+			continue
+		if candidates is None and path and job["parent"] == parent and project == lock.get("project_id", "home"):
+			if counts[project, provider, parent, path] == 1:
+				candidates = paths.get((provider, path)) or briefs.get((provider, path))
+				if candidates and len(candidates) != 1:
+					candidates = None
+		fields = dict(project_id=project, provider=provider, native_id=job["native_id"], native_path=path)
+		if job["state"] == "DONE":
+			fields["_finished_at"] = job.get("finished_at") or 0
+		if candidates:
+			if len(candidates) == 1:
+				matches[candidates[0]] = dict(fields, state=job["state"])
+			continue
+		extra.append(dict(fields, kind="agent", name=path or job["native_id"],
+		                  state=job["state"], source="native", devices=[], what="", status="", owner=""))
+	return matches, extra
+
+
 def _collect_live():
 	"""Master lock, processes, tasks, questions and file locks as snapshot keys, plus the raw "_lock", "_agents" (name -> registry
 	entry), "_inbox" (posts, cursor), "_stats_rows" and "_stats_sig" (its file signature) the other parts are built from."""
@@ -67,29 +143,36 @@ def _collect_live():
 	procs = []
 	active_agents = {}
 	registry = shared.M.read_procs()
-	for e in registry:
+	matches, native_rows = _match_native_jobs(registry, lock, _native_jobs())
+	merge_finished = any("_finished_at" in row for row in native_rows) or any("_finished_at" in row for row in matches.values())
+	for index, e in enumerate(registry):
 		if e.get("archived"):
 			continue
 		agent = e.get("kind") == "agent"
 		facts = state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state) if agent else {}
+		native = matches.get(index, {})
+		if (native and facts["state"] in ("REGISTERED", "UNKNOWN") and native["state"] != "UNKNOWN"
+		        and not (e.get("worker_pid") or e.get("launcher_pid") or e.get("agent_run"))):
+			facts = dict(state=native["state"], active=native["state"] in state.LIVE, source="native")
 		st = facts["state"] if agent else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
 		active = facts.get("active")
-		devices = devices_for_agent(e, device_cache) if active else []
+		devices = devices_for_agent(e, device_cache) if active and facts.get("source") != "native" else []
 		children = by_run.get((e.get("agent"), e.get("run_id")), [])
 		if active:
 			devices = sorted(set(devices).union(w["device"] for w in children if w["state"] not in workers.TERMINAL))
-			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"))
+			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"), native=bool(native))
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
 			**({"project_id": e.get("project_id", "home")} if shared.M.PROJECTS else {}),
 			"kind": e.get("kind", "proc"),
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
+			**native,
 			"state": st,
 			"devices": devices,
 			**({k: facts[k] for k in ("reason", "source", "heartbeat_age", "wait", "drift") if facts.get(k) or facts.get(k) == 0} if agent else {}),
 			**({k: e[k] for k in ("run_id", "tasks") if e.get(k)} if agent else {}),
-			**({"worker_pid": e["worker_pid"]} if active else {}),
+			**({"worker_pid": e["worker_pid"]} if active and e.get("worker_pid") else {}),
 			**({"workers": children} if children else {}),
 			**({"unassigned": True} if active and not e.get("tasks") else {}),
 			"what": e.get("what") or "",
@@ -97,8 +180,21 @@ def _collect_live():
 			"status": e.get("status") or "",
 		})
 
+		if merge_finished and st.startswith("DONE"):
+			exit_time = e.get("worker_exit")
+			procs[-1]["_finished_at"] = (timefmt.parse_local(e.get("ended"))
+			                            or (exit_time if type(exit_time) in (int, float) else timefmt.parse_local(exit_time))
+			                            or native.get("_finished_at") or timefmt.parse_local(e.get("added")) or 0)
+
+	procs.extend(reversed(native_rows))
 	finished = [i for i, p in enumerate(procs) if p["state"].startswith("DONE")]
-	if len(finished) > task_tokens.FINISHED_PROCS_MAX:	# keep running rows and the newest finished ones; the registry is oldest first
+	if merge_finished:
+		# The panel reverses finished rows. Order just those slots before applying the shared limit.
+		times = [p.pop("_finished_at", 0) for p in procs]
+		ordered = [procs[i] for i in sorted(finished, key=times.__getitem__)]
+		for i, row in zip(finished, ordered):
+			procs[i] = row
+	if len(finished) > task_tokens.FINISHED_PROCS_MAX:	# keep running rows and the newest finished ones
 		drop = set(finished[:-task_tokens.FINISHED_PROCS_MAX])
 		procs = [p for i, p in enumerate(procs) if i not in drop]
 

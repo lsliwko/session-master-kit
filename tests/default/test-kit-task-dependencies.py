@@ -172,6 +172,22 @@ class Dependencies(unittest.TestCase):
 			self.assertEqual([line.split()[0] for line in messages], ["T1", "T2"] * 2)
 			self.assertTrue(all("recheck later" in line for line in messages))
 
+	def test_dependency_switches(self):
+		"""Silencing dependency changes leaves the separate ready notice and unowned schedule intact."""
+		with TemporaryDirectory() as folder:
+			path = str(Path(folder) / "seen.json")
+			messages = []
+			activity = dict(titles={1: dict(open=True, title="Test", ledger_status="open"), 2: dict(open=True)},
+			                rows={1: dict(state="in_progress")}, agents=[], busy=set(), unusable={},
+			                waits={2: dict(on=["Q1"], remaining=[], paused=False)})
+			rules = dict(dependency_closed=dict(enabled=False), unowned=dict(seconds=90))
+			for now in (0, 89, 90):
+				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not messages.append(text), rules)
+			self.assertEqual(len(messages), 3)
+			self.assertEqual(messages[1], "T2 ready -> start it")
+			self.assertEqual(messages[0], messages[2])
+			self.assertIn("no agent", messages[0])
+
 	def test_cli_waits(self):
 		"""Exercise the built-in and plugin handlers with a private ledger and a fake owner."""
 		from smk.cli import item_commands

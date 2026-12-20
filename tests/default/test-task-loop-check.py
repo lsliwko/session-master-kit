@@ -677,6 +677,56 @@ class Hardening(unittest.TestCase):
 		self.assertEqual(len(texts), 6, texts)	# 3 lines at the start, again 30 min later
 		self.assertEqual(texts[:3], texts[3:])
 
+	def test_nudge_switches(self):
+		"""Hot dashboard changes govern prompt, stop and inbox without suppressing task processing."""
+		settings = self.root / "general-settings.json"
+		disabled = {key: {"enabled": False} for key in ("ready", "unclosed", "stalled", "unhandled_answer", "watchdog", "completion")}
+		settings.write_text(json.dumps({"task_loop_nudges": disabled}))
+		lines = self.run_in(self.prompt, "hi", {})[0] or []
+		self.assertFalse(any(tp._loop_blocking(line) for line in lines))
+		self.assertFalse(self.run_in(self.stop, {})[0])
+		with patch.object(tp, "_nudge_answers") as answers, patch.object(tp, "_completion_nudges") as completion:
+			self.run_clock(["run"], until=1030)
+			answers.assert_not_called()
+			completion.assert_not_called()
+		self.assertFalse(self.inbox())
+		self.master.owner_state = Mock(return_value="alive")
+		self.assertEqual(json.loads(self.run_in(self.cmds["task-loop-check"], [])[1])["pending"], [6, 1])
+		disabled["ready"] = {"enabled": True}
+		settings.write_text(json.dumps({"task_loop_nudges": disabled}))
+		self.assertIn("start T6, T1", self.run_in(self.stop, {})[0][0])
+
+	def test_nudge_intervals_and_receipts(self):
+		"""Independent repeat periods, edited review text and custom reminders survive restarts."""
+		self.master.CONFIG["task_loop"]["nudges"] = dict(
+			ready=dict(seconds=120), stalled=dict(seconds=3000), unclosed=dict(seconds=180),
+			task_review=dict(enabled=True, seconds=120, text="Review open work"),
+			custom_one=dict(text="Check notes", seconds=60), custom_two=dict(text="Muted", enabled=False))
+		self.run_clock(["run"], until=1090, interval=30)
+		self.run_clock(["run"], start=1090, until=1210, interval=30)
+		texts = [p["text"] for p in self.inbox()]
+		self.assertEqual(sum("start T6, T1" in text for text in texts), 2)
+		self.assertEqual(sum("task T7 is done" in text for text in texts), 2)
+		self.assertEqual(texts.count("Review open work"), 2)
+		self.assertEqual(texts.count("Check notes"), 4)
+		self.assertEqual(len(texts), 10, texts)
+
+	def test_deleted_review_and_live_changes(self):
+		"""Delete the standard review, disable a custom row mid-run and keep other notices."""
+		self.master.CONFIG["task_loop"].update(task_review_nudges=True)
+		path = self.root / "general-settings.json"
+		settings = dict(task_review={"deleted": True}, custom_notes={"text": "Check notes", "seconds": 30})
+		path.write_text(json.dumps(dict(task_loop_nudges=settings)))
+		def disable():
+			"""Simulate a dashboard write during the running task loop."""
+			settings["custom_notes"]["enabled"] = False
+			path.write_text(json.dumps(dict(task_loop_nudges=settings)))
+		self.run_clock(["run"], until=1120, interval=30, events={1030: disable})
+		texts = [p["text"] for p in self.inbox()]
+		self.assertEqual(texts.count("Check notes"), 1)
+		self.assertFalse(any("close released" in text for text in texts))
+		self.assertEqual(len(texts), 4, texts)
+
 	def test_loop10_changed_line_reposted_after_inbox_gap(self):
 		"""LOOP-10: a line that went away and came back is reposted after inbox_gap_seconds."""
 		def set_t7(state):

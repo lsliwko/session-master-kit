@@ -142,6 +142,9 @@ def test_provider_task_defaults():
 		assert "activities_catalog" not in settings
 		assert all("activities" not in pc for pc in settings["providers_catalog"])
 		defaults = settings["default_provider_rules"]
+		assert defaults["gpt"]["instructions"] == "Most suitable for terminal tasks, GitHub PRs, focused coding, graphics creation, session master with native fresh agents"
+		assert defaults["claude"]["instructions"] == "Most suitable for complex architecture and multi-file refactors"
+		assert defaults["gemini"]["instructions"] == "Most suitable for session master, huge context reads, GCP stacks"
 		assert len(defaults) == 12 and set(defaults) == set(D.P.PROVIDERS)
 		for pid, rule in defaults.items():
 			assert "activities" not in rule
@@ -222,6 +225,12 @@ def test_codex_metadata_transport_and_cache():
 		assert gpt._probe_codex_models() == ["visible"]
 		assert gpt._probe_codex_models() == ["visible"]
 		assert popen.call_count == 3
+
+	# An early EOF reaches the caller after the reader closes its pipe.
+	with mock.patch.object(subprocess, "Popen") as popen:
+		popen.return_value.stdout = io.StringIO()
+		assert gpt._request_codex_rate_limits("fixture") is None
+		assert popen.return_value.stdout.closed
 
 
 if __name__ == "__main__":

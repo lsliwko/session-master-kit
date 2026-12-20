@@ -1,4 +1,4 @@
-# Names of the kit module master after the project-record step (the tree before the module split): same format as master-names-11.9.0.txt.
+# Names of the kit module master after the project-record step, which is the tree before the module split. The format matches master-names-11.9.0.txt.
 AFTER_DONE
 AFTER_LOG
 AFTER_Q

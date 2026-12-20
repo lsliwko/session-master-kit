@@ -18,7 +18,7 @@
 
 ## Remaining interfaces
 
-Registration and cleanup belong to launchers and the process registry. A missing launch receipt cannot be reconstructed safely from a name. External adapters must supply a stable run ID and preserve it when linking tasks. Process registration must distinguish ordinary processes from jobs sharing a session. Neither case authorizes an automatic progress change. Existing installations must update their project-owned progress plugin for the new writer and projection rules.
+Registration and cleanup belong to launchers and the process registry. A missing launch receipt cannot be reconstructed safely from a name. External adapters must supply a stable run ID and preserve it when linking tasks. Process registration must distinguish ordinary processes from jobs sharing a session. Neither case authorizes an automatic progress change. Existing installations must update their project-owned progress plugin for the new writer and projection rules. Plugin API 11 requires `interval_seconds` on `loop_tick`. The installer replaces an enabled standard `task_progress.py` with a warning.
 
 ## Baseline inventory and disagreement points
 

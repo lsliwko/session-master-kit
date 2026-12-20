@@ -5,6 +5,8 @@ from pathlib import Path
 from smk.dashboard import question_search, shared
 from smk.search import helper_llm
 
+_BATCH_BUDGET = 15.0
+
 
 def question_texts(ids=None):
 	"""Yield search passages for a set of question IDs or for the whole ledger, including archives."""
@@ -54,5 +56,5 @@ def warm_batch(key, texts, modes=None):
 	if not key or key != target or (modes is not None and modes != (questions, docs)):
 		raise ValueError("Local embedding settings changed")
 	texts = list(dict.fromkeys(texts))
-	if texts and question_search.local_vectors(key, texts, time.monotonic() + question_search._BUDGET) is None:
+	if texts and question_search.local_vectors(key, texts, time.monotonic() + _BATCH_BUDGET) is None:
 		raise ValueError("Local embedding model unavailable")

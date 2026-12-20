@@ -485,6 +485,11 @@ def watchdog_lines(minutes=None, mark=True):
 		unregistered.forward_done_reports()	# finished agents: report to the current master once
 	except Exception:
 		pass
+	rules = {r["id"]: r for r in signals.nudge_rows(home.CONFIG, home.P.saved_settings(home.STATE, home.CONFIG))}
+	if rules and not rules["watchdog"]["enabled"]:
+		return []
+	if rules and minutes is None and not home.TOOLING.get("watchdog_minutes"):
+		minutes = rules["stalled"]["seconds"] / 60.0
 	stalled = agents_stalled(minutes)
 	lines = []
 

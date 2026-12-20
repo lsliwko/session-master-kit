@@ -152,7 +152,7 @@ class Routes(unittest.TestCase):
 		self.assertEqual(msg["id"], result["inbox_post"])
 		self.assertEqual(msg["from"], "dashboard")
 		self.assertTrue(msg["unread"])
-		self.assertIn("Install all-minilm", msg["text"])
+		self.assertIn("Install qwen3-embedding:4b-q8_0", msg["text"])
 		self.assertIn("start local Ollama", msg["text"])
 
 	def test_project_view_settings(self):
@@ -272,6 +272,52 @@ class Routes(unittest.TestCase):
 				self.call("GET", "/panels?ids=sqlite&project=missing", expected=400)
 				self.call("GET", "/sqlite/databases/example?project=missing", expected=400)
 
+	def test_sqlite_docs_benchmark(self):
+		"""The SQLite endpoint drops stale model comparisons while retaining the BM25 baseline."""
+		from smk.dashboard import embedding_queue, metrics_sqlite, settings
+		active = dict(enabled_providers=["ollama"], ollama_embed_model="local")
+		bench = dict(model="local", total=2, keyword=dict(hits=1, pct=50), semantic=dict(hits=0, pct=0),
+		             hybrid=dict(hits=2, pct=100), vs_bm25=dict(wins=1, losses=0, ties=1))
+		with patch.object(embedding_queue, "docs_benchmark", return_value=bench), \
+		     patch.object(metrics_sqlite, "_collect_sqlite_stats", return_value={}), \
+		     patch.object(settings, "_read_general_settings", return_value=active) as read:
+			self.assertEqual(self.call("GET", "/panels/sqlite")["docs_benchmark"], bench)
+			for change in (dict(ollama_embed_model="other"), dict(ollama_embed_model=""),
+			               dict(semantic_docs=False), dict(enabled_providers=[])):
+				read.return_value = dict(active, **change)
+				result = self.call("GET", "/panels/sqlite")["docs_benchmark"]
+				self.assertEqual(result["keyword"], bench["keyword"])
+				for field in ("semantic", "hybrid", "vs_bm25"):
+					self.assertIsNone(result[field])
+
+	def test_sqlite_consolidations(self):
+		"""Only explicit successful completions appear, including archived tasks in the selected project."""
+		from smk.dashboard import api_core, shared
+		path = Path(F.TMP, "consolidations.jsonl")
+		route = "/sqlite/consolidations"
+		info = dict(kept="docs/main.md", sources=["docs/one.md", "docs/two.md"], master="reviewer")
+		done = dict(kind="t", event="done", ts="2026-01-01T10:00:00+00:00", text="Kept all examples.", doc_consolidation=info)
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path)), \
+		     patch.object(shared.M, "PROJECTS", Mock(rows={"home": {}, "other": {}})), \
+		     patch.object(api_core, "_snapshot", side_effect=AssertionError("usage snapshot")), \
+		     patch("smk.dashboard.metrics_sqlite._collect_sqlite_stats", side_effect=AssertionError("database scan")):
+			self.assertEqual(self.call("GET", route), {"entries": []})
+			lf.append(path, dict(kind="t", event="add", id=1), dict(done, id=1),
+			          dict(kind="t", event="add", id=2, project_id="other"),
+			          dict(done, id=2, outcome="done", ts="2026-01-02T10:00:00+00:00"),
+			          dict(done, id=3, outcome="failed"), dict(done, id=4, event="status"),
+			          dict(done, id=5, doc_consolidation={"kept": "docs/main.md"}),
+			          dict(kind="t", id=6, event="done", text="Consolidated docs/main.md"))
+			lf.put(path, {"archive/T1": True}, "archive")
+			home = dict(info, task=1, ts=done["ts"], result=done["text"], project_id="home")
+			other = dict(home, task=2, ts="2026-01-02T10:00:00+00:00", project_id="other")
+			self.assertEqual(self.call("GET", route)["entries"], [other, home])
+			self.assertEqual(self.call("GET", route + "?project=home")["entries"], [home])
+			self.assertEqual(self.call("GET", route + "?project=other")["entries"], [other])
+			self.call("GET", route + "?project=unknown", expected=400)
+			path.write_bytes(b"invalid revision\n")
+			self.call("GET", route, expected=503)
+
 	def test_sqlite_scan_pending(self):
 		"""An unfinished directory walk still exposes root files and is shared across state writes."""
 		from smk.dashboard import metrics_sqlite as sql
@@ -298,6 +344,36 @@ class Routes(unittest.TestCase):
 			self.assertNotIn(str(root), dict(complete).values())
 			thread.assert_called_once()
 
+	def test_agent_launch_modes(self):
+		"""Launch preferences stay local, merge per provider and reload identically in briefs and settings."""
+		from smk.dashboard import settings, shared
+		from smk.providers.models import agent_launch_mode
+		key = "agent_launch_modes"
+		path = Path(F.STATE, "general-settings.json")
+		with F.changed_files({path: None}):
+			initial = settings._read_general_settings()[key]
+			self.assertEqual(initial, {pid: "native_fresh" if pid == "gpt" else "auto" for pid in shared.P.PROVIDERS})
+			self.assertEqual(self.call("GET", "/panels/providers")["settings"][key], initial)
+			self.assertFalse(path.exists())
+			tiers = {"gpt": {"mid": "example-model"}, "claude": {"mid": "sonnet, high"}}
+			path.write_text(json.dumps({"model_tiers": tiers}), encoding="utf-8")
+			with patch.dict(shared.M.CONFIG, general_settings={key: {"gemini": "process"}}):
+				self.call("PATCH", "/settings", {key: {"gpt": "native_inherited"}})
+				result = self.call("PATCH", "/settings", {key: {"claude": "native_fresh"}})
+				self.assertEqual(result[key], dict(initial, gpt="native_inherited", claude="native_fresh", gemini="process"))
+				self.assertEqual(self.call("GET", "/panels/providers")["settings"][key], result[key])
+				saved = shared.P.saved_settings(F.STATE, shared.M.CONFIG)
+				self.assertEqual({pid: agent_launch_mode(pid, saved) for pid in initial}, result[key])
+				other = shared.P.saved_settings(Path(F.TMP, "other-project"), {})
+				self.assertEqual({pid: agent_launch_mode(pid, other) for pid in initial}, initial)
+				before = path.read_bytes()
+				self.assertEqual(json.loads(before)["model_tiers"], tiers)
+				self.assertEqual(json.loads(before)[key], {"gpt": "native_inherited", "claude": "native_fresh"})
+				for bad in (None, [], {"missing": "process"}, {"gpt": "process", "claude": "bad"}, {"claude": None}):
+					self.call("PATCH", "/settings", {key: bad}, 422)
+				self.assertEqual(path.read_bytes(), before)
+				self.assertEqual(self.call("PATCH", "/settings", {key: {"claude": "auto"}})[key]["claude"], "auto")
+
 	def test_ollama_question_embedding_setting(self):
 		"""Selecting or clearing a model preserves provider choices and overrides the project default."""
 		from smk.dashboard import settings as dashboard_settings
@@ -306,8 +382,8 @@ class Routes(unittest.TestCase):
 		self.assertEqual([(pc["id"], pc["embed_model_setting"]) for pc in rows if pc.get("embed_model_setting")], [("ollama", key)])
 		path = Path(F.STATE) / "general-settings.json"
 		settings = self.call("PATCH", "/settings", {"follow_master_only": True})
-		self.assertEqual(settings[key], "all-minilm")
-		self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "all-minilm")
+		self.assertEqual(settings[key], "qwen3-embedding:4b-q8_0")
+		self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "qwen3-embedding:4b-q8_0")
 		self.assertNotIn(key, json.loads(path.read_text(encoding="utf-8")))
 		self.assertNotIn("ollama", settings["enabled_providers"])
 		with patch.dict(self.client.api.D.M.CONFIG, general_settings={key: "from-project"}):
@@ -323,6 +399,144 @@ class Routes(unittest.TestCase):
 			self.assertEqual(self.call("PATCH", "/settings", {key: ""})[key], "")
 			self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "")
 			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "")
+
+	def test_nudge_settings(self):
+		"""Edit reminders in one transaction, keeping project-only triggers and unrelated settings."""
+		from smk.upkeep import nudges
+		path = Path(F.STATE, "general-settings.json")
+		if path.exists():
+			self.addCleanup(path.write_bytes, path.read_bytes())
+		else:
+			self.addCleanup(path.unlink, missing_ok=True)
+		path.write_text('{"semantic_docs":false}', encoding="utf-8")
+		route = "/task-loop/nudges"
+		cfg = self.client.api.D.M.CONFIG
+		schedules = [{"preset": "question-review"}, {"preset": "kit-enhancements", "priority": "high"},
+		             {"id": "daily", "text": "News", "window": "09:00-12:30"}]
+		loop = dict(recurring=schedules, stall_seconds=-1, completion_nudges=False, task_review_seconds="invalid",
+		            nudges={"custom_project": dict(text="Read the report", seconds=7200)})
+		with patch.dict(cfg, task_loop=loop, general_settings={}):
+			rows = {r["id"]: r for r in self.call("GET", route)["rows"]}
+			self.assertEqual(rows["task_review"]["source"], "plugin: task_progress")
+			self.assertEqual(rows["ready"]["source"], "plugin: task_progress")
+			self.assertEqual(rows["doc_consolidation"]["source"], "system")
+			self.assertEqual(rows["watchdog"]["source"], "system")
+			self.assertEqual(rows["task:daily"]["source"], "user")
+			self.assertEqual(rows["task:kit-enhancements"]["source"], "system")
+			self.assertEqual(rows["task:question-review"]["source"], "system")
+			self.assertEqual(rows["stalled"]["seconds"], 1200)
+			self.assertEqual(rows.pop("task_review")["seconds"], 3600)
+			self.assertFalse(rows["completion"]["enabled"])
+			self.assertIsNone(rows["task:daily"]["seconds"])
+			self.assertEqual(rows["task:question-review"]["kind"], "special")
+			rows["ready"].update(enabled=False, seconds=900)
+			rows["custom_project"]["enabled"] = False
+			rows["task:kit-enhancements"].update(text="Check pending fixes", seconds=7200)
+			rows["task:daily"]["enabled"] = False
+			rows["doc_consolidation"]["enabled"] = False
+			custom = dict(id="custom_one", kind="reminder", enabled=True, text="Review changes", seconds=300)
+			body = {"rows": list(rows.values()) + [custom]}
+			saved = self.call("PATCH", route, body)
+			self.assertEqual(saved, self.call("GET", route))
+			result = {r["id"]: r for r in saved["rows"]}
+			self.assertNotIn("task_review", result)
+			self.assertEqual(result["custom_one"]["text"], custom["text"])
+			self.assertEqual(result["custom_one"]["source"], "user")
+			self.assertEqual(result["task:kit-enhancements"]["source"], "system")
+			self.assertEqual(result["custom_project"], rows["custom_project"])
+			self.assertFalse(result["ready"]["enabled"])
+			self.assertEqual(result["ready"]["seconds"], 900)
+			doc = json.loads(path.read_bytes())
+			self.assertFalse(doc["semantic_docs"])
+			self.assertNotIn("enabled_providers", doc)
+			self.assertFalse(doc["suggest_doc_consolidations"])
+			effective = nudges.effective_config(cfg, doc)["task_loop"]["recurring"]
+			self.assertEqual(effective, [schedules[0], dict(schedules[1], every_hours=2, text="Check pending fixes"),
+			                             dict(schedules[2], enabled=False)])
+			before = path.read_bytes()
+			for key, bad in [("ready", None), ("ready", {"kind": "reminder"}), ("stalled", {"text": "replace"}),
+			                 ("ready", {"source": "user"}), ("custom_one", {"source": "plugin: fake"}),
+			                 ("completion", {"enabled": 0}), ("doc_consolidation", {"seconds": 1}),
+			                 ("task:daily", {"seconds": 3600}), ("task:kit-enhancements", {"seconds": 60}),
+			                 ("custom_one", {"seconds": True}), ("custom_one", {"seconds": 0}),
+			                 ("task:question-review", None)]:
+				test = dict(result)
+				original = test.pop(key)
+				if bad:
+					test[key] = dict(original, **bad)
+				self.call("PATCH", route, {"rows": list(test.values())}, 422)
+			self.call("PATCH", route, {"rows": saved["rows"] + [custom]}, 422)
+			self.call("PATCH", route, {"rows": [], "unrelated": 0}, 400)
+			self.assertEqual(path.read_bytes(), before)
+			del result["custom_one"], result["task:daily"]
+			after = self.call("PATCH", route, {"rows": list(result.values())})
+			self.assertEqual(after["rows"], list(result.values()))
+			self.assertEqual(nudges.effective_config(cfg, json.loads(path.read_bytes()))["task_loop"]["recurring"], effective[:2])
+			self.call("PATCH", "/settings", {"suggest_doc_consolidations": True})
+			restored = {r["id"]: r for r in self.call("GET", route)["rows"]}
+			self.assertTrue(restored["doc_consolidation"]["enabled"])
+			self.assertFalse(restored["ready"]["enabled"])
+
+	def test_plugin_nudge_settings(self):
+		"""Only enabled plugins expose timers. Saved intervals survive reloads, and source cannot be forged."""
+		from smk.pluginhost import loader
+		folder = Path(F.TMP, "interval-plugin")
+		folder.mkdir(exist_ok=True)
+		(folder / "sample.py").write_text(
+			'def remind(payload): pass\ndef register(api): api.on("loop_tick", remind, interval_seconds=55)\n',
+			encoding="utf-8")
+		path = Path(F.STATE, "general-settings.json")
+		if path.exists():
+			self.addCleanup(path.write_bytes, path.read_bytes())
+		else:
+			self.addCleanup(path.unlink, missing_ok=True)
+		route = "/task-loop/nudges"
+		key = "plugin:sample:remind"
+		plugins = {"dirs": [str(folder)]}
+		with patch.dict(loader.home.CONFIG, plugins=plugins), patch.object(loader, "_PLUGINS", None), \
+		     patch.object(loader, "PLUGIN_CMDS", {}):
+			data = self.call("GET", route)
+			timer = next(r for r in data["rows"] if r["id"] == key)
+			self.assertEqual((timer["source"], timer["kind"], timer["seconds"]), ("plugin: sample", "special", 55))
+			timer.update(enabled=False, seconds=120)
+			self.assertEqual(self.call("PATCH", route, data), data)
+			self.assertEqual(json.loads(path.read_bytes())["task_loop_nudges"][key], {"enabled": False, "seconds": 120})
+			self.call("PATCH", route, {"rows": [r for r in data["rows"] if r is not timer]}, 422)
+			timer["source"] = "system"
+			self.call("PATCH", route, data, 422)
+			plugins["disabled"] = ["sample"]
+			loader.load_plugins(force=True)
+			hidden = self.call("GET", route)
+			self.assertNotIn(key, [r["id"] for r in hidden["rows"]])
+			self.call("PATCH", route, hidden)
+			plugins["disabled"] = []
+			loader.load_plugins(force=True)
+			timer["source"] = "plugin: sample"
+			self.assertEqual(self.call("GET", route), data)
+
+	def test_consolidation_switch(self):
+		"""Daily suggestions default on and persist independently of both search switches."""
+		from smk.dashboard import embedding_queue, settings
+		path = Path(F.STATE, "general-settings.json")
+		if path.exists():
+			self.addCleanup(path.write_bytes, path.read_bytes())
+		else:
+			self.addCleanup(path.unlink, missing_ok=True)
+		key = "suggest_doc_consolidations"
+		path.write_text("{}", encoding="utf-8")
+		with patch.dict(self.client.api.D.M.CONFIG, general_settings={}), \
+		     patch.object(embedding_queue, "settings_changed") as changed:
+			self.assertTrue(self.call("GET", "/panels/sqlite")[key])
+			for bad in (None, 1, "false", []):
+				self.call("PATCH", "/settings", {key: bad}, 422)
+			self.assertFalse(self.call("PATCH", "/settings", {key: False})[key])
+			self.assertFalse(settings._read_general_settings(search_only=True)[key])
+			panel = self.call("GET", "/panels/sqlite")
+			self.assertEqual((panel[key], panel["semantic_docs"], panel["semantic_questions"]), (False, True, True))
+			changed.assert_not_called()
+			self.assertFalse(self.call("PATCH", "/settings", {"semantic_docs": False})[key])
+			self.assertTrue(self.call("PATCH", "/settings", {key: True})[key])
+			self.assertFalse(self.call("GET", "/panels/sqlite")["semantic_docs"])
 
 	def test_semantic_switches(self):
 		"""Separate project defaults and local switches survive saves and reject non-boolean input."""

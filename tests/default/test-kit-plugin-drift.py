@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -130,21 +130,21 @@ class PluginDrift(unittest.TestCase):
 		self.assertFalse(plugin.exists())
 
 	def test_stock_progress_preview_with_stale_record(self):
-		"""Recognize a stock migration candidate despite an older example record, without replacing local edits."""
+		"""Preview local edit replacement despite a stale example record, leaving both inputs unchanged."""
 		progress = self.plugins / "task_progress.py"
 		progress.write_bytes(b'connection = api.sqlite("task_progress.db")')
 		(self.examples / progress.name).write_bytes(b"new example")
 		self.record.parent.mkdir(exist_ok=True)
 		self.record.write_text(json.dumps({progress.name: "f" * 64}), encoding="utf-8")
 		before = self.record.read_bytes(), progress.read_bytes()
-		with patch("smk.install.ledger_upgrade.hashlib") as hashes:
-			hashes.sha256.return_value.hexdigest.return_value = "3ebe3f8b0a09b12ef4eb69758540a23c51cc928d9c56017af212308aa4236c11"
-			self.assertIn("task_progress.py [stock plugin, will be upgraded]", self.report())
-		self.assertIn("task_progress.py [has local edits]", self.report())
+		preview = self.report()
+		self.assertIn("task_progress.py [has local edits]", preview)
+		self.assertIn("would replace task_progress.py and overwrite local edits", preview)
+		self.assertIn("No backup", preview)
 		self.assertEqual((self.record.read_bytes(), progress.read_bytes()), before)
 
 	def test_progress_migration(self):
-		"""Preview old stock, report the migrated exact match quietly, and preserve custom files."""
+		"""Preview old stock, refresh a modified writer and preserve every unrelated plugin."""
 		progress = self.plugins / "task_progress.py"
 		stock = b'connection = api.sqlite("task_progress.db")'
 		shipped = Path(tkit.KIT).parent / "examples" / "plugins" / progress.name
@@ -177,15 +177,10 @@ class PluginDrift(unittest.TestCase):
 			self.assertIn("has local edits", preview.getvalue())
 			local_progress = stock + b"\n# local changes"
 			progress.write_bytes(local_progress)
-			with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as failed:
-				self.assertEqual(self.installer.install_kit(str(self.root), self_test=False, report_hooks=False), 1)
-			self.assertIn("Local progress writer", failed.getvalue())
-			self.assertEqual(progress.read_bytes(), local_progress)
-			self.assertEqual(self.record.read_bytes(), before)
-			progress.write_bytes(stock)
 			with redirect_stdout(io.StringIO()) as installed:
 				self.assertEqual(self.installer.install_kit(str(self.root), self_test=False, report_hooks=False), 0)
-			self.assertIn("Updated stock progress plugin", installed.getvalue())
+			self.assertIn("WARNING: Replacing", installed.getvalue())
+			self.assertIn("WARNING: Replaced", installed.getvalue())
 			self.assertNotIn("task_progress.py [", installed.getvalue())
 			self.assertIn("sample.py [has local edits]", installed.getvalue())
 		self.assertEqual(progress.read_bytes(), shipped.read_bytes())

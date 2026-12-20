@@ -1,6 +1,6 @@
 # Master session lock, handoff, inbox, registry (master only; agents do not read this)
 
-Normal session start: read only "Claim checklist" (`python3 -I session-master-kit/doc-search.py section docs/master-handoff.md "Claim checklist"`,
+Sections are Claim checklist, Work cycle and Reference. At a normal session start read only "Claim checklist" (`python3 -I session-master-kit/doc-search.py section docs/master-handoff.md "Claim checklist"`,
 or the first ~25 lines). Read the whole file when you hand over, close an old session, or something in the checklist is unclear.
 Keep the checklist SHORT (~1.5k chars): it is read at every session start.
 

@@ -78,6 +78,7 @@ class DocsBenchmark(unittest.TestCase):
 		self.assertEqual(self.worker.result["keyword"], {"hits": 1, "pct": 50})
 		self.ranker.prepare.assert_not_called()
 		self.assertIsNone(self.worker.result["hybrid"])
+		self.assertIsNone(self.worker.result["vs_bm25"])
 		self.measure()
 		self.assertEqual(self.ranker.prepare.call_count, 1)
 		self.assertEqual([c.args[1:3] for c in self.ranker.rank.call_args_list],
@@ -86,10 +87,20 @@ class DocsBenchmark(unittest.TestCase):
 		self.assertEqual((result["model"], result["total"]), ("local", 2))
 		self.assertEqual(result["semantic"], {"hits": 0, "pct": 0})
 		self.assertEqual(result["hybrid"], {"hits": 2, "pct": 100})
+		self.assertEqual(result["vs_bm25"], {"wins": 1, "losses": 0, "ties": 1})
 		self.assertNotIn("workshop", json.dumps(result))
 		self.assertNotIn("guide.md", json.dumps(result))
 		self.assertIsNone(api_panels._panel_sqlite({"_project_id": "other"}, [])["docs_benchmark"])
 		self.assertEqual(self.ranker.rank.call_count, 2)
+
+	def test_paired_outcomes(self):
+		"""Equal overall scores can include a win, a loss and both kinds of tie."""
+		self.fixture.write_text(json.dumps(self.rows * 2), encoding="utf-8")
+		self.ranker.rank.side_effect = [(self.found, []), ([], self.found), ([], self.found), (self.found, [])]
+		result = self.measure()
+		self.assertEqual(result["keyword"], result["hybrid"])
+		self.assertEqual(result["total"], 4)
+		self.assertEqual(result["vs_bm25"], {"wins": 1, "losses": 1, "ties": 2})
 
 	def test_invalidation(self):
 		"""Only a new corpus, model or fixture should trigger a new semantic pass."""
@@ -119,11 +130,24 @@ class DocsBenchmark(unittest.TestCase):
 		result = self.measure()
 		self.assertIsNone(result["semantic"])
 		self.assertIsNone(result["hybrid"])
+		self.assertIsNone(result["vs_bm25"])
 		self.assertEqual(result["keyword"]["hits"], 1)
 		self.worker.step(None, ready=True)
 		self.assertIsNone(self.worker.result["model"])
 		self.assertIsNone(self.worker.result["semantic"])
+		self.assertIsNone(self.worker.result["vs_bm25"])
 		self.assertEqual(self.ranker.rank.call_count, 2)
+
+	def test_incomplete_replacement(self):
+		"""A changed model with an incomplete hybrid run cannot reuse the previous comparison."""
+		self.assertIsNotNone(self.measure()["vs_bm25"])
+		self.key = (*self.key[:2], "replacement")
+		self.ranker.rank.side_effect = [(self.found, []), (self.found, None)]
+		result = self.measure()
+		self.assertEqual(result["total"], 2)
+		self.assertEqual(result["keyword"]["hits"], 1)
+		for field in ("semantic", "hybrid", "vs_bm25"):
+			self.assertIsNone(result[field])
 
 	def test_missing(self):
 		"""An absent index is never created. Bad cases cannot turn into zero scores."""
@@ -153,6 +177,7 @@ class DocsBenchmark(unittest.TestCase):
 			c.execute("update files set stamp='changed'")
 			c.commit()
 		self.assertIsNone(self.measure()["hybrid"])
+		self.assertIsNone(self.worker.result["vs_bm25"])
 		self.assertEqual(self.measure()["hybrid"]["hits"], 2)
 
 	def test_foreign(self):

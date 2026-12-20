@@ -6,6 +6,7 @@ description: "Start a session on <project>: load the handover notes, tools and w
 # <project>: session start (keep this file under ~3.5k chars; it is loaded at every start)
 
 ## 1. Start steps
+Work through these in order. Each step points to the file that holds the details.
 1. Read `docs/hard-rules.md` in full first. Load `AGENTS.md` and `docs/handover.md` if the host has not already supplied them. Big docs: `doc-search.py q "..."` / `grep`, never whole.
 2. `git status --short | head -40` (uncommitted work is normal).
 3. **Verify ownership.** Follow the Claim checklist once, including the inbox, work lists and TODO. Read it with

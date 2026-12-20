@@ -58,7 +58,7 @@ class LocalQuestions(unittest.TestCase):
 		question_search._last = None, "", False
 		self.save()
 		self.sent = []
-		self.tags = [{"name": "all-minilm:latest", "digest": "one"}]
+		self.tags = [{"name": "qwen3-embedding:4b-q8_0", "digest": "one"}]
 		self.answer = lambda text: [1, 0] if "mechanic" in text or text == "car repair" else [0, 1]
 
 		def request(method, path, payload=None):
@@ -101,7 +101,7 @@ class LocalQuestions(unittest.TestCase):
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.save(semantic_docs=False)
 		self.assertEqual([r["id"] for r in self.search()], [1, 2, 3])
-		previous = dict(model="all-minilm", keyword={"hits": 1}, semantic={"hits": 2}, hybrid={"hits": 3})
+		previous = dict(model="qwen3-embedding:4b-q8_0", keyword={"hits": 1}, semantic={"hits": 2}, hybrid={"hits": 3})
 		with patch.object(embedding_queue, "docs_benchmark", return_value=previous):
 			panel = api_panels._panel_sqlite({"general_settings": self.settings}, [])
 		self.assertFalse(panel["semantic_docs"])
@@ -128,7 +128,7 @@ class LocalQuestions(unittest.TestCase):
 		self.assertTrue(Path(F.PROJ, "test-vectors.sqlite").is_file())
 		self.assertEqual(self.status()["mode"], "hybrid")
 		self.assertFalse(self.status()["needs_setup"])
-		self.assertEqual(self.status()["model"], "all-minilm")
+		self.assertEqual(self.status()["model"], "qwen3-embedding:4b-q8_0")
 		self.sent.clear()
 		self.assertEqual(self.search(), rows)
 		self.assertEqual(self.sent, ["car repair"])
@@ -136,6 +136,13 @@ class LocalQuestions(unittest.TestCase):
 		self.sent.clear()
 		self.assertEqual(self.search(), rows)
 		self.assertGreater(len(self.sent), 1)
+
+	def test_explicit_model(self):
+		"""A saved model keeps working with its installed latest tag."""
+		self.save(ollama_embed_model="all-minilm")
+		self.tags = [{"name": "all-minilm:latest", "digest": "explicit"}]
+		self.assertEqual([row["id"] for row in self.search()], [1, 2, 3])
+		self.assertEqual(self.status()["model"], "all-minilm")
 
 	def test_overlap_and_duplicates(self):
 		"""The same partial match can move up, retaining its snippet and appearing only once."""
@@ -217,14 +224,14 @@ class LocalQuestions(unittest.TestCase):
 		self.save(ollama_embed_model="")
 		expected = self.search()
 		self.save()
-		for tags in ([], [{"name": "all-minilm", "remote_host": "elsewhere"}]):
+		for tags in ([], [{"name": "qwen3-embedding:4b-q8_0", "remote_host": "elsewhere"}]):
 			self.tags = tags
 			self.assertEqual(self.search(), expected)
 			self.assertEqual(self.status()["mode"], "keyword")
 			self.assertIn("unavailable", self.status()["note"])
 			self.assertTrue(self.status()["needs_setup"])
 		self.assertFalse(self.sent)
-		self.tags = [{"name": "all-minilm"}]
+		self.tags = [{"name": "qwen3-embedding:4b-q8_0"}]
 		for bad in (None, [], [0, 0], [float("nan")]):
 			self.answer = lambda text: bad
 			self.assertEqual(self.search(), expected)
@@ -273,6 +280,28 @@ class LocalQuestions(unittest.TestCase):
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.assertIn("Install", self.status()["note"])
 		self.assertTrue(self.status()["needs_setup"])
+
+	def test_discovery_timeout(self):
+		"""A slow model list cannot confirm a stopped server, even after a successful search."""
+		from urllib.error import URLError
+		from smk.dashboard import settings, shared
+		self.search()
+		with patch.dict(os.environ), patch.object(shared.P, "iter_providers", return_value=[self.provider]), \
+				patch.object(shared, "PQ", None), patch.object(shared, "MQ", None):
+			os.environ.pop("SESSION_MASTER_OLLAMA_MODELS", None)
+			for search_only, error, refused in ((True, TimeoutError(), False), (False, URLError(TimeoutError()), False),
+			                                     (True, URLError(ConnectionRefusedError()), True)):
+				with patch("urllib.request.urlopen", side_effect=error) as probe:
+					self.settings = settings._read_general_settings(search_only=search_only)
+					self.assertEqual(self.settings["providers_catalog"][0]["model_discovery"], "unavailable")
+					status = self.status()
+					probe.assert_called_once()
+				self.assertEqual(status["mode"], "keyword")
+				self.assertEqual(status["needs_setup"], refused, status)
+				self.assertIn("Start" if refused else "timed out", status["note"])
+			os.environ["SESSION_MASTER_OLLAMA_MODELS"] = self.tags[0]["name"]
+			self.settings = settings._read_general_settings(search_only=True)
+			self.assertEqual(self.status()["mode"], "hybrid")
 
 	def test_missing_setup(self):
 		"""Disabled provider or unset model offers setup without probing the provider."""

@@ -4,6 +4,9 @@ Session Master Kit runs on Python 3.8+ with the standard library on macOS, Linux
 Commands and hooks share files and can run without a server. The [dashboard](DASHBOARD-API.md) and
 [search server](INSTRUCTIONS.md#mcp-server) are optional.
 
+This page describes the code layout for contributors. To install and use the kit, start with [INSTRUCTIONS.md](INSTRUCTIONS.md).
+To extend a project without changing kit code, see [PLUGINS.md](PLUGINS.md).
+
 ## Repository
 
 Install [session-master-kit/](session-master-kit/) into a project with [`master.py install PROJECT`](INSTRUCTIONS.md#install-into-a-project).
@@ -22,7 +25,7 @@ Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-mas
 | `dashboard.py`, `assets/v2/` | HTTP server entry point and browser assets |
 | `code-search.py`, `doc-search.py`, `index-watch.py`, `search-mcp.py` | Index queries, background indexing and MCP |
 | `providers/`, `templates/` | Provider implementations and templates for hooks, rules, briefs and handover |
-| `plugins/`, `briefs/`, `session-master-config.json` | Project files preserved across upgrades, except for the stock task progress plugin replaced during ledger migration |
+| `plugins/`, `briefs/`, `session-master-config.json` | Upgrades preserve project files except the enabled `plugins/task_progress.py` at its standard path. The installer replaces differing copies, including local edits, and keeps no backup after success |
 
 ## Layers
 
@@ -70,9 +73,9 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `project` | `config`, `folders`, `record`, `registry` |
 | `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
-| `search` | `catalog`, `code_search`, `data_index`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `search_mcp` |
+| `search` | `catalog`, `code_search`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `search_mcp` |
 | `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `tier_notice` |
-| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `recurring_nudges`, `work_sweep` |
+| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `work_sweep` |
 | `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
 | `workers` | `cli`, `controller`, `records`, `runner` |
 
@@ -129,6 +132,11 @@ routes v2 requests to handlers in `api_reads.py`, `api_actions.py` and related m
 Actions can run master commands such as `t-pause` or call [`smk.ledger.api`](session-master-kit/smk/ledger/api.py)
 in a child process. `names.py` and `forward.py` map names from `dashboard.py`, `dashboard_metrics.py`,
 `dashboard_render.py`, `dashboard_api_v2.py` and `dashboard_index.py` to their implementations.
+
+Native child agents reach the dashboard through `native_agent_jobs(project_dir, now=None)` on the provider interface.
+The Codex, Claude Code and Antigravity adapters read recent transcripts and logs to report each child's identity and state.
+Other providers return `None`. Discovery leaves the registry, scheduling and worker capacity unchanged. The
+[REST API](DASHBOARD-API.md) describes the matching rules and read limits.
 
 Question details and answer submissions share a temporary SQLite cache of facts derived from the ledger.
 Each dashboard server creates its own private directory on demand, preferring a RAM-backed `/dev/shm`

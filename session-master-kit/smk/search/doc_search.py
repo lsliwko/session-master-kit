@@ -7,6 +7,7 @@ Indexing the home directory or one of its ancestors requires --force-root.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by timestamp, size and content (--default-globs restores the configured globs)
   doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid|--helper|--no-helper]   top sections (heading path, file:lines, text)
+  doc-search.py useful TOKEN N                           optionally report one useful result by number (from 1)
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
   doc-search.py toc FILE [-n 100]                         headings with line numbers and sizes
   doc-search.py tool TEXT [-k 8]                          find a tool by purpose
@@ -24,6 +25,8 @@ Configure in <project>/session-master-kit/session-master-config.json (or .claude
 By default `q` combines BM25 and cached local Ollama matches when available. If unavailable, it keeps keyword results
 and any configured helper reranking. Use --no-hybrid or --no-helper for BM25 alone, --helper for the configured
 reranker or --hybrid to skip helper fallback. Set semantic_docs to false in general_settings for keyword search only.
+To compare the top three hybrid and keyword results, request six with -k 6. If a section helped, you can run the
+printed command once with its result number, e.g. useful TOKEN 5 for the fifth section.
 DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
 name> (the kit's state dir).
 Run with `python3 -I`.
@@ -378,6 +381,11 @@ def cmd_q(a, c=None):
         print(f"## {head}  [{path}:{l1}-{l2}]")
         print(cap(txt, a.cap, a.question))
         print()
+    if semantic is not None:
+        from smk.search import doc_feedback
+        hint = doc_feedback.offer(STATE, PROJECTS.current() if PROJECTS else "home", keyword, rows, a.k)
+        if hint:
+            print(hint)
     return len(rows)
 
 
@@ -465,6 +473,7 @@ def parse_args(argv=None):
     for name, default in (("tool", 8), ("usage", 8), ("decision", 10), ("local", 10)):
         queries.add(sp, name, cmd_catalog, default)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
+    p = sp.add_parser("useful"); p.add_argument("token"); p.add_argument("number", type=int)
     for name in queries.QUERY_OPS["docs"]:
         sp.choices[name].add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
     return ap.parse_args(argv)
@@ -477,6 +486,11 @@ def main():
     except Exception:
         pass
     a = parse_args()
+    if a.cmd == "useful":
+        from smk.search import doc_feedback
+        doc_feedback.report(STATE, PROJECTS.current() if PROJECTS else "home", a.token, a.number)
+        print("Docs report recorded.")
+        return
     t0 = time.perf_counter()
     ok = False
     result_count = None

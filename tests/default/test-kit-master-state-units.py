@@ -296,6 +296,73 @@ class Registry(unittest.TestCase):
 		self.assertNotIn("Traceback", err)
 
 
+class LoopSubscriptions(unittest.TestCase):
+	"""Check registration, source discovery and delivery with a simulated clock."""
+
+	def test_required_interval(self):
+		"""A registration error identifies the API and leaves no active commands or callbacks."""
+		from smk.pluginhost import loader
+		p = Path(TMP, "missing_interval.py")
+		p.write_text('def register(api):\n api.on("loop_tick", print, interval_seconds=1)\n api.on("loop_tick", print)\n')
+		rec = loader._new_plugin_rec("missing_interval", str(p))
+		loader._load_plugin(rec)
+		self.assertEqual(rec["state"], "failed")
+		self.assertIn("interval_seconds", rec["error"])
+		self.assertFalse(rec["events"])
+		with patch.object(loader, "_PLUGINS", [rec]):
+			self.assertEqual(loader.loop_intervals(), [])
+		api = loader.PluginAPI(loader._new_plugin_rec("ok", ""))
+		for bad in (False, True, 0, -1, 2.0, "3", 2**53):
+			with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "interval_seconds"):
+				api.on("loop_tick", print, interval_seconds=bad)
+		with self.assertRaises(ValueError):
+			api.on("t_add", print, interval_seconds=10)
+
+	def test_independent_intervals(self):
+		"""Each callback honors hot edits and its own start time, including after an exception."""
+		from smk.pluginhost import loader
+		rec = loader._new_plugin_rec("clock", "")
+		rec["state"] = "loaded"
+		api = loader.PluginAPI(rec)
+		calls = []
+		def unstable(data):
+			"""Record an attempt before raising."""
+			calls.append("fail")
+			raise RuntimeError
+		api.on("loop_tick", unstable, interval_seconds=60)
+		api.on("loop_tick", lambda data: calls.append("a"), interval_seconds=10)
+		api.on("loop_tick", lambda data: calls.append("b"), interval_seconds=20)
+		api.on("t_add", lambda data: calls.append("event"))
+		edits = {}
+		with patch.object(loader, "_PLUGINS", [rec]), patch.object(loader.time, "monotonic") as clock, \
+		     patch.object(loader.home.P, "saved_settings", return_value={"task_loop_nudges": edits}) as read, \
+		     patch.object(loader, "_plugin_error_log"), redirect_stderr(io.StringIO()):
+			rows = loader.loop_intervals()
+			self.assertEqual(rows[0], dict(id="plugin:clock:unstable", plugin="clock", text="Unstable", seconds=60))
+			self.assertNotEqual(rows[1]["id"], rows[2]["id"])
+			rows[2]["seconds"] = 1
+			self.assertEqual(loader.loop_intervals()[2]["seconds"], 20)
+			def tick(at):
+				"""Advance a monotonic clock independently of the event's timestamp."""
+				clock.return_value = at
+				loader.plugin_event("loop_tick", now=123)
+			tick(0)
+			tick(9)
+			tick(10)
+			self.assertEqual(calls, ["fail", "a", "b", "a"])
+			edits[rows[1]["id"]] = {"enabled": False}
+			edits[rows[2]["id"]] = {"seconds": 15}
+			tick(15)
+			tick(20)
+			self.assertEqual(calls[4:], ["b"])
+			edits.clear()
+			tick(60)
+			loader.plugin_event("t_add")
+			loader.plugin_event("t_add")
+			self.assertEqual(calls[5:], ["fail", "a", "b", "event", "event"])
+			self.assertEqual(read.call_count, 6)
+
+
 class WorkSweep(unittest.TestCase):
 	"""Exercise sweep decisions and deletion with real registry entries in the temp project."""
 

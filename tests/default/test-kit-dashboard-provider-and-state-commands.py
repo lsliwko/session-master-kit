@@ -907,6 +907,42 @@ class StateCommands(unittest.TestCase):
 		self.assertEqual(status.read_bytes(), finished)
 		self.assertEqual(registry.agent_state(M.read_procs()[-1]), "DONE")
 
+	def test_nested_agent_hook_cannot_take_over_registered_run(self):
+		"""A nested dispatch may quote the parent report without owning its registration."""
+		from smk.agents import registry
+		from smk.hooks import agent
+		for job, provider, pid, child in (("nested", "gpt", 51, None), ("other-session", "claude", 51, None),
+		                                  ("other-provider", "gpt", 50, None), ("other-child", "claude", 50, "original"),
+		                                  ("unknown-session", "claude", None, None), ("reused-pid", "claude", 50, None)):
+			with self.subTest(job=job):
+				report = "docs/agent-status/" + job + ".md"
+				with patch.object(registry.processes, "proc_start_time", return_value="birth"):
+					registry.agent_add("lead", job, "brief", report, me=50, provider=provider, agent_id=child, quiet=True)
+				before = M.read_procs()
+				event = dict(tool_name="Agent", hook_event_name="PostToolUse",
+				             tool_input=dict(prompt="Status file: " + report), tool_response=dict(agent_id="nested-" + job))
+				with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
+				     patch.object(agent.processes, "session_pid", return_value=pid), \
+				     patch.object(agent.processes, "proc_start_time", return_value="later" if job == "reused-pid" else "birth"), \
+				     patch.object(agent.master_lock, "session_owner_name", return_value="lead" if pid == 50 else "nested"):
+					agent.agent_hook()
+				self.assertEqual(M.read_procs(), before)
+
+	def test_explicit_restart_accepts_new_dispatch(self):
+		"""A new registration after completion can bind a different child."""
+		from smk.agents import registry
+		report = "docs/agent-status/new-dispatch.md"
+		args = ("lead", "new-dispatch", "brief", report)
+		first = registry.agent_add(*args, me=50, provider="gpt", agent_id="first", quiet=True)
+		status = PROJECT / report
+		status.parent.mkdir(parents=True, exist_ok=True)
+		status.write_bytes(b"STATUS: DONE\n")
+		second = registry.agent_add(*args, me=51, provider="claude", quiet=True)
+		self.assertNotEqual(first["run_id"], second["run_id"])
+		registry.agent_add(*args, me=51, provider="claude", agent_id="second", by="agent-hook", quiet=True)
+		row, = [e for e in M.read_procs() if e.get("status") == report]
+		self.assertEqual((row["run_id"], row["agent_id"]), (second["run_id"], "second"))
+
 	def test_late_agent_hook_keeps_reserved_completion(self):
 		"""Attach the dispatched agent ID without reopening its current final report."""
 		from smk.agents import registry, results

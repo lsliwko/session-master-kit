@@ -8,6 +8,34 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 14.0.0 - 2026-12-20
+
+This release lets each project choose how agents start, shows native agents in the dashboard, and adds optional search feedback. Read **Breaking changes** before upgrading if you edited `plugins/task_progress.py` or maintain plugins that register `loop_tick` callbacks.
+
+### Breaking changes
+
+- Save local edits to `session-master-kit/plugins/task_progress.py` before upgrading. The installer replaces the enabled plugin at its standard path, warns before and after the replacement, and keeps no backup after success. Reapply customizations to the new copy.
+- [Plugin API 11](PLUGINS.md#55-periodic-plugin-work) requires a positive integer `interval_seconds` on every `loop_tick` registration. Declare `requires = ">=11.0"` and use `api.on("loop_tick", callback, interval_seconds=1)` to run on every ordinary round. Check migrated plugins with `master.py plugins --check`.
+
+### Added
+
+- **Open tasks → Task Loop** shows who supplied each condition. You can adjust the interval or disable individual plugin callbacks.
+- **Providers → Settings** lets each project choose how agents start. Codex defaults to fresh native sessions. Claude and all other providers default to Auto. Claude also supports fresh native sessions, and Codex can inherit the conversation. Unsupported native modes fall back to a separate process.
+- **Context** and **Processes** show native agents for Codex, Claude and Antigravity. The dashboard matches them to registered jobs to avoid counting the same agent twice.
+- The task loop suggests up to five groups of similar documents daily using cached local embeddings. Review suggestions in the inbox, exclude false matches with `master.py doc-exclude` and see consolidation history under **SQLite**. Suggestions are on by default and never edit files.
+- Optional Docs feedback lets agents flag a useful search result. **SQLite** shows report coverage and compares the top three hybrid and keyword results for each reported search. Requesting six results is optional and lets the comparison cover the top three of each ranking. The labeled benchmark also shows wins, losses and ties for the same queries.
+
+### Changed
+
+- First installs in unconfigured projects enable Claude Code, Codex and Ollama for delegation. Agents can send project content to those providers. Review [Providers](INSTRUCTIONS.md#providers-and-quotas) before delegating, especially if you use a different host. The kit warns at 5% quota remaining and skips exhausted providers at 2%. Upgrades preserve saved settings.
+- Local embeddings default to `qwen3-embedding:4b-q8_0` when the model setting is absent. Explicit choices are preserved. Background batches have 15 seconds to finish while interactive searches keep their two-second limit.
+- Live dashboard panels refresh independently of usage statistics. Concurrent requests share the same statistics calculation.
+
+### Fixed
+
+- A nested agent that quotes its parent’s status path can no longer replace the parent’s registration.
+- When local Ollama model discovery times out, the dashboard suggests retrying instead of prompting for installation.
+
 ## 13.2.2 - 2026-12-20
 
 ### Fixed

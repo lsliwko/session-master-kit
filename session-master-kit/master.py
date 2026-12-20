@@ -61,6 +61,19 @@ def _token_totals_lines(*args):
 	return metrics.token_totals_lines(metrics.token_totals(*args))
 
 
+def _nudge_rows(config, settings):
+	"""Resolve reminder settings without loading maintenance code on startup."""
+	from smk.upkeep import nudges
+	return nudges.rows(config, settings)
+
+
+def _task_progress_api():
+	"""Reuse the registered task loop's API for daily maintenance."""
+	from smk.pluginhost import loader
+	record = next((r for r in loader.loaded_plugins() if r.get("task_progress")), None)
+	return loader.PluginAPI(record) if record else None
+
+
 def _dispatch_event(event, **fields):
 	"""Refresh project hooks before claim listeners start background work."""
 	if event == "master_claim":
@@ -73,6 +86,7 @@ def _dispatch_event(event, **fields):
 
 
 signals.register(event=_dispatch_event, show=lambda *a, **k: __getattr__("plugin_print")(*a, **k),
+                 nudge_rows=_nudge_rows, task_progress_api=_task_progress_api,
                  lines=lambda *a, **k: __getattr__("plugin_lines")(*a, **k), commands=lambda: __getattr__("BUILTIN_COMMANDS"),
                  hook=lambda name: _run_hook(name), complete=lambda name: _submod("work_sweep").complete(name), totals=_token_totals_lines)	# looked up at call time: a replaced name reaches every caller
 _me = sys.modules.get(__name__)

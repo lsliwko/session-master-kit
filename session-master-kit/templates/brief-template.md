@@ -2,7 +2,7 @@
 
 Generate each brief with `master.py brief JOB [--model M]`, fill all sections including 1–4 and use the registered job name.
 For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge instructions. Inspect the changes, resolve conflicts and rerun tests.
-- **Native Agent.** `brief-launch JOB` includes `brief-check JOB`, checks the launch hook and reconciles registration. Dispatch the returned `tool_input` through the host Agent tool. Its `agent-hook` can update the same entry.
+- **Native Agent.** `brief-launch JOB` includes `brief-check JOB`, checks the launch hook and reconciles registration. Follow the project's `launch_preference` when available. Without one, Codex defaults to a fresh native agent and other providers, including Claude, default to Auto. An explicit Auto gives no hint for any provider, so the host decides. In Codex, pass the self-contained `tool_input.prompt` as the `spawn_agent` message and use the recommended `fork_turns` value. In Claude Code, pass `tool_input` to `Agent`. Use a foreground process if the requested native tool or context is unavailable. The host's `agent-hook` can update the same entry.
 - **Foreground provider.** After required brief checks, use `agent-run JOB FILE --task N --kind K`. It handles registration and eligible completions. See INSTRUCTIONS.md for run records and exceptions.
 
 **Token rules (save tokens, keep decision quality):**

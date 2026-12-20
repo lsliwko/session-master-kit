@@ -90,7 +90,9 @@ PROVIDER_SKILL_PATHS = (
     ".kimi-code/skills/handover-session-master/SKILL.md",
 )
 R = project("repo")
+settings_path = os.path.join(HOME, ".cache", "claude-master", "repo", "general-settings.json")
 rc, out, err = run(KM, "install", R, "--dry-run")
+ok("would enable claude, gpt, ollama" in out and not os.path.exists(settings_path), "preview shows provider choices without saving")
 ok(rc == 0 and "would copy session-master-kit/master.py" in out and out.count("would create ") == len(PROVIDER_SKILL_PATHS)
    and not os.path.exists(os.path.join(R, "session-master-kit")) and not any(os.path.exists(os.path.join(R, p)) for p in PROVIDER_SKILL_PATHS),
    "install --dry-run lists 8 skill files for 12 providers and writes nothing")
@@ -111,6 +113,16 @@ ok(rc == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-mas
    and os.path.isfile(os.path.join(R, "session-master-kit", "session-procs.py")), "install puts scripts, VERSION, provider hook templates/ into <project>/session-master-kit/")
 ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs", "session-master-config.json")),
    "install creates no plugins/, briefs/ or session-master-config.json (project-owned)")
+settings = json.loads(read(settings_path))
+rules = settings["provider_rules"]
+ok(settings["enabled_providers"] == ["claude", "gpt", "ollama"] and settings["follow_master_only"] is False
+   and set(rules) == {"claude", "gpt", "gemini", "opencode", "copilot"}
+   and [rules["gpt"][key] for key in ("master_context", "master_soft", "agent_context")] == [272000, 250000, 250000]
+   and settings["quota_thresholds"] == {"warn_below_pct": 5, "block_below_pct": 2, "skip_exhausted": True}
+   and settings["ollama_embed_model"] == "qwen3-embedding:4b-q8_0", "fresh install seeds provider rules, limits, quota and embeddings")
+ok(set(settings["model_tiers"]) == {"gpt", "gemini", "opencode", "copilot"}
+   and all(set(row) == {"top", "mid", "light", "deep"} for row in settings["model_tiers"].values())
+   and settings["model_tiers"]["gpt"]["mid"] == "gpt-6.2-sol", "new projects get four model tiers independent of the installer's local model")
 ok(not os.path.exists(os.path.join(R, "tools")) and not os.path.exists(os.path.join(R, "templates")), "install writes no legacy tools/ or root templates/ directory")
 rc, out, err = run(M, "install", R)
 ok(rc == 2 and "kit folder itself" in err, "install into the kit folder it runs from is refused (exit 2)")
@@ -189,7 +201,8 @@ os.makedirs(os.path.join(R, "session-master-kit", "plugins"), exist_ok=True)
 with open(os.path.join(R, "session-master-kit", "plugins", "mine.py"), "w") as f:
 	f.write('def register(api):\n\tapi.command("mine", lambda a: print("MINE"))\n')
 wjson(KCFG, {"x": 1})
-owned = {p: read(p) for p in (KCFG, os.path.join(R, "session-master-kit", "plugins", "mine.py"), os.path.join(R, "session-master-kit", "briefs", "job-w.md"))}
+wjson(settings_path, {"follow_master_only": True, "enabled_providers": [], "provider_rules": {"gpt": {"instructions": "Custom"}}})
+owned = {p: read(p) for p in (KCFG, settings_path, os.path.join(R, "session-master-kit", "plugins", "mine.py"), os.path.join(R, "session-master-kit", "briefs", "job-w.md"))}
 gpt_skill = os.path.join(R, ".agents/skills/handover-session-master/SKILL.md")
 gpt_original = read(gpt_skill)
 claude_skill = os.path.join(R, ".claude/skills/handover-session-master/SKILL.md")
@@ -231,6 +244,8 @@ rc, out_old, err = run(OM, "plugins")
 ok(rc == 0 and "oldplug" in out_old, "old install works before the migration (plugins from tools/session-master/plugins)")
 rc, out, err = run(KM, "install", R2, "--no-self-test")
 ok(rc == 0 and "OLDER INSTALL found: tools/session-master/" in out, "install names the older install and the migrate command")
+ok(not os.path.exists(os.path.join(HOME, ".cache", "claude-master", "old", "general-settings.json")),
+   "install before legacy migration preserves the existing default of following the master")
 M2 = os.path.join(R2, "session-master-kit", "master.py")
 h0 = tree_hash(R2)
 rc, out, err = run(M2, "migrate", "--dry-run")

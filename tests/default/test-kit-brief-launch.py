@@ -65,9 +65,11 @@ class BriefLaunch(unittest.TestCase):
 		self.state.joinpath("general-settings.json").write_text(
 			json.dumps({"model_tiers": {"claude": {"mid": "opus, high"}}}), encoding="utf-8")
 		target = self.root / "draft.md"
-		self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "claude", "--write", target)
+		brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "claude", "--write", target)
+		self.assertNotIn("prefer Agent", brief.stderr)
 		self.assertIn("OK", self.master("brief-check", "opening", "--file", target).stdout)
 		result = json.loads(self.master("brief-launch", "opening", "--file", target).stdout)
+		self.assertNotIn("launch_preference", result)
 		inp = result["tool_input"]
 		self.assertEqual((result["provider"], result["tier"], inp["model"], inp["effort"]), ("claude", "mid", "opus", "high"))
 		self.assertEqual(inp["prompt"], target.read_text(encoding="utf-8"))
@@ -81,6 +83,62 @@ class BriefLaunch(unittest.TestCase):
 		self.assertEqual([(e["agent"], e["brief_model"], e["brief_effort"]) for e in entries], [("opening", "opus", "high")])
 		self.assertEqual(entries[0]["agent_id"], "worker-1")
 		self.assertIn("draft.md: OK", self.master("brief-check", "opening").stdout)
+
+	def test_claude_can_request_fresh_native_launch(self):
+		"""An explicit Claude setting requests a fresh Agent in both CLI commands."""
+		self.state.joinpath("general-settings.json").write_text(
+			json.dumps({"agent_launch_modes": {"claude": "native_fresh"}}), encoding="utf-8")
+		target = self.root / "draft.md"
+		brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "claude", "--write", target)
+		self.assertIn("prefer Agent with fresh context", brief.stderr)
+		result = json.loads(self.master("brief-launch", "opening", "--file", target).stdout)
+		self.assertEqual(result["launch_preference"], {"mode": "native", "context": "fresh", "tool": "Agent", "options": {}})
+
+	def test_codex_prefers_fresh_native_launch(self):
+		"""A Codex master gets launch advice without changing settings, the checked prompt or registry."""
+		self.env["SESSION_MASTER_PROVIDER"] = "gpt"
+		target = self.root / "draft.md"
+		brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "gpt", "--write", target)
+		self.assertIn('spawn_agent(fork_turns="none")', brief.stderr)
+		result = json.loads(self.master("brief-launch", "opening", "--provider", "gpt", "--file", target).stdout)
+		self.assertEqual(result["launch_preference"], {"mode": "native", "context": "fresh", "tool": "spawn_agent",
+		                                              "options": {"fork_turns": "none"}})
+		self.assertEqual(result["tool_input"]["prompt"], target.read_text(encoding="utf-8"))
+		self.assertNotIn("fork_turns", json.dumps(result["tool_input"]))
+		self.assertNotIn("launch_preference", self.state.joinpath("procs.json").read_text(encoding="utf-8"))
+		self.assertFalse(self.state.joinpath("general-settings.json").exists())
+
+	def test_project_launch_overrides(self):
+		"""Recheck saved settings at dispatch, including an explicit Auto overriding the project default."""
+		self.env["SESSION_MASTER_PROVIDER"] = "gpt"
+		config = {"general_settings": {"agent_launch_modes": {"gpt": "native_inherited"}}}
+		self.kit.joinpath("session-master-config.json").write_text(json.dumps(config), encoding="utf-8")
+		target = self.root / "draft.md"
+		brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "gpt", "--write", target)
+		self.assertIn('spawn_agent(fork_turns="all")', brief.stderr)
+		args = ("brief-launch", "opening", "--provider", "gpt", "--file", target)
+		result = json.loads(self.master(*args).stdout)
+		self.assertEqual(result["launch_preference"], {"mode": "native", "context": "inherited", "tool": "spawn_agent",
+		                                              "options": {"fork_turns": "all"}})
+		for mode in ("process", "auto"):
+			self.state.joinpath("general-settings.json").write_text(json.dumps({"agent_launch_modes": {"gpt": mode}}), encoding="utf-8")
+			updated = json.loads(self.master(*args).stdout)
+			self.assertEqual(updated["tool_input"], result["tool_input"])
+			if mode == "process":
+				self.assertEqual(updated["launch_preference"]["mode"], "process")
+			else:
+				self.assertNotIn("launch_preference", updated)
+
+	def test_unavailable_native_launch_prefers_process(self):
+		"""The host must support both the target and the requested context."""
+		self.state.joinpath("general-settings.json").write_text(
+			json.dumps({"agent_launch_modes": {"claude": "native_inherited", "gemini": "native_fresh"}}), encoding="utf-8")
+		for host, provider in (("claude", "gpt"), ("claude", "claude"), ("gemini", "gemini")):
+			self.env["SESSION_MASTER_PROVIDER"] = host
+			brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", provider,
+			                    "--write", self.root / (provider + ".md"))
+			self.assertIn("agent-run JOB FILE --provider " + provider, brief.stderr)
+			self.assertNotIn("spawn_agent", brief.stderr)
 
 	def test_launch_rejects_unready_briefs_before_registration(self):
 		"""Template fields and a launch-hook denial leave the registry untouched."""

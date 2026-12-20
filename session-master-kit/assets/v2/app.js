@@ -440,6 +440,9 @@ document.addEventListener('alpine:init', function () {
     };
   });
   Alpine.data('dash', function () {
+    // Requests and their status belong to this view, one per phase and project.
+    const flights = new Map(), results = new Map();
+    let request = 0, lastContext = 0, lastMeta = 0;
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
       questionSearch: null, showSearchResults: false,
@@ -447,7 +450,7 @@ document.addEventListener('alpine:init', function () {
       PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
-      panels: {}, receivedAt: {}, generatedAt: '', stage: { seq: 0, at: '' }, online: true, timedOut: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
+      panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
@@ -471,7 +474,7 @@ document.addEventListener('alpine:init', function () {
         document.addEventListener('visibilitychange', () => {
           if (document.hidden) return;
           this.checkVersion();
-          if (this.pending) { this.pending = false; this.refresh(); }
+          if (this.pending) { this.pending = false; this.poll(); }
         });
         const dlg = document.getElementById('dlg');
         dlg.addEventListener('hide.bs.modal', (ev) => {
@@ -720,44 +723,66 @@ document.addEventListener('alpine:init', function () {
       schedule() {
         clearTimeout(this.timer);
         const seconds = this.refreshInterval();
-        if (seconds > 0) this.timer = setTimeout(() => { if (document.hidden) this.pending = true; else this.refresh(); }, seconds * 1000);
+        if (seconds > 0) this.timer = setTimeout(() => { if (document.hidden) this.pending = true; else this.poll(); }, seconds * 1000);
       },
-      // Batch by project within each phase. Context is refreshed again with the statistics.
+      // A write, filter change or explicit reload invalidates older replies. Timer ticks do not.
       async refresh() {
         clearTimeout(this.timer);
+        results.clear();
+        ++this.seq;
+        if (this.machineKey) return this.refreshMachine(this.seq);
+        return this.poll();
+      },
+      async poll() {
+        if (this.machineKey) return this.refresh();
         const specs = PANELS.filter(p => !this.isHidden(p.id) || OVERVIEW.includes(p.id)).map(p => p.id);
-        const known = this.panels;
-        const seq = ++this.seq;
-        if (this.machineKey) return this.refreshMachine(seq);
-        this.stage = { seq: seq, at: '' };	// the header time of this refresh; published only when every phase succeeded
-        const ok = await this.load(specs.filter((s) => LIVE.includes(s)), known, seq, READ_TIMEOUT_MS)
-          && await this.load(specs.filter((s) => s === 'context' || !LIVE.includes(s)), known, seq, STATS_TIMEOUT_MS);
-        if (seq !== this.seq) return;
-        // Publish connectivity once per refresh so a successful sibling batch cannot hide a failed read.
-        this.online = !this.stage.offline;
-        this.timedOut = !!this.stage.timedOut;
-        if (ok) { this.error = ''; if (this.stage.seq === seq && this.stage.at) this.generatedAt = this.stage.at; }
         this.schedule();
+        await Promise.all([
+          this.load(specs.filter(s => LIVE.includes(s)), 'live', READ_TIMEOUT_MS),
+          this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS),
+          this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite')), 'stats', STATS_TIMEOUT_MS),
+        ]);
       },
       // Equal chart ranges can have different owners. Cache versions and responses under the same scoped key.
-      async load(ids, known, seq, timeoutMs = READ_TIMEOUT_MS) {
+      async load(ids, phase, timeoutMs) {
         const batches = new Map();
         for (const id of ids) {
           const panel = PANELS.find(p => p.id === id), query = this.projectParam(id);
-          // Refresh search progress independently of transcript statistics, keeping its project filter.
-          const key = id === 'sqlite' ? id : query;
-          if (!batches.has(key)) batches.set(key, { query, specs: new Set() });
-          const { specs } = batches.get(key);
+          if (!batches.has(query)) batches.set(query, new Set());
+          const specs = batches.get(query);
           specs.add(this.spec(panel));
           for (const extra of panel.also || []) specs.add(extra);
         }
-        const results = await Promise.all(Array.from(batches.values(), ({query, specs}) => {
-          const versions = [...specs].filter(s => known[s + query]).map(s => s + '=' + known[s + query].version);
-          return this.loadBatch([...specs], versions, seq, query, timeoutMs);
+        const seq = this.seq;
+        await Promise.all(Array.from(batches, async ([query, specs]) => {
+          const key = phase + query;
+          if (!results.has(key)) results.set(key, {});
+          const previous = flights.get(key);
+          if (previous) {
+            if (previous.seq === seq) return;
+            await previous.promise;
+            if (seq !== this.seq || flights.has(key)) return;
+          }
+          const versions = [...specs].filter(s => this.panels[s + query]).map(s => s + '=' + this.panels[s + query].version);
+          const result = {};
+          const promise = this.loadBatch([...specs], versions, seq, query, timeoutMs, ++request, result);
+          flights.set(key, {seq, promise});
+          try { result.ok = await promise; } finally { flights.delete(key); }
+          if (seq !== this.seq) return;
+          results.set(key, result);
+          // A fast success must not clear an unrelated error or date the oldest panel as current.
+          const states = [...results.values()];
+          this.online = !states.some(s => s.offline);
+          this.timedOut = states.some(s => s.timedOut);
+          const failed = states.find(s => s.error);
+          if (failed) this.error = failed.error;
+          if (states.every(s => s.ok)) {
+            this.error = '';
+            this.generatedAt = states.map(s => s.at).sort()[0];
+          }
         }));
-        return results.every(Boolean);
       },
-      async loadBatch(specs, known, seq, query, timeoutMs = READ_TIMEOUT_MS) {
+      async loadBatch(specs, known, seq, query, timeoutMs, order, result) {
         const tasks = specs.includes('tasks');
         if (tasks) { this.tasksRefreshing = true; this.taskError = ''; }
         try {
@@ -769,29 +794,36 @@ document.addEventListener('alpine:init', function () {
             return !p || typeof p !== 'object' || p.error || p.version === 'error' || (p.unchanged ? !this.panels[s + query] : p.data == null || (s === 'tasks' && (!Array.isArray(p.data.open) || !Array.isArray(p.data.recent_done))));
           });	// null or incomplete task data is a failed panel: it never replaces the stored entry nor discards the healthy panels
           if (!failed.length && !res.generated_at) throw new ApiFailure(200, 'incomplete', 'The dashboard returned no refresh time.');	// no time to show: report it and retry
-          if (this.serverChanged(res)) return false;
-          if (res.machine_projects) this.meta.machine_projects = res.machine_projects;
+          if (order > lastMeta) {
+            lastMeta = order;
+            if (this.serverChanged(res)) return false;
+            if (res.machine_projects) this.meta.machine_projects = res.machine_projects;
+          }
           specs.forEach((s) => {	// only the requested specs; healthy ones are stored even when another panel failed
             const p = got[s];
+            if (s === 'context' && !failed.includes(s)) {
+              if (order < lastContext) return;	// live and statistics both carry context
+              lastContext = order;
+            }
             if (!failed.includes(s) && !p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
           });
           if (!failed.includes('questions') && got.questions && (!got.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
-          if (!failed.length && this.stage.seq === seq && !this.stage.at) this.stage.at = res.generated_at;	// the oldest answer of the refresh
+          if (!failed.length) result.at = res.generated_at;
           if (!this.generatedAt && !failed.length) this.generatedAt = res.generated_at;	// first load: nothing older to mislead
           if (specs.some((s) => s.indexOf('usage') === 0)) this.$nextTick(() => this.drawCharts());
           if (failed.length) {	// the header badge stays until a later refresh succeeds for every panel (the schedule retries)
-            this.error = 'panel ' + failed.join(', ') + ' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '');
-            if (failed.includes('tasks')) this.taskError = this.error;
+            result.error = 'panel ' + failed.join(', ') + ' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '');
+            if (failed.includes('tasks')) this.taskError = result.error;
             return false;
           }
           return true;
         } catch (e) {
           if (seq !== this.seq) return false;
-          if (e.status === 0 && e.code === 'network') this.stage.offline = true;
-          if (e.status === 0 && e.code === 'timeout') this.stage.timedOut = true;
-          this.error = e.message || 'error';
-          if (tasks) this.taskError = this.error;
+          if (e.status === 0 && e.code === 'network') result.offline = true;
+          if (e.status === 0 && e.code === 'timeout') result.timedOut = true;
+          result.error = e.message || 'error';
+          if (tasks) this.taskError = result.error;
           return false;
         } finally {
           if (tasks && seq === this.seq) this.tasksRefreshing = false;
@@ -977,6 +1009,7 @@ document.addEventListener('alpine:init', function () {
       // Typed input of the open dialog as one string; the panel-options dialog applies its choices at once and is never "unsaved".
       inputsState() {
         if (this.modal.kind === 'panel' || this.modal.kind === 'questionSearch') return '';
+        if (this.modal.kind === 'nudges') return JSON.stringify(this.modal.rows);
         if (this.modal.kind === 'question') {
           const m = this.modal;
           return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic]);
@@ -1552,6 +1585,12 @@ document.addEventListener('alpine:init', function () {
         this.act('PATCH', '/settings', body);
       },
       settings(body, okText) { return this.act('PATCH', '/settings', body, okText); },
+      async setAgentLaunchMode(id, select) {
+        const saved = await this.settings({ agent_launch_modes: { [id]: select.value } });
+        const settings = this.d('providers').settings;
+        if (saved) settings.agent_launch_modes = saved.agent_launch_modes;
+        else select.value = settings.agent_launch_modes[id];
+      },
       async setSemanticSearch(key, box) {
         const on = box.checked;
         const saved = await this.settings({ [key]: on });
@@ -1683,7 +1722,11 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- agents, notes, sqlite ----
+      nativeMeta(a) {
+        return [this.providerLabel(a.provider), 'native', a.native_path !== a.name && a.native_path, a.native_id !== a.name && a.native_id].filter(Boolean).join(' · ');
+      },
       agentMeta(a) {
+        if (a.native_id) return this.nativeMeta(a);
         const bits = [a.provider, a.model || ('model unrecorded' + (a.requested_model ? ' (requested ' + a.requested_model + ')' : ''))];
         if (a.effort) bits.push('effort ' + a.effort);
         if (a.inbox_unread) bits.push('Inbox: ' + a.inbox_unread + ' unread');
@@ -1782,6 +1825,42 @@ document.addEventListener('alpine:init', function () {
       submitComment() {
         const n = this.d('notes');
         this.submitModal('POST', '/notes/' + this.modal.note.note_id + '/comments', { text: this.modal.text, fence: n.fence, server_id: this.meta.server_id }, 'Comment saved');
+      },
+      async openNudges() {
+        this.openModal('nudges', { rows: null });
+        const m = this.modal;
+        try {
+          const { rows } = await api('GET', '/task-loop/nudges');
+          if (this.modal !== m) return;
+          m.rows = rows.map(row => {
+            if (row.seconds === null) return row;
+            const unit = row.seconds % 3600 === 0 ? 3600 : row.seconds % 60 === 0 ? 60 : 1;
+            return { ...row, unit, amount: row.seconds / unit };
+          });
+          this.pristine = this.inputsState();
+        } catch (e) { if (this.modal === m) m.error = e.message; }
+      },
+      addNudge() {
+        const id = 'custom_' + Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, '0')).join('');
+        this.modal.rows.push({ id, kind: 'reminder', source: 'user', enabled: true, text: '', seconds: 3600, unit: 3600, amount: 1 });
+        this.$nextTick(() => document.getElementById('nudge-' + id)?.focus());
+      },
+      async saveNudges() {
+        const m = this.modal;
+        const rows = m.rows.map(({ amount, unit, ...row }) => row.seconds === null ? row : { ...row, seconds: amount * unit });
+        const saved = await this.act('PATCH', '/task-loop/nudges', { rows }, 'Task loop settings saved');
+        if (!saved) return;
+        const docs = saved.rows.find(r => r.id === 'doc_consolidation');
+        if (docs && this.d('sqlite')) this.d('sqlite').suggest_doc_consolidations = docs.enabled;
+        if (this.modal === m) { this.pristine = null; this.closeModal(); }
+      },
+      async openConsolidations() {
+        this.openModal('consolidations', { entries: null });
+        const m = this.modal;
+        try {
+          const data = await api('GET', '/sqlite/consolidations' + this.projectParam('sqlite', true));
+          if (this.modal === m) m.entries = data.entries;
+        } catch (e) { if (this.modal === m) m.error = e.message; }
       },
       async openDb(name) {
         try { this.openModal('db', { db: await api('GET', '/sqlite/databases/' + encodeURIComponent(name) + this.projectParam('sqlite', true)) }); } catch (e) { this.toast(e.message, 'danger'); }

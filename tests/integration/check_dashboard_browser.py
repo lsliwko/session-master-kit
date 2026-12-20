@@ -201,6 +201,54 @@ async function checkView() {
   })()`);
   for (const key of ['headers', 'body', 'cache', 'offline', 'server', 'recovered', 'draft'])
     check('view refresh ' + key, refresh[key] === true, JSON.stringify(refresh));
+  const concurrent = await js(`(async () => {
+    const nativeFetch = window.fetch, requests = [], results = {};
+    view.layout.hidden = ['refusals'];
+    let release, held, round = 1;
+    function hold() { held = new Promise(resolve => { release = resolve; }); }
+    hold();
+    window.fetch = async url => {
+      const query = new URL(url, location.href).searchParams, ids = query.get('ids').split(',');
+      const stats = ids.includes('providers'), n = round;
+      requests.push({ids, stats, n, known:query.get('known'), project:query.get('project')});
+      if (stats) await held;
+      if (stats && n === 3) return {ok:false,status:503,json:async () => ({error:{message:'stats busy'}})};
+      const panels = Object.fromEntries(ids.map(id => [id, {version:'v'+n, data:{n,open:[],recent_done:[]}}]));
+      return {ok:true, json:async () => ({ok:true, data:{generated_at:'round'+n, panels}})};
+    };
+    try {
+      const initial = view.refresh();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const before = view.generatedAt;
+      round = 2;
+      const tick = view.poll();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      results.progress = ['tasks','questions','sqlite'].every(k => view.d(k)?.n === 2);
+      results.scoped = requests.some(r => r.n === 2 && r.ids.includes('tasks') && r.project === 'home' && r.known.includes('tasks=v1'));
+      results.single = requests.filter(r => r.stats).length === 1 && !requests.some(r => r.ids.includes('refusals'));
+      results.time = view.generatedAt === before;
+      release();
+      await Promise.all([initial, tick]);
+      results.order = view.d('context')?.n === 2 && view.d('providers')?.n === 1 && view.generatedAt === 'round1';
+      round = 3;
+      await view.poll();
+      hold();
+      round = 4;
+      const retry = view.poll();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      results.failure = view.error === 'stats busy' && view.d('tasks')?.n === 4 && view.generatedAt === 'round1';
+      round = 5;
+      const newer = view.refresh();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      results.bounded = requests.filter(r => r.n >= 4 && r.stats).length === 1 && view.d('tasks')?.n === 5;
+      release();
+      await Promise.all([retry, newer]);
+      results.recovery = !view.error && view.d('providers')?.n === 5 && view.generatedAt === 'round5';
+      return results;
+    } finally { release(); window.fetch = nativeFetch; }
+  })()`);
+  for (const key of ['progress', 'scoped', 'single', 'time', 'order', 'failure', 'bounded', 'recovery'])
+    check('view independent refresh ' + key, concurrent[key] === true, JSON.stringify(concurrent));
   await loadView();
   const versions = await js(`(async () => {
     const results = {};
@@ -427,6 +475,8 @@ async function checkPanels() {
       await checkPanelControls(L, theme);
       if (theme === 'light') {
         await checkSemanticSearch(L);
+        await checkConsolidations(L);
+        await checkTaskLoop(L);
         await checkEmbeddingModel(L);
         await checkQuestionSearch(L);
       }
@@ -1033,27 +1083,131 @@ async function checkCompactions(size, theme) {
     `closed ${closed} focus on ${closed ? await js(`document.activeElement.outerHTML.slice(0, 80)`) : ''}`);
 }
 
+async function checkTaskLoop(size) {
+  const result = await js(`(async () => {
+    const view = Alpine.$data(document.body), original = window.fetch;
+    const link = document.querySelector('#task-loop-settings'), dlg = document.querySelector('#dlg');
+    if (!link || !link.offsetWidth) return 'missing Task Loop control';
+    const get = selector => dlg.querySelector(selector);
+    const changed = (selector, value) => {
+      const el = get(selector);
+      el.value = value;
+      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', {bubbles:true}));
+    };
+    let rows = [
+      {id:'task_review', kind:'reminder', source:'plugin: task_progress', text:'Review open tasks', enabled:true, seconds:3600, timing:'Every'},
+      {id:'task:sync', kind:'task', source:'user', title:'Daily sync', text:'Sync <b>tasks</b>', enabled:false, seconds:86400, timing:'Every'},
+      {id:'doc_consolidation', kind:'special', source:'system', text:'Suggest similar documents', enabled:true, seconds:null, timing:'Daily'},
+      {id:'plugin:sample:remind', kind:'special', source:'plugin: sample', text:'Remind', enabled:true, seconds:1, timing:'Minimum interval'}
+    ];
+    let writes = 0;
+    window.fetch = async (url, init) => {
+      if (url !== '/api/v2/task-loop/nudges') return original(url, init);
+      if (init.method === 'PATCH') {
+        if (!writes++) return new Response(JSON.stringify({ok:false,error:{message:'Try again'}}), {status:400});
+        rows = JSON.parse(init.body).rows;
+      }
+      return new Response(JSON.stringify({ok:true, data:{rows}}));
+    };
+    try {
+      const shown = new Promise(resolve => dlg.addEventListener('shown.bs.modal', resolve, {once:true}));
+      link.click();
+      await shown;
+      await Alpine.nextTick();
+      const body = get('.modal-body');
+      if (dlg.getAttribute('aria-label') !== 'Task Loop' || view.isDirty()) return 'dialog state';
+      for (const row of rows) {
+        const label = get('[data-nudge="' + row.id + '"] [data-nudge-source]');
+        if (!label?.offsetWidth || label.textContent !== row.source) return 'missing source ' + row.id;
+      }
+      if (body.scrollWidth > body.clientWidth || body.querySelector('b')) return 'overflow or rendered markup';
+      if (body.querySelectorAll('input[type=checkbox]').length !== 4 || get('[data-nudges=special] button') ||
+          get('[data-nudges=special] textarea') || get('[data-nudge=doc_consolidation] input[type=number]')) return 'controls';
+      get('[data-nudge=task_review] button').click();
+      get('[data-nudges=reminder] > button').click();
+      await Alpine.nextTick();
+      if (get('[data-nudges=reminder] [data-nudge-source]').textContent !== 'user') return 'new reminder source';
+      changed('[data-nudges=reminder] textarea', 'Follow up');
+      changed('[data-nudges=reminder] select', '60');
+      changed('[data-nudges=reminder] input[type=number]', '45');
+      get('[data-nudge=doc_consolidation] input').click();
+      get('[data-nudges=task] input[type=checkbox]').click();
+      await Alpine.nextTick();
+      if (!view.isDirty() || !dlg.querySelector('form').checkValidity()) return 'edit state';
+      get('button[type=submit]').click();
+      while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
+      if (view.modal.error !== 'Try again' || !view.isDirty()) return 'lost edit';
+      const hidden = new Promise(resolve => dlg.addEventListener('hidden.bs.modal', resolve, {once:true}));
+      get('button[type=submit]').click();
+      await hidden;
+      const added = rows.find(r => r.id.startsWith('custom_'));
+      if (writes !== 2 || rows.length !== 4 || !added || added.seconds !== 2700 || added.text !== 'Follow up' ||
+          !rows.find(r => r.id === 'task:sync').enabled || rows.find(r => r.id === 'doc_consolidation').enabled) return JSON.stringify(rows);
+      return '';
+    } finally { window.fetch = original; }
+  })()`);
+  check(size + ': Task Loop panel protected rows, edits, schedules and retry', result === '', JSON.stringify(result));
+}
+async function checkConsolidations(size) {
+  const result = await js(`(async () => {
+    const view = Alpine.$data(document.body), original = window.fetch;
+    const link = document.querySelector('#consolidation-history'), dlg = document.querySelector('#dlg');
+    if (!link) return 'missing history link';
+    const entry = {task: 19, ts: '2026-01-02 03:04', master: 'Reviewer', kept: 'guide.md',
+      sources: ['intro.md', 'docs/' + 'a'.repeat(120) + '.md'], result: 'Merged <b>examples</b>'};
+    const path = '/api/v2/sqlite/consolidations' + view.projectParam('sqlite', true);
+    let requests = 0;
+    window.fetch = async (url, init) => {
+      if (url !== path || init.method !== 'GET') return original(url, init);
+      return new Response(JSON.stringify({ok:true, data:{entries: requests++ ? [entry] : []}}));
+    };
+    try {
+      for (const populated of [false, true]) {
+        const shown = new Promise(resolve => dlg.addEventListener('shown.bs.modal', resolve, {once:true}));
+        link.click();
+        await shown;
+        await Alpine.nextTick();
+        const body = dlg.querySelector('.modal-body');
+        if (dlg.getAttribute('aria-label') !== 'Consolidation history') return 'dialog name';
+        if (body.scrollWidth > body.clientWidth || body.querySelector('b')) return 'overflow or rendered markup';
+        const expected = populated ? ['T19', entry.ts, entry.master, entry.kept, ...entry.sources, entry.result] : ['No document consolidations'];
+        if (!expected.every(value => body.innerText.includes(value))) return body.innerText || 'empty';
+        const hidden = new Promise(resolve => dlg.addEventListener('hidden.bs.modal', resolve, {once:true}));
+        dlg.querySelector('.btn-close').click();
+        await hidden;
+      }
+      return requests === 2 ? '' : 'request count ' + requests;
+    } finally { window.fetch = original; }
+  })()`);
+  check(size + ': consolidation history loads on demand and renders empty and populated records safely', result === '', result);
+}
 async function checkSemanticSearch(size) {
   const name = size + ': question search and docs semantic switches';
   await waitFor("!!document.querySelector('#semantic-questions') && !!Alpine.$data(document.body).d('providers')", 6000);
   const result = await js(`(async () => {
     const view = Alpine.$data(document.body), ask = view.askConfirm;
     const docs = document.querySelector('#semantic-docs'), questions = document.querySelector('#semantic-questions');
-    if (!docs?.checked || !questions?.checked) return 'defaults';
-    let prompt;
+    const suggest = document.querySelector('#suggest-doc-consolidations');
+    if (!docs?.checked || !questions?.checked || !suggest?.checked) return 'defaults';
+    if (!suggest.closest('label').title.includes('verified duplicates')) return 'tooltip';
+    let prompt, wantSuggestions = true;
     view.askConfirm = (title, body) => { prompt = body; };
     try {
       for (const [box, d, q, expected] of [
+        [suggest, true, true, 're-embed Questions and docs in'],
         [docs, false, true, 're-embed Questions in'],
         [questions, false, false, 'No re-embedding'],
         [docs, true, false, 're-embed docs in'],
-        [questions, true, true, 're-embed Questions and docs in']
+        [questions, true, true, 're-embed Questions and docs in'],
+        [suggest, true, true, 're-embed Questions and docs in']
       ]) {
         box.click();
         while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
         await view.refresh();
         await Alpine.nextTick();
         const panel = view.d('sqlite');
+        if (box === suggest) wantSuggestions = !wantSuggestions;
+        if (panel.suggest_doc_consolidations !== wantSuggestions || suggest.checked !== wantSuggestions) return 'suggestions';
         if (panel.semantic_docs !== d || panel.semantic_questions !== q ||
             docs.checked !== d || questions.checked !== q) return box.id + ' refresh';
         if (!!document.querySelector('[data-question-search] button') !== (d || q)) return 'setup ' + d + q;

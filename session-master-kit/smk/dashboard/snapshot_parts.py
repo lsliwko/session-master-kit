@@ -236,6 +236,8 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			sources[key] = (prov_name, session_id, path, log_path)
 		return {"compaction_count": count, "last_compaction": last, "compaction_key": key if summary is not None else None}
 
+	# Native observations have no verified output source or context gauge. Never resolve their IDs as CLI logs.
+	active_agents = {name: reg for name, reg in active_agents.items() if not reg.get("native")}
 	agent_stats = _active_agent_stats(active_agents, stats_rows + context_rows, lock)
 	unread_by_agent = _unread_by_agent(active_agents, *live["_inbox"])
 	subagent_contexts = []
@@ -293,6 +295,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			**render._recorded_session_timing(r),
 			"state": reg.get("execution", "RUNNING"),
 		})
+	native_contexts = [{key: row[key] for key in ("project_id", "name", "state", "provider", "native_id",
+	                   "native_path", "tasks", "devices", "run_id") if key in row}
+	                   for row in live.get("procs", ()) if row.get("native_id") and row["state"] in ("RUNNING", "WAITING", "FINISHING")]
 	master_row = latest_row if owner_found or not owner_id else {}
 	context = {
 		"last_tokens": latest_ctx,
@@ -306,7 +311,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		"tuned": bool(limits.get("tuned")),
 		"tuning": _context_tuning_summary(),
 		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
-		"subagents": subagent_contexts[:50],
+		"subagents": subagent_contexts[:50] + native_contexts,
 	}
 	return context, limits, agent_sources, sources
 

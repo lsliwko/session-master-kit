@@ -397,11 +397,13 @@ def loop_step(now=None):
 
 	Return one summary line, or None when nothing was done and no warning is new (an unchanged warning counts as new again after 7 days).
 	The state is written before the work, so a crash or a slow part is not repeated every round; OSError when it cannot be written."""
-	signals.emit("loop_tick", now=time.time() if now is None else now)
+	from smk.upkeep import doc_consolidate
+	now = time.time() if now is None else now
+	signals.emit("loop_tick", now=now)
+	doc_consolidate.loop_step(now)
 	conf = settings()
 	if not conf["enabled"]:
 		return None
-	now = time.time() if now is None else now
 	fence = M.current_fence_token()
 	state = M._read_state_json(_state_path(), dict)
 	if state.get("fence") == fence and 0 <= now - _num(state.get("last")) < conf["interval_hours"] * 3600:

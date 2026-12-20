@@ -14,6 +14,7 @@ from smk.agents import overview
 from smk.agents import registry
 from smk.agents import status_files
 from smk.agents import workdirs
+from smk.providers.models import agent_launch_mode
 from smk.session import file_locks
 from smk.session import home
 from smk.session import locking
@@ -212,6 +213,35 @@ def _text_brief_tasks(ledger, tasks, label):
 		details.append("\n".join([title, body if body != title.partition(" | ")[2] else "",
 		                         *re.findall(r"(?m)^- " + ledger.AMEND_KEY + r": (.*(?:\n[ \t].*)*)", entry)]).strip())
 	return "\n\n".join(details)
+
+
+def _launch_preference(provider):
+	"""Translate the project's preference into advice the current host can use."""
+	mode = agent_launch_mode(provider, P.saved_settings(home.STATE, home.CONFIG))
+	if mode == "auto":
+		return None
+	if mode != "process" and provider == processes.session_provider():
+		if provider == "gpt":
+			fresh = mode == "native_fresh"
+			return dict(mode="native", context="fresh" if fresh else "inherited", tool="spawn_agent",
+			            options={"fork_turns": "none" if fresh else "all"})
+		if provider == "claude" and mode == "native_fresh":
+			return dict(mode="native", context="fresh", tool="Agent", options={})
+	return dict(mode="process", tool="agent-run", options={})
+
+
+def _brief_launch_hint(provider):
+	"""Keep launch advice with the master, outside the worker prompt."""
+	pref = _launch_preference(provider)
+	if not pref:
+		return
+	if pref["mode"] == "process":
+		print(f"# master.py brief: prefer a separate process via agent-run JOB FILE --provider {provider}.", file=sys.stderr)
+		return
+	args = ", ".join(f"{key}={json.dumps(value)}" for key, value in pref["options"].items())
+	tool = pref["tool"] + (f"({args})" if args else "")
+	print(f"# master.py brief: prefer {tool} with {pref['context']} context and a self-contained brief. "
+	      "Use agent-run if unavailable.", file=sys.stderr)
 
 
 def _brief_effort_text(text, provider, model, effort):
@@ -438,6 +468,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 			raise KitError(f"{wpath}: file exists, not overwritten")
 		where = write or home.rel_repo_path(wpath)
 		print(f"# master.py brief: brief of the successor written to {where}")
+	_brief_launch_hint(provider)
 	if not original:
 		print(f"# master.py brief: no original brief of {job} found: fill its path in point 2", file=sys.stderr)
 	if not register:
@@ -454,7 +485,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 		data = f.read(8192)
 		nl = "\r\n" if b"\r\n" in data else "\n"
 		f.write(((nl if data and not data.endswith(b"\n") else "") + "- %s successor briefed: %s%s" % (timefmt.format_local(fmt="%Y-%m-%d %H:%M"), where, nl)).encode())
-	print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}): start a fresh agent with this brief now", file=sys.stderr)
+	print(f"# master.py brief: registered agent {job} (owner {owner}, status file {status}): start the successor with this brief now", file=sys.stderr)
 
 
 def _brief_parse(a):
@@ -729,6 +760,8 @@ def brief(job, model=None, board=None, owner=None, register=True, continues=None
 	_brief_fill(a)
 	_brief_write(a)
 	_brief_register(a)
+	if not a.register_only:
+		_brief_launch_hint(a.provider)
 
 
 def _brief_check_warnings(text):
@@ -818,4 +851,8 @@ def brief_launch(job, path=None, provider=None):
 		registry.agent_add(owner, job, f"brief-launch {description}", status[1], quiet=True, tasks=tasks, brief_path=bpath,
 		          work_dir=work[1].strip() if work and work[1].strip() != "none" else None,
 		          job_kind=kind[1] if kind else None, reasons=reasons, provider=provider, model=model, effort=effort, context_limit=limit)
-	print(json.dumps(dict(job=job, brief=bpath, provider=provider, tier=tier, effort=effort, tool_input=inp), indent=2))
+	result = dict(job=job, brief=bpath, provider=provider, tier=tier, effort=effort, tool_input=inp)
+	preference = _launch_preference(provider)
+	if preference:
+		result["launch_preference"] = preference
+	print(json.dumps(result, indent=2))

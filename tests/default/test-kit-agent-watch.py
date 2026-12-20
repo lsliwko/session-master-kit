@@ -166,6 +166,15 @@ class TestWatchdogLiveSigns(Fx):
 		rc, out = self.run_k("prompt-hook", stdin=PAYLOAD)
 		self.assertIn("WATCHDOG", out)
 
+	def test_watchdog_prompt_switch(self):
+		"""Turning off watchdog notifications leaves the alert available after re-enabling."""
+		self.stalled_agent("watchswitch")
+		settings = os.path.join(self.state, "general-settings.json")
+		put_json(settings, {"task_loop_nudges": {"watchdog": {"enabled": False}}})
+		self.assertNotIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+		put_json(settings, {"task_loop_nudges": {"watchdog": {"enabled": True}}})
+		self.assertIn("WATCHDOG", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+
 	def test_registered_live_process_suppresses_the_nag(self):
 		"""Check: registered live process suppresses the nag."""
 		self.stalled_agent("procjob")
@@ -256,6 +265,7 @@ class TestDoneReportForwarding(Fx):
 		self.run_k("claim", "newmaster")
 		self.run_k("agent-add", "--from", "oldmaster", "jobh", "work", "--status", "docs/agent-status/jobh.md")
 		self.status("jobh", ["- working", "STATUS: FAILED could not compile"])
+		put_json(os.path.join(self.state, "general-settings.json"), {"task_loop_nudges": {"watchdog": {"enabled": False}}})
 		self.run_k("prompt-hook", stdin=PAYLOAD)
 		txt = self.inbox_text()
 		self.assertIn("AGENT jobh FAILED", txt)

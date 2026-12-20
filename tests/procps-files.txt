@@ -1,5 +1,5 @@
-# Python test files that run in the Linux image WITH procps (tests/test-kit-linux.sh sets TEST_KIT_ONLY_FILE to this list); the two other images run the whole suite.
-# Selection rule: with /proc (every Linux) the kit reads the process table without `ps`, so the image differs only for a test file that
+# Python test files that run in the Linux image WITH procps. tests/test-kit-linux.sh sets TEST_KIT_ONLY_FILE to this list, and the two other images run the whole suite.
+# Selection rule. With /proc (every Linux) the kit reads the process table without `ps`, so the image differs only for a test file that
 #   - starts or looks for `ps` / `pkill` itself, or tests the `ps` fallback of the process table (_rows_ps, proc_table_snapshot, has_proc), or
 #   - exercises process lifecycle code: locks and leases, keep-awake, maintenance, work sweep, task loop, crash safety, machine runs, agent watch.
 # A test file that starts a child process but does not look at the process table or `ps` is not listed. tests/default/test-kit-parallel-test-runner.py checks the names.

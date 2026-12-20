@@ -69,7 +69,9 @@ def status(settings):
 			result["note"] = "Set Ollama to a local loopback address."
 			return result
 		last, reason, needs_setup = _last
-		if provider.get("model_discovery") == "unavailable":
+		if provider.get("model_probe_timeout"):
+			result.update(needs_setup=False, note="Ollama model discovery timed out. Retry shortly.")
+		elif provider.get("model_discovery") == "unavailable":
 			result["note"] = "Start local Ollama and retry."
 		elif provider.get("model_discovery") in ("available", "empty") and not {model, model + ":latest"}.intersection(provider.get("installed_models") or []):
 			result["note"] = f"Install {model} in local Ollama or select a different model."

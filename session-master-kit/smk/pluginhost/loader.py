@@ -32,7 +32,7 @@ open = PC.text_open  # text files are UTF-8 on every OS
 # Project features beside an unmodified master.py: every <plugin folder>/*.py with a register(api) function (INSTRUCTIONS.md
 # "Plugins"). Plugins are local project code with the same trust as master.py; the kit never downloads plugins. A plugin that fails to
 # load is reported in one line (name + error) and skipped; an exception in a plugin callback is reported and never fails master.py.
-PLUGIN_API_VERSION = "10.2.0"	# 10.1.0: on_prompt (UserPromptSubmit), on_post_tool (PostToolUse); 10.2.0: t_tokens event
+PLUGIN_API_VERSION = "11.0.0"	# loop_tick subscriptions require an explicit interval
 PLUGIN_EVENTS = ("agent_add", "agent_done", "worker_started", "worker_exited", "proc_add", "proc_end", "q_add", "q_answer", "t_add", "t_status", "t_done", "handover_check",
                  # 10.1.0: kit actions
                  "master_claim", "inbox_post", "q_asked", "brief_written", "after_demo_queued", "after_demo_done",
@@ -104,10 +104,16 @@ class _UnknownEvent(ValueError):
 	"""Signal a registration error without echoing the supplied event."""
 
 
+class _InvalidInterval(ValueError):
+	"""Identify invalid loop subscriptions without echoing plugin input."""
+
+
 def _oneline(ex):
 	"""Return an exception category without formatting a plugin's message or arguments."""
 	if isinstance(ex, _UnknownEvent):
 		return "ValueError: unknown event (custom events: plugin.<plugin>.<event>)"
+	if isinstance(ex, _InvalidInterval):
+		return "ValueError: api.on requires a positive integer interval_seconds for loop_tick only"
 	import sqlite3
 	if type(ex) is sqlite3.OperationalError:
 		return "OperationalError"
@@ -253,12 +259,25 @@ class PluginAPI:
 		resume, clear or compact). Runs in `master.py session-hook` (SessionStart); texts joined like on_prompt."""
 		return self._add("session", func)
 
-	def on(self, event, func):
-		"""func(payload) for a lifecycle event (PLUGIN_EVENTS); payload is a read-only mapping with "event" and "time"."""
+	def on(self, event, func, *, interval_seconds=None):
+		"""Subscribe to a read-only event payload. For loop_tick, specify the minimum whole seconds between calls."""
 		if event not in PLUGIN_EVENTS and not (isinstance(event, str) and _PLUGIN_EVENT_CUSTOM.match(event)):
 			raise _UnknownEvent("unknown event (custom events: plugin.<plugin>.<event>)")
 		if not callable(func):
 			raise TypeError("on(%s): func is not callable" % event)
+		if event == "loop_tick":
+			if type(interval_seconds) is not int or not 1 <= interval_seconds <= 2**53 - 1:
+				raise _InvalidInterval("on(loop_tick): interval_seconds must be a positive integer in 1..9007199254740991")
+			name = getattr(func, "__name__", None) or type(func).__name__
+			key = f"plugin:{self.name}:{name.replace(':', '_')}"
+			entries = self._rec.setdefault("loop_intervals", [])
+			count = sum(1 for item in entries if item["id"] == key or item["id"].startswith(key + ":")) + 1
+			label = name.strip("_<>").replace("_", " ").capitalize() or "Callback"
+			if count > 1:
+				key, label = f"{key}:{count}", f"{label} ({count})"
+			entries.append(dict(id=key, plugin=self.name, text=label, seconds=interval_seconds))
+		elif interval_seconds is not None:
+			raise _InvalidInterval("interval_seconds applies only to loop_tick")
 		self._rec["events"].setdefault(event, []).append(func)
 		return func
 
@@ -713,6 +732,31 @@ def _payload_fields(payload):
 	return out
 
 
+def loop_intervals():
+	"""Registered callback defaults for the Task Loop panel, excluding skipped and failed plugins."""
+	return [dict(row) for rec in loaded_plugins() for row in rec.get("loop_intervals", ())]
+
+
+def _tick_due(rec, index, settings):
+	"""Claim one callback's interval before calling it, even when its previous attempt raised."""
+	entry = rec["loop_intervals"][index]
+	key = entry["id"]
+	edit = settings.get(key) if isinstance(settings, dict) else None
+	seconds = entry["seconds"]
+	if isinstance(edit, dict):
+		if edit.get("enabled") is False:
+			return False
+		value = edit.get("seconds")
+		if type(value) is int and 1 <= value <= 2**53 - 1:
+			seconds = value
+	last = rec.setdefault("last_tick", {})
+	now = time.monotonic()
+	if key in last and now - last[key] < seconds:
+		return False
+	last[key] = now
+	return True
+
+
 def plugin_event(event, **payload):
 	"""Call every plugin's callbacks for EVENT with a read-only payload; never raises."""
 	try:
@@ -721,8 +765,12 @@ def plugin_event(event, **payload):
 		if not recs:
 			return
 		data = types.MappingProxyType(dict(_payload_fields(payload), event=event, time=timefmt.format_local()))
+		if event == "loop_tick":
+			settings = home.P.saved_settings(home.STATE, home.CONFIG).get("task_loop_nudges")
 		for rec in recs:
-			for f in rec["events"][event]:
+			for index, f in enumerate(rec["events"][event]):
+				if event == "loop_tick" and not _tick_due(rec, index, settings):
+					continue
 				plugin_call(rec, "event " + event, f, data)
 	except Exception:
 		pass

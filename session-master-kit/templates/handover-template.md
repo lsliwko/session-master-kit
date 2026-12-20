@@ -3,7 +3,7 @@
 `master.py claim` and `master.py handover-age` print `HANDOVER TOO BIG` over the limit (config `"handover": {"max_lines": 60, "max_chars": 5000}`).
 Rules: replace, never append history. Done items = one line each; older than today = delete (they live in the todo file's AUDIT lines,
 status files and the topic docs). Never the only copy of a rule. Details go into the topic doc, one pointer line here.
-`master.py handover-refresh` generates Running, Waiting and Next. The master maintains the remaining sections.
+`master.py handover-refresh` generates Running, Waiting and Next. The master maintains the other sections. Copy the block below and fill each placeholder.
 
 ```
 # Handover (rewrite after every major change)

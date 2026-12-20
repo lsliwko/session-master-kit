@@ -180,6 +180,16 @@ def post_question_action(_ctx, body, qid, action):
 	raise api_core.ApiError(409, "conflict", "This action is unavailable for the current question.")
 
 
+def patch_nudges(_ctx, body):
+	"""Save one complete reminder list under the general settings lock."""
+	if set(body) != {"rows"}:
+		raise api_core.ApiError(400, "bad_request", "Expected rows only")
+	ok, payload = settings._save_general_settings(nudge_rows=body["rows"])
+	if not ok:
+		raise api_core.ApiError(422, "unprocessable", payload["error"])
+	return 200, payload
+
+
 def patch_settings(_ctx, body):
 	"""Change provider settings; only the keys present in the body change."""
 	unknown = sorted(set(body) - set(api_core.SETTINGS_KEYS))

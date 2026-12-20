@@ -380,12 +380,12 @@ def plugin_differences(target, dry=False):
 	print("Project plugin drift:")
 	for name, reason, path in rows:
 		label = "has local edits" if reason == "local edits" else reason
-		if dry and name == "task_progress.py" and path and reason in ("local edits", "unknown baseline"):
+		refresh = False
+		if dry and name == "task_progress.py" and path:
 			from smk.base.errors import KitError
 			from smk.install.ledger_upgrade import Upgrade
 			try:
-				if Upgrade(target, dest, config, os.path.dirname(record))._progress_update():
-					label = "stock plugin, will be upgraded"
+				refresh = bool(Upgrade(target, dest, config, os.path.dirname(record))._progress_update())
 			except (KitError, OSError, ValueError):
 				pass  # Keep the original drift report for a custom writer or an incomplete checkout.
 		line = "  %s [%s]" % (name, label)
@@ -393,6 +393,9 @@ def plugin_differences(target, dry=False):
 			line += ": python3 -I %s --diff %s %s" % (PC.quote_arg(os.path.join(M.KIT_DIR, "installer.py")),
 			        PC.quote_arg(path), PC.quote_arg(os.path.join(src, name)))
 		print(line)
+		if refresh:
+			print("    WARNING: The installer would replace task_progress.py and overwrite local edits. "
+			      "No backup would remain after success. Check whether you need to reapply customizations.")
 
 
 _SELF_RESTART_FROM = (11, 1, 0)	# first kit version whose dashboard and task loop restart themselves after the kit files changed
@@ -709,6 +712,35 @@ def _project_upgrade(target, dest):
 	return Upgrade(target, dest, config, folders.state_dir(target, config, use_environment=False))
 
 
+def _seed_provider_settings(project, dry=False):
+	"""Initialize an unconfigured project's Providers settings once, in the target's own state folder."""
+	from smk.project import folders
+	from smk.search import embedding_model
+	path = project.state / "general-settings.json"
+	if os.path.lexists(path) or (project.root / "tools/session-master/master.py").is_file():
+		return
+	if any(key in project.config for key in ("general_settings", "model_tiers", "provider_quotas", "context_cap", "main_context")):
+		return
+	owner = folders.state_owner(project.state)
+	if owner and not folders._same_project(owner, project.root):
+		return
+	enabled = ["claude", "gpt", "ollama"]
+	if dry:
+		print(f"Providers: would enable {', '.join(enabled)} in {path}")
+		return
+	rules = {pid: dict(_PM.provider(pid).DEFAULT_RULE) for pid in ("claude", "gpt", "gemini", "opencode", "copilot")}
+	rules["gpt"].update(master_context=272000, master_soft=250000, agent_context=250000)
+	# Use the shipped tier tables before any machine-local model selection.
+	tiers = {pid: type(_PM.provider(pid)).TIERS for pid in ("gpt", "gemini", "opencode", "copilot")}
+	settings = dict(follow_master_only=False, enabled_providers=enabled, provider_rules=rules, model_tiers=tiers,
+	                quota_thresholds=dict(warn_below_pct=5, block_below_pct=2, skip_exhausted=True),
+	                ollama_embed_model=embedding_model({}))
+	with PC.state_files().locked(str(path)):
+		if not os.path.lexists(path):
+			_atomic_write(str(path), json.dumps(settings, indent=2) + "\n")
+			print(f"Providers: enabled {', '.join(enabled)} in {path}")
+
+
 def _install_checked(target, dest, prune, self_test, marker):
 	"""Keep legacy writers out of the snapshot until code and data have switched together."""
 	from smk.project import folders
@@ -734,13 +766,13 @@ def _install_checked(target, dest, prune, self_test, marker):
 		except (Exception, KeyboardInterrupt) as ex:
 			print(f"install: cannot prepare ledger upgrade: {ex}", file=sys.stderr)
 			return 1
-		code = _install_files(target, dest, prune, self_test, marker, upgrade)
+		code = _install_files(target, dest, prune, self_test, marker, upgrade, project)
 		if code == 0:
 			project.cleanup_progress()
 		return code
 
 
-def _install_files(target, dest, prune, self_test, marker, upgrade):
+def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 	"""Copy the kit to DEST, test it and put the previous version back when that fails -> exit code (see install_kit).
 
 	MARKER: open file <kit folder>/.state/install.pending. It holds "first" or "upgrade" from the first copied file until DEST is complete
@@ -793,6 +825,8 @@ def _install_files(target, dest, prune, self_test, marker, upgrade):
 			print("self-test: the installed kit works")
 		if not failed and upgrade:
 			upgrade.apply()
+		if not failed and first:
+			_seed_provider_settings(project)
 	except (Exception, KeyboardInterrupt) as ex:
 		failed = [("install", "%s: %s" % (type(ex).__name__, ex))]
 	if not failed:
@@ -1028,6 +1062,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 			M._submod("machine_runs").register_project(target, folder)
 	upgrade = _project_upgrade(target, dest)
 	if dry:
+		if not kit_payload(dest):
+			_seed_provider_settings(upgrade, dry=True)
 		from smk.base.errors import KitError
 		try:
 			if upgrade._data_needed():

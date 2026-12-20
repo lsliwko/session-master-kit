@@ -97,7 +97,7 @@ with patch.dict(os.environ, E, clear=True), patch.object(sys, "path", [os.path.j
 for a in BASE:
 	run(P, E, *a)
 rc, out, err = run(P, E, "plugins", "--check")
-ok(rc == 0, "plugin with requires >=10.2 loads (plugin API 10.2.0)")
+ok(rc == 0, "plugin with requires >=10.2 loads")
 
 # ---- link agents to tasks
 rc, out, err = run(P, E, "brief", "job1-20260110", "--model", "sonnet", "--task", "T1")

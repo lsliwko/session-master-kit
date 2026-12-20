@@ -3,6 +3,7 @@ import os
 import re
 import sys
 from smk.base.errors import KitError
+from smk.base import task_waits, timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
@@ -139,6 +140,35 @@ def _picture_names(e):
 	rows = [row for row, _ in q_picture_entries(e)]
 	return ", ".join(f'{row["option"]} {row["name"]}' if "option" in row else row["name"]
 	                 for row in sorted(rows, key=lambda row: row.get("option", "Z")))
+
+
+def _blocker_note_labels(notes):
+	"""Date only the revision that wrote the displayed note. Estimates can carry it forward."""
+	wanted = {f"T{tid}/progress": tid for tid, note in notes.items() if task_waits.manual(note)["reason"] != "No reason recorded"}
+	if not wanted:
+		return {}
+	previous, labels = {}, {}
+	today = timefmt.format_local(fmt="%Y-%m-%d")
+	for revision in revisions.history(places.ledger_path()):
+		for key in wanted.keys() & revision["put"].keys():
+			tid = wanted[key]
+			note = revision["put"][key].get("note") or ""
+			if note == previous.get(tid):
+				continue
+			previous[tid] = note
+			labels.pop(tid, None)
+			if revision["op"] in ("progress-state", "snooze") or " ".join(note.split()) != notes[tid]:
+				continue
+			stamp = revision["ts"].strip()
+			when = timefmt.parse_local(stamp)
+			if when is None:
+				stamp = revision.get("date")
+				when = timefmt.parse_local(stamp, "%Y-%m-%d")
+			if when is not None:
+				date = timefmt.format_local(when, "%Y-%m-%d")
+				label = timefmt.format_local(when, "%H:%M") if date == today and ":" in stamp[11:16] else date
+				labels[tid] = f" (note from {label})"
+	return labels
 
 
 def _display_task_block(block, wait, links=False):

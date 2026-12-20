@@ -427,31 +427,28 @@ class Upgrade:
 		return candidates
 
 	def _progress_update(self):
-		"""Replace only a stock progress writer at the standard project-local path."""
+		"""Refresh the enabled progress writer at the standard project-local path, including local edits."""
 		candidates = self._progress_plugins() or ()
 		path = next((p for p in candidates if p.is_file()), None)
 		if not path:
 			return None
 		data = path.read_bytes()
-		if b"task_progress.db" not in data:
+		if path != self.plugin or path.resolve() != self.root.resolve() / path.relative_to(self.root):
+			if b"task_progress.db" in data:
+				raise KitError(f"Local progress writer still uses SQLite. Resolve the conflict before upgrading: {path}")
 			return None
-		previous = state_files.read_json(str(self.state / "plugin-examples.json"), {}, dict)
-		known = {previous.get(self.plugin.name), "4d313a6f8cdd3e80e81d7ef9d46af376a3b52cbf4d68da6b00ad255d3c4afb72",
-		         "3ebe3f8b0a09b12ef4eb69758540a23c51cc928d9c56017af212308aa4236c11"}  # 12.6.2
-		if (path != self.plugin or self.plugin.is_symlink() or self.plugin.parent.is_symlink() or
-		        hashlib.sha256(data).hexdigest() not in known):
-			raise KitError(f"Local progress writer still uses SQLite. Resolve the conflict before upgrading: {path}")
 		source = Path(__file__).resolve().parents[3] / "examples" / "plugins" / self.plugin.name
-		if not source.is_file() or b"def ledger_changes(" not in source.read_bytes():
+		replacement = source.read_bytes() if source.is_file() else None
+		if not replacement or b"def ledger_changes(" not in replacement:
 			raise KitError(f"The new task progress plugin is missing from {source}. Install from the complete kit.")
-		return data, source.read_bytes()
+		return (data, replacement) if data != replacement else None
 
 	def archives(self):
 		"""List legacy ledger archives in filename order."""
 		return sorted((self.path.parent / "archive").glob("ledger-*.jsonl"))
 
 	def needed(self):
-		"""Determine whether the stock plugin or legacy ledger data needs upgrading."""
+		"""Determine whether the progress plugin or legacy ledger data needs upgrading."""
 		self.plugin_update = self._progress_update()
 		return self.plugin_update is not None or self._data_needed()
 
@@ -683,16 +680,17 @@ class Upgrade:
 		return changes
 
 	def apply(self):
-		"""Switch the stock plugin and ledger within the installer's recovery window."""
-		if self.plugin_update and self.plugin.read_bytes() != self.plugin_update[0]:
+		"""Switch the progress plugin and ledger within the installer's recovery window."""
+		if self.plugin_update and self._progress_update() != self.plugin_update:
 			raise KitError(f"Progress plugin changed during install: {self.plugin}")
 		if self._data_needed():
 			self._convert()
 		if self.plugin_update:
 			if not (self.recovery / "ready").exists():
 				self._save()
+			print(f"WARNING: Replacing {self.plugin} will overwrite local edits. No backup will remain after success.", flush=True)
 			state_files.write_file(str(self.plugin), self.plugin_update[1])
-			print(f"Updated stock progress plugin {self.plugin}")
+			print(f"WARNING: Replaced {self.plugin}. Check whether you need to reapply customizations.")
 
 	def _convert(self):
 		"""Convert legacy data and replace ledger outputs within the recovery window."""

@@ -4,6 +4,7 @@ import re
 import urllib.parse
 
 from smk.base import timefmt
+from smk.base.errors import KitError
 from smk.dashboard import actions_questions
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
@@ -20,6 +21,7 @@ from smk.dashboard import snapshot
 from smk.dashboard import snapshot_live
 from smk.dashboard import task_tokens
 from smk.dashboard import tasks
+from smk.ledger import records, revisions
 from smk.ledger.fact_cache import DATABASE_NAME as FACT_CACHE_NAME
 
 
@@ -430,6 +432,38 @@ def _db_description(db):
 	if db.get("name") == FACT_CACHE_NAME and "facts" in have:
 		return "Temporary cache of verified ledger objects shared by the dashboard and question writers."
 	return next((text for needed, text in DB_KINDS if all(n in have for n in needed)), "")
+
+
+def get_nudges(_ctx, _query):
+	"""Return the configured reminder rows, including the shared SQLite switch."""
+	from smk.pluginhost import loader
+	from smk.upkeep import nudges
+	config = shared.M.CONFIG
+	return {"rows": nudges.editor_rows(config, shared.P.saved_settings(shared.M.STATE, config), loader.loop_intervals())}
+
+
+def get_consolidations(_ctx, query):
+	"""Read explicit consolidation receipts from one ledger revision, including archived tasks."""
+	project = _scope({}, query, {"sqlite"}).get("_project_id")
+	try:
+		events = records.facts(revisions.load(shared.ledger.ledger_path()))
+	except (KitError, OSError):
+		raise api_core.ApiError(503, "unavailable", "Document consolidation history could not be read.")
+	entries = []
+	for event in reversed(events):
+		if event["kind"] != "t" or event["event"] != "done" or event.get("outcome", "done") != "done":
+			continue
+		info = event.get("doc_consolidation")
+		if not isinstance(info, dict) or (project and project != event["project_id"]):
+			continue
+		sources = info.get("sources")
+		if not isinstance(sources, list) or not sources:
+			continue
+		if not all(isinstance(s, str) and s.strip() for s in (info.get("kept"), info.get("master"), event.get("ts"), *sources)):
+			continue
+		entries.append(dict(task=event["id"], ts=event["ts"], master=info["master"], kept=info["kept"],
+		                    sources=sources, result=event.get("text", ""), project_id=event["project_id"]))
+	return {"entries": entries}
 
 
 def get_database(_ctx, _query, name):

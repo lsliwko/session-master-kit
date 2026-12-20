@@ -43,9 +43,10 @@ def ollama_base_url(value=None):
 	return _OL._base_url(value)
 
 
-def probe_ollama_models(timeout=0.5):
-	"""Return (status, models): available, empty, or unavailable for the local Ollama metadata endpoint."""
-	return _OL._probe_models(timeout) if _OL is not None else ("unavailable", [])
+def probe_ollama_models(timeout=0.5, *, report_timeout=False):
+	"""Return available, empty or unavailable. Setup checks can distinguish local timeouts."""
+	status, models = _OL._probe_models(timeout) if _OL is not None else ("unavailable", [])
+	return ("unavailable" if status == "timeout" and not report_timeout else status), models
 
 
 def _is_loopback_host(h):

@@ -230,26 +230,108 @@ class LedgerUpgrade(unittest.TestCase):
 		self.assertEqual(path.read_bytes(), old)
 		self.assertEqual(self.path.read_bytes(), before)
 
-	def test_stock_progress_12_6_2_with_stale_manifest(self):
-		"""Verify a recognized stock progress writer is upgraded despite a stale manifest hash."""
+	def test_stock_refresh_on_current_ledger(self):
+		"""Preview and replace an earlier stock plugin once without changing the ledger or leaving a copy."""
+		self.convert()
+		self.upgrade.discard()
+		before = self.path.read_bytes()
 		path = self.upgrade.plugin
 		path.parent.mkdir(parents=True, exist_ok=True)
-		path.write_bytes(b'connection = api.sqlite("task_progress.db")')
-		rows(self.state / "plugin-examples.json", {path.name: "older"})
-		with mock.patch.object(hashlib, "sha256") as digest:
-			digest.return_value.hexdigest.return_value = "3ebe3f8b0a09b12ef4eb69758540a23c51cc928d9c56017af212308aa4236c11"
-			self.assertTrue(self.upgrade.needed())
-		self.assertIn(b"def ledger_changes(", self.upgrade.plugin_update[1])
+		stock = b"def ledger_changes(): pass\n"
+		path.write_bytes(stock)
+		rows(self.state / "plugin-examples.json", {path.name: "0" * 64,
+		                                         "_outdated": {path.name: hashlib.sha256(stock).hexdigest()}})
+		with mock.patch.object(installer, "running_processes"), contextlib.redirect_stdout(io.StringIO()) as preview:
+			self.assertEqual(installer.install_kit(str(self.root), dry=True), 0)
+		self.assertIn("would replace task_progress.py", preview.getvalue())
+		self.assertIn("reapply customizations", preview.getvalue())
+		self.assertEqual(path.read_bytes(), stock)
+		self.assertIn("reapply customizations", self.install_progress())
+		self.assertEqual(path.read_bytes(), (Path(tkit.KIT).parent / "examples" / "plugins" / path.name).read_bytes())
+		self.assertEqual(self.path.read_bytes(), before)
+		self.assertFalse(self.upgrade.recovery.exists())
+		self.assertEqual(list(path.parent.glob("task_progress*")), [path])
+		self.assertNotIn("reapply customizations", self.install_progress())
 
-	def test_custom_progress_writer_preserved(self):
-		"""Verify a locally modified progress writer prevents migration without altering inputs."""
+	def test_stock_refresh_requires_standard_path(self):
+		"""Never create a missing plugin, follow links or refresh configured external plugins."""
+		path = self.upgrade.plugin
+		self.assertIsNone(self.upgrade._progress_update())
+		other = self.root / "external" / path.name
+		other.parent.mkdir()
+		other.write_bytes(b"def ledger_changes(): pass\n")
+		rows(self.state / "plugin-examples.json", {path.name: hashlib.sha256(other.read_bytes()).hexdigest()})
+		self.config["plugins"] = {"dirs": ["external"]}
+		self.assertIsNone(self.upgrade._progress_update())
+		self.config.pop("plugins")
+		path.parent.mkdir(parents=True, exist_ok=True)
+		path.write_bytes(other.read_bytes() + b"# customization")
+		self.config["plugins"] = {"disabled": ["task_progress"]}
+		self.assertIsNone(self.upgrade._progress_update())
+		self.config["plugins"] = {"enabled": ["other"]}
+		self.assertIsNone(self.upgrade._progress_update())
+		self.config.pop("plugins")
+		path.unlink()
+		try:
+			path.symlink_to(other)
+		except OSError:
+			self.skipTest("Symlinks unavailable")
+		self.assertIsNone(self.upgrade._progress_update())
+
+	def test_stock_refresh_failure(self):
+		"""Restore the original plugin if installation fails after replacing it."""
+		from smk.install.ledger_upgrade import state_files
+		self.convert()
+		self.upgrade.discard()
+		path = self.upgrade.plugin
+		path.parent.mkdir(parents=True, exist_ok=True)
+		stock = b"# Local edits\ndef ledger_changes(): pass\n"
+		path.write_bytes(stock)
+		write = state_files.write_file
+
+		def fail(target, value, *args, **kwargs):
+			"""Simulate a failure after the plugin replacement, allowing the restore write."""
+			result = write(target, value, *args, **kwargs)
+			if target == str(path) and value != stock:
+				raise OSError("interrupted replacement")
+			return result
+
+		with mock.patch.object(installer, "_copy_kit"), mock.patch.object(state_files, "write_file", fail), \
+		     contextlib.redirect_stderr(io.StringIO()) as err:
+			self.assertEqual(installer._install_checked(str(self.root), str(self.dest), False, False, io.StringIO()), 1)
+		self.assertIn("interrupted replacement", err.getvalue())
+		self.assertEqual(path.read_bytes(), stock)
+		self.assertFalse(self.upgrade.recovery.exists())
+
+	def test_custom_progress_refresh(self):
+		"""Refresh a modified current writer without a manifest and warn before and after the write."""
+		self.convert()
+		self.upgrade.discard()
+		path = self.upgrade.plugin
+		path.parent.mkdir(parents=True, exist_ok=True)
+		shipped = (Path(tkit.KIT).parent / "examples" / "plugins" / path.name).read_bytes()
+		path.write_bytes(shipped + b"\n# Local edits\n")
+		out = self.install_progress()
+		self.assertLess(out.index("WARNING: Replacing"), out.index("WARNING: Replaced"))
+		self.assertIn("overwrite local edits", out)
+		self.assertIn("No backup", out)
+		self.assertIn("reapply customizations", out)
+		self.assertEqual(path.read_bytes(), shipped)
+		self.assertFalse(self.upgrade.recovery.exists())
+		self.assertEqual(list(path.parent.iterdir()), [path])
+		self.assertNotIn("WARNING: Replacing", self.install_progress())
+
+	def test_custom_progress_writer_migration(self):
+		"""Migrate a modified SQLite writer with the ledger, keeping recovery until success."""
 		path = self.upgrade.plugin
 		path.parent.mkdir(parents=True, exist_ok=True)
 		custom = b'# Local edits\nconnection = api.sqlite("task_progress.db")'
 		path.write_bytes(custom)
 		before = self.path.read_bytes()
-		with self.assertRaisesRegex(KitError, "Local progress writer"):
-			self.upgrade.needed()
+		self.assertTrue(self.upgrade.needed())
+		self.convert()
+		self.assertIn(b"def ledger_changes(", path.read_bytes())
+		Upgrade(self.root, self.dest, self.config, self.state).restore()
 		self.assertEqual(path.read_bytes(), custom)
 		self.assertEqual(self.path.read_bytes(), before)
 
@@ -411,8 +493,9 @@ class LedgerUpgrade(unittest.TestCase):
 		path.write_bytes(original)
 		self.upgrade.plugin.parent.mkdir(parents=True, exist_ok=True)
 		self.upgrade.plugin.write_text("# local writer", encoding="utf-8")
-		self.assertIn("Kept progress database", self.install_progress())
-		self.assertEqual(path.read_bytes(), original)
+		self.assertIn("Removed verified", self.install_progress())
+		self.assertIn(b"def ledger_changes(", self.upgrade.plugin.read_bytes())
+		self.assertFalse(path.exists())
 
 	def test_cleanup_rejects_wrong_owner_or_disabled_plugin(self):
 		"""A matching ledger alone cannot authorize removing another owner's database."""

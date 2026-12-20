@@ -82,6 +82,42 @@ class Reads(unittest.TestCase):
 				old.join()
 			self.assertEqual(api_core._live_snapshot()["questions_detail"], [{"id": 42}])
 
+	def test_live_panels_during_usage(self):
+		"""Live and SQLite reads finish before the two usage charts share one delayed calculation."""
+		from concurrent.futures import ThreadPoolExecutor
+		entered, release = threading.Event(), threading.Event()
+		def collect(live):
+			"""Hold the first usage read until the other chart joins it."""
+			entered.set()
+			self.assertTrue(release.wait(10))
+			return {"token_usage_30d_by_provider": {"all": [{"epoch": 1700000000, "requests": 7}]}}
+		live = {"questions_detail": [{"id": 42}]}
+		with patch.object(snapshot, "collect_snapshot", side_effect=collect) as full, \
+		     patch.object(snapshot_live, "live_snapshot", return_value=live), \
+		     patch.object(api_reads.metrics_sqlite, "_collect_sqlite_stats", return_value={"db_count": 3}), \
+		     patch.object(api_reads.settings, "_read_general_settings", return_value={}), \
+		     ThreadPoolExecutor(max_workers=1) as pool:
+			first = pool.submit(api_reads.get_panel, {}, {}, "usage:24h:all")
+			try:
+				self.assertTrue(entered.wait(10))
+				event = snapshot_cache._SNAP_FLIGHT["events"][snapshot_cache.current_generation()]
+				with patch.object(event, "wait", side_effect=AssertionError("fast panel waited on statistics")):
+					self.assertIs(api_reads._panel_snapshot({}, ["tasks", "questions", "context", "ledger"], {}), live)
+					self.assertEqual(api_reads._panel_snapshot({}, ["sqlite"], {})["sqlite"]["db_count"], 3)
+				self.assertFalse(first.done())
+				wait = event.wait
+				def join(timeout):
+					"""Complete the leader only after the follower is waiting for this generation."""
+					release.set()
+					return wait(timeout)
+				with patch.object(event, "wait", side_effect=join):
+					second = api_reads.get_panel({}, {}, "usage:7d:all")
+			finally:
+				release.set()
+			self.assertEqual(first.result()["totals"]["requests"], 7)
+			self.assertEqual(second["totals"]["requests"], 7)
+			full.assert_called_once()
+
 	def test_claims_read_only(self):
 		"""Filtering a stale claim in a GET never prunes the shared file."""
 		claims = {"old": {"pid": 41}, "new": {"pid": 42}}

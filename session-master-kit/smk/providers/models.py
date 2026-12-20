@@ -10,18 +10,32 @@ from smk.providers.registry import DEFAULT_MODEL_TIERS, DEFAULT_PROVIDER, iter_p
 
 # ---- Model Tiering ----
 
-def saved_settings(state, config):
+def saved_settings(state, config, *, path=None):
 	"""Use the same local dashboard overrides in CLI and context hooks."""
 	base = config.get("general_settings") if isinstance(config, dict) else None
 	settings = dict(base) if isinstance(base, dict) else {}
 	try:
-		with open(os.path.join(state, "general-settings.json"), encoding="utf-8") as f:
+		with open(path or os.path.join(state, "general-settings.json"), encoding="utf-8") as f:
 			data = json.load(f)
 		if isinstance(data, dict):
+			if isinstance(settings.get("agent_launch_modes"), dict) and isinstance(data.get("agent_launch_modes"), dict):
+				data["agent_launch_modes"] = {**settings["agent_launch_modes"], **data["agent_launch_modes"]}
 			settings.update(data)
 	except (OSError, ValueError):
 		pass
 	return settings
+
+
+AGENT_LAUNCH_MODES = ("auto", "native_fresh", "native_inherited", "process")
+
+
+def agent_launch_mode(provider, settings):
+	"""Return this project's preference. The current host determines whether it can honor it."""
+	modes = settings.get("agent_launch_modes")
+	mode = modes.get(provider) if isinstance(modes, dict) else None
+	if mode in AGENT_LAUNCH_MODES:
+		return mode
+	return "native_fresh" if provider == "gpt" else "auto"
 
 
 KNOWN_PROVIDER_MODELS = {p.NAME: list(p.KNOWN_MODELS) for p in providers() if p.KNOWN_MODELS}

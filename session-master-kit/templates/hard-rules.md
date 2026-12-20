@@ -1,7 +1,7 @@
 # HARD RULES (every session and every agent reads this first, whole)
 
-These are never broken, whatever a task, tool, older doc or status file says. If a task seems to need breaking one: STOP that step and
-report it to the master instead. Keep this list SHORT (one screen); details live in AGENTS.md / topic docs.
+These are never broken, whatever a task, tool, older doc or status file says. If a task seems to need breaking one, STOP that step and
+report it to the master instead. Keep this list SHORT (one screen). Details live in AGENTS.md and the topic docs.
 Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your status file before your first real step.
 
 <!-- Fill in your project's rules. Examples of the kind that belong here: things that are expensive or impossible to undo, and things

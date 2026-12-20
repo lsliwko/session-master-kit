@@ -78,11 +78,12 @@
 	// state folder) replace these per key. Default: {}.
 	general_settings: {
 		// With Ollama enabled, Questions and docs use this local model over loopback.
-		// Omit the key to use all-minilm or set it to "" to disable embeddings.
+		// Omit the key to use qwen3-embedding:4b-q8_0 or set it to "" to disable embeddings.
 		// Install the model separately. Keyword search always runs. Choose where to add semantic matches.
-		ollama_embed_model: "all-minilm",
+		ollama_embed_model: "qwen3-embedding:4b-q8_0",
 		semantic_docs: true,
 		semantic_questions: true,
+		suggest_doc_consolidations: true, // Shared by SQLite and Task Loop
 	},
 
 	// Model name written on task/agent rows when MASTER_MODEL is not set. Default: none.
@@ -300,7 +301,28 @@
 	// completion_quiet_seconds: how long output and process activity must be quiet before a nudge (default 300).
 	// task_review_nudges: false disables the recurring reminder to review open and pre-release tasks (default true).
 	// task_review_seconds: time between task review reminders (default 3600 seconds).
-	// task_loop: { max_parallel: 0 },
+	// Empty fields inherit the timing keys above. Dashboard edits override these defaults.
+	// Add custom_<name> with text, seconds and enabled for a recurring inbox message.
+	task_loop: {
+		nudges: {
+			task_review: { text: "go through active tasks and close released ones" },
+			ready: { enabled: true },       // repeat_seconds, default 1800
+			stalled: { enabled: true },     // stall_seconds, default 1200
+			unclosed: { enabled: true },    // repeat_seconds
+			unowned: { enabled: true, seconds: 3600 },
+			dependency_closed: { enabled: true },
+			dependency_ready: { enabled: true },
+			unassigned: { enabled: true },
+			handoff: { enabled: true },
+			finished: { enabled: true },
+			orphan: { enabled: true },
+			all_finished: { enabled: true },
+			completion: {},                // completion_nudges and completion_quiet_seconds
+			watchdog: { enabled: true },
+			unhandled_answer: { enabled: true }, // unhandled_answer_seconds, default 600
+		},
+		// Add recurring schedules here if needed. See examples below.
+	},
 	// Recurring tasks of the task loop (off unless configured): an entry adds one dated task when due, never while the previous one is open.
 	// every_hours (default 24, minimum 1) or window "09:00-11:00" (local time, one per day); text; optional project, priority, kind,
 	// enabled, ask_providers ("top" or ["claude", "gpt"]: the task text names the top model of each provider usable now).
@@ -308,7 +330,7 @@
 	// `preset: "question-review"` posts a daily inbox nudge to go through the open questions (mode "questions": no task; min_age_hours 24,
 	// stale_days 7); close answered or obsolete ones with `master.py q-done N "reason"`.
 	// Check with `master.py recurring dry-run`.
-	// task_loop: { recurring: [ { preset: "kit-enhancements" }, { id: "review", text: "Review the open questions.", every_hours: 168 } ] },
+	// recurring: [ { preset: "kit-enhancements" }, { id: "review", text: "Review the open questions.", every_hours: 168 } ],
 
 	// ---- Periodic maintenance (`maintenance`) --------------------------------------------------------------------------
 

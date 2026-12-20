@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 version = "1.0.0"
+requires = ">=11.0"
 
 CANONICAL_STATES = ("idle", "in_progress", "blocked", "review", "done", "failed")
 ACTIVE_STATES = frozenset(("in_progress", "review"))
@@ -1306,6 +1307,13 @@ def _loop_settings(config):
 	return out
 
 
+def _nudge_rules(config, settings):
+	"""Load the same project defaults and saved overrides used by the dashboard."""
+	_pc()
+	from smk.upkeep import nudges
+	return {row["id"]: row for row in nudges.rows(config or {}, settings or {})}
+
+
 def _loop_hang_seconds(config):
 	"""A loop whose heartbeat is older than this many seconds counts as hung."""
 	return max(600, 6 * _loop_settings(config)["interval_seconds"])
@@ -1453,14 +1461,20 @@ def _dependency_messages(activity, ledger, seen=()):
 			yield prefix + "ready", f"T{tid} ready -> start it" if ready else "", project, 0
 
 
-def _nudge_dependencies(path, activity, ledger, now, post):
+def _nudge_dependencies(path, activity, ledger, now, post, rules=None):
 	"""Record successful posts in the leased tick only. Drop receipts when a wait changes, reopens or ends."""
 	seen = _read_json(path)
 	seen = seen if isinstance(seen, dict) else {}
 	current = {}
 	for key, text, project, cycle in _dependency_messages(activity, ledger, seen):
 		last = _num(seen.get(key))
-		if last is None or (now - last >= 3600 if cycle is None else cycle > last):
+		kind = "unowned" if cycle is None else "dependency_ready" if key.endswith(":ready") else "dependency_closed"
+		rule = (rules or {}).get(kind, {})
+		if not rule.get("enabled", True):
+			if last is not None:
+				current[key] = last
+			continue
+		if last is None or (now - last >= rule.get("seconds", 3600) if cycle is None else cycle > last):
 			if text and not post(text, project):
 				return
 			# A ledger item can reopen and close again between two snapshots.
@@ -1474,23 +1488,26 @@ def _nudge_dependencies(path, activity, ledger, now, post):
 		_write_json(path, current)
 
 
-def _nudge_task_review(path, activity, now, seconds, post):
-	"""Post one recurring task-review reminder in the leased tick, remembering successful posts across restarts."""
+def _nudge_task_review(path, activity, now, seconds, post, text="go through active tasks and close released ones"):
+	"""Deliver a scheduled reminder, requiring actionable work only for the built-in task review."""
 	saved = _read_json(path)
 	last = _num(saved.get("last")) if isinstance(saved, dict) else None
 	if last is not None and 0 <= now - last < seconds:
 		return
-	for tid, meta in activity.get("titles", {}).items():
-		status = meta["ledger_status"].lower()
-		if not meta["open"] or status.startswith("paused"):
-			continue
-		row = activity["rows"].get(tid, {})
-		if (not status.startswith("done, pre-release") and row.get("state") == "in_progress"
-		        and _num(row.get("snooze_until"), 0) > now):
-			continue
-		if post("go through active tasks and close released ones"):
-			_write_json(path, {"last": now})
-		return
+	if activity is not None:
+		for tid, meta in activity.get("titles", {}).items():
+			status = meta["ledger_status"].lower()
+			if not meta["open"] or status.startswith("paused"):
+				continue
+			row = activity["rows"].get(tid, {})
+			if (not status.startswith("done, pre-release") and row.get("state") == "in_progress"
+			        and _num(row.get("snooze_until"), 0) > now):
+				continue
+			break
+		else:
+			return
+	if post(text):
+		_write_json(path, {"last": now})
 
 
 def _agent_registry(procs_path, project_dir, agents=None):
@@ -1695,9 +1712,18 @@ def _loop_stopped(path):
 WAITING_PREFIX = "task loop: waiting "
 
 
-def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(), limit_note="", blockers=None, limit=None):
+def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(), limit_note="", blockers=None, limit=None,
+                rules=None, repeats=None):
 	"""Name startable tasks in priority order, then waiting tasks and reasons, stalls and finished-agent nudges."""
 	lines = []
+	def notice(name, line):
+		"""Leave observations intact and attach the repeat interval to the actual delivery text."""
+		rule = (rules or {}).get(name, {})
+		if rule.get("enabled", True):
+			lines.append(line)
+			if repeats is not None and name in ("ready", "unclosed") and rule.get("seconds"):
+				repeats[line] = rule["seconds"]
+
 	pending = tasks["pending"]
 	free = max(0, max_parallel - running) if max_parallel or limit_note else None
 	start = []
@@ -1729,17 +1755,17 @@ def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	if start:
 		slots = "no limit" if free is None else f"{free} free slots"
-		lines.append(f"task loop: {len(pending)} pending, {running} agents running, {slots}: start {', '.join(start)} now IN PARALLEL "
-		             "(own copy per agent or claim an isolated file set; sequence only real conflicts and name them)")
+		notice("ready", f"task loop: {len(pending)} pending, {running} agents running, {slots}: start {', '.join(start)} now IN PARALLEL "
+		       "(own copy per agent or claim an isolated file set; sequence only real conflicts and name them)")
 	for tid, reason in (tasks.get("waiting") or {}).items():
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	lines.extend(WAITING_PREFIX + ", ".join(ids) + " — " + reason for reason, ids in waiting.items())
 	span = "%d min" % (stall_seconds // 60) if stall_seconds % 60 == 0 else _pc().format_seconds(stall_seconds)
 	for tid in tasks["stalled"]:
-		lines.append("task loop: task T%d stalled >%s: check with sub-agent (master.py t-progress, status file)" % (tid, span))
+		notice("stalled", "task loop: task T%d stalled >%s: check with sub-agent (master.py t-progress, status file)" % (tid, span))
 	for tid in tasks.get("unclosed") or ():
-		lines.append("task loop: task T%d is done or failed in t-progress but still open: t-done it, or t-est --state idle to "
-		             "retry" % tid)
+		notice("unclosed", "task loop: task T%d is done or failed in t-progress but still open: t-done it, or t-est --state idle to "
+		       "retry" % tid)
 	return lines + list(finished)
 
 
@@ -1845,6 +1871,14 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 	except Exception as ex:
 		warnings.append(WARNING_PREFIX + "progress ledger unreadable (%s)" % _short_error(ex))
 	cfg = _loop_settings(master.CONFIG)
+	rules = _nudge_rules(master.CONFIG, settings)
+	cfg["stall_seconds"] = rules["stalled"]["seconds"]
+	repeats = {}
+	if activity is not None:
+		activity.update(nudges=rules, repeats=repeats)
+	# Dashboard and CLI status report all conditions even when their reminders are disabled.
+	if blockers is not None:
+		rules = {}
 	project_dir = getattr(api, "project_dir", None) or os.getcwd()
 	try:
 		titles = _load_ledger_titles(project_dir, master, activity)
@@ -1955,20 +1989,30 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 			warnings.append(WARNING_PREFIX + "machine resource check failed (%s)" % _short_error(ex))
 	nudge_titles = {tid: meta for tid, meta in titles.items() if not meta.get("ledger_status", "").lower().startswith("blocked: waits for ")}
 	# Handoffs without linked tasks still surface.
-	end_lines = (_handoff_lines(agents, nudge_titles, project_dir, master) + close_lines + _finished_lines(finished, running, nudge_titles, rows)
-	             + _orphan_lines(agents, running, nudge_titles))
-	lines = _loop_lines(tasks, len(working), slots, cfg["stall_seconds"], end_lines, limit_note, blockers, limit)
+	end_lines = []
+	if rules.get("handoff", {}).get("enabled", True):
+		end_lines.extend(_handoff_lines(agents, nudge_titles, project_dir, master))
+	if rules.get("all_finished", {}).get("enabled", True):
+		end_lines.extend(close_lines)
+	if rules.get("finished", {}).get("enabled", True):
+		end_lines.extend(_finished_lines(finished, running, nudge_titles, rows))
+	if rules.get("orphan", {}).get("enabled", True):
+		end_lines.extend(_orphan_lines(agents, running, nudge_titles))
+	lines = _loop_lines(tasks, len(working), slots, cfg["stall_seconds"], end_lines, limit_note, blockers, limit, rules, repeats)
 	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):
 		try:
 			pq = master._submod("provider_quota")
 			order, quotas = pq.cached_order(api.state_dir, master.CONFIG, settings, owner["provider"], now=now)
 			hint = ", ".join("%s (%s)" % (p, pq.quota_label(p, quotas)) for p in order)
 			if hint:
+				seconds = repeats.pop(lines[0], None)
 				lines[0] += ". Provider order for unbound tasks within capability limits: " + hint
+				if seconds is not None:
+					repeats[lines[0]] = seconds
 			else:
 				reason = "no eligible provider with quota remaining"
 				lines = _loop_lines(tasks, len(working), 0, cfg["stall_seconds"], end_lines, reason, blockers,
-				                    dict(kind="quota", reason=reason, retry_when="an eligible provider has quota"))
+				                    dict(kind="quota", reason=reason, retry_when="an eligible provider has quota"), rules, repeats)
 		except Exception as ex:
 			warnings.append(WARNING_PREFIX + "provider ranking failed (%s)" % _short_error(ex))
 	try:
@@ -2110,7 +2154,7 @@ def register(api):
 		agents = _observe(_agent_entries(os.path.join(api.state_dir, "procs.json")), project_dir, master, now)
 		titles = _load_ledger_titles(project_dir, master)
 		rows = project_progress(rows, titles, agents, project_dir, master)
-		tasks = _loop_tasks(titles, rows, now, _loop_settings(master.CONFIG)["stall_seconds"], agents, project_dir, provider,
+		tasks = _loop_tasks(titles, rows, now, _nudge_rules(master.CONFIG, settings)["stalled"]["seconds"], agents, project_dir, provider,
 		                    _unusable_providers(titles, master, api.state_dir, provider))
 		busy = _busy_tasks(agents, project_dir) | set(_agents_done_tasks(titles, rows, agents, project_dir))
 		tasks["pending"] = [t for t in tasks["pending"] if t not in busy]
@@ -2143,7 +2187,7 @@ def register(api):
 		return last is None or not 0 <= time.time() - last < gap
 
 	def _notify_mark(texts):
-		"""Record TEXTS as pushed now; entries older than 25 h are dropped. Serialized by a lock file; never raises."""
+		"""Keep receipts for at least 25 hours and through the longest configured notification interval."""
 		texts = list(texts)
 		if not texts:
 			return
@@ -2151,8 +2195,11 @@ def register(api):
 		path = api.state_path(NOTIFIED_FILE)
 		try:
 			sf = _pc().state_files()
+			M = _main()
+			rules = _nudge_rules(M.CONFIG, M.P.saved_settings(api.state_dir, M.CONFIG))
+			retain = max(90000, rules["ready"]["seconds"], rules["unclosed"]["seconds"])
 			with sf.locked(path, sf.HOOK_WAIT):
-				seen = {k: v for k, v in _notify_seen().items() if _num(v) is not None and 0 <= now - _num(v) < 90000}
+				seen = {k: v for k, v in _notify_seen().items() if _num(v) is not None and 0 <= now - _num(v) < retain}
 				for text in texts:
 					seen[text] = now
 				_write_json(path, seen)
@@ -2467,6 +2514,7 @@ def register(api):
 		from contextlib import nullcontext
 		with M.proc_table_snapshot() if hasattr(M, "proc_table_snapshot") else nullcontext():
 			skip, lines = _loop_snapshot(api, M, lock, activity=activity, repair=repair)
+		rules = activity.get("nudges", {})
 		if due and "registry" in activity and not any("unreadable" in line or "repair deferred" in line for line in lines):
 			from smk.agents.state import reconcile
 			raw = _read_json(os.path.join(api.state_dir, "procs.json"))
@@ -2486,7 +2534,7 @@ def register(api):
 				M.caffeine(60, quiet=True)
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "keep-awake failed (%s)" % _short_error(ex))
-		if activity.get("agents"):
+		if activity.get("agents") and rules["unassigned"]["enabled"]:
 			try:
 				_nudge_unassigned(activity, lock["fence_token"])
 			except Exception as ex:
@@ -2494,16 +2542,16 @@ def register(api):
 		if activity.get("titles") and not skip:
 			try:
 				_nudge_dependencies(api.state_path("task-loop-dependencies.json"), activity, M._submod("ledger"), now,
-				                    lambda text, project: _post_master(text, lock["fence_token"], project))
+				                    lambda text, project: _post_master(text, lock["fence_token"], project), rules)
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "dependency check failed (%s)" % _short_error(ex))
-		if cfg["completion_nudges"] and skip not in ("paused", "task loop disabled"):
+		if rules and rules["completion"]["enabled"]:
 			try:
 				agents = _agent_entries(os.path.join(api.state_dir, "procs.json"))
 				reviews = {tid for tid, row in activity.get("rows", {}).items() if row.get("state") == "review"
 				           and row.get("origin") == "loop" and str(row.get("note") or "").startswith(REVIEW_PREFIX)}
 				agents = [e for e in agents if not _tasks_of(e) or not reviews.issuperset(_tasks_of(e)) or _clean_worker_report(e, project_dir) is None]
-				nudges = _completion_nudges(agents, project_dir, M, now, cfg["completion_quiet_seconds"])
+				nudges = _completion_nudges(agents, project_dir, M, now, rules["completion"]["seconds"])
 				lines = [line for line in lines if not any(line.startswith(f"agent {job} ") for job in nudges)]
 				lines.extend(nudges.values())
 			except Exception as ex:
@@ -2515,7 +2563,8 @@ def register(api):
 			if line.startswith((WAITING_PREFIX, REVIEW_PREFIX)) or not _finished_due(line):
 				continue
 			last = _num(seen.get(line))
-			gap = cfg["repeat_seconds"] if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
+			repeat = activity.get("repeats", {}).get(line, cfg["repeat_seconds"])
+			gap = repeat if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
 			diagnostic = line.startswith((WARNING_PREFIX, ERROR_PREFIX))
 			if diagnostic:
 				gap = max(gap, WARN_GAP_SECONDS)
@@ -2556,15 +2605,20 @@ def register(api):
 			except Exception as ex:
 				api.log("task loop: recurring tasks failed (%s)" % _short_error(ex))
 			try:
-				_nudge_answers(M, lock["fence_token"], now, cfg["unhandled_answer_seconds"])
+				if rules["unhandled_answer"]["enabled"]:
+					_nudge_answers(M, lock["fence_token"], now, rules["unhandled_answer"]["seconds"])
 			except Exception as ex:
 				error = error or "answer reminder failed (%s)" % _short_error(ex)
-			if cfg["task_review_nudges"]:
+			for key, row in rules.items():
+				if row["kind"] != "reminder" or not row["enabled"]:
+					continue
 				try:
-					_nudge_task_review(api.state_path("task-loop-review.json"), activity, now, cfg["task_review_seconds"],
-					                   lambda text: _post_master(text, lock["fence_token"]))
+					review = key == "task_review"
+					path = api.state_path("task-loop-review.json" if review else f"task-loop-{key}.json")
+					_nudge_task_review(path, activity if review else None, now, row["seconds"],
+					                   lambda text: _post_master(text, lock["fence_token"]), row["text"])
 				except Exception as ex:
-					error = error or "task review reminder failed (%s)" % _short_error(ex)
+					error = error or "%s reminder failed (%s)" % (key, _short_error(ex))
 			try:
 				M._submod("maintenance").master_model_step(lock, _post_master)
 			except Exception as ex:
@@ -3324,7 +3378,7 @@ def register(api):
 	api.on_prompt(on_prompt_loop)
 	api.on_stop(on_stop_loop)
 	api.on("master_claim", on_master_claim)
-	api.on("loop_tick", on_wake_tick)
+	api.on("loop_tick", on_wake_tick, interval_seconds=1)
 	def on_worker_exit(payload):
 		"""Apply only a correction linked to the exact exiting run, under the ledger guard."""
 		master = _main()

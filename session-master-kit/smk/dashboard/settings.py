@@ -7,6 +7,7 @@ import re
 from smk.base import timefmt
 from smk.dashboard import embedding_queue, provider_limits, question_search
 from smk.dashboard import shared
+from smk.providers.models import AGENT_LAUNCH_MODES, agent_launch_mode
 from smk.search import embedding_model
 
 _UNSET = object()
@@ -19,21 +20,12 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 	if mp not in shared.P.PROVIDERS:
 		mp = shared.P.DEFAULT_PROVIDER
 
-	raw = {}
-	merged_rules = {}
+	raw = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG, path=provider_limits._general_settings_path())
 	cfg_gs = shared.M.CONFIG.get("general_settings")
-	if isinstance(cfg_gs, dict):
-		raw.update(cfg_gs)
-		merged_rules.update(provider_limits._normalize_provider_rules(cfg_gs.get("provider_rules")))
-	try:
-		with open(provider_limits._general_settings_path(), encoding="utf-8") as f:
-			doc = json.load(f)
-		if isinstance(doc, dict):
-			raw.update(doc)
-			if "provider_rules" in doc and isinstance(doc.get("provider_rules"), dict):
-				merged_rules = provider_limits._normalize_provider_rules(doc.get("provider_rules"))
-	except Exception:
-		pass
+	rules = raw.get("provider_rules")
+	if not isinstance(rules, dict) and isinstance(cfg_gs, dict):
+		rules = cfg_gs.get("provider_rules")
+	merged_rules = provider_limits._normalize_provider_rules(rules)
 
 	follow_master_only = bool(raw.get("follow_master_only", True))
 	saved_provs = [p for p in (raw.get("enabled_providers") or []) if p in shared.P.PROVIDERS]
@@ -47,14 +39,27 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 	delegation_instructions = str(raw.get("delegation_instructions") or "").strip()[:provider_limits._MAX_INSTRUCTIONS_LEN]
 	embed_model = embedding_model(raw)
 	switches = question_search.switches(raw)
+	consolidate = raw.get("suggest_doc_consolidations", True) is True
+
+	def local_models(prov):
+		"""Keep transient discovery failures distinct when checking embedding setup."""
+		if prov.NAME == "ollama" and prov.NAME in effective and embed_model and any(switches.values()):
+			status, models = shared.P.probe_ollama_models(report_timeout=True)
+			if status == "timeout":
+				return "unavailable", models, {"model_probe_timeout": True}
+		else:
+			status, models = prov.local_models()
+		return status, models, {}
+
 	if search_only:
 		catalog = []
 		if embed_model and any(switches.values()):
 			for prov in shared.P.iter_providers():
 				if prov.NAME in effective and prov.LOCAL and prov.EMBED_MODEL_SETTING:
-					discovery, models = prov.local_models()
-					catalog.append(dict(id=prov.NAME, model_discovery=discovery, installed_models=list(models)))
-		return dict(enabled_providers=effective, ollama_embed_model=embed_model, providers_catalog=catalog, **switches)
+					discovery, models, detail = local_models(prov)
+					catalog.append(dict(id=prov.NAME, model_discovery=discovery, installed_models=list(models), **detail))
+		return dict(enabled_providers=effective, ollama_embed_model=embed_model, providers_catalog=catalog,
+		            suggest_doc_consolidations=consolidate, **switches)
 
 	cross_provider_allowed = (len(effective) > 1) or (effective != [mp])
 	cfg_tiers = shared.P.model_tiers(shared.M.CONFIG, raw)
@@ -76,9 +81,10 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		tiers = cfg_tiers.get(pid) if isinstance(cfg_tiers.get(pid), dict) else shared.P.DEFAULT_MODEL_TIERS.get(pid, {})
 		is_local = bool(prov.LOCAL)
 		installed_models = []
+		detail = {}
 		live = None if is_local else prov.live_models(shared.PQ)
 		if is_local:
-			model_discovery, installed = prov.local_models()
+			model_discovery, installed, detail = local_models(prov)
 			installed_models = list(installed)
 			models = installed_models
 		elif live is not None:
@@ -124,6 +130,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"models_detail": models_detail,
 			"available_models": avail_models,
 			"model_discovery": model_discovery,
+			**detail,
 			"configured_models": [] if is_local else list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip())),
 			"installed_models": installed_models,
 			"is_local": is_local,
@@ -170,9 +177,11 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"follow_master_only": follow_master_only,
 		"enabled_providers": effective,
 		"ollama_embed_model": embed_model,
+		"suggest_doc_consolidations": consolidate,
 		**switches,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
+		"agent_launch_modes": {pid: agent_launch_mode(pid, raw) for pid in shared.P.PROVIDERS},
 		"default_model_tiers": shared.P.model_tiers(shared.M.CONFIG),
 		"default_model_tier_efforts": shared.P.model_tier_efforts(shared.M.CONFIG),
 		"model_tiers": cfg_tiers,
@@ -207,6 +216,9 @@ def _save_general_settings_locked(
 	ollama_embed_model=None,
 	semantic_docs=_UNSET,
 	semantic_questions=_UNSET,
+	suggest_doc_consolidations=_UNSET,
+	nudge_rows=_UNSET,
+	agent_launch_modes=_UNSET,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = shared.M.read_lock() or {}
@@ -227,11 +239,32 @@ def _save_general_settings_locked(
 		pass
 
 	doc = dict(existing)
+	if agent_launch_modes is not _UNSET:
+		if not isinstance(agent_launch_modes, dict):
+			return False, {"error": "agent_launch_modes must be an object"}
+		for pid, mode in agent_launch_modes.items():
+			if pid not in shared.P.PROVIDERS:
+				return False, {"error": f"unknown provider: {pid}"}
+			if mode not in AGENT_LAUNCH_MODES:
+				return False, {"error": f"agent_launch_modes.{pid} must be one of {', '.join(AGENT_LAUNCH_MODES)}"}
+		modes = doc.get("agent_launch_modes")
+		doc["agent_launch_modes"] = {**(modes if isinstance(modes, dict) else {}), **agent_launch_modes}
 	cfg_gs = shared.M.CONFIG.get("general_settings")
-	if isinstance(cfg_gs, dict):
+	merge_defaults = agent_launch_modes is _UNSET or provider_rules is not None or apply_default_rules or model_tiers is not None
+	if nudge_rows is _UNSET and merge_defaults and isinstance(cfg_gs, dict):
 		for key in ("follow_master_only", "enabled_providers", "provider_rules", "model_tiers"):
 			if key in cfg_gs:
 				doc.setdefault(key, cfg_gs[key])
+	if nudge_rows is not _UNSET:
+		from smk.pluginhost import loader
+		from smk.upkeep import nudges
+		intervals = loader.loop_intervals()
+		combined = dict(cfg_gs) if isinstance(cfg_gs, dict) else {}
+		combined.update(existing)
+		try:
+			doc.update(nudges.update(shared.M.CONFIG, combined, nudge_rows, intervals))
+		except ValueError as ex:
+			return False, {"error": str(ex)}
 	if follow_master_only is True:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
@@ -250,11 +283,12 @@ def _save_general_settings_locked(
 		is_default = (clean == [mp])
 		doc["follow_master_only"] = is_default
 		doc["enabled_providers"] = [] if is_default else clean
-	elif "follow_master_only" not in doc:
+	elif nudge_rows is _UNSET and merge_defaults and "follow_master_only" not in doc:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
 
-	for name, value in (("semantic_docs", semantic_docs), ("semantic_questions", semantic_questions)):
+	for name, value in (("semantic_docs", semantic_docs), ("semantic_questions", semantic_questions),
+	                    ("suggest_doc_consolidations", suggest_doc_consolidations)):
 		if value is not _UNSET:
 			if not isinstance(value, bool):
 				return False, {"error": f"{name} must be a boolean"}
@@ -408,6 +442,9 @@ def _save_general_settings_locked(
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 
+	if nudge_rows is not _UNSET:
+		combined.update(doc)
+		return True, {"rows": nudges.editor_rows(shared.M.CONFIG, combined, intervals)}
 	if check_target and previous != question_search.embedding_plan():
 		embedding_queue.settings_changed()
 	gs = _read_general_settings(master_provider=mp)

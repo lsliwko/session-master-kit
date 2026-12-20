@@ -340,6 +340,10 @@ def _compose(w):
 		if w.cur_fence > 0:
 			d["fence"] = w.cur_fence
 		d.update(ev)
+		if "doc_consolidation" in d:
+			if not w.actor:
+				raise KitError("Only the active master can record document consolidation")
+			d["doc_consolidation"] = dict(d["doc_consolidation"], master=w.actor)
 		if w.nid is not None and i == 0:
 			d["id"] = w.nid
 		ref = (d["kind"], str(d["id"]))
