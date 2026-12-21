@@ -311,8 +311,9 @@ class Conversations(unittest.TestCase):
 		F.cli("q-reply", n, "Plain text", check=True)
 		q = self.call(path)
 		self.assertEqual((q["turn"], q["status"], q["read"]), ("answered", "Answered", False))
-		rows = [row["id"] for row in self.call()["other"] if row["turn"] == "answered" and not row["read"]]
-		self.assertEqual(rows[:2], [n, other])
+		rows = [row for row in self.call()["other"] if row["turn"] == "answered" and not row["read"]]
+		self.assertEqual([row["id"] for row in rows[:2]], [n, other])
+		self.assertEqual(rows[0]["reply_at"], q["messages"][-1]["time"])
 
 	def test_consecutive_followups(self):
 		"""Each follow-up advances the same conversation and posts one fresh inbox notice."""
@@ -363,6 +364,7 @@ class Conversations(unittest.TestCase):
 		rows = self.call()
 		row = next(q for q in rows["open"] if q["id"] == n)
 		self.assertTrue(row["master_replied"])
+		self.assertEqual(row["reply_at"], detail["messages"][-1]["time"])
 		self.assertEqual((row["question"], row["turn"], row["options"], row["read"]),
 		                 (prompt, "author", ["(a) Brief", "(b) Detailed"], False))
 		self.assertNotIn(n, [q["id"] for q in rows["other"]])
@@ -403,7 +405,7 @@ class Conversations(unittest.TestCase):
 		"""A response can ask for another decision. Repeating an old prompt alone is not a response."""
 		n = self.ledger.q_add("Pick one? (a) A (b) B", title="Pick", project="First", default="a")
 		path = "/%d" % n
-		self.assertFalse(self.call(path)["master_replied"])
+		self.assertEqual((self.call(path)["master_replied"], self.call(path)["turn"]), (True, "author"))
 		self.call(path + "/answer", {"answer": "Why A?"})
 		F.cli("q-reopen", n, "--default", "a", "A fits. (a) A (b) B", check=True)
 		q = self.call(path)
@@ -413,6 +415,16 @@ class Conversations(unittest.TestCase):
 		self.assertFalse(self.call(path)["master_replied"])
 		F.cli("q-reopen", n, check=True)
 		self.assertFalse(self.call(path)["master_replied"])
+
+	def test_master_opened_question_shows_answered(self):
+		"""A question the master opened carries the master message as its latest, keeps its options and stays in the queue."""
+		n = self.ledger.q_add("Pick one? (a) A (b) B", title="Opened", project="First", default="a")
+		row = next(q for q in self.call()["open"] if q["id"] == n)
+		self.assertEqual((row["master_replied"], row["turn"], row["options"]), (True, "author", ["(a) A", "(b) B"]))
+		self.assertEqual(row["reply_at"], self.call("/%d" % n)["messages"][-1]["time"])
+		self.assertIn("Pick one?", F.cli("q-list", check=True)[1])
+		self.call("/%d/answer" % n, {"answer": "A"})
+		self.assertFalse(self.call("/%d" % n)["master_replied"])
 
 	def test_reopen_author_reply(self):
 		"""A plain reply only hints, and reopening promotes the latest or a replacement prompt."""

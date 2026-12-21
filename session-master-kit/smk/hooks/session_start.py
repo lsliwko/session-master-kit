@@ -39,6 +39,18 @@ def resume_master(data):
 	        % (lock.get("pid"), new.get("name"), new.get("pid"), new.get("fence_token")))
 
 
+def service_lines():
+	"""After a compaction or a resume of the master session: verify its services and start only what is not running (no restart of
+	a running program). [] for any other session; never raises."""
+	try:
+		if master_lock.master_blocks(processes.session_pid()):
+			return []
+		from smk.session import services
+		return services.take_over("verify")
+	except Exception:
+		return []
+
+
 def session_hook():
 	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
 
@@ -68,5 +80,7 @@ def session_hook():
 			extra.append(common.compaction_reinject_text(data))
 		except Exception:
 			pass
+	if not data.get("agent_id") and (source == "compact" or extra[0]):
+		extra.extend(service_lines())
 	common._context_hook("session", "SessionStart", source, data, protocol=proto, extra=extra)
 	return 0

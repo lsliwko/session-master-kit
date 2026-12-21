@@ -224,7 +224,7 @@ def cmd_start_load(name, args):
 
 
 def cmd_rules(name, args):
-	"""rules [--kind K[,K]] [--list]: the hard rules for these kinds of job."""
+	"""rules [--project KEY] [--kind K[,K]] [--list]: the hard rules for these kinds of job."""
 	sys.exit(_submod("hard_rules").cli(args))
 
 

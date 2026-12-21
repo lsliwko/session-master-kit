@@ -34,7 +34,9 @@ const marker = process.argv[3];
 const viewOnly = process.argv.includes('--view-only');
 const screenshots = process.env.SMK_DASHBOARD_SCREENSHOTS;
 const readScreenshots = process.env.SMK_QUESTION_READ_SCREENSHOTS;
+const titleScreenshots = process.env.SMK_QUESTION_TITLE_SCREENSHOTS;
 const pictureScreenshots = process.env.SMK_QUESTION_PICTURE_SCREENSHOTS;
+const continuousScreenshots = process.env.SMK_QUESTION_CONTINUOUS_SCREENSHOTS;
 const chromePath = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
 if (!chromePath) { console.log('NOCHROME'); process.exit(3); }
 const profile = mkdtempSync(join(tmpdir(), 'smk-browser-'));
@@ -47,7 +49,8 @@ function endChrome() {
   try { rmSync(profile, { recursive: true, force: true }); } catch (_) {}
 }
 process.on('exit', endChrome);
-for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { endChrome(); process.exit(1); });
+let lastCheck = 'none';	// a stopped run names the last finished check on stderr
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { console.error(`stopped after check: ${lastCheck}`); endChrome(); process.exit(1); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ws; let seq = 0; const pending = new Map(); let loads = 0; let errors = [];
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
@@ -62,7 +65,7 @@ async function js(expr) {
   if (r.result && r.result.exceptionDetails) return { error: String(r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text) };
   return r.result && r.result.result ? r.result.result.value : undefined;
 }
-const check = (name, ok, detail = '') => console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${detail}`);
+const check = (name, ok, detail = '') => { lastCheck = name; console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${detail}`); };
 async function waitFor(expr, ms) {
   for (let t = 0; t < ms; t += 200) { if (await js(expr) === true) return true; await sleep(200); }
   return false;
@@ -333,9 +336,9 @@ async function checkView() {
     const opts = view.layout.opts.questions = {project: 'other', limit: 1};
     const item = (id, topic, extra) => ({id, topic, project_id: 'other', turn: 'author', ...extra});
     view.panels[view.panelKey({id:'questions'})] = {data: {
-      open: [item(1, 'A'), item(2, 'B', {read: true, master_replied: true, bookmarked: true}),
-             item(3, 'A', {approval: true, master_replied: true}), item(4, '', {master_replied: true})],
-      other: [item(5, 'A', {turn: 'answered'}), item(6, 'A', {turn: 'answered', project_id: 'home'}),
+      open: [item(1, 'A'), item(2, 'B', {read: true, master_replied: true, bookmarked: true, reply_at: '2026-01-02T11:00:00Z'}),
+             item(3, 'A', {approval: true, master_replied: true}), item(4, '', {master_replied: true, reply_at: '2026-01-02T09:00:00Z'})],
+      other: [item(5, 'A', {turn: 'answered', reply_at: '2026-01-02T12:00:00+02:00'}), item(6, 'A', {turn: 'answered', project_id: 'home'}),
               item(7, 'B', {turn: 'closed'})]
     }};
     const groups = () => view.questionGroups().map(g => g.topic + ':' + g.rows.map(q => q.id).join()).join('|');
@@ -348,11 +351,36 @@ async function checkView() {
     view.showClosed = true;
     const closed = groups();
     view.showClosed = false;
-    return {limited, count, all, bookmarks, closed};
+    view.questionSearch = {project: view.projectChoice('questions'), items: [4, 1, 2, 5].map(id => view.questionRow(id))};
+    view.showSearchResults = true;
+    const search = view.limited(view.questionsShown(), 'questions').map(q => q.id).join();
+    return {limited, count, all, bookmarks, closed, search};
   })()`);
-  check('view pins all green replies once above topics, including read replies, before limiting ordinary rows',
-    pinned.limited === ':5,4,2|A:1' && pinned.count === 'Showing 4 of 5 questions' &&
-    pinned.all === ':5,4,2|A:1,3' && pinned.bookmarks === ':2' && pinned.closed === 'B:7', JSON.stringify(pinned));
+  check('view pins green replies newest first regardless of read state and preserves search ranking',
+    pinned.limited === ':2,5,4|A:1' && pinned.count === 'Showing 4 of 5 questions' &&
+    pinned.all === ':2,5,4|A:1,3' && pinned.bookmarks === ':2' && pinned.closed === 'B:7' &&
+    pinned.search === '4,1,2,5', JSON.stringify(pinned));
+  await loadView();
+  const beyond = await js(`(() => {
+    view.layout.opts.questions = {project: 'other'};
+    const rows = Array.from({length: 40}, (_, i) => ({id: i + 1, title: i === 34 ? 'Needle row' : 'Item ' + (i + 1), topic: 'T', project_id: 'other', turn: 'author'}));
+    view.panels[view.panelKey({id: 'questions'})] = {data: {open: rows, other: []}};
+    const ids = qs => qs.map(q => q.id).join();
+    view.questionQuery = 'needle';
+    const found = ids(view.questionsMatching()) === '35' && view.questionGroups().some(g => g.rows.some(q => q.id === 35)) && view.questionRows().length === 26;
+    view.questionQuery = 'item';
+    const capped = view.questionsMatching().length === 25;
+    view.questionQuery = '';
+    const reset = ids(view.questionRows()) === ids(rows.slice(0, 25));
+    view.questionSearch = {project: view.projectChoice('questions'), items: rows.slice().reverse()};
+    view.showSearchResults = true;
+    view.questionQuery = 'needle';
+    const search = ids(view.questionsMatching()) === '35';
+    view.questionQuery = '';
+    return {found, capped, reset, search};
+  })()`);
+  check('view quick filter finds a question beyond the row limit and limits the matches', Object.values(beyond).every(Boolean), JSON.stringify(beyond));
+  await loadView();
   await js(`view.modal = {kind: 'question', question: {id: 7, revision: 1}, answer: 'unsent', topic: 'old', option: 'a'}; view.saveDialog()`);
   await loadView();
   await js(`(async () => {
@@ -390,6 +418,11 @@ try {
     const m = JSON.parse(ev.data);
     if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
     if (m.method === 'Page.loadEventFired') loads++;
+    // A native alert/confirm/prompt blocks every later evaluate: dismiss it and fail the whole run with its text.
+    if (m.method === 'Page.javascriptDialogOpening') {
+      console.log(`FAIL ${viewOnly ? 'view browser run' : 'browser run'} | native ${m.params.type} dialog "${m.params.message}" opened after check: ${lastCheck}`);
+      ws.send(JSON.stringify({ id: ++seq, method: 'Page.handleJavaScriptDialog', params: { accept: false } }));
+    }
     if (m.method === 'Runtime.exceptionThrown') errors.push('exception: ' + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text));
     if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push('console.error: ' + m.params.args.map(a => a.value ?? a.description).join(' '));
     if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') errors.push('log: ' + m.params.entry.text + ' ' + (m.params.entry.url || ''));
@@ -483,6 +516,7 @@ async function checkPanels() {
       await checkDecisionExport(L, theme);
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
+      await checkQuestionTitle(w, L, theme);
       await checkReplyAsks(w, L, theme);
       await checkQuestionPictures(L, theme);
       await checkCompactions(L, theme);
@@ -492,6 +526,8 @@ async function checkPanels() {
       await checkLimitsDialog(L, theme);
       await checkRecurringRow(L, theme);
       await checkTaskBars(L, theme);
+      await checkQuestionContinuous(w, L, theme);
+      await checkQuickFilter(L, theme);
     }
     if (w === 1280) {
       await checkProjects();
@@ -704,10 +740,25 @@ async function checkDecisionExport(size, theme) {
   const off = await waitFor(`(${dialog})?.checked === false && ${checked(group, false)} && !(${dialog})?.disabled`, 5000);
   await shootRow('dialog-off', dialog);
   check(name + ' turning off in dialog updates the group', off);
-  for (let i = 0; i < 4 && (await js(`!!document.querySelector('.modal.show, .modal-backdrop')`)); i++) {
-    await js(`document.querySelector('.modal.show .btn-close')?.click()`);
-    await waitFor(`!document.querySelector('.modal.show, .modal-backdrop')`, 1500);
-  }
+  const closeModals = async () => {
+    for (let i = 0; i < 4 && (await js(`!!document.querySelector('.modal.show, .modal-backdrop')`)); i++) {
+      await js(`document.querySelector('.modal.show .btn-close')?.click()`);
+      await waitFor(`!document.querySelector('.modal.show, .modal-backdrop')`, 1500);
+    }
+  };
+  await closeModals();
+  // A topic whose questions are all green has no group header: its export switch is only in the dialog.
+  const green = JSON.stringify('Export green topic');
+  const greenLink = `[...document.querySelectorAll('[data-panel="questions"] a.fw-bold')].find(e => e.textContent.endsWith(${green}))`;
+  await js(`(${greenLink})?.click()`);
+  const greenOpen = await waitFor(`(${dialog})?.checked === false && !(${dialog})?.disabled`, 5000);
+  const noHeader = await js(`![...document.querySelectorAll('[data-panel="questions"] label')].some(e => e.innerText.trim() === 'Export decisions' && e.title === (${dialog})?.closest('label').title)`);
+  await js(`(${dialog})?.click()`);
+  const greenOn = await waitFor(`(${dialog})?.checked === true && !(${dialog})?.disabled`, 5000);
+  await js(`(${dialog})?.click()`);
+  const greenOff = await waitFor(`(${dialog})?.checked === false && !(${dialog})?.disabled`, 5000);
+  check(name + ' dialog switch works for an all-green topic', greenOpen && noHeader === true && greenOn && greenOff, JSON.stringify([greenOpen, noHeader, greenOn, greenOff]));
+  await closeModals();
 }
 
 async function checkMasterModelWarning(size, theme) {
@@ -1033,7 +1084,7 @@ async function checkFastCopies(size, theme) {
     const out = await js(`(async () => {
       const ctx = Alpine.$data(document.querySelector('[data-panel="context"]')).panels.context.data.context;
       ctx.fast_copies = ${JSON.stringify(state)};
-      await new Promise(r => setTimeout(r, 100));
+      await Alpine.nextTick();	// the render of this value; no panel poll can answer within this task
       const l = ${label}, r = l.getBoundingClientRect();
       return { text: l.textContent.trim(), tip: l.title, fits: r.right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth };
     })()`);
@@ -1436,21 +1487,296 @@ async function checkReadReceipt(width, size, theme) {
   check(name + ' dialog opens read with a follow-up field and visible action', dialogFits);
   if (shown) {
     await js(`(${control}).focus()`);
+    const keyState = await js(`({busy: Alpine.$data(document.body).busy, read: Alpine.$data(document.body).modal.question?.read})`);
+    // The page holds the answer of this read write until the check releases it: meanwhile the control shows it is unavailable,
+    // keeps the focus and a second Space sends nothing.
+    await js(`(() => {
+      const real = window.fetch;
+      window.readWrites = 0;
+      window.readHeld = new Promise(resolve => { window.releaseRead = resolve; });
+      window.fetch = (url, init) => {
+        if (init?.method !== 'PATCH' || !/\\/read$/.test(String(url))) return real(url, init);
+        window.readWrites++;
+        return real(url, init).then(async r => { await window.readHeld; return r; });
+      };
+      window.realFetch = real;
+    })()`);
     await key(' ', 32, 'Space');
+    const pending = await waitFor(`Alpine.$data(document.body).busy && window.readWrites === 1`, 3000);
+    const looks = await js(`(() => { const b = ${control}; return {focused: document.activeElement === b, aria: b?.getAttribute('aria-disabled'), opacity: b && Number(getComputedStyle(b).opacity)}; })()`);
+    if (pending) await key(' ', 32, 'Space');
+    const writes = await js(`window.readWrites`);
+    await js(`window.fetch = window.realFetch; window.releaseRead()`);
+    check(name + ' a running read write shows the control unavailable, keeps its focus and ignores a second Space',
+      pending && looks.focused && looks.aria === 'true' && looks.opacity < 1 && writes === 1, JSON.stringify({pending, ...looks, writes}));
+    await waitFor(`!Alpine.$data(document.body).busy`, 30000);	// a slow write on a loaded machine: the page's own end of the request
     const undone = await waitFor(`(${control})?.innerText === 'Mark as Read' && document.activeElement === (${control}) &&
       (${state})?.classList.contains('btn-success') && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
     check(name + ' Space marks unread in the dialog and restores row and counts', undone,
-      undone ? '' : await js(`JSON.stringify({text: (${control})?.innerText, focused: document.activeElement === (${control}),
-        row: (${state})?.className, first: ${first}, counts: ${counts}})`));
+      undone ? '' : await js(`JSON.stringify({atKey: ${JSON.stringify(keyState)}, text: (${control})?.innerText, focused: document.activeElement === (${control}),
+        focus: document.activeElement?.id || document.activeElement?.innerText?.slice(0, 30) || document.activeElement?.tagName,
+        row: (${state})?.className, first: ${first}, counts: ${counts}, expected: [${answers}, ${open}, ${needs}],
+        busy: Alpine.$data(document.body).busy, hiding: Alpine.$data(document.body).hiding, kind: Alpine.$data(document.body).modal.kind,
+        dialog: Alpine.$data(document.body).modal.question?.id, read: Alpine.$data(document.body).modal.question?.read, error: Alpine.$data(document.body).modal.error})`));
     if (undone && readScreenshots && width === 1280 && theme === 'light') await readScreenshot('question-dialog', control);
   }
   await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
   await waitFor(`!Alpine.$data(document.body).modal.kind`, 4000);
 }
 
+async function checkQuestionContinuous(width, size, theme) {
+  const name = `${size} ${theme}: question continuous`;
+  const app = 'Alpine.$data(document.body)', text = `Continuous for ${width} ${theme}`;
+  const panel = 'document.querySelector(\'[data-panel="questions"]\')';
+  const row = `[...${panel}.querySelectorAll('.list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${JSON.stringify(text)}))`;
+  const box = `document.querySelector('#dlg.show .modal-header input[type="checkbox"]')`;
+  const closeButton = `[...document.querySelectorAll('#dlg.show .modal-footer button')].find(b => b.textContent.trim() === 'Close question')`;
+  const shot = async (label) => {
+    if (!continuousScreenshots) return;
+    const data = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(join(continuousScreenshots, `continuous-${label}-${size}-${theme}.png`), Buffer.from(data.result.data, 'base64'));
+  };
+  const fits = (part) => `(() => {
+    const dlg = document.querySelector('#dlg.show .modal-content'), area = dlg.querySelector(${JSON.stringify(part)}), bounds = dlg.getBoundingClientRect();
+    return [...area.querySelectorAll('label, input, button, .modal-title')].filter(e => e.offsetWidth).every(e => {
+      const r = e.getBoundingClientRect();
+      return r.left >= bounds.left - 1 && r.right <= bounds.right + 1 && r.right <= innerWidth + 1;
+    }) && area.scrollWidth <= area.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+  })()`;
+  const api = (n) => `fetch('/api/v2/questions/${n}').then(r => r.json()).then(r => [r.data.continuous, r.data.revision, r.data.turn])`;
+  await js(`[...${panel}.querySelectorAll('button')].find(b => b.textContent.trim() === '+ Add question').click()`);
+  const form = await waitFor(`!!document.querySelector('#dlg.show #question-continuous')?.offsetWidth`, 4000);
+  check(name + ' new-question form offers Continuous', form);
+  if (!form) return;
+  await js(`(() => { const t = document.querySelector('#question-text'); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#question-continuous').click(); })()`);
+  check(name + ' form fits the dialog', await js(fits('.modal-body')));
+  await shot('form');
+  await js(`[...document.querySelectorAll('#dlg.show .modal-footer button')].find(b => b.textContent.trim() === 'Ask master').click()`);
+  const listed = await waitFor(`!${app}.modal.kind && !!(${row})?.querySelector('.badge.bg-azure-lt')?.offsetWidth`, 8000);
+  check(name + ' the new question shows the continuous marker in the list', listed);
+  if (!listed) return;
+  check(name + ' marker fits the row', await js(`(() => {
+    const r = (${row}).getBoundingClientRect(), b = (${row}).querySelector('.badge.bg-azure-lt').getBoundingClientRect();
+    return b.left >= r.left - 1 && b.right <= Math.min(r.right, innerWidth) + 1;
+  })()`));
+  const id = await js(`Number((${row}).querySelector('a.fw-bold').textContent.match(/^Q(\\d+)/)[1])`);
+  await js(`${app}.openQuestion(${id})`);
+  const ticked = await waitFor(`(${box})?.checked === true && !(${box}).disabled && !(${closeButton})?.offsetWidth`, 6000);
+  check(name + ' dialog shows Continuous ticked and no Close question button', ticked,
+    ticked ? '' : JSON.stringify(await js(`[${app}.modal.question?.continuous, ${app}.modal.question?.can_set_continuous, !!(${box}), (${box})?.checked, !!(${closeButton})?.offsetWidth]`)));
+  if (!ticked) return;
+  check(name + ' header fits the dialog', await js(fits('.modal-header')));
+  await shot('dialog');
+  const [, before] = await js(api(id));
+  await js(`(${box}).click()`);
+  const badge = `(${row})?.querySelector('.badge.bg-azure-lt')`;
+  const cleared = await waitFor(`(${box})?.checked === false && !(${badge})?.offsetWidth`, 6000);
+  const after = await js(api(id));
+  check(name + ' unticking saves at once and drops the list marker', cleared && after[0] === false && after[1] === before + 1, JSON.stringify([before, after]));
+  await js(`(${box}).click()`);
+  const again = await waitFor(`(${box})?.checked === true && !!(${badge})?.offsetWidth`, 6000);
+  check(name + ' ticking again saves at once', again && (await js(api(id)))[0] === true);
+  await js(`(${box}).click()`);	// leave the fixture question unflagged for the next size
+  check(name + ' flag cleared at the end', await waitFor(`(${box})?.checked === false`, 6000) && (await js(api(id)))[0] === false);
+  await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+  await waitFor(`!${app}.modal.kind`, 4000);
+}
+
+// Quick filter of the Tasks and Questions lists: one matcher, page only (no request), refresh keeps the field, hidden rows keep their state.
+// A function, not a const: the checks run before this part of the script is reached.
+function quickRules() { return [
+  ['Heal', ['healing wave'], true], ['HEAL', ['Healing wave'], true], ['wave', ['Healing wave'], true], ['ave', ['Healing wave'], false],
+  ['threat table', ['Threat table rows'], true], ['threattable', ['Threat table rows'], true], ['tablerows', ['Threat table rows'], true], ['T hreat', ['Threat'], true],
+  ['x, wave', ['Healing wave'], true], ['x,y', ['Healing wave'], false], [', ,', ['Healing wave'], true], ['', ['Healing wave'], true], ['  ', [], true], ['x', [null, ''], false],
+  ['*ling*', ['Healing wave'], true], ['*ling', ['Healing wave'], false], ['heal*', ['Healing wave'], true], ['wave*', ['Healing wave'], false],
+  ['h?aling*', ['Healing wave'], true], ['h?ling*', ['Healing wave'], false], ['healingwav?', ['Healing wave'], true], ['?', ['ab'], false],
+  ['v1.2', ['Release v1.2'], true], ['v1x2', ['Release v1.2'], false], ['*1.2', ['Release v1.2'], true], ['*1x2', ['Release v1.2'], false],
+  ['(draft)', ['Plan (draft)'], true], ['draft', ['Plan (draft)'], true], ['*(draft)', ['Plan (draft)'], true], ['*(dr', ['Plan (draft)'], false],
+  ['[x]', ['Box [x] done'], true], ['*[x]*', ['Box [x] done'], true], ['*[a-z]*', ['Box [x] done'], false],
+  ['c++', ['Use c++ here'], true], ['*c++*', ['Use c++ here'], true], ['*c+*', ['Use ccc'], false], ['^use', ['Use it'], false], ['*a|b*', ['a'], false], ['a\\b', ['a\\b'], true],
+  ['661', ['Q661', 661], true], ['q661', ['Q661', 661], true], ['66', ['Q661', 661], true], ['61', ['Q661', 661], false], ['T1307', ['T1307', 1307], true], ['1307', ['T1307', 1307], true],
+  ['Q661, *heal*', ['Q12', 12, 'Healing'], true], ['zó', ['Gęś zółta'], true], ['ółta', ['Gęś zółta'], false],
+]; }
+async function checkQuickFilter(size, theme) {
+  const name = `${size} ${theme}: quick filter`, app = 'Alpine.$data(document.body)';
+  if (size.startsWith('1280') && theme === 'light') {
+    const rules = quickRules();
+    const wrong = await js(`JSON.stringify(${JSON.stringify(rules)}.filter(([text, fields, want]) => quickFilter(text)(fields) !== want))`);
+    check(`quick filter rule table (${rules.length} rules)`, wrong === '[]', wrong);
+  }
+  const type = async (field, text) => { await js(`(${field}).focus(); (${field}).select()`); await send('Input.insertText', { text }); };
+  // Counts fetch calls while typing; the timed refresh is stopped meanwhile so only the field can cause one.
+  const quiet = async (fn) => {
+    await js(`clearTimeout(${app}.timer); window.__quickFetches = 0; window.__quickFetch = window.fetch; window.fetch = (...a) => { window.__quickFetches++; return window.__quickFetch(...a); }`);
+    try { await fn(); await sleep(300); return await js(`window.__quickFetches`); } finally { await js(`window.fetch = window.__quickFetch; ${app}.schedule()`); }
+  };
+  // A dialog left open by an earlier check would take the focus and the keys.
+  await js(`${app}.modal.kind && ${app}.closeModal()`);
+  await waitFor(`!${app}.modal.kind`, 4000);
+  for (const panel of ['tasks', 'questions']) {
+    const root = `document.querySelector('[data-panel="${panel}"]')`, field = `${root}.querySelector('.quick-filter input')`;
+    const rows = `[...${root}.querySelectorAll('.list-group-item a.fw-bold')].filter(a => a.offsetParent !== null).map(a => a.textContent.trim().split(' ')[0])`;
+    const label = `${name} ${panel}`;
+    const present = await js(`!!(${field}) && /Filter/.test((${field}).placeholder) && /\\*/.test((${field}).getAttribute('aria-label')) && /,|Commas/.test((${field}).title)`);
+    check(label + ' field with placeholder, aria-label and title', present);
+    if (!present) continue;
+    const all = await js(rows), title = await js(`${root}.querySelector('.card-title').textContent`);
+    const target = all.find(r => /^[QT]\d+$/.test(r)), other = all.find(r => r !== target && r[0] === target?.[0]);
+    if (!target) { check(label + ' finds a row', false, JSON.stringify(all)); continue; }
+    // The page's own list of matching rows, then the drawn rows must be exactly those and include both typed numbers.
+    const model = panel === 'tasks' ? `${app}.limited(${app}.tasksShown(), 'tasks').map(t => 'T' + t.id)` : `${app}.questionsMatching().map(q => 'Q' + q.id)`;
+    const same = `JSON.stringify([...(${rows})].sort()) === JSON.stringify([...(${model})].sort())`;
+    const fetches = await quiet(() => type(field, target + (other ? ', ' + other.toLowerCase() : '')));
+    const narrowed = await waitFor(`${same} && (${rows}).includes(${JSON.stringify(target)})${other ? ` && (${rows}).includes(${JSON.stringify(other)})` : ''}`, 3000);
+    const shown = await js(rows);
+    check(label + ' narrows the list while typing, commas = any term', narrowed && (shown.length < all.length || all.length <= 2), JSON.stringify([shown, all]));
+    check(label + ' typing sends no request', fetches === 0, String(fetches));
+    if (panel === 'questions') {
+      check(label + ' keeps the count in the list head', await js(`${root}.querySelector('.card-title').textContent`) === title);
+      check(label + ' hides empty topic groups', await js(`[...${root}.querySelectorAll('.list-group')].filter(g => g.offsetParent !== null).every(g => [...g.querySelectorAll('a.fw-bold')].some(a => a.offsetParent !== null))`));
+    }
+    await js(`${root}.scrollIntoView({block: 'start', behavior: 'instant'})`);
+    await shoot(`quick-filter-${panel}-${size}-${theme}`);
+    const typed = await js(`(${field}).value`);
+    await js(`(${field}).setSelectionRange(2, 2); window.__quickPage = true`);
+    await js(`${app}.refresh()`);
+    await sleep(500);
+    const kept = await js(`document.activeElement === (${field}) && (${field}).value === ${JSON.stringify(typed)} && (${field}).selectionStart === 2 && window.__quickPage === true`);
+    check(label + ' a data reload keeps focus, caret, text and the narrowed list', kept && JSON.stringify(await js(rows)) === JSON.stringify(shown), JSON.stringify(await js(`[document.activeElement?.tagName, document.activeElement?.textContent.trim().slice(0, 40), ${app}.modal.kind, (${field}).value, (${field}).selectionStart]`)));
+    await key('Enter', 13);
+    await sleep(200);
+    check(label + ' Enter stays in the field and opens nothing', await js(`!${app}.modal.kind && document.activeElement === (${field}) && (${field}).value === ${JSON.stringify(typed)}`));
+    await key('Escape', 27);
+    const cleared = await waitFor(`(${field}).value === '' && ${app}.${panel === 'tasks' ? 'taskQuery' : 'questionQuery'} === '' && JSON.stringify(${rows}) === ${JSON.stringify(JSON.stringify(all))}`, 3000);
+    check(label + ' Escape clears and shows every row again', cleared && await js(`!${app}.modal.kind && document.activeElement === (${field})`));
+    await type(field, 'zz-no-such-row-qq');
+    check(label + ' says when nothing matches', await waitFor(`/No matching ${panel}\\./.test(${root}.innerText) && !(${rows}).length`, 3000));
+    const button = `${root}.querySelector('.quick-filter button')`;
+    await js(`(${button}).click()`);
+    check(label + ' × clears and gives the focus back', await waitFor(`(${field}).value === '' && document.activeElement === (${field}) && !(${button}).offsetWidth`, 3000));
+  }
+  // Hidden question rows keep their state; a half-written answer survives the filter and a refresh.
+  const panel = 'document.querySelector(\'[data-panel="questions"]\')';
+  const preview = `[...${panel}.querySelectorAll('[x-data="questionPreview"]')].find(b => b.offsetParent !== null)`;
+  // x-show shows an element again on the next animation frame, so each state is polled.
+  const kept = await js(`(async () => {
+    const view = ${app}, box = ${preview};
+    if (!box) return 'no preview row';
+    const until = async (ok) => { for (let i = 0; i < 40 && !ok(); i++) await new Promise(r => setTimeout(r, 50)); return ok(); };
+    clearTimeout(view.timer);
+    try {
+      Alpine.$data(box).expanded = true;
+      view.questionQuery = 'zz-no-such-row-qq';
+      const hidden = await until(() => box.isConnected && box.offsetParent === null);
+      view.questionQuery = '';
+      const back = await until(() => box.isConnected && box.offsetParent !== null);
+      return hidden && back && Alpine.$data(box).expanded === true ? '' : JSON.stringify([hidden, back, box.isConnected, Alpine.$data(box).expanded]);
+    } finally { view.schedule(); }
+  })()`);
+  check(name + ' hidden question rows keep their state', kept === '', kept);
+  const id = await js(`${app}.questionsShown().find(q => q.turn === 'author')?.id`);
+  if (id) {
+    await js(`${app}.openQuestion(${id})`);
+    const area = `document.querySelector('#dlg.show textarea[aria-label="Message"]')`;
+    if (await waitFor(`!!(${area})?.offsetWidth`, 5000)) {
+      await js(`(${area}).focus()`);
+      await send('Input.insertText', { text: 'Half-written answer' });
+      await js(`(async () => { ${app}.questionQuery = 'zz-no-such-row-qq'; await ${app}.refresh(); })()`);
+      await sleep(500);
+      check(name + ' half-written answer survives the filter and a data reload', await js(`${app}.modal.kind === 'question' && ${app}.modal.question.id === ${id} && (${area}).value === 'Half-written answer'`));
+      await js(`${app}.questionQuery = ''; ${app}.closeModal()`);
+      await waitFor(`!${app}.modal.kind`, 4000);
+    } else check(name + ' half-written answer survives the filter and a data reload', false, 'no answer field');
+  }
+  // The last search results are narrowed too.
+  if (await js(`${app}.hasQuestionSearch() && ${app}.questionSearch.items.length > 1`)) {
+    const results = `[...${panel}.querySelectorAll('.list-group-item a.fw-bold')].filter(a => a.offsetParent !== null).map(a => a.textContent.trim().split(' ')[0])`;
+    await js(`${app}.showSearchResults = true`);
+    const before = await waitFor(`(${results}).length > 1`, 3000);
+    const first = await js(`'Q' + ${app}.questionSearch.items[0].id`);
+    const count = await js(`(${results}).length`);
+    await js(`${app}.questionQuery = ${JSON.stringify(first)}`);
+    const want = `JSON.stringify(${app}.questionSearch.items.filter(q => ${app}.questionMatch(q)).map(q => 'Q' + q.id))`;
+    const narrowed = before && await waitFor(`(${results}).length < ${count} && (${results})[0] === ${JSON.stringify(first)} && JSON.stringify(${results}) === ${want}`, 3000);
+    check(name + ' narrows the last search results', narrowed, JSON.stringify(await js(results)));
+    await js(`${app}.questionQuery = ''; ${app}.showSearchResults = false`);
+  }
+}
+
+async function checkQuestionTitle(width, size, theme) {
+  const name = `${size} ${theme}: question title`;
+  const original = `Reply for ${width} ${theme}`, renamed = original + ' (renamed)';
+  const app = 'Alpine.$data(document.body)';
+  const id = await js(`(() => {
+    const link = [...document.querySelectorAll('[data-panel="questions"] a.fw-bold')].find(a => a.textContent.endsWith(${JSON.stringify(original)}));
+    return link ? Number(link.textContent.match(/^Q(\\d+)/)[1]) : 0;
+  })()`);
+  if (!id) { check(name + ' question found', false, original); return; }
+  const title = `document.querySelector('#dlg.show .modal-header .modal-title')`;
+  const pencil = `document.querySelector('#dlg.show button[aria-label="Edit title"]')`;
+  const input = `document.querySelector('#dlg.show #question-title')`;
+  const shot = async (label) => {
+    if (!titleScreenshots) return;
+    const data = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(join(titleScreenshots, `title-${label}-${size}-${theme}.png`), Buffer.from(data.result.data, 'base64'));
+  };
+  const fits = `(() => {
+    const dlg = document.querySelector('#dlg.show .modal-content'), head = dlg.querySelector('.modal-header'), box = dlg.getBoundingClientRect();
+    return [...head.querySelectorAll('input, button, .modal-title')].filter(e => e.offsetWidth).every(e => {
+      const r = e.getBoundingClientRect();
+      return r.left >= box.left - 1 && r.right <= box.right + 1 && r.right <= innerWidth + 1;
+    }) && head.scrollWidth <= head.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+  })()`;
+  const close = async () => {
+    await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+    await waitFor(`!${app}.modal.kind`, 4000);
+  };
+  await js(`(() => { window.titleDialogShown = false; document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.titleDialogShown = true; }, {once: true}); })()`);
+  await js(`${app}.openQuestion(${id})`);
+  const shown = await waitFor(`!!(${pencil})?.offsetWidth && (${title})?.innerText.includes(${JSON.stringify(original)})`, 6000);
+  const dump = shown ? '' : JSON.stringify(await js(`(() => ({id: ${id}, text: document.body.innerText.slice(-300), kind: ${app}.modal.kind, err: ${app}.modal.error, show: !!document.querySelector('#dlg.show')}))()`));
+  check(name + ' dialog shows an edit pencil next to the title', shown, dump);
+  if (!shown) return close();
+  await shot('view');
+  // The pencil is clicked while the dialog may still fade in: the focus that the dialog sets once it is shown must not leave the field.
+  await waitFor(`!(${pencil})?.disabled`, 30000);	// the pencil is disabled while an earlier write still runs
+  const clickState = await js(`({busy: ${app}.busy, disabled: (${pencil}).disabled})`);
+  await js(`(${pencil}).click()`);
+  const editing = await waitFor(`window.titleDialogShown === true && document.activeElement === (${input}) && (${input}).value === ${JSON.stringify(original)} && !(${title}).offsetWidth`, 3000);
+  check(name + ' pencil opens the field with the title selected and focused', editing, editing ? '' : JSON.stringify(await js(`({atClick: ${JSON.stringify(clickState)}, shown: window.titleDialogShown, focus: document.activeElement?.id || document.activeElement?.tagName, value: (${input})?.value, inputW: (${input})?.offsetWidth, titleW: (${title}).offsetWidth, edit: ${app}.modal.titleEdit, busy: ${app}.busy, hiding: ${app}.hiding, kind: ${app}.modal.kind, dialog: ${app}.modal.question?.id, error: ${app}.modal.error})`)));
+  if (!editing) return close();
+  check(name + ' edit row fits the dialog', await js(fits));
+  await js(`(() => { const i = ${input}; i.value = 'discarded'; i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+  await shot('edit');
+  await key('Escape', 27);
+  const cancelled = await waitFor(`!(${input})?.offsetWidth && (${title}).innerText.includes(${JSON.stringify(original)}) && !!document.querySelector('#dlg.show')`, 3000);
+  check(name + ' Esc cancels without closing the dialog or changing the title', cancelled, cancelled ? '' : JSON.stringify(await js(`({dlg: !!document.querySelector('#dlg.show'), inputW: (${input})?.offsetWidth, titleW: (${title})?.offsetWidth, text: (${title})?.innerText, edit: ${app}.modal.titleEdit, err: ${app}.modal.error, kind: ${app}.modal.kind})`)));
+  await js(`(${title}).querySelector('span:nth-child(2)').click()`);
+  const byClick = await waitFor(`document.activeElement === (${input})`, 3000);
+  check(name + ' a click on the title opens the field too', byClick);
+  await js(`(() => { const i = ${input}; i.value = '   '; i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+  check(name + ' an empty title cannot be saved', await js(`(() => { const b = [...document.querySelectorAll('#dlg.show form button')].find(x => x.textContent === 'Save'); return !!b && b.disabled; })()`));
+  const before = await js(`fetch('/api/v2/questions/${id}').then(r => r.json()).then(r => r.data.revision)`);
+  await js(`(() => { const i = ${input}; i.value = ${JSON.stringify(renamed)}; i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+  await key('Enter', 13);
+  const saved = await waitFor(`(${title}).offsetWidth > 0 && (${title}).innerText.includes(${JSON.stringify(renamed)}) && !(${input})?.offsetWidth`, 6000);
+  const after = await js(`fetch('/api/v2/questions/${id}').then(r => r.json()).then(r => [r.data.revision, r.data.title, r.data.turn])`);
+  check(name + ' Enter saves the new title in the open dialog and the ledger', saved && after[1] === renamed && after[0] === before + 1, JSON.stringify([before, after]) + (saved ? '' : ' ' + JSON.stringify(await js(`({dlg: !!document.querySelector('#dlg.show'), inputW: (${input})?.offsetWidth, titleW: (${title})?.offsetWidth, text: (${title})?.innerText, edit: ${app}.modal.titleEdit, err: ${app}.modal.error, kind: ${app}.modal.kind})`))));
+  check(name + ' the questions list shows it', await waitFor(`[...document.querySelectorAll('[data-panel="questions"] a.fw-bold')].some(a => a.textContent === 'Q${id} ' + ${JSON.stringify(renamed)})`, 8000));
+  check(name + ' title row fits the dialog', await js(fits));
+  await shot('saved');
+  await js(`(${pencil}).click()`);
+  await waitFor(`document.activeElement === (${input})`, 3000);
+  await js(`(() => { const i = ${input}; i.value = ${JSON.stringify(original)}; i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+  await key('Enter', 13);
+  check(name + ' the title can be restored', await waitFor(`(${title}).innerText.includes(${JSON.stringify(original)}) && !(${title}).innerText.includes('renamed')`, 6000));
+  await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+  await waitFor(`!${app}.modal.kind`, 4000);
+}
+
 async function key(value, virtual, code = value) {
   const fields = { key: value, code, windowsVirtualKeyCode: virtual };
-  if (value === 'Tab') await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...fields });
+  if (value === 'Tab' || value === 'Escape') await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...fields });
   else await send('Input.dispatchKeyEvent', { type: 'keyDown', text: value === 'Enter' ? '\r' : value, ...fields });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', ...fields });
 }
@@ -1556,7 +1882,7 @@ async function checkReplyAsks(width, size, theme) {
   const ready = await js(`(() => {
     const row = ${row};
     const answer = row?.querySelector('.question-state button.btn-success');
-    if (answer?.innerText !== 'Answered' || !row.innerText.includes('Your turn')) return false;
+    if (answer?.innerText !== 'Answered' || !row.innerText.includes('Needs your choice')) return false;
     if (!answer || !row.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')) return false;
     window.replyDialogShown = false;
     document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.replyDialogShown = true; }, {once: true});
@@ -1567,7 +1893,7 @@ async function checkReplyAsks(width, size, theme) {
   if (!ready) return;
   const dialog = '#dlg.show';
   const shown = await waitFor(`window.replyDialogShown === true &&
-    !!document.querySelector('${dialog} .modal-title')?.textContent.endsWith(${title}) &&
+    document.querySelector('${dialog} .modal-title span:nth-child(2)')?.textContent === ${title} &&
     !!document.querySelector('${dialog} [role="log"]')?.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')`, 4000);
   const fits = shown && await js(`(() => {
     const modal = document.querySelector('${dialog} .modal-dialog');
@@ -1581,6 +1907,7 @@ async function checkReplyAsks(width, size, theme) {
       error: Alpine.$data(document.body).modal.error})`));
   if (!fits) {
     await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
+    await waitFor(`!Alpine.$data(document.body).modal.kind`, 4000);
     return;
   }
   const readButton = `[...document.querySelectorAll('${dialog} .modal-header button')].find(b => b.innerText.startsWith('Mark as '))`;
@@ -1894,6 +2221,10 @@ def _run_browser(view_only=False):
 							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Reply for {width} {theme}", check=True)[1]
 							n = out.splitlines()[-1].split()[0]
 							f.cli("q-reply", n, "The detailed format is ready to review.", check=True)
+					# Q1 is master-opened, so it is pinned green; a question waiting for the master keeps the Delivery header and its switch.
+					f.cli("q-ask", "--project", "home", "--topic", "Delivery", "Delivery follow-up", check=True)
+					out = f.cli("q-ask", "--project", "home", "--topic", "Export green", "Export green topic", check=True)[1]
+					f.cli("q-reply", out.splitlines()[-1].split()[0], "Done.", check=True)
 					_picture_questions(f)
 					_bar_tasks(f)
 					# The simulated worker shares the master's PID. Add its second copy after the master writes progress.
@@ -1952,7 +2283,7 @@ def _browser(node, view_only):
 		f.write(SCRIPT)
 	args = [node, path, base + "/", MARKER] + (["--view-only"] if view_only else [])
 	p = itlib.spawn(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-	timer = threading.Timer(300, lambda: (p.terminate(), end_chromes()))
+	timer = threading.Timer(900, lambda: (p.terminate(), end_chromes()))
 	timer.start()
 	rows = []
 	try:
@@ -2071,8 +2402,11 @@ CHECKS = [
 	("dashboard_browser_recurring", _group("recurring row")),
 	("dashboard_browser_task_bars", _group("task progress bar")),
 	("dashboard_browser_question_read", _group("read receipt")),
+	("dashboard_browser_question_title", _group("question title")),
 	("dashboard_browser_question_search", _group("question search")),
 	("dashboard_browser_question_pictures", _group("question pictures")),
 	("dashboard_browser_refresh", _group("refresh")),
+	("dashboard_browser_question_continuous", _group("question continuous")),
+	("dashboard_browser_quick_filter", _group("quick filter")),
 	("dashboard_browser_view", _group("view", view_only=True)),
 ]

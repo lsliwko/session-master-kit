@@ -188,20 +188,19 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.api.sent, [self.query, self.query])
 
 	def test_shared_query(self):
-		"""The dashboard and MCP worker use a guarded row factory and the same CLI entry point."""
+		"""The MCP worker uses a guarded row factory and the same CLI entry point."""
 		from smk.dashboard import index
 		self.addCleanup(setattr, self.db, "row_factory", self.db.row_factory)
-		for http in (True, False):
-			for option in (None, False, True):
-				params = {"q" if http else "query": self.query}
-				if option is not None:
-					params["hybrid"] = str(option).lower() if http else option
-				op, options = index.query_options("docs", params, http=http)
-				result = index._query(self.cli, self.db, "docs", op, lambda path: path.startswith("docs/"), **options)
-				self.assertEqual("Transport" in result["text"], option is not False)
-				self.assertEqual("doc-search.py useful " in result["text"], option is not False)
-				self.assertEqual(result["count"], 3 if option is not False else 2)
-		self.assertEqual(self.api.sent, [self.query] * 4)
+		for option in (None, False, True):
+			params = {"query": self.query}
+			if option is not None:
+				params["hybrid"] = option
+			op, options = index.query_options("docs", params)
+			result = index._query(self.cli, self.db, "docs", op, lambda path: path.startswith("docs/"), **options)
+			self.assertEqual("Transport" in result["text"], option is not False)
+			self.assertEqual("doc-search.py useful " in result["text"], option is not False)
+			self.assertEqual(result["count"], 3 if option is not False else 2)
+		self.assertEqual(self.api.sent, [self.query] * 2)
 
 	def test_report(self):
 		"""Use the printed command once. Unanswered, failed and keyword-only searches cannot create a rating."""
@@ -299,8 +298,6 @@ class HybridDocs(unittest.TestCase):
 		for kind, op, value in (("docs", "q", "true"), ("docs", "q", 1), ("docs", "toc", True), ("code", "q", True)):
 			with self.assertRaises(ValueError):
 				index.query_options(kind, {"op": op, "query": self.query, "hybrid": value})
-		with self.assertRaises(ValueError):
-			index.query_options("docs", {"q": self.query, "hybrid": "yes"}, http=True)
 
 	def test_disabled(self):
 		"""No model, missing cache and disabled providers result in ordinary keyword output."""

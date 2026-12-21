@@ -390,7 +390,7 @@ class Routes(unittest.TestCase):
 		path = Path(F.STATE, "general-settings.json")
 		with F.changed_files({path: None}):
 			initial = settings._read_general_settings()[key]
-			self.assertEqual(initial, {pid: "native_fresh" if pid == "gpt" else "auto" for pid in shared.P.PROVIDERS})
+			self.assertEqual(initial, {pid: {"gpt": "native_fresh", "claude": "process"}.get(pid, "auto") for pid in shared.P.PROVIDERS})
 			panel = self.call("GET", "/panels/providers")
 			self.assertEqual(panel["settings"][key], initial)
 			native = {"gpt": ["native_fresh", "native_inherited"], "claude": ["native_fresh"]}

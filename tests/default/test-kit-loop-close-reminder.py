@@ -1,4 +1,4 @@
-"""Task loop close reminder: an open task whose linked agents all finished gets one "all agents done -> close it" line in the
+"""Task loop close reminder: an open task whose linked agents all finished gets one "all agents done" line in the
 prompt hook, the stop hook and the snapshot; running agents, held and terminal tasks and silenced states get none. ROOT = argv[1]."""
 import json
 import os
@@ -57,8 +57,7 @@ class CloseReminder(unittest.TestCase):
 	def test_all_done_gives_line_naming_agents(self):
 		"""All linked agents finished -> one line with the task, the agents and the commands."""
 		(line,) = self.reminders()
-		self.assertTrue(line.startswith("task loop: T11: all agents done (jobA, jobB) -> close it: t-done 11 / t-prerelease 11"))
-		self.assertIn("t-est 11 --state blocked|review", line)
+		self.assertEqual(line, "T11: all agents done (jobA, jobB): t-done, t-prerelease or start the next step.")
 		self.assertTrue(tp._loop_blocking(line))
 
 	def test_running_held_review_and_prerelease_get_none(self):
@@ -70,7 +69,7 @@ class CloseReminder(unittest.TestCase):
 	def test_no_stalled_line_for_the_task(self):
 		"""The stalled line never fires for T11 (its agents finished long ago)."""
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertFalse(any("task T11 stalled" in l for l in lines), lines)
+		self.assertFalse(any("T11 stalled" in l for l in lines), lines)
 
 	def test_stop_hook_blocks_once_per_gap(self):
 		"""The stop hook carries the line, and does not repeat it within the stop gap."""
@@ -90,7 +89,7 @@ class CloseReminder(unittest.TestCase):
 		base.lf.append(self.book.path, dict(kind="t", event="prerelease", id=17))
 		self.set_agents([agent("closed", [15, 17, 8], "STATUS: DONE", done=True),
 		                 agent("mixed", [15, 17, 8, 12], "STATUS: DONE", done=True)])
-		expected = ["agent mixed finished; T12 still open: review its report, t-done or start the follow-up"]
+		expected = ["agent mixed finished; T12 open: review its report, t-done or follow up."]
 		with self.subTest(delivery="snapshot"):
 			(_, lines), _ = self.run_in(tp._loop_snapshot, self.api, self.master, self.owner)
 			self.assertEqual([line for line in lines if " finished; " in line], expected)
@@ -120,7 +119,7 @@ class CloseReminder(unittest.TestCase):
 			self.master.owner_state.side_effect = lambda record: "dead" if record["pid"] == 78 else check(record)
 
 		self.run_clock(["run"], until=1100, interval=20, events={1005: background_ended})
-		posts = [p["text"].split()[1] for p in self.inbox() if "may have finished" in p["text"]]
+		posts = [p["text"].split()[1] for p in self.inbox() if "may be done" in p["text"]]
 		self.assertCountEqual(posts, ["report", "final", "native", "background"])
 		self.assertEqual(json.loads((self.root / "procs.json").read_text()), entries)
 
@@ -129,12 +128,12 @@ class CloseReminder(unittest.TestCase):
 		self.set_agents([agent("background", [], added=100, worker_exit=500)])
 		self.master.CONFIG["task_loop"] = {"completion_nudges": False, "interval_seconds": 20}
 		self.run_clock(["run"], until=1100)
-		self.assertFalse(any("may have finished" in p["text"] for p in self.inbox()))
+		self.assertFalse(any("may be done" in p["text"] for p in self.inbox()))
 
 	def test_idle_task_without_agents_keeps_old_behaviour(self):
 		"""T16 has no agent: it stays pending and gets no close line; a running agent removes the line."""
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("start " in l and "T16" in l for l in lines), lines)
+		self.assertTrue(any(l.startswith("Start ") and "T16" in l for l in lines), lines)
 		self.set_agents([agent("jobA", [11], "STATUS: DONE"), agent("jobB", [11])])
 		self.assertEqual(self.reminders(), [])
 
@@ -156,7 +155,7 @@ class CloseReminder(unittest.TestCase):
 		lines = self.run_in(self.prompt, "hi", {})[0]
 		self.assertEqual(len([l for l in lines if "brief jobA --continue" in l]), 1, lines)
 		self.assertEqual(self.reminders(lines), [])
-		self.assertFalse(any("start " in l and "T16" in l and "jobA" not in l for l in lines), lines)
+		self.assertFalse(any(l.startswith("Start ") and "T16" in l for l in lines), lines)
 
 	def handed_off(self):
 		"""One agent of T16 in the handoff state."""
@@ -190,7 +189,7 @@ class CloseReminder(unittest.TestCase):
 				notes = [line for line in lines if line.startswith("agent jobA handed off")]
 				self.assertEqual(len(notes), int(tokens or follow))
 				if notes:
-					self.assertIn("T16 still open", notes[0])
+					self.assertIn("T16 open", notes[0])
 					self.assertEqual("agent-done jobA" in notes[0], tokens)
 					self.assertEqual("brief jobA --continue" in notes[0], follow)
 

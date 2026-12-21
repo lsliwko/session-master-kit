@@ -151,8 +151,8 @@ OWNED = {
 			'post_question_open_path '
 		),
 		'api_routes': (
-			'ROUTES _INDEX_LOCK _NEEDS_HANDLER _SEG _index_call _index_write _match _read_body _send _send_error _send_json _serve_page '
-			'get_index get_index_status handle post_index_update '
+			'ROUTES _INDEX_LOCK _NEEDS_HANDLER _SEG _index_write _match _read_body _send _send_error _send_json _serve_page '
+			'handle '
 		),
 		'api_views': (
 			'LIVE_PANELS PANELS _PANEL_BY_ID _PANEL_VIEW_OPTIONS _PROJECT_PANELS _USAGE_VIEW_OPTIONS _VIEW_OPTIONS _VIEW_PANELS _clean_view '
@@ -166,7 +166,7 @@ IMPORTED = {
 	'dashboard.py': 'BaseHTTPRequestHandler SimpleNamespace ThreadingHTTPServer copy hashlib html importlib json math os re socket sqlite3 subprocess sys threading time urllib',
 	'dashboard_metrics.py': 'calendar datetime json os posixpath re sqlite3 threading time',
 	'dashboard_render.py': 'base64 html os time',
-	'dashboard_index.py': 'contextlib functools io json os re sqlite3 sys time',
+	'dashboard_index.py': 'contextlib functools io json os sqlite3 sys time',
 	'dashboard_api_v2.py': 'contextlib hashlib html json os re subprocess sys threading time urllib',
 }
 

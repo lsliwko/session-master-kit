@@ -741,6 +741,45 @@ def _seed_provider_settings(project, dry=False):
 			print(f"Providers: enabled {', '.join(enabled)} in {path}")
 
 
+def _choose_favicon(target, dest, dry=False):
+	"""On a first install without a dashboard.favicon setting, look for the project's own icon, save it as dashboard.favicon in the kit
+	folder's configuration file (a clear winner only) and say what was chosen. Never replaces a value; a failure here never fails the install."""
+	from smk.install import favicon
+	from smk.project import config as project_config
+	try:
+		settings = M.P.load_config(target, dest)
+		dashboard = settings.get("dashboard")
+		if isinstance(dashboard, dict) and dashboard.get("favicon"):
+			return
+		choice, found = favicon.find(target, M.KIT_FOLDER)
+		path = project_config.config_file(dest) or os.path.join(dest, "session-master-config.json")
+		hint = 'set "dashboard": { "favicon": "<path in the project>" } in %s and restart the dashboard' % path
+		if choice and "dashboard" in settings:
+			print("Dashboard icon: found %s but \"dashboard\" is already set; %s" % (choice, hint))
+		elif choice:
+			if dry:
+				print("Dashboard icon: would save %s as dashboard.favicon in %s" % (choice, path))
+				return
+			if os.path.lexists(path):
+				if os.path.islink(path):
+					raise OSError("the configuration file is a link")
+				with open(path, encoding="utf-8", newline="") as stream:
+					text = stream.read()
+				values = project_config.json5_loads(text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
+				if not isinstance(values, dict):
+					raise ValueError("the configuration file is not an object")
+				new = project_config.insert_first_field(text, values, "dashboard", {"favicon": choice})
+			else:
+				new = '{\n\t"dashboard": { "favicon": %s }\n}\n' % json.dumps(choice)
+			_atomic_write(path, new)
+			print("Dashboard icon: %s saved as dashboard.favicon in %s (restart the dashboard; browsers may keep the old icon for a day)" % (choice, path))
+		else:
+			print("Dashboard icon: %s" % ("several candidates fit equally: " + ", ".join(found[:5]) if found else "no project icon found"))
+			print("  To choose one: " + hint)
+	except Exception as ex:	# an unreadable folder or configuration only leaves the default icon
+		print("Dashboard icon: skipped (%s: %s)" % (type(ex).__name__, ex))
+
+
 def _install_checked(target, dest, prune, self_test, marker):
 	"""Keep legacy writers out of the snapshot until code and data have switched together."""
 	from smk.project import folders
@@ -827,6 +866,7 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 			upgrade.apply()
 		if not failed and first:
 			_seed_provider_settings(project)
+			_choose_favicon(target, dest)
 	except (Exception, KeyboardInterrupt) as ex:
 		failed = [("install", "%s: %s" % (type(ex).__name__, ex))]
 	if not failed:
@@ -1064,6 +1104,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 	if dry:
 		if not kit_payload(dest):
 			_seed_provider_settings(upgrade, dry=True)
+			_choose_favicon(target, dest, dry=True)
 		from smk.base.errors import KitError
 		try:
 			if upgrade._data_needed():
@@ -1533,8 +1574,9 @@ def _setup(args, kit):
 
 	selected = list(dict.fromkeys(opts.provider or [host for host in choices if detected(host)]))
 	hosts = [host for host in selected if host in _HOOK_HOSTS]
-	if not opts.mcp:
-		print("Optional search server: setup --mcp for", ", ".join(selected) or "selected providers")
+	register_mcp = opts.mcp or M.P.load_config(str(root), str(dest)).get("search_mcp") is True
+	if not register_mcp:
+		print("Optional search server (off by default): set search_mcp to true or run setup --mcp for", ", ".join(selected) or "selected providers")
 	print("Project:", root, "\nHook hosts:", ", ".join(hosts) or "none detected")
 	for line in resolved_folders(root, dest):
 		print(line)
@@ -1564,7 +1606,7 @@ def _setup(args, kit):
 		except ValueError as e:
 			parser.error(f"cannot merge {path}: {e}")
 		print("merge and back up" if original is not None else "create", path)
-	if opts.mcp:
+	if register_mcp:
 		search.plan_mcp(root, selected, changes, _unique_object, _merge_mcp_entry, _PM.json5_loads)
 	# Setup from an installed kit skips install_kit but can still create a settings backup.
 	backup = dest == kit and changes.get(root / ".claude" / "settings.json", (None,))[0] is not None

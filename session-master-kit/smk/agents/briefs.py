@@ -435,7 +435,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 			raise KitError(str(exc))
 	rules = _submod("hard_rules").rules_file()
 	if key != "home":
-		rules = os.path.join(home.REPO, rules)
+		rules = _submod("hard_rules").rules_path(key)
 		status = spath
 	copies = _submod("copies")
 	copy = (copies.read_registry().get(job) or {})
@@ -451,7 +451,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	limit = context.choose(provider, model, tasks, kind, manual, old.get("context_limit") or P.brief_context_limit(first))
 	text = _brief_context_text(text, provider, model, limit)
 	if kinds:
-		text = _submod("hard_rules").brief_text(text, kinds)
+		text = _submod("hard_rules").brief_text(text, kinds, key=key)
 	if key != "home":
 		text = home.PROJECTS.instructions(key) + text
 	if not write and not home.TOOLING.get("brief_write", True):
@@ -534,6 +534,8 @@ def _brief_decide(a):
 	compact = bool(kinds and TEXT_KINDS.issuperset(kinds))
 	provider, model = _recommend_brief(provider, model, tasks, kinds[0] if kinds else kind)
 	tpl_path = os.path.join(home.REPO, home.TOOLING.get("template") or home.KIT_REL + "/templates/brief-template.md")
+	if home.PROJECTS and key != "home":
+		tpl_path = home.PROJECTS.own_file(key, "brief_template") or tpl_path
 	if compact:
 		template = TEXT_BRIEF
 	else:
@@ -603,8 +605,10 @@ def _brief_decide(a):
 def _brief_fill(a):
 	"""Fill the template with job, paths, rules, model, effort, context limit, earlier status files and pitfalls."""
 	board, compact, context, continues, copy_paths, display, effort, job, key, kind, kinds, label, ledger, manual, model, provider, repo, tasks, template, wdir = a.board, a.compact, a.context, a.continues, a.copy_paths, a.display, a.effort, a.job, a.key, a.kind, a.kinds, a.label, a.ledger, a.manual, a.model, a.provider, a.repo, a.tasks, a.template, a.wdir
-	rules = _submod("hard_rules").rules_file()
+	rules = _submod("hard_rules").rules_name(key) if key != "home" else _submod("hard_rules").rules_file()
 	b = template.replace("docs/hard-rules.md", rules)
+	if home.CONFIG.get("search_mcp") is True:	# the search MCP server is named only where the project switched it on
+		b = b.replace("`uses`, `hier`).", "`uses`, `hier`). MCP `search_docs` and `search_code` run the same searches.", 1)
 	if compact:
 		b = b.replace("<work directory>", wdir or "none")
 		if not repo:
@@ -617,12 +621,13 @@ def _brief_fill(a):
 		b = re.sub(r"<absolute path of [^\n<>]*(?:<[^\n<>]*>[^\n<>]*)*?/agents/" + re.escape(job) + ">", lambda _m: wdir, b)
 		print(f"# master.py brief: work dir {wdir}", file=sys.stderr)
 	if kinds:
-		b = _submod("hard_rules").brief_text(b, kinds, absolute=bool(repo))
+		b = _submod("hard_rules").brief_text(b, kinds, absolute=bool(repo), key=key)
 	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
 			raise KitError(f"--repo {repo}: no such folder")
-		scope = f"coordination project {home.REPO} holds the status file, registry and hard rules"
+		held = "status file and registry" if key != "home" and home.PROJECTS.own_file(key, "hard_rules") else "status file, registry and hard rules"
+		scope = f"coordination project {home.REPO} holds the {held}"
 		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} ({scope if copy_paths else 'work ONLY there; ' + scope}).")
 		b = b.replace(f"Read {rules} first", f"Read {os.path.join(home.REPO, rules)} first", 1)
 		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(home.REPO, home.TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
@@ -659,6 +664,8 @@ def _brief_fill(a):
 		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: home.TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
 	pitfalls = home.CONFIG.get("tooling", {}).get("pitfalls", []) if compact else home.TOOLING.get("pitfalls", [])
 	pit = [] if repo else list(pitfalls) + signals.lines("pitfalls", job, model, None if compact else board, prefix=False)
+	if key != "home":
+		pit = list(home.PROJECTS.rows[key].get("pitfalls", []))
 	if pit:
 		extra = "\n   PITFALLS (filled by master.py brief):\n" + "\n".join("   - " + p for p in pit) + "\n"
 		b = re.sub(r"(?m)^7\. REPORT:", lambda mm: extra.lstrip("\n") + "\n7. REPORT:", b, count=1)

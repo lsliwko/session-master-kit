@@ -90,7 +90,7 @@ TIERS = P.model_tiers({})
 
 def rec(rows, config=None, hard=(200000, 300000), prev=None):
 	"""Return the tuning document of ROWS with CONFIG, the configured (soft, hard) HARD and the previous document PREV."""
-	return T.recommend(rows, config or {}, rates, lambda p: hard, prev=prev, tiers=TIERS)
+	return T.recommend(rows, config or {}, rates, lambda p, m=None: hard, prev=prev, tiers=TIERS)
 
 
 class Formula(unittest.TestCase):
@@ -138,7 +138,8 @@ class Formula(unittest.TestCase):
 		self.assertEqual(opus["base"], 54000)
 		self.assertAlmostEqual(opus["growth"], 1500.0, delta=1)
 		self.assertEqual(opus["tier"], "top")
-		self.assertTrue(200000 <= opus["recommended"] <= 300000 and opus["recommended"] % 10000 == 0, opus)
+		self.assertEqual(opus["floor"], 150000)	# the Claude default floor of the top tier
+		self.assertTrue(150000 <= opus["recommended"] <= 300000 and opus["recommended"] % 10000 == 0, opus)
 		self.assertTrue(opus["base"] < opus["recommended_soft"] < opus["recommended"], opus)
 		self.assertNotIn("hard", opus)	# nothing active without a previous limit: the configured limits apply
 		self.assertGreaterEqual(opus["saving_pct"], 0)
@@ -156,19 +157,23 @@ class Formula(unittest.TestCase):
 		self.assertEqual(e["recommended"], 180000)
 
 	def test_floor_per_tier(self):
-		"""Slow growth -> the hard limit is the tier floor: top/deep 200k, mid 150k, light 100k; an int floor applies to all tiers."""
+		"""Slow growth -> the hard limit is the tier floor: Claude top/mid 150k, light 100k (kit: top/deep 200k); an int floor applies to all tiers."""
 		def slow(model):
 			"""Return three slow-growing sessions of MODEL."""
 			return [session_row(model, 40000, 40000 + 10 * 99, 100) for _ in range(3)]
 		rows = slow("claude-opus-5-5") + slow("claude-sonnet-5-5") + slow("claude-haiku-5")
 		models = rec(rows)["models"]
 		self.assertEqual({m: (e["tier"], e["recommended"]) for m, e in models.items()},
-		                 {"claude-opus-5-5": ("top", 200000), "claude-sonnet-5-5": ("mid", 150000), "claude-haiku-5": ("light", 100000)})
+		                 {"claude-opus-5-5": ("top", 150000), "claude-sonnet-5-5": ("mid", 150000), "claude-haiku-5": ("light", 100000)})
 		self.assertEqual(T.tier_limit(T.tune_config({})["min_hard_limit"], "deep"), 200000)
+		tune = T.tune_config({})
+		self.assertEqual(T.tune_floor({}, tune, "claude", "claude-fable-5-1", "deep", TIERS), 200000)	# the deep tier keeps the kit floor
+		self.assertEqual(T.tune_floor({}, tune, "gpt", "gpt-5", "top", TIERS), 200000)	# other providers keep the kit floor
+		self.assertEqual(T.tune_floor({"context_tuning": {"min_hard_limit": {"top": 250000}}}, tune, "claude", "claude-opus-5-5", "top", TIERS), 250000)
 		models = rec(rows, {"context_tuning": {"min_hard_limit": 120000}})["models"]
 		self.assertEqual({e["recommended"] for e in models.values()}, {120000})
 		models = rec(rows, {"context_tuning": {"min_hard_limit": {"mid": 170000}}})["models"]
-		self.assertEqual((models["claude-sonnet-5-5"]["recommended"], models["claude-opus-5-5"]["recommended"]), (170000, 200000))
+		self.assertEqual((models["claude-sonnet-5-5"]["recommended"], models["claude-opus-5-5"]["recommended"]), (170000, 150000))
 
 	def test_ceiling_never_above_the_model_window(self):
 		"""max_hard_limit may raise the ceiling over main_context.hard, but never over the model's window; the floor obeys it too."""
@@ -210,9 +215,9 @@ class Formula(unittest.TestCase):
 		e = rec(fast, {"context_tuning": {"change_threshold": 0.25}}, prev={"models": {"claude-opus-5-5": {"hard": 250000, "soft": 150000}}})["models"]["claude-opus-5-5"]
 		self.assertFalse(e["differs"])
 		self.assertEqual(e["hard"], 250000)
-		slow = [session_row("claude-opus-5-5", 40000, 40000 + 10 * 99, 100) for _ in range(3)]	# recommends the floor 200k
+		slow = [session_row("claude-opus-5-5", 40000, 40000 + 10 * 99, 100) for _ in range(3)]	# recommends the floor 150k
 		e = rec(slow, prev={"models": {"claude-opus-5-5": {"hard": 190000, "soft": 150000}}})["models"]["claude-opus-5-5"]
-		self.assertEqual((e["recommended"], e["hard"]), (200000, 190000))
+		self.assertEqual((e["recommended"], e["hard"]), (150000, 190000))
 
 	def test_recommendation_costs(self):
 		"""The entry holds the soft recommendation and the cost per request at the recommended and (with a limit) the active hard limit."""
@@ -264,7 +269,8 @@ class Formula(unittest.TestCase):
 			self.assertEqual(T.tuned_limits(st, "m", {"context_tuning": True}), (120000, 150000))
 			self.assertIsNone(T.tuned_limits(st, "m", {"context_tuning": {"enabled": False}}))
 			self.assertIsNone(T.tuned_limits(st, "other", ON))
-			self.assertEqual(P.context_limits("claude", {}, {}, model="m", state=st)["master_context"], 300000)
+			self.assertEqual(P.context_limits("claude", {}, {}, model="m", state=st)["master_context"], 150000)	# the Claude default
+			self.assertEqual(P.context_limits("gpt", {}, {}, model="m", state=st)["master_context"], 300000)	# the kit default
 
 	def test_bad_config_values_are_ignored(self):
 		"""Wrong types keep the defaults; warmup_requests is clamped to 1..START_REQUESTS."""
@@ -473,7 +479,7 @@ class TuneCommand(Project):
 		self.assertIn("claude-opus-5-5", out)
 		self.assertIn("autoCompactWindow", out)
 		self.assertIn("start-load estimate: ~2k tokens", out)
-		for part in ("tuning is off", "inputs: start 54k", "restart $", "recommended: ", "optimum", "floor 200k", "cost per useful request",
+		for part in ("tuning is off", "inputs: start 54k", "restart $", "recommended: ", "optimum", "floor 150k", "cost per useful request",
 		             "no active limit", "apply: master.py context-tune --apply claude-opus-5-5",
 		             "restart = new session (warm-up 10 requests + handover)", "start-load estimate"):
 			self.assertIn(part, out)
@@ -513,17 +519,79 @@ class TuneCommand(Project):
 		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--settings", target)
 		self.assertEqual(rc, 0, err)
 		ms = jload(target)["modelSettings"]
-		self.assertGreaterEqual(ms["claude-opus-5-5"]["autoCompactWindow"], 200000 + T._providers().get_provider("claude").COMPACT_MARGIN)
+		self.assertEqual(ms["claude-opus-5-5"]["autoCompactWindow"], 150000 + 34000)	# its recommendation + the Claude buffer
 		self.assertNotIn("gpt-5", ms)
+		self.assertNotIn("outputStyle", jload(target))	# the style goes only into the project's .claude/settings.local.json
+		self.assertNotIn("deniedMcpServers", jload(target))	# so do the built-in MCP server switches
+
+	def test_apply_claude_output_style(self):
+		"""--apply-claude sets the recommended output style in the project's local settings only; a chosen style stays."""
+		local = os.path.join(self.proj, ".claude", "settings.local.json")
+		rc, out, err = self.run_k("master.py", "context-tune", "--dry-run", "--apply-claude")
+		self.assertEqual(rc, 0, err)
+		self.assertIn("apply-claude: outputStyle unset -> Concise (applies after /clear or a restart) (dry run)", out)
+		self.assertFalse(os.path.exists(local))
+		os.makedirs(os.path.dirname(local))
+		with open(local, "w") as f:
+			json.dump({"permissions": {"allow": ["Bash(ls)"]}}, f)
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "output-style", "--settings", ".claude/settings.local.json")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(jload(local), {"permissions": {"allow": ["Bash(ls)"]}, "outputStyle": "Concise"})
+		with open(local, "w") as f:
+			json.dump({"outputStyle": "Explanatory"}, f)
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "output-style")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("outputStyle", out)
+		self.assertEqual(jload(local), {"outputStyle": "Explanatory"})
+		with open(local, "w") as f:
+			f.write("{")
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude")
+		self.assertEqual(rc, 2)
+		self.assertIn("not changed", err)
+		with open(local) as f:
+			self.assertEqual(f.read(), "{")
+
+	def test_apply_claude_builtin_mcp(self):
+		"""--apply-claude switches the built-in MCP servers off in the project's local settings; --only applies items separately."""
+		local = os.path.join(self.proj, ".claude", "settings.local.json")
+		chrome = {"serverName": "claude-in-chrome"}
+		rc, out, err = self.run_k("master.py", "context-tune", "--dry-run", "--apply-claude")
+		self.assertEqual(rc, 0, err)
+		self.assertIn('apply-claude: claude-in-chrome off: deniedMcpServers += {"serverName": "claude-in-chrome"} (applies to new sessions) (dry run)', out)
+		self.assertIn("apply-claude: claude-artifacts off: enableArtifact = false (applies to new sessions) (dry run)", out)
+		self.assertFalse(os.path.exists(local))
+		os.makedirs(os.path.dirname(local))
+		with open(local, "w") as f:
+			json.dump({"outputStyle": "Explanatory", "deniedMcpServers": [{"serverName": "other"}]}, f)
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "claude-in-chrome")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("claude-artifacts", out)
+		self.assertEqual(jload(local), {"outputStyle": "Explanatory", "deniedMcpServers": [{"serverName": "other"}, chrome]})
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "builtin-mcp")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("claude-in-chrome", out)
+		self.assertEqual(jload(local), {"outputStyle": "Explanatory", "deniedMcpServers": [{"serverName": "other"}, chrome],
+		                                "enableArtifact": False})
+		with open(local, "w") as f:
+			json.dump({}, f)
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "output-style,windows")
+		self.assertEqual(rc, 0, err)
+		self.assertEqual(jload(local), {"outputStyle": "Concise"})
+		for bad in (["--apply-claude", "--only", "nothing"], ["--apply-claude", "--only", ","], ["--only", "builtin-mcp"],
+		            ["--apply-gemini", "--only", "builtin-mcp"]):
+			rc, out, err = self.run_k("master.py", "context-tune", *bad)
+			self.assertEqual(rc, 2, bad)
+			self.assertIn("--only needs --apply-claude", err)
+		self.assertEqual(jload(local), {"outputStyle": "Concise"})
 
 
 class HookTuningOffByDefault(Project):
 	"""Without `context_tuning.enabled` the hook neither uses a cached result nor recomputes one."""
 
 	def test_cached_result_ignored_and_no_recompute(self):
-		"""A cached 140k limit does not trigger at 150k, and a ledger does not make the hook write context-limits.json."""
-		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 140000, "soft": 100000}}}, P.write_atomic)
-		self.assertEqual(self.prompt(self.claude_transcript("d", 150000)), "")
+		"""A cached 100k limit does not trigger at 105k, and a ledger does not make the hook write context-limits.json."""
+		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 100000, "soft": 80000}}}, P.write_atomic)
+		self.assertEqual(self.prompt(self.claude_transcript("d", 105000)), "")
 		os.remove(T.tuned_path(self.state))
 		with open(os.path.join(self.state, "session-stats.jsonl"), "w") as f:
 			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
@@ -538,15 +606,15 @@ class HookDefault(Project):
 	CONFIG = {"context_tuning": {"enabled": True}}
 
 	def test_below_and_at_the_limits(self):
-		"""150k: nothing; 250k: soft; 310k: banner; a tuned 140k limit makes 150k a hard hit."""
-		self.assertEqual(self.prompt(self.claude_transcript("a", 150000)), "")
-		self.assertIn("suggest a new session", self.prompt(self.claude_transcript("b", 250000)))
-		self.assertIn("TIME FOR NEW SESSION!", self.prompt(self.claude_transcript("c", 310000)))
-		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 140000, "soft": 100000}}}, P.write_atomic)
-		out = self.prompt(self.claude_transcript("d", 150000))
-		self.assertIn(">= 140k", out)
+		"""Claude defaults 115k / 150k: 100k nothing; 120k soft; 160k banner; a tuned 100k limit makes 105k a hard hit."""
+		self.assertEqual(self.prompt(self.claude_transcript("a", 100000)), "")
+		self.assertIn("suggest a new session", self.prompt(self.claude_transcript("b", 120000)))
+		self.assertIn("TIME FOR NEW SESSION!", self.prompt(self.claude_transcript("c", 160000)))
+		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 100000, "soft": 80000}}}, P.write_atomic)
+		out = self.prompt(self.claude_transcript("d", 105000))
+		self.assertIn(">= 100k", out)
 		self.assertIn("TIME FOR NEW SESSION!", out)
-		self.assertEqual(self.prompt(self.claude_transcript("e", 150000, model="claude-sonnet-5-5")), "")	# other model: not tuned
+		self.assertEqual(self.prompt(self.claude_transcript("e", 105000, model="claude-sonnet-5-5")), "")	# other model: not tuned
 
 	def test_hook_retunes_when_stale(self):
 		"""No cached result + a ledger -> the prompt hook computes context-limits.json itself."""
@@ -591,7 +659,8 @@ class HookCompact(Project):
 		self.assertIn("type `/compact`", self.prompt(self.codex_transcript("x", 310000)))
 		self.assertIn("type `/compress`", self.prompt(self.gemini_transcript("g", 310000), event="BeforeAgent"))
 		self.assertEqual(self.prompt(self.codex_transcript("y", 100000)), "")
-		self.assertIn("at 300k the session compacts", self.prompt(self.claude_transcript("s", 250000)))
+		self.assertIn("at 150k the session compacts", self.prompt(self.claude_transcript("s", 120000)))	# the Claude defaults
+		self.assertIn("at 300k the session compacts", self.prompt(self.codex_transcript("t", 250000)))	# other providers: 200k / 300k
 
 	def test_antigravity_limits_and_transcript_fallback(self):
 		"""Resolve the conversation's brain transcript by payload or environment and request /compact at the hard limit."""
@@ -814,7 +883,7 @@ class ApplyLimits(unittest.TestCase):
 			self.assertIn("recommended", e)
 			self.assertNotIn("hard", e)
 			self.assertIsNone(T.tuned_limits(self.st, model, ON))
-			self.assertEqual(P.context_limits("claude", {}, {}, model=model, state=self.st)["master_context"], 300000)
+			self.assertEqual(P.context_limits("claude", {}, {}, model=model, state=self.st)["master_context"], 150000)
 
 	def test_apply_then_recompute_keeps_the_limit(self):
 		"""An applied limit survives recomputes with a far recommendation, other statistics and a model without statistics."""
@@ -825,7 +894,7 @@ class ApplyLimits(unittest.TestCase):
 		T.run_tune(self.st, ON, P)
 		e = self.entry()
 		self.assertEqual((e["hard"], e["soft"], e["applied"], e["previous"]), (123000, 91000, True, 123000))
-		self.assertEqual(e["recommended"], 300000)
+		self.assertEqual(e["recommended"], 150000)	# the ceiling: the Claude default hard limit
 		self.assertTrue(e["differs"])
 		self.assertEqual(T.applied_limits(self.st, self.OPUS), (91000, 123000))
 		ghost = self.entry("ghost-model")
@@ -986,7 +1055,7 @@ class ApplyCommandAndHook(Project):
 		out = self.prompt(self.claude_transcript("a", applied[1] + 1000))
 		e2 = jload(T.tuned_path(self.state))["models"]["claude-opus-5-5"]
 		self.assertEqual((e2["hard"], e2["soft"], e2["applied"]), (applied[0], applied[1], True))
-		self.assertEqual(e2["recommended"], 300000)
+		self.assertEqual(e2["recommended"], 150000)	# the ceiling: the Claude default hard limit
 		self.assertIn("suggest a new session", out)	# the applied soft limit is used by the hook
 		self.assertGreater(len(T.read_history(self.state, 0)), 3)	# the hook did recompute
 

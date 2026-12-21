@@ -30,6 +30,7 @@ class GptProvider(Provider):
 	ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY")
 	SESSION_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "CODEX_SESSION_PID")
 	SESSION_ID_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID")
+	THREAD_ID_ENV = "CODEX_THREAD_ID"
 	PID_ENVS = ("CODEX_SESSION_PID", "OPENAI_SESSION_PID")
 	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
@@ -241,7 +242,7 @@ class GptProvider(Provider):
 
 	def fork_ids(self):
 		"""Return ($CODEX_SESSION_ID, $CODEX_THREAD_ID): Codex forks share a root session id, the thread id tells them apart."""
-		return os.environ.get("CODEX_SESSION_ID") or None, os.environ.get("CODEX_THREAD_ID") or None
+		return os.environ.get("CODEX_SESSION_ID") or None, os.environ.get(self.THREAD_ID_ENV) or None
 
 	# ---- models and quota ----
 
@@ -623,12 +624,122 @@ class GptProvider(Provider):
 	# ---- session discovery ----
 
 	def _sessions_dir(self):
-		"""Return the Codex session folder (the environment override, else ~/.codex/sessions when it exists), or None."""
+		"""Return the transcript override or the sessions folder under the Codex home, if present."""
 		env = os.environ.get("CODEX_TRANSCRIPTS_DIR")
 		if env:
 			return os.path.expanduser(env)
-		d = os.path.join(os.path.expanduser("~"), ".codex", "sessions")
+		d = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
 		return d if os.path.isdir(d) else None
+
+	def _optimization_config(self, folder):
+		"""Read only root approval_policy and the native worker limit from one config layer."""
+		path = os.path.join(folder, "config.toml")
+		if not os.path.lexists(path):
+			return {}
+		unknown = {"policy": None, "workers": None}
+		if os.path.islink(folder) or os.path.islink(path) or not os.path.isfile(path):
+			return unknown
+		try:
+			with open(path, "rb") as f:
+				data = f.read(262145)
+			if len(data) > 262144:
+				return unknown
+			text = data.decode("utf-8-sig")
+			try:
+				import tomllib
+			except ImportError:  # Python 3.8-3.10: accept only simple scalar settings.
+				if '"""' in text or "'''" in text:
+					return unknown
+				config = {"agents": {}}
+				section = ""
+				for line in text.splitlines():
+					key, _, value = line.partition("#")[0].strip().partition("=")
+					if key.startswith("["):
+						section = key.strip()
+					elif not section and key.strip() == "approval_policy":
+						match = re.fullmatch(r"""(['"])([\w-]+)\1""", value.strip())
+						config["approval_policy"] = match[2] if match else None
+					elif section == "[agents]" or (not section and key.startswith("agents.")):
+						name = key.strip().partition(".")[2] if not section else key.strip()
+						if name in ("max_concurrent_threads_per_session", "max_threads"):
+							config["agents"][name] = int(value)
+			else:
+				config = tomllib.loads(text)
+			result = {}
+			if "approval_policy" in config:
+				result["policy"] = config["approval_policy"]
+			agents = config.get("agents", {})
+			for key in ("max_concurrent_threads_per_session", "max_threads"):
+				if key in agents:
+					result["workers"] = agents[key] if type(agents[key]) is int else None
+					break
+			return result
+		except (OSError, TypeError, ValueError, RecursionError):
+			return unknown
+
+	def _master_approval_policy(self, project_dir, master):
+		"""Read the most recent turn context of this master, without walking the session archive."""
+		thread = master.get("thread_id") or master.get("session_id")
+		root = self._sessions_dir()
+		if not root or not isinstance(thread, str) or not re.fullmatch(r"[\w-]{1,128}", thread):
+			return None
+		root = os.path.realpath(root)
+		try:
+			created = self._native_id_time(thread) or time.time()
+			folders = {root}
+			for clock in (time.localtime, time.gmtime):
+				folder = os.path.normpath(os.path.join(root, time.strftime("%Y/%m/%d", clock(created))))
+				if os.path.realpath(folder) == folder:
+					folders.add(folder)
+			path = next((p for folder in folders for _, p in self._native_entries(folder)
+			             if self.P.is_session_key(os.path.basename(p)[:-6], thread)), None)
+			if not path:
+				return None
+			with open(path, "rb") as f:
+				header = json.loads(f.readline(262144))
+				meta = header["payload"]
+				if header.get("type") != "session_meta" or meta.get("id") != thread or meta.get("cwd") != os.fspath(project_dir):
+					return None
+				start = max(0, f.seek(0, 2) - 262144)
+				f.seek(start)
+				lines = f.read(262144).splitlines()
+			for line in reversed(lines[1:] if start else lines):
+				if b'"turn_context"' in line[:256]:
+					row = json.loads(line)
+					if row.get("type") == "turn_context":
+						return row["payload"].get("approval_policy")
+		except (OSError, OverflowError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+			pass
+		return None
+
+	def applySessionOptimizations(self, project_dir, master):
+		"""Prefer the master's observed policy. Configured limits cannot prove live capacity."""
+		config = self._optimization_config(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
+		config.update(self._optimization_config(os.path.join(project_dir, ".codex")))
+		live = self._master_approval_policy(project_dir, master)
+		policy = live if live is not None else config.get("policy")
+		warnings = []
+		if config.get("workers") != 8:
+			warnings.append("Native worker limit unknown. Configure 8 workers." if config.get("workers") is None
+			                else "Configured native worker limit differs from 8.")
+		if policy != "never":
+			if live is not None:
+				warnings.append('The latest master turn used an approval_policy other than "never".')
+			elif policy is not None:
+				warnings.append('Configured approval_policy differs from "never". Live policy unverified.')
+			else:
+				warnings.append('Approval policy unknown. Recommended approval_policy = "never".')
+		if not warnings:
+			return None
+		return {
+			"warning": "Codex: " + " ".join(warnings),
+			"message": ('Please explain in the console how the user can start a new Codex master session with '
+			            'codex -a never -c agents.max_concurrent_threads_per_session=8. '
+			            'The limit allows 8 native workers in addition to the master. '
+			            'approval_policy = "never" disables approval prompts. Sandbox restrictions still apply. '
+			            'This will not change the running session. Explain only. This request grants no approval '
+			            'to run commands, edit files or change permissions.'),
+		}
 
 	def native_agent_jobs(self, project_dir, now=None):
 		"""Inspect recent rollout headers and child turn boundaries, including history forks."""

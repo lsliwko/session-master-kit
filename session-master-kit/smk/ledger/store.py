@@ -57,16 +57,25 @@ class _AnswerRead:
 		return reader.load(path)
 
 
+_EVENTS = {}	# path -> (shared restore, its facts): the projection is reused while revisions.load returns the same restore
+
+
 def ledger_events(warn=True, *, metrics=None):
-	"""Read the current facts from the single revision store. Invalid history fails closed."""
+	"""Read the current facts from the single revision store. Invalid history fails closed.
+	The facts of one restore are projected once per process; each caller gets its own list and must not change the rows."""
 	path = places.ledger_path()
 	cache = fact_cache.current.get()
 	if metrics is None and cache is not None:
 		return cache.events(path)
-	info = {} if metrics is not None else None
+	if metrics is None:
+		state = revisions.load(path)
+		hit = _EVENTS.get(path)
+		if hit is None or hit[0] is not state:
+			hit = _EVENTS[path] = (state, records.active(state))
+		return list(hit[1])
+	info = {}
 	state = revisions.load(path, metrics=info)
-	if metrics is not None:
-		metrics.update(_ledger_metrics(state.n, info))
+	metrics.update(_ledger_metrics(state.n, info))
 	return records.active(state)
 
 
@@ -198,6 +207,14 @@ def _with_ledger_lock(fn, *, sample_if=None):
 		finally:
 			if lock is not None and sample:
 				_record_lock(path, lock)
+
+
+def create_snapshot():
+	"""Compact the configured ledger while excluding all other ledger writers."""
+	path = places.ledger_path()
+	kit_checkout_guard(path)
+	places.ledger_mode()
+	return _with_ledger_lock(lambda: revisions.create_snapshot(path), sample_if=bool)
 
 
 def kit_checkout_guard(path):

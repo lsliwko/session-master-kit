@@ -143,6 +143,29 @@ class Watcher(unittest.TestCase):
 			self.assertIn("not running", self.command("stop", "--restart"))
 			self.assertFalse(w.read_state()["stopped"])
 
+	def test_start_waits_for_exec(self):
+		"""A child whose command line still reads empty (Linux, exec not finished) is retried; one that never matches is refused."""
+		import itertools
+		w = self.w
+		reads = []
+
+		def row(pid):
+			"""The first three reads show the bracketed name /proc gives while the command line is empty."""
+			reads.append(pid)
+			return {"pid": 42, "start": "birth", "cmd": "[python3]" if len(reads) <= 3 else " ".join(spawn.call_args[0][0])}
+		with patch.object(w.subprocess, "Popen") as spawn, patch.object(w.time, "sleep"), \
+		     patch.object(w.time, "monotonic", side_effect=itertools.count(1000.0, 0.25)):
+			spawn.return_value.pid = 42
+			spawn.return_value.poll.return_value = None
+			self.row.side_effect = row
+			self.assertIn("started pid 42", self.command("start", "--every", "7"))
+			self.assertGreater(len(reads), 3)
+			os.unlink(w.STATE)
+			self.row.side_effect = lambda pid: {"pid": 42, "start": "birth", "cmd": "[python3]"}
+			with self.assertRaisesRegex(w.KitError, "child identity unconfirmed"):
+				self.command("start", "--every", "7")
+			self.assertEqual(w.read_state(), {})
+
 	def test_stop_requires_identity(self):
 		"""Unknown commands, process groups and unrelated commands cannot authorize a signal."""
 		w = self.w

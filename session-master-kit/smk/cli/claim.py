@@ -10,6 +10,7 @@ from smk.session import handover
 from smk.session import home
 from smk.session import inbox
 from smk.session import master_lock
+from smk.session import services
 from smk.base import signals
 from smk.session.home import P
 from smk.base.flat import submod as _submod
@@ -40,6 +41,8 @@ def claim(name):
 	live = overview.adopt(name)
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
+	for line in services.take_over("claim"):	# programs the master owns: restarted from this session when a former master started them
+		print(line)
 	unregistered.unreg_lines(claim_view=True)
 	handover.handover_stale_line()
 	handover.start_load_line()

@@ -134,9 +134,9 @@ def _start_imports(path, seen, out):
 			_start_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen, out)
 
 
-def start_load():
-	"""Characters / ~tokens (chars/4) of every file auto-loaded at session start, with a total. Config "start_load":
-	{"files": [extra paths], "memory_index": path, "token_chars": 4}."""
+def start_load_paths():
+	"""Return the existing files auto-loaded at session start: instruction files with their `@` imports, handover, hard rules,
+	config start_load.files, skill files and the memory index, without repeats."""
 	cfg = home.CONFIG.get("start_load", {})
 	paths, seen = [], set()
 	for f in P.instruction_files():
@@ -148,6 +148,14 @@ def start_load():
 			_start_imports(f, seen, paths)
 	for mem in ([cfg["memory_index"]] if cfg.get("memory_index") else P.memory_indexes(home.REPO)):
 		_start_imports(os.path.expanduser(mem), seen, paths)
+	return paths
+
+
+def start_load():
+	"""Characters / ~tokens (chars/4) of every file auto-loaded at session start, with a total. Config "start_load":
+	{"files": [extra paths], "memory_index": path, "token_chars": 4}."""
+	cfg = home.CONFIG.get("start_load", {})
+	paths = start_load_paths()
 	per = int(cfg.get("token_chars", 4))
 	total = 0
 	rows = []

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the v2 index handlers against isolated CLI-built indexes. Path scans and CLI, HTTP and MCP comparisons run in live-dashboard-index."""
+"""Exercise the shared index worker of the MCP server against isolated CLI-built indexes, and check that the dashboard has no index routes."""
 import contextlib
 import http.client
 import io
@@ -32,8 +32,8 @@ def _kit_loader(kit):
 	return tkit.kit_loader(path)
 
 
-class IndexAPI(unittest.TestCase):
-	"""Send HTTP-shaped messages through the same dispatcher as the dashboard."""
+class IndexWorker(unittest.TestCase):
+	"""Run the shared index worker of the MCP server against isolated CLI-built indexes."""
 
 	def setUp(self):
 		"""Create a fresh project, a private state folder and a separate copy of the tools."""
@@ -49,6 +49,7 @@ class IndexAPI(unittest.TestCase):
 		self.api = loader.load("test_v2", str(self.kit / "dashboard_api_v2.py"))
 		p = loader.load("test_providers", str(self.kit / "providers" / "__init__.py"))
 		self.api.bind({"P": p, "M": tkit.project_master(self.project, self.state, folder=self.kit, providers=p)})
+		self.api.handle	# import the routes while this copy exists: later tests share the loaded modules
 		self.env = p.child_env(str(self.project), str(self.state))
 		self.env.update(SESSION_MASTER_RAG_DIR=str(self.state / "rag"), CODE_SEARCH_DB=str(self.state / "custom.sqlite"))
 		self.env.pop("SESSION_MASTER_HELPER_LLM", None)
@@ -63,122 +64,54 @@ class IndexAPI(unittest.TestCase):
 		return subprocess.run([sys.executable, "-I", "-X", "utf8", str(self.kit / SCRIPTS[kind]), *args],
 		                      cwd=self.project, env=self.env, timeout=30, check=True, capture_output=True, text=True).stdout
 
-	def call(self, route, status=200, body=None, headers=None, method=None):
-		"""Dispatch one request and check its status, content type and envelope."""
-		raw = b"" if body is None else json.dumps(body).encode()
-		h = {"Host": HOST, "Origin": "http://" + HOST, "Content-Type": "application/json", "Content-Length": str(len(raw))}
-		h.update(headers or {})
-		response = {}
-		handler = SimpleNamespace(path="/api/v2/index/" + route, headers=h, rfile=io.BytesIO(raw), wfile=io.BytesIO(),
-		                          server=SimpleNamespace(server_port=8765), send_response=mock.Mock(),
-		                          send_header=response.__setitem__, end_headers=mock.Mock())
-		self.api.handle(handler, method or ("GET" if body is None else "POST"), self.ctx)
-		text = handler.wfile.getvalue().decode()
-		self.assertEqual(handler.send_response.call_args[0][0], status, text)
-		if status == 304:
-			self.assertEqual(text, "")
-			return
-		if response["Content-Type"].startswith("text/plain"):
-			self.assertEqual(status, 200)
-			return text
-		self.assertIn("application/json", response["Content-Type"])
-		payload = json.loads(text)
-		self.assertEqual(payload["ok"], status == 200)
-		if status != 200:
-			self.assertNotIn("Traceback", text)
-			return payload["error"]["code"]
-		if body is None:
-			self.assertEqual(response["ETag"], payload["version"])
-		return payload["data"]
+	def worker(self, kind, op, status=None, **options):
+		"""Run one worker request as the MCP server does; return the data, or the error code when STATUS is given."""
+		out = subprocess.run([sys.executable, "-I", "-X", "utf8", str(self.kit / "dashboard_index.py"), kind, op],
+		                     input=json.dumps(dict({"limit": None}, **options)), cwd=self.project, env=self.env, timeout=35, check=True,
+		                     capture_output=True, text=True).stdout
+		data = json.loads(out)
+		if status is None:
+			self.assertNotIn("error", data, out)
+			return data
+		self.assertEqual(data["error"][0], status, out)
+		return data["error"][1]
 
-	def test_status_and_updates(self):
-		"""Read a stale snapshot during a writer transaction, then update selected and remaining files."""
-		for kind, first, second in (("code", "a.py", "b.py"), ("docs", "docs/b.md", "docs/c.md")):
+	def test_snapshot_read(self):
+		"""A query reads the committed snapshot while another connection holds a write transaction."""
+		for kind in SCRIPTS:
 			self.cli(kind, "index")
-			status, update = kind + "/status", kind + "/update"
-			self.assertEqual(self.call(status)["files"], 1)
 			with contextlib.closing(sqlite3.connect(self.dbs[kind])) as db:
 				db.execute("update meta set v='1' where k='last_index'")
 				db.commit()
 				db.execute("delete from files")
-				self.assertTrue(self.call(status)["stale"])
-				self.assertEqual(self.call(status)["files"], 1)
-				self.assertIn("Sample" if kind == "code" else "sample", self.call(kind + "?q=sample")["text"])
-				self.assertEqual(self.call(update, 409, {"server_id": "test"}), "busy")
+				self.assertIn("Sample" if kind == "code" else "sample", self.worker(kind, "q", q="sample")["text"])
 				db.rollback()
-			for name in (first, second):
-				(self.project / name).write_text("def changed():\n    pass\n" if kind == "code" else "# Changed\n", encoding="utf-8")
-			self.assertEqual(self.call(update, body={"server_id": "test", "paths": ["./" + first]})["changed"], 1)
-			self.assertTrue(self.call(status)["stale"])
-			self.assertEqual(self.call(status)["files"], 2)
-			self.assertEqual(self.call(update, body={"server_id": "test"})["changed"], 1)
-			self.assertFalse(self.call(status)["stale"])
-			self.assertEqual(self.call(kind + "?q=changed")["count"], 2)
-			(self.project / first).unlink()
-			self.assertEqual(self.call(update, body={"server_id": "test", "paths": [first]})["removed"], 1)
-			self.assertEqual(self.call(status)["files"], 2)
 
 	def test_show_and_refs(self):
-		"""The dashboard `show` and `refs` operations return text and reject an unsupported parameter."""
+		"""The `show` and `refs` operations return the CLI text."""
 		self.cli("code", "index")
-		show = self.call("code?op=show&q=Sample&pick=1&lines=1")
+		show = self.worker("code", "show", q="Sample", pick=1, lines=1)
 		self.assertEqual(show["count"], 1)
 		self.assertIn("Sample.java:1", show["text"])
-		refs = self.call("code?op=refs&q=Sample&limit=1")
-		self.assertIn("-- defined (1) --", refs["text"])
-		self.assertEqual(self.call("code?op=refs&q=Sample&lines=10", 400), "bad_request")
-
-	def test_incomplete_and_outdated(self):
-		"""A partial update cannot clear an out-of-date code index or advance its parser version."""
-		self.state.mkdir()
-		self.dbs["code"].touch()
-		self.call("code/status", 404)
-		self.cli("code", "index")
-		with contextlib.closing(sqlite3.connect(self.dbs["code"])) as db:
-			db.execute("update meta set v='old' where k='parser_sig'")
-			db.commit()
-			self.call("code/update", 409, {"server_id": "test", "paths": ["Sample.java"]})
-			self.assertEqual(db.execute("select count(*) from files").fetchone()[0], 1)
-			self.assertEqual(self.call("code/update", body={"server_id": "test"})["changed"], 1)
-			db.execute("delete from meta where k='last_index'")
-			db.commit()
-			self.call("code?q=sample", 404)
+		self.assertIn("-- defined (1) --", self.worker("code", "refs", q="Sample", limit=1)["text"])
 
 	def test_unavailable(self):
 		"""Never create an index on error or read another project's database."""
 		for kind in SCRIPTS:
-			for route, body in (("?q=x&format=text", None), ("/status", None), ("/update", {"server_id": "test"})):
-				self.assertEqual(self.call(kind + route, 404, body), "not_found")
+			self.assertEqual(self.worker(kind, "q", 404, q="x"), "not_found")
 			self.assertFalse(self.dbs[kind].exists())
+			self.cli(kind, "index")
+			with contextlib.closing(sqlite3.connect(self.dbs[kind])) as db:
+				db.execute("delete from meta where k='last_index'")
+				db.commit()
+			self.worker(kind, "q", 404, q="x")
 			self.cli(kind, "index")
 			with contextlib.closing(sqlite3.connect(self.dbs[kind])) as db:
 				db.execute("update meta set v='foreign' where k='root'")
 				db.commit()
-			self.call(kind + "?q=x", 409)
+			self.worker(kind, "q", 409, q="x")
 			(self.kit / SCRIPTS[kind]).unlink()
-			self.call(kind + "?q=x", 503)
-			self.call(kind + "/update", 503, {"server_id": "test"})
-
-	def test_validation(self):
-		"""Reject extra fields, invalid limits, bad path lists, oversize bodies and unauthorized writes."""
-		for route in ("code", "docs?q=", "code?q=a&q=b", "docs?q=a&limit=", "code?q=b&limit=101", "docs?q=a&limit=-1",
-		              "docs?q=a&format=xml", "code?q=x&op=index", "docs?q=x&op=section", "code?q=x&sql=x",
-		              "docs?q=%00", "code?q=" + "x"*513, "docs/status?unknown", "code/status?x=1"):
-			self.call(route, 400)
-		for kind in SCRIPTS:
-			route = kind + "/update"
-			for value in ([], "a", [3], ["x"] * 101, ["x"*513]):
-				self.call(route, 400, {"server_id": "test", "paths": value})
-			self.call(route, 400, {"server_id": "test", "root": "."})
-			self.call(route, 403, {}, {"Origin": "http://foreign"})
-			self.call(route, 403, {}, {"Origin": ""})
-			self.call(route, 409, {"server_id": "old"})
-			self.call(route, 413, {"paths": ["x"*17000]})
-			self.call(route, 415, {}, {"Content-Type": "text/plain"})
-			self.call(route + "?paths=x", 400, {"server_id": "test"})
-			self.call(route, 405)
-		self.ctx["restarting"].set()
-		self.call("code/update", 409, {"server_id": "test"})
+			self.worker(kind, "q", 503, q="x")
 
 	def test_indexed_escape(self):
 		"""An existing unsafe match cannot be read indirectly through a file suffix or full-text query."""
@@ -186,24 +119,22 @@ class IndexAPI(unittest.TestCase):
 		with contextlib.closing(sqlite3.connect(self.dbs["docs"])) as db:
 			db.execute("update chunks set path='../docs/a.md'")
 			db.commit()
-		self.call("docs?op=section&file=a.md&q=Guide", 409)
-		self.call("docs?q=sample", 409)
+		self.worker("docs", "section", 409, q="Guide", file="a.md")
+		self.worker("docs", "q", 409, q="sample")
+		self.assertEqual(self.worker("docs", "section", 400, q="Guide", file="../a.md"), "bad_request")
 
-	def test_busy(self):
-		"""Overlap two requests and verify that timeouts and other failures release the update lock."""
-		body = {"server_id": "test"}
-
-		def overlap(*args, **kwargs):
-			"""Simulate a second request while the first worker is running."""
-			self.assertFalse(self.ctx["write_lock"].locked())
-			self.assertEqual(self.call("docs/update", 409, body), "busy")
-			raise subprocess.TimeoutExpired("worker", kwargs["timeout"])
-
-		with mock.patch.object(subprocess, "run", side_effect=overlap):
-			self.call("code/update", 503, body)
-		with mock.patch.object(subprocess, "run", side_effect=OSError):
-			self.call("docs/update", 503, body)
-		self.assertFalse(self.api._INDEX_LOCK.locked())
+	def test_no_search_routes(self):
+		"""The dashboard serves no index search, status or update routes: they answer 404 like any unknown route."""
+		for method, route in (("GET", "code?q=Sample"), ("GET", "docs?q=sample&format=text"), ("GET", "code/status"),
+		                      ("GET", "docs/status"), ("POST", "code/update"), ("POST", "docs/update")):
+			raw = json.dumps({"server_id": "test"}).encode() if method == "POST" else b""
+			h = {"Host": HOST, "Origin": "http://" + HOST, "Content-Type": "application/json", "Content-Length": str(len(raw))}
+			handler = SimpleNamespace(path="/api/v2/index/" + route, headers=h, rfile=io.BytesIO(raw), wfile=io.BytesIO(),
+			                          server=SimpleNamespace(server_port=8765), send_response=mock.Mock(),
+			                          send_header=mock.Mock(), end_headers=mock.Mock())
+			self.api.handle(handler, method, self.ctx)
+			self.assertEqual(handler.send_response.call_args[0][0], 404, route)
+			self.assertEqual(json.loads(handler.wfile.getvalue())["error"]["code"], "not_found")
 
 
 class QueryValidation(unittest.TestCase):
@@ -214,8 +145,8 @@ class QueryValidation(unittest.TestCase):
 		self.di = _kit_loader(ROOT / "session-master-kit").load("test_dashboard_index", tkit.kit_path("dashboard_index", root=ROOT))
 
 	def test_show_options(self):
-		"""`pick` and `lines` accept bounded whole numbers, digits in a REST query, and exclude `limit` with `lines`."""
-		op, options = self.di.query_options("code", {"op": "show", "q": "Sample", "pick": "3", "lines": "40"}, http=True)
+		"""`pick` and `lines` accept bounded whole numbers and exclude `limit` with `lines`."""
+		op, options = self.di.query_options("code", {"op": "show", "query": "Sample", "pick": 3, "lines": 40})
 		self.assertEqual((op, options["pick"], options["lines"]), ("show", 3, 40))
 		for bad in ({"pick": "0"}, {"pick": 1000001}, {"lines": 2001}, {"lines": "x"}, {"pick": True}):
 			with self.assertRaises(ValueError):

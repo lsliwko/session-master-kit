@@ -137,7 +137,7 @@ def find_files(root, globs):
     return sorted(seen)
 
 
-def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
+def cmd_index(a, quiet=False, paths=None, timeout=30):
     """Index changed documents, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root)
     if PROJECTS and os.path.realpath(root) != find_project():
@@ -147,7 +147,7 @@ def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
         raise KitError(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", code=2)
     from contextlib import closing
     with closing(connect(timeout=timeout)) as c:
-        return _index_files(c, a, root, force_root, quiet, paths, allow_path)
+        return _index_files(c, a, root, force_root, quiet, paths)
 
 
 def parser_sig():
@@ -156,7 +156,7 @@ def parser_sig():
     return catalog.parser_signature(__file__, os.path.join(package, "base.py"), os.path.join(package, "markdown.py"))
 
 
-def _index_files(c, a, root, force_root, quiet, paths, allow_path):
+def _index_files(c, a, root, force_root, quiet, paths):
     """Apply a full or partial index update using the caller's open database."""
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every doc of the project
     c.execute("begin immediate")
@@ -190,8 +190,6 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
     reused = 0
     current = set()
     for rel in files:
-        if allow_path and not allow_path(rel):
-            continue
         current.add(rel)
         p = os.path.join(root, rel)
         with open(p, encoding="utf-8", errors="replace") as stream:
@@ -213,7 +211,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
     if paths is not None:
         removed.intersection_update(paths)
     if custom:	# a narrower --glob must not drop the other indexed files: remove only files that are gone from disk
-        removed = {rel for rel in removed if (allow_path and not allow_path(rel)) or rel != rel.replace(os.sep, "/")
+        removed = {rel for rel in removed if rel != rel.replace(os.sep, "/")
                    or not os.path.exists(os.path.join(root, rel))}
     for rel in removed:
         drop(c, rel)
@@ -229,7 +227,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path):
         c.execute("delete from meta where k='globs'")
     a.index_metrics = {"reused": reused, "changed": n_new, "removed": len(removed)}
     catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True),
-                   paths, allow_path, a.index_metrics)
+                   paths, a.index_metrics)
     c.commit()
     tot = c.execute("select count(*) from chunks").fetchone()[0]
     if quiet:
@@ -459,7 +457,7 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
 
 
 def parse_args(argv=None):
-    """Resolve the command, arguments and defaults shared by CLI and dashboard searches."""
+    """Resolve the command, arguments and defaults shared by CLI and MCP searches."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)

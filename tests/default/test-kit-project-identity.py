@@ -362,6 +362,19 @@ class OtherProcesses(unittest.TestCase):
 			self.assertEqual(M.repo_sessions(), [(9, 2)])
 		self.assertIsNone(M.kit_project(os.path.join(T, "home")))
 
+	def test_agent_run_workers_are_no_sessions(self):
+		"""The worker of a running agent-run job, its child and a not yet recorded worker of its launcher are never elected."""
+		rows = [{"pid": 10, "ppid": 1, "cmd": "claude", "start": "m", "age": 50}, {"pid": 11, "ppid": 10, "cmd": "python agent-run", "start": "l", "age": 9},
+		        {"pid": 12, "ppid": 11, "cmd": "gemini", "start": "w", "age": 8}, {"pid": 13, "ppid": 12, "cmd": "gemini", "start": "c", "age": 7},
+		        {"pid": 14, "ppid": 11, "cmd": "gemini", "start": "n", "age": 1}, {"pid": 15, "ppid": 1, "cmd": "gemini", "start": "x", "age": 3}]
+		procs = [{"agent": "a", "launcher_pid": 11, "launcher_lstart": "l", "worker_pid": 12, "worker_lstart": "w"},
+		         {"agent": "old", "launcher_pid": 15, "launcher_lstart": "reused", "done": False},
+		         {"agent": "done", "worker_pid": 10, "done": True}]
+		with mock.patch.object(M, "proc_rows", return_value=rows), mock.patch.object(M, "proc_cwd", lambda pid: os.path.join(A, "src")), \
+		     mock.patch.object(M, "is_agent_session_cmd", lambda cmd: cmd != "python agent-run"), \
+		     mock.patch.object(M, "read_procs", return_value=procs):
+			self.assertEqual(M.repo_sessions(), [(3, 15), (50, 10)])
+
 
 class RecordedProcesses(unittest.TestCase):
 	"""A recorded process id that the system gave to another process."""

@@ -13,6 +13,7 @@ from smk.project import config as project_config
 from smk.session import home
 from smk.session import locking
 from smk.session import processes
+from smk.session import running
 from smk.base import signals
 from smk.session.home import P
 from smk.base import platform_compat as PC
@@ -209,10 +210,19 @@ def take_lock(name, session_id=None):
 
 def repo_sessions():
 	"""Live agent sessions (Claude, Gemini/Antigravity, GPT/Codex) working in this repo: [(age_seconds, pid)], youngest first. A session
-	in a nested project with its own kit belongs to that project."""
-	found = []
-	for r in processes.proc_rows():
+	in a nested project with its own kit belongs to that project. Workers of running agent-run jobs (and their children) are no sessions."""
+	found, rows = [], processes.proc_rows()
+	by_pid = {r["pid"]: r for r in rows}
+	launched = {pid for e in running.read_procs() if not e.get("done")
+	            for pid, start in ((e.get("launcher_pid"), e.get("launcher_lstart")), (e.get("worker_pid"), e.get("worker_lstart")))
+	            if type(pid) is int and pid > 1 and pid in by_pid and (not start or processes.same_start(start, by_pid[pid]["start"]))}
+	for r in rows:
 		if not processes.is_agent_session_cmd(r["cmd"]):
+			continue
+		up, hops = r, 0
+		while up and up["pid"] not in launched and up["ppid"] > 1 and hops < 30:
+			up, hops = by_pid.get(up["ppid"]), hops + 1
+		if up and up["pid"] in launched:
 			continue
 		cwd = processes.proc_cwd(r["pid"])
 		if (cwd and home.under(cwd, home.REPO) and not home._in_nested_project(cwd)) or P.cmd_mentions_repo(r["cmd"], home.REPO):

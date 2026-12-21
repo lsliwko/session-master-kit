@@ -350,20 +350,25 @@ class ProviderNotices(unittest.TestCase):
 						HOOK.main()
 					return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else ""
 
-				self.assertIn(tier_notice.NOTICE, prompt("one", "QUOTA LOW WARNING: 15%"))
-				self.assertEqual(prompt("one", "QUOTA LOW WARNING: 10%"), "QUOTA LOW WARNING: 10%")
+				low = "QUOTA LOW WARNING: codex (%d%% 5h left) (warn threshold <= 20%%)"
+				self.assertIn(tier_notice.NOTICE, prompt("one", low % 15))
+				self.assertEqual(prompt("one", low % 10), "")	# only a percentage moved: no meaningful change
+				self.assertEqual(prompt("one", low % 10), "")
+				self.assertEqual(prompt("one", "QUOTA SKIP: avoid delegating to exhausted provider(s): codex (2% 5h left)"),
+				                 "PROVIDER UPDATE: QUOTA LOW WARNING cleared | QUOTA SKIP: avoid delegating to exhausted provider(s): codex (2% 5h left)")
 				lock.write_text(json.dumps({"name": "master", "session_id": "one", "fence_token": 1}))
 				self.assertIn(tier_notice.NOTICE, prompt("one", "PROVIDER ROUTING: review"))
-				self.assertEqual(prompt("one", "PROVIDER ROUTING: test"), "PROVIDER ROUTING: test")
+				self.assertEqual(prompt("one", "PROVIDER ROUTING: test"), "PROVIDER UPDATE: PROVIDER ROUTING: test")
 				self.assertIn(tier_notice.NOTICE, prompt("two", "DELEGATION INSTRUCTIONS: keep scope"))
-				self.assertEqual(prompt("two", "DELEGATION INSTRUCTIONS: update scope"), "DELEGATION INSTRUCTIONS: update scope")
+				self.assertEqual(prompt("two", "DELEGATION INSTRUCTIONS: update scope"), "PROVIDER UPDATE: DELEGATION INSTRUCTIONS: update scope")
 				self.assertEqual(prompt("new", "QUOTA LOW WARNING: 5%", agent_id="sub"), "")
 				self.assertIn(tier_notice.NOTICE, prompt("new", "PROVIDER ROUTING: review"))
 				lock.write_text(json.dumps({"name": "master", "session_id": "one", "fence_token": 2}))
-				self.assertEqual(prompt("two", "PROVIDER ROUTING: test"), "PROVIDER ROUTING: test")
+				self.assertEqual(prompt("two", "PROVIDER ROUTING: test"),
+				                 "PROVIDER UPDATE: DELEGATION INSTRUCTIONS cleared | PROVIDER ROUTING: test")
 				self.assertIn(tier_notice.NOTICE, prompt("one", "PROVIDER ROUTING: test"))
 				self.assertIn(tier_notice.NOTICE, prompt(None, "PROVIDER ROUTING: review", codex_session_id="codex"))
-				self.assertEqual(prompt(None, "PROVIDER ROUTING: test", codex_session_id="codex"), "PROVIDER ROUTING: test")
+				self.assertEqual(prompt(None, "PROVIDER ROUTING: test", codex_session_id="codex"), "PROVIDER UPDATE: PROVIDER ROUTING: test")
 
 	def test_tier_reminder_context_start(self):
 		"""A compacted or cleared context resets only its own delivery, while a resume retains it."""

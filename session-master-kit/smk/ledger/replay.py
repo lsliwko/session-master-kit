@@ -28,7 +28,7 @@ def question_threads(events):
 			              "title": ev.get("title", ""), "project": ev.get("project"), "topic": ev.get("topic", ""), "revision": 0}
 		elif n not in threads:
 			continue
-		elif action not in ("set", "edit", "reply", "followup", "answer", "superseded", "reopen", "close"):
+		elif action not in ("set", "edit", "reply", "followup", "answer", "superseded", "reopen", "close", "continuous"):
 			continue
 		thread = threads[n]
 		if host.up("PROJECTS"):
@@ -37,6 +37,8 @@ def question_threads(events):
 			thread["project"] = ev["project"]
 		if action == "set" and "topic" in ev:
 			thread["topic"] = ev["topic"]
+		if action == "set" and "title" in ev:
+			thread["title"] = ev["title"]
 		thread["revision"] = ev.get("thread_revision", thread["revision"] + 1)
 		if action == "edit":
 			if "title" in ev:
@@ -48,8 +50,12 @@ def question_threads(events):
 			continue
 		if action == "set":
 			continue
-		# A master response can also ask the author to choose. Reopening the old prompt alone isn't a new reply.
-		thread["master_replied"] = action == "reply" or (
+		if action == "continuous":
+			thread["continuous"] = ev.get("continuous") is True
+			continue
+		# A master response can also ask the author to choose, and a question the master opened is a master message too.
+		# Reopening the old prompt alone isn't a new reply.
+		thread["master_replied"] = action in ("reply", "add") or (
 			action == "reopen" and bool(ev.get("text")) and not thread.get("closure")
 			and thread["messages"][-1]["side"] == "author")
 		thread.pop("closure", None)	# a later event ends an earlier closure; only an explicit `closure` key on a close or answer event sets it (never read from text)
@@ -95,7 +101,19 @@ def question_threads(events):
 			thread["reply_order"] = order
 		else:
 			thread["turn"] = "closed"
+	for thread in threads.values():	# a continuous question is never closed: it reads as answered until the user clears the flag
+		if thread.get("continuous") and thread.get("turn") == "closed":
+			thread["turn"] = "answered"
 	return threads
+
+
+def continuous_questions(events):
+	"""Numbers of the questions whose latest Continuous flag is set; nothing can close them until the user clears it."""
+	flags = {}
+	for ev in events:
+		if ev.get("kind") == "q" and ev.get("event") == "continuous" and str(ev.get("id")).isdigit():
+			flags[int(ev["id"])] = ev.get("continuous") is True
+	return {n for n, on in flags.items() if on}
 
 
 def _transcript(thread):
@@ -210,6 +228,8 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 					state_blocks[n] = entries._with_project(state_blocks[n], ev["project"])
 				if "topic" in ev:
 					state_blocks[n] = _with_topic(state_blocks[n], ev["topic"])
+				if "title" in ev:
+					state_blocks[n] = _with_question_fields(state_blocks[n], {"title": ev["title"]})
 		elif n in author_ids and e in ("reply", "reopen"):
 			if ev.get("project"):
 				blocks[n] = entries._with_project(blocks[n], ev["project"])
@@ -325,7 +345,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 				n = int(ev["id"]) if str(ev.get("id")).isdigit() else None
 				if n in blocks:
 					blocks[n] = _with_pictures(blocks[n], ev["pictures"], ev.get("replace_pictures"))
-		facts = item_facts.q_facts(events)
+		facts, flagged = item_facts.q_facts(events), continuous_questions(events)
 		if threads is None:
 			threads = question_threads(events) if author is not None or any(
 				ev.get("kind") == "q" and (ev["event"] == "reopen" or item_facts._asks_author(ev)) for ev in events) else {}
@@ -346,6 +366,8 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 			if n in facts:
 				ct, ft = item_facts.q_created_text(facts[n]), item_facts.q_facts_text(facts[n])
 				blocks[n] = item_facts._insert_after_status(blocks[n], (["- Created: " + ct] if ct else []) + (["- Ledger: " + ft] if ft else []))
+			if n in flagged:
+				blocks[n] = item_facts._insert_after_status(blocks[n], ["- Continuous: yes"])
 	if host.up("PROJECTS"):
 		owners = store.project_ids(events)
 		for n in blocks:

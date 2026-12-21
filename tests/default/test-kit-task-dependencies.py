@@ -186,7 +186,7 @@ class Dependencies(unittest.TestCase):
 			self.assertEqual(len(messages), 3)
 			self.assertEqual(messages[1], "T2 ready -> start it")
 			self.assertEqual(messages[0], messages[2])
-			self.assertIn("no agent", messages[0])
+			self.assertIn("has no owner", messages[0])
 
 	def test_cli_waits(self):
 		"""Exercise the built-in and plugin handlers with a private ledger and a fake owner."""

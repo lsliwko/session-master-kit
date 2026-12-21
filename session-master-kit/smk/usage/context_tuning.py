@@ -57,7 +57,7 @@ START_REQUESTS = 20	# session-stats.py records the tokens of this many first req
 
 DEFAULT_TUNE = {
 	"enabled": False,	# opt-in: the hooks use tuned limits and recompute them only when true (context-tune always works)
-	"min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},	# floor per model tier
+	"min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},	# floor per model tier (Provider.CONTEXT_DEFAULTS can lower it)
 	"max_hard_limit": None,	# ceiling (int or per-tier dict); None = the configured main_context hard limit of the provider
 	"model_windows": {},	# {model id substring: context window} over default_model_windows(); the ceiling never exceeds it
 	"window_days": 7,	# rolling window: only sessions that ended in the last N days (0 = all)
@@ -71,7 +71,7 @@ DEFAULT_TUNE = {
 	"summary_tokens": 8000,	# S: output tokens of the compaction summary
 	"max_age_hours": 24,	# the hook recomputes when the cached result is older than this and the ledger changed
 	"history_max_lines": 2000,	# the history file is cut to its newest lines beyond this
-	"compact_buffer": 45000,	# `--apply-claude` writes autoCompactWindow = hard limit + this: ~33k margin (Provider.COMPACT_MARGIN) + pending input, so Claude Code compacts after the hard limit
+	"compact_buffer": 45000,	# `--apply-claude` writes autoCompactWindow = hard limit + this (Provider.CONTEXT_DEFAULTS can set another default; Claude: 34000)
 }
 TIERS = ("top", "deep", "mid", "light", "default")
 
@@ -274,6 +274,45 @@ def model_window(model, windows=None):
 	return None
 
 
+def project_tune(config, key):
+	"""Return the value the project sets for `context_tuning.KEY` in CONFIG, or None when it sets none (kit defaults apply)."""
+	raw = config.get("context_tuning") if isinstance(config, dict) else None
+	return raw.get(key) if isinstance(raw, dict) else None
+
+
+def provider_default(provider, key, model=None, tiers=None):
+	"""Return the kit default KEY of PROVIDER (Provider.CONTEXT_DEFAULTS) for the tier of MODEL, or None.
+
+	The value only applies to the tiers in Provider.CONTEXT_DEFAULT_TIERS (empty = every tier); without MODEL the tier is "default".
+	TIERS is the provider tier table (providers.model_tiers). Values a project sets itself are checked by the callers and win.
+	"""
+	P = _providers()
+	prov = P.get_provider(provider) if P is not None and provider else None
+	value = (getattr(prov, "CONTEXT_DEFAULTS", None) or {}).get(key) if prov is not None else None
+	if not _is_num(value) or value < 0:
+		return None
+	allowed = getattr(prov, "CONTEXT_DEFAULT_TIERS", ()) or ()
+	tier = model_tier(model, provider, tiers) if model else "default"
+	return int(value) if not allowed or tier in allowed else None
+
+
+def tune_floor(config, tune, provider, model, tier, tiers=None):
+	"""Return the tuning floor of MODEL: the project's `min_hard_limit`, else the provider default for its tier, else DEFAULT_TUNE."""
+	own = tier_limit(_tier_limit_spec(project_tune(config, "min_hard_limit")), tier)
+	if own:
+		return own
+	return provider_default(provider, "min_hard_limit", model, tiers) or tier_limit(tune["min_hard_limit"], tier)
+
+
+def tune_buffer(config, tune, provider, model=None, tiers=None):
+	"""Return the compact buffer of MODEL: the project's `compact_buffer`, else the provider default for its tier, else DEFAULT_TUNE."""
+	own = project_tune(config, "compact_buffer")
+	if _is_num(own) and own >= 0:
+		return int(own)
+	value = provider_default(provider, "compact_buffer", model, tiers)
+	return int(tune["compact_buffer"]) if value is None else value
+
+
 def tier_limit(spec, tier):
 	"""Return the limit of TIER from SPEC (int for every tier, or {tier: int} with a "default" key), or None."""
 	if isinstance(spec, dict):
@@ -378,7 +417,7 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 	"""Return the tuning document for the ledger ROWS.
 
 	CONFIG is the kit config (context_tuning, main_context); MODEL_RATES(model) returns (input, cache_read, cache_creation, output)
-	USD per 1M tokens or None; HARD_FOR(provider) returns the configured (soft, hard); PREV is the previous document: its active
+	USD per 1M tokens or None; HARD_FOR(provider, model) returns the configured (soft, hard); PREV is the previous document: its active
 	limits (`hard`, `soft`, `applied`) are always carried over unchanged, also for models without enough data now. A model without a
 	previous limit has none (the configured limits apply). TIERS is the provider tier table for the floor per tier. Models without
 	prices or with too few sessions in the window are listed with a `skipped` reason.
@@ -393,7 +432,7 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 	doc = {"computed": timefmt.format_local(now, "%Y-%m-%dT%H:%M:%S"), "computed_ts": int(now), "mode": mode,
 	       "params": {k: tune[k] for k in sorted(tune) if k not in ("enabled", "model_windows")}, "models": {}}
 	for (prov, model), samples in sorted(session_samples(rows, tune["min_requests"]).items()):
-		soft_cfg, hard_cfg = hard_for(prov) if hard_for else (200000, 300000)
+		soft_cfg, hard_cfg = hard_for(prov, model) if hard_for else (200000, 300000)
 		tier = model_tier(model, prov, tiers)
 		window = model_window(model, tune["model_windows"])
 		ceiling = tier_limit(tune["max_hard_limit"], tier) or int(hard_cfg)
@@ -433,7 +472,7 @@ def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tie
 			handover_n = tune["handover_requests"]
 		fixed = r_cc * growth + r_out * out_req
 		opt = optimal_limit(warm, growth, restart_usd / r_cr, handover_n)
-		floor = min(max(tier_limit(tune["min_hard_limit"], tier) or 0, 2 * base), ceiling)
+		floor = min(max(tune_floor(cfg, tune, prov, model, tier, tiers) or 0, 2 * base), ceiling)
 		rec = max(min(_round_down(opt), ceiling), floor)
 		ratio = float(soft_cfg) / float(hard_cfg) if hard_cfg else 2.0 / 3.0
 		rec_soft = _round_down(base + (rec - base) * min(max(ratio, 0.1), 1.0), 1000) if rec > base else rec
@@ -471,9 +510,9 @@ def run_tune(state, config, P, ledger=None, save=True, now=None):
 	rows = read_ledger(ledger or os.path.join(state, LEDGER_FILE))
 	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
 
-	def hard_for(prov):
-		"""Return the configured (soft, hard) master limits of provider PROV (the default ceiling)."""
-		lim = P.resolve_provider_limits(main_cfg, provider=prov, defaults={"soft": 200000, "hard": 300000})
+	def hard_for(prov, model=None):
+		"""Return the configured (soft, hard) master limits of provider PROV for MODEL (the default ceiling)."""
+		lim = P.resolve_provider_limits(main_cfg, provider=prov, defaults=P.main_defaults(main_cfg, prov, model, tiers))
 		return int(lim["soft"]), int(lim["hard"])
 
 	pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else None
@@ -567,9 +606,12 @@ def active_summary(state, config):
 def compact_windows(provider, doc, config, settings, P, state=None):
 	"""Return {model: native auto-compaction window} for the PROVIDER models of the tuning document DOC (Provider.compact_window).
 
-	The hard limit per model is the dashboard's provider_rules.<provider>.master_context when set, else the tuned limit (tuning enabled),
-	else the ceiling, plus `context_tuning.compact_buffer` (default 45000). With the idle-ready compaction on (auto_compact, require_idle)
-	the window keeps `native_margin` above the hard limit plus the host's own margin, so the kit's request comes first.
+	The window is the hard limit of that model + `context_tuning.compact_buffer` (default 45000, Claude 34000). The hard limit: an
+	applied model limit (also with tuning off), then provider_rules.<provider>.master_context, the tuned limit (tuning enabled), then
+	the model's recommendation; a model with none of these is left out (its window is left alone). Sub-agent caps never raise the
+	window: it is shared by every session of the model. With idle-ready compaction on (auto_compact, require_idle), the window keeps
+	`native_margin` above the hard limit plus the host's own margin, so the kit's request comes first. STATE is accepted for
+	compatibility and not read.
 	"""
 	cfg = config if isinstance(config, dict) else {}
 	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
@@ -577,21 +619,26 @@ def compact_windows(provider, doc, config, settings, P, state=None):
 	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
 	tune = tune_config(cfg)
 	tuned_on = tune["enabled"]
-	buffer = int(tune["compact_buffer"])
 	ccfg = compact_config(cfg.get("main_context"))
 	native_margin = ccfg["native_margin"] if ccfg["mode"] == "compact" and ccfg["require_idle"] else None
-	active = [row for row in P.agent_context_rows(state) if row.get("provider") == provider] if state else []
-	cap_config = cfg.get("context_cap")
-	estimate = isinstance(cap_config, dict) and cap_config.get("estimate_per_agent") is True
+	try:
+		tiers = P.model_tiers(cfg)
+	except Exception:
+		tiers = None
 	out = {}
 	for model, e in sorted((doc.get("models") or {}).items()):
 		if isinstance(e, dict) and e.get("provider") == provider:
-			hard = fixed or (e.get("hard") if tuned_on and e.get("hard") else e.get("ceiling") or 300000)
-			caps = [row["context_limit"]["tokens"] for row in active if _key_in_name(
-				str(row.get("observed_model") or row.get("requested_model") or row.get("brief_model") or model).lower(), model.lower())]
-			assigned = P.agent_context_ceiling(cfg, model) if estimate else max(caps, default=None)
-			cap = max(P.agent_limits(cfg, provider, model, settings)[0], P.agent_limits(cfg, provider, model, settings, assigned)[0])
-			out[model] = P.get_provider(provider).compact_window(int(hard) + buffer, cap, native_margin)
+			active_hard = e.get("hard")
+			if type(active_hard) is not int or active_hard <= 0:
+				active_hard = None
+			hard = active_hard if active_hard and e.get("applied") is True else fixed
+			if not hard and tuned_on:
+				hard = active_hard
+			if not hard and type(e.get("recommended")) is int and e["recommended"] > 0:
+				hard = e["recommended"]
+			if not hard:
+				continue	# no limit of its own: never borrow another model's or tier's limit
+			out[model] = P.get_provider(provider).compact_window(int(hard) + tune_buffer(cfg, tune, provider, model, tiers), 0, native_margin)
 	return out
 
 

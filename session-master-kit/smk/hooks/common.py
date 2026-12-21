@@ -170,25 +170,53 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	import types
 	protocol = protocol or P.default_protocol()
 	recs = [r for r in loader.loaded_plugins() if r[kind]]
-	texts = [t for t in (extra or []) if t]
+	texts = [t for t in (extra or []) if t]	# EXTRA (master lock, model and compaction warnings) shows on every prompt
+	lines = []
 	if kind in ("prompt", "session"):
-		texts.extend(question_reminders(data))
+		lines.extend(question_reminders(data))
 	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
 		try:
 			if not master_lock.master_blocks(processes.session_pid()):
-				texts.extend(overview.watchdog_lines())
+				lines.extend(overview.watchdog_lines())
 		except Exception:
 			pass
-	if not recs:
-		P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
-		return
 	ro = types.MappingProxyType(dict(data))
 	for rec in recs:
 		for f in rec[kind]:
 			t = loader.prompt_text(loader.plugin_call(rec, "on_" + {"prompt": "prompt", "session": "session_start"}[kind], f, first_arg, ro))
 			if t:
-				texts.append(t)
+				lines.append(t)
+	texts.extend(changed_lines(data, lines) if kind == "prompt" else lines)
 	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
+
+
+PERCENT = re.compile(r"\d+(?:\.\d+)?%")
+
+
+def changed_lines(data, texts):
+	"""The lines of TEXTS this session was not shown on its previous prompt (a moving percentage is no change): reminders, task
+	loop and plugin lines repeat only when their content changes, and in full again after a compaction. Fails open."""
+	from smk.providers.protocol import audit_ids
+	from smk.session import tier_notice
+	import hashlib
+	lines = [l for t in texts for l in str(t).splitlines() if l.strip()]
+	keys = [hashlib.sha1(PERCENT.sub("%", l).encode("utf-8", "replace")).hexdigest()[:16] for l in lines]
+	sid, agent = audit_ids(data)[:2]
+	try:
+		fresh, changed = tier_notice.deliver(home.STATE, sid and (sid + ("#" + agent if agent else "")), "prompt", dict.fromkeys(keys, "1"))
+	except Exception:
+		return lines
+	return lines if fresh else [l for l, k in zip(lines, keys) if k in changed]
+
+
+def first_hook(data, kind, hook):
+	"""True unless another prompt hook already printed the line KIND for this prompt (tier_notice.first_hook); fails open."""
+	try:
+		from smk.providers.protocol import audit_ids
+		from smk.session import tier_notice
+		return tier_notice.first_hook(home.STATE, audit_ids(data)[0], kind, hook)
+	except Exception:
+		return True
 
 
 def hook_beat_path(sid):

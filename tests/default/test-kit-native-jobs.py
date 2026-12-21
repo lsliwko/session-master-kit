@@ -49,7 +49,8 @@ class NativeJobs(unittest.TestCase):
 		self.codex = self.root / "sessions"
 		self.codex.mkdir()
 		self.claude = self.root / "projects"
-		env = patch.dict(os.environ, CODEX_TRANSCRIPTS_DIR=str(self.codex), CLAUDE_TRANSCRIPTS_DIR=str(self.claude))
+		env = patch.dict(os.environ, CODEX_TRANSCRIPTS_DIR=str(self.codex), CLAUDE_TRANSCRIPTS_DIR=str(self.claude),
+		                       SESSION_MASTER_CLAUDE_SESSIONS_DIR=str(self.root / "sessions"))
 		env.start()
 		self.addCleanup(env.stop)
 		project = patch.object(shared.M, "PROJECT", HOME)
@@ -84,6 +85,22 @@ class NativeJobs(unittest.TestCase):
 		for terminal, expected in (("task_complete", "DONE"), ("turn_aborted", "CANCELLED")):
 			self.rollout("child", event("task_started"), event("turn_context"), event(terminal))
 			self.assertEqual(self.gpt.native_agent_jobs(HOME, NOW)[0]["state"], expected)
+
+	def test_transcript_offsets(self):
+		"""Equivalent instants retain whole-second UTC precision across time zones."""
+		for value in ("2027-01-15T08:00:00", "2027-01-15T08:00:00.9Z",
+		              "2027-01-15T13:30:00.123456789+05:30", "2027-01-14T23:00:00-09:00"):
+			with self.subTest(value=value):
+				self.assertEqual(shared.P._iso_to_epoch(value), NOW)
+		for value in (None, "2027-01-15", "2027-01-15T08:00:00+25:00"):
+			self.assertIsNone(shared.P._iso_to_epoch(value))
+
+	def test_native_activity_offset_boundary(self):
+		"""An offset must not change the five-minute freshness window."""
+		self.rollout("active", dict(event("task_started"), timestamp="2027-01-15T09:55:00+02:00"))
+		self.rollout("old", dict(event("task_started"), timestamp="2027-01-15T09:54:59+02:00"))
+		rows = self.gpt.native_agent_jobs(HOME, NOW)
+		self.assertEqual({r["agent_id"]: r["state"] for r in rows}, dict(active="RUNNING", old="UNKNOWN"))
 
 	def test_uncertain_and_unrelated(self):
 		"""Fresh mtime, parent replay, stale file, missing cwd or a main CLI cannot prove life."""
@@ -158,6 +175,117 @@ class NativeJobs(unittest.TestCase):
 		rows = shared.P.get_provider("claude").native_agent_jobs(HOME, NOW)
 		self.assertEqual({r["agent_id"]: r["state"] for r in rows}, {"one": "RUNNING", "two": "DONE"})
 		self.assertNotIn("private", json.dumps(rows))
+
+	def sidechain(self, aid, *messages, modified=NOW, meta=None):
+		"""Write a child transcript of Claude Code: messages are (type, timestamp offset, content blocks, stop reason)."""
+		base = dict(cwd=HOME, agentId=aid, sessionId="session", isSidechain=True)
+		rows = [dict(base, type="attachment", timestamp=stamp(NOW-9000))]
+		for kind, ago, blocks, stop in messages:
+			rows.append(dict(base, type="api-request", timestamp=stamp(NOW-ago)))
+			rows.append(dict(base, type=kind, timestamp=stamp(NOW-ago), message=dict(role=kind, stop_reason=stop, content=blocks)))
+			rows.append(dict(type="api-request", agentId=aid, timestamp=stamp(NOW-ago)))
+		path = self.claude/"session"/"subagents"/("agent-"+aid+".jsonl")
+		self.write(path, rows, modified)
+		if meta:
+			path.with_suffix(".meta.json").write_text(json.dumps(meta))
+
+	def claude_states(self):
+		"""Map each native Claude child ID to its reported state."""
+		return {r["agent_id"]: r["state"] for r in shared.P.get_provider("claude").native_agent_jobs(HOME, NOW)}
+
+	def session(self, pid):
+		"""The session record Claude Code keeps for the parent process PID."""
+		(self.root / "sessions").mkdir(exist_ok=True)
+		(self.root / "sessions" / (str(pid) + ".json")).write_text(json.dumps(dict(pid=pid, sessionId="session")))
+
+	def dead_pid(self):
+		"""Return a process ID that is not in use."""
+		pid = 4000000
+		while shared.P.PC.pid_alive(pid) is not False:
+			pid += 1
+		return pid
+
+	def parent_log(self, *notices, quoted=()):
+		"""The parent transcript: a notification is a queue-operation record; QUOTED ids appear inside an ordinary message only."""
+		body = lambda aid, status: "<task-notification>\n<task-id>%s</task-id>\n<tool-use-id>t</tool-use-id>\n<status>%s</status>\n</task-notification>" % (aid, status)
+		rows = [dict(type="user", message=dict(content="x" * 3000), timestamp=stamp(NOW-5000))]
+		rows += [dict(type="queue-operation", operation="enqueue", timestamp=stamp(NOW-ago), content=body(aid, status)) for aid, status, ago in notices]
+		rows += [dict(type="assistant", timestamp=stamp(NOW-10), message=dict(content=body(aid, "completed"))) for aid in quoted]
+		self.write(self.claude/"session.jsonl", rows)
+
+	def test_claude_without_evidence(self):
+		"""While the parent lives, silence is RUNNING for 30 minutes (also in a tool call), then UNKNOWN. Never DONE."""
+		use = lambda ago, tid: ("assistant", ago, [dict(type="tool_use", id=tid)], "tool_use")
+		result = lambda ago, tid: ("user", ago, [dict(type="tool_result", tool_use_id=tid)], None)
+		self.session(os.getpid())
+		self.parent_log()
+		self.sidechain("long", use(1500, "a"), modified=NOW-1500)
+		self.sidechain("stuck", use(8000, "a"), modified=NOW-8000)
+		self.sidechain("thinking", result(400, "a"), modified=NOW-400)
+		self.sidechain("old", result(2000, "a"), modified=NOW-2000)
+		self.assertEqual(self.claude_states(), dict(long="RUNNING", stuck="UNKNOWN", thinking="RUNNING", old="UNKNOWN"))
+
+	def test_claude_parent_evidence(self):
+		"""A completed, failed or stopped notification or a gone parent gives DONE; a quoted or foreign one does not."""
+		result = lambda ago: ("user", ago, [dict(type="tool_result", tool_use_id="a")], None)
+		self.session(os.getpid())
+		self.parent_log(("fin", "completed", 300), ("bad", "failed", 200), ("stop", "killed", 100), ("other", "running", 50), quoted=("said",))
+		for aid in ("fin", "bad", "stop", "other", "said", "quiet"):
+			self.sidechain(aid, result(600), modified=NOW-600)
+		rows = {r["agent_id"]: r for r in shared.P.get_provider("claude").native_agent_jobs(HOME, NOW)}
+		self.assertEqual({k: r["state"] for k, r in rows.items()},
+		                 dict(fin="DONE", bad="DONE", stop="DONE", other="RUNNING", said="RUNNING", quiet="RUNNING"))
+		self.assertEqual((rows["fin"]["finished_at"], rows["stop"]["finished_at"]), (NOW-300, NOW-100))
+		self.session(self.dead_pid())  # the record of the same session now names a dead process
+		(self.root / "sessions" / (str(os.getpid()) + ".json")).unlink()
+		self.assertEqual(set(self.claude_states().values()), {"DONE"})
+
+	def test_claude_notice_scan_is_bounded_and_incremental(self):
+		"""A parent transcript is read from the end in chunks, stops below the oldest wanted activity and later reads only new bytes."""
+		claude = shared.P.get_provider("claude")
+		path = str(self.claude/"session.jsonl")
+		note = lambda aid, ago: dict(type="queue-operation", operation="enqueue", timestamp=stamp(NOW-ago),
+		                             content="<task-id>%s</task-id>\n<status>completed</status>" % aid)
+		filler = lambda ago: dict(type="user", timestamp=stamp(NOW-ago), message=dict(content="y" * 300))
+		self.write(self.claude/"session.jsonl", [note("ancient", 9000)] + [filler(8000 - i * 10) for i in range(400)] + [note("fresh", 200)])
+		reads = []
+		real = open
+		with patch("builtins.open", lambda f, *a, **k: real(f, *a, **k)):
+			self.assertEqual(claude._native_notices(path, dict(fresh=NOW-400), chunk=4096), dict(fresh=NOW-200))
+			# the older notification lies below the floor of the wanted child and is not searched
+			self.assertEqual(claude._native_notices(path, dict(ancient=NOW-400, fresh=NOW-400), chunk=4096), dict(fresh=NOW-200))
+		with open(path, "ab") as f:
+			f.write(json.dumps(note("late", 5)).encode() + b"\n" + json.dumps(note("half", 4)).encode()[:60])
+		self.assertEqual(claude._native_notices(path, dict(late=NOW-100, half=NOW-100, fresh=NOW-400), chunk=4096),
+		                 dict(late=NOW-5, fresh=NOW-200))
+		self.assertEqual(claude._native_notices(path, dict(limit=NOW-9000), chunk=4096, limit=8192), {})
+
+	def test_claude_large_last_line_and_meta(self):
+		"""A tool result larger than the first tail window is still read; meta.json adds description and model only."""
+		big = [dict(type="tool_result", tool_use_id="a", content="x" * 400000)]
+		self.sidechain("big", ("assistant", 100, [dict(type="tool_use", id="a")], "tool_use"), ("user", 50, big, None),
+		               modified=NOW-50, meta=dict(description="T7 check", model="opus", prompt="private"))
+		rows = shared.P.get_provider("claude").native_agent_jobs(HOME, NOW)
+		self.assertEqual([(r["state"], r["description"], r["model"], r["active_at"]) for r in rows], [("RUNNING", "T7 check", "opus", NOW-50)])
+		self.assertNotIn("private", json.dumps(rows))
+
+	def test_claude_row_for_listing(self):
+		"""A child without a registry row is listed with description, task, model and last activity; a registered one is RUNNING in procs."""
+		use = ("assistant", 700, [dict(type="tool_use", id="a")], "tool_use")
+		self.sidechain("free", use, modified=NOW-700, meta=dict(description="T8 audit", model="sonnet"))
+		self.sidechain("bound", use, modified=NOW-700)
+		entries = [dict(kind="agent", agent="job", agent_id="bound", provider="claude", tasks=[9])]
+		lock = dict(name="lead", provider="claude", thread_id="session")
+		from smk.agents import native, state
+		facts = [state.resolve(e, HOME) for e in entries]
+		self.assertEqual(facts[0]["state"], "UNKNOWN")
+		with patch.object(time, "time", return_value=NOW):
+			jobs = native.jobs(HOME, None, shared.P, NOW)
+			matches, extra = native.match(entries, lock, jobs, shared.P)
+			self.assertEqual(native.states(entries, lock, facts, HOME, None, shared.P, NOW), {0: "RUNNING"})
+		self.assertEqual([(r["name"], r["tasks"], r["model"], r["last_activity"], r["state"]) for r in extra],
+		                 [("T8 audit", [8], "sonnet", NOW-700, "RUNNING")])
+		self.assertEqual(matches[0]["last_activity"], NOW-700)
 
 	def test_dashboard(self):
 		"""One brief, one direct child, one CLI and one completed job. Never open the native output."""

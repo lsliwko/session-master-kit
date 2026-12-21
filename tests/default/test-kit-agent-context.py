@@ -57,14 +57,14 @@ class AgentContext(unittest.TestCase):
 		targets = [self.root / (label + ".md") for label in ("off", "empty", "estimated", "manual", "successor")]
 		self.config(estimate_per_agent=True, max_agent_tokens=320000)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[1])
-		self.assertIn("CONTEXT: 200,000 tokens (configured default)", targets[1].read_text(encoding="utf-8"))
+		self.assertIn("CONTEXT: 150,000 tokens (configured default)", targets[1].read_text(encoding="utf-8"))
 		path = self.state / "ledger.jsonl"
 		lf.append(path, dict(kind="t", event="add", id=2, category="story", title="Peer"))
 		lf.add_runs(path, [dict(agent="peer", kind="story", tasks=[2], tokens=120000)])
 		lf.put(path, {f"T{i}/progress": dict(state="idle", est_seconds=seconds) for i, seconds in ((1, 7200), (2, 3600))})
 		self.config(max_agent_tokens=320000)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[0])
-		self.assertIn("CONTEXT: 200,000 tokens (configured default)", targets[0].read_text(encoding="utf-8"))
+		self.assertIn("CONTEXT: 150,000 tokens (configured default)", targets[0].read_text(encoding="utf-8"))
 		self.config(estimate_per_agent=True, max_agent_tokens=320000)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[2])
 		self.assertIn("CONTEXT: 300,000 tokens (estimate: 1 finished story runs, adjusted for planned duration)", targets[2].read_text(encoding="utf-8"))
@@ -94,7 +94,7 @@ class AgentContext(unittest.TestCase):
 		return self.script("context-cap-hook.py", payload={"transcript_path": str(path), "session_id": "sess", "hook_event_name": "PostToolUse"})
 
 	def test_hook_dashboard_and_windows_use_the_assigned_limit(self):
-		"""Suppress the default warning for a larger agent and use its own cap before and after registration."""
+		"""Suppress the default warning for a larger agent and use its own cap before and after registration; the window ignores it."""
 		cfg = {"context_cap": {"max_agent_tokens": 310000}, "context_tuning": {"compact_buffer": 0}}
 		self.kit.joinpath("session-master-config.json").write_text(json.dumps(cfg), encoding="utf-8")
 		entry = {"agent": "job", "kind": "agent", "provider": "claude", "agent_id": "registered",
@@ -102,7 +102,7 @@ class AgentContext(unittest.TestCase):
 		self.state.joinpath("procs.json").write_text(json.dumps([entry]), encoding="utf-8")
 		self.assertEqual(self.fire(self.transcript("registered", 250000)), "")
 		self.assertIn("cap 300k", self.fire(self.transcript("registered", 300000)))
-		self.assertIn("cap 200k", self.fire(self.transcript("ordinary", 250000)))
+		self.assertIn("cap 150k", self.fire(self.transcript("ordinary", 200000)))	# the Claude default agent cap
 		initial = "CONTEXT: 300,000 tokens (manual override)."
 		path = self.transcript("unbound", 250000, initial)
 		self.assertIn("cap 300k -> would not fire", self.script("context-cap-hook.py", "--check", path, expected=1))
@@ -111,9 +111,9 @@ class AgentContext(unittest.TestCase):
 		with mock.patch.object(D.M, "CONFIG", cfg), mock.patch.object(D.M, "STATE", str(self.state)):
 			context = D._context_part(live, [], [], quick=True)[0]
 		self.assertEqual(context["subagents"][0]["cap"], 300000)
-		doc = {"models": {"claude-sonnet-5-5": {"provider": "claude", "ceiling": 200000}}}
+		doc = {"models": {"claude-sonnet-5-5": {"provider": "claude", "ceiling": 200000, "recommended": 200000}}}
 		window = D.CT.claude_windows(doc, cfg, {}, D.P, str(self.state))["claude-sonnet-5-5"]
-		self.assertGreater(window, 300000)
+		self.assertEqual(window, 200000)	# the model's own limit: the registered agent's 300k cap does not raise it
 
 
 if __name__ == "__main__":

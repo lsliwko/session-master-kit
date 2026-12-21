@@ -4,7 +4,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from contextlib import contextmanager
 
 from smk.base.errors import KitError
 from smk.agents import status_files
@@ -97,10 +99,45 @@ def _dir_size_text(path, limit=200000):
 dir_size_text = _dir_size_text
 
 
+REMOVING = ".smk-removing-"	# prefix of a folder renamed for deletion: <root>/.smk-removing-<pid>-<random>-<name>
+_DEFERRED = threading.local()
+
+
+@contextmanager
+def deferred_removal():
+	"""Inside the block, remove_work_dir renames each folder to a hidden name in its root and the block's end deletes it.
+	Wrap a GUARD hold in this block so the delete itself runs after the guard is released. Nested blocks share the outer one."""
+	if getattr(_DEFERRED, "paths", None) is not None:
+		yield
+		return
+	_DEFERRED.paths = []
+	try:
+		yield
+	finally:
+		paths, _DEFERRED.paths = _DEFERRED.paths, None
+		for p in paths:
+			shutil.rmtree(p, ignore_errors=True)	# a folder left behind is removed by purge_removals
+
+
+def purge_removals(roots):
+	"""Delete folders renamed for deletion in ROOTS whose renaming process has ended. Return how many were removed."""
+	from smk.base import platform_compat as PC
+	n = 0
+	for root in {os.path.realpath(r) for r in roots if r and os.path.isdir(r)}:
+		for entry in os.scandir(root):
+			pid = entry.name[len(REMOVING):].split("-", 1)[0]
+			if (entry.name.startswith(REMOVING) and pid.isdigit() and entry.is_dir(follow_symlinks=False)
+			        and PC.pid_alive(int(pid)) is False):
+				shutil.rmtree(entry.path, ignore_errors=True)
+				n += not os.path.lexists(entry.path)
+	return n
+
+
 def remove_work_dir(path, root=None, job=None):
 	"""Delete the agent work folder PATH when it is a real folder strictly inside the configured root (never the root, never through a
 	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print.
-	The caller holds GUARD. ROOT replaces the configured work root for project copies."""
+	The caller holds GUARD. ROOT replaces the configured work root for project copies. Inside deferred_removal() the folder is
+	renamed into ROOT and deleted when that block ends."""
 	from contextlib import ExitStack
 
 	copy_only = root is not None
@@ -126,7 +163,17 @@ def remove_work_dir(path, root=None, job=None):
 		except Exception as ex:
 			return f"work dir kept (results save failed: {ex}): {path}"
 		try:
-			shutil.rmtree(rp)
+			later = getattr(_DEFERRED, "paths", None)
+			if later is None:
+				shutil.rmtree(rp)
+			else:
+				tomb = os.path.join(rr, "%s%d-%s-%s" % (REMOVING, os.getpid(), os.urandom(4).hex(), os.path.basename(rp)))
+				try:
+					os.rename(rp, tomb)
+				except OSError:
+					shutil.rmtree(rp)	# for example a folder with open files on Windows: delete in place as before
+				else:
+					later.append(tomb)
 		except OSError as ex:
 			return f"work dir kept (delete failed: {ex}): {path}\n{saved}"
 	return f"work dir removed: {path} ({text})\n{saved}"
@@ -180,15 +227,19 @@ def keep_jobs(known_jobs=(), strict=False):
 
 
 def keep_match(name, keep=None):
-	"""Reasons to keep a folder/job NAME (dated or not), [] = not kept. For cleanup tools: never delete when this is not empty."""
-	keep = keep_jobs() if keep is None else keep
+	"""Reasons to keep a folder/job NAME (dated or not), [] = not kept. For cleanup tools: never delete when this is not empty.
+	Raises when the keep-list cannot be computed, so a failed read never looks like "nothing to keep"."""
+	keep = keep_jobs(strict=True) if keep is None else keep
 	k = _job_key(name)
 	return [r for j, rs in sorted(keep.items()) if j == name or _job_key(j) == k for r in rs]
 
 
 def keep_list(names_only=False):
-	"""Print the jobs that no cleanup may delete (or only their names)."""
-	keep = keep_jobs()
+	"""Print the jobs that no cleanup may delete (or only their names). Exits with an error when the list cannot be computed."""
+	try:
+		keep = keep_jobs(strict=True)
+	except Exception as ex:
+		raise KitError(f"keep-list failed: {ex}") from ex
 	if not keep:
 		print("keep-list: nothing (no open question names a job, no status file says NOT installed/ready to install/waiting)")
 		return

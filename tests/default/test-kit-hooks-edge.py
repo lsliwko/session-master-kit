@@ -5,6 +5,7 @@ and exempt agents), stop-hook question reminder and stop chain, plugin deny/allo
 Hook entry points run as subprocesses. Direct tests use the same temporary kit and isolated state.
 Usage: python3 -I test-kit-hooks-edge.py [KIT_ROOT]"""
 import atexit
+import importlib.util
 import io
 import json
 import os
@@ -223,6 +224,74 @@ class HooksEdge(unittest.TestCase):
 		self.assertNotEqual(("deny" if rc == 2 else "ok"), "deny")
 		rc, out, _ = master(["hook"], [1, 2])
 		self.assertEqual(rc, 0)
+
+
+class HookScripts(unittest.TestCase):
+	"""The thin hook scripts: the names of their code stay reachable, and a hook whose code cannot load never blocks the host."""
+
+	NAMES = ("agent-brief-hook", "write-gate-hook", "codex-patch-hook")
+	IMPL = {"agent-brief-hook": "agent_brief", "write-gate-hook": "write_gate", "codex-patch-hook": "codex_patch"}
+
+	def _script(self, name, kit):
+		"""Execute the script NAME of the kit folder KIT in this process as an imported module (not as __main__); return the module.
+		A script that ends in sys.exit(main()) is stopped there, after all its names are defined."""
+		path = os.path.join(kit, name + ".py")
+		spec = importlib.util.spec_from_file_location("hookscript_" + name.replace("-", "_") + "_" + str(abs(hash(kit))), path)
+		mod = importlib.util.module_from_spec(spec)
+		with patch("sys.stdin", io.StringIO("")):
+			try:
+				spec.loader.exec_module(mod)
+			except SystemExit as exc:
+				self.assertIn(exc.code, (0, None), name)
+		return mod
+
+	def test_facade_forwards_names(self):
+		"""After attach_facade a read, assignment and deletion on the script reach the hook code; an unknown name raises AttributeError."""
+		for name in self.NAMES:
+			with self.subTest(name):
+				mod = self._script(name, KIT)
+				self.assertEqual(mod._M.__name__, "smk_hook_" + self.IMPL[name] + ":" + KIT)
+				self.assertIs(mod.main, mod._M.main)
+				mod.attach_facade(mod)
+				mod.FACADE_PROBE = 41
+				self.assertEqual(mod._M.FACADE_PROBE, 41)
+				self.assertEqual(mod.FACADE_PROBE, 41)
+				del mod.FACADE_PROBE
+				self.assertFalse(hasattr(mod._M, "FACADE_PROBE"))
+				self.assertIn("main", dir(mod))
+				with self.assertRaises(AttributeError):
+					mod.no_such_name_in_the_hook
+
+	def _broken_kit(self, name):
+		"""A kit folder with only the script NAME, the loader and a smk package whose hook code has a syntax error; return its path."""
+		kit = os.path.join(TMP, "broken-" + name, "session-master-kit")
+		shutil.rmtree(kit, ignore_errors=True)
+		os.makedirs(kit)
+		for file in (name + ".py", "kit_loader.py"):
+			shutil.copy(os.path.join(KIT, file), kit)
+		shutil.copytree(os.path.join(KIT, "smk"), os.path.join(kit, "smk"), ignore=shutil.ignore_patterns("__pycache__"))
+		with open(os.path.join(kit, "smk", "hooks", self.IMPL[name] + ".py"), "w", encoding="utf-8") as f:
+			f.write("def main(:\n")
+		return kit
+
+	def test_unloadable_code_allows_the_call_when_run_as_script(self):
+		"""A hook script whose code fails to load exits 0 without output, also for the payload that the working hook blocks."""
+		payloads = {"agent-brief-hook": {"tool_name": "Agent", "tool_input": {"prompt": "write code", "subagent_type": "general-purpose"}},
+		            "write-gate-hook": {"tool_name": "Write", "tool_input": {"file_path": "gated/x.txt"}},
+		            "codex-patch-hook": {"tool_name": "apply_patch", "tool_input": {"command": "*** Begin Patch\n*** Add File: gated/x.txt\n+x\n*** End Patch\n"}}}
+		for name in self.NAMES:
+			with self.subTest(name):
+				kit = self._broken_kit(name)
+				r = subprocess.run([sys.executable, "-I", os.path.join(kit, name + ".py")], input=json.dumps(payloads[name]).encode(),
+				                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(os.getpid()), cwd=PROJ, timeout=120)
+				self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+
+	def test_unloadable_code_is_an_error_when_imported(self):
+		"""Imported (tests, tools) instead of run, the same failure is raised, not hidden."""
+		for name in self.NAMES:
+			with self.subTest(name):
+				with self.assertRaises(SyntaxError):
+					self._script(name, self._broken_kit(name))
 
 
 if __name__ == "__main__":

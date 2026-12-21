@@ -107,6 +107,23 @@ def child_env(project=None, state=None, pid=None, base=None):
 	return env
 
 
+SERVICE_ENV_DROP = ("SESSION_MASTER_PID", "SESSION_MASTER_SESSION_ID", "SESSION_MASTER_FENCE_TOKEN",	# per-session names of the kit itself
+                    "SESSION_MASTER_PROJECT_ID")	# a service serves the whole registry, not the project of one agent
+
+
+def service_env(base=None):
+	"""Return a copy of BASE (default os.environ) for a long-running service of the master (dashboard, index watcher, keep-awake).
+
+	A service outlives the session that starts it, so the session variables of every registered provider (session and thread ids,
+	session process ids, messaging sockets and tokens) and the kit's own per-session names are left out. Project and state folders,
+	API keys and the service owner (SESSION_MASTER_SERVICE_OWNER) stay."""
+	env = {k: v for k, v in (os.environ if base is None else base).items() if k not in SERVICE_ENV_DROP}
+	for prov in providers():
+		strip = getattr(prov, "service_environment", None)
+		env = strip(env) if strip else env
+	return env
+
+
 def env_session_pid():
 	"""Return the session process id given by SESSION_MASTER_PID (or a provider-specific variable) as an int, or None."""
 	for k in ("SESSION_MASTER_PID",) + tuple(k for p in providers() for k in p.PID_ENVS):

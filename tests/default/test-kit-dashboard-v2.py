@@ -98,7 +98,7 @@ def path_template(text, start):
 	return "".join(parts).split("?", 1)[0]
 
 
-SAMPLES = ("1", "start", "close", "answer", "pause", "MI-1", "a.sqlite", "name")
+SAMPLES = ("1", "start", "close", "answer", "pause", "MI-1", "a.sqlite", "name", "0123456789abcdef0123")
 calls = [(m.group(1), path_template(m.group(0) + (APP + PAGE)[m.end():], len(m.group(0))))
          for m in re.finditer(r"\b(?:api|act|submitModal)\(\s*'(GET|POST|PUT|PATCH|DELETE)',\s*", APP + PAGE)]
 ok(len(calls) >= 20, "page API calls found (%d)" % len(calls))
@@ -134,10 +134,11 @@ ok("questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-
    and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
    and ":title=\"questionHasReply(q) ? 'Read the master reply'" in questions,
    "A master reply stays green after reading and keeps its tooltip")
-ok("const answered = this.questionHasReply(q)" in APP and "topic: answered ? '' : q.topic" in APP
+ok("const answered = this.questionPinned(q)" in APP and "questionPinned(q) { return this.questionHasReply(q) && !(q.continuous && q.read !== false); }" in APP
+   and "topic: answered ? '' : q.topic" in APP
    and "answered.concat(n ? others.slice(0, n) : others)" in APP
    and "this.limited(rows, id, key, dflt).length" in APP,
-   "All green replies appear before topic groups and the row limit applies only to remaining questions")
+   "All green replies, except read replies of continuous questions, appear before topic groups and the row limit applies only to remaining questions")
 ok("modal.question.open || modal.question.turn === 'answered'" in PAGE and "o === 'OK' ? 'OK (default)'" in PAGE
    and "modal.question.answer_handled === false" in PAGE,
    "The dialog offers quick responses on master replies and marks pending user messages")
@@ -147,6 +148,9 @@ for what, text, needles in (
 	("task state filter: groups, default Active, stored Hide paused = off shows all", APP, ["states: ['blocked']", "states: ['paused', 'postrelease']",
 	 "states: ['prerelease']", "this.opt('tasks', 'hidePaused') === false ? 'all' : 'active'"]),
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
+	("quick filter: one page-side matcher for the Tasks and Questions lists, Escape clears, Enter does nothing", APP + PAGE,
+	 ["function quickFilter(text)", "quickFilter(this.taskQuery)", "quickFilter(this.questionQuery)", 'x-model="questionQuery"', 'x-show="questionMatch(q)"',
+	  "x-show=\"group.rows.some(q => questionMatch(q))\"", "@keydown.escape.prevent.stop=\"taskQuery = ''\"", "@keydown.escape.prevent.stop=\"questionQuery = ''\"", "@keydown.enter.prevent"]),
 	("non-closed tasks switch mirrors the saved completed section, visible by default", PAGE,
 	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "opt('tasks','showRecent',true) && recentShown().length"]),
 	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
@@ -218,6 +222,9 @@ ok(all(key in PAGE for key in ("stats.active_bytes", "stats.lines?", "stats.snap
 ok(all(key in PAGE for key in ("stats in (d('ledger')?.files || [])", ':key="stats.id"', 'x-text="stats.name"',
                                "stats.active_bytes != null", "'/api/v2/ledgers/' + stats.id + '/file'")),
    "Each ledger section links its own active file by ID")
+ok('@click="createSnapshot(stats)"' in PAGE and ':disabled="!canSnapshot(stats)"' in PAGE and "Create Snapshot</button>" in PAGE
+   and "api('POST', '/ledgers/' + stats.id + '/snapshot', { server_id: this.meta.server_id }" in APP,
+   "Create Snapshot submits the selected ledger ID and the current server ID")
 ok(panel_ids[:len(expected)] == expected and len(panel_ids) == len(set(panel_ids))
    and "const ORDER" not in APP and "const defaults = PANELS.map(p => p.id)" in APP,
    "the panel table supplies the default order and names each panel once")
@@ -363,8 +370,10 @@ ok(any(''':href="a.native_id ? null : '#'"''' in link and '@click.prevent.stop="
        for link in re.findall(r"<a\b[^>]*>", context)), "T274: only agents with output have a keyboard link to it")
 ok('<a href="#" @click.prevent.stop="openTask(t.id)"' in context, "T274: linked tasks open by keyboard on sub-agent rows")
 ok('<a href="#" @click.prevent.stop="openDb(db.name)"' in PAGE, "T274: database rows open by keyboard")
-ok("'shown.bs.modal', function () { focusField(dlg); }" in APP and "nameDialog(el)" in APP and "opener.focus(" in APP,
+ok("if (title) title.focus({ preventScroll: true }); else focusField(dlg);" in APP and "nameDialog(el)" in APP and "opener.focus(" in APP,
    "T274: the cursor starts in the first field of a dialog, fields and dialogs have names, the focus goes back on closing")
+ok("const title = this.modal.titleEdit && document.getElementById('question-title');" in APP,
+   "a question title field opened while the dialog fades in keeps the focus when the dialog is shown")
 ok("grid-row: auto" in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,
    "T274: phone layout: header menu, panels as tall as their content, stacked table rows, a swipe over a header scrolls")
 ok("' · fence '" not in PAGE and "Cold-cache spikes '" not in PAGE and "fmtK(r.weight) + ' tokens'" in PAGE and ">All time</div>" in PAGE and "sourceText(t.view.progress.source)" in PAGE

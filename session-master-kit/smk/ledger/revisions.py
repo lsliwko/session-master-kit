@@ -4,6 +4,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import threading
+import weakref
 
 from smk.base import platform_compat
 from smk.base.errors import KitError
@@ -84,7 +86,7 @@ def _active(path):
 SEGMENT_BYTES = 4 * 1024 * 1024
 
 
-def _parts(path, *, metrics=None):
+def _parts(path, *, metrics=None, sealing=False):
 	"""Read active first. A concurrent seal can make it overlap the last archive."""
 	data = _active(path)
 	if metrics is not None:
@@ -105,7 +107,11 @@ def _parts(path, *, metrics=None):
 			# An interrupted seal or a reader racing one. Never silently skip
 			# different values with the same sequence.
 			overlap = next((p for p in archives if int(p.name.split("-")[0]) == first["n"]), None)
-			if not overlap or not _verified(overlap).startswith(data):
+			sealed = _verified(overlap) if overlap else None
+			if sealing and overlap == archives[-1] and sealed == data:
+				# Resume an interrupted seal under the writer lock. Replay the tail exactly once.
+				return archives[:-1], data
+			if sealing or not sealed or not sealed.startswith(data):
 				raise KitError("Active ledger conflicts with sealed history")
 			data = b""
 	return archives, data
@@ -122,31 +128,40 @@ def _verified(part):
 class _Values(MutableMapping):
 	"""Resolve older turns from their original revisions only when a view requests them."""
 
-	def __init__(self, archives, doc):
-		"""Load checkpoint values and index unresolved historical values by archive and revision."""
+	def __init__(self, archives, doc, past=None):
+		"""Load checkpoint values and index unresolved historical values by archive and revision.
+		PAST (sidecar path, snapshot bytes) names the file that holds all unresolved values at once."""
 		self.values_by_key = doc["values"]
 		self.missing = {}
+		self.past = past
+		self.lock = threading.RLock()	# one state can be shared by the threads of a process
 		for key in doc["past"]:
 			n = doc["versions"][key]
 			part = next(p for p in archives if int(p.name.split("-")[1]) >= n)
 			self.missing[key] = (part, n)
 
 	def __getitem__(self, key):
-		"""Retrieve a value, loading its verified archive when necessary."""
-		if key in self.missing:
-			part, _ = self.missing[key]
-			for line in _verified(part).splitlines():
-				row = _decode(line)
-				for ref, value in row["put"].items():
-					if self.missing.get(ref) == (part, row["n"]):
-						self[ref] = value
+		"""Retrieve a value, loading the sidecar of old turns or else its verified archive when necessary."""
+		with self.lock:
+			if key in self.missing and self.past:
+				past, self.past = self.past, None
+				for ref, value in _read_past(*past, self.missing).items():
+					self[ref] = value
 			if key in self.missing:
-				raise KitError(f"Missing historical turn {key} in {part}")
-		return self.values_by_key[key]
+				part, _ = self.missing[key]
+				for line in _verified(part).splitlines():
+					row = _decode(line)
+					for ref, value in row["put"].items():
+						if self.missing.get(ref) == (part, row["n"]):
+							self[ref] = value
+				if key in self.missing:
+					raise KitError(f"Missing historical turn {key} in {part}")
+			return self.values_by_key[key]
 
 	def __iter__(self):
 		"""Iterate over resident and unresolved historical keys."""
-		return iter([*self.values_by_key, *self.missing])
+		with self.lock:
+			return iter([*self.values_by_key, *self.missing])
 
 	def __len__(self):
 		"""Count resident and unresolved historical values."""
@@ -154,8 +169,9 @@ class _Values(MutableMapping):
 
 	def __setitem__(self, key, value):
 		"""Store a value and clear any unresolved archive reference for its key."""
-		self.missing.pop(key, None)
-		self.values_by_key[key] = value
+		with self.lock:
+			self.missing.pop(key, None)
+			self.values_by_key[key] = value
 
 	def __delitem__(self, key):
 		"""Delete a key from either the archive index or the resident values."""
@@ -184,13 +200,30 @@ def _snapshot(archives, reader=None):
 				continue
 			state = State()
 			state.n, state.versions, state.next_ids = doc["n"], doc["versions"], doc["next_ids"]
-			state.values = _Values(archives[:i + 1], doc) if doc["past"] else doc["values"]
+			state.values = _Values(archives[:i + 1], doc, (archives[i].with_suffix(".past"), raw)) if doc["past"] else doc["values"]
 			if reader is not None and i == len(archives) - 1:
 				reader.snapshot = raw
 			return state, i + 1
 		except (OSError, ValueError, TypeError, KeyError):
 			continue
 	return State(), 0
+
+
+def _read_past(path, snapshot, missing):
+	"""Return the old turns stored beside a snapshot, or {} when the file is absent, damaged, written for another snapshot or
+	incomplete. Then the turns are read from their sealed archives as before."""
+	try:
+		checksum, payload = state_files._read_bytes(str(path)).split(b"\n", 1)
+		if checksum != sha256(payload).hexdigest().encode("ascii"):
+			return {}
+		doc = json.loads(payload)
+		values = doc["values"]
+		if (doc["v"] != 2 or doc["snapshot"] != sha256(snapshot).hexdigest() or not isinstance(values, dict)
+		        or not set(missing) <= values.keys()):
+			return {}
+		return {key: values[key] for key in missing}
+	except (OSError, ValueError, TypeError, KeyError):
+		return {}
 
 
 def _restore(archives, data, metrics=None, *, reader=None):
@@ -205,9 +238,39 @@ def _restore(archives, data, metrics=None, *, reader=None):
 	return replay(data.splitlines(), state, metrics=metrics)
 
 
-def load(path, *, metrics=None):
-	"""Load current values without reading sealed history during normal startup."""
-	return _restore(*_parts(path, metrics=metrics), metrics=metrics)
+_SHARED = {}	# path -> (inputs, state): the last shared restore of this process
+_INPUTS = weakref.WeakKeyDictionary()	# state -> (history names, active bytes) it was restored from
+
+
+def _snapshot_bytes(archives):
+	"""Return the newest snapshot file (b"" without sealed history), or None when it cannot be read."""
+	if not archives:
+		return b""
+	try:
+		return state_files._read_bytes(str(archives[-1].with_suffix(".snapshot")))
+	except OSError:
+		return None
+
+
+def load(path, *, metrics=None, fresh=False):
+	"""Load current values without reading sealed history during normal startup.
+
+	Readers in one process share a restore while the history names, the active bytes and the newest snapshot are unchanged, and
+	must not modify it. FRESH returns a private restore: writers under the ledger lock use it for the state they hand on."""
+	archives, data = _parts(path, metrics=metrics)
+	names = tuple(p.name for p in archives)
+	snapshot = None if fresh or metrics is not None else _snapshot_bytes(archives)
+	if snapshot is None:
+		state = _restore(archives, data, metrics=metrics)
+	else:
+		inputs = (names, data, snapshot)
+		hit = _SHARED.get(str(path))
+		if hit and hit[0] == inputs:
+			return hit[1]
+		state = _restore(archives, data)
+		_SHARED[str(path)] = (inputs, state)
+	_INPUTS[state] = (names, data)
+	return state
 
 
 class _Read:
@@ -227,6 +290,7 @@ class _Read:
 			return self.state
 		self.key = self.snapshot = None
 		self.state = _restore(archives, data, reader=self)
+		_INPUTS[self.state] = (tuple(p.name for p in archives), data)
 		if not archives or self.snapshot is not None:
 			self.key = key
 			values = self.state.values
@@ -260,7 +324,8 @@ def _seal(path, archives, data, state):
 	folder = Path(str(path) + ".history")
 	first = _decode(data.split(b"\n", 1)[0])["n"]
 	part = folder / f"{first:020d}-{state.n:020d}-{sha256(data).hexdigest()}.jsonl"
-	state_files.write_file(str(part), data)
+	if not part.exists():	# A previous seal may have published this immutable segment.
+		state_files.write_file(str(part), data)
 	if _verified(part) != data:
 		raise KitError(f"Cannot verify sealed history at {part}")
 	parts = archives + [part]
@@ -275,16 +340,35 @@ def _seal(path, archives, data, state):
 	                      versions=state.versions, next_ids=state.next_ids))
 	checksum = sha256(payload).hexdigest().encode("ascii")
 	state_files.write_file(str(part.with_suffix(".snapshot")), checksum + b"\n" + payload)
+	if past:	# the old turns in one file, so a restore needs no sealed history for them
+		side = encode(dict(v=2, snapshot=sha256(checksum + b"\n" + payload).hexdigest(), values={key: state.values[key] for key in past}))
+		state_files.write_file(str(part.with_suffix(".past")), sha256(side).hexdigest().encode("ascii") + b"\n" + side)
 	check, count = _snapshot(parts)
 	if count != len(parts) or vars(check) != vars(state):
 		raise KitError(f"Cannot verify snapshot for {part}")
 	state_files.write_file(str(path), b"")
 
 
-def publish(path, row=None, **fields):
-	"""Under the caller's lock, validate the next sequence and replace the active file."""
+def create_snapshot(path):
+	"""Seal a nonempty active file under the caller's ledger lock without adding a revision."""
+	archives, data = _parts(path, sealing=True)
+	if not data:
+		return False
+	_seal(path, archives, data, _restore(archives, data))
+	return True
+
+
+def publish(path, row=None, *, base=None, **fields):
+	"""Under the caller's lock, validate the next sequence and replace the active file.
+
+	BASE is the caller's restore taken under the same lock. When the files still hold its exact inputs and no seal is due, only
+	its sequence number is needed and the restore is not repeated; BASE itself is never changed."""
 	archives, data = _parts(path)
-	state = _restore(archives, data)
+	if base is not None and len(data) < SEGMENT_BYTES and _INPUTS.get(base) == (tuple(p.name for p in archives), data):
+		state = State()
+		state.n = base.n
+	else:
+		state = _restore(archives, data)
 	if row is None:
 		row = entry(state, **fields)
 	if len(data) >= SEGMENT_BYTES:

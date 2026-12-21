@@ -312,6 +312,9 @@ def serve(port=None, args=()):
 					rec = identity.process_identity(os.getpid(), "dashboard", shared.M.PROJECT)
 					rec.update(generation=generation or os.urandom(16).hex(), detached=bool(generation),
 					           version=kit_version, server_id=server_id, port=port)
+					owner = identity.env_owner()	# the master that started this service; a self-restart passes it on
+					if owner:
+						rec["owner"] = owner
 				if child:
 					srv.ready = ready
 				else:
@@ -359,7 +362,7 @@ def serve(port=None, args=()):
 			else:
 				print("dashboard: restarting on port %s%s" % (port, " for kit " + version if version else ""), file=sys.stderr, flush=True)
 				try:
-					ownership.launch(argv, state, shared.M.PROJECT, port, version, previous=rec)
+					ownership.launch(argv, state, shared.M.PROJECT, port, version, previous=rec, env=shared.P.service_env())
 					return
 				except OSError:
 					restart._restart_error(v2_ctx, version or "changed kit files", "replacement unavailable")

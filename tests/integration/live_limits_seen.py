@@ -34,6 +34,8 @@ free_port = tkit.free_port
 
 
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark", "plugins", "session-master-config.json"))
+with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
+	json.dump({"main_context": {"soft": 200000, "hard": 300000}}, f)	# the project's own limit: the 150000 recommendations differ from it
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_DIR=STATE,
            CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", AGY_BIN="none", SMK_QUOTA_CACHE_ONLY="1",
            SESSION_MASTER_OLLAMA_MODELS="", PYTHONIOENCODING="utf-8", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"),

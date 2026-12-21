@@ -169,12 +169,12 @@ def test_context_limits_agree_with_provider_catalog():
 
 
 def test_context_limits_defaults_without_tuning():
-	"""Tuning off: the defaults 200000 / 300000 apply, tuned is false, and the catalog agrees."""
+	"""Tuning off: the Claude defaults 115000 / 150000 apply, tuned is false, and the catalog agrees."""
 	cfg = dict(F.CONFIG, context_tuning={"enabled": False})
 	with F.changed_files({CFG: json.dumps(cfg)}):
 		s = F.fresh_snapshot()
-	assert (s["context"]["soft"], s["context"]["hard"], s["context"]["tuned"]) == (200000, 300000, False), s["context"]
-	assert (_row(s)["master_soft"], _row(s)["master_context"]) == (200000, 300000)
+	assert (s["context"]["soft"], s["context"]["hard"], s["context"]["tuned"]) == (115000, 150000, False), s["context"]
+	assert (_row(s)["master_soft"], _row(s)["master_context"]) == (115000, 150000)
 
 
 def test_context_limits_rule_overrides():
@@ -189,21 +189,21 @@ def test_context_limits_rule_overrides():
 
 
 def test_subagent_gauge():
-	"""The RUNNING sub-agent: 75000 of the 200000 cap = 37 %, peak 80000, 12 requests, model from its transcript row."""
+	"""The RUNNING sub-agent: 75000 of the Claude default 150000 cap = 50 %, peak 80000, 12 requests, model from its transcript row."""
 	subs = F.snapshot()["context"]["subagents"]
 	assert [s["name"] for s in subs] == ["t9-running-job"], subs
 	s = subs[0]
 	assert (s["state"], s["provider"], s["model"], s["last_tokens"], s["peak_tokens"], s["cap"], s["soft"], s["pct"], s["requests"]) == (
-		"RUNNING", "claude", "claude-sonnet-5-5", 75000, 80000, 200000, 150000, 37, 12), s
+		"RUNNING", "claude", "claude-sonnet-5-5", 75000, 80000, 150000, 112500, 50, 12), s
 	assert s["start"] and s["duration_s"] == 600
 
 
 def test_api_context_and_subagent_rows():
-	"""/api/v2/panels/context lists the one sub-agent with its RUNNING state, model and usage (75000 of 200000)."""
+	"""/api/v2/panels/context lists the one sub-agent with its RUNNING state, model and usage (75000 of 150000)."""
 	c = F.api("/panels/context")["context"]
 	assert len(c["subagents"]) == 1
 	sub = c["subagents"][0]
-	assert (sub["name"], sub["state"], sub["model"], sub["last_tokens"], sub["cap"]) == ("t9-running-job", "RUNNING", "claude-sonnet-5-5", 75000, 200000), sub
+	assert (sub["name"], sub["state"], sub["model"], sub["last_tokens"], sub["cap"]) == ("t9-running-job", "RUNNING", "claude-sonnet-5-5", 75000, 150000), sub
 	assert [t["id"] for t in sub["tasks"]] == [7] and sub["tasks"][0]["title"], sub	# the task it was registered for, with its title
 
 

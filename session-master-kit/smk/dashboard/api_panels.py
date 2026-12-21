@@ -13,12 +13,31 @@ from smk.dashboard import render
 from smk.dashboard import shared
 
 
+def _session_optimization(fence, master=None):
+	"""Read advice only for a live, addressable claim matching the request or panel snapshot."""
+	if master is not None and not master.get("alive"):
+		return None, None
+	lock = shared.M.read_lock() or {}
+	if (type(lock.get("fence_token")) is not int or lock["fence_token"] <= 0 or lock["fence_token"] != fence
+	        or not lock.get("name") or not lock.get("pid") or lock.get("lstart") in (None, "", "0")):
+		return None, None
+	if master is not None and any(lock.get(k) != master.get(k) for k in ("provider", "pid")):
+		return None, None
+	provider = shared.P.get_provider(lock.get("provider"))
+	if not provider or shared.M.owner_state(lock) != "alive":
+		return None, None
+	return lock, provider.applySessionOptimizations(shared.M.PROJECT, lock)
+
+
 def _panel_context(snap, _args):
 	"""Context window gauge, master lock and live sub-agents; an agent's `tasks` are {id, title} (title empty when the task is not open)."""
 	ctx = dict(snap.get("context") or {})
 	titles = {str(t.get("id")): t.get("title") or "" for t in snap.get("tasks_detail") or []}
 	ctx["subagents"] = [dict(a, tasks=[{"id": n, "title": titles.get(str(n), "")} for n in a.get("tasks") or []]) for a in ctx.get("subagents") or []]
-	return {"master": snap.get("master") or {}, "context": ctx}
+	master = snap.get("master") or {}
+	lock, advice = _session_optimization(master.get("fence_token"), master)
+	ctx["session_optimization"] = {"warning": advice["warning"], "fence_token": lock["fence_token"]} if advice else None
+	return {"master": master, "context": ctx}
 
 
 def _panel_efficiency(snap, _args):
@@ -421,7 +440,9 @@ def _panel_sqlite(snap, _args):
 	sq["suggest_doc_consolidations"] = settings.get("suggest_doc_consolidations", True) is True
 	sq["question_search"] = question_search.status(settings)
 	sq["embedding_rebuild"] = embedding_queue.rebuild_status()
-	sq["docs_scan"] = embedding_queue.docs_progress() if sq["semantic_docs"] or sq["embedding_rebuild"]["running"] else None
+	rebuilding = sq["embedding_rebuild"]["running"]
+	sq["question_scan"] = embedding_queue.question_progress() if rebuilding else None
+	sq["docs_scan"] = embedding_queue.docs_progress() if not sq["question_scan"] and (sq["semantic_docs"] or rebuilding) else None
 	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
 	bench = sq["docs_benchmark"]
 	if bench and bench.get("model") and (not sq["semantic_docs"] or

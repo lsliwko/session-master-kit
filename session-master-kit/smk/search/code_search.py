@@ -360,7 +360,7 @@ def content_settings(settings):
     return {key: value for key, value in settings.items() if key not in PATTERN_KEYS}
 
 
-def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
+def cmd_index(a, quiet=False, paths=None, timeout=30):
     """Index changed files, optionally restricted to PATHS. Only a full scan advances last_index."""
     root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
     if PROJECTS and os.path.realpath(root) != find_project():
@@ -373,10 +373,10 @@ def cmd_index(a, quiet=False, paths=None, allow_path=None, timeout=30):
     m = data_module()
     limit = m.source_limit(CFG)
     with closing(connect(timeout=timeout)) as c:
-        return _index_files(c, a, root, force_root, quiet, paths, allow_path, limit)
+        return _index_files(c, a, root, force_root, quiet, paths, limit)
 
 
-def _index_files(c, a, root, force_root, quiet, paths, allow_path, limit):
+def _index_files(c, a, root, force_root, quiet, paths, limit):
     """Apply a full or partial update in one write transaction."""
     c.execute("begin immediate")
     # 9.4.0: the shared index belongs to one root; indexing another folder into it would drop every file of the project (a test
@@ -417,8 +417,6 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, limit):
     m = data_module()
     skipped = 0
     for rel, kind in files:
-        if allow_path and not allow_path(rel):
-            continue
         path = os.path.join(root, rel)
         try:
             stat = os.stat(path)
@@ -476,7 +474,7 @@ def _index_files(c, a, root, force_root, quiet, paths, allow_path, limit):
         c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
     a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
     catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, False),
-                   paths, allow_path, a.index_metrics)
+                   paths, a.index_metrics)
     c.commit()
     tot = c.execute("select count(*) from sym").fetchone()[0]
     if quiet:
@@ -957,7 +955,7 @@ def add_data_filter(p):
 
 
 def parse_args(argv=None):
-    """Resolve the command, arguments and defaults shared by CLI and dashboard searches."""
+    """Resolve the command, arguments and defaults shared by CLI and MCP searches."""
     labels = ", ".join(r.LABEL for r in READERS.iter_readers() if "callers" in r.SUPPORTS)
     ap = argparse.ArgumentParser(description=__doc__ + "\nCallers by name: " + labels, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)

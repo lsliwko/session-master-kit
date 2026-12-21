@@ -1,6 +1,6 @@
 """Public ledger operations for dashboard reads and guarded writes."""
 from smk.ledger.archive import archived_question_events, archived_question_paths, archived_questions, task_block_reason
-from smk.ledger.chat import chat_write, question_snapshot, set_question_bookmark, set_question_read
+from smk.ledger.chat import chat_write, question_snapshot, set_question_bookmark, set_question_read, set_question_title, TITLE_MAX
 from smk.ledger.entries import PROJECT_UNDECIDED, dashboard_task_project, editable_task_ids, q_field, q_title, t_num, task_ids, task_project
 from smk.ledger.field_cmds import ledger_category, only_provider_conflict
 from smk.ledger.format import T_CATEGORIES, _epoch as epoch, _num as num
@@ -9,9 +9,9 @@ from smk.ledger.host import progress_plugin
 from smk.ledger import fact_cache, progress
 from smk.ledger.item_facts import task_facts
 from smk.ledger.places import ledger_mode, ledger_path, q_path, t_path
-from smk.ledger.question_cmds import q_answer, q_picture_split, q_review
-from smk.ledger.replay import is_held, is_postrelease, is_prerelease, q_attached_pictures, q_num, wait_reason
-from smk.ledger.store import ledger_events, project_ids
+from smk.ledger.question_cmds import q_answer, q_picture_split, q_review, set_question_continuous
+from smk.ledger.replay import continuous_questions, is_held, is_postrelease, is_prerelease, q_attached_pictures, q_num, wait_reason
+from smk.ledger.store import create_snapshot, ledger_events, project_ids
 from smk.ledger.task_cmds import t_block, task_block_info
 from smk.ledger.token_sums import task_token_summary
 from smk.ledger.views import question_task_waits, t_load

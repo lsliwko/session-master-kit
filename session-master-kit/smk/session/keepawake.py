@@ -47,7 +47,7 @@ def _caffeine_locked(argv, minutes, quiet):
 		return
 	if "-c" in argv:	# a Python child: the process list shows the project it belongs to
 		argv = argv + [home.PROJECT]
-	p = subprocess.Popen(argv, **processes.detach_kwargs(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	p = subprocess.Popen(argv, **processes.detach_kwargs(), env=home.P.service_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	locking.write_json(CAFFEINE, {"pid": p.pid, "lstart": processes.proc_start_time(p.pid), "until": want})
 	if not quiet:
 		print(f"caffeine: machine kept awake until {time.strftime('%H:%M', time.localtime(want))} (pid {p.pid})")

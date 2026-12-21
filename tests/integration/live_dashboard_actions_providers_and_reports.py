@@ -180,7 +180,9 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
 				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
 			)
-			self.assertNotIn("PROVIDER POLICY", r_hook_rst.stdout)
+			# The session already got the block: only the update line naming the cleared lines follows, no policy text.
+			self.assertEqual(json.loads(r_hook_rst.stdout)["hookSpecificOutput"]["additionalContext"],
+			                 "PROVIDER UPDATE: PROVIDER POLICY (multi-provider enabled) cleared | PROVIDER ROUTING cleared")
 		finally:
 			stop_dashboard(srv)
 
@@ -658,9 +660,10 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
 			)
 			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
-			self.assertNotIn("PROVIDER POLICY", r_hook2.stdout)
-			self.assertNotIn("PROVIDER ROUTING", r_hook2.stdout)
-			self.assertNotIn("DELEGATION INSTRUCTIONS", r_hook2.stdout)
+			# Same session as before: one update line names the three cleared lines, none of their text remains.
+			self.assertEqual(json.loads(r_hook2.stdout)["hookSpecificOutput"]["additionalContext"],
+			                 "PROVIDER UPDATE: DELEGATION INSTRUCTIONS cleared | PROVIDER POLICY (multi-provider enabled) cleared"
+			                 " | PROVIDER ROUTING cleared")
 		finally:
 			stop_dashboard(srv)
 

@@ -214,6 +214,21 @@ hook = lambda: subprocess.run([sys.executable, "-I", tkit.kit_path("agent-brief-
 r = hook()
 ok("can only be run by provider gpt" in (r.stdout + r.stderr).decode("utf-8", "replace"), "the Agent hook denies a claude agent for a gpt-only task: " + (r.stdout + r.stderr).decode("utf-8", "replace")[:160])
 run("agent-done", "t2-hookjob")
+# `brief` dates the status file (t2-datedjob-20261221.md) while the agent stays registered as t2-datedjob
+for status in ("docs/agent-status/t2-datedjob-20261221.md", None):
+	run("agent-add", "--from", "tester", "t2-datedjob", "hook test", *(("--status", status) if status else ()), "--task", "2")
+	dated = payload.replace("t2-hookjob", "t2-datedjob-20261221").replace("T2 hook", "dated hook")
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("agent-brief-hook", folder=KIT)], input=dated.encode(), stdout=subprocess.PIPE,
+	                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
+	text = (r.stdout + r.stderr).decode("utf-8", "replace")
+	ok("can only be run by provider gpt" in text, "the Agent hook finds the task of a dated status file (%s): %s" % (status or "no status in the registry", text[:160]))
+	run("agent-done", "t2-datedjob")
+run("agent-add", "--from", "tester", "t1-datedjob", "hook test", "--status", "docs/agent-status/t1-datedjob-20261221.md", "--task", "1")
+dated = payload.replace("t2-hookjob", "t1-datedjob-20261221").replace("T2 hook", "dated hook")
+r = subprocess.run([sys.executable, "-I", tkit.kit_path("agent-brief-hook", folder=KIT)], input=dated.encode(), stdout=subprocess.PIPE,
+                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
+ok("missing T1" in (r.stdout + r.stderr).decode("utf-8", "replace"), "the task-name hint finds the task of a dated status file")
+run("agent-done", "t1-datedjob")
 run("agent-add", "--from", "tester", "t1-hookjob", "hook test", "--status", "docs/agent-status/t1-hookjob.md", "--task", "1")
 payload = payload.replace("t2-hookjob", "t1-hookjob")
 r = hook()

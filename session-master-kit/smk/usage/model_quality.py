@@ -131,11 +131,11 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 			actor = (master.read_lock() or {}).get("name") or actor
 			metadata.update(kit=master.kit_version(), fence=master.current_fence_token())
 		with sf.locked(path, suffix=".flock"):
-			state = revisions.load(path)
+			state = revisions.load(path, fresh=True)
 			ref = "T" + str(task_id).lstrip("Tt")
 			project = state.values.get(ref, {}).get("project_id", "home")
 			revisions.publish(path, by=actor, project=project, ts=record["ts"], op="assessment",
-			                  put={f"{ref}/assessment/{state.n + 1}": record}, **metadata)
+			                  put={f"{ref}/assessment/{state.n + 1}": record}, base=state, **metadata)
 	return record
 
 

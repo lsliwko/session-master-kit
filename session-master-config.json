@@ -72,6 +72,10 @@
 	// Foreground jobs only (master.py agent-run). To disable the sandbox in a trusted project use agent_sandbox: { gpt: "off" }.
 	// With off the agent can write everywhere and use the internet. The git guard only prevents accidents.
 	agent_sandbox: { gpt: "workspace" },
+	// Claude agents start lean: no skills, no MCP servers, only the tools Bash, Read, Edit and Write. Settings, hooks, permissions
+	// and CLAUDE.md still load. false = the CLI's normal start; a list of tool names replaces the four tools.
+	// Per job: agent-run --with-tools TOOL[,TOOL], --with-mcp NAME[,NAME] (from the project's .mcp.json) or --full.
+	agent_lean_start: { claude: true },
 	agent_kind_tiers: { code: "mid", hard: "top", fix: "mid", review: "mid", sweep: "light", translate: "mid" },
 
 	// Dashboard-level defaults (tier choices, provider rules); values saved in the dashboard (general-settings.json in the
@@ -110,6 +114,8 @@
 	// Context size of the main session: soft = suggest a new session, hard = ask for one; banner = text printed above hard.
 	// idle_cold_cache: after idle_minutes without activity and at least min_context tokens, warn that the cache is cold.
 	// by_provider: per-provider soft/hard values. Env MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override; MAIN_CONTEXT_OFF=1 disables.
+	// mcp_warn_tokens: the Context window panel warns when MCP tool names, server instructions and always-loaded tool schemas
+	// add more than this many estimated tokens to every master request (0 = no warning).
 	// auto_compact (opt-in, shown with its defaults): at the hard limit ask for the provider's compaction command instead of a new
 	// session. require_idle: only once `master.py compact-ready` says READY (no running agents/processes, no unread inbox, handover
 	// not stale when check_handover, no merge/rebase, no model request for idle_seconds); until then one "compaction deferred" line.
@@ -118,7 +124,7 @@
 	// gemini_settings: file for --apply-gemini (default .gemini/settings.json); setting the path also enables periodic threshold updates.
 	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, native_margin: 15000, ready_timeout: 6 },
 	main_context: {
-		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!",
+		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!", mcp_warn_tokens: 3000,
 		idle_cold_cache: { enabled: true, min_context: 120000, idle_minutes: 10 },
 		by_provider: {
 			claude: { soft: 180000, hard: 280000 },
@@ -156,6 +162,11 @@
 	antigravity_shell_default: "ask",
 
 	// ---- Search --------------------------------------------------------------------------------------------------------
+
+	// Search MCP server (search-mcp.py: search_docs, search_code). When true, `smk setup` registers it in the project
+	// settings of the selected hosts and agent briefs name it after the commands. Default: false (agents run doc-search.py
+	// and code-search.py, and sessions do not load its tool list).
+	// search_mcp: true,
 
 	// Code index (code-search.py).
 	//   roots: folders/globs to scan; exclude_regex: regexes on relative paths to skip;
@@ -329,6 +340,7 @@
 	// `preset: "kit-enhancements"` adds a daily round of kit improvements (releases still need the usual approval).
 	// `preset: "question-review"` posts a daily inbox nudge to go through the open questions (mode "questions": no task; min_age_hours 24,
 	// stale_days 7); close answered or obsolete ones with `master.py q-done N "reason"`.
+	// `preset: "context-files"` adds a daily task to shorten the files loaded in every session (AGENTS.md first), with their sizes in bytes.
 	// Check with `master.py recurring dry-run`.
 	// recurring: [ { preset: "kit-enhancements" }, { id: "review", text: "Review the open questions.", every_hours: 168 } ],
 

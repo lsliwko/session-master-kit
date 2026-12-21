@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 
+from smk.base.errors import KitError
 from smk.dashboard import actions_core
 from smk.dashboard import actions_add
 from smk.dashboard import actions_questions
@@ -112,11 +113,25 @@ def post_worker_action(_ctx, body, wid, action):
 
 def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
-	if set(body) - {"text", "project", "topic", "bookmarked"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
-	        or ("bookmarked" in body and type(body["bookmarked"]) is not bool):
-		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic and bookmarked")
+	if set(body) - {"text", "project", "topic", "bookmarked", "continuous"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
+	        or any(key in body and type(body[key]) is not bool for key in ("bookmarked", "continuous")):
+		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic, bookmarked and continuous")
 	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic"),
-	                                                          bookmark_new=body.get("bookmarked") is True), status=201)
+	                                                          bookmark_new=body.get("bookmarked") is True,
+	                                                          continuous_new=body.get("continuous") is True), status=201)
+
+
+def patch_question_continuous(ctx, body, qid, handler=None):
+	"""Set or clear the Continuous flag for the displayed revision; only this dashboard can change it."""
+	api_core._require_server(ctx, handler, body)
+	if set(body) != {"continuous", "revision", "server_id"} or type(body["continuous"]) is not bool or type(body["revision"]) is not int:
+		raise api_core.ApiError(400, "bad_request", "Provide continuous as true or false, the current revision and server_id")
+	q = api_reads.get_question(None, None, qid)
+	if not q["can_set_continuous"]:
+		raise api_core.ApiError(409, "conflict", "An archived question cannot be made continuous.")
+	if body["revision"] != q["revision"]:
+		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before changing it.")
+	return api_core._result(*actions_questions._question_write("continuous", q["id"], revision=body["revision"], continuous=body["continuous"]))
 
 
 def patch_question_bookmark(_ctx, body, qid):
@@ -138,6 +153,23 @@ def patch_question_read(_ctx, body, qid):
 	if thread["read"] is None:
 		raise api_core.ApiError(409, "conflict", "A read receipt is unavailable for this question.")
 	return api_core._result(*actions_questions._question_write("read", shared.ledger.q_num(block), revision=body["revision"], read=body["read"]))
+
+
+def patch_question_title(ctx, body, qid, handler=None):
+	"""Rename a question in any turn; the write is guarded by the displayed revision and the dashboard origin."""
+	api_core._require_server(ctx, handler, body)
+	title = body.get("title")
+	if set(body) != {"server_id", "title", "revision"} or not isinstance(title, str) or type(body["revision"]) is not int:
+		raise api_core.ApiError(400, "bad_request", "Provide a title, the current revision and server_id")
+	title = title.strip()
+	if not 1 <= len(title) <= shared.ledger.TITLE_MAX or any(not ch.isprintable() for ch in title):
+		raise api_core.ApiError(400, "bad_request", f"A title needs 1 to {shared.ledger.TITLE_MAX} printable characters on one line")
+	q = api_reads.get_question(None, None, qid)
+	if not q["can_edit_title"]:
+		raise api_core.ApiError(409, "conflict", "This question's title cannot be changed.")
+	if body["revision"] != q["revision"]:
+		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before renaming it.")
+	return api_core._result(*actions_questions._question_write("title", q["id"], title, revision=body["revision"]))
 
 
 def post_question_action(_ctx, body, qid, action):
@@ -318,6 +350,24 @@ def post_consolidation_check(ctx, body, handler=None):
 	if status == "partial":
 		message += f" Checked {report['embedded']} of {report['sections']} sections."
 	return 200, {"status": status, "sent": sent, "message": message}
+
+
+def post_context_advice(ctx, body, handler=None):
+	"""Ask the current master to explain the provider's recommendations in the console."""
+	api_core._require_server(ctx, handler, body)
+	fence = body.get("fence_token")
+	if set(body) != {"server_id", "fence_token"} or type(fence) is not int or fence <= 0:
+		raise api_core.ApiError(400, "bad_request", "Expected server_id and a positive integer fence_token.")
+	lock, advice = api_panels._session_optimization(fence)
+	if not advice:
+		raise api_core.ApiError(409, "conflict", "Master or settings changed. Refresh the Context window.")
+	try:
+		number = shared.M.post("dashboard", advice["message"], to=lock["name"], quiet=True, owner=lock)
+	except KitError:
+		raise api_core.ApiError(409, "conflict", "Could not verify the master or inbox. Refresh the Context window.")
+	except OSError:
+		raise api_core.ApiError(503, "unavailable", "Could not send the request to the master inbox.")
+	return 201, {"inbox_post": number, "message": f"Explanation requested in the master inbox (#{number}). No settings changed."}
 
 
 def post_search_setup(ctx, body, handler=None):

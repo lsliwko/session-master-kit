@@ -150,7 +150,7 @@ class Consistency(unittest.TestCase):
 		     patch.object(self.revisions, "_restore", wraps=self.revisions._restore) as restores:
 			self.ledger.q_answer(1, "Yes")
 		self.assertEqual([call.args[0].n for call in facts.call_args_list], [3, 4])
-		self.assertEqual(restores.call_count, 3)  # before, independent publication check, after
+		self.assertEqual(restores.call_count, 2)  # before and after; publishing reuses the restore rechecked under the lock
 		first = passes.call_args_list[0].args[1]
 		self.assertEqual(sum(c.args[0] == "q" and c.args[1] is first for c in passes.call_args_list), 1)
 		self.assertIn("- Answer: Yes", self.questions.read_text(encoding="utf-8"))

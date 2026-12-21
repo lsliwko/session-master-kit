@@ -56,8 +56,11 @@ class EndpointTests(unittest.TestCase):
 			f.write("Hard rules read: docs/hard-rules.md\nstep one done\n")
 		run("claim", "m1")
 		pc = tkit.load_path("output_platform", os.path.join(KIT, "platform_compat.py"))
+		# The worker is its own process: without an agent CLI above this test (containers) the master session is this pid,
+		# and agent-add refuses a worker that is the master itself.
+		cls.worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
 		run("agent-add", "--from", "m1", "demo-agent", "fixture agent", "--status", "docs/agent-status/demo-agent.md",
-		    "--run-id", "demo", "--worker-pid", str(os.getpid()), "--worker-start", pc.process_row(os.getpid())["start"])
+		    "--run-id", "demo", "--worker-pid", str(cls.worker.pid), "--worker-start", pc.process_row(cls.worker.pid)["start"])
 		cls.transcript = os.path.join(cls.T, "agent-demo.jsonl")
 		jsonl(cls.transcript, [
 			{"type": "assistant", "message": {"content": [{"type": "text", "text": "hello from <script>alert(1)</script>"}]}},
@@ -78,7 +81,9 @@ class EndpointTests(unittest.TestCase):
 
 	@classmethod
 	def tearDownClass(cls):
-		"""Stop the dashboard server and remove the fixture project."""
+		"""Stop the dashboard server and the worker, and remove the fixture project."""
+		cls.worker.kill()
+		cls.worker.wait(timeout=10)
 		cls.srv.terminate()
 		try:
 			cls.srv.wait(timeout=10)

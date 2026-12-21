@@ -41,6 +41,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"index-use": """  python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts""",
 	"agent-run": """  python3 -I session-master-kit/master.py agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]
                                                  [--work-dir DIR] [--status FILE] [--ground-rules FILE] [--workspace] [--runs-log FILE] [--provider-arg=ARG ...]
+                                                 [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]
                   python3 -I session-master-kit/master.py agent-run --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]""",
 	"agent-done": """  python3 -I session-master-kit/master.py agent-done AGENT [--force] [--run-id ID] [--tokens N --model M --kind K] [--task N[,N]] [--seconds S | --duration-ms MS] [--result good|fixed|partial|bad] [--rework N] [--note TEXT]
                                                  [--files F --plus P --minus M --assets A]   # finished (+ token ledger line;
@@ -93,8 +94,8 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"brief": """python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE | --out FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE (alias --out FILE) writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
                                                # --copy: prepare or reuse the job's copy; SOURCE defaults to copies.source or the project. Config brief.auto_copy_kinds enables copies by kind with brief.auto_copy_max_bytes (default 2 GiB). --no-copy skips the automatic copy.""",
 	"brief-2": """python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE | --out FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)""",
-	"rules": """python3 -I session-master-kit/master.py rules [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
-                                               # rule or heading; kinds = task_categories); --list: one line per rule with its kinds""",
+	"rules": """python3 -I session-master-kit/master.py rules [--project KEY] [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
+                                               # rule or heading; kinds = task_categories); --list: one line per rule with its kinds; --project: that registered project's hard_rules file""",
 	"brief-check": """python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 for <placeholders>; warn about missing copies and Git blocked for agents""",
 	"brief-launch": """python3 -I session-master-kit/master.py brief-launch JOB [--file FILE] [--provider P]   # run brief-check, register a ready brief, print Agent input""",
 	"keep-list": """python3 -I session-master-kit/master.py keep-list [--names]   # 9.6.0: jobs no cleanup may delete (named in an OPEN question; status says NOT installed / ready to install / waiting)""",
@@ -104,7 +105,10 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"code-agents": """python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)""",
 	"status-all": """python3 -I session-master-kit/master.py status-all [--full]   # agents that need attention, blocked tasks, unhandled answers and counts of finished and unregistered reports
                                                # --full shows individual unregistered reports, handoffs and manual close suggestions""",
-	"archive": """python3 -I session-master-kit/master.py archive AGENT... | archive --orphaned-before YYYY-MM-DD   # hide old/orphaned agents (kept; procs --all shows them)""",
+	"archive": """python3 -I session-master-kit/master.py archive AGENT... [--keep-dir]
+python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--keep-dir]
+                                               # Archive hides agents but keeps their records visible in procs --all.
+                                               # It may delete job work folders unless you use --keep-dir.""",
 	"start-load": """python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total""",
 	"handover-age": """python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)""",
 	"handover-refresh": """python3 -I session-master-kit/master.py handover-refresh [--preview] # generate Running, Waiting and Next from current project state""",
@@ -131,10 +135,11 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"plugin-api": """python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)""",
 	"stats": """python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically""",
 	"push-record": """python3 -I session-master-kit/master.py push-record HASH | push-check [--limit N]   # 10.10.0: daily push counter (ledger events; config push_limit_per_day, default 3, 0 = off); push-check exits 1 when the next push would exceed the limit""",
-	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude | --apply-gemini] [--settings FILE]   # 10.9.0: per-model
+	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]   # 10.9.0: per-model
                                                # master context limits from the session statistics incl. the restart cost (formula:
                                                # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
-                                               # Code's per-model autoCompactWindow; --apply-gemini writes Gemini CLI's compressionThreshold;
+                                               # Code's per-model autoCompactWindow, output style and built-in MCP server switches
+                                               # (--only windows,output-style,builtin-mcp picks items); --apply-gemini writes Gemini CLI's compressionThreshold;
                                                # --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend""",
 	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction""",
@@ -163,9 +168,11 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"results": """python3 -I session-master-kit/master.py results [JOB] [--run N]     # list saved job results and dated runs, or show one run""",
 	"recurring": """python3 -I session-master-kit/master.py recurring [list] | recurring dry-run [ID] | recurring run ID
                                                # opt-in recurring tasks of the task loop (config task_loop.recurring: id, every_hours or window, text, project,
-                                               # priority, kind, ask_providers, mode, or presets "kit-enhancements", "question-review"): list = last and next run; dry-run = what would be
+                                               # priority, kind, ask_providers, mode, or presets "kit-enhancements", "question-review", "context-files"): list = last and next run; dry-run = what would be
                                                # added; run = add the task now (master-only). Preset "question-review" posts one inbox nudge
-                                               # (open questions older than 24 h: close answered or obsolete ones with q-done N "reason")""",
+                                               # (open questions older than 24 h: close answered or obsolete ones with q-done N "reason");
+                                               # preset "context-files" adds a daily task to shorten the files loaded in every session,
+                                               # with their sizes in bytes and the change since its last run""",
 	"maintenance": """python3 -I session-master-kit/master.py maintenance [--dry-run] [--part NAME[,NAME]]
                                                # runs the maintenance parts now (hooks, archive including status closure, logs, temp, stale, health); the master's task loop
                                                # runs them once per interval; --dry-run lists what would be done and changes nothing;

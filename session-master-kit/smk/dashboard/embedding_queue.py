@@ -14,6 +14,7 @@ _SWEEP = 15 * 60
 _BATCH = 16
 _lock = Lock()
 _progress = None
+_question_progress = None
 _benchmark = None
 _wake = None
 _rebuild = None
@@ -37,17 +38,45 @@ def rebuild_status():
 		return dict(running=_rebuild is not None, message=_result)
 
 
+def _rebuild_batches(sources, stop):
+	"""Keep the final Questions batch separate so Docs discovery waits for its success."""
+	_report(stop, 0, questions=True)
+	completed = (0, None)
+
+	def progress(processed, total):
+		"""Stage whole questions until their last passages have been embedded."""
+		nonlocal completed
+		completed = processed, total
+		if processed == 0:
+			_report(stop, 0, total, questions=True)
+
+	batch = []
+	for text in sources.question_texts(progress=progress):
+		# Reading one passage ahead lets a question end exactly on the batch boundary.
+		if len(batch) == _BATCH:
+			yield batch, completed
+			batch = []
+		batch.append(text)
+	if batch:
+		yield batch, completed
+	docs = _documents(sources, stop)
+	while batch := list(islice(docs, _BATCH)):
+		yield batch, None
+
+
 def _rebuild_all(key, stop, wake):
 	"""Refresh both sources once, independently of the switches used for automatic scans."""
 	global _rebuild, _result
 	try:
 		from smk.dashboard import embedding_sources as sources
-		texts = chain(sources.question_texts(), _documents(sources, stop))
+		batches = _rebuild_batches(sources, stop)
 		while not stop.is_set():
-			batch = list(islice(texts, _BATCH))
+			batch, completed = next(batches, (None, None))
 			if not batch or stop.is_set():
 				break
 			sources.warm_batch(key, batch, rebuild=True)
+			if completed:
+				_report(stop, *completed, questions=True)
 			wake.wait(0.25)
 			wake.clear()
 		message = "Rebuilt embeddings for docs and Questions."
@@ -78,12 +107,20 @@ def docs_progress():
 		return dict(_progress) if _progress else None
 
 
-def _report(stop, processed=None, total=None):
+def question_progress():
+	"""Copy the live Questions counts during a manual rebuild."""
+	with _lock:
+		return dict(_question_progress) if _question_progress else None
+
+
+def _report(stop, processed=None, total=None, *, questions=False):
 	"""Reject late updates from a stopped worker after a server restart."""
-	global _progress
+	global _progress, _question_progress
 	with _lock:
 		if stop is None or not stop.is_set():
-			_progress = None if processed is None else dict(processed=processed, total=total)
+			counts = None if processed is None else dict(processed=processed, total=total)
+			_progress = None if questions else counts
+			_question_progress = counts if questions else None
 
 
 def _changes(previous):

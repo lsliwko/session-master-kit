@@ -365,7 +365,7 @@ def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guar
 
 	def update():
 		"""Publish run metadata, usage and associated changes under the ledger lock."""
-		state = revisions.load(LEDGER)
+		state = revisions.load(LEDGER, fresh=True)
 		ref = "R:" + run_id if run_id else None
 		if not ref and dedupe:
 			ref = next((k for k, r in reversed(list(records.run_rows(state))) if r.get("agent") == name
@@ -430,7 +430,7 @@ def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guar
 				plugin.run_changes(state, dict(entry, tasks=run["tasks"]), put, ended=not start, entries=entries)
 		if put:
 			revisions.publish(LEDGER, by=actor, project=project, op="start" if start else "measure" if old else "finish",
-			                  put=put, **stamp)
+			                  put=put, base=state, **stamp)
 		return old
 
 	os.makedirs(os.path.dirname(master_lock.GUARD), exist_ok=True)

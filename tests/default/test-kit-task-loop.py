@@ -30,30 +30,31 @@ class Lines(unittest.TestCase):
 		for opts in ({}, {"max_parallel": 0}):
 			with self.subTest(opts=opts):
 				(line,) = tp._loop_lines(pending, running=7, **opts)
-				self.assertIn("no limit", line)
-				self.assertIn("start T1, T2, T3, T4, T5, T6, T7, T8", line)
+				self.assertEqual(line, "Start T1, T2, T3, T4, T5, T6, T7, T8 (8 pending, 7 agents).")
+				self.assertNotIn("free", line, "no limit: no free-slot count")
 
 	def test_free_slots_name_all_runnable_up_to_slots(self):
 		"""Check: free slots name all runnable up to slots."""
 		line, waiting = tp._loop_lines(tasks([1, 2, 3, 4, 5]), running=2, max_parallel=6)
-		self.assertIn("5 pending, 2 agents running, 4 free slots: start T1, T2, T3, T4 now IN PARALLEL", line)
-		self.assertIn("sequence only real conflicts", line)
+		self.assertEqual("Start T1, T2, T3, T4 (5 pending, 2 agents, 4 free).", line)
 		self.assertNotIn("T5", line)
-		self.assertEqual(waiting, "task loop: waiting T5 — task_loop.max_parallel 6")
+		self.assertEqual(waiting, "Waiting: T5 — task_loop.max_parallel 6")
 
 	def test_fewer_tasks_than_slots(self):
 		"""Check: fewer tasks than slots."""
 		(line,) = tp._loop_lines(tasks([7, 8]), running=0, max_parallel=6)
-		self.assertIn("2 pending, 0 agents running, 6 free slots: start T7, T8 now IN PARALLEL", line)
+		self.assertEqual("Start T7, T8 (2 pending, 0 agents, 6 free).", line)
+		(one,) = tp._loop_lines(tasks([7]), running=1)
+		self.assertEqual("Start T7 (1 pending, 1 agent).", one)
 
 	def test_configured_limit_names_waiting_tasks(self):
 		"""Every deferred task is named with the configured cap and the stop can continue."""
 		(line,) = tp._loop_lines(tasks([3, 4, 5, 6, 9]), running=6, max_parallel=6)
-		self.assertEqual(line, "task loop: waiting T3, T4, T5, T6, T9 — task_loop.max_parallel 6")
-		self.assertNotIn("start", line)
+		self.assertEqual(line, "Waiting: T3, T4, T5, T6, T9 — task_loop.max_parallel 6")
+		self.assertNotIn("Start", line)
 		self.assertFalse(tp._loop_blocking(line))
 		(over,) = tp._loop_lines(tasks([3]), running=9, max_parallel=6)
-		self.assertIn("waiting T3 — task_loop.max_parallel 6", over)
+		self.assertIn("Waiting: T3 — task_loop.max_parallel 6", over)
 
 	def test_no_pending_no_line(self):
 		"""Check: no pending no line."""
@@ -135,9 +136,8 @@ class LedgerStates(unittest.TestCase):
 		tasks = tp._loop_tasks(titles, rows, 0)
 		self.assertEqual((tasks["pending"], tasks["stalled"], tasks["unclosed"]), ([], [], [1, 2]))
 		lines = tp._loop_lines(tasks)
-		self.assertEqual(lines, ["task loop: task T1 is done or failed in t-progress but still open: t-done it, or t-est "
-		                         "--state idle to retry", "task loop: task T2 is done or failed in t-progress but still open: "
-		                         "t-done it, or t-est --state idle to retry"])
+		self.assertEqual(lines, ["T1 done or failed in t-progress but open: t-done it, or t-est --state idle to retry.",
+		                         "T2 done or failed in t-progress but open: t-done it, or t-est --state idle to retry."])
 		self.assertTrue(all(tp._loop_blocking(l) for l in lines))
 
 	def test_pre_release_and_paused_are_skipped(self):
@@ -211,7 +211,7 @@ class Registry(unittest.TestCase):
 		running, finished = tp._agent_registry(str(self.procs), str(self.dir))
 		titles = {2: {"title": "x", "open": True, "ledger_status": "open"}}
 		self.assertEqual(tp._finished_lines(finished, running, titles, []),
-		                 ["agent a2 finished; T2 still open: review its report, t-done or start the follow-up"])
+		                 ["agent a2 finished; T2 open: review its report, t-done or follow up."])
 		self.assertEqual(tp._finished_lines(finished, running, {2: dict(titles[2], open=False)}, []), [])
 		self.assertEqual(len(tp._finished_lines(finished, running, titles, [{"task_id": 2, "state": "in_progress"}])), 1,
 		                 "in_progress with only finished agents: nobody works on it, so it is nudged (it is not 'stalled')")
@@ -309,10 +309,10 @@ class Hooks(unittest.TestCase):
 		"""Check: prompt every time stop blocks with gap."""
 		self.procs([{"kind": "agent", "agent": "a%d" % i, "tasks": [i]} for i in (1, 2)])
 		first = self.call(self.prompt, "hi", {})
-		self.assertIn("6 pending, 2 agents running, no limit: start T3, T4, T5, T6, T7, T8 now IN PARALLEL", first[0])
+		self.assertEqual("Start T3, T4, T5, T6, T7, T8 (6 pending, 2 agents).", first[0])
 		self.assertEqual(self.call(self.prompt, "again", {}), first, "prompt hook repeats every prompt")
 		stop = self.call(self.stop, {})
-		self.assertTrue(stop and "start T3" in stop[0])
+		self.assertTrue(stop and "Start T3" in stop[0])
 		self.now += 29
 		self.assertIsNone(self.call(self.stop, {}), "same stop text within 30 s is not repeated")
 		self.now += 2
@@ -331,7 +331,7 @@ class Hooks(unittest.TestCase):
 		"""A start deferred by the configured cap does not block Stop."""
 		self.master.CONFIG = {"task_loop": {"max_parallel": 2}}
 		self.procs([{"kind": "agent", "agent": "a%d" % i, "tasks": [i]} for i in (1, 2)])
-		self.assertIn("waiting T3, T4, T5, T6, T7, T8 — task_loop.max_parallel 2", self.call(self.prompt, "hi", {})[0])
+		self.assertIn("Waiting: T3, T4, T5, T6, T7, T8 — task_loop.max_parallel 2", self.call(self.prompt, "hi", {})[0])
 		self.assertIsNone(self.call(self.stop, {}))
 
 	def test_prompt_starts_independent_tasks_and_names_shared_files(self):
@@ -348,29 +348,29 @@ class Hooks(unittest.TestCase):
 		self.master.read_file_locks = lambda **kw: {"shared.py": {"owner": "running-job", "pid": 11}}
 		self.master.owner_state = lambda lock: "alive"
 		lines = self.call(self.prompt, "hi", {})
-		self.assertIn("no limit: start T2, T4 now IN PARALLEL", lines[0])
-		self.assertEqual(lines[1:], ["task loop: waiting T1 — file conflict on shared.py held by running-job",
-		                            "task loop: waiting T3 — file conflict on next.py also needed by T2",
-		                            "task loop: waiting T7 — file conflict on third.py held by new-job"])
+		self.assertEqual("Start T2, T4 (5 pending, 1 agent).", lines[0])
+		self.assertEqual(lines[1:], ["Waiting: T1 — file conflict on shared.py held by running-job",
+		                            "Waiting: T3 — file conflict on next.py also needed by T2",
+		                            "Waiting: T7 — file conflict on third.py held by new-job"])
 		self.master.owner_state = lambda lock: "dead"
-		self.assertIn("start T1, T2, T4", self.call(self.prompt, "hi", {})[0])
+		self.assertIn("Start T1, T2, T4", self.call(self.prompt, "hi", {})[0])
 
 	def test_prompt_names_load_disk_and_quota(self):
 		"""Resource checks name the waiting task and leave the stop hook unblocked."""
 		self.blocks("## Open\n### T1 | pending\n- Status: open\n")
 		self.master.load_1min = lambda: 18
 		self.master.load_limit_reason = lambda value: f"1-minute load {value:g} > 12"
-		self.assertEqual(self.call(self.prompt, "hi", {}), ["task loop: waiting T1 — 1-minute load 18 > 12"])
+		self.assertEqual(self.call(self.prompt, "hi", {}), ["Waiting: T1 — 1-minute load 18 > 12"])
 		self.assertIsNone(self.call(self.stop, {}))
 		self.master.load_limit_reason = lambda value: ""
 		disk = tkit.load_path("disk_test", ROOT / "examples/plugins/disk_space_guard.py")
 		self.master.CONFIG = {"plugins": {"disk_space_guard": {"min_free_gb": 6}}}
 		with patch.dict(sys.modules, {"session_master_plugin_disk_space_guard": disk}), \
 		     patch.object(disk, "_free_gib", return_value=(5, 100)):
-			self.assertIn("waiting T1 — free disk space 5.00 GiB below 6 GiB", self.call(self.prompt, "hi", {})[0])
+			self.assertIn("Waiting: T1 — free disk space 5.00 GiB below 6 GiB", self.call(self.prompt, "hi", {})[0])
 		with patch.object(tp, "_loop_quota", return_value=False):
 			reason, lines = tp._loop_snapshot(self.api, self.master, self.owner)
-		self.assertEqual((reason, lines), ("quota low or unconfirmed", ["task loop: waiting T1 — quota low or unconfirmed"]))
+		self.assertEqual((reason, lines), ("quota low or unconfirmed", ["Waiting: T1 — quota low or unconfirmed"]))
 		self.master.watchdog_lines = lambda: ["WATCHDOG: agent worker: active process tree running >45m"]
 		with patch.object(tp, "_loop_quota", return_value=False):
 			_, lines = tp._loop_snapshot(self.api, self.master, self.owner)
@@ -388,7 +388,7 @@ class Hooks(unittest.TestCase):
 		(self.root / "st.md").write_text("STATUS: DONE\n")
 		self.procs([{"kind": "agent", "agent": "job9", "status": "st.md", "tasks": [2]}])
 		first = self.call(self.stop, {})
-		self.assertEqual(first, ["agent job9 finished; T2 still open: review its report, t-done or start the follow-up"])
+		self.assertEqual(first, ["agent job9 finished; T2 open: review its report, t-done or follow up."])
 		self.now += 3600
 		self.assertIsNone(self.call(self.stop, {}), "nudged once")
 		self.assertIsNone(self.call(self.prompt, "hi", {}))
@@ -426,7 +426,7 @@ class Hooks(unittest.TestCase):
 		self.procs([{"kind": "agent", "agent": "job-a", "status": self.status_file("a.md", "working\n", 180), "tasks": [119]}])
 		self.assertIsNone(self.call(self.prompt, "hi", {}))
 		self.status_file("a.md", "working\n", 1500)
-		self.assertIn("task T119 stalled >20 min", "\n".join(self.call(self.prompt, "hi", {}) or []))
+		self.assertIn("T119 stalled >20 min", "\n".join(self.call(self.prompt, "hi", {}) or []))
 
 	def stale_agent(self, **extra):
 		"""Register a running agent with a stale status file and an old progress row."""
@@ -439,7 +439,7 @@ class Hooks(unittest.TestCase):
 	def test_stale_agent_alone_is_stalled(self):
 		"""Baseline: every sign of life older than the threshold -> stalled."""
 		self.stale_agent()
-		self.assertIn("task T119 stalled", "\n".join(self.call(self.prompt, "hi", {}) or []))
+		self.assertIn("T119 stalled", "\n".join(self.call(self.prompt, "hi", {}) or []))
 
 	def test_fresh_transcript_or_output_file_is_not_stalled(self):
 		"""A registered transcript or output file written recently counts as a sign of life."""
@@ -489,8 +489,8 @@ class Hooks(unittest.TestCase):
 		             "tasks": [120], "done": True, "ended": "2026-01-01 00:00:00"}])
 		first = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(first), 2)
-		self.assertTrue(first[0].startswith("task loop: T120: all agents done (job-f) -> close it: t-done 120"))
-		self.assertEqual(first[1], "agent job-f finished; T120 still open: review its report, t-done or start the follow-up")
+		self.assertEqual(first[0], "T120: all agents done (job-f): t-done, t-prerelease or start the next step.")
+		self.assertEqual(first[1], "agent job-f finished; T120 open: review its report, t-done or follow up.")
 		self.now += 600
 		second = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(second), 1, "the agent nudge once; the close reminder stays like a stalled line, never stalled itself")
@@ -523,7 +523,7 @@ class Hooks(unittest.TestCase):
 				with patch.dict(sys.modules, {"__main__": self.master}), patch.object(tp, "_loop_quota", return_value=True):
 					_, lines = tp._loop_snapshot(self.api, self.master, self.owner, now=self.now)
 				self.assertFalse(any(line.startswith(tp.REVIEW_PREFIX) for line in lines))
-				self.assertTrue(any("agent job-f finished; T120 still open" in line for line in lines), lines)
+				self.assertTrue(any("agent job-f finished; T120 open" in line for line in lines), lines)
 
 	def test_stop_chain_blocks_only_on_new_lines(self):
 		"""stop_hook_active: block again only with a line not blocked yet in this chain (new inbox post); repeats never block."""

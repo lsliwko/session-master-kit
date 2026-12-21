@@ -8,18 +8,23 @@ from smk.search import helper_llm
 _BATCH_BUDGET = 15.0
 
 
-def question_texts(ids=None):
+def question_texts(ids=None, progress=None):
 	"""Yield search passages for a set of question IDs or for the whole ledger, including archives."""
 	ledger = shared.ledger
 	wanted = ids if ids is not None else {ev["id"] for ev in ledger.archived_question_events() if ev["event"] in ("add", "ask")}
 	opened, answered, author, threads = ledger.question_snapshot(archive_ids=wanted)
-	for block in opened + answered + list(author.values()):
+	blocks = opened + answered + list(author.values())
+	if ids is not None:
+		blocks = [block for block in blocks if ledger.q_num(block) in ids]
+	if progress:
+		progress(0, len(blocks))
+	for count, block in enumerate(blocks, 1):
 		n = ledger.q_num(block)
-		if ids is not None and n not in ids:
-			continue
 		messages = [message["text"] for message in threads[n]["messages"]]
 		for text, _ in question_search.passages(ledger.q_title(block), ledger.q_field(block, "Topic"), messages):
 			yield text
+		if progress:
+			progress(count, len(blocks))
 
 
 def doc_texts(progress=None):

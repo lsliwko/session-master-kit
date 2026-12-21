@@ -24,8 +24,7 @@ _TS = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:?\d\d
 _EPOCH = (1.5e9, 2.5e9)
 GETS = ["/api/server-id", "/", "/index.html", "/v2", "/v2/dashboard", "/v2/assets/app.js", "/v2/assets/app.css", "/api/v2/meta", "/api/v2/view-settings",
         "/api/v2/panels", "/api/v2/tasks", "/api/v2/questions", "/api/v2/inbox", "/api/v2/inbox?filter=unread", "/api/v2/compactions", "/api/v2/kit/update",
-        "/api/v2/usage/tokens", "/api/v2/usage/tokens?range=7d", "/api/v2/usage/tokens?range=30d", "/api/v2/index/code/status", "/api/v2/index/docs/status",
-        "/api/v2/nothing"]
+        "/api/v2/usage/tokens", "/api/v2/usage/tokens?range=7d", "/api/v2/usage/tokens?range=30d", "/api/v2/nothing"]
 
 
 class Side:

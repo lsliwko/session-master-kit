@@ -35,7 +35,7 @@ def agent_launch_mode(provider, settings):
 	mode = modes.get(provider) if isinstance(modes, dict) else None
 	if mode in AGENT_LAUNCH_MODES:
 		return mode
-	return "native_fresh" if provider == "gpt" else "auto"
+	return "native_fresh" if provider == "gpt" else "process" if provider == "claude" else "auto"
 
 
 KNOWN_PROVIDER_MODELS = {p.NAME: list(p.KNOWN_MODELS) for p in providers() if p.KNOWN_MODELS}

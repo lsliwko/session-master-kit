@@ -263,7 +263,7 @@ def test_inprocess():
 	M.CONFIG["machine"] = {"max_agents": 2, "max_heavy_runs": True, "heavy_commands": "x"}
 	slots, note = R.agent_slots(0)
 	(line,) = loop._loop_lines({"pending": [1], "stalled": []}, 0, slots, limit_note=note)
-	ok(slots == 0 and "waiting T1 — machine.max_agents 2" in line and not loop._loop_blocking(line), "machine cap names the waiting task: " + line)
+	ok(slots == 0 and "Waiting: T1 — machine.max_agents 2" in line and not loop._loop_blocking(line), "machine cap names the waiting task: " + line)
 	ok(R.settings() == {"max_heavy_runs": 1, "max_agents": 2, "heavy_commands": []}, "invalid settings fall back to their defaults")
 	M.CONFIG["machine"] = "damaged"
 
@@ -275,10 +275,10 @@ def test_inprocess():
 	loop._load_ledger_titles = lambda *a: {1: {"open": True, "title": "t", "ledger_status": ""}}
 	loop._loop_quota = lambda *a: True
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
-	ok(any("no limit: start T1" in x for x in lines), "the task loop starts agents without limits: %s" % lines)
+	ok(any(x.startswith("Start T1 (1 pending, 0 agents") and "free" not in x for x in lines), "the task loop starts agents without limits: %s" % lines)
 	B.run("heavy", "start", "--quiet", "--what", "benchmark")
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
-	ok(any("waiting T1 — quiet heavy run: benchmark (beta" in x for x in lines) and not any("free slots" in x for x in lines), "quiet run of another project: no new agents: %s" % lines)
+	ok(any("Waiting: T1 — quiet heavy run: benchmark (beta" in x for x in lines) and not any(x.startswith("Start ") for x in lines), "quiet run of another project: no new agents: %s" % lines)
 	ok("start no new agents" in A.posts()[-1]["text"], "the post about a quiet run says so")
 	B.run("heavy", "end")
 	os.unlink(os.path.join(B.state, "procs.json"))

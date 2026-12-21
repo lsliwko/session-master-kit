@@ -140,12 +140,12 @@ class Registry:
 				raise ValueError("overlapping project folders: " + key)
 			if any(inside(p, root) for p in (canonical(state), self.rag)):
 				raise ValueError("shared state and indexes must stay outside project " + key)
-			for field in ("name", "handover"):
+			for field in ("name", "handover", "hard_rules", "brief_template", "docs", "tools"):
 				if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
 					raise ValueError("expected nonempty text for " + field)
 			if entry.get("git", "read-only") not in ("read-only", "deny"):
 				raise ValueError("expected read-only or deny for git: " + key)
-			for field in ("rules", "protected_files", "master_only_commands", "allowed_commands"):
+			for field in ("rules", "protected_files", "master_only_commands", "allowed_commands", "pitfalls"):
 				values = entry.get(field, [])
 				if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
 					raise ValueError("expected a list of strings for " + field)
@@ -191,14 +191,28 @@ class Registry:
 			cfg[field] = dict(cfg.get(field) or {}, **self.rows[key].get(field, {}))
 		return cfg
 
+	def own_file(self, key, field):
+		"""Absolute path of the file FIELD (`hard_rules`, `brief_template`) of an added project, or None when the home file applies."""
+		row = self.rows[self.require(key)]
+		if key == "home" or not row.get(field):
+			return None
+		return os.path.join(row["folder"], os.path.expanduser(row[field]))
+
+	def place(self, key, field):
+		"""Absolute `docs` or `tools` folder of KEY: the configured folder, else the folder of that name in its root."""
+		row = self.rows[self.require(key)]
+		return os.path.join(row["folder"], os.path.expanduser(row.get(field) or field))
+
 	def instructions(self, key):
-		"""Name the target, its written rules and the shared kit in an agent prompt."""
+		"""Name the target, its written rules, docs and tools, and the shared kit in an agent prompt."""
 		row = self.rows[key]
 		root = row["folder"]
 		files = [os.path.join(root, p) for p in row.get("rules", ["AGENTS.md"])]
 		return ("Project %s. Work in %s. Use the shared kit at %s only.\n" %
 		        (key, root, os.path.join(self.folder("home"), "session-master-kit"))
 		        + "".join("Read %s before starting.\n" % p for p in files)
+		        + "Docs: %s. Tools: %s. Use these, never the docs, tools or files of another project.\n" % (
+			        self.place(key, "docs"), self.place(key, "tools"))
 		        + "Git policy: %s.\n" % row.get("git", "read-only"))
 
 	def search_cli(self, script, argv):

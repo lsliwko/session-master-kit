@@ -5,6 +5,7 @@ import re
 import sys
 import time
 
+from smk.agents import status_files
 from smk.hooks import entry
 from smk.hooks import common
 from smk.pluginhost import loader
@@ -15,6 +16,8 @@ from smk.session import handover
 from smk.session import home
 from smk.session import master_lock
 from smk.session import processes
+from smk.session import running
+from smk.project import registry as registry_paths
 from smk.session.home import P
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -73,10 +76,54 @@ def _protected_targets(key):
 	return {PC.path_key(os.path.realpath(os.path.join(row["folder"], p))) for p in files}
 
 
+def _agent_project(data):
+	"""Registered project of the agent behind a tool call: SESSION_MASTER_PROJECT_ID, else the project of the registry entry of the
+	hook's agent id; None for the session itself or an agent without a single registered project."""
+	if home.PROJECTS.selected:
+		return home.PROJECTS.selected
+	aid = P.hook_agent_id(data)
+	if not aid:
+		return None
+	keys = {e.get("project_id") for e in running.read_procs() if e.get("kind") == "agent" and aid in (e.get("agent_id"), e.get("agent"))}
+	keys &= set(home.PROJECTS.rows)
+	return keys.pop() if len(keys) == 1 else None
+
+
+def _foreign_write(key, path):
+	"""Reason why an agent of project KEY may not write PATH, else None. Writes into another registered project are refused; in the
+	home folder an agent of an added project writes only status files and briefs. Paths outside every project stay allowed."""
+	owner = home.PROJECTS.of(path)
+	if owner in (None, key):
+		return None
+	if owner == "home":
+		records = (home.TOOLING.get("status_dir", "docs/agent-status"), status_files.briefs_dir())
+		if any(registry_paths.inside(registry_paths.canonical(path), registry_paths.canonical(os.path.join(home.REPO, r))) for r in records):
+			return None
+	return "an agent of project %s cannot write %s, which belongs to project %s." % (key, path, owner)
+
+
+_WRITE_ALL = ("rm", "rmdir", "touch", "mkdir", "tee", "truncate", "unlink", "chmod")
+_WRITE_LAST = ("cp", "mv", "install", "ln", "rsync")
+
+
+def _shell_writes(words):
+	"""Indexes of the words of one shell statement that a command writes: redirect targets, the operands of rm, touch, tee and
+	similar, and the destination of cp, mv and similar."""
+	out = {i for i in range(1, len(words)) if words[i - 1] in (">", ">>")}
+	name = os.path.basename(words[0]).lower() if words else ""
+	operands = [i for i in range(1, len(words)) if not words[i].startswith("-") and words[i] not in (">", ">>", "<")]
+	if name in _WRITE_ALL:
+		out.update(operands)
+	elif name in _WRITE_LAST and len(operands) > 1:
+		out.add(operands[-1])
+	return out
+
+
 def _project_shell(data, command):
 	"""Check the working folder and every named path, including cd and git -C."""
 	import shlex
 	cwd = common._hook_cwd(data)
+	agent_key = _agent_project(data)
 	for stmt in re.split(r"&&|\|\||[;|\n]", command):
 		try:
 			words = shlex.split(re.sub(r"([<>]+)", r" \1 ", stmt))
@@ -91,6 +138,11 @@ def _project_shell(data, command):
 		# Quoted filenames in a script argument are not separate shell words.
 		operands.extend(re.findall(r"""["']([^"']+)["']""", stmt))
 		paths = [os.path.realpath(os.path.join(cwd, os.path.expanduser(PC.posix_path(w)))) for w in operands]
+		if agent_key:
+			for i in sorted(_shell_writes(words)):
+				foreign = _foreign_write(agent_key, paths[i])
+				if foreign:
+					return True, foreign
 		keys = {home.PROJECTS.of(p) for p in paths + [cwd]} - {None}
 		for key in sorted(keys):
 			row = home.PROJECTS.rows[key]
@@ -195,9 +247,13 @@ def _tool_restriction(data, agent):
 	reason = None
 	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
 		paths = common._edit_paths(data) if home.PROJECTS else [inp.get("file_path", "") or inp.get("notebook_path", "")]
+		agent_key = _agent_project(data) if home.PROJECTS else None
 		for path in paths:
 			if not path:
 				continue
+			foreign = _foreign_write(agent_key, path) if agent_key else None
+			if foreign:	# before the file lock: unlocking cannot make a foreign project writable
+				return "BLOCKED: " + foreign
 			rp = file_locks.norm_lock_path(path)
 			flocks = file_locks.read_file_locks(prune=True)
 			fl = flocks.get(rp)

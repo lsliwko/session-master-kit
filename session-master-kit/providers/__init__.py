@@ -74,7 +74,7 @@ from smk.providers.detection import (  # noqa: F401
 	env_session_ids, env_session_pid, _exe_name, _ipv4_url, is_agent_session_cmd, is_claude_cmd, _is_loopback_host, _norm_local_model, _OL,
 	ollama_base_url, ollama_host_setting, ollama_ipv4_only, ollama_model_installed, _OLLAMA_PROBE_CACHE, OLLAMA_PROBE_FAIL_TTL, OLLAMA_PROBE_TTL,
 	opencode_selected_model, probe_ollama_models, _probe_ollama_url, process_matches, _RESOLVE_CACHE, resolve_url, rule_complexity, _script_arg,
-	_script_stem, session_title,
+	_script_stem, service_env, session_title,
 )
 from smk.providers.environment import (  # noqa: F401
 	claim_state_dir, config_file, CONFIG_NAMES, config_paths, configured_project_name, _default_host, default_project_dir, env_project_dir, env_rag_dir,
@@ -105,7 +105,7 @@ from smk.providers.transcripts import (  # noqa: F401
 )
 from smk.providers.limits import (  # noqa: F401
 	AGENT_CAP, AGENT_CAP_ROOM, agent_context_ceiling, agent_context_rows, agent_limits, _applied_limits, brief_context_limit, BRIEF_CONTEXT_LINE,
-	context_limits, _CONTEXT_TUNING_MODULE, _context_tuning_module, estimate_usd, model_rates, record_guard_event, resolve_provider_limits,
+	context_limits, _CONTEXT_TUNING_MODULE, _context_tuning_module, estimate_usd, main_defaults, model_rates, record_guard_event, resolve_provider_limits,
 	_tuned_limits,
 )
 from smk.providers.facade import attach as _attach  # noqa: E402

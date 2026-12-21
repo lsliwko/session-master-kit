@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
-"""The four search ways (code / docs, MCP / REST API) each leave a metrics row the dashboard shows, and trimming keeps them."""
-import io
+"""Code and docs searches through MCP each leave a metrics row the dashboard shows, and trimming keeps rows of every route."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from types import SimpleNamespace
 import unittest
-from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]).resolve()
-HOST = "127.0.0.1:8765"
 ENV_DROP = ("SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "GEMINI_PROJECT_DIR", "CODEX_PROJECT_DIR", "SESSION_MASTER_DIR",
             "CLAUDE_MASTER_DIR", "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_VIA",
             "SESSION_MASTER_RAG_DIR", "SMK_SEARCH_NO_METRICS")
-ROWS = ("code-search via MCP", "doc-search via MCP", "code-search via REST API", "doc-search via REST API")
+ROWS = ("code-search via MCP", "doc-search via MCP")
 
 
 class SearchWays(unittest.TestCase):
-	"""One sample project; searches through the MCP server and the dashboard's REST handler."""
+	"""One sample project; searches through the MCP server."""
 
 	def setUp(self):
 		"""Create a project with a copy of the kit, a code file, a document and isolated state and index folders."""
@@ -69,28 +64,6 @@ class SearchWays(unittest.TestCase):
 		self.assertNotIn("error", replies[3])
 		return "".join(c.get("text", "") for c in replies[3]["result"]["content"])
 
-	def rest(self, route):
-		"""Send one GET through the dashboard's v2 index dispatcher (it runs the search in a child process); return its data."""
-		loader = tkit.kit_loader(self.kit / "kit_loader.py")
-		api = loader.load("test_ways_v2", str(self.kit / "dashboard_api_v2.py"))
-		providers = loader.load("test_ways_providers", str(self.kit / "providers" / "__init__.py"))
-		api.bind({"P": providers, "M": SimpleNamespace(PROJECT=str(self.proj), STATE=str(self.state))})
-		env = providers.child_env(str(self.proj), str(self.state))
-		env.update(SESSION_MASTER_RAG_DIR=str(self.tmp / "rag"), CODE_SEARCH_DB=str(self.tmp / "rag" / "code.sqlite"))
-		env.pop("SESSION_MASTER_HELPER_LLM", None)
-		response = {}
-		handler = SimpleNamespace(path="/api/v2/index/" + route, rfile=io.BytesIO(b""), wfile=io.BytesIO(),
-		                          headers={"Host": HOST, "Origin": "http://" + HOST, "Content-Length": "0"},
-		                          server=SimpleNamespace(server_port=8765), send_response=mock.Mock(),
-		                          send_header=response.__setitem__, end_headers=mock.Mock())
-		with mock.patch.dict(os.environ, env, clear=True):
-			api.handle(handler, "GET", dict(server_id="test", write_lock=threading.Lock(), restarting=threading.Event()))
-		text = handler.wfile.getvalue().decode()
-		self.assertEqual(handler.send_response.call_args[0][0], 200, text)
-		payload = json.loads(text)
-		self.assertTrue(payload["ok"], text)
-		return payload["data"]
-
 	def test_code_search_via_mcp(self):
 		"""search_code through the MCP server answers and records a code-search row with via=mcp."""
 		self.assertIn("Sample", self.mcp("search_code", {"op": "def", "query": "Sample"}))
@@ -100,16 +73,6 @@ class SearchWays(unittest.TestCase):
 		"""search_docs through the MCP server answers and records a doc-search row with via=mcp."""
 		self.assertIn("alpha", self.mcp("search_docs", {"query": "alpha"}).lower())
 		self.assertTrue(self.rows("doc-search", "mcp"))
-
-	def test_code_search_via_rest(self):
-		"""GET /api/v2/index/code answers and records a code-search row with via=http."""
-		self.assertIn("Sample", self.rest("code?op=def&q=Sample")["text"])
-		self.assertTrue(self.rows("code-search", "http"))
-
-	def test_docs_search_via_rest(self):
-		"""GET /api/v2/index/docs answers and records a doc-search row with via=http."""
-		self.assertIn("alpha", self.rest("docs?q=alpha")["text"].lower())
-		self.assertTrue(self.rows("doc-search", "http"))
 
 	def test_trim_keeps_rare_rows(self):
 		"""Trimming a busy CLI stream retains five calls per tool on each other route and a separate project."""
@@ -135,12 +98,10 @@ class SearchWays(unittest.TestCase):
 		self.assertFalse(cli[-3]["ok"])
 		self.assertEqual(cli[-2]["project_id"], "other")
 
-	def test_dashboard_shows_four_rows(self):
-		"""The dashboard's SQLite data lists the four rows after one search each."""
+	def test_dashboard_shows_mcp_rows(self):
+		"""The dashboard's SQLite data lists both MCP rows after one search each."""
 		self.mcp("search_code", {"op": "def", "query": "Sample"})
 		self.mcp("search_docs", {"query": "alpha"})
-		self.rest("code?op=def&q=Sample")
-		self.rest("docs?q=alpha")
 		out = subprocess.run([sys.executable, "-I", str(self.kit / "dashboard.py"), "--json"], cwd=self.proj, env=self.env,
 		                     capture_output=True, text=True, timeout=60, check=True).stdout
 		reads = json.loads(out)["sqlite"]["rag_reads"]

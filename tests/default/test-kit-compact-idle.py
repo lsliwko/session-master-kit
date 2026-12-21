@@ -59,7 +59,7 @@ class NativeWindow(unittest.TestCase):
 
 	def test_windows_follow_config(self):
 		"""claude_windows adds the margin only for auto_compact with require_idle."""
-		doc = {"models": {"claude-opus-5-5": {"provider": "claude", "hard": 300000, "ceiling": 300000}}}
+		doc = {"models": {"claude-opus-5-5": {"provider": "claude", "hard": 300000, "soft": 200000, "applied": True, "ceiling": 300000}}}
 		P = BASE.P
 		plain = T.claude_windows(doc, {}, {}, P)["claude-opus-5-5"]
 		on = T.claude_windows(doc, {"main_context": {"auto_compact": {"enabled": True}}}, {}, P)["claude-opus-5-5"]

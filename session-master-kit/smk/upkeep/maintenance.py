@@ -401,6 +401,11 @@ def loop_step(now=None):
 	now = time.time() if now is None else now
 	signals.emit("loop_tick", now=now)
 	doc_consolidate.loop_step(now)
+	try:
+		from smk.session import services
+		services.loop_step(now)	# restart a dead service of the master (back-off, inbox post)
+	except Exception:
+		pass
 	conf = settings()
 	if not conf["enabled"]:
 		return None

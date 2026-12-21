@@ -63,7 +63,7 @@ class BriefLaunch(unittest.TestCase):
 	def test_custom_preview_launch_registers_exact_settings(self):
 		"""A ready custom preview registers once and prints the same model and effort the launch hook accepts."""
 		self.state.joinpath("general-settings.json").write_text(
-			json.dumps({"model_tiers": {"claude": {"mid": "opus, high"}}}), encoding="utf-8")
+			json.dumps({"model_tiers": {"claude": {"mid": "opus, high"}}, "agent_launch_modes": {"claude": "auto"}}), encoding="utf-8")
 		target = self.root / "draft.md"
 		brief = self.master("brief", "opening", "--no-register", "--kind", "text", "--provider", "claude", "--write", target)
 		self.assertNotIn("prefer Agent", brief.stderr)

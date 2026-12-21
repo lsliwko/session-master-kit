@@ -39,7 +39,7 @@ class Catalog(unittest.TestCase):
     def refresh(self, paths=None):
         """Return counters in changed/reused/removed order."""
         counts = dict(changed=0, reused=0, removed=0)
-        catalog.update(self.db, self.root, "home", self.sources, paths, None, counts)
+        catalog.update(self.db, self.root, "home", self.sources, paths, counts)
         return tuple(counts.values())
 
     def search(self, cmd, text, **kw):

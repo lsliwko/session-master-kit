@@ -133,6 +133,9 @@ def _record(pid, every, generation=None):
     rec = identity.process_identity(pid, "index-watch", ROOT)
     rec.update(generation=generation or os.urandom(16).hex(), detached=bool(generation), every=every,
                started=time.time(), mono=time.monotonic(), last_round=None, last_ms=None, last_error="")
+    owner = identity.env_owner()  # the master that started this service
+    if owner:
+        rec["owner"] = owner
     return rec
 
 
@@ -194,9 +197,13 @@ def cmd_start(a):
             return
         generation = os.urandom(16).hex()
         p = subprocess.Popen([sys.executable, "-I", SCRIPT, "run", "--every", str(a.every), "--generation", generation],
-                             cwd=ROOT, env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=ROOT),
+                             cwd=ROOT, env=dict(_providers().service_env(), SESSION_MASTER_PROJECT_DIR=ROOT),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
         rec = _record(p.pid, a.every, generation)
+        end = time.monotonic() + 2.0
+        # Linux shows an empty /proc/PID/cmdline for a moment after Popen returns (exec still running): retry, never accept less.
+        while p.poll() is None and owner(rec) == "unknown" and time.monotonic() < end:
+            time.sleep(0.01)
         if p.poll() is not None or owner(rec) != "alive":
             raise KitError("index-watch: child identity unconfirmed")
         write_state(rec)

@@ -9,6 +9,7 @@ import re
 import sys
 
 os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")
+os.environ.setdefault("SESSION_MASTER_NO_TASK_LOOP", "1")	# a live loop would run the recurring entries these tests write for a moment
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ledger_fixture as lf
 import dashfix as F  # noqa: E402
@@ -123,7 +124,7 @@ def test_api_task_loop_status_and_hints():
 		                      claims: json.dumps({"shared.py": {"owner": "test-owner", "pid": os.getpid()}}), ledger: tasks}):
 			status = F.api("/panels/tasks", fresh=True)["task_loop"]
 			assert (status["max_parallel"], status["label"]) == (limit, label), status
-			assert "task loop: waiting T1 — file conflict on shared.py held by test-owner" in status["hints"], status
+			assert "Waiting: T1 — file conflict on shared.py held by test-owner" in status["hints"], status
 	assert "recurring" not in F.api("/panels/tasks", fresh=True)["task_loop"]
 	with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"recurring": [{"preset": "kit-enhancements"}, {"id": "off", "text": "t", "enabled": False}]}))}):
 		rows = {r["id"]: r for r in F.api("/panels/tasks", fresh=True)["task_loop"]["recurring"]}

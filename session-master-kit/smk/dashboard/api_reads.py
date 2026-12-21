@@ -231,6 +231,7 @@ def get_question(_ctx, query, qid):
 	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
 	if "decision_export" in thread:
 		q["decision_export"] = thread["decision_export"]
+	q.update(continuous=thread.get("continuous", False), can_set_continuous=ledger.ledger_mode() and not thread.get("archived"))
 	if "closure" in thread:	# explicit marker of a q-done close; absent on older and on answered questions
 		q["closure"] = thread["closure"]
 	if query is not None:
@@ -252,7 +253,7 @@ def get_question(_ctx, query, qid):
 	elif found:
 		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
 	options = []
-	if not q["approval"] and (is_open or q["turn"] == "answered"):
+	if not q["approval"] and (is_open or (q["turn"] == "answered" and q["starter"] == "author")):	# a continuous master question reads as answered
 		prompt = q["question"] if is_open else q["messages"][-1]["text"]
 		options = questions.question_options(prompt)
 		if not options and not q["default"]:
@@ -265,6 +266,7 @@ def get_question(_ctx, query, qid):
 		cli = "python3 -I session-master-kit/master.py " + command
 	can_bookmark = ledger.ledger_mode()
 	return dict(q, open=is_open, can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
+	            can_edit_title=can_bookmark and not thread.get("archived"),
 	            has_pictures=bool(found), pictures=pictures, earlier_pictures=earlier, earlier_picture_count=len(earlier),
 	            options=options, cli=cli)
 

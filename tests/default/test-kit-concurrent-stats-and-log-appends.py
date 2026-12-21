@@ -41,8 +41,8 @@ class Concurrency(unittest.TestCase):
 		        "for i in range(40):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
 		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, tkit.kit_path("model_quality", folder=KIT), proj, str(w)], env=env, stderr=subprocess.PIPE) for w in range(WORKERS)]
 		for p in ps:
-			p.communicate(timeout=300)
-			self.assertEqual(p.returncode, 0)
+			_, err = p.communicate(timeout=300)
+			self.assertEqual(p.returncode, 0, err.decode("utf-8", "replace")[-2000:])
 		revisions = [json.loads(line) for line in lines(ledger)]
 		self.assertEqual([r["n"] for r in revisions], list(range(1, WORKERS * 40 + 1)))
 		rows = [next(iter(r["put"].values())) for r in revisions]

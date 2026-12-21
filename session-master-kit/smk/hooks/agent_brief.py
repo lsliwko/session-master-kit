@@ -8,6 +8,7 @@ P = _KL.providers(KIT_DIR)
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it
 from smk import project as _project  # noqa: E402
+from smk.providers.protocol import audit_ids
 from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, CONFIG = _REC.path, _REC.config
@@ -20,9 +21,20 @@ STATUS_DIR = str(_TOOLING.get("status_dir") or "docs/agent-status").strip("/\\")
 BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whole) and write `Hard rules read: {rules}` at the top of '
            'your status file." (template: {template}; or the `master.py rules --kind K` line of `brief --kind`). Add it and start the agent again.')
 
+def _project_rules():
+	"""The own hard-rules files of the registered projects (absolute paths); empty without a registry or when it cannot be read."""
+	try:
+		reg = _REC.registry
+		return [reg.own_file(k, "hard_rules") for k in reg.rows if reg.own_file(k, "hard_rules")] if reg else []
+	except Exception:
+		return []
+
+
 def names_rules(prompt):
-	"""True when PROMPT names the hard-rules file or the command that prints the rules for a kind of job (--list only names them)."""
-	return RULES in prompt or bool(re.search(r"""master\.py["']?\s+rules\s+--kind\s+\w(?![^\n`]*--list)""", prompt))
+	"""True when PROMPT names the hard-rules file (of the home or of a registered project) or the command that prints the rules for a
+	kind of job (--list only names them)."""
+	return (RULES in prompt or any(p in prompt for p in _project_rules())
+	        or bool(re.search(r"""master\.py["']?\s+rules\s+(?:--project\s+[\w-]+\s+)?--kind\s+\w(?![^\n`]*--list)""", prompt)))
 
 
 def needs_stop_after(prompt):
@@ -30,10 +42,18 @@ def needs_stop_after(prompt):
 	brief_hook = CONFIG.get("brief_hook")
 	if isinstance(brief_hook, dict) and brief_hook.get("require_stop_after") is False:
 		return False
-	kinds = re.search(r"""master\.py["']?\s+rules\s+--kind\s+([\w,-]+)""", prompt)
+	kinds = re.search(r"""master\.py["']?\s+rules\s+(?:--project\s+[\w-]+\s+)?--kind\s+([\w,-]+)""", prompt)
 	if not kinds:
 		kinds = re.search(r"(?im)^[ \t]*KIND:[ \t]*([\w,-]+)", prompt)
 	return not kinds or bool({"code", "test", "hard"} & set(kinds[1].lower().split(",")))
+
+
+def _is_job(e, job):
+	"""Whether registry row E is the agent of status-file name JOB: by agent name or id, by its status file, or by the name
+	without the date that `brief` adds (t1-job-20261221 -> t1-job)."""
+	names = (e.get("agent"), e.get("agent_id"))
+	return e.get("kind") == "agent" and (job in names or re.sub(r"-\d{8}$", "", job) in names
+	                                     or os.path.basename(str(e.get("status") or "")) == job + ".md")
 
 
 def task_name_hint(inp):
@@ -46,7 +66,7 @@ def task_name_hint(inp):
 		with open(os.path.join(state, "procs.json"), encoding="utf-8") as f:
 			tasks = []
 			for e in json.load(f):
-				if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) and e.get("tasks"):
+				if _is_job(e, job) and e.get("tasks"):
 					tasks = list(e["tasks"])
 		desc = inp.get("description") or ""
 		if not tasks:	# the registry links the agent from the job name or the description; otherwise it stays unassigned
@@ -62,13 +82,33 @@ def task_name_hint(inp):
 	return ""
 
 
+def project_rules_block(inp):
+	"""Denial text when the brief's registered agent belongs to a project with its own hard-rules file that the brief does not name,
+	else "" (never raises)."""
+	try:
+		reg = _REC.registry
+		if not reg:
+			return ""
+		prompt = inp.get("prompt") or ""
+		job = re.search(r"([\w.\-]+)\.md", prompt.split(STATUS_DIR, 1)[1]).group(1)
+		with open(os.path.join(_REC.state, "procs.json"), encoding="utf-8") as f:
+			keys = {e.get("project_id") for e in json.load(f) if _is_job(e, job)}
+		for key in sorted(k for k in keys if k in reg.rows):
+			own = reg.own_file(key, "hard_rules")
+			if own and own not in prompt and not re.search(r"""master\.py["']?\s+rules\s+--project\s+%s\s""" % re.escape(key), prompt):
+				return "Blocked: the agent works in project %s; its brief must name that project's hard rules (%s)." % (key, own)
+	except Exception:
+		pass
+	return ""
+
+
 def task_provider_block(inp, prov):
 	"""Denial text when a task of the brief's registered agent is bound to another provider than PROV or is BLOCKED, else "" (never raises)."""
 	try:
 		import re, subprocess
 		job = re.search(r"([\w.\-]+)\.md", (inp.get("prompt") or "").split(STATUS_DIR, 1)[1]).group(1)
 		with open(os.path.join(_REC.state, "procs.json"), encoding="utf-8") as f:
-			tasks = [n for e in json.load(f) if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id")) for n in e.get("tasks") or []]
+			tasks = [n for e in json.load(f) if _is_job(e, job) for n in e.get("tasks") or []]
 		if not tasks:
 			return ""
 		r = subprocess.run([sys.executable, "-I", os.path.join(KIT_DIR, "master.py"), "t-provider-check", "--provider", prov,
@@ -79,6 +119,15 @@ def task_provider_block(inp, prov):
 	except Exception:
 		pass
 	return ""
+
+
+def _tier_notice(data):
+	"""The model tier reminder, unless this session already got it (from this hook or the prompt hook) since its last compaction."""
+	try:
+		fresh, changed = tier_notice.deliver(_REC.state, audit_ids(data)[0], "tier", {"text": tier_notice.NOTICE})
+	except Exception:
+		return tier_notice.NOTICE
+	return tier_notice.NOTICE if fresh or changed else None
 
 
 def main():
@@ -117,7 +166,7 @@ def main():
 			return P.emit_pre_tool_result(proto, denied_reason=(
 				'Blocked: Agent model "%s" is the %s tier. Coding sub-agents use the mid tier (model "%s") unless the brief records a '
 				'justification (`master.py brief JOB --model %s --model-reason TEXT --task N`, MODEL line "(reason: ...)").' % (model, tier, mid, tier)))
-		blocked = task_provider_block(inp, prov)
+		blocked = project_rules_block(inp) or task_provider_block(inp, prov)
 		if blocked:
 			return P.emit_pre_tool_result(proto, denied_reason=blocked)
 		hints = []
@@ -127,10 +176,11 @@ def main():
 		nh = task_name_hint(inp)
 		if nh and model_hints:
 			hints.append(nh)
+		notice = _tier_notice(data) if (hints or model_hints or proto == "codex") else None
 		if hints:
-			return P.emit_pre_tool_context(proto, "\n".join([tier_notice.NOTICE, " ".join(hints)]))
-		if model_hints or proto == "codex":
-			return P.emit_context_injection(proto, "PreToolUse", tier_notice.NOTICE)
+			return P.emit_pre_tool_context(proto, "\n".join(x for x in (notice, " ".join(hints)) if x))
+		if notice:
+			return P.emit_context_injection(proto, "PreToolUse", notice)
 		return P.emit_pre_tool_result(proto)
 	text = BLOCKED.format(rules=RULES, template=TEMPLATE)
 	try:

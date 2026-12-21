@@ -37,9 +37,11 @@ class Limits(unittest.TestCase):
 		return P.agent_limits({} if cap is None else {"context_cap": cap}, provider, model, settings or {})
 
 	def test_default_and_strong_factor(self):
-		"""200000 tokens and 1.5 without a setting, also without a model."""
-		self.assertEqual(self.lim(), (200000, 1.5))
-		self.assertEqual(self.lim(model=None), (200000, 1.5))
+		"""Claude 150000 tokens and 1.5 without a setting, also without a model; the deep tier and other providers keep 200000."""
+		self.assertEqual(self.lim(), (150000, 1.5))
+		self.assertEqual(self.lim(model=None), (150000, 1.5))
+		self.assertEqual(self.lim(model="claude-fable-5-1"), (200000, 1.5))
+		self.assertEqual(self.lim(model="gpt-5", provider="gpt")[0], 200000)
 
 	def test_priority(self):
 		"""by_model wins over by_provider, by_provider over tokens; the longest model key wins."""
@@ -58,8 +60,8 @@ class Limits(unittest.TestCase):
 	def test_bad_values_are_skipped(self):
 		"""Text, negative and wrongly typed settings fall back to the next source."""
 		for bad in ("many", -5, 0, True, None, [], {}):
-			self.assertEqual(self.lim({"tokens": bad})[0], 200000, bad)
-		self.assertEqual(self.lim({"by_model": ["x"], "by_provider": "y"}), (200000, 1.5))
+			self.assertEqual(self.lim({"tokens": bad})[0], 150000, bad)
+		self.assertEqual(self.lim({"by_model": ["x"], "by_provider": "y"}), (150000, 1.5))
 
 
 class Fx(unittest.TestCase):
@@ -129,17 +131,17 @@ class Hook(Fx):
 
 	def test_message_names_the_handoff_points(self):
 		"""The first message allows finishing and lists all points of the status file; the second one asks to stop."""
-		self.assertEqual(self.fire(self.transcript(199000)), "")
-		msg = self.fire(self.transcript(205000))
-		for part in ("CONTEXT CAP:", "205k", "cap 200k", "only a few more steps", "`STATUS: DONE`", "Done (", "Changed files", "Open steps", "Running processes", "`STATUS: HANDOFF`"):
+		self.assertEqual(self.fire(self.transcript(149000)), "")
+		msg = self.fire(self.transcript(155000))
+		for part in ("CONTEXT CAP:", "155k", "cap 150k", "only a few more steps", "`STATUS: DONE`", "Done (", "Changed files", "Open steps", "Running processes", "`STATUS: HANDOFF`"):
 			self.assertIn(part, msg)
 		self.assertNotIn("STOP NOW", msg)
-		self.assertEqual(self.fire(self.transcript(220000)), "")	# once per level
-		strong = self.fire(self.transcript(300000))
+		self.assertEqual(self.fire(self.transcript(170000)), "")	# once per level
+		strong = self.fire(self.transcript(230000))
 		self.assertIn("STOP NOW", strong)
 		self.assertIn("`STATUS: HANDOFF`", strong)
 		self.assertEqual(self.fire(self.transcript(400000)), "")
-		self.assertIn("CONTEXT CAP:", self.fire(self.transcript(205000, name="a2")))	# another agent gets its own message
+		self.assertIn("CONTEXT CAP:", self.fire(self.transcript(155000, name="a2")))	# another agent gets its own message
 
 	def test_never_the_main_session(self):
 		"""A main-session transcript far above the limit: no message."""
@@ -326,7 +328,7 @@ class Loop(Fx):
 		"""One line asks for the successor while the task is open; none after the successor's line, the end of the task or an archive."""
 		(line,) = self.tp._handoff_lines([self.agent], self.titles, self.P)
 		self.assertIn("brief %s --continue" % JOB, line)
-		self.assertIn("T5 still open", line)
+		self.assertIn("T5 open", line)
 		self.assertFalse(self.tp._agent_running(self.agent, self.P))
 		self.assertEqual(self.tp._handoff_lines([self.agent], {5: {"open": False}}, self.P), [])
 		self.assertEqual(self.tp._handoff_lines([dict(self.agent, archived=True)], self.titles, self.P), [])

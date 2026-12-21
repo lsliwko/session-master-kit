@@ -23,7 +23,8 @@ def jobs(project, projects, providers, now):
 					continue
 				identity = key, provider.NAME, row["agent_id"]
 				job = dict(project_id=key, provider=provider.NAME, native_id=row["agent_id"],
-				           native_path=row.get("agent_path", ""), parent=row["parent"], state=row["state"])
+				           native_path=row.get("agent_path", ""), parent=row["parent"], state=row["state"],
+				           **{k: row[k] for k in ("description", "model", "active_at") if row.get(k)})
 				known = jobs.setdefault(identity, job)
 				if any(known[k] != job[k] for k in ("native_path", "parent", "state")):
 					known["state"] = "UNKNOWN"
@@ -71,12 +72,26 @@ def match(registry, lock, jobs, providers):
 				if candidates and len(candidates) != 1:
 					candidates = None
 		fields = dict(project_id=project, provider=provider, native_id=job["native_id"], native_path=path)
+		if job.get("active_at"):
+			fields["last_activity"] = job["active_at"]
+		if job.get("model"):
+			fields["model"] = job["model"]
 		if job["state"] == "DONE":
 			fields["_finished_at"] = job.get("finished_at") or 0
 		if candidates:
 			if len(candidates) == 1:
 				matches[candidates[0]] = dict(fields, state=job["state"])
 			continue
-		extra.append(dict(fields, kind="agent", name=path or job["native_id"],
-		                  state=job["state"], source="native", devices=[], what="", status="", owner=""))
+		tasks = [int(n) for n in re.findall(r"\bT(\d{1,6})\b", job.get("description", ""))]
+		extra.append(dict(fields, kind="agent", name=path or job.get("description") or job["native_id"],
+		                  state=job["state"], source="native", devices=[], what=job.get("description", ""), status="", owner="",
+		                  **({"tasks": tasks} if tasks else {})))
 	return matches, extra
+
+
+def states(registry, lock, facts, project, projects, providers, now):
+	"""{index: state} of the eligible registry rows a native child proves RUNNING or DONE. FACTS lists the resolved facts per row."""
+	if not any(entry.get("kind") == "agent" and eligible(entry, row) for entry, row in zip(registry, facts) if row):
+		return {}
+	matches, _ = match(registry, lock, jobs(project, projects, providers, now), providers)
+	return {i: m["state"] for i, m in matches.items() if m["state"] != "UNKNOWN" and facts[i] and eligible(registry[i], facts[i])}

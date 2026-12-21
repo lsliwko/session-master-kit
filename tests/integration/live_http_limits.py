@@ -72,20 +72,6 @@ class HttpLimits(unittest.TestCase):
 				srv.process_request(Mock(), None)
 			self.assertFalse(srv._active)
 
-	def test_index(self):
-		"""Oversized index output and occupied workers cannot queue more work."""
-		def emit(*args, **kw):
-			"""Simulate output one byte larger than the configured cap."""
-			kw["stdout"].write(b"{} ")
-
-		with patch.object(routes, "_INDEX_BYTES", 2), patch.object(routes.subprocess, "run", side_effect=emit) as run:
-			with self.assertRaisesRegex(api_core.ApiError, "too large"):
-				routes._index_call("code", "query")
-			with patch.object(routes, "_INDEX_WORKERS", threading.Semaphore(0)):
-				with self.assertRaisesRegex(api_core.ApiError, "busy"):
-					routes._index_call("code", "query")
-			self.assertEqual(run.call_count, 1)
-
 	def test_delivery(self):
 		"""Responses never hold the mutation lock. A failed flush still completes a reserved transition once."""
 		for action in ("restart", "shutdown", None):

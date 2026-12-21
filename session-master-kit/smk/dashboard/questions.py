@@ -205,9 +205,10 @@ def _collect_questions_detail(dependencies=None):
 			thread = threads[shared.ledger.q_num(block)]
 			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
 			                             starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
+			                             **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),
 			                             revision=thread["revision"], can_bookmark=can_bookmark,
 			                             answer_handled=thread["answer_handled"], read=thread["read"],
-			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
+			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"], continuous=thread.get("continuous", False),
 			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
 			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
 		by_reply = sorted(author, key=lambda n: threads[n].get("reply_order", -1) if threads[n]["turn"] == "answered" else -1)
@@ -223,7 +224,9 @@ def _collect_questions_detail(dependencies=None):
 			              **({"closure": thread["closure"]} if "closure" in thread else {}),
 			              "title": shared.ledger.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
 			              "answer_handled": thread["answer_handled"], "read": thread["read"], "master_replied": thread.get("master_replied", False),
+			              **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
+			              "continuous": thread.get("continuous", False),
 			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
 	except OSError:
 		raise

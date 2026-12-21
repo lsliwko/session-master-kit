@@ -259,6 +259,23 @@ class PluginAPI:
 		resume, clear or compact). Runs in `master.py session-hook` (SessionStart); texts joined like on_prompt."""
 		return self._add("session", func)
 
+	def service(self, name, check, start=None, stop=None, used=None, managed=True):
+		"""Add a service of the master (smk/session/services.py): a background program the master session owns. CHECK() -> {"state":
+		"alive" | "dead" | "unknown" | "stopped" | "foreign", "pid": N, "owner": {...}, "detail": "..."}; START(env) starts it with the
+		environment ENV (per-session variables removed, the owner record added); STOP() stops it for a restart; USED() -> whether the
+		project uses it (default True). `claim` restarts a program of a former master, the task loop restarts a dead one; MANAGED=False
+		only shows and verifies it. NAME: lower-case letters, digits, '-'; a built-in service name is refused."""
+		from smk.session import services
+		if not isinstance(name, str) or not _PLUGIN_CMD.match(name) or not callable(check) or name in services.KIT_NAMES:
+			self._rec["warnings"].append("service %r refused: invalid or taken name, or check is not callable" % (name,))
+			return None
+		for func in (start, stop, used):
+			if func is not None and not callable(func):
+				raise TypeError("service(%s): start, stop and used must be callable" % name)
+		svc = services.Service(name, check, start, stop, used, managed=managed, origin=self.name)
+		self._rec.setdefault("services", []).append(svc)
+		return svc
+
 	def on(self, event, func, *, interval_seconds=None):
 		"""Subscribe to a read-only event payload. For loop_tick, specify the minimum whole seconds between calls."""
 		if event not in PLUGIN_EVENTS and not (isinstance(event, str) and _PLUGIN_EVENT_CUSTOM.match(event)):
@@ -561,7 +578,7 @@ def _load_plugin(rec):
 		rec["state"], rec["error"] = "failed", _oneline(ex)
 		for k in ("claim", "status", "pitfalls", "hooks", "prompt", "post", "session", "stop"):
 			rec[k] = []
-		rec["events"], rec["pending_cmds"] = {}, {}
+		rec["events"], rec["pending_cmds"], rec["services"] = {}, {}, []
 		return
 	finally:
 		sys.dont_write_bytecode = old_bc

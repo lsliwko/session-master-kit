@@ -8,7 +8,8 @@ Config (project config file):
                               {"id": "review", "title": "Weekly review", "text": "...", "every_hours": 168, "project": "Docs",
                                "priority": "low", "kind": "docs", "ask_providers": ["claude", "gpt"]}]}
   id            name of the entry (letters, digits, "." "_" "-"); the ledger source of its tasks is "recurring:<id>"
-  preset        start from a built-in entry (see PRESETS); keys of the entry replace the preset's
+  preset        start from a built-in entry (see PRESETS); keys of the entry replace the preset's. Preset context-files appends the
+                bytes of every file loaded at session start and of the MCP configurations, with the change since its last run
   text          task text (required); title (default: the id) gets the date appended, e.g. "Weekly review (2026-01-31)"
   every_hours   at least 1, default 24; or window "HH:MM-HH:MM" (local time, one run per day inside the window; "HH:MM" = from then
                 until the end of the day)
@@ -52,11 +53,20 @@ KIT_ENHANCEMENTS_TEXT = (
 	"allowance of each provider. 4. Implement them in copies with tests and merge them. Publishing a release is NOT part of this task "
 	"and needs the usual approval.")
 QUESTION_REVIEW_TEXT = "Review of the open questions for relevance."
+CONTEXT_FILES_TEXT = (
+	"Daily check of the files every session loads at start: AGENTS.md first, then the other instruction files of the enabled providers "
+	"that exist (CLAUDE.md, GEMINI.md and the files they import), the handover file, the memory index, the skill descriptions and the "
+	"MCP tool lists. The kit measured the sizes below. 1. When no file grew by more than about 5 % since the last run and nothing is "
+	"stale, close this task with one line. 2. Otherwise shorten the files in copies: remove duplicates, outdated state, finished work "
+	"and dead links; move long texts to a topic document and leave a link. Every rule keeps its meaning and stays findable; list where "
+	"each removed line went. 3. Back up the files before installing the copies. Dropping or changing a rule needs the user's approval.")
 PRESETS = {
 	"kit-enhancements": {"id": "kit-enhancements", "title": "Session Master Kit enhancements", "text": KIT_ENHANCEMENTS_TEXT,
 	                     "every_hours": 24, "project": "Session Master Kit", "priority": "low", "kind": "kit", "ask_providers": "top"},
 	"question-review": {"id": "question-review", "title": "Question review", "text": QUESTION_REVIEW_TEXT, "every_hours": 24,
 	                    "mode": "questions", "min_age_hours": 24, "stale_days": 7},
+	"context-files": {"id": "context-files", "title": "Shorten the files loaded in every session", "text": CONTEXT_FILES_TEXT,
+	                  "every_hours": 24, "mode": "tasks", "priority": "low"},
 }
 
 
@@ -136,6 +146,8 @@ def _entry(raw, index):
 		if ask != "top" and not (isinstance(ask, list) and ask and all(isinstance(x, str) and x.strip() for x in ask)):
 			return None, "%s: ask_providers must be \"top\" or a list of provider ids" % where
 		out["ask_providers"] = ask if ask == "top" else [x.strip() for x in ask]
+	if raw.get("preset") == "context-files" and mode == "tasks":
+		out["measure_files"] = True
 	return out, None
 
 
@@ -213,10 +225,10 @@ def open_task(entry, rec=None, dry_run=False, *, inbox=None):
 	return None
 
 
-def _day_start(now, minute):
-	"""Epoch of local MINUTE of the day of NOW."""
+def _day_start(now, minute, days=0):
+	"""Epoch of local MINUTE, offset by calendar days so daylight saving changes are respected."""
 	t = time.localtime(now)
-	return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, minute // 60, minute % 60, 0, 0, 0, -1))
+	return time.mktime((t.tm_year, t.tm_mon, t.tm_mday + days, minute // 60, minute % 60, 0, 0, 0, -1))
 
 
 def decide(entry, last, task, now):
@@ -232,9 +244,9 @@ def decide(entry, last, task, now):
 		if now < begin:
 			nxt = begin
 		elif last is not None and last >= begin:
-			nxt = _day_start(now + 86400, start)
+			nxt = _day_start(now, start, days=1)
 		elif end is not None and now > _day_start(now, end):
-			nxt = _day_start(now + 86400, start)
+			nxt = _day_start(now, start, days=1)
 		else:
 			nxt = now
 	else:
@@ -274,16 +286,71 @@ def provider_report(entry):
 		elif not top:
 			left.append((pid, "no top model is configured"))
 		else:
+			if pid in P.LOCAL_PROVIDERS:
+				try:
+					status, models = P.local_models(pid, timeout=0.5)
+				except Exception:
+					status, models = "unavailable", []
+				if status not in ("available", "empty"):
+					left.append((pid, "local model list unavailable"))
+					continue
+				if not P.model_installed(pid, top, models):
+					left.append((pid, f"top model '{top}' is not installed"))
+					continue
 			used.append((pid, top))
 	return used, left
 
 
-def compose(entry, now):
-	"""Return (title, text) of the task for ENTRY at NOW."""
+def context_sizes():
+	"""Return [(name, bytes)] of the files every session loads at start (as `master.py start-load` lists them, AGENTS.md first) and of
+	the project MCP configurations. Missing files are left out; a failed measurement returns []."""
+	try:
+		from smk.search.index_use import PROJECT_CONFIG
+		from smk.session import handover, home
+		paths = handover.start_load_paths() + [os.path.join(home.REPO, f) for f in dict.fromkeys(PROJECT_CONFIG.values())]
+	except Exception:
+		return []
+	paths.sort(key=lambda p: os.path.basename(p) != "AGENTS.md")
+	out = []
+	for p in paths:
+		try:
+			out.append(((home.rel_repo_path(p) if p.startswith(home.REPO) else p).replace(os.sep, "/"), os.path.getsize(p)))
+		except OSError:
+			pass
+	return out
+
+
+def sizes_text(sizes, prev):
+	"""Return the size report for the task text: bytes per file and the change against PREV ({name: bytes} of the last run)."""
+	if not sizes:
+		return "\nSizes: not measured (the kit could not read the files)."
+	prev = prev if isinstance(prev, dict) else {}
+	lines = ["\nSizes now in bytes" + (" (change since the last run):" if prev else " (first run):")]
+	for name, n in sizes:
+		old = _num(prev.get(name))
+		lines.append("%s: %d" % (name, n) + ("" if not prev else " (new)" if old is None else " (%+d, %+.1f %%)" % (
+			n - old, 100.0 * (n - old) / old) if old else " (%+d)" % (n - old)))
+	total, gone = sum(n for _, n in sizes), [k for k in prev if k not in dict(sizes)]
+	old = sum(v for v in prev.values() if _num(v) is not None)
+	lines.append("Total: %d" % total + (" (%+d, %+.1f %%)" % (total - old, 100.0 * (total - old) / old) if old else ""))
+	if gone:
+		lines.append("Gone since the last run: " + ", ".join(gone))
+	return "\n".join(lines)
+
+
+def compose(entry, now, sizes=None, prev=None):
+	"""Return (title, text) of the task for ENTRY at NOW. An entry of preset context-files gets the size report: SIZES and PREV (see
+	sizes_text) or, when SIZES is None, measured now against the sizes kept in the state file."""
 	title = "%s (%s)" % (entry["title"], timefmt.format_local(now, "%Y-%m-%d"))
 	text = entry["text"]
 	if entry.get("priority"):
 		text += " [priority: %s]" % entry["priority"]
+	if entry.get("measure_files"):
+		if sizes is None:
+			runs = _read_state().get("entries")
+			rec = runs.get(entry["id"]) if isinstance(runs, dict) else None
+			sizes, prev = context_sizes(), rec.get("sizes") if isinstance(rec, dict) else None
+		text += sizes_text(sizes, prev)
 	if entry.get("ask_providers"):
 		used, left = provider_report(entry)
 		text += "\nProviders to ask (top model of each, usable now): " + (
@@ -293,9 +360,9 @@ def compose(entry, now):
 	return title, text
 
 
-def add_now(entry, now, owner=None):
+def add_now(entry, now, owner=None, sizes=None, prev=None):
 	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
-	title, text = compose(entry, now)
+	title, text = compose(entry, now, sizes, prev)
 	led = M._submod("ledger")
 	try:
 		with contextlib.redirect_stdout(io.StringIO()):
@@ -372,11 +439,15 @@ def run_due(now, only=None, force=False, owner=None):
 				if not rec.get("error"):
 					continue
 				# A write may have committed before a later step failed. Reuse the open task.
-				runs[e["id"]] = {"last": rec.get("last_attempt", now), "last_attempt": rec.get("last_attempt", now), key: task}
+				runs[e["id"]] = dict({"last": rec.get("last_attempt", now), "last_attempt": rec.get("last_attempt", now), key: task},
+				                     **({"sizes": rec["sizes"]} if rec.get("sizes") else {}))
 				lines.append("recovered recurring %s (existing %s %s)" % (e["id"], key, task))
 			else:
-				n = post_questions(e, now, owner) if e["mode"] == "questions" else add_now(e, now, owner)
+				sizes = context_sizes() if e.get("measure_files") else None
+				n = post_questions(e, now, owner) if e["mode"] == "questions" else add_now(e, now, owner, sizes, rec.get("sizes"))
 				runs[e["id"]] = {"last": now, "last_attempt": now, key: n}
+				if sizes or rec.get("sizes"):
+					runs[e["id"]]["sizes"] = dict(sizes) if sizes else rec["sizes"]
 				if e["mode"] == "tasks":
 					lines.append("added T%s: %s" % (n, e["title"]))
 				elif n is not None:

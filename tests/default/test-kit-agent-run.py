@@ -259,7 +259,7 @@ class AgentRun(unittest.TestCase):
 
 	def test_errors(self):
 		"""Unsupported and malformed jobs fail without starting any child provider."""
-		for args, error in ((["--provider", "claude"], "agent jobs not supported"), (["--provider", "unknown"], "unknown provider"),
+		for args, error in ((["--provider", "cursor"], "agent jobs not supported"), (["--provider", "unknown"], "unknown provider"),
 		                    (["--root", "missing"], "no working directory")):
 			r = self.run_job("job", self.brief, *args)
 			self.assertEqual(r.returncode, 2)

@@ -245,7 +245,12 @@ def load_config(project, kit_dir=None):
 
 
 def _insert_project_name(text, settings, name):
-	"""Insert the first field of a JSON5 object without reformatting existing text."""
+	"""Insert the project name as the first field of a JSON5 object without reformatting existing text."""
+	return insert_first_field(text, settings, "project_name", name)
+
+
+def insert_first_field(text, settings, key, value):
+	"""Insert KEY with the JSON-encoded VALUE as the first field of the JSON5 object TEXT (SETTINGS = its parsed fields) without reformatting."""
 	parser = _Json5Parser(text)
 	parser.ws()
 	parser.i += 1  # opening brace of the validated object
@@ -262,7 +267,7 @@ def _insert_project_name(text, settings, name):
 		colon, comma = (colon[0] if colon else ": "), ","
 	elif newline:
 		prefix += "\t" if "\t" in prefix else "  "
-	return text[:start] + prefix + '"project_name"' + colon + json.dumps(name, ensure_ascii=False) + comma + text[start:]
+	return text[:start] + prefix + json.dumps(key) + colon + json.dumps(value, ensure_ascii=False) + comma + text[start:]
 
 
 def store_project_name(project, kit_dir):

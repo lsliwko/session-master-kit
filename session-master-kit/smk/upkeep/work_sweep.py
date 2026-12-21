@@ -9,6 +9,8 @@ removed or is kept and why; `remove_work_dir` does the delete. Three callers use
 
 Only folders the kit knows are candidates: an agent registry entry (work folder, or <root>/<agent name>) or a copies registry entry,
 inside the configured work root or copies folder. A folder in the work root that no registry knows is listed, never deleted.
+A removal renames the folder under the registry lock and deletes it after the lock is released; the periodic sweep deletes a
+renamed folder (`.smk-removing-<pid>-...`) whose process ended before it could.
 
 A folder is kept when: the agent is not finished (running, orphaned, unknown, archived on request) or its worker is still alive;
 its job is on the keep-list (or the keep-list cannot be computed); a linked task is still open; the copy has unmerged changes or an unresolved conflict; the work
@@ -28,6 +30,7 @@ import shutil
 import sys
 import time
 from smk.base import timefmt
+from smk.agents import workdirs
 from smk.upkeep import agent_completion, artifacts
 from smk.workers import records as workers
 
@@ -165,7 +168,8 @@ class Context:
 		self.procs = []
 		if guarded_rows is None:  # _remove_if_finished checks live processes immediately before removal.
 			try:
-				self.procs = [e for e in M.read_procs() if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
+				with M.proc_table_snapshot():
+					self.procs = [e for e in M.read_procs() if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
 			except Exception:
 				pass
 		from_copies = M._submod("copies")
@@ -340,13 +344,21 @@ def _copy_reason(ctx, job, entry, path):
 	return "%d changed path(s) not merged" % len(changes)
 
 
+def _real(ctx, path):
+	"""Return the real path of PATH, resolved once per sweep context."""
+	memo = ctx.__dict__.setdefault("real_paths", {})
+	if path not in memo:
+		memo[path] = os.path.realpath(path)
+	return memo[path]
+
+
 def _shared_reason(ctx, job, path):
 	"""Return a reason to keep the work folder PATH of JOB when another registered job (other name) uses the same folder and is kept."""
-	rp = os.path.realpath(path)
+	rp = _real(ctx, path)
 	for name, es in ctx.agents.items():
 		if M._job_key(name) == M._job_key(job):
 			continue
-		if not any(e.get("work_dir") and os.path.realpath(e["work_dir"]) == rp for e in es):
+		if not any(e.get("work_dir") and _real(ctx, e["work_dir"]) == rp for e in es):
 			continue
 		_, why = _agent_reason(ctx, name)
 		if why:
@@ -401,15 +413,20 @@ def decide(ctx, kind, job, path, entries=None):
 	return True, "finished, not kept, %s" % _mb(size)
 
 
-def _copies_root_of(ctx, path):
-	"""Return the copies folder (default <state>/copies, or the base of config copies.dir) that strictly contains PATH, else None."""
+def _copies_roots(ctx):
+	"""Return the copies folders: default <state>/copies, and the base of config copies.dir when set."""
 	cm = ctx.copies_mod
 	roots = [cm.copies_dir()]
 	d = cm._cfg().get("dir")
 	if d:
 		d = str(d)
 		roots.append(cm._abs(d.split("{job}")[0] if "{job}" in d else d))
-	return next((r for r in roots if os.path.isdir(r) and _inside(path, r)), None)
+	return roots
+
+
+def _copies_root_of(ctx, path):
+	"""Return the copies folder (default <state>/copies, or the base of config copies.dir) that strictly contains PATH, else None."""
+	return next((r for r in _copies_roots(ctx) if os.path.isdir(r) and _inside(path, r)), None)
 
 
 def collect(ctx, job_keys=None):
@@ -449,8 +466,8 @@ def collect(ctx, job_keys=None):
 
 
 def _remove_if_finished(job, path, root=None):
-	"""Recheck agent and process activity under the registry lock before deleting PATH."""
-	with open(M.GUARD, "a+") as guard:
+	"""Recheck agent and process activity under the registry lock before deleting PATH; the delete runs after the lock is released."""
+	with workdirs.deferred_removal(), open(M.GUARD, "a+") as guard:
 		M.lock_ex(guard)
 		rows = M.read_procs()
 		key = M._job_key(job)
@@ -466,7 +483,8 @@ def _remove_if_finished(job, path, root=None):
 			            (e.get("work_dir") or os.path.join(M._work_root() or "", e["agent"])) == path for e in entries)
 		if not owned or not entries or any(_agent_reason(current, e["agent"])[1] for e in entries):
 			return "work dir kept during recheck (agent state): %s" % path
-		procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
+		with M.proc_table_snapshot():
+			procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
 		why = _process_reason(procs, rp)
 		if why:
 			return "work dir kept during recheck (%s): %s" % (why, path)
@@ -636,6 +654,8 @@ def loop_step(now=None):
 			st["last"] = now
 		_write_state(st)	# before the work: a crash or a slow sweep is not repeated every round
 		ctx = Context(now=now)
+		if due:	# folders renamed for deletion by a process that ended before deleting them
+			workdirs.purge_removals([M._work_root(), *_copies_roots(ctx)])
 		keys = None if due else {M._job_key(name) for name in fresh}
 		items, _ = collect(ctx, job_keys=keys)
 		n, size, failed, lines = apply(ctx, items)

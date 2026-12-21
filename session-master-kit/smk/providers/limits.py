@@ -35,6 +35,28 @@ AGENT_CAP_ROOM = 50000	# room a general limit leaves below a known model window,
 BRIEF_CONTEXT_LINE = re.compile(r"(?m)^[ \t]*CONTEXT: ([\d,]+) tokens \(([^\r\n]*)\)\.[ \t]*\r?$")
 
 
+def _provider_default(provider, key, model=None, tiers=None):
+	"""Return context_tuning.provider_default(PROVIDER, KEY, MODEL, TIERS), or None without the module."""
+	tuning = _context_tuning_module()
+	try:
+		return tuning.provider_default(provider, key, model, tiers) if tuning is not None else None
+	except Exception:
+		return None
+
+
+def main_defaults(main_cfg, provider, model=None, tiers=None):
+	"""Return the default {"soft", "hard"} master limits of PROVIDER for MODEL under the config section `main_context` MAIN_CFG.
+
+	The provider's own defaults (Provider.CONTEXT_DEFAULTS for its tiers) apply only when the project sets neither a soft nor a hard
+	limit for it (main_context or main_context.by_provider); otherwise, and for other providers, 200000 / 300000.
+	"""
+	own = resolve_provider_limits(main_cfg, provider=provider)
+	soft, hard = _provider_default(provider, "soft", model, tiers), _provider_default(provider, "hard", model, tiers)
+	if "soft" in own or "hard" in own or not soft or not hard:
+		return {"soft": 200000, "hard": 300000}
+	return {"soft": min(soft, hard), "hard": hard}
+
+
 def agent_context_ceiling(config, model=None):
 	"""Upper bound for estimated and manual per-agent caps, including the model's context window."""
 	cfg = config.get("context_cap")
@@ -69,7 +91,8 @@ def agent_limits(config, provider, model=None, settings=None, agent_cap=None):
 	"""Return (context limit in tokens, strong factor) of a sub-agent of PROVIDER that runs MODEL.
 
 	Limit, highest priority first: CONTEXT_CAP_TOKENS, the assigned AGENT_CAP, `context_cap.by_model` (longest matching model key), the
-	dashboard's provider_rules.<provider>.agent_context, context_cap.by_provider, context_cap.tokens, AGENT_CAP. A limit that is not
+	dashboard's provider_rules.<provider>.agent_context, context_cap.by_provider, context_cap.tokens, the provider default
+	(Provider.CONTEXT_DEFAULTS "agent" for the model's tier), AGENT_CAP. A limit that is not
 	set for the model stays AGENT_CAP_ROOM below the model's context window when that window is known. Bad values are skipped.
 	"""
 	cap = config.get("context_cap")
@@ -93,7 +116,8 @@ def agent_limits(config, provider, model=None, settings=None, agent_cap=None):
 	rules = (settings or {}).get("provider_rules")
 	rule = rules.get(provider) if isinstance(rules, dict) else None
 	base = cap if isinstance(cap, dict) else {}
-	for value in (rule.get("agent_context") if isinstance(rule, dict) else None, lim.get("tokens"), base.get("tokens"), AGENT_CAP):
+	for value in (rule.get("agent_context") if isinstance(rule, dict) else None, lim.get("tokens"), base.get("tokens"),
+	              _provider_default(provider, "agent", model), AGENT_CAP):
 		tokens = safe_int(value, 0)
 		if tokens > 0:
 			break
@@ -109,10 +133,11 @@ def context_limits(provider, config, settings, model=None, state=None):
 	Master limits, highest priority first: the limit applied to MODEL (dashboard button or `master.py context-tune --apply`, stored in
 	<STATE>/context-limits.json with its soft limit; only when MODEL and STATE are given; works with the tuning off), the dashboard's
 	provider_rules.<provider>.master_context / master_soft (provider-wide), the active limit of an older tuning run for MODEL (not
-	applied; only with `context_tuning.enabled`), then main_context(.by_provider) of the config, then 200000 / 300000. The tuning
+	applied; only with `context_tuning.enabled`), then main_context(.by_provider) of the config, then main_defaults() (the provider's
+	defaults for the model's tier, else 200000 / 300000). The tuning
 	itself only recommends. A soft limit is never above its hard limit.
 	"""
-	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults={"soft": 200000, "hard": 300000})
+	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults=main_defaults(config.get("main_context"), provider, model))
 	rules = settings.get("provider_rules")
 	rule = rules.get(provider) if isinstance(rules, dict) else None
 	rule = rule if isinstance(rule, dict) else {}

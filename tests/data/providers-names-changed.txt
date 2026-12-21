@@ -16,8 +16,10 @@ _attach # module class of the registry
 attach_facade # called by kit_loader.load
 _default_host # project registry in smk.project
 _project_config # project registry in smk.project
+main_defaults # provider default soft and hard limits of the main session
 _project_folders # project registry in smk.project
 _project_record # project registry in smk.project
+service_env # environment of a long-lived program without per-session variables
 [signature]
 probe_ollama_models # report_timeout=True distinguishes a local timeout during embedding setup
 project_registry # new parameter home=None

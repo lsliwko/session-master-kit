@@ -15,8 +15,14 @@ from smk.session.home import P
 
 
 def cmd_projects(name, a):
-	"""projects: the local project registry as JSON."""
-	print(json.dumps(home.PROJECTS.rows if home.PROJECTS else {"home": {"folder": home.PROJECT}}, indent=2))
+	"""projects: the local project registry as JSON, with the hard-rules file, docs and tools folders that apply to each project."""
+	if not home.PROJECTS:
+		print(json.dumps({"home": {"folder": home.PROJECT}}, indent=2))
+		return
+	rules = _submod("hard_rules")
+	rows = {k: dict(row, hard_rules_path=rules.rules_path(k), docs_path=home.PROJECTS.place(k, "docs"),
+	                tools_path=home.PROJECTS.place(k, "tools")) for k, row in home.PROJECTS.rows.items()}
+	print(json.dumps(rows, indent=2))
 
 
 def cmd_plugin_api(name, a):

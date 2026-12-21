@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic ledger replay and publication tests."""
+from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -115,6 +117,67 @@ class Revisions(unittest.TestCase):
 		part.write_bytes(good)
 		part.with_suffix(".snapshot").write_bytes(b"broken")
 		self.assertIsNot(read.load(self.path), current)
+
+	def test_readers_share_one_restore(self):
+		"""Verify readers share a restore until the history, the active bytes or the snapshot change; FRESH is private."""
+		self.write("add", {"T1": {"title": "one"}})
+		first = ledger.load(self.path)
+		self.assertIs(ledger.load(self.path), first)
+		self.assertIsNot(ledger.load(self.path, fresh=True), first)
+		self.write("add", {"T2": {"title": "two"}})
+		second = ledger.load(self.path)
+		self.assertIsNot(second, first)
+		self.assertEqual(second.values["T2"]["title"], "two")
+		with patch.object(ledger, "SEGMENT_BYTES", 1):
+			self.write("add", {"T3": {"title": "three"}})
+		sealed = ledger.load(self.path)
+		self.assertIsNot(sealed, second)
+		snap, = self.path.parent.glob("*.history/*.snapshot")
+		snap.write_bytes(b"broken")
+		again = ledger.load(self.path)
+		self.assertIsNot(again, sealed)
+		self.assertEqual(vars(again), vars(sealed))
+
+	def test_publish_reuses_the_writers_restore(self):
+		"""Verify publish skips its restore only for the exact inputs of the caller's restore and never changes that restore."""
+		self.write("add", {"T1": {"title": "one"}})
+		base = ledger.load(self.path, fresh=True)
+		with patch.object(ledger, "_restore", side_effect=AssertionError("restored again")):
+			row = ledger.publish(self.path, base=base, op="edit", put={"T1": {"title": "edited"}}, **self.meta)
+		self.assertEqual((row["n"], base.n, base.values["T1"]["title"]), (2, 1, "one"))
+		self.assertEqual(ledger.load(self.path).values["T1"]["title"], "edited")
+		stale = ledger.entry(base, op="edit", put={"T1": {"title": "stale"}}, **self.meta)
+		with self.assertRaisesRegex(KitError, "Expected v2 sequence 3"):
+			ledger.publish(self.path, stale, base=base)
+		self.assertEqual(ledger.load(self.path).values["T1"]["title"], "edited")
+		with patch.object(ledger, "SEGMENT_BYTES", 1):
+			ledger.publish(self.path, base=ledger.load(self.path, fresh=True), op="add", put={"T2": {"title": "two"}}, **self.meta)
+		self.assertEqual(len(list(self.path.parent.glob("*.history/*.snapshot"))), 1)
+		self.assertEqual(ledger.load(self.path).values["T2"]["title"], "two")
+
+	def test_old_turns_come_from_the_sidecar(self):
+		"""Verify a seal stores old turns beside its snapshot and a restore reads sealed history when that file is unusable."""
+		for i in range(1, 5):
+			self.write("turn", {"Q1": {"last": i}, f"Q1/{i}": {"text": f"turn {i}"}})
+		with patch.object(ledger, "SEGMENT_BYTES", 1):
+			self.write("read", {"Q1/read": True})
+		side, = self.path.parent.glob("*.history/*.past")
+		with patch.object(ledger, "_verified", side_effect=AssertionError("read sealed history")):
+			state = ledger.load(self.path, fresh=True)
+			self.assertEqual([state.values[f"Q1/{i}"]["text"] for i in (1, 2)], ["turn 1", "turn 2"])
+		good = side.read_bytes()
+		doc = json.loads(good.split(b"\n", 1)[1])
+		doc["snapshot"] = "0" * 64
+		payload = ledger.encode(doc)
+		other = sha256(payload).hexdigest().encode("ascii") + b"\n" + payload
+		for bad in (b"broken", good.replace(b"turn 1", b"turn X"), other):
+			side.write_bytes(bad)
+			with patch.object(ledger, "_verified", wraps=ledger._verified) as verified:
+				state = ledger.load(self.path, fresh=True)
+				self.assertEqual(state.values["Q1/1"]["text"], "turn 1")
+			self.assertTrue(verified.called)
+		side.unlink()
+		self.assertEqual(ledger.load(self.path, fresh=True).values["Q1/2"]["text"], "turn 2")
 
 	def test_crash_during_seal(self):
 		"""Verify an interrupted history seal preserves the prior state and allows retry."""

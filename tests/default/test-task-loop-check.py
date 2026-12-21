@@ -266,8 +266,8 @@ class LoopPush(unittest.TestCase):
 		_, _ = 0, ""
 		rc, _ = self.run_in(lambda: None)
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("start T6, T1 now IN PARALLEL" in l for l in lines))
-		self.assertTrue(any("task T3 stalled >20 min: check with sub-agent" in l for l in lines))
+		self.assertTrue(any(l.startswith("Start T6, T1 (") for l in lines))
+		self.assertTrue(any("T3 stalled >20 min: check its agent" in l for l in lines))
 		first = self.run_in(self.stop, {})[0]
 		self.assertTrue(first)
 		self.assertIsNone(self.run_in(self.stop, {})[0], "same stop nudge is not repeated within 30 s")
@@ -280,7 +280,7 @@ class LoopPush(unittest.TestCase):
 		self.snapshot["probe"]["remaining_pct"] = 3
 		self.cache.write_text(json.dumps(self.snapshot))
 		self.assertEqual(self.run_in(self.prompt, "hi", {})[0], [
-			"task loop: waiting T6, T1 — quota low or unconfirmed",
+			"Waiting: T6, T1 — quota low or unconfirmed",
 			"task loop warning: T5 blocked without a reason. Record one with t-est 5 --note REASON"])
 		self.assertIsNone(self.run_in(self.stop, {})[0])
 		self.snapshot["probe"]["remaining_pct"] = 80
@@ -438,11 +438,11 @@ class Hardening(unittest.TestCase):
 		                            dict(job, agent="gone", orphaned=True), dict(job, agent="idle", idle=True),
 		                            dict(job, agent="brief", provider="gpt", what="registered by master.py brief")]))
 		self.run_clock(["run"], until=1060, quota=False)
-		self.assertEqual(sum("unassigned" in p["text"] for p in self.inbox()), 1)
+		self.assertEqual(sum("has no task:" in p["text"] for p in self.inbox()), 1)
 		self.run_clock(["run"], start=100000, until=100030)
 		path.write_text(json.dumps([dict(job, run_id="second", worker_pid=23, worker_lstart="start")]))
 		self.run_clock(["run"], start=100030, until=100060)
-		posts = [p["text"] for p in self.inbox() if "unassigned" in p["text"]]
+		posts = [p["text"] for p in self.inbox() if "has no task:" in p["text"]]
 		self.assertEqual(len(posts), 2)
 		self.assertIn("master.py agent-add --from lead slow", posts[0])
 		self.assertIn("--status slow.md --task N", posts[0])
@@ -469,7 +469,7 @@ class Hardening(unittest.TestCase):
 				start = 1000 + 3600 * i
 				self.run_clock(["run"], start=start, interval=30, until=start + 60)
 				self.assertEqual(probe.call_count, i + 1)
-				hourly = [p["text"].split()[0] for p in self.inbox() if "no agent." in p["text"]]
+				hourly = [p["text"].split()[0] for p in self.inbox() if "has no owner:" in p["text"]]
 				self.assertEqual(hourly.count("T3"), i, jobs)
 				self.assertEqual(hourly.count("T5"), i + 1)
 				stamp = json.loads((self.root / "reconcile.json").read_text())
@@ -477,7 +477,7 @@ class Hardening(unittest.TestCase):
 				self.assertEqual(dict(task=3, reason="no-verified-worker") in stamp["drift"], i != 0, jobs)
 			start += 60
 			self.run_clock(["run"], start=start, until=start + 30)
-			self.assertEqual(sum("no agent." in p["text"] for p in self.inbox()), len(hourly))
+			self.assertEqual(sum("has no owner:" in p["text"] for p in self.inbox()), len(hourly))
 			stamp = json.loads((self.root / "reconcile.json").read_text())
 			self.assertEqual(stamp["verified_at"], start)
 			probe.side_effect = lambda *a, **kw: (self.root / "task-loop.lease").unlink()
@@ -599,23 +599,26 @@ class Hardening(unittest.TestCase):
 			self.assertEqual(self.master.caffeine.call_count, 2)
 
 	def test_loop1_corrupt_database_keeps_hooks_alive(self):
-		"""LOOP-1: a corrupt progress ledger gives a warning; the other lines and the inbox line still reach the master."""
+		"""LOOP-1: a corrupt progress ledger gives a warning; the other lines reach the master at the prompt and the inbox line at
+		the stop (the main context hook shows it at the prompt)."""
 		self.book.path.write_bytes(b"invalid ledger" * 100)
 		self.posts.append({"from": "dashboard", "text": "x"})
 		lines = self.run_in(self.prompt, "hi", {})[0]
 		self.assertTrue(any(l.startswith(tp.WARNING_PREFIX + "progress ledger unreadable") for l in lines), lines)
-		self.assertTrue(any(l.startswith("inbox: 1 unread") for l in lines), lines)
+		self.assertFalse(any(l.startswith("inbox: ") for l in lines), "no second inbox line next to the main hook's")
 		self.assertTrue(any(l.startswith(tp.WARNING_PREFIX + "task ledger unreadable") for l in lines), lines)
-		self.assertFalse(any("start T" in l for l in lines), lines)
+		self.assertFalse(any("Start T" in l for l in lines), lines)
 		self.assertEqual(self.book.path.read_bytes(), b"invalid ledger" * 100)
-		self.assertTrue(self.run_in(self.stop, {})[0], "the stop still blocks")
+		stop = self.run_in(self.stop, {})[0]
+		self.assertTrue(stop, "the stop still blocks")
+		self.assertTrue(any(l.startswith("inbox: 1 unread") for l in stop), stop)
 
 	def test_loop2_non_utf8_ledger(self):
 		"""LOOP-2: a Windows-1252 byte in docs/open-tasks.md does not silence the hooks."""
 		path = self.root / "docs/open-tasks.md"
 		path.write_bytes(b"## Open\n### T6 | caf\xe9 \x96 task\n- Status: blocked\n")
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("start T6, T1 now IN PARALLEL" in l for l in lines), lines)
+		self.assertTrue(any(l.startswith("Start T6, T1 (") for l in lines), lines)
 
 	def test_loop3_invalid_pause_fails_open_and_is_repaired(self):
 		"""LOOP-3: an empty or corrupt pause file warns instead of silencing; start and claim remove it."""
@@ -625,7 +628,7 @@ class Hardening(unittest.TestCase):
 			(self.root / "task-loop-notified.json").unlink(missing_ok=True)	# warnings repeat only every 30 min
 			lines = self.run_in(self.prompt, "hi", {})[0]
 			self.assertTrue(any("unreadable pause file" in l for l in lines), content)
-			self.assertTrue(any("start T6" in l for l in lines), content)
+			self.assertTrue(any("Start T6" in l for l in lines), content)
 			self.assertIn("invalid pause file", self.run_in(self.cmds["task-loop"], ["status"])[1])
 		popen = Mock()
 		rc, out = self.run_in(self.cmds["task-loop"], ["start"], popen=popen)
@@ -657,11 +660,11 @@ class Hardening(unittest.TestCase):
 		(self.root / "procs.json").write_text(json.dumps([{"kind": "agent", "agent": "job-o", "pid": 777, "lstart": "x",
 		                                                    "tasks": [6]}]))
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("1 pending, 0 agents running, no limit: start T1 " in l for l in lines), lines)
+		self.assertIn("Start T1 (1 pending, 0 agents).", lines)
 		self.master.owner_state.side_effect = lambda e: "dead" if e["pid"] == 777 else "alive"
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any("2 pending, 0 agents running, no limit: start T6, T1 " in l for l in lines), lines)
-		self.assertTrue(any(l.startswith("agent job-o orphaned") and "T6 still open" in l for l in lines), lines)
+		self.assertIn("Start T6, T1 (2 pending, 0 agents).", lines)
+		self.assertTrue(any(l.startswith("agent job-o orphaned") and "T6 open" in l for l in lines), lines)
 		self.assertFalse(any(l.startswith("agent job-o") for l in self.run_in(self.prompt, "hi", {})[0]), "nudged once")
 
 	def test_loop8_corrupt_notified_file(self):
@@ -686,7 +689,7 @@ class Hardening(unittest.TestCase):
 		     patch.object(tp, "_loop_quota", return_value=True):
 			for _ in range(2):
 				_, text = self.run_in(self.cmds["task-loop"], ["status"])
-				self.assertEqual(text.count("waiting T1"), 1)
+				self.assertEqual(text.count("Waiting: T1"), 1)
 				self.assertIn("shared.py held by editor", text)
 				self.assertIn("PID 45 since 09:20", text)
 				self.assertIn("No reason recorded", text)
@@ -699,7 +702,7 @@ class Hardening(unittest.TestCase):
 					info = snapshot_live._task_loop_status(self.owner, "alive", ([], None), start_waits=blockers)
 				recurring.describe.assert_called_once_with(inbox=([], None))
 				self.assertEqual(info["recurring_error"], "Recurring status unavailable")
-				self.assertIn("task loop: waiting T1 — file conflict on shared.py held by editor", info["hints"])
+				self.assertIn("Waiting: T1 — file conflict on shared.py held by editor", info["hints"])
 				self.assertIn(blockers[1]["retry_when"], text)
 				self.assertNotIn("retry_at", blockers[1])
 			error = TimeoutError("guard")
@@ -710,7 +713,7 @@ class Hardening(unittest.TestCase):
 			self.assertNotIn("editor", text)
 			self.master.read_file_locks.side_effect = None
 			self.master.read_file_locks.return_value.clear()
-			self.assertNotIn("waiting T1", self.run_in(self.cmds["task-loop"], ["status"])[1])
+			self.assertNotIn("Waiting: T1", self.run_in(self.cmds["task-loop"], ["status"])[1])
 			snapshot_live._task_loop_status(self.owner, "alive", start_waits=blockers)
 			self.assertEqual(blockers, {})
 		self.assertEqual(before, self.book.path.read_bytes())
@@ -865,7 +868,7 @@ class Hardening(unittest.TestCase):
 		self.assertEqual(json.loads(self.run_in(self.cmds["task-loop-check"], [])[1])["pending"], [6, 1])
 		disabled["ready"] = {"enabled": True}
 		settings.write_text(json.dumps({"task_loop_nudges": disabled}))
-		self.assertIn("start T6, T1", self.run_in(self.stop, {})[0][0])
+		self.assertIn("Start T6, T1", self.run_in(self.stop, {})[0][0])
 
 	def test_nudge_intervals_and_receipts(self):
 		"""Independent repeat periods, edited review text and custom reminders survive restarts."""
@@ -876,8 +879,8 @@ class Hardening(unittest.TestCase):
 		self.run_clock(["run"], until=1090, interval=30)
 		self.run_clock(["run"], start=1090, until=1210, interval=30)
 		texts = [p["text"] for p in self.inbox()]
-		self.assertEqual(sum("start T6, T1" in text for text in texts), 2)
-		self.assertEqual(sum("task T7 is done" in text for text in texts), 2)
+		self.assertEqual(sum("Start T6, T1" in text for text in texts), 2)
+		self.assertEqual(sum("T7 done or failed" in text for text in texts), 2)
 		self.assertEqual(texts.count("Review open work"), 2)
 		self.assertEqual(texts.count("Check notes"), 4)
 		self.assertEqual(len(texts), 10, texts)
@@ -907,7 +910,7 @@ class Hardening(unittest.TestCase):
 				self.book.update(7, state=state, reopened=state == "idle")
 			return run
 		self.run_clock(["run"], until=1300, interval=5, events={1050: set_t7("idle"), 1100: set_t7("done")})
-		unclosed = [p for p in self.inbox() if p["text"].startswith("task loop: task T7 is done or failed")]
+		unclosed = [p for p in self.inbox() if p["text"].startswith("T7 done or failed")]
 		self.assertEqual(len(unclosed), 2, "posted at 1000, gone at 1050, back at 1100, reposted 120 s after the first post")
 	def test_loop11_lease_lost_ends_the_loop(self):
 		"""LOOP-11: the loop exits when its lease was taken over (its heartbeat thread stops silently then)."""

@@ -38,11 +38,6 @@ choices when the view loads or changes. Provider quotas and self-improvement
 notes are shared. Context filters sub-agents and inbox posts while keeping the
 master gauge visible. Without a registry, Tasks and Questions use local labels.
 
-Index queries take `project=KEY` or `project=all`. A combined query returns
-labelled text and a `projects` array with each project's response. The limit
-applies per project. Index status takes one optional key, and updates take one
-optional `project` in the JSON body. MCP searches accept the same query selector.
-
 ## Conventions
 
 | Topic | Rule |
@@ -55,10 +50,10 @@ optional `project` in the JSON body. MCP searches accept the same query selector
 | Write body | JSON object, at most 16384 bytes, `Content-Type: application/json`; an empty body counts as `{}` |
 | Connections | 16 concurrent requests, 10 s idle timeout and 20 s read budget. Excess connections close before dispatch. |
 | JSON responses | Up to 16 MiB after encoding. Ask for fewer panels or items if the response is too large. |
-| Query | At most 16384 characters and 100 fields. Four concurrent index workers, each with an 8 MiB response limit. |
+| Query | At most 16384 characters and 100 fields. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
-| Protected actions | `POST /server/*`, `/kit/upgrade`, `/sqlite/ask-master`, `/sqlite/embeddings/rebuild`, `/sqlite/consolidations/run`, index updates, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
+| Protected actions | `POST /server/*`, `/kit/upgrade`, `/context/ask-master`, `/sqlite/ask-master`, `/sqlite/embeddings/rebuild`, `/sqlite/consolidations/run`, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
 Error codes and statuses:
@@ -70,14 +65,14 @@ Error codes and statuses:
 | 404 | `not_found` | unknown resource, task, question, provider, panel, agent or database |
 | 405 | `method_not_allowed` | known path, other method; `Allow` header lists the methods |
 | 408 | `timeout` | request body read timed out |
-| 409 | `busy` | another index update is in progress |
-| 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), server restarting, or an index that belongs to another project or requires a full update |
+| 409 | `busy` | another consolidation check is running |
+| 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), or server restarting |
 | 413 | `too_large` | body over 16384 bytes |
 | 415 | `unsupported_media_type` | non-empty body without `Content-Type: application/json` |
 | 422 | `unprocessable` | the action was refused by its validation (empty title, blank answer, ...) |
 | 500 | `internal_error` | unexpected failure. Match the reference with the local dashboard log. |
 | 503 | `busy` | a question write could not acquire a lock before saving. Keep the draft and try again later. |
-| 503 | `unavailable` | a question save could not be confirmed, a helper command could not run (restart startup check, comment command, index search), index workers are busy, or a JSON response is over 16 MiB |
+| 503 | `unavailable` | a question save could not be confirmed, a helper command could not run (restart startup check, comment command) or a JSON response is over 16 MiB |
 
 Question saves wait up to 2 seconds for each lock. If the 20-second writer deadline expires without confirmation, keep the draft and check the latest questions before sending again. Never retry automatically. Once the ledger confirms the save, the response keeps its normal success status even if the inbox or view update fails. In that case the response message includes the saved question number and a warning.
 
@@ -116,7 +111,7 @@ Question summaries and details retain `tasks`, the task numbers recorded on the 
 
 When the current closure was recorded by `q-done`, the question carries `"closure": "master"`. Earlier records may omit this field. Absence alone does not establish a user decision.
 
-Question detail and panel rows include `master_replied`. A master reply can leave `turn` set to `author` when it includes a new decision. The dashboard shows the reply as Answered and keeps the author's choices available.
+Question detail and panel rows include `master_replied`. It is true while the latest message is the master's: a reply, a reopen with new text or the opening `q-add` message of a master-opened question. A master message can leave `turn` set to `author` when it includes a decision. The dashboard shows the reply as Answered and keeps the author's choices available. When `master_replied` is true, panel rows include `reply_at`, the timestamp of the latest master reply. Outside search, Answered rows appear first, newest reply first, regardless of read status.
 
 Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
@@ -178,7 +173,9 @@ The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`
 
 The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
 
-**Force rebuild embeddings** queues one pass over eligible Markdown and all Questions, including archives. The worker uses the configured local model for both sources even if a search switch is off. It skips cached vectors and replaces each batch after successful inference. Search settings stay unchanged. The panel exposes `embedding_rebuild.running` and a completion or failure message in `embedding_rebuild.message`.
+**Force rebuild embeddings** queues one pass over all Questions, including archives, then eligible Markdown files. The worker uses the configured local model for both sources even if a search switch is off. It regenerates cached vectors and replaces each batch after successful inference. Search settings stay unchanged. The panel exposes `embedding_rebuild.running` and a completion or failure message in `embedding_rebuild.message`.
+
+During the Questions phase of a manual rebuild, the `sqlite` panel returns `question_scan` with the number of completed Questions in `processed` and the full count in `total`. The total is `null` while gathering Questions. Outside this phase, `question_scan` is `null`. The Docs phase uses `docs_scan`. Both progress bars update on normal panel refreshes.
 
 The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`), `model` and `note`. It reflects the last eligible search and current provider availability. The note explains how to enable local embeddings when keyword search is in use.
 
@@ -198,7 +195,7 @@ During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `tota
 
 When a result helps, use the command printed after the search. In `python3 -I session-master-kit/doc-search.py useful TOKEN N`, replace `N` with the section number counting from 1 in the displayed order. Submit at most one report per search. The command uses the original ranks and makes no model request. Skip it if nothing helped or you are unsure.
 
-The SQLite panel's `docs_usefulness` field counts successful hybrid searches offering feedback (`eligible`), accepted `reports` and `coverage_pct` (reports divided by eligible searches). The field is `null` until an eligible search runs. CLI, MCP and dashboard Docs queries qualify when the requested limit is at least three and both rankings are available. Keyword-only searches, fallback results and benchmark queries are excluded.
+The SQLite panel's `docs_usefulness` field counts successful hybrid searches offering feedback (`eligible`), accepted `reports` and `coverage_pct` (reports divided by eligible searches). The field is `null` until an eligible search runs. CLI and MCP Docs queries qualify when the requested limit is at least three and both rankings are available. Keyword-only searches, fallback results and benchmark queries are excluded.
 
 For each report, the first occurrence of the selected file among each ranking's first three sections determines the outcome. Hybrid alone earns a `wins` count, BM25 alone a `losses` count and both or neither a `ties` count. Unanswered searches remain unmeasured. Agents can only rate displayed documents. With three results, a hybrid miss cannot be reported. Request more results (for example `-k 6`) to include lower-ranked sections. These voluntary reports describe the reported sample and do not estimate overall accuracy.
 
@@ -206,7 +203,7 @@ The state file `docs-usefulness.json` stores cumulative counts by project, a sig
 
 ### Docs benchmark
 
-To compare retrieval methods, build the [docs index](#code-and-docs-indexes) and put labeled queries in the home project's `tools/rag/eval/doc-search-cases.json`.
+To compare retrieval methods, build the docs index (`python3 -I session-master-kit/doc-search.py index`) and put labeled queries in the home project's `tools/rag/eval/doc-search-cases.json`.
 
 ```json
 [
@@ -222,6 +219,10 @@ The live `ledger` panel returns `{files}` with one row per ledger. The serving l
 Each row includes an opaque `id` and a display `name`. Open `GET /ledgers/{id}/file` to read the active JSONL file as plain text.
 The dashboard streams the file up to its size at open. The route accepts no query parameters. Only the configured ledger is
 available, subject to the dashboard's path restrictions. Missing files and unknown IDs return `404`.
+
+Send `POST /ledgers/{id}/snapshot` with the current `server_id` from `GET /meta` to compact the serving ledger.
+The operation preserves the full history and adds no revision. A successful request returns `200` with
+`{"created":true}` in `data`, or `{"created":false}` if the active file was empty and nothing changed.
 
 All metrics below belong to the individual file. `active_bytes` measures the current JSONL file.
 `lines` counts revisions across all segments. `snapshot_mtime` is the UTC modification time of the latest verified snapshot file.
@@ -275,12 +276,17 @@ The Context panel returns `{master, context}`. Native rows omit gauges and compa
 Each other row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `soft`, `cap`), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
 when the task is no longer open).
+
+`context.session_optimization` is `null` or `{warning, fence_token}`. The Context window warns when the verified Codex master has different or unknown settings for 8 native workers (`agents.max_concurrent_threads_per_session = 8`) or `approval_policy = "never"`. For a Claude Code master, one `warning` names each item that applies: per-model compaction windows that differ from the active limits, the `"Concise"` output style when no settings level chooses another style (Claude Code uses it after `/clear` or a restart), and the built-in MCP servers `claude-in-chrome` and `claude-artifacts` while they are not switched off for the project (new sessions). All are applied with `context-tune --apply-claude`; `--only ITEM[,ITEM]` applies them separately.
+**Ask Master to apply optimized settings** sends only an inbox request for a console explanation. It grants no approval. Claims, panel reads and requests never apply these settings, run setup commands or edit configuration files.
+
 `context` and each row with a gauge carry `compaction_count` for that session (`0` for a readable transcript with no compactions,
 `null` when the count is unavailable) and `last_compaction` (`null` or `{timestamp, pre_tokens, post_tokens}` with `null` for unknown fields).
 The timestamp is ISO 8601 and the sizes are token counts. Claude and Codex transcripts supply the count when readable. Kit `post`
 compaction hook records supply a fallback for the matching session. A row with a history also has `compaction_key` (`master` or
 `agent:<name>`), the value for `GET /compactions`; it is `null` without one.
 `context.fast_copies` is `{state, reason}`: `state` is `on` (agent copies of the project are copy-on-write clones), `off` (full copies; `reason` says why, for example the copies folder is on another volume, the file system cannot clone, or the platform is Windows) or `unknown` (the check could not run, or has not finished after a start); `reason` is an empty string for `on`. It comes from a real clone of one temporary file from the state folder into the copies folder, cached per pair of volumes for four hours and run in the background. `dashboard.py --json` carries the same object under `context`.
+`context.mcp_load` is `null` when the master's provider cannot measure its MCP share (only Claude Code transcripts show it), else `{tokens, servers, estimate, limit, warning, advice}`. `tokens` is the estimated MCP part of every request (deferred MCP tool names, server instructions and MCP tool schemas sent in full, at four characters per token; schemas fetched later through tool search are not counted), `servers` lists `{name, tokens, tools}` largest first, `estimate` is always `true` and `limit` is `main_context.mcp_warn_tokens` (default 3000). `warning` and `advice` are strings only when `tokens` is above a non-zero `limit`, else `null`; the Context window then shows them as one notice.
 
 Agent usage rows include `efforts` when at least one reasoning effort was recorded in the displayed window.
 
@@ -335,10 +341,12 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /tasks/{id}/reopen` | none | `200`; closed tasks only |
 | `POST /workers/{id}/pause\|continue` | none | `202` with `worker_id` and message when the controller request is recorded. The Processes panel reports the observed worker state. A terminal or stopping worker, or continuation during a device hold, returns `409`. |
 | `POST /agents/{name}/messages` | `run_id`, `mode` from the displayed run and plain `text` | `201` with `message_id` and refreshed history. A changed mode or inactive or replaced run returns `409`. |
-| `POST /questions` | `text`, optional `project`, `topic` and `bookmarked` (boolean) | `201` with `question_id`. Omitting `project` uses the configured default or `(master decides)`. `bookmarked: true` saves the bookmark in the same write as the question. |
+| `POST /questions` | `text`, optional `project`, `topic`, `bookmarked` and `continuous` (booleans) | `201` with `question_id`. Omitting `project` uses the configured default or `(master decides)`. `bookmarked: true` saves the bookmark in the same write as the question; `continuous: true` saves the Continuous flag in the same write. |
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
 | `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
 | `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
+| `PATCH /questions/{id}/title` | `title`, integer `revision` from the detail or panel row, `server_id` | `200` with `question_id`. Renames an open, answered or closed question when the detail has `can_edit_title: true` (not for archived questions). The title is trimmed, single-line, 1–120 printable characters; otherwise `400`. Requires the dashboard origin; a stale `server_id` or `revision` returns `409`. The number, messages, turn, read receipt and inbox are unaffected, the revision advances and the ledger keeps the earlier title in its history. |
+| `PATCH /questions/{id}/continuous` | boolean `continuous`, integer `revision` from the detail, `server_id`; other keys or types give `400` | `200` with `question_id` and `continuous`. Advances `revision`. A wrong Origin returns `403`; a wrong `server_id`, a stale revision or `can_set_continuous: false` returns `409`. Only the dashboard writes this flag. |
 | `PATCH /questions/{id}/read` | boolean `read`, integer `revision` from the detail or panel row | `200` with `question_id` and `read`. Saves or clears the author's receipt for the current master message. A stale revision or unavailable receipt returns `409`. The question's turn, conversation revision and inbox are unaffected. |
 | `POST /questions/{id}/export` | `revision`, optional `auto` (`on` or `off`) | `200` with `path` (relative to the project root), `decisions` (count) and `message`. Omit `auto` for a new one-off file. Including it sets automatic export and returns `decision_export`. |
 | `POST /questions/{id}/review` | `action` (`approve` or `redo`), `revision`, `option` (required for individual approval, omitted for `all_pictures`), `note` (required for redo) | `200` with `question_id`. Records the decision and closes the approval question. |
@@ -354,14 +362,17 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `DELETE /providers/{id}/quota` | none | `200` |
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
 | `POST /kit/upgrade` | `server_id` | `200` |
+| `POST /context/ask-master` | `server_id`, `fence_token` from `context.session_optimization` | `201` with `inbox_post` and `message`, or `409` if the claim cannot be verified or advice no longer applies |
 | `POST /sqlite/ask-master` | `server_id` | `201` with `inbox_post` and `message`, or `409` if setup is no longer needed |
 | `POST /sqlite/embeddings/rebuild` | `server_id` | `202` with a queue confirmation in `message`, `409` if the worker is unavailable or already rebuilding, or `503` if Ollama or its embedding model is disabled. |
-| `POST /sqlite/consolidations/run` | `server_id` | Check cached local embeddings once. Send up to five unseen groups to the master inbox. Respect excluded pairs and leave daily settings, schedule and documents unchanged. Returns `200` with `status` (`ok` or `partial`), `sent` (zero for no new matches) and `message`. Returns `409` during an index update or another manual check and `503` if the scan or delivery is unavailable. |
+| `POST /sqlite/consolidations/run` | `server_id` | Check cached local embeddings once. Send up to five unseen groups to the master inbox. Respect excluded pairs and leave daily settings, schedule and documents unchanged. Returns `200` with `status` (`ok` or `partial`), `sent` (zero for no new matches) and `message`. Returns `409` during another manual check and `503` if the scan or delivery is unavailable. |
 | `POST /server/restart\|shutdown` | `server_id` | `202`; restart first loads the project and API in a separate process without collecting panel data |
 
 Use the full URL-encoded agent `name` and `run_id` from the context panel. Agent message detail returns `run_id`, `running`, `master_online`, `mode` (`live` or `followup`), `tool` (empty for follow-ups), `automatic` and `messages` in send order. Each message has `id`, `time`, `text`, `mode`, `automatic`, `state` and `reason`. A send queues 1–4000 characters of nonblank text, including when the master is offline. An optional `warning` indicates an inbox write failure after the ledger was saved. The master can inspect the queue with `master.py agent-message list`. When `automatic` is true, the foreground launcher resumes after successful exit and records `forwarded` or `failed`. The master records receipts for manual forwarding.
 
 When the detail response has `can_set_project: true`, either side can change a question’s project in any turn, including after closure. The label must be a single line of 1–120 characters. Send `(master decides)` to leave the choice to the master. Project changes advance `revision` without adding a message or changing the turn. Read the new revision before sending an answer or follow-up. A stale revision returns HTTP 409.
+
+A question with `continuous: true` stays open. Every write that would close it is refused under the ledger lock with `Q<n> is continuous: only the user can untick it in the dashboard`: `q-done`, `POST /questions/{id}/close`, supersession with `q-add --supersedes` and closing master answers without a tracked answer. Tracked answers, replies, `q-handled`, `q-reopen` and archiving still work; the question reads `turn: "answered"` where it would otherwise read `closed`, and `archive-state` keeps it in the ledger. The detail and both list arrays carry `continuous`; the detail also carries `can_set_continuous` (false for archived questions and outside ledger mode). Clearing the flag restores the normal turn, so a thread that was closed before it was ticked reads `closed` again.
 
 With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
 
@@ -393,51 +404,6 @@ Unknown providers or modes return `422` without saving changes.
 append `, auto` to clear the effort. An unknown effort returns `422` with the allowed levels and leaves the saved settings intact.
 Submitting the project model and effort removes that tier override. The providers panel includes `default_model_tiers` and
 `default_model_tier_efforts` under `settings` so clients can restore those values.
-
-## Code and docs indexes
-
-Use the port printed by the local dashboard. Build each index once with `python3 -I session-master-kit/code-search.py index`
-or `python3 -I session-master-kit/doc-search.py index`. The two indexes can be used independently.
-
-| REST endpoint | MCP tool | Parameters and result |
-|---|---|---|
-| `GET /index/code` | `search_code` | REST `q` and MCP `query` take the search text, symbol, class or outline file. `op` defaults to `q` and also accepts `def`, `outline`, `callers`, `callees`, `uses`, `hier`, `show`, `refs`, `writers` and `local`. For Java `writers`, `no_init=true` excludes initializers. Use a boolean in MCP. |
-| `GET /index/docs` | `search_docs` | REST `q` and MCP `query` take the search text. `op` defaults to `q`. For `section`, supply `file` and use the query for the heading. For `toc` or `usage`, use the query for the project-relative file. Use `tool`, `decision` or `local` for catalog searches. Only `decision` accepts `since=YYYY-MM-DD` (inclusive). |
-| `GET /index/{code\|docs}/status` | | `{index, files, age_seconds, stale}`. Age is measured from the last full scan. The CLI considers it stale after 15 seconds. |
-| `POST /index/{code\|docs}/update` | | Body contains `server_id` and optionally `paths` (1–100 files). Returns `{index, changed, reused, removed}` after the incremental scan. |
-
-Docs queries (`op=q`) combine BM25 and local semantic ranks when `semantic_docs` is on and embeddings are available. Omitting `hybrid` or supplying `true` follows this setting. To use BM25 alone for one request, pass `hybrid=false` in REST, `"hybrid": false` in MCP, or `--no-hybrid` or `--no-helper` on the CLI. The CLI options `--hybrid`, `--no-hybrid`, `--helper` and `--no-helper` are mutually exclusive.
-
-For `op=local`, supply `adapter` with a name configured in that project's [query allowlist](INSTRUCTIONS.md#project-catalog).
-Index updates count each catalog source role separately. Status counts primary index files.
-REST queries and MCP calls with search options read a committed snapshot like the CLI with `--no-index`, even during an update.
-MCP calls with only `query` use the CLI's automatic refresh behavior and trim surrounding whitespace from the output.
-The REST JSON envelope contains `data.index`, `data.op`, the CLI result count in `data.count` and CLI output in `data.text`. Counts include matches omitted
-by CLI display limits for operations such as `callers`. Use `format=text` for plain UTF-8 stdout. Errors always use JSON.
-Both transports accept an optional `limit` from 1 through 100. Pass a number to MCP. The limit sets the number of outline
-lines or the CLI `-k` or `-n` per result group. Outlines default to 100 lines. For `refs`, the default limit is 100 entries per category.
-`show` accepts `pick` to select a numbered match and `lines` from 1 through 2000 to cap source output
-(default 120). `limit` also caps source lines for `show` when `lines` is absent. A section
-lookup returns one section. Each query value and path is limited to 512 characters.
-Supply project-relative file paths with forward slashes. Parent traversal and links outside the project are rejected.
-
-Omit `paths` to check all configured files for changes. A selected update keeps the full-scan timestamp and requires
-an unchanged code parser and configuration. A concurrent update returns `409 busy`. A missing index returns `404 not_found`,
-a foreign project index returns `409 conflict`, and missing tools or a timeout return `503 unavailable` (35 seconds for
-reads, 240 seconds for updates). Updates run in a separate process without holding the dashboard write lock.
-
-```sh
-origin=http://127.0.0.1:8765
-api="$origin/api/v2"
-curl -sS "$api/index/code?op=show&q=Widget&pick=1&lines=60"
-curl -sS "$api/index/code?op=refs&q=Widget&limit=20"
-curl -sS "$api/index/docs?op=section&file=README.md&q=Setup&format=text"
-curl -sS "$api/index/code/status"
-curl -sS "$api/index/docs/status"
-sid=$(curl -sS "$api/meta" | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["server_id"])')
-curl -sS -H "Origin: $origin" -H 'Content-Type: application/json' -d "{\"server_id\":\"$sid\"}" "$api/index/code/update"
-curl -sS -H "Origin: $origin" -H 'Content-Type: application/json' -d "{\"server_id\":\"$sid\",\"paths\":[\"README.md\"]}" "$api/index/docs/update"
-```
 
 ## Page (`/v2/dashboard`)
 

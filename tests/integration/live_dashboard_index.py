@@ -9,18 +9,15 @@ import cases
 base = cases.fixture("test-kit-dashboard-index")
 SCRIPTS = base.SCRIPTS
 contextlib = base.contextlib
-http = base.http
 json = base.json
 shutil = base.shutil
 subprocess = base.subprocess
-time = base.time
-urlencode = base.urlencode
 
 
-class IndexAPI(base.IndexAPI):
-	"""Compare index responses across the CLI, HTTP and MCP and check path handling."""
+class IndexWorker(base.IndexWorker):
+	"""Compare index responses across the CLI, the shared worker and MCP and check path handling."""
 	def search_fixture(self):
-		"""Build the same project-local catalog for all three transports."""
+		"""Build the same project-local catalog for every way of searching."""
 		(self.project / ".claude").mkdir(exist_ok=True)
 		adapters = {"label": ["labels.jsonl"]}
 		conf = {"doc_search": {"catalog": True, "queries": adapters}, "code_search": {"queries": adapters}}
@@ -45,13 +42,13 @@ class IndexAPI(base.IndexAPI):
 		                       ("docs", "usage", "tools/a.py"), ("docs", "decision", "bundles"),
 		                       ("code", "local", "greeting"), ("docs", "local", "greeting")):
 			with self.subTest(op=op, kind=kind):
-				params = {"op": op, "q": term}
+				params = {"q": term, "limit": None}
 				args = [op, "--no-index"]
 				if op == "local":
 					params["adapter"] = "label"
 					args.append("label")
 				if op == "writers":
-					params["no_init"] = "true"
+					params["no_init"] = True
 					args.append("--no-init")
 				if op == "decision":
 					params["since"] = "2025-01-01"
@@ -60,39 +57,38 @@ class IndexAPI(base.IndexAPI):
 					params["file"] = "docs/a.md"
 					args.append("docs/a.md")
 				if op == "q":
-					params["limit"] = "1"
+					params["limit"] = 1
 					args.extend(["-k", "1"])
-				route = kind + "?" + urlencode(params)
 				expected = self.cli(kind, *args, term)
-				self.assertEqual(self.call(route)["text"], expected)
-				self.assertEqual(self.call(route + "&format=text"), expected)
-		self.assertEqual(self.call("code?op=outline&q=Sample.java&limit=1")["count"], 1)
-		self.assertEqual(self.call("code?op=outline&q=Sample&limit=1")["count"], 1)
-		self.assertEqual(self.call("code?op=def&" + urlencode({"q": "' OR 1=1 --"}))["count"], 0)
-		self.assertEqual(self.call("docs?q=--help")["count"], 0)
-		data = self.call("docs?q=sample")
-		self.call("docs?q=sample", 304, headers={"If-None-Match": self.api.version_of(data)})
-		self.assertEqual(self.call("code?op=writers&q=total")["count"], 2)
-		self.assertEqual(self.call("code?op=writers&q=total&no_init=true")["count"], 1)
-		write = self.call("code?op=writers&q=Counter.slots&no_init=true")
+				self.assertEqual(self.worker(kind, op, **params)["text"], expected)
+		self.assertEqual(self.worker("code", "outline", q="Sample.java", limit=1)["count"], 1)
+		self.assertEqual(self.worker("code", "outline", q="Sample", limit=1)["count"], 1)
+		self.assertEqual(self.worker("code", "def", q="' OR 1=1 --", limit=None)["count"], 0)
+		self.assertEqual(self.worker("docs", "q", q="--help", limit=None)["count"], 0)
+		self.assertEqual(self.worker("code", "writers", q="total", limit=None)["count"], 2)
+		self.assertEqual(self.worker("code", "writers", q="total", limit=None, no_init=True)["count"], 1)
+		write = self.worker("code", "writers", q="Counter.slots", limit=None, no_init=True)
 		self.assertEqual(write["count"], 1)
 		self.assertIn("Counter.java:4  in Counter.set", write["text"])
 		self.assertIn("slots[0] = total", write["text"])
-		self.call("code?op=writers&q=total&no_init=1", 400)
-		self.call("docs?op=local&q=test&adapter=missing", 400)
-		self.call("docs?op=decision&q=x&since=yesterday", 400)
-		self.assertEqual(self.call("docs?op=toc&q=a.md&limit=1")["count"], 1)
+		di = base._kit_loader(self.kit).load("live_dashboard_index", str(self.kit / "dashboard_index.py"))
+		for kind, params in (("code", {"op": "writers", "query": "total", "no_init": 1}),
+		                     ("docs", {"op": "decision", "query": "x", "since": "yesterday"})):
+			with self.assertRaises(ValueError):
+				di.query_options(kind, params)
+		self.worker("docs", "local", 400, q="test", limit=None, adapter="missing")
+		self.assertEqual(self.worker("docs", "toc", q="a.md", limit=1)["count"], 1)
 		(self.project / "tools/a.py").write_text('"""Inspect snapshots."""\n', encoding="utf-8")
-		self.assertEqual(self.call("docs/update", body={"server_id": "test", "paths": ["tools/a.py"]})["changed"], 1)
-		self.assertEqual(self.call("docs?op=tool&q=snapshots")["count"], 1)
-		self.assertEqual(self.call("docs?op=tool&q=bundles")["count"], 0)
+		self.cli("docs", "index")
+		self.assertEqual(self.worker("docs", "tool", q="snapshots", limit=None)["count"], 1)
+		self.assertEqual(self.worker("docs", "tool", q="bundles", limit=None)["count"], 0)
 		metrics = (self.state / "sqlite-metrics.jsonl").read_text(encoding="utf-8")
 		self.assertNotIn("snapshots", metrics)
-		self.assertTrue(any(r["op"] == "tool" and r.get("via") == "http" and r["result_count"] == 1
+		self.assertTrue(any(r["op"] == "tool" and r["result_count"] == 1
 		                    for r in map(json.loads, metrics.splitlines())))
 
 	def test_paths(self):
-		"""Reject traversal and symlinks on reads and writes, also during full scans."""
+		"""Reject traversal and symlinks in the paths of worker reads."""
 		paths = ["../outside", "sub/../x", "/absolute", "C:/outside", r"..\outside", "x\0y"]
 		for kind in SCRIPTS:
 			self.cli(kind, "index")
@@ -105,15 +101,11 @@ class IndexAPI(base.IndexAPI):
 		except (OSError, NotImplementedError):
 			pass
 		for path in paths:
-			self.call("code?" + urlencode({"op": "outline", "q": path}), 400)
-			self.call("docs?" + urlencode({"op": "section", "file": path, "q": "Guide"}), 400)
-			for kind in SCRIPTS:
-				self.call(kind + "/update", 400, {"server_id": "test", "paths": [path]})
-		for kind in SCRIPTS:
-			self.assertEqual(self.call(kind + "/update", body={"server_id": "test"})["changed"], 0)
+			self.worker("code", "outline", 400, q=path, limit=None)
+			self.worker("docs", "section", 400, q="Guide", file=path, limit=None)
 
-	def test_mcp_http_parity(self):
-		"""Send every search op to MCP over stdin and to a live loopback dashboard."""
+	def test_mcp_worker_parity(self):
+		"""Send every search op to MCP over stdin and compare each reply with the worker's text."""
 		self.search_fixture()
 		(self.project / ".git").mkdir()
 		(self.project / "docs/b.md").write_text("# Other\n\nA sample résumé.\n", encoding="utf-8")
@@ -121,7 +113,8 @@ class IndexAPI(base.IndexAPI):
 			self.cli(kind, "index")
 		kit = self.project / "session-master-kit"
 		shutil.move(self.kit, kit)
-		env = dict(self.env, SESSION_MASTER_DASHBOARD_AUTO_RESTART="0")
+		self.kit = kit
+		env = self.env
 		cases = (
 			("code", "Sample", {"limit": 1}, "Sample.java"),
 			("code", "Sample", {"op": "q"}, "Sample.java"),
@@ -147,44 +140,21 @@ class IndexAPI(base.IndexAPI):
 		requests = [dict(jsonrpc="2.0", id=i, method="tools/call",
 		                 params={"name": "search_" + kind, "arguments": {"query": term, **options}})
 		            for i, (kind, term, options, _) in enumerate(cases)]
-		with subprocess.Popen([sys.executable, "-I", str(kit / "dashboard.py"), "--port", "0"], cwd=self.project, env=env,
-		                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as server:
-			try:
-				deadline = time.monotonic() + 15
-				pid_files = list((kit / ".state").glob("dashboard-*.pid"))
-				while not pid_files and server.poll() is None and time.monotonic() < deadline:
-					time.sleep(0.05)
-					pid_files = list((kit / ".state").glob("dashboard-*.pid"))
-				self.assertEqual(len(pid_files), 1, server.stderr.read().decode() if server.poll() is not None else "dashboard startup timed out")
-				port = int(pid_files[0].stem.split("-")[-1])
-				self.assertNotIn(port, (0, 8765))
-				mcp = subprocess.run([sys.executable, "-I", str(kit / "search-mcp.py")], cwd=self.project / "docs", env=env,
-				                     input="\n".join(map(json.dumps, requests)), text=True, encoding="utf-8",
-				                     capture_output=True, timeout=60, check=True)
-				replies = list(map(json.loads, mcp.stdout.splitlines()))
-				self.assertEqual(len(replies), len(cases))
-				for i, ((kind, term, options, match), reply) in enumerate(zip(cases, replies)):
-					with self.subTest(kind=kind, options=options):
-						params = {k: str(v).lower() if isinstance(v, bool) else v for k, v in options.items()}
-						query = urlencode({"q": term, "format": "text", **params})
-						with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as client:
-							client.request("GET", f"/api/v2/index/{kind}?{query}")
-							response = client.getresponse()
-							text = response.read().decode("utf-8")
-							self.assertEqual(response.status, 200, text)
-						self.assertIn(match, text)
-						self.assertEqual(reply.get("id"), i)
-						self.assertEqual(reply.get("result"), {"content": [{"type": "text", "text": text}]}, reply)
-						if options.get("limit") == 1 and kind == "docs" and "op" not in options:
-							self.assertEqual(text.count("## "), 1)
-			finally:
-				server.terminate()
-				try:
-					server.wait(timeout=5)
-				except subprocess.TimeoutExpired:
-					server.kill()
-					server.wait(timeout=5)
+		mcp = subprocess.run([sys.executable, "-I", str(kit / "search-mcp.py")], cwd=self.project / "docs", env=env,
+		                     input="\n".join(map(json.dumps, requests)), text=True, encoding="utf-8",
+		                     capture_output=True, timeout=60, check=True)
+		replies = list(map(json.loads, mcp.stdout.splitlines()))
+		self.assertEqual(len(replies), len(cases))
+		for i, ((kind, term, options, match), reply) in enumerate(zip(cases, replies)):
+			with self.subTest(kind=kind, options=options):
+				params = {k: v for k, v in options.items() if k != "op"}
+				text = self.worker(kind, options.get("op", "q"), q=term, **dict({"limit": None}, **params))["text"]
+				self.assertIn(match, text)
+				self.assertEqual(reply.get("id"), i)
+				self.assertEqual(reply.get("result"), {"content": [{"type": "text", "text": text}]}, reply)
+				if options.get("limit") == 1 and kind == "docs" and "op" not in options:
+					self.assertEqual(text.count("## "), 1)
 
 
 if __name__ == "__main__":
-	cases.run(IndexAPI)
+	cases.run(IndexWorker)

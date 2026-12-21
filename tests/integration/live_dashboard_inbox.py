@@ -38,7 +38,8 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=P, SESSION_MASTER_PROJECT_DIR=P, CLAUD
            MASTER_LEDGER_FILE=os.path.join(T, "docs", "l.jsonl"), SESSION_MASTER_KIT_LEDGER_OK="1", AGY_BIN="none",
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8")
 ENV.pop("MASTER_TASK_PROJECT", None)
-ENV.update(HOME=T, USERPROFILE=T, CODEX_HOME=os.path.join(T, ".codex"), SESSION_MASTER_NO_TASK_LOOP="1")
+ENV.update(HOME=T, USERPROFILE=T, CODEX_HOME=os.path.join(T, ".codex"), SESSION_MASTER_NO_TASK_LOOP="1",
+           SESSION_MASTER_NO_SERVICES="1")	# claim would restart the dashboard this test runs as its own child (live-master-services tests that)
 os.makedirs(os.path.join(T, "docs"))
 shutil.copytree(SRC, P, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "tests", "benchmark"))
 plugins = os.path.join(P, "session-master-kit", "plugins")

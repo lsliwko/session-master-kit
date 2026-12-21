@@ -19,6 +19,7 @@ import contextlib
 import pathlib
 
 from provider_base import Provider
+from smk.providers.compact_advice import compact_advice as _compact_advice
 
 
 class GeminiProvider(Provider):
@@ -122,6 +123,20 @@ class GeminiProvider(Provider):
 	def hook_file(self, host):
 		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
 		return self._HOOK_HOST_FILES.get(host) or self.HOOKS_FILE
+
+	def session_env_extra(self, out, pid):
+		"""Identify a Gemini CLI claim only from its own unambiguous session ID."""
+		sid = os.environ.get("GEMINI_SESSION_ID")
+		if (out.get("provider") == self.NAME and sid and sid == out.get("session_id")
+		        and not os.environ.get("ANTIGRAVITY_CONVERSATION_ID")):
+			out["protocol"] = "gemini-cli"
+
+	def applySessionOptimizations(self, project_dir, master):
+		"""Preview the shared threshold only for a verified Gemini CLI session."""
+		if master.get("protocol") != "gemini-cli":
+			return None
+		return _compact_advice(self, project_dir, "Gemini CLI", "model.compressionThreshold",
+		                      lambda t, doc, cfg, settings, state: t.gemini_windows(doc, cfg, settings))
 
 	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
 		"""Write the smallest threshold in WINDOWS to the shared model.compressionThreshold setting."""

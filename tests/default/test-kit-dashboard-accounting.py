@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -305,6 +306,97 @@ class LedgerPanel(unittest.TestCase):
 		self.assertEqual((headers["Cache-Control"], headers["X-Content-Type-Options"]), ("no-store", "nosniff"))
 		self.assertEqual(int(headers["Content-Length"]), output.tell())
 		return output.getvalue()
+
+	def snapshot(self, file_id, status=200, *, server_id="current", origin="http://127.0.0.1:8765", **extra):
+		"""Submit the panel action through the dispatcher without opening a socket."""
+		body = json.dumps(dict(server_id=server_id, **extra)).encode()
+		headers = {"Host": "127.0.0.1:8765", "Origin": origin, "Content-Type": "application/json", "Content-Length": str(len(body))}
+		statuses, response = [], {}
+		handler = SimpleNamespace(path="/api/v2/ledgers/" + file_id + "/snapshot", headers=headers,
+		                          server=SimpleNamespace(server_port=8765), rfile=io.BytesIO(body), wfile=io.BytesIO(),
+		                          send_response=statuses.append, send_header=response.__setitem__, end_headers=lambda: None)
+		API.handle(handler, "POST", dict(server_id="current", write_lock=threading.Lock(), restarting=threading.Event()))
+		payload = json.loads(handler.wfile.getvalue())
+		self.assertEqual(statuses, [status], payload)
+		self.assertEqual(payload["ok"], status == 200)
+		if status == 200:
+			return payload["data"]["created"]
+
+	def test_manual_snapshot(self):
+		"""Compact a small ledger without changing its state, history or next revision."""
+		self.path.touch()
+		file_id = self.panel()["id"]
+		self.assertIs(self.snapshot(file_id), False)
+		self.assertFalse(Path(str(self.path) + ".history").exists())
+		args = dict(by="worker", project="home", op="advance")
+		for n in (2, 3):
+			self.rev.append(self.path, ts=stamp(NOW - 10 + n), put={"next/T": n}, **args)
+		before = self.rev.load(self.path)
+		history = list(self.rev.history(self.path))
+		self.assertIs(self.snapshot(file_id), True)
+		self.assertEqual(self.path.read_bytes(), b"")
+		row = self.panel()
+		self.assertEqual((row["lines"], row["since_snapshot"], row["active_bytes"]), (2, 0, 0))
+		self.assertIs(self.snapshot(file_id), False)
+		self.assertEqual(vars(self.rev.load(self.path)), vars(before))
+		self.assertEqual(list(self.rev.history(self.path)), history)
+		next_row = self.rev.append(self.path, ts=stamp(NOW), put={"next/T": 4}, **args)
+		self.assertEqual(next_row["n"], 3)
+		self.assertEqual(list(self.rev.history(self.path)), history + [next_row])
+		self.assertEqual(self.rev.load(self.path).values["next/T"], 4)
+
+	def test_snapshot_rejections(self):
+		"""Reject a stale server, wrong origin, path override or stale file ID before any write."""
+		self.rev.append(self.path, ts=stamp(NOW), by="worker", project="home", op="advance", put={"next/T": 2})
+		before = self.path.read_bytes()
+		file_id = self.panel()["id"]
+		self.snapshot(file_id, 409, server_id="stale")
+		self.snapshot(file_id, 403, origin="")
+		self.snapshot(file_id, 400, path=str(self.path))
+		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path.with_name("other.jsonl"))):
+			other_id = self.panel()["id"]
+		self.snapshot(other_id, 404)
+		self.assertEqual(self.path.read_bytes(), before)
+		self.assertFalse(Path(str(self.path) + ".history").exists())
+
+	def test_snapshot_retry(self):
+		"""A failed snapshot write leaves the tail intact and a retry seals it exactly once."""
+		row = self.rev.append(self.path, ts=stamp(NOW), by="worker", project="home", op="advance", put={"next/T": 2})
+		file_id = self.panel()["id"]
+		before = self.path.read_bytes()
+		write = self.rev.state_files.write_file
+
+		def fail(path, data):
+			"""Interrupt only the snapshot publication after the history segment is written."""
+			if str(path).endswith(".snapshot"):
+				raise OSError("interrupted")
+			return write(path, data)
+
+		with patch.object(self.rev.state_files, "write_file", side_effect=fail):
+			self.snapshot(file_id, 500)
+		self.assertEqual(self.path.read_bytes(), before)
+		self.assertEqual(list(self.rev.history(self.path)), [row])
+		self.assertIs(self.snapshot(file_id), True)
+		self.assertEqual(self.path.read_bytes(), b"")
+		self.assertEqual(self.panel()["since_snapshot"], 0)
+		self.assertEqual(list(self.rev.history(self.path)), [row])
+
+	@unittest.skipIf(os.name == "nt", "symbolic links need extra rights on Windows")
+	def test_snapshot_refuses_redirected_past_values(self):
+		"""A linked `.past` file in the history refuses the snapshot like a linked segment."""
+		args = dict(by="worker", project="home", op="advance", put={"next/T": 2})
+		with patch.object(self.rev, "SEGMENT_BYTES", 1):
+			self.rev.append(self.path, ts=stamp(NOW - 10), **args)
+			self.rev.append(self.path, ts=stamp(NOW - 5), **args)
+		segment = sorted(Path(str(self.path) + ".history").glob("*.jsonl"))[0]
+		outside = self.path.with_name("outside.past")
+		outside.write_bytes(b"kept")
+		segment.with_suffix(".past").symlink_to(outside)
+		self.rev.append(self.path, ts=stamp(NOW), **args)
+		before = self.path.read_bytes()
+		self.snapshot(self.panel()["id"], 404)
+		self.assertEqual(self.path.read_bytes(), before)
+		self.assertEqual(outside.read_bytes(), b"kept")
 
 	def test_configured_ledger_locations(self):
 		"""Runtime, upgrade and dashboard agree even when the ledger lives outside the project."""

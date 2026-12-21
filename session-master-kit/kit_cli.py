@@ -156,7 +156,8 @@ def _stop_dashboard(port, pidfile, project):
 		return pid == rec["pid"] and ownership.read(pidfile) == rec and ownership.state_of(rec, port, project, script) == "alive"
 
 	if not PC.stop_process_wait(rec["pid"], still_owned=owned) or not ownership.clear(pidfile, rec):
-		print("dashboard exit unconfirmed for port %d" % port)
+		print("dashboard exit unconfirmed for port %d%s" % (port, "" if PC.pid_zombie(rec["pid"]) is not None
+		                                                      else " (process state unreadable: no /proc and no ps)"))
 		return 1
 	print("dashboard on port %d stopped (pid %d)" % (port, rec["pid"]))
 	return 0
@@ -169,11 +170,13 @@ _CHILD_ENV = (
 	"spec = importlib.util.spec_from_file_location('smk_kit_cli_registry', os.path.join(kit, 'providers', '__init__.py'))\n"
 	"mod = importlib.util.module_from_spec(spec)\n"
 	"spec.loader.exec_module(mod)\n"
-	"sys.stdout.write(json.dumps(mod.child_env(project)))\n")
+	"env = mod.child_env(project)\n"
+	"sys.stdout.write(json.dumps(mod.service_env(env) if hasattr(mod, 'service_env') else env))\n")
 
 
 def _child_env(kit_dir, project):
-	"""Return the environment for a process of the kit in KIT_DIR: the registry's child_env(PROJECT), else only the neutral project variable.
+	"""Return the environment for a process of the kit in KIT_DIR: the registry's child_env(PROJECT) without per-session variables
+	(service_env), else only the neutral project variable.
 	The registry of the other kit folder runs in a process of its own: a process holds one copy of the package smk."""
 	try:
 		out = subprocess.run([sys.executable, "-I", "-c", _CHILD_ENV, kit_dir, project], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -186,9 +189,14 @@ def _child_env(kit_dir, project):
 	return dict(os.environ, SESSION_MASTER_PROJECT_DIR=project)
 
 
+def stopped_marker(state):
+	"""Path of the marker that `dashboard --stop` leaves in the kit state folder STATE: the dashboard was stopped on purpose."""
+	return os.path.join(state, "dashboard.stopped")
+
+
 def cmd_dashboard(args):
 	"""Start the dashboard detached (or stop it with --stop, or run it in this terminal with --foreground) and print its URL."""
-	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--foreground"))
+	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--foreground", "--takeover"))
 	if rest:
 		sys.exit("usage: dashboard [--dir PROJECT] [--port N] [--stop] [--foreground]")
 	project = project_dir(opts.get("--dir"))
@@ -212,7 +220,10 @@ def cmd_dashboard(args):
 				if not found:
 					print("no dashboard of this project recorded")
 					return 1
-				return max(_stop_dashboard(p, f, project) for p, f in found)
+				code = max(_stop_dashboard(p, f, project) for p, f in found)
+				if not code and not opts.get("--takeover"):	# a stop by hand: the master services leave it stopped
+					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
+				return code
 			running = ownership.find(state, project, port, starting=True)
 			if not running and port is None:
 				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
@@ -226,6 +237,10 @@ def cmd_dashboard(args):
 			with open(logpath, "ab") as log:
 				rec = ownership.launch(argv, state, project, port, timeout=15, env=env, stdin=subprocess.DEVNULL,
 				                       stdout=log, stderr=log, **PC.detach_kwargs_visible())
+			try:
+				os.remove(stopped_marker(state))
+			except OSError:
+				pass
 			print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (rec["pid"], rec["port"]))
 			return 0
 	except (OSError, subprocess.TimeoutExpired) as ex:

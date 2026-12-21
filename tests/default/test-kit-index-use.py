@@ -172,6 +172,25 @@ class IndexUse(unittest.TestCase):
         self.assertFalse((target / ".mcp.json").exists())
         self.assertEqual(json.loads(self.call("index-use", "--json", script="installer.py")), [])
 
+    def test_search_mcp_switch(self):
+        """The search server stays out of host settings and briefs until the project sets search_mcp."""
+        mcp = self.project / ".mcp.json"
+        out = self.call("setup", "--yes", "--provider", "claude", script="installer.py")
+        self.assertIn("off by default", out)
+        self.assertFalse(mcp.exists())
+        brief = self.call("brief", "offjob", "--no-register", "--out", str(self.base / "off.md"))
+        self.assertIn("off.md", brief)
+        text = (self.base / "off.md").read_text(encoding="utf-8")
+        self.assertIn("doc-search.py", text)
+        self.assertNotIn("search_docs", text)
+        (self.kit / "session-master-config.json").write_text('{"search_mcp": true}')
+        self.assertNotIn("off by default", self.call("setup", "--yes", "--provider", "claude", script="installer.py"))
+        self.assertIn("session-master-search", json.loads(mcp.read_text())["mcpServers"])
+        self.call("brief", "onjob", "--no-register", "--out", str(self.base / "on.md"))
+        text = (self.base / "on.md").read_text(encoding="utf-8")
+        self.assertLess(text.index("doc-search.py"), text.index("search_docs"))
+        self.assertIn("search_code", text)
+
     def test_setup(self):
         """Merge multiple project configurations once, keeping hooks, custom entries, and global files intact."""
         args = ["setup", "--mcp", "--yes"]

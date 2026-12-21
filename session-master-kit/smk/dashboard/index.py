@@ -1,10 +1,9 @@
-"""Validate and run bounded index requests for the dashboard and MCP search tools."""
+"""Validate and run bounded index requests for the MCP search tools."""
 import contextlib
 import functools
 import io
 import json
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -19,16 +18,15 @@ MAX_SOURCE_LINES = 2000
 MAX_PICK = 1000000
 
 
-def query_options(kind, params, *, http=False):
-	"""Validate a REST or MCP query and return the operation and normalized worker options."""
+def query_options(kind, params):
+	"""Validate an MCP query and return the operation and normalized worker options."""
 	op = params.get("op", "q")
 	if op not in QUERY_OPS[kind]:
-		raise ValueError("invalid index operation or format" if http else "invalid index operation")
+		raise ValueError("invalid index operation")
 	limit = params.get("limit")
 	if "limit" in params:
-		limit = queries.limit(limit if http or type(limit) is int else None)
-	query_key = "q" if http else "query"
-	fields = {query_key, "file"} if op == "section" else {query_key}
+		limit = queries.limit(limit if type(limit) is int else None)
+	fields = {"query", "file"} if op == "section" else {"query"}
 	optional = {"op", "limit"}
 	options = {"limit": limit}
 	if op == "local":
@@ -40,8 +38,6 @@ def query_options(kind, params, *, http=False):
 	boolean = {("code", "writers"): "no_init", ("docs", "q"): "hybrid"}.get((kind, op))
 	if boolean and boolean in params:
 		flag = params[boolean]
-		if http and flag in ("true", "false"):
-			flag = flag == "true"
 		if type(flag) is not bool:
 			raise ValueError(f"{boolean} must be a boolean")
 		options[boolean] = flag
@@ -49,8 +45,8 @@ def query_options(kind, params, *, http=False):
 	if op == "show":
 		optional.update(("pick", "lines"))
 	if params.keys() - optional != fields:
-		raise ValueError(f"expected {query_key} and, for section only, file (1-{MAX_QUERY_LENGTH} characters each)")
-	options["q"] = queries.text(params[query_key])
+		raise ValueError(f"expected query and, for section only, file (1-{MAX_QUERY_LENGTH} characters each)")
+	options["q"] = queries.text(params["query"])
 	if op in ("toc", "usage"):
 		queries.relative(options["q"])
 	if op == "section":
@@ -62,8 +58,6 @@ def query_options(kind, params, *, http=False):
 			if field not in params:
 				continue
 			value = params[field]
-			if http and isinstance(value, str) and re.fullmatch(r"[0-9]{1,7}", value):
-				value = int(value)
 			if type(value) is not int or not 1 <= value <= maximum:
 				raise ValueError(f"{field} must be 1-{maximum}")
 			options[field] = value
@@ -130,7 +124,7 @@ def run(kind, op, options, *, resolve_project=False):
 	if not registry and key is None:
 		return _run(kind, op, options, resolve_project)
 	key = key if key is not None else registry.current()
-	if not registry or not isinstance(key, str) or (key not in registry.rows and not (key == "all" and op not in ("update", "status"))):
+	if not registry or not isinstance(key, str) or (key not in registry.rows and key != "all"):
 		return {"error": [400, "bad_request", "unknown project"]}
 	prior = os.environ.get("SESSION_MASTER_PROJECT_ID")
 	results = []
@@ -158,11 +152,6 @@ def run(kind, op, options, *, resolve_project=False):
 
 def _run(kind, op, options, resolve_project):
 	"""Execute one request with the selected project and its own read snapshot."""
-	if op == "query":
-		try:
-			op, options = query_options(kind, options["params"], http=True)
-		except ValueError as ex:
-			return {"error": [400, "bad_request", str(ex)]}
 	root = os.path.realpath(os.getcwd())
 	script = SCRIPTS[kind]
 	source = os.path.join(shared.KIT, script)
@@ -175,10 +164,10 @@ def _run(kind, op, options, resolve_project):
 		tool.load_config(root)
 
 	def allowed(path):
-		"""Apply the same boundary to explicit paths and files discovered by a full scan."""
+		"""Apply the same boundary to explicit paths and to the paths of result rows."""
 		return _inside(root, path)
 
-	paths = set(options.get("paths", []))
+	paths = set()
 	if op == "section":
 		paths.add(options["file"])
 	if op in ("outline", "toc", "usage"):
@@ -201,31 +190,10 @@ def _run(kind, op, options, resolve_project):
 			return missing
 		if os.path.normcase(os.path.realpath(meta["root"])) != os.path.normcase(root):
 			return {"error": [409, "conflict", "index belongs to a different project"]}
-		if op == "status":
-			age = max(0, time.time() - float(meta["last_index"]))
-			return {"index": kind, "age_seconds": int(age), "files": db.execute("select count(*) from files").fetchone()[0],
-			        "stale": age > tool.FRESH_SECONDS}
-		if op != "update":
-			try:
-				return _query(tool, db, kind, op, allowed, **options)
-			except PermissionError:
-				return {"error": [409, "conflict", "index contains a path outside the project; run a full update"]}
-
-	args = tool.parse_args(["index", "--root", root])
-	paths = {tool.PC.posix_path(os.path.normpath(p)) for p in paths}
-	try:
-		tool.cmd_index(args, quiet=True, paths=paths or None, allow_path=allowed, timeout=0)
-	except sqlite3.OperationalError as ex:
-		if "locked" in str(ex) or "busy" in str(ex):
-			return {"error": [409, "busy", "another process is updating this index"]}
-		raise
-	except ValueError as ex:
-		if kind == "code" and isinstance(ex, tool.data_module().SearchConfigError):
-			return {"error": [400, "bad_request", str(ex)]}
-		if paths:
-			return {"error": [409, "conflict", "run an update without paths first"]}
-		raise
-	return {"index": kind, **args.index_metrics}
+		try:
+			return _query(tool, db, kind, op, allowed, **options)
+		except PermissionError:
+			return {"error": [409, "conflict", "index contains a path outside the project; run " + script + " index"]}
 
 
 if __name__ == "__main__":

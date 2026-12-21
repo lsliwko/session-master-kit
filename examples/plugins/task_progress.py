@@ -749,12 +749,12 @@ def _handoff_lines(agents, titles, project_dir, master=None):
 				lines.append(WARNING_PREFIX + "run usage unreadable (%s)" % _short_error(ex))
 		steps = []
 		if not run or not recorded or run not in recorded:
-			steps.append("record its tokens (master.py agent-done %s --tokens N)" % job)
+			steps.append("agent-done %s --tokens N" % job)
 		if project_key(e, status_path(e.get("status"))) not in taken:
-			steps.append("start its successor: master.py brief %s --continue" % job)
+			steps.append("brief %s --continue" % job)
 		if steps:
-			note = "; %s still open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
-			lines.append("agent %s handed off at its context limit%s: %s" % (job, note, ", then ".join(steps)))
+			note = "; %s open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
+			lines.append("agent %s handed off%s: %s." % (job, note, ", then ".join(steps)))
 	return lines
 
 
@@ -771,8 +771,8 @@ def _orphan_lines(agents, running, titles):
 		job = e.get("agent") or e.get("agent_id")
 		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy]
 		if (e.get("orphaned") or isinstance(e, _Observed) and e.facts["state"] == "ORPHANED") and not e.get("archived") and job and open_ids:
-			lines.append("agent %s orphaned (its session ended without a final STATUS); %s still open: read its status file, "
-			             "then agent-done it and restart or t-done the task" % (job, ", ".join("T%d" % t for t in open_ids)))
+			lines.append("agent %s orphaned (no final STATUS); %s open: read its status file, agent-done it, then restart or t-done."
+			             % (job, ", ".join("T%d" % t for t in open_ids)))
 	return lines
 
 
@@ -916,7 +916,7 @@ def _completion_nudges(agents, project_dir, master, now, quiet):
 		if not ended and facts["state"] == "UNKNOWN" and e.get("worker_pid"):
 			continue
 		if ended or _completion_text(e, project_dir, ends_with_report):
-			nudges[job] = f"agent {job} may have finished: read its output, then run master.py agent-done {job} if complete"
+			nudges[job] = f"agent {job} may be done: read its output, then agent-done {job}."
 	return nudges
 
 
@@ -1474,8 +1474,7 @@ def _dependency_messages(activity, ledger, seen=()):
 				yield f"hourly:{tid}", None, project, None
 				continue
 			note = " ".join((row.get("note") or meta["ledger_status"]).split())
-			yield (f"hourly:{tid}", f"T{tid} {meta['title']} ({state}): no dependency, no open question, no agent. "
-			       f"{note} -> update T{tid} or use t-block", project, None)
+			yield f"hourly:{tid}", f"T{tid} {meta['title']} ({state}) has no owner: {note} -> update it or t-block", project, None
 			continue
 
 		prefix = f"T{tid}:{revisions.get(tid, 0)}:"
@@ -1585,7 +1584,7 @@ def _finished_lines(finished, running, titles, rows):
 		                 or progress.get(t, {}).get("origin") == "loop" and progress[t]["state"] in ("review", "blocked")
 		                 and not str(progress[t].get("note") or "").startswith(REVIEW_PREFIX))]
 		if job and open_ids:
-			lines.append("agent %s finished; %s still open: review its report, t-done or start the follow-up" % (
+			lines.append("agent %s finished; %s open: review its report, t-done or follow up." % (
 				job, ", ".join("T%d" % t for t in open_ids)))
 	return lines
 
@@ -1682,8 +1681,7 @@ def _close_lines(task_ids, agents, titles, rows, project_dir):
 			name = e.get("agent") or e.get("agent_id")
 			if name and name not in names:
 				names.append(str(name))
-		lines.append("task loop: T%d: all agents done (%s) -> close it: t-done %d / t-prerelease %d, or start the next step "
-		             "(t-est %d --state blocked|review silences this)" % (tid, ", ".join(names[:6]), tid, tid, tid))
+		lines.append("T%d: all agents done (%s): t-done, t-prerelease or start the next step." % (tid, ", ".join(names[:6])))
 	return lines
 
 
@@ -1751,7 +1749,8 @@ def _loop_stopped(path):
 	return isinstance(saved, dict) and saved.get("stopped") is True
 
 
-WAITING_PREFIX = "task loop: waiting "
+WAITING_PREFIX = "Waiting: "
+START_PREFIX = "Start "	# first word of the line naming the tasks to start now
 
 
 def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(), limit_note="", blockers=None, limit=None,
@@ -1796,18 +1795,16 @@ def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(
 			continue
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	if start:
-		slots = "no limit" if free is None else f"{free} free slots"
-		notice("ready", f"task loop: {len(pending)} pending, {running} agents running, {slots}: start {', '.join(start)} now IN PARALLEL "
-		       "(own copy per agent or claim an isolated file set; sequence only real conflicts and name them)")
+		slots = "" if free is None else f", {free} free"
+		notice("ready", f"{START_PREFIX}{', '.join(start)} ({len(pending)} pending, {running} agent{'' if running == 1 else 's'}{slots}).")
 	for tid, reason in (tasks.get("waiting") or {}).items():
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	lines.extend(WAITING_PREFIX + ", ".join(ids) + " — " + reason for reason, ids in waiting.items())
 	span = "%d min" % (stall_seconds // 60) if stall_seconds % 60 == 0 else _pc().format_seconds(stall_seconds)
 	for tid in tasks["stalled"]:
-		notice("stalled", "task loop: task T%d stalled >%s: check with sub-agent (master.py t-progress, status file)" % (tid, span))
+		notice("stalled", "T%d stalled >%s: check its agent (t-progress, status file)." % (tid, span))
 	for tid in tasks.get("unclosed") or ():
-		notice("unclosed", "task loop: task T%d is done or failed in t-progress but still open: t-done it, or t-est --state idle to "
-		       "retry" % tid)
+		notice("unclosed", "T%d done or failed in t-progress but open: t-done it, or t-est --state idle to retry." % tid)
 	return lines + list(finished)
 
 
@@ -2050,14 +2047,14 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 	if rules.get("orphan", {}).get("enabled", True):
 		end_lines.extend(_orphan_lines(agents, running, nudge_titles))
 	lines = _loop_lines(tasks, len(working), slots, cfg["stall_seconds"], end_lines, limit_note, blockers, limit, rules, repeats)
-	if lines and lines[0].startswith("task loop: %d pending," % len(tasks["pending"])) and hasattr(master, "_submod"):
+	if lines and lines[0].startswith(START_PREFIX + "T") and hasattr(master, "_submod"):
 		try:
 			pq = master._submod("provider_quota")
-			order, quotas = pq.cached_order(api.state_dir, master.CONFIG, settings, owner["provider"], now=now)
-			hint = ", ".join("%s (%s)" % (p, pq.quota_label(p, quotas)) for p in order)
+			order, _ = pq.cached_order(api.state_dir, master.CONFIG, settings, owner["provider"], now=now)
+			hint = ", ".join(order)	# names only: a moving percentage would make the line new on every tick
 			if hint:
 				seconds = repeats.pop(lines[0], None)
-				lines[0] += ". Provider order for unbound tasks within capability limits: " + hint
+				lines[0] = lines[0][:-2] + "; order " + hint + ")."
 				if seconds is not None:
 					repeats[lines[0]] = seconds
 			else:
@@ -2512,7 +2509,7 @@ def register(api):
 			if seen.get(job) != run:
 				args = [e.get("owner") or "NAME", job, e.get("what") or "WHAT", e.get("status") or "FILE"]
 				command = "master.py agent-add --from %s %s %s --status %s --task N" % tuple(_pc().quote_arg(str(a)) for a in args)
-				if not _post_master(f"task loop: unassigned agent {job} has no task. Link it with {command}", fence):
+				if not _post_master(f"agent {job} has no task: link it with {command}", fence):
 					return
 				seen[job] = run
 				_write_json(path, seen)
@@ -2963,8 +2960,8 @@ def register(api):
 		return 0
 
 	def on_prompt_loop(prompt, data):
-		"""Prompt hook: add the task-loop lines (parallel start, stalled, finished agents), a restart notice for a missing loop and
-		the unread-inbox line to the context of every prompt. Warning and error lines repeat at most every WARN_GAP_SECONDS."""
+		"""Prompt hook: add the task-loop lines (parallel start, stalled, finished agents) and a restart notice for a missing loop;
+		the prompt hook shows each line again only when it changed. Warning and error lines repeat at most every WARN_GAP_SECONDS."""
 		M = _main()
 		try:
 			owner = _loop_owner(M)
@@ -2983,8 +2980,7 @@ def register(api):
 			heal = _heal_loop(M, owner, skip)
 		except Exception:
 			heal = None
-		inbox = _inbox_line(M, owner)
-		return lines + [l for l in (heal, inbox) if l] or None
+		return lines + [l for l in (heal,) if l] or None	# the unread-inbox line comes from the main context hook
 
 	def on_stop_loop(data):
 		"""Stop hook text: lines that give work to start (startable tasks, stalled tasks, finished agents) and the
@@ -3484,6 +3480,21 @@ def register(api):
 	api.on_prompt(on_prompt_loop)
 	api.on_stop(on_stop_loop)
 	api.on("master_claim", on_master_claim)
+
+	def service_check():
+		"""The task loop in the list of master services: its pid record and the fence it runs for (it starts and stops by itself)."""
+		rec = _loop_record()
+		if not rec:
+			if _loop_stopped(api.state_path(PAUSE_FILE)):
+				return {"state": "stopped", "detail": "task-loop stop"}
+			fence = (_main().read_lock() or {}).get("fence_token")
+			return {"state": "dead", "detail": "starting" if _waiter_pending(fence) else "started by claim and the prompt hook"}
+		state = _loop_state(rec)
+		return {"state": "unknown" if state == "hung" else state, "pid": rec["pid"], "owner": {"fence": rec.get("fence_token")},
+		        "detail": "heartbeat late" if state == "hung" else ""}
+
+	if hasattr(api, "service"):	# kit versions with master services
+		api.service("task-loop", service_check, managed=False)
 	api.on("loop_tick", on_wake_tick, interval_seconds=1)
 	def on_worker_exit(payload):
 		"""Apply only a correction linked to the exact exiting run, under the ledger guard."""

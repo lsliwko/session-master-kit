@@ -71,10 +71,14 @@ def _question(state, put, get, ref, action, body):
 				put[key + "/handled"] = body
 				return
 		raise KitError(f"Unmatched handling receipt for {ref}")
-	if action not in TURNS + ("set", "edit", "close"):
+	if action not in TURNS + ("set", "edit", "close", "continuous"):
 		put[f"{ref}/{action}/{_number(body)}"] = body
 		return
 	q["revision"] = q.get("revision", 0) + 1
+	if action == "continuous":	# a flag change advances the revision, so a stale dashboard cannot overwrite a newer one
+		put[f"{ref}/{action}/{_number(body)}"] = body
+		put[ref] = q
+		return
 	for field in ("title", "topic", "project", "project_id"):
 		if field in body:
 			q[field] = body[field]

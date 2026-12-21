@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 14.1.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 14.2.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -45,7 +45,7 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 - **Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup . --dry-run` to preview, `smk setup .` to apply, and `smk dashboard` to open the dashboard.
 - **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. **Upgrades replace the enabled `plugins/task_progress.py` at its standard path, including local edits.** Save customizations before installing. The installer warns before and after replacement and keeps no backup after success. Other plugins, `briefs/` and `session-master-config.json` are preserved. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
 - **Configuration.** Copy only the settings you want to override from the [JSON5 template](session-master-config.json) into `<project>/session-master-kit/session-master-config.json`. Some examples differ from the built-in defaults.
-- **Search.** `smk setup --mcp` registers `search_docs` and `search_code`. Hosts without MCP can use the dashboard's [HTTP search](DASHBOARD-API.md#code-and-docs-indexes).
+- **Search.** Agents query the SQLite indexes with `doc-search.py` and `code-search.py`. The optional MCP server (`search_mcp: true`, then `smk setup`) adds `search_docs` and `search_code`.
 - **Read-only tour.** `python3 -I examples/tour.py` prints a sample task trace without touching project files.
 
 More in [Interactive setup and CLI](INSTRUCTIONS.md#interactive-setup-and-cli), [Install into a project](INSTRUCTIONS.md#install-into-a-project), [MCP server](INSTRUCTIONS.md#mcp-server), and [root-folder scripts](INSTRUCTIONS.md#root-folder-scripts).
@@ -160,7 +160,7 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - Choose **Run consolidation check now** in the **SQLite** panel to check cached embeddings once without waiting for the daily scan. Matches reach the inbox like scheduled ones, and daily settings stay unchanged.
 - Open **SQLite → Consolidation history** to see completed consolidations, newest first. Each entry identifies the master, task, time, document kept, sources of duplicate material and result.
 - **Compare search results** in the **SQLite** panel. [Label example queries](DASHBOARD-API.md#docs-benchmark) to see how often keyword, semantic and hybrid search find the expected guidance in the first three results. Agents can also flag a useful result through optional Docs feedback, and the panel compares the top three hybrid and keyword results for those live reports.
-- **Rebuild embeddings** with **Force rebuild embeddings** in the **SQLite** panel to regenerate vectors for docs and Questions with the local model. Search settings stay unchanged.
+- **Rebuild embeddings** with **Force rebuild embeddings** in the **SQLite** panel to regenerate vectors with the local model. The progress bar tracks Questions first, including archived conversations, then Docs. Search settings stay unchanged.
 - **See native agents** in **Context** and **Processes**. Native agents on Codex, Claude and Antigravity are matched to their registered jobs, so each agent is counted once.
 - **Ask and answer** via numbered threads. The master asks with `q-add`, you record questions with `q-ask`, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
 - **Edit and automate** tasks, priorities, answers, model tiers, and quota settings in the UI, or read the same data via `dashboard.py --json` and the [REST API](DASHBOARD-API.md).
@@ -185,7 +185,7 @@ Different providers share one master lock, ledger, and inbox. The kit detects th
 
 On first install, an unconfigured project enables Claude Code, Codex and Ollama. Delegating work can send briefs and project content to another provider. Review [Providers](INSTRUCTIONS.md#providers-and-quotas) before delegating. If you use another host, enable it there or choose **Settings → Master provider only** to keep delegation with the current host. The kit warns when a provider has 5% of its quota left and skips it at 2%. Upgrades preserve your choices.
 
-In **Providers**, open **Model tiers** for a provider to choose how its agents start. Codex starts fresh native agents by default, and Claude and the other providers use Auto. A native mode the host does not support falls back to a separate process.
+In **Providers**, open **Model tiers** for a provider to choose how its agents start. Codex starts fresh native agents by default, Claude Code starts separate processes and the other providers use Auto. A native mode the host does not support falls back to a separate process.
 
 | Agent | Hook template in `session-master-kit/templates/` | Target settings file |
 |---|---|---|

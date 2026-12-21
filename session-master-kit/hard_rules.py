@@ -26,6 +26,26 @@ def rules_file():
 	return str(M.CONFIG.get("hard_rules_file") or "docs/hard-rules.md")
 
 
+def _key(key=None):
+	"""The registered project KEY, else the selected or working-folder project; None without a registry."""
+	reg = getattr(M, "PROJECTS", None)
+	return (key or reg.current()) if reg else None
+
+
+def rules_name(key=None):
+	"""The hard-rules file as briefs and messages name it: the configured relative path for the home project, the absolute path of
+	the project's own `hard_rules` file for an added project, else the home file as an absolute path."""
+	key = _key(key)
+	if not key or key == "home":
+		return rules_file()
+	return M.PROJECTS.own_file(key, "hard_rules") or os.path.join(M.REPO, rules_file())
+
+
+def rules_path(key=None):
+	"""Absolute path of the hard-rules file that applies to the project KEY (default: the selected or working-folder project)."""
+	return os.path.join(M.REPO, rules_name(key))
+
+
 def parse_kinds(text):
 	"""List of kinds of a `--kind` value (`code` or `code,test`); exit 2 for an empty value or an unknown kind, so that a typo never
 	hides rules."""
@@ -33,7 +53,7 @@ def parse_kinds(text):
 	bad = [k for k in kinds if k not in known_kinds()]
 	if bad or not kinds:
 		raise KitError("--kind: %s; kinds: %s (without --kind: every rule; or read %s whole)" % (
-			"unknown kind " + ", ".join(bad) if bad else "a kind is missing", ", ".join(known_kinds()), rules_file()), code=2)
+			"unknown kind " + ", ".join(bad) if bad else "a kind is missing", ", ".join(known_kinds()), rules_name()), code=2)
 	return list(dict.fromkeys(kinds))
 
 
@@ -146,9 +166,9 @@ def select(text, kinds=None):
 	return blocks, left, problem
 
 
-def read_rules():
+def read_rules(key=None):
 	"""Text of the project's hard-rules file; exit 1 when it cannot be read."""
-	path = os.path.join(M.REPO, rules_file())
+	path = rules_path(key)
 	try:
 		with open(path, encoding="utf-8-sig", errors="replace") as f:
 			return f.read()
@@ -156,18 +176,19 @@ def read_rules():
 		raise KitError("rules: cannot read %s (%s)" % (path, ex.strerror or ex))
 
 
-def summary(blocks, left, problem, kinds):
+def summary(blocks, left, problem, kinds, key=None):
 	"""The closing line: how many rules apply, the numbers left out and the full file."""
 	rules = [b for b in blocks if b["type"] == "rule"]
 	return "Rules for %s: %d of %d; left out: %s%s (full file: %s)" % (
 		", ".join(kinds) if kinds else "every kind", sum(b["on"] for b in rules), len(rules), ", ".join(left) or "none",
-		"; file not split: " + problem if problem else "", rules_file())
+		"; file not split: " + problem if problem else "", rules_name(key))
 
 
 def cli(args):
-	"""`rules [--kind K[,K]] [--list]`: print the rules for the kinds word for word (no --kind: all), or one line per rule with --list."""
+	"""`rules [--project KEY] [--kind K[,K]] [--list]`: print the rules for the kinds word for word (no --kind: all), or one line per
+	rule with --list. `--project` (handled by the command table) and SESSION_MASTER_PROJECT_ID pick the registered project."""
 	args = list(args)
-	usage = "usage: master.py rules [--kind K[,K]] [--list]"
+	usage = "usage: master.py rules [--project KEY] [--kind K[,K]] [--list]"
 	kind = M._opt(args, "--kind", usage=usage)
 	listing = "--list" in args
 	rest = [a for a in args if a != "--list"]
@@ -189,24 +210,26 @@ def cli(args):
 	return 0
 
 
-def brief_text(text, kinds, absolute=False):
+def brief_text(text, kinds, absolute=False, key=None):
 	"""Brief TEXT whose "read the whole rules file" is replaced by the `rules --kind` command; ABSOLUTE: full paths (work in another
-	repo). Without that sentence the text stays as it is and a note is printed."""
-	name = rules_file()
+	repo). KEY: the registered project whose hard rules apply (its key goes into the command). Without that sentence the text stays
+	as it is and a note is printed."""
+	own = bool(key and key != "home")
+	name = rules_name(key) if own else rules_file()
 	old = re.search(r"Read (?:%s|docs/hard-rules\.md) first(?: \(whole\))?" % re.escape(name), text)
 	if not old:
 		print("# master.py brief: --kind has no effect: the template has no \"Read %s first (whole)\"" % name, file=sys.stderr)
 		return text
 	script = M.KIT_REL + "/master.py"
 	full = name
-	if absolute:
+	if absolute or own:
 		script, full = os.path.join(M.KIT_DIR, "master.py"), os.path.join(M.REPO, name)
 	if " " in script:
 		script = '"%s"' % script
-	line = "Run `python3 -I %s rules --kind %s` first, read its whole output (the hard rules for this job; on an error or cut output read %s whole)" % (
-		script, ",".join(kinds), full)
+	line = "Run `python3 -I %s rules %s--kind %s` first, read its whole output (the hard rules for this job; on an error or cut output read %s whole)" % (
+		script, "--project %s " % key if own else "", ",".join(kinds), full)
 	text = text[:old.start()] + line + text[old.end():]
 	text = re.sub(r"Hard rules read: (?:%s|docs/hard-rules\.md)" % re.escape(name), lambda _m: "Hard rules read: %s (%s)" % (name, ", ".join(kinds)), text)
 	if os.path.isfile(os.path.join(M.REPO, name)):
-		print("# master.py brief: " + summary(*select(read_rules(), kinds), kinds=kinds), file=sys.stderr)
+		print("# master.py brief: " + summary(*select(read_rules(key if own else "home"), kinds), kinds=kinds, key=key if own else "home"), file=sys.stderr)
 	return text

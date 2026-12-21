@@ -50,26 +50,30 @@ def close_proven_statuses(dry):
 	proven = unregistered.finished_without_status(procs, {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}, reports)
 	if not proven:
 		return closed, warnings
-	keep = workdirs.keep_jobs()
+	try:
+		keep = workdirs.keep_jobs(strict=True)
+	except Exception as ex:
+		return closed, ["no report closed: keep-list failed (%s)" % ex]
 	sdir = os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"))
 	sroot = os.path.realpath(sdir)
 	entries = status_files._status_entries(procs)
 	held_parents = {status_files._status_parent(os.path.join(sdir, job + ".md"), entries) for job in keep}
 	live_paths, live_names, live_details = set(), set(), []
-	for e in procs:
-		for field in ("pid", "launcher_pid", "worker_pid"):
-			pid = e.get(field)
-			start = e.get(field.replace("pid", "lstart"))
-			if pid and (processes.proc_alive(dict(pid=pid, lstart=start)) if start else PC.pid_alive(pid) is not False):
-				if e.get("status"):
-					path = status_files.status_abspath(e["status"])
-					live_paths.add(os.path.realpath(status_files._status_parent(path, entries) or path))
-				if e.get("kind") == "agent":
-					live_names.update((e.get("agent"), e.get("agent_id")))
-				else:
-					live_names.add(e.get("owner"))
-					live_details.append(" ".join(e.get(k) or "" for k in ("what", "log", "cmd")))
-				break
+	with processes.proc_table_snapshot():	# one process-table read for all registered PIDs
+		for e in procs:
+			for field in ("pid", "launcher_pid", "worker_pid"):
+				pid = e.get(field)
+				start = e.get(field.replace("pid", "lstart"))
+				if pid and (processes.proc_alive(dict(pid=pid, lstart=start)) if start else PC.pid_alive(pid) is not False):
+					if e.get("status"):
+						path = status_files.status_abspath(e["status"])
+						live_paths.add(os.path.realpath(status_files._status_parent(path, entries) or path))
+					if e.get("kind") == "agent":
+						live_names.update((e.get("agent"), e.get("agent_id")))
+					else:
+						live_names.add(e.get("owner"))
+						live_details.append(" ".join(e.get(k) or "" for k in ("what", "log", "cmd")))
+					break
 	for p, e in proven.items():
 		job = e["agent"]
 		stem = os.path.splitext(os.path.basename(p))[0]

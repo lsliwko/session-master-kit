@@ -180,7 +180,7 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 			if master and threads[n]["turn"] != "master":
 				continue
 			hits += 1
-			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}] {entries.q_title(block)} · {append.entry_project(block)}")
+			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}{', continuous' if entries.q_field(block, 'Continuous') else ''}] {entries.q_title(block)} · {append.entry_project(block)}")
 			if threads[n]["turn"] == "master":
 				print(chat.reply_hint(n, threads[n]))
 		if master:
@@ -194,7 +194,9 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 	if project is not None:
 		opn = [e for e in opn if append.entry_project(e) == project]
 		ans = [e for e in ans if append.entry_project(e) == project]
-	if not opn:
+	listed = {replay.q_num(e) for e in opn}.union(author if show_all else ())	# --all printed the conversations already
+	continuous = [e for e in _continuous_blocks(project, unassigned) if replay.q_num(e) not in listed]
+	if not opn and not continuous:
 		print("no open questions")
 	for e in sorted(opn, key=lambda e: (chat.q_asked_dates(e)[1], replay.q_num(e))):
 		a, l = chat.q_asked_dates(e)
@@ -209,11 +211,41 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 	if opn:
 		nxt = min(opn, key=lambda e: (chat.q_asked_dates(e)[1], replay.q_num(e)))
 		print(f"ASK NEXT: Q{replay.q_num(nxt)} {entries.q_title(nxt)}  (then: master.py q-asked {replay.q_num(nxt)})")
+	shown = {replay.q_num(e) for e in continuous}
+	for e in continuous:
+		print(e if full else f"Q{replay.q_num(e)} [continuous, {entries.q_field(e, 'Status')}] {entries.q_title(e)} · {append.entry_project(e)}")
 	if show_all:
 		for e in ans:
+			if replay.q_num(e) in shown:	# listed above
+				continue
 			names = history._picture_names(e)
 			print(f"Q{replay.q_num(e)} ANSWERED {entries.q_field(e, 'Status')}: {entries.q_title(e)} -> {entries.q_field(e, 'Answer')[:110]}" + (f" | pictures: {names}" if names else ""))
 	print_unhandled_answers(project, unassigned)
+
+
+def _continuous_blocks(project=None, unassigned=False):
+	"""Blocks of the continuous questions in scope, open or not, in number order."""
+	events = store.ledger_events(False)
+	flagged = replay.continuous_questions(events)
+	if not flagged:
+		return []
+	author = {}
+	opened, closed = replay.ledger_replay("q", events, author=author)
+	return sorted((b for b in opened + closed + list(author.values()) if replay.q_num(b) in flagged
+	               and (not unassigned or field_cmds.is_unassigned(b)) and (project is None or append.entry_project(b) == project)), key=replay.q_num)
+
+
+def set_question_continuous(n, continuous, revision):
+	"""Set or clear the Continuous flag of question N for the displayed revision. A continuous question is never closed:
+	a closed one reads as answered again, and every close is refused until the user clears the flag in the dashboard."""
+	if not places.ledger_mode():
+		raise KitError("Continuous questions need the ledger. Run master.py ledger-import first.")
+	if type(continuous) is not bool:
+		raise KitError("Continuous must be true or false.")
+	ev = {"kind": "q", "id": n, "event": "continuous", "continuous": continuous, "_revision": revision}
+	append.ledger_append([ev])
+	chat._item_event_saved(ev)
+	print(f"Q{n} saved")
 
 
 def q_asked(n, reason=None):
@@ -289,6 +321,8 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 	CLOSURE "master" (q-done only, with track=False) stores the event key `closure`="master": the explicit marker of a close without an answer."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
+	if not track and places.ledger_mode() and n in replay.continuous_questions(store.ledger_events(False)):
+		raise KitError(append.continuous_refusal(n))	# also checked under the ledger lock
 	read = store._AnswerRead()
 	_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)

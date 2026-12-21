@@ -65,16 +65,16 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
-| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `doc_benchmark`, `embedding_queue`, `embedding_sources`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `doc_benchmark`, `embedding_queue`, `embedding_sources`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
-| `install` | `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
+| `install` | `favicon`, `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
 | `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `fact_cache`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `progress`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
 | `pluginhost` | `drift`, `facade`, `loader`, `names` |
 | `project` | `config`, `folders`, `record`, `registry` |
-| `providers` | `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
+| `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
 | `search` | `catalog`, `code_search`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `search_mcp` |
-| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `tier_notice` |
+| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `services`, `tier_notice` |
 | `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `work_sweep` |
 | `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
 | `workers` | `cli`, `controller`, `records`, `runner` |
@@ -156,7 +156,10 @@ and adds a turn. A handling receipt names that turn. Task dependencies, progress
 Writers validate permissions and current revisions under the project lock before replacing the active file. At 4 MiB the next
 writer seals the segment in `ledger.jsonl.history/` and verifies a snapshot before starting the next segment. Keep this folder
 with the ledger. The reader loads the latest verified snapshot, then replays the remaining lines. Missing or invalid snapshots
-can be rebuilt from the ordered JSONL segments. Archiving a closed item changes its visibility without removing its history.
+can be rebuilt from the ordered JSONL segments. Older question turns stay out of the snapshot; a `.past` file beside it holds them,
+bound to the snapshot by checksum, and otherwise they are read from the sealed segments when first needed. Readers in one process
+share one restore while the ledger files are unchanged; a writer restores afresh under the lock and publishes from that restore.
+Archiving a closed item changes its visibility without removing its history.
 
 ## Where to add things
 

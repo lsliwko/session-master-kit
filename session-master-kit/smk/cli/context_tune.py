@@ -10,8 +10,9 @@ from smk.session.home import P
 from smk.base.flat import submod as _submod
 
 
-CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude | --apply-gemini] [--settings FILE]\n"
+CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]\n"
                       "       master.py context-tune --history [N] [--model MODEL] [--json]\n")
+APPLY_ITEMS = ("windows", "output-style", "builtin-mcp")	# what `--apply-claude --only` selects; a built-in server name selects that server
 
 
 def _ktok(v):
@@ -90,19 +91,23 @@ def _context_tune_apply(T, doc, model, dry):
 
 
 def context_tune_cmd(args):
-	"""`context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--settings FILE]] | --history [N]`: per-model master limits.
+	"""`context-tune [--json] [--dry-run] [--ledger FILE] [--apply-claude [--only ITEMS] [--settings FILE]] | --history [N]`: per-model master limits.
 
 	Reads <state>/session-stats.jsonl (or FILE), prints per model the inputs (sessions, start and warm-up context, growth, restart
 	cost) and the result (optimum, recommended and active limit, cost per useful request), or the JSON document, and saves it to
 	<state>/context-limits.json plus one history line per model unless --dry-run. --history [N] prints the newest N history lines
 	and the recommendation trend instead. The tuning only recommends: `--apply MODEL` makes the recommended hard and soft limit of MODEL its active
 	limit (also when the tuning is off; a native Claude window that is already set in the settings file moves with it). --apply-claude also writes `modelSettings.<model>.autoCompactWindow` for the Claude models into the Claude
-	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json). --apply-gemini writes
+	settings file (default: main_context.auto_compact.claude_settings, else .claude/settings.local.json); when that file is the
+	project's .claude/settings.local.json it also sets `outputStyle` to the recommended style unless a settings level already
+	chooses another one (apply_output_style of the provider "claude"), and switches off the built-in MCP servers the provider
+	recommends (apply_builtin_mcp). `--only ITEM[,ITEM]` limits --apply-claude to some of these items (APPLY_ITEMS, or the name
+	of one built-in server). --apply-gemini writes
 	model.compressionThreshold (default: main_context.auto_compact.gemini_settings, else .gemini/settings.json).
 	Returns the exit code (2 = bad arguments or unwritable settings file).
 	"""
 	T = _submod("context_tuning")
-	known = ("--json", "--dry-run", "--apply", "--apply-claude", "--apply-gemini", "--ledger", "--settings", "--history", "--model")
+	known = ("--json", "--dry-run", "--apply", "--apply-claude", "--apply-gemini", "--ledger", "--settings", "--history", "--model", "--only")
 	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
 	if bad:
 		sys.stderr.write(CONTEXT_TUNE_USAGE + "  unknown option: %s\n" % bad[0])
@@ -116,6 +121,15 @@ def context_tune_cmd(args):
 	main_cfg = home.CONFIG.get("main_context") if isinstance(home.CONFIG.get("main_context"), dict) else {}
 	ledger = options._opt(args, "--ledger")
 	apply_model = options._opt(args, "--apply", usage=CONTEXT_TUNE_USAGE)
+	claude = P.provider("claude")
+	servers = [name for name, _ in claude.BUILTIN_MCP_OFF]
+	only = options._opt(args, "--only", usage=CONTEXT_TUNE_USAGE)
+	if only is not None:
+		only = {item.strip() for item in only.split(",") if item.strip()}
+		unknown = sorted(only - set(APPLY_ITEMS) - set(servers))
+		if "--apply-claude" not in args or not only or unknown:
+			sys.stderr.write(CONTEXT_TUNE_USAGE + "  --only needs --apply-claude and items of: %s\n" % ", ".join(APPLY_ITEMS + tuple(servers)))
+			return 2
 	gemini_target = None
 	if "--apply-gemini" in args:
 		gemini_target = options._opt(args, "--settings", usage=CONTEXT_TUNE_USAGE)
@@ -174,18 +188,36 @@ def context_tune_cmd(args):
 	if "--apply-claude" in args:
 		target = options._opt(args, "--settings") or T.compact_config(main_cfg)["claude_settings"] or P.provider("claude").COMPACT_SETTINGS_FILE
 		path = target if os.path.isabs(target) else os.path.join(home.PROJECT, target)
-		windows = T.claude_windows(doc, home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), P, home.STATE)
-		try:
-			changes = T.apply_claude_windows(path, windows, P.write_atomic, dry_run=dry)
-		except (OSError, ValueError) as ex:
-			sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
-			return 2
-		if not windows:
-			print("apply-claude: no Claude model in the statistics yet; nothing written")
-		for model, old, new in changes:
-			print("apply-claude: %s autoCompactWindow %s -> %d%s" % (model, old if old is not None else "unset", new, " (dry run)" if dry else ""))
-		if windows and not changes:
-			print("apply-claude: %s already up to date" % path)
+		wanted = lambda item: only is None or item in only
+		if wanted("windows"):
+			windows = T.claude_windows(doc, home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), P, home.STATE)
+			try:
+				changes = T.apply_claude_windows(path, windows, P.write_atomic, dry_run=dry)
+			except (OSError, ValueError) as ex:
+				sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
+				return 2
+			if not windows:
+				print("apply-claude: no Claude model in the statistics yet; no window written")
+			for model, old, new in changes:
+				print("apply-claude: %s autoCompactWindow %s -> %d%s" % (model, old if old is not None else "unset", new, " (dry run)" if dry else ""))
+			if windows and not changes:
+				print("apply-claude: %s already up to date" % path)
+		styles, offs = [], []
+		picked = [s for s in servers if wanted("builtin-mcp") or wanted(s)]
+		if os.path.abspath(path) == os.path.abspath(os.path.join(home.PROJECT, claude.COMPACT_SETTINGS_FILE)):	# never another file
+			try:
+				if wanted("output-style"):
+					styles = claude.apply_output_style(home.PROJECT, P.write_atomic, dry_run=dry)
+				if picked:
+					offs = claude.apply_builtin_mcp(home.PROJECT, P.write_atomic, servers=picked, dry_run=dry)
+			except (OSError, ValueError) as ex:
+				sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
+				return 2
+		for old, new in styles:
+			print("apply-claude: %s %s -> %s (%s)%s" % (claude.OUTPUT_STYLE_KEY, old if old is not None else "unset", new,
+			      claude.OUTPUT_STYLE_NOTE, " (dry run)" if dry else ""))
+		for name, setting in offs:
+			print("apply-claude: %s off: %s (%s)%s" % (name, setting, claude.BUILTIN_MCP_NOTE, " (dry run)" if dry else ""))
 	if "--apply-gemini" in args:
 		target = os.path.expanduser(gemini_target or T.compact_config(main_cfg)["gemini_settings"] or P.provider("gemini").COMPACT_SETTINGS_FILE)
 		path = target if os.path.isabs(target) else os.path.join(home.PROJECT, target)

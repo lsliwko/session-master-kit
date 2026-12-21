@@ -1,5 +1,6 @@
 """Transcripts: provider formats, project fit, tail readers and the parsing of a record."""
 import json
+import re
 
 from smk.base import timefmt
 from smk.providers.protocol import protocol_owner
@@ -204,7 +205,13 @@ def last_model(path, main_only=True, nbytes=262144, fmt=None):
 
 def _iso_to_epoch(s):
 	"""UTC transcript timestamp at second precision."""
-	return timefmt.parse_utc(str(s)[:19], "%Y-%m-%dT%H:%M:%S")
+	if not isinstance(s, str):
+		return None
+	# Drop fractional seconds of any length, but keep the offset for conversion.
+	suffix = re.fullmatch(r"(?:[.,]\d+)?(?:[Zz]|([+-]\d{2}:?\d{2}))?", s[19:])
+	if not suffix:
+		return None
+	return timefmt.parse_utc(s[:19] + (suffix[1] or "Z"), "%Y-%m-%dT%H:%M:%S%z")
 
 
 def last_request_timestamp(path, main_only=False, nbytes=524288):

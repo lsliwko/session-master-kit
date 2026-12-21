@@ -38,8 +38,11 @@ class Provider(object):
 	DIRS = ()	# home folders that show the host is installed
 	ENVS = ()	# environment variables that show the host is installed or configured
 	SESSION_ENVS = ()	# variables only a running session of this host sets
+	THREAD_ID_ENV = None	# variable holding the host thread id of a running session, when the host has one
 	SESSION_ID_ENVS = ()	# variables that hold the session id
 	PID_ENVS = ()	# variables that hold the session process id
+	SERVICE_ENV_DROP = ()	# further per-session variables a long-running service must not keep (session_envs, thread id and pids are dropped too)
+	SERVICE_ENV_PREFIXES = ()	# name prefixes of per-session variables (messaging sockets, tokens) a service must not keep
 	RAG_DIR_ENVS = ()	# older host-specific names of SESSION_MASTER_RAG_DIR (the search index folder)
 	PROJECT_DIR_ENVS = ()	# legacy aliases of SESSION_MASTER_PROJECT_DIR
 	MASTER_DIR_ENVS = ()	# legacy aliases of SESSION_MASTER_DIR
@@ -68,6 +71,8 @@ class Provider(object):
 	COMPACT_SETTING = ""	# where the host's own auto-compaction threshold is set ("" = no setting known)
 	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_compact_windows() writes by default ("" = the host has no such setting)
 	COMPACT_MARGIN = 0	# tokens below its configured window at which the host compacts on its own
+	CONTEXT_DEFAULTS = {}	# kit defaults where the project sets none: soft, hard (master), agent (sub-agent cap), min_hard_limit (tuning floor), compact_buffer
+	CONTEXT_DEFAULT_TIERS = ()	# model tiers CONTEXT_DEFAULTS applies to (empty = every tier)
 
 	# ---- dashboard ----
 	CHART_LABEL = ""	# label of this provider's own series in the token chart ("" = counted only under "All providers")
@@ -161,6 +166,10 @@ class Provider(object):
 	def session_title(self, pid):
 		"""Return the title the host shows for the session with process PID, or "" when the host exposes none."""
 		return ""
+
+	def applySessionOptimizations(self, project_dir, master):
+		"""Return a warning and a suggested inbox message, or None. Never change session settings."""
+		return None
 
 	def session_env_extra(self, ids, pid):
 		"""Add host-specific session ids (messaging socket, ...) of the session with process PID to the dict IDS."""
@@ -305,6 +314,14 @@ class Provider(object):
 		if events is None:
 			return None
 		return len(events), ({k: events[-1][k] for k in self._SUMMARY_KEYS} if events else None)
+
+	def mcp_context(self, project_dir, session_id, path=None):
+		"""Return the MCP part the host sends with every request of a session, or None when its session files do not show it.
+
+		The answer is {"tokens", "servers": [{"name", "tokens", "tools"}], "estimate": True}, largest server first: tool names,
+		server instructions and tool schemas that are always loaded, estimated at four characters per token.
+		"""
+		return None
 
 	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
 		"""Return the compactions of a session, oldest first, as detail dicts (see _compaction_detail), or None without a source.
@@ -528,11 +545,37 @@ class Provider(object):
 		"""Return the window the host settings file SETTINGS_PATH already holds for MODEL, or None (no file, no entry, no such setting)."""
 		return None
 
+	# ---- recommended output style ----
+	OUTPUT_STYLE_KEY = ""	# host settings key of the output style ("" = the host has no such setting)
+	OUTPUT_STYLE = ""	# the style the kit recommends
+	OUTPUT_STYLE_NOTE = ""	# when the host picks up a changed style
+
+	def output_style_change(self, project_dir):
+		"""Return (old, new) when PROJECT_DIR's host settings should get the recommended output style, else None."""
+		return None
+
+	def apply_output_style(self, project_dir, write_atomic, dry_run=False):
+		"""Write the recommended output style into PROJECT_DIR's host settings; return the [(old, new)] changes."""
+		return []
+
+	# ---- built-in MCP servers recommended off ----
+	BUILTIN_MCP_OFF = ()	# ((server name, host setting that switches it off), ...); () = the host has none
+	BUILTIN_MCP_NOTE = ""	# when the host picks up the change
+
+	def builtin_mcp_changes(self, project_dir, servers=None):
+		"""Return [(server, setting)] for the built-in MCP servers (of SERVERS when given) PROJECT_DIR's host settings should switch off."""
+		return []
+
+	def apply_builtin_mcp(self, project_dir, write_atomic, servers=None, dry_run=False):
+		"""Switch off the recommended built-in MCP servers in PROJECT_DIR's host settings; return the [(server, setting)] changes."""
+		return []
+
 	# Foreground execution. Header providers stream launch metadata, response providers start at exec.
 	AGENT_STARTUP = None
 	AGENT_DEFAULT = False
 	AGENT_SESSION_KEY = None
 	AGENT_OUTPUTS = ()
+	AGENT_LEAN_TOOLS = ()	# tools of a lean agent start; () = the host has no lean start
 	AGENT_REQUIRES_STATUS = False
 
 	def agent_prompt(self, work):
@@ -549,6 +592,18 @@ class Provider(object):
 		"""Resolve the worker program before changing job outputs."""
 		return self.P.PC.find_program(program)
 
+	def agent_environment(self, env, config):
+		"""Return the environment of a child agent (default: unchanged)."""
+		return env
+
+	def service_environment(self, env):
+		"""Return ENV without the variables that belong to one running session of this host: a service outlives that session."""
+		drop = set(self.SESSION_ENVS) | set(self.SESSION_ID_ENVS) | set(self.PID_ENVS) | set(self.SERVICE_ENV_DROP)
+		if self.THREAD_ID_ENV:
+			drop.add(self.THREAD_ID_ENV)
+		prefixes = tuple(self.SERVICE_ENV_PREFIXES)
+		return {k: v for k, v in env.items() if k not in drop and not (prefixes and k.startswith(prefixes))}
+
 	def agent_resume(self, args, session, effort):
 		"""Address a saved conversation, preserving its effort."""
 		raise ValueError(f"{self.NAME}: resume not supported")
@@ -556,6 +611,16 @@ class Provider(object):
 	def agent_extra(self, args, extra):
 		"""Validate additional launch arguments."""
 		raise ValueError(f"{self.NAME}: extra arguments not supported")
+
+	def agent_start(self, config, root, tools=(), servers=(), full=False):
+		"""Return the start options to persist and reapply on resume; None is the CLI's normal start."""
+		if tools or servers:
+			raise ValueError("--with-tools and --with-mcp are only supported for Claude")
+		return None
+
+	def agent_start_args(self, args, start, root, work):
+		"""Apply the saved start options to ARGS (none for this provider)."""
+		return args
 
 	def recover_session(self, work):
 		"""Read legacy provider metadata from an explicit work directory."""

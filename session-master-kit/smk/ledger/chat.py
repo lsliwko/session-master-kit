@@ -12,6 +12,8 @@ from smk.ledger import views
 from smk.ledger import archive
 from smk.ledger import append
 
+TITLE_MAX = 120
+
 
 def reply_hint(n, thread):
 	"""Keep message and project text out of hook commands, including when the master must choose a project."""
@@ -35,9 +37,10 @@ def pending_questions():
 	return hints + host.message_reminders(events)
 
 
-def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None, bookmark=False):
+def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None, bookmark=False,
+               continuous=False):
 	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates.
-	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`)."""
+	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`). CONTINUOUS sets the flag of a new question."""
 	if not places.ledger_mode():
 		raise KitError("Conversations need the ledger. Run master.py ledger-import first.")
 	ev = {"kind": "q", "event": action, "id": n}
@@ -61,7 +64,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	if action == "ask":
 		ev.update(entries._named_home_owner(project))
 		ev.update(title=text.strip().splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
-		n = append.ledger_append([ev], new_kind="q", bookmark_new=bookmark)
+		n = append.ledger_append([ev], new_kind="q", bookmark_new=bookmark, continuous_new=continuous)
 		ev["id"] = n
 	else:
 		if (action == "set" and topic is None) or (action == "reply" and project is not None):
@@ -108,6 +111,19 @@ def set_question_bookmark(n, bookmarked):
 	if type(bookmarked) is not bool:
 		raise KitError("Bookmarked must be true or false.")
 	append.ledger_append([{"kind": "q", "id": n, "event": "bookmark", "bookmarked": bookmarked}])
+
+
+def set_question_title(n, title, revision):
+	"""Rename question N in any turn through one revision-guarded event; the number, messages, turn and read receipt stay as they are."""
+	if not places.ledger_mode():
+		raise KitError("Titles need the ledger. Run master.py ledger-import first.")
+	title = title.strip() if isinstance(title, str) else ""
+	if not 1 <= len(title) <= TITLE_MAX or any(not ch.isprintable() for ch in title):
+		raise KitError(f"A title needs 1 to {TITLE_MAX} printable characters on one line.")
+	ev = {"kind": "q", "id": n, "event": "set", "title": title, "_revision": revision}
+	append.ledger_append([ev])
+	_item_event_saved(ev)
+	print(f"Q{n} saved")
 
 
 def set_question_read(n, read, revision=None):

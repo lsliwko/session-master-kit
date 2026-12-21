@@ -9,6 +9,7 @@ _KL = sys.modules["smk_kit_loader"]
 P = _KL.providers(KIT_DIR)
 
 from smk import project as _project  # noqa: E402
+from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, _cfg, STATE = _REC.path, _REC.config, _REC.state
 GUARD_CFG = _cfg.get("reread_guard") if isinstance(_cfg.get("reread_guard"), dict) else {}
@@ -129,8 +130,9 @@ def main():
 	elif rec["count"] == 1 and _is_kit_module(rel):
 		msg = f"TOKEN TIP: avoid reading `{rel}` directly; run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
 		_emit_nudge(proto, data, sid, msg)
-	elif rec["count"] == 1 and not rk and LARGE_FILE_LINES > 0 and not _is_doc(rel) and _count_lines_capped(abs_fp, LARGE_FILE_LINES) > LARGE_FILE_LINES:
-		msg = f"LARGE FILE TIP: `{rel}` has >{LARGE_FILE_LINES} lines; next time try `python3 -I {SEARCH_DIR}/code-search.py outline {rel}` or pass line ranges to save context tokens."
+	elif (rec["count"] == 1 and not rk and LARGE_FILE_LINES > 0 and not _is_doc(rel) and not tier_notice.is_binary(abs_fp)
+	      and _count_lines_capped(abs_fp, LARGE_FILE_LINES) > LARGE_FILE_LINES and tier_notice.once(STATE, sid, "large-file")):
+		msg = f"LARGE FILE TIP: `{rel}` >{LARGE_FILE_LINES} lines; use `python3 -I {SEARCH_DIR}/code-search.py outline {rel}` or line ranges next time."
 		_emit_nudge(proto, data, sid, msg)
 	else:
 		P.emit_post_tool_noop(proto)

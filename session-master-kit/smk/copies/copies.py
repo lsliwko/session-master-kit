@@ -152,8 +152,12 @@ def _now():
 
 
 def default_source(project=None):
-	"""Return the folder copies are made from: config copies.source, else the project folder."""
+	"""Return the folder copies are made from: config copies.source, else the project folder. The folder of an added registered
+	project always wins over copies.source, which names a source of the home project."""
 	src = _cfg().get("source")
+	reg = getattr(M, "PROJECTS", None)
+	if project and reg and reg.of(project) not in (None, "home"):
+		return project
 	return _abs(src) if src else project or M.PROJECT
 
 

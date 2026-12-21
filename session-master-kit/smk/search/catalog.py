@@ -139,7 +139,7 @@ def byte_limit(role):
     return 32_000_000 if role == "ledger" else data_index.SOURCE_BYTES
 
 
-def update(db, root, project, sources, paths, allow_path, metrics):
+def update(db, root, project, sources, paths, metrics):
     """Replace changed file ranges inside the caller's transaction. Partial scans retain unrelated rows."""
     prior = db.execute("select v from meta where k='catalog'").fetchone()
     if not prior and not sources:
@@ -162,7 +162,7 @@ def update(db, root, project, sources, paths, allow_path, metrics):
         for pattern in patterns:
             for item in Path(root).glob(pattern):
                 rel = item.relative_to(root).as_posix()
-                if (paths is not None and rel not in paths) or (allow_path and not allow_path(rel)):
+                if paths is not None and rel not in paths:
                     continue
                 if (data_index.SOURCE_EXCLUDE.search(rel) or not data_index.inside_source(root, rel)
                         or not item.is_file()):

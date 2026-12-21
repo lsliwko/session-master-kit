@@ -94,7 +94,27 @@ class EmbeddingSources(unittest.TestCase):
 		self.api.sent.clear()
 		self.sources.warm_batch(self.key, texts)
 		self.assertEqual(self.api.sent, [])
-		self.api.answer = lambda text: [3, 4]
+
+		def scans():
+			"""Read the same source counts that the dashboard polls during inference."""
+			panel = api_panels._panel_sqlite({"general_settings": self.api.settings}, [])
+			return panel.get("question_scan"), panel["docs_scan"]
+
+		ledger = self.sources.shared.ledger
+		snapshot = ledger.question_snapshot
+		discovery, progress = [], []
+
+		def discover(**kwargs):
+			"""Observe the panel before the ledger has supplied a total."""
+			discovery.append(scans())
+			return snapshot(**kwargs)
+
+		def answer(_text):
+			"""Record the counts while each passage is still in flight."""
+			progress.append(scans())
+			return [3, 4]
+
+		self.api.answer = answer
 		client = self.api.client
 		route = "/api/v2/sqlite/embeddings/rebuild"
 		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
@@ -115,9 +135,18 @@ class EmbeddingSources(unittest.TestCase):
 			self.assertEqual(client.request("POST", route, headers, body)[0], 409)
 			self.assertEqual([row["id"] for row in self.api.search()], [1, 3])
 			self.assertEqual(self.api.sent, [])
-			with patch.object(wake, "wait", side_effect=lambda delay: stop.set() if delay >= queue._POLL else None):
-				queue._run(stop, wake)
+			with patch.object(queue, "_BATCH", 2), patch.object(ledger, "question_snapshot", side_effect=discover):
+				with patch.object(wake, "wait", side_effect=lambda delay: stop.set() if delay >= queue._POLL else None):
+					queue._run(stop, wake)
 			self.assertCountEqual(self.api.sent, texts)
+			self.assertIn((dict(processed=0, total=None), None), discovery)
+			# The two messages of archived Q2 straddle batches. It counts only after the reply finishes.
+			self.assertEqual(progress[:5], [(dict(processed=n, total=4), None) for n in (0, 0, 2, 2, 3)])
+			for questions, docs in progress[5:]:
+				self.assertIsNone(questions)
+				self.assertIsNotNone(docs)
+			self.assertEqual(scans(), (None, None))
+			self.assertIsNone(queue.question_progress())
 			panel = api_panels._panel_sqlite({"general_settings": self.api.settings}, [])
 			self.assertFalse(panel["embedding_rebuild"]["running"])
 			self.assertIn("Rebuilt", panel["embedding_rebuild"]["message"])
@@ -134,12 +163,24 @@ class EmbeddingSources(unittest.TestCase):
 		"""A model failure unlocks the action without losing working vectors or retrying a forced pass."""
 		from smk.dashboard import embedding_queue as queue
 		self.sources.warm_batch(self.key, self.sources.question_texts())
-		self.api.answer = lambda text: []
+		self.api.save(semantic_questions=False, semantic_docs=False)
+		progress = []
+
+		def invalid(_text):
+			"""Fail a batch while Questions progress is visible."""
+			progress.append(queue.question_progress())
+			return []
+
+		self.api.answer = invalid
 		with patch.object(queue, "Thread") as thread, queue.running():
 			stop, wake = thread.call_args.kwargs["args"]
 			self.assertTrue(queue.request_rebuild(self.key))
 			queue._rebuild_all(self.key, stop, wake)
 			self.assertIn("failed", queue.rebuild_status()["message"])
+			self.assertIn(dict(processed=0, total=4), progress)
+			self.assertIsNone(queue.question_progress())
+			self.assertIsNone(queue.docs_progress())
+			self.api.save()
 			self.api.sent.clear()
 			self.sources.warm_batch(self.key, self.sources.question_texts())
 			self.assertEqual(self.api.sent, [])

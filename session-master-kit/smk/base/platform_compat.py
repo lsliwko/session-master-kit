@@ -410,6 +410,25 @@ def pid_alive(pid):
 		return None
 
 
+def pid_zombie(pid):
+	"""True when PID has exited but its parent has not reaped it yet (state Z: /proc on Linux, else `ps`), False when it is not a
+	zombie, None when the state cannot be read (no /proc and no ps). Windows has no zombies."""
+	if is_windows():
+		return False
+	try:
+		pid = int(pid)
+		if has_proc():
+			with open("/proc/%d/stat" % pid, "rb") as f:
+				s = f.read().decode("utf-8", "replace")
+			return s[s.rfind(")") + 2:].split()[0] == "Z"
+		out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, **text_kwargs(), timeout=5).stdout
+	except FileNotFoundError:
+		return False if has_proc() else None
+	except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+		return None
+	return out.strip().startswith("Z")
+
+
 def is_orphan(row, by_pid):
 	"""True when ROW's parent is gone: init (pid 1) on POSIX, absent from BY_PID (dict pid -> row) on Windows."""
 	if is_windows():
@@ -1784,7 +1803,7 @@ def stop_process_wait(pid, grace=5.0, *, still_owned, group=False):
 			return False
 		end = time.monotonic() + wait
 		while True:
-			if pid_alive(pid) is False:
+			if pid_alive(pid) is False or pid_zombie(pid) is True:	# an unreaped zombie has exited too
 				return True
 			if time.monotonic() >= end:
 				break

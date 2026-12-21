@@ -37,7 +37,7 @@ def prompt_hook():
 	extra = [session_start.resume_master(data)]	# before anything that elects a new master
 	extra.append(_master_model_warning(data))
 	reasons = common.guard_reasons(data)
-	if reasons:
+	if reasons and common.first_hook(data, "critical", "prompt-hook"):	# main-context-hook.py carries the same line
 		extra.append(_submod("precompact_guard").critical_text(reasons, "prompt"))
 	common._context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto, extra=extra)
 	return 0

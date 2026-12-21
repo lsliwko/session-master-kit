@@ -9,9 +9,24 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 
 from provider_base import Provider
+from smk.session import identity
+from smk.providers.compact_advice import compact_advice as _compact_advice
+
+
+def _names_server(entries, name):
+	"""True when the MCP server list ENTRIES (allowedMcpServers / deniedMcpServers) has an entry with serverName NAME."""
+	return isinstance(entries, list) and any(isinstance(e, dict) and e.get("serverName") == name for e in entries)
+
+
+def _mcp_server(name):
+	"""Return the server part of an MCP tool name `mcp__<server>__<tool>`, else None."""
+	parts = name.split("__", 2) if isinstance(name, str) else ()
+	return parts[1] if len(parts) == 3 and parts[0] == "mcp" and parts[1] and parts[2] else None
 
 
 class ClaudeProvider(Provider):
@@ -28,6 +43,8 @@ class ClaudeProvider(Provider):
 	SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID")	# variables that only a running Claude Code session sets
 	SESSION_ID_ENVS = ("CLAUDE_CODE_SESSION_ID",)
 	PID_ENVS = ("CLAUDE_SESSION_PID",)
+	SERVICE_ENV_DROP = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SSE_PORT", "AI_AGENT")
+	SERVICE_ENV_PREFIXES = ("CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_")
 	PROJECT_DIR_ENVS = ("CLAUDE_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CLAUDE_MASTER_DIR",)
 	RAG_DIR_ENVS = ("CLAUDE_RAG_DIR",)
@@ -35,6 +52,11 @@ class ClaudeProvider(Provider):
 	NATIVE_AGENT_LAUNCHES = {"native_fresh": ("Agent", {})}
 	EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--effort"
+	AGENT_STARTUP = "response"
+	AGENT_SESSION_KEY = "SESSION"
+	AGENT_OUTPUTS = ("claude.stderr.log", "claude-mcp.json")
+	AGENT_LEAN_TOOLS = ("Bash", "Read", "Edit", "Write")
+	_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 	PROJECT_DIRS = (".claude",)
 	INSTRUCTION_FILES = ("CLAUDE.md",)
 	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
@@ -77,6 +99,16 @@ class ClaudeProvider(Provider):
 	COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
 	_COMPACT_MIN_WINDOW = 100000	# smallest autoCompactWindow Claude Code accepts
 	MODEL_WINDOWS = {"haiku": 200000, "sonnet": 1000000, "opus": 1000000, "fable": 1000000}
+	CONTEXT_DEFAULTS = {"soft": 115000, "hard": 150000, "agent": 150000, "min_hard_limit": 150000, "compact_buffer": 34000}
+	CONTEXT_DEFAULT_TIERS = ("top", "mid", "default")	# the deep tier keeps the general defaults
+	OUTPUT_STYLE_KEY = "outputStyle"	# settings key of the output style; written to COMPACT_SETTINGS_FILE by `context-tune --apply-claude`
+	OUTPUT_STYLE = "Concise"	# built-in Claude Code output style recommended for kit sessions
+	OUTPUT_STYLE_NOTE = "applies after /clear or a restart"	# Claude Code reads a style changed in a settings file at session start
+	# Built-in MCP servers whose tool definitions and instructions join every session that connects them, and the project-local
+	# setting that keeps each one off: a deniedMcpServers entry (Claude in Chrome has no project-level switch of its own) or
+	# enableArtifact = false (project and local settings may only turn Artifacts off).
+	BUILTIN_MCP_OFF = (("claude-in-chrome", "deniedMcpServers"), ("claude-artifacts", "enableArtifact"))
+	BUILTIN_MCP_NOTE = "applies to new sessions"
 	HELPER_CLI = {"bins": ("claude",), "model": "haiku", "model_flag": ["--model"],
 	              "argv": ["-p", "--no-session-persistence", "--safe-mode", "--tools="]}
 	HOOK_TEMPLATE_HOSTS = {"claude": "claude"}	# installer --provider names -> this provider
@@ -178,7 +210,7 @@ class ClaudeProvider(Provider):
 				files.extend((mt, path, os.path.basename(folder)) for mt, path in self._native_entries(sub) if mt >= now - 86400)
 			if len(files) >= 512:
 				break
-		jobs = []
+		seen = []
 		for modified, path, parent in sorted(files, reverse=True)[:64]:
 			aid = self.transcript_agent_id(path)
 			if not all(re.fullmatch(r"[\w-]{1,128}", s) for s in (aid, parent)):
@@ -190,21 +222,137 @@ class ClaudeProvider(Provider):
 					        or first.get("sessionId") != parent or not os.path.isabs(first["cwd"])
 					        or os.path.realpath(first["cwd"]) != os.path.realpath(project_dir)):
 						continue
-					stream.seek(max(0, stream.seek(0, 2) - 65536))
-					last = json.loads(stream.read(65536).rstrip(b"\r\n").rsplit(b"\n", 1)[-1])
-				state = "UNKNOWN"
-				if (last.get("type") == "assistant" and last.get("agentId") == aid and last.get("sessionId") == parent
-				        and last.get("isSidechain") is True and last.get("cwd") == first["cwd"]):
-					stop = last["message"].get("stop_reason")
-					if stop in ("end_turn", "stop_sequence"):
-						state = "DONE"
-					elif stop == "tool_use" and self._native_activity(last.get("timestamp"), modified, now):
-						state = "RUNNING"
-				finished = min(modified, self.P._iso_to_epoch(last.get("timestamp")) or modified) if state == "DONE" else None
-				jobs.append(dict(provider=self.NAME, agent_id=aid, parent=parent, state=state, finished_at=finished))
+					closed, stamp = self._native_tail(stream, aid, parent, first["cwd"])
+				seen.append((aid, parent, closed and min(modified, stamp or modified), max(stamp or 0, modified), self._native_meta(path)))
 			except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
 				continue
+		# Claude Code writes no closing record for a child. The parent transcript holds its task notification.
+		silent = {}
+		for aid, parent, closed, active, _ in seen:
+			if not closed and now - active > 60:
+				silent.setdefault(parent, {})[aid] = active
+		notices = {}
+		for parent, wanted in silent.items():
+			notices.update(self._native_notices(os.path.join(root, parent + ".jsonl"), wanted))
+		jobs = []
+		gone = {}
+		for aid, parent, closed, active, meta in seen:
+			if parent not in gone:
+				gone[parent] = self._native_parent_gone(parent)
+			finished = None
+			if closed:
+				state, finished = "DONE", closed
+			elif aid in notices:
+				state, finished = "DONE", notices[aid] or active
+			elif gone[parent]:
+				state, finished = "DONE", active
+			else:
+				state = "RUNNING" if -5 <= now - active <= 1800 else "UNKNOWN"
+			jobs.append(dict(provider=self.NAME, agent_id=aid, parent=parent, state=state, finished_at=finished, active_at=active, **meta))
 		return jobs
+
+	def _native_tail(self, stream, aid, parent, cwd):
+		"""Return (closed, epoch of the newest message) from the transcript tail; CLOSED is a final assistant record (end_turn)."""
+		end = stream.seek(0, 2)
+		for size in (262144, 2097152):  # one tool result can fill a whole line
+			start = max(0, end - size)
+			stream.seek(start)
+			lines = stream.read(end - start).split(b"\n")
+			if start:
+				lines = lines[1:]  # cut at the start of the window
+			last = None
+			for line in lines:
+				if b'"assistant"' not in line and b'"user"' not in line:
+					continue
+				try:
+					row = json.loads(line)
+					message = row["message"]
+				except (ValueError, KeyError, TypeError):
+					continue
+				if (row.get("type") not in ("assistant", "user") or row.get("agentId") != aid or row.get("sessionId") != parent
+				        or row.get("isSidechain") is not True or row.get("cwd") != cwd or not isinstance(message, dict)):
+					continue
+				stamp = self.P._iso_to_epoch(row.get("timestamp"))
+				if stamp:
+					last = (row["type"] == "assistant" and message.get("stop_reason") in ("end_turn", "stop_sequence"), stamp)
+			if last:
+				return last
+		return False, None
+
+	def _native_notices(self, path, wanted, chunk=1048576, limit=33554432):
+		"""Return {agent id: epoch of its task notification} for the WANTED ids ({id: last activity epoch}) found in the parent transcript
+		PATH. The file is read backwards in chunks, only down to the oldest last activity and at most LIMIT bytes; with a cache, only the
+		part appended since the previous call is read."""
+		cache = self.__dict__.setdefault("_notice_cache", {})
+		found = {}
+		try:
+			with open(path, "rb") as stream:
+				end = stream.seek(0, 2)
+				seen_end, known = cache.get(path, (0, {}))
+				if seen_end > end:
+					seen_end, known = 0, {}
+				found.update({k: v for k, v in known.items() if k in wanted})
+				todo = set(wanted) - set(found)
+				floor = min((wanted[k] for k in todo), default=0) - 120
+				pos, tail, done = end, b"", end
+				while todo and pos > seen_end and end - pos < limit:
+					start = max(seen_end, pos - chunk)
+					stream.seek(start)
+					data = stream.read(pos - start) + tail
+					lines = data.split(b"\n")
+					if pos == end:
+						done = end - len(lines[-1])  # an unfinished last line is read again next time
+						lines = lines[:-1]
+					tail = b""
+					if start > seen_end:
+						tail, lines = lines[0], lines[1:]
+					pos = start
+					oldest = None
+					for line in reversed(lines):
+						stamp = re.search(rb'"timestamp":\s*"([^"]{1,40})"', line)
+						stamp = self.P._iso_to_epoch(stamp[1].decode("ascii", "replace")) if stamp else None
+						oldest = stamp or oldest
+						if not re.match(rb'\{"type":\s*"queue-operation",\s*"operation":\s*"enqueue"', line):
+							continue
+						for note in re.finditer(rb"<task-id>([\w-]{1,128})</task-id>.{0,600}?<status>(\w+)</status>", line, re.S):
+							key = note[1].decode("ascii")
+							if key in todo and note[2] in (b"completed", b"failed", b"killed", b"stopped"):
+								found[key] = stamp
+								todo.discard(key)
+					if oldest and oldest < floor:
+						break
+				cache[path] = (done, {**known, **found})
+		except (OSError, ValueError):
+			return found
+		return found
+
+	def _native_parent_gone(self, parent):
+		"""True when the session record of PARENT names a process that no longer exists; False when unknown or alive."""
+		folder = os.environ.get("SESSION_MASTER_CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+		try:
+			names = [n for n in os.listdir(folder) if n.endswith(".json")]
+		except OSError:
+			return False
+		for name in names:
+			try:
+				with open(os.path.join(folder, name), encoding="utf-8") as f:
+					record = json.load(f)
+				if record.get("sessionId") == parent:
+					return self.P.PC.pid_alive(record.get("pid")) is False
+			except (OSError, ValueError, AttributeError):
+				continue
+		return False
+
+	def _native_meta(self, path):
+		"""Return the optional {description, model} of the child's .meta.json (short plain strings only)."""
+		try:
+			with open(path[:-6] + ".meta.json", encoding="utf-8") as f:
+				data = json.load(f)
+		except (OSError, ValueError):
+			return {}
+		if not isinstance(data, dict):
+			return {}
+		return {k: data[k][:120] for k in ("description", "model") if isinstance(data.get(k), str) and data[k]}
 
 	def discover(self, project_dir):
 		"""Return the Claude Code session records of PROJECT_DIR: {provider, sid, main_path, mtime, files: [(path, kind)]}."""
@@ -338,17 +486,158 @@ class ClaudeProvider(Provider):
 	# ---- native auto-compaction (modelSettings.<model>.autoCompactWindow) ----
 
 	def compact_window(self, hard, agent_cap, native_margin=None):
-		"""Return the autoCompactWindow for a master HARD limit: at least 100000 and at least AGENT_CAP + the ~33k margin.
+		"""Return the autoCompactWindow for a master HARD limit (hard limit + buffer): at least 100000 and at least AGENT_CAP + the ~33k margin.
 
-		The window applies to sub-agents of the same model too; keeping it above the sub-agent cap lets them reach their context-cap
-		message before Claude Code compacts them. With NATIVE_MARGIN (idle-ready compaction) the window is also at least
-		HARD + COMPACT_MARGIN + NATIVE_MARGIN: Claude Code compacts about 33k below the window, so its own compaction only fires
-		after the master's hard limit and the kit decides when to compact.
+		compact_windows() passes AGENT_CAP 0: the window is a project-wide setting of the model, so a sub-agent's own larger cap must
+		not raise it. With NATIVE_MARGIN (idle-ready compaction) the window is also at least HARD + COMPACT_MARGIN + NATIVE_MARGIN:
+		Claude Code compacts about 33k below the window, so its own compaction only fires after the master's hard limit and the kit
+		decides when to compact.
 		"""
 		floor = max(self._COMPACT_MIN_WINDOW, int(hard), int(agent_cap) + self.COMPACT_MARGIN)
 		if native_margin is not None:
 			floor = max(floor, int(hard) + self.COMPACT_MARGIN + int(native_margin))
 		return int(floor)
+
+	def applySessionOptimizations(self, project_dir, master):
+		"""Preview the project's per-model Claude Code windows, the recommended output style and the built-in MCP servers to switch off."""
+		return _compact_advice(self, project_dir, self.LABEL, "modelSettings.{model}.autoCompactWindow",
+		                      lambda t, doc, cfg, settings, state: t.claude_windows(doc, cfg, settings, self.P, state),
+		                      extra=[self._output_style_advice(project_dir), self._builtin_mcp_advice(project_dir)])
+
+	def _builtin_mcp_advice(self, project_dir):
+		"""Return the built-in MCP server item of the session advice ({topic, only, warning, lines}), or None when nothing is recommended."""
+		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
+		try:
+			if self.P.is_home_or_parent(project_dir) or os.path.islink(os.path.dirname(path)) or os.path.islink(path):
+				return None
+			changes = self.builtin_mcp_changes(project_dir)
+		except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+			return None
+		if not changes:
+			return None
+		key = self.COMPACT_SETTINGS_FILE.replace(os.sep, "/")
+		return {"topic": "built-in MCP servers", "only": "builtin-mcp",
+		        "warning": "Switch off the built-in %s MCP servers %s for this project (%s)." % (
+		                   self.LABEL, ", ".join(name for name, _ in changes), self.BUILTIN_MCP_NOTE),
+		        "lines": ["%s off: %s in %s (%s)" % (name, setting, key, self.BUILTIN_MCP_NOTE) for name, setting in changes]}
+
+	def builtin_mcp_changes(self, project_dir, servers=None):
+		"""Return [(server, setting)] for each built-in server of BUILTIN_MCP_OFF (or of SERVERS) that should be switched off in
+		PROJECT_DIR's COMPACT_SETTINGS_FILE; SETTING is the change as text.
+
+		A server needs no change when a settings level (project, project local, user) already switches it off. The user's own choice
+		is kept: an `allowedMcpServers` entry naming the server, or any `enableArtifact` value for Artifacts. Raises ValueError when a
+		settings file exists but is not a JSON object, or when the local `deniedMcpServers` is not a list.
+		"""
+		docs = [self._settings_doc(p)[1] for p in self.settings_files(project_dir)]
+		if not isinstance(docs[1].get("deniedMcpServers", []), list):
+			raise ValueError("%s: deniedMcpServers is not a list" % self.COMPACT_SETTINGS_FILE)
+		changes = []
+		for name, key in self.BUILTIN_MCP_OFF:
+			if servers is not None and name not in servers:
+				continue
+			if any(_names_server(d.get("allowedMcpServers"), name) or _names_server(d.get("deniedMcpServers"), name) for d in docs):
+				continue
+			if key == "enableArtifact":
+				if any("enableArtifact" in d or d.get("disableArtifact") is True for d in docs):
+					continue
+				changes.append((name, "enableArtifact = false"))
+			else:
+				changes.append((name, '%s += {"serverName": "%s"}' % (key, name)))
+		return changes
+
+	def apply_builtin_mcp(self, project_dir, write_atomic, servers=None, dry_run=False):
+		"""Switch off the built-in MCP servers builtin_mcp_changes() recommends (only those in SERVERS when given) in PROJECT_DIR's
+		COMPACT_SETTINGS_FILE.
+
+		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_windows. Returns the list of
+		(server, setting) changes (empty when nothing is recommended). Raises ValueError as builtin_mcp_changes() does.
+		"""
+		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
+		changes = self.builtin_mcp_changes(project_dir, servers)
+		if dry_run or not changes:	# nothing to do: no lock file is created either
+			return changes
+		with self.P.PC.state_files().locked(path):
+			for _ in range(5):
+				before, doc = self._settings_doc(path)
+				changes = self.builtin_mcp_changes(project_dir, servers)
+				if not changes:
+					return []
+				for name, _ in changes:
+					key = dict(self.BUILTIN_MCP_OFF)[name]
+					if key == "enableArtifact":
+						doc["enableArtifact"] = False
+					else:
+						doc.setdefault(key, []).append({"serverName": name})
+				os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+				if self._settings_bytes(path) == before:
+					write_atomic(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+					return changes
+			raise OSError("%s keeps changing; not written" % path)
+
+	def _output_style_advice(self, project_dir):
+		"""Return the output style item of the session advice ({topic, warning, line}), or None when nothing is recommended."""
+		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
+		try:
+			if self.P.is_home_or_parent(project_dir) or os.path.islink(os.path.dirname(path)) or os.path.islink(path):
+				return None
+			change = self.output_style_change(project_dir)
+		except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+			return None
+		if not change:
+			return None
+		key = self.COMPACT_SETTINGS_FILE.replace(os.sep, "/")
+		return {"topic": "output style", "only": "output-style",
+		        "warning": "Set the %s output style to %s (%s)." % (self.LABEL, self.OUTPUT_STYLE, self.OUTPUT_STYLE_NOTE),
+		        "line": '%s = "%s" in %s (currently %s; %s)' % (self.OUTPUT_STYLE_KEY, self.OUTPUT_STYLE, key,
+		                                                     "unset" if change[0] is None else "default", self.OUTPUT_STYLE_NOTE)}
+
+	def output_style_change(self, project_dir):
+		"""Return (old, new) when PROJECT_DIR's COMPACT_SETTINGS_FILE should get `outputStyle` = OUTPUT_STYLE, else None.
+
+		Recommended only while no settings level (project, project local, user) chooses a style other than "default"; any other
+		value is the user's choice and is kept. A local, project or user OUTPUT_STYLE that is already in effect needs no change.
+		OLD is the local value: None (unset) or the "default" string. Raises ValueError when a settings file exists but is not a
+		JSON object.
+		"""
+		shared, local, user = (self._settings_doc(p)[1].get(self.OUTPUT_STYLE_KEY) for p in self.settings_files(project_dir))
+		chosen = [v for v in (local, shared, user) if v is not None and not (isinstance(v, str) and v.lower() == "default")]
+		if any(v != self.OUTPUT_STYLE for v in chosen):
+			return None
+		effective = next((v for v in (local, shared, user) if v is not None), None)
+		return None if effective == self.OUTPUT_STYLE else (local, self.OUTPUT_STYLE)
+
+	def apply_output_style(self, project_dir, write_atomic, dry_run=False):
+		"""Write `outputStyle` = OUTPUT_STYLE into PROJECT_DIR's COMPACT_SETTINGS_FILE when output_style_change() recommends it.
+
+		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_windows. Returns the list of
+		(old, new) changes (empty when nothing is recommended). Raises ValueError when a settings file is not a JSON object.
+		"""
+		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
+		change = self.output_style_change(project_dir)
+		if dry_run or not change:	# nothing to do: no lock file is created either
+			return [change] if change else []
+		with self.P.PC.state_files().locked(path):
+			for _ in range(5):
+				before, doc = self._settings_doc(path)
+				change = self.output_style_change(project_dir)
+				if not change:
+					return []
+				doc[self.OUTPUT_STYLE_KEY] = self.OUTPUT_STYLE
+				os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+				if self._settings_bytes(path) == before:
+					write_atomic(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+					return [change]
+			raise OSError("%s keeps changing; not written" % path)
+
+	def _settings_doc(self, path):
+		"""Return (file bytes, settings object) of the Claude settings file PATH: (None, {}) when it does not exist."""
+		raw = self._settings_bytes(path)
+		text = raw.decode("utf-8") if raw is not None else ""
+		doc = json.loads(text) if text.strip() else {}
+		if not isinstance(doc, dict):
+			raise ValueError("%s is not a JSON object" % path)
+		return raw, doc
 
 	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
 		"""Set `modelSettings.<model>.autoCompactWindow` for each {model: window} in WINDOWS in the Claude settings file SETTINGS_PATH.
@@ -841,6 +1130,65 @@ class ClaudeProvider(Provider):
 				return [dict(detail) for sidechain, detail in rows if is_agent or not sidechain]
 		return super().compaction_events(project_dir, session_id, log_path=log_path)
 
+	def mcp_context(self, project_dir, session_id, path=None):
+		"""Estimate the MCP part of every request from the session transcript, read with the cached compaction reader.
+
+		Counted: the deferred MCP tool names (`deferred_tools_delta`), the server instructions (`mcp_instructions_delta`) and the
+		MCP tool schemas sent in full (the latest `prompt_snapshot.tools`). Schemas fetched later through tool search are not
+		counted. A compaction boundary starts names and instructions again because Claude Code announces them anew after it.
+		"""
+		folder = self.transcript_dir(project_dir)
+		if path:
+			path = os.path.join(folder, path)
+		elif session_id and os.path.basename(session_id) == session_id:
+			candidate = os.path.join(folder, session_id + ".jsonl")
+			path = candidate if self._own(candidate, project_dir) else None
+		rows = self._compaction_records(path, self._mcp_context_row) if path else None
+		if not rows:
+			return None
+		parts = {"names": {}, "instructions": {}, "schemas": {}}
+		for kind, added, removed in rows:
+			if kind == "reset":
+				parts["names"].clear()
+				parts["instructions"].clear()
+				continue
+			if kind == "schemas":
+				parts["schemas"].clear()
+			parts[kind].update(added)
+			for name in removed:
+				parts[kind].pop(name, None)
+		servers = {}
+		for kind, sizes in parts.items():
+			for name, chars in sizes.items():
+				row = servers.setdefault(name if kind == "instructions" else _mcp_server(name), {"chars": 0, "tools": set()})
+				row["chars"] += chars
+				if kind != "instructions":
+					row["tools"].add(name)
+		rows = sorted(({"name": name, "tokens": (row["chars"] + 3) // 4, "tools": len(row["tools"])} for name, row in servers.items()),
+		              key=lambda row: (-row["tokens"], row["name"]))
+		return {"tokens": sum(row["tokens"] for row in rows), "servers": rows, "estimate": True}
+
+	def _mcp_context_row(self, record):
+		"""Reduce a main-transcript record to (kind, {name: characters}, removed names) for mcp_context(), or None."""
+		if record.get("isSidechain"):
+			return None
+		if self._compact_boundary(record) is not None:
+			return "reset", {}, ()
+		attachment = record.get("attachment") if record.get("type") == "attachment" else None
+		kind = attachment.get("type") if isinstance(attachment, dict) else None
+		if kind == "deferred_tools_delta":
+			lines = [line for line in attachment.get("addedLines") or attachment.get("addedNames") or () if isinstance(line, str)]
+			added = {line.split(":", 1)[0]: len(line) + 1 for line in lines if _mcp_server(line.split(":", 1)[0])}
+			return "names", added, tuple(n for n in attachment.get("removedNames") or () if isinstance(n, str))
+		if kind == "mcp_instructions_delta":
+			pairs = zip(attachment.get("addedNames") or (), attachment.get("addedBlocks") or ())
+			added = {name: len(block) for name, block in pairs if isinstance(name, str) and isinstance(block, str)}
+			return "instructions", added, tuple(n for n in attachment.get("removedNames") or () if isinstance(n, str))
+		if kind == "prompt_snapshot" and isinstance(attachment.get("tools"), list):
+			tools = [tool for tool in attachment["tools"] if isinstance(tool, dict) and _mcp_server(tool.get("name"))]
+			return "schemas", {tool["name"]: len(json.dumps(tool)) for tool in tools}, ()
+		return None
+
 	def model_from_record(self, fmt, r, main_only):
 		"""Model id of the transcript record R: a 1-tuple, or None to look at the previous record."""
 		if r.get("type") == "assistant" and not (main_only and r.get("isSidechain")):
@@ -951,6 +1299,186 @@ class ClaudeProvider(Provider):
 						if isinstance(c, dict) and c.get("type") == "tool_result":
 							name, args, t_use = tools.get(c.get("tool_use_id"), ("?", "?", None))
 							yield {"kind": "tool_result", "ts": ts, "t_use": t_use, "tool": name, "args": args, "chars": self._result_len(c.get("content"))}
+
+
+	# ---- foreground agent jobs: `claude -p --output-format json`, one result object on stdout ----
+	_AGENT_ENV_IDENTITY = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_SESSION_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+	                       "CLAUDE_CODE_SSE_PORT", "AI_AGENT", "SESSION_MASTER_PID", "SESSION_MASTER_SESSION_ID",
+	                       "SESSION_MASTER_FENCE_TOKEN", "SESSION_MASTER_PROVIDER")
+	_AGENT_ENV_IDENTITY_PREFIXES = ("CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_")
+	_AGENT_ENV_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+	_AGENT_EXTRA = {"--add-dir", "--max-turns", "--max-budget-usd", "--append-system-prompt"}
+
+	def agent_command(self, config, root, work, index, report, model=None, effort=None):
+		"""Keep the project's settings, hooks and permissions: no permission mode or hook switch is passed."""
+		args = ["claude", "--output-format", "json", "--add-dir", work, index]
+		if model:
+			args += ["--model", model]
+		return args + self.effort_args(model, effort)
+
+	def agent_resume(self, args, session, effort):
+		"""Resume the saved session by ID, independent of the latest session in the directory."""
+		return args + ["--resume", session] + self.effort_args(None, effort)
+
+	def agent_extra(self, args, extra):
+		"""Allow only extra directories, a turn or budget cap and an appended system prompt; a flag takes the next argument as its value."""
+		pending = False
+		for arg in extra:
+			if pending:
+				pending = False
+				continue
+			flag, sep, value = arg.partition("=")
+			if flag not in self._AGENT_EXTRA or (sep and not value):
+				raise ValueError(f"unsupported Claude launch option {arg!r}")
+			pending = not sep
+		if pending:
+			raise ValueError("missing Claude launch option value")
+		return args + extra
+
+	def _project_mcp(self, root):
+		"""Return the mcpServers table of ROOT/.mcp.json ({} without the file)."""
+		try:
+			with open(os.path.join(root, ".mcp.json"), encoding="utf-8") as src:
+				servers = json.load(src).get("mcpServers", {})
+		except FileNotFoundError:
+			return {}
+		except (OSError, ValueError, AttributeError) as exc:
+			raise ValueError(f"cannot read {os.path.join(root, '.mcp.json')}: {exc}") from None
+		if not isinstance(servers, dict):
+			raise ValueError(f"{os.path.join(root, '.mcp.json')}: mcpServers must be an object")
+		return servers
+
+	def _checked_servers(self, root, names):
+		"""Return {name: definition} for NAMES from ROOT/.mcp.json; an unknown name is an error."""
+		known = self._project_mcp(root) if names else {}
+		missing = [name for name in names if name not in known]
+		if missing:
+			raise ValueError(f"MCP server {missing[0]!r} is not in {os.path.join(root, '.mcp.json')}"
+			                 + (f" (known: {', '.join(sorted(known))})" if known else ""))
+		return {name: known[name] for name in names}
+
+	def agent_start(self, config, root, tools=(), servers=(), full=False):
+		"""Start lean by default: no skills, no MCP servers and only the tools in AGENT_LEAN_TOOLS.
+
+		agent_lean_start.claude false in CONFIG keeps the CLI's normal start; a list of tool names replaces AGENT_LEAN_TOOLS.
+		TOOLS adds built-in tools and SERVERS adds MCP servers of ROOT/.mcp.json for this job; FULL keeps the normal start.
+		"""
+		setting = config.get("agent_lean_start", {}) if isinstance(config, dict) else {}
+		if not isinstance(setting, dict):
+			raise ValueError("agent_lean_start must map provider names to true, false or a list of tool names")
+		setting = setting.get(self.NAME, True)
+		if setting is True:
+			base = list(self.AGENT_LEAN_TOOLS)
+		elif setting is False:
+			base = None
+		elif isinstance(setting, list) and setting and all(isinstance(name, str) and self._TOOL_NAME.match(name) for name in setting):
+			base = list(dict.fromkeys(setting))
+		else:
+			raise ValueError("agent_lean_start.claude must be true, false or a non-empty list of tool names")
+		bad = [name for name in tools if not self._TOOL_NAME.match(name)]
+		if bad:
+			raise ValueError(f"invalid tool name {bad[0]!r}")
+		self._checked_servers(root, servers)
+		if full or base is None:
+			return None
+		return {"tools": list(dict.fromkeys(base + list(tools))), "mcp": list(dict.fromkeys(servers))}
+
+	def agent_start_args(self, args, start, root, work):
+		"""Add the lean start options of START: skills off, only the named MCP servers (written to claude-mcp.json in WORK) and tools."""
+		if not start:
+			return args
+		servers = self._checked_servers(root, start.get("mcp") or [])
+		mcp = '{"mcpServers":{}}'
+		if servers:
+			mcp = os.path.join(work, self.AGENT_OUTPUTS[1])
+			self.P.write_atomic(mcp, json.dumps({"mcpServers": servers}, indent="\t").encode("utf-8"))
+		return args + ["--disable-slash-commands", "--strict-mcp-config", "--mcp-config", mcp, "--tools", ",".join(start["tools"])]
+
+	def agent_environment(self, env, config):
+		"""Return ENV for a child agent: no session identity of the parent, and no API key unless config agent_api_keys.claude is true."""
+		env = {k: v for k, v in env.items() if k not in self._AGENT_ENV_IDENTITY and not k.startswith(self._AGENT_ENV_IDENTITY_PREFIXES)}
+		keys = config.get("agent_api_keys") if isinstance(config, dict) else None
+		if not (isinstance(keys, dict) and keys.get(self.NAME) is True):
+			env = {k: v for k, v in env.items() if k not in self._AGENT_ENV_KEYS}
+		return env
+
+	@staticmethod
+	def _agent_result(lines):
+		"""Return the result object of the log lines (one JSON document; progress text before it is ignored)."""
+		text = "".join(lines).strip()
+		start = text.find("{")
+		doc = json.loads(text[start:]) if start >= 0 else None
+		if not isinstance(doc, dict) or doc.get("type") != "result":
+			raise ValueError("missing result")
+		if doc.get("result") is not None and not isinstance(doc["result"], str):
+			raise ValueError("invalid result")
+		sid = doc.get("session_id")
+		if sid is not None and not identity.normalize_session_id(sid):
+			raise ValueError("invalid session ID")
+		return doc
+
+	def recover_session(self, work):
+		"""Recover the saved session ID from a previous result."""
+		path = work / "claude.log"
+		if not path.is_file():
+			return {}
+		with path.open(encoding="utf-8") as lines:
+			doc = self._agent_result(lines)
+		return {"agent_id": doc["session_id"]} if doc.get("session_id") else {}
+
+	def agent_tokens(self, lines):
+		"""Return input, cache and output tokens of the result object, or None without one."""
+		try:
+			usage = self._agent_result(lines).get("usage")
+		except ValueError:
+			return None
+		if not isinstance(usage, dict):
+			return None
+		keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+		return sum(usage[k] for k in keys if isinstance(usage.get(k), int) and usage[k] > 0)
+
+	def run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, deadline, check_quota, stop):
+		"""Run one prompt under the shared worker deadline; the final answer goes to REPORT, the JSON result to LOG."""
+		message = f"Read the instructions in {prompt} and carry them out."
+		if status:
+			message += f" The job status file is {status}."
+			if not self.P.PC.path_under(self.P.PC.path_key(status), self.P.PC.path_key(str(root))):
+				args += ["--add-dir", os.path.dirname(status)]
+		# --add-dir takes several values, so the message goes first.
+		args = [args[0], "-p", message] + args[1:]
+		pc = self.P.PC
+		with log.open("wb") as out, (log.parent / self.AGENT_OUTPUTS[0]).open("wb") as err:
+			try:
+				with pc.owned_process(args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
+					record(worker_pid=proc.pid)
+					rc = pc.wait_worker(proc, deadline, stop)
+			except subprocess.TimeoutExpired:
+				print("claude: time limit reached, worker exited", file=sys.stderr)
+				return 124, {}, {"status": "TIMEOUT"}
+		try:
+			with log.open(encoding="utf-8") as lines:
+				doc = self._agent_result(lines)
+			sid = doc.get("session_id")
+			if session and sid and sid != session:
+				raise ValueError("changed session ID")
+		except ValueError:
+			print("claude: invalid result JSON or session ID", file=sys.stderr)
+			return rc or 1, {}, {"status": "BROKEN_JSON"}
+		observed = {"agent_id": sid} if sid else {}
+		models = doc.get("modelUsage")
+		if isinstance(models, dict) and len(models) == 1:
+			observed["observed_model"] = next(iter(models))
+		if observed:
+			record(**observed)
+		answer = doc.get("result")
+		if answer is not None:
+			self.P.write_atomic(str(report), answer.encode("utf-8"))
+		if doc.get("is_error") and not rc:
+			rc = 1
+		if rc == 0 and (not sid or not answer or not answer.strip()):
+			print("claude: missing final reply or session ID", file=sys.stderr)
+			return 1, observed, {"status": "BROKEN_JSON"}
+		return rc, observed, {"status": "FAILED" if rc else "SUCCESS"}
 
 
 PROVIDER = ClaudeProvider()

@@ -277,7 +277,7 @@ def _task_loop_status(lock, master_state, inbox=None, start_waits=None, agents=N
 				reason, lines = shared.TP._loop_snapshot(api, shared.M, lock, watchdog=False)
 			status["warnings"] = [line for line in lines if line.startswith(getattr(shared.TP, "WARNING_PREFIX", "task loop warning: "))]
 			status.update(reason=reason, hints=[line for line in lines if line.startswith(shared.TP.WAITING_PREFIX)
-			                                    or line.startswith("task loop: ") and " now IN PARALLEL " in line])
+			                                    or line.startswith(getattr(shared.TP, "START_PREFIX", "Start ") + "T")])
 		except Exception as ex:
 			status["reason"] = "start check failed (%s)" % shared.TP._short_error(ex)
 	return status

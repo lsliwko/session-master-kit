@@ -27,6 +27,8 @@ class QuestionPaths(unittest.TestCase):
 		cls.home.mkdir()
 		cls.folder = cls.project / "docs"
 		cls.folder.mkdir()
+		(cls.project / "out").mkdir()
+		(cls.project / "build").mkdir()
 		cls.report = cls.folder / "status (final).md"
 		cls.report.write_text("status", encoding="utf-8")
 		cls.picture = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -63,6 +65,9 @@ class QuestionPaths(unittest.TestCase):
 			{"kind": "q", "id": 3, "event": "ask",
 			 "text": "See docs/sample.gif docs/page.html docs/vector.svg docs/binary.bin docs/large.txt "
 			         "docs/.hidden.txt docs/.hidden docs/.hidden/visible.txt docs/API_KEY.txt docs/release.env docs/alias.txt."},
+			{"kind": "q", "id": 4, "event": "ask", "text": "Was it already commented out in the earliest version?"},
+			{"kind": "q", "id": 4, "event": "reply", "text": "Yes, we can build it with that line commented out."},
+			{"kind": "q", "id": 5, "event": "ask", "text": 'Compare ./out, out/, [output](out) and "out".'},
 		)
 		isolated_env = patch.dict(os.environ, F.ENV)
 		isolated_env.start()
@@ -111,6 +116,33 @@ class QuestionPaths(unittest.TestCase):
 			with self.subTest(ref=ref):
 				self.assertEqual(self.request(ref)["data"]["action"], "opened")
 				self.opened.assert_called_with(path, directory=directory)
+
+	def test_folder_names_in_prose(self):
+		"""Ordinary words in a question or reply neither link nor authorize a matching folder."""
+		code, _, raw = self.client.request("GET", "/api/v2/questions/Q4")
+		self.assertEqual(code, 200, raw)
+		prompt, reply = json.loads(raw)["data"]["messages"]
+		for message in (prompt, reply):
+			with self.subTest(text=message["text"]):
+				self.assertEqual(message["parts"], [{"text": message["text"]}])
+		for ref in ("out", "build"):
+			with self.subTest(preview=ref):
+				self.preview(ref, 404, question=4)
+			with self.subTest(open_path=ref):
+				self.request(ref, 404, question=4)
+		self.opened.assert_not_called()
+
+	def test_explicit_folder_references(self):
+		"""Keep explicit references to the same folder clickable."""
+		code, _, raw = self.client.request("GET", "/api/v2/questions/Q5")
+		self.assertEqual(code, 200, raw)
+		prompt, = json.loads(raw)["data"]["messages"]
+		self.assertEqual([(p["text"], p["reference"]) for p in prompt["parts"] if "reference" in p], [
+			("./out", "./out"), ("out/", "out/"), ("output", "out"), ("out", "out"),
+		])
+		for ref in ("./out", "out/", "out"):
+			self.request(ref, question=5)
+			self.opened.assert_called_with(self.project / "out", directory=True)
 
 	def test_refusals(self):
 		"""Reject paths from other questions, missing targets, out-of-scope targets and forged writes."""

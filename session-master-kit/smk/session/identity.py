@@ -83,3 +83,32 @@ def service_state(rec, role, project, script, action=""):
 	if not rec.get("role") or not rec.get("project") or not rec.get("generation"):
 		return identity_state(rec.get("pid"), None)
 	return identity_state(rec.get("pid"), rec.get("lstart"), matches)
+
+
+OWNER_ENV = "SESSION_MASTER_SERVICE_OWNER"	# JSON owner record a master service is started with; kept across self-restarts
+
+
+def owner_of(lock):
+	"""Return the owner record of a service started for the master lock LOCK (session name, fence, process id and start time),
+	or None when LOCK does not name a verified process."""
+	if (not isinstance(lock, dict) or type(lock.get("pid")) is not int or lock["pid"] <= 1 or not isinstance(lock.get("lstart"), str)
+	        or lock["lstart"] in ("", "0") or type(lock.get("fence_token")) is not int):
+		return None
+	return {"name": str(lock.get("name") or ""), "fence": lock["fence_token"], "pid": lock["pid"], "lstart": lock["lstart"]}
+
+
+def env_owner(env=None):
+	"""Return the owner record in OWNER_ENV of ENV (default os.environ), or None when it is missing or malformed."""
+	import json
+	raw = (os.environ if env is None else env).get(OWNER_ENV)
+	try:
+		rec = json.loads(raw) if raw else None
+	except ValueError:
+		return None
+	return rec if isinstance(rec, dict) and type(rec.get("pid")) is int and isinstance(rec.get("lstart"), str) else None
+
+
+def same_session(a, b):
+	"""True when the owner records A and B name the same session process (pid and start time); the fence may differ (a re-claim)."""
+	return (isinstance(a, dict) and isinstance(b, dict) and type(a.get("pid")) is int and a.get("pid") == b.get("pid")
+	        and isinstance(a.get("lstart"), str) and a["lstart"] not in ("", "0") and a["lstart"] == b.get("lstart"))

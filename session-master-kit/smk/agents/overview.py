@@ -9,17 +9,20 @@ from smk.base import timefmt
 from smk.base import task_waits
 from smk.agents import closing
 from smk.agents import devices
+from smk.agents import native
 from smk.agents import registry
 from smk.agents import results
 from smk.agents import status_files
 from smk.agents import unregistered
 from smk.agents import workdirs
+from smk.providers import registry as providers
 from smk.session import handover
 from smk.session import home
 from smk.session import locking
 from smk.session import master_lock
 from smk.session import processes
 from smk.session import running
+from smk.session import services
 from smk.base import signals
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -69,12 +72,15 @@ def procs_list(show_all=False):
 	if not procs:
 		print("no registered processes")
 	cache = {}
-	for e in procs:
+	resolved = [registry.agent_state(e) if e.get("kind") == "agent" else None for e in procs]
+	proven = native.states(procs, master_lock.read_lock() or {}, [dict(state=st) if st else None for st in resolved],
+	                       home.PROJECT, home.PROJECTS, providers, time.time())
+	for index, e in enumerate(procs):
 		tag = "[" + e.get("project_id", "home") + "] " if home.PROJECTS else ""
 		if e.get("archived") and not show_all:
 			continue
 		if e.get("kind") == "agent":
-			st = registry.agent_state(e)
+			st = proven.get(index) or resolved[index]
 			if st == "DONE" and not show_all:
 				continue
 			sp = status_files.status_abspath(e.get("status"))
@@ -108,6 +114,8 @@ def procs_list(show_all=False):
 			print(f"    log| {l}")
 		if e.get("status"):
 			print(f"    status file: {e['status']}")
+	for line in services.status_lines():
+		print(line)
 	handover.handover_stale_line()
 
 
@@ -185,6 +193,8 @@ def status_all(full=False):
 			closing.close_lines()
 		except Exception:
 			pass
+	for line in services.status_lines():
+		print(PC.terminal_text(line))
 	signals.show("status")
 	if not full:
 		print(f"{len(proven)} finished without a status line, {sum(r[3] == 'UNREGISTERED' for r in reports)} unregistered (status-all --full)")
@@ -248,15 +258,22 @@ def archive(names=(), before=None, keep_dir=False, force=False):
 	if refused:
 		print(f"not archived (RUNNING, use --force): {', '.join(refused)}")
 	if not keep_dir:
-		keep = workdirs.keep_jobs() if dirs else {}
+		try:
+			keep, keep_error = (workdirs.keep_jobs(strict=True) if dirs else {}), None
+		except Exception as ex:
+			keep, keep_error = {}, str(ex) or type(ex).__name__
 		for agent, d in dirs:
+			if keep_error:
+				print(f"work dir kept (keep-list failed: {keep_error}): {d}")
+				continue
 			why = workdirs.keep_match(agent, keep)
 			if why:
 				print(f"work dir kept (keep-list: {'; '.join(why)}): {d}")
 				continue
-			with open(master_lock.GUARD, "a+") as g:
+			with workdirs.deferred_removal(), open(master_lock.GUARD, "a+") as g:
 				locking.lock_ex(g)
-				print(workdirs.remove_work_dir(d, job=agent))
+				line = workdirs.remove_work_dir(d, job=agent)
+			print(line)
 
 
 def proc_wait(pids):
@@ -485,6 +502,48 @@ def agents_stalled(minutes=None):
 	return out
 
 
+LEFTOVER_SCAN_SECONDS = 300	# the process table is scanned for leftovers of finished agents at most this often
+
+
+def leftover_programs(now=None):
+	"""Watchdog: [(agent, why, key)] for programs that still run from the work folder of an agent that finished (its command line names
+	that folder): report only, nothing is stopped. The process table is read at most every LEFTOVER_SCAN_SECONDS; a folder an active
+	agent uses again is skipped. Systems without a readable process table (Windows) report nothing."""
+	now = time.time() if now is None else now
+	sf = PC.state_files()
+	path = os.path.join(home.STATE, "watchdog-leftovers.json")
+	if 0 <= now - (sf.read_json(path, {}, dict).get("time") or 0) < LEFTOVER_SCAN_SECONDS:
+		return []
+	try:
+		sf.write_file(path, '{"time": %s}' % now)
+	except OSError:
+		pass
+	finished, active = [], set()
+	for e in running.read_procs():
+		wd = e.get("work_dir")
+		if e.get("kind") != "agent" or not isinstance(wd, str) or not os.path.isabs(wd):
+			continue
+		if e.get("archived") or registry.agent_state(e) == "DONE":
+			finished.append((e["agent"], wd))
+		else:
+			active.add(PC.path_key(wd))
+	finished = [(a, wd) for a, wd in finished if PC.path_key(wd) not in active]
+	if not finished:
+		return []
+	mine = {os.getpid(), os.getppid()}
+	out = []
+	for r in processes.command_rows():
+		cmd = r.get("cmd") or ""
+		if r.get("pid") in mine:
+			continue
+		for agent, wd in finished:
+			if PC.names_path(cmd, wd):
+				out.append((agent, "finished, but pid %s still runs from its work folder (%s); nothing was stopped" % (r["pid"], " ".join(cmd.split())[:100]),
+				            "%s@leftover:%s:%s" % (agent, r["pid"], r.get("start"))))
+				break
+	return out
+
+
 def watchdog_lines(minutes=None, mark=True):
 	"""T80: one line per stalled agent, each only ONCE per state (STATE/watchdog.json); for the master's prompt hook / task-loop push."""
 	path = os.path.join(home.STATE, "watchdog.json")
@@ -498,6 +557,10 @@ def watchdog_lines(minutes=None, mark=True):
 	if rules and minutes is None and not home.TOOLING.get("watchdog_minutes"):
 		minutes = rules["stalled"]["seconds"] / 60.0
 	stalled = agents_stalled(minutes)
+	try:
+		stalled += leftover_programs() if mark else []
+	except Exception:
+		pass
 	lines = []
 
 	def update(seen):

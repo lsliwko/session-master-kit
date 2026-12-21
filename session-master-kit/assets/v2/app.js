@@ -59,6 +59,37 @@ function cap(s) {
   if (s === s.toUpperCase()) s = s.toLowerCase();
   return s.replace(/_/g, ' ').replace(/\b[a-z]/g, function (c) { return c.toUpperCase(); });
 }
+// Quick filter of the Tasks and Questions lists: quickFilter(text)(fields) is true when any comma-separated term matches a field.
+// Case and spaces are ignored. A plain term matches from the start of any word of a field on, across spaces ("threat table" = "threattable");
+// with * (any letters) or ? (one letter) the term must match a whole field ("*fix*" = anywhere). Every other character is literal.
+let quickCache = { text: null, test: null };
+function quickFilter(text) {
+  text = String(text == null ? '' : text);
+  if (quickCache.text === text) return quickCache.test;
+  const squash = s => String(s).replace(/\s+/g, '').toLowerCase();
+  const terms = squash(text).split(',').filter(Boolean).map(function (term) {
+    if (/[*?]/.test(term)) {
+      const re = new RegExp('^' + Array.from(term, c => c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[\\^$.+()[\]{}|/]/, '\\$&')).join('') + '$', 'su');
+      return field => re.test(squash(field));
+    }
+    return function (field) { const w = wordStarts(field); return w.at.some(i => w.flat.startsWith(term, i)); };
+  });
+  // The field without spaces and the positions of its word starts: the first character, one after a space, a letter or digit after another sign.
+  function wordStarts(field) {
+    const word = /[\p{L}\p{N}]/u, at = [];
+    let flat = '', prev = ' ';
+    for (const c of String(field).toLowerCase()) {
+      if (/\s/.test(c)) { prev = c; continue; }
+      if (/\s/.test(prev) || (word.test(c) && !word.test(prev))) at.push(flat.length);
+      flat += c;
+      prev = c;
+    }
+    return { flat, at };
+  }
+  const test = terms.length ? fields => fields.some(f => f != null && f !== '' && terms.some(t => t(f))) : () => true;
+  quickCache = { text, test };
+  return test;
+}
 // Tooltip texts of the tags, by kind and value.
 const HINTS = {
   state: {
@@ -444,9 +475,9 @@ document.addEventListener('alpine:init', function () {
     const flights = new Map(), results = new Map();
     let request = 0, lastContext = 0, lastMeta = 0;
     return {
-      TASK_GROUPS: TASK_GROUPS, taskQuery: '', showClosed: false,	// search text of the Tasks panel, not stored
+      TASK_GROUPS: TASK_GROUPS, taskQuery: '', questionQuery: '', showClosed: false,	// quick filter texts of the Tasks and Questions panels, not stored
       questionSearch: null, showSearchResults: false,
-      taskError: '', tasksRefreshing: false,
+      taskError: '', tasksRefreshing: false, snapshotPending: false,
       PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
@@ -482,7 +513,10 @@ document.addEventListener('alpine:init', function () {
           else this.hiding = true;
         });
         dlg.addEventListener('hidden.bs.modal', () => { this.modal = { kind: null }; this.pristine = null; this.hiding = false; });
-        dlg.addEventListener('shown.bs.modal', function () { focusField(dlg); });
+        dlg.addEventListener('shown.bs.modal', () => {	// a title field opened while the dialog faded in keeps the focus
+          const title = this.modal.titleEdit && document.getElementById('question-title');
+          if (title) title.focus({ preventScroll: true }); else focusField(dlg);
+        });
         dlg.addEventListener('hidden.bs.modal', function () { if (opener && opener.isConnected) opener.focus({ preventScroll: true }); });
         window.addEventListener('beforeunload', (ev) => {
           if (this.planned || !(this.isDirty() || document.querySelector('[data-dirty="1"]'))) return;
@@ -837,7 +871,7 @@ document.addEventListener('alpine:init', function () {
         return this.reloadVersion(false);
       },
       reloadBlocked() {
-        return document.hidden || !!this.modal.kind || this.busy || !!this.taskQuery || !!document.querySelector('[data-dirty="1"]');
+        return document.hidden || !!this.modal.kind || this.busy || this.snapshotPending || !!this.taskQuery || !!this.questionQuery || !!document.querySelector('[data-dirty="1"]');
       },
       reloadVersion(manual) {
         if (!this.newVersion || this.planned || this.reloadBlocked()) return false;
@@ -987,6 +1021,20 @@ document.addEventListener('alpine:init', function () {
         } finally { this.busy = false; }
       },
 
+      canSnapshot(stats) {
+        return !this.machineKey && !this.busy && !this.snapshotPending && !!this.meta.server_id && stats.active_bytes != null;
+      },
+      async createSnapshot(stats) {
+        if (!this.canSnapshot(stats)) return;
+        this.snapshotPending = true;
+        try {
+          const result = await api('POST', '/ledgers/' + stats.id + '/snapshot', { server_id: this.meta.server_id });
+          this.toast(result.created ? 'Ledger snapshot created.' : 'No active revisions to snapshot.');
+          this.refresh();
+        } catch (e) { this.toast(e.message, 'danger'); }
+        finally { this.snapshotPending = false; }
+      },
+
       // ---- modals ----
       openModal(kind, fields) {
         this.modal = Object.assign({ kind: kind, error: '' }, fields || {});
@@ -1012,7 +1060,7 @@ document.addEventListener('alpine:init', function () {
         if (this.modal.kind === 'nudges') return JSON.stringify(this.modal.rows);
         if (this.modal.kind === 'question') {
           const m = this.modal;
-          return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic]);
+          return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic, m.titleEdit && m.titleDraft.trim() !== m.question.title ? m.titleDraft : null]);
         }
         if (this.modal.kind === 'agent') return this.modal.text;
         return JSON.stringify(Array.from(document.querySelectorAll('#dlg .modal-body input, #dlg .modal-body textarea, #dlg .modal-body select:not(#agent-launch)'), function (el) { return [el.value, el.checked]; }));
@@ -1027,7 +1075,7 @@ document.addEventListener('alpine:init', function () {
           if (m.kind === 'task') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'task', id: m.task.id }));
           else if (m.kind === 'question' || m.kind === 'addQuestion') {
             sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
-              topic: m.topic, bookmarked: m.bookmarked, option: m.option, revision: m.question?.revision,
+              topic: m.topic, bookmarked: m.bookmarked, continuous: m.continuous, option: m.option, revision: m.question?.revision,
               scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
           }
         } catch (e) { /* storage disabled: the unsaved-input warning still applies */ }
@@ -1039,13 +1087,14 @@ document.addEventListener('alpine:init', function () {
         if (s.kind === 'task') await this.openTask(s.id);
         else if (s.kind === 'question' || s.kind === 'addQuestion') {
           if (s.kind === 'question') await this.openQuestion(s.id);
-          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '', bookmarked: false });
+          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '', bookmarked: false, continuous: false });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
             this.modal.answer = s.answer;
             if (s.topic !== undefined && (!s.id || s.revision === this.modal.question.revision)) this.modal.topic = s.topic;
             if (s.option && s.revision === this.modal.question?.revision) this.modal.option = s.option;
             if (s.bookmarked === true && !s.id) this.modal.bookmarked = true;
+            if (s.continuous === true && !s.id) this.modal.continuous = true;
             const body = document.querySelector('#dlg .modal-body');
             if (body) body.scrollTop = s.scroll;
           }, 100);	// after the snapshot: counts as typed
@@ -1130,11 +1179,15 @@ document.addEventListener('alpine:init', function () {
         }
         return Array.from(names);
       },
-      // Every word of the search box must occur in the number, title, project, category, note or last updater.
+      // The quick filter (quickFilter) on the number, title, project, category, note or last updater.
       inSearch(t) {
-        const text = ['T' + t.id, t.title, this.projectOf(t), this.displayProject(this.projectOf(t)), this.catLabel(t.category), t.note, t.updated_by].join(' ').toLowerCase();
-        return this.taskQuery.toLowerCase().split(/\s+/).every(function (w) { return text.indexOf(w) >= 0; });
+        return quickFilter(this.taskQuery)(['T' + t.id, t.id, t.title, this.projectOf(t), this.displayProject(this.projectOf(t)), t.category && this.catLabel(t.category), t.note, t.updated_by]);
       },
+      // The quick filter on a row already in the Questions list: number, title, topic or project. It hides rows only; counts stay.
+      questionMatch(q) {
+        return quickFilter(this.questionQuery)(['Q' + q.id, q.id, q.title, q.topic, this.questionProject(q), this.projectOf(q)]);
+      },
+      questionsMatching() { return this.questionRows().filter(q => this.questionMatch(q)); },
       // Open tasks after the project, provider and search filters, before the state filter.
       tasksMatching() {
         const d = this.d('tasks'), only = this.opt('tasks', 'onlyProvider', '');
@@ -1158,7 +1211,7 @@ document.addEventListener('alpine:init', function () {
       tasksHiddenText() {
         const all = this.d('tasks') ? this.d('tasks').open.length : 0, counts = this.taskCounts(), group = this.taskFilter(), hidden = all - counts[group];
         const bits = group === 'all' ? [] : TASK_GROUPS.filter(function (g) { return g.id !== 'all' && g.id !== group && counts[g.id]; }).map(function (g) { return counts[g.id] + ' ' + g.label.toLowerCase(); });
-        if (all > counts.all) bits.push(all - counts.all + ' by the search or the filters above');
+        if (all > counts.all) bits.push(all - counts.all + ' by the quick filter or the filters above');
         return hidden ? hidden + ' of ' + all + ' tasks hidden: ' + bits.join(', ') : '';
       },
       showAllTasks() {
@@ -1190,8 +1243,8 @@ document.addEventListener('alpine:init', function () {
       questionTopicKey(q) { return q?.topic ? JSON.stringify([q.project_id || q.project || this.meta.project, q.topic]) : ''; },
       questionGroups() {
         const groups = new Map();
-        for (const q of this.limited(this.questionsShown(), 'questions')) {
-          const answered = this.questionHasReply(q);
+        for (const q of this.questionRows()) {
+          const answered = this.questionPinned(q);
           const key = answered ? 'answered' : this.questionTopicKey(q);
           if (!groups.has(key)) groups.set(key, { key, topic: answered ? '' : q.topic, rows: [] });
           groups.get(key).rows.push(q);
@@ -1407,7 +1460,10 @@ document.addEventListener('alpine:init', function () {
       questionHasReply(q) {
         return q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval);
       },
+      // A read reply on a continuous question joins its topic group instead of staying pinned on top.
+      questionPinned(q) { return this.questionHasReply(q) && !(q.continuous && q.read !== false); },
       questionState(q) {
+        if (q.turn === 'author' && this.questionHasReply(q)) return 'Needs your choice';
         return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
       },
       questionReadLabel(q) { return q.read ? 'Mark as Unread' : 'Mark as Read'; },
@@ -1439,6 +1495,15 @@ document.addEventListener('alpine:init', function () {
           if (item?.id === q.id) item.bookmarked = saved.bookmarked;
         }
       },
+      /** Save the Continuous flag at once; ticking it keeps the question open, also a closed one. */
+      async toggleQuestionContinuous(q, box) {
+        const continuous = box.checked;
+        box.checked = q.continuous;	// the saved flag decides
+        if (this.busy || !q.can_set_continuous) return;
+        const saved = await this.act('PATCH', '/questions/' + q.id + '/continuous', { continuous, revision: q.revision, server_id: this.meta.server_id },
+                                     continuous ? 'Continuous: stays open' : 'Continuous cleared');
+        if (saved && this.modal.question?.id === q.id) await this.refreshQuestion(true);
+      },
       async refreshQuestion(force = false) {
         const m = this.modal;
         if (m.kind !== 'question' || this.hiding) return;
@@ -1459,6 +1524,27 @@ document.addEventListener('alpine:init', function () {
           m.question = next;
           this.$nextTick(() => { if (body) body.scrollTop = top; });
         } catch (e) { m.error = e.message; }
+      },
+      startTitleEdit() {
+        const m = this.modal;
+        if (!m.question.can_edit_title || this.busy || m.titleEdit) return;
+        m.titleDraft = m.question.title;
+        m.titleEdit = true;
+        m.error = '';
+        this.$nextTick(() => { const input = document.getElementById('question-title'); if (input) { input.focus(); input.select(); } });
+      },
+      cancelTitleEdit() { this.modal.titleEdit = false; this.modal.error = ''; },
+      async saveTitle() {
+        const m = this.modal, q = m.question, title = m.titleDraft.trim(), revision = q.revision;
+        if (this.busy || !m.titleEdit) return;
+        if (!title) { m.error = 'A title cannot be empty.'; return; }
+        if (title === q.title) { this.cancelTitleEdit(); return; }
+        m.error = '';
+        const saved = await this.act('PATCH', '/questions/' + q.id + '/title', { title, revision, server_id: this.meta.server_id }, 'Title saved');
+        if (this.modal === m && saved) {
+          m.titleEdit = false;
+          await this.refreshQuestion(true);
+        }
       },
       async changeQuestionTopic() {
         const m = this.modal, q = m.question, topic = m.topic.trim(), revision = q.revision;
@@ -1510,7 +1596,7 @@ document.addEventListener('alpine:init', function () {
         const m = this.modal, q = m.question, text = m.answer;
         if (this.busy || this.hiding || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
-          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined })) {
+          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined, continuous: m.continuous || undefined })) {
             this.showClosed = false;
             this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
@@ -1556,7 +1642,7 @@ document.addEventListener('alpine:init', function () {
       async openQuestion(id, answer = '') {
         try {
           const question = await api('GET', '/questions/' + id);
-          this.openModal('question', { question, answer: question.options.includes(answer) ? answer : '', topic: question.topic, option: '' });
+          this.openModal('question', { question, answer: question.options.includes(answer) ? answer : '', topic: question.topic, option: '', titleEdit: false, titleDraft: '' });
         } catch (e) { this.toast(e.message, 'danger'); }
       },
 
@@ -1891,12 +1977,25 @@ document.addEventListener('alpine:init', function () {
       limited(rows, id, key, dflt) {
         const n = this.rowLimit(id, key, dflt);
         if (id === 'questions' && rows && !this.inQuestionSearch()) {
-          // Every green reply stays above the topic groups, outside the ordinary row limit.
-          const answered = [], others = [];
-          for (const q of rows) (this.questionHasReply(q) ? answered : others).push(q);
+          const [answered, others] = this.questionOrder(rows);
           return answered.concat(n ? others.slice(0, n) : others);
         }
         return n ? (rows || []).slice(0, n) : rows || [];
+      },
+      // Every green reply stays above the topic groups, newest reply first, outside the ordinary row limit: [pinned, others].
+      questionOrder(rows) {
+        const answered = [], others = [];
+        for (const q of rows) (this.questionPinned(q) ? answered : others).push(q);
+        answered.sort((a, b) => (Date.parse(b.reply_at) || 0) - (Date.parse(a.reply_at) || 0));
+        return [answered, others];
+      },
+      // The rows the Questions list renders. The quick filter searches every loaded question and limits the matches; the rows of
+      // the unfiltered list stay rendered (hidden by x-show), so a half-written answer or open details survive the filter.
+      questionRows() {
+        const all = this.questionsShown(), shown = this.limited(all, 'questions');
+        if (!this.questionQuery) return shown;
+        const keep = new Set(shown.concat(this.limited(all.filter(q => this.questionMatch(q)), 'questions')));
+        return (this.inQuestionSearch() ? all : [].concat(...this.questionOrder(all))).filter(q => keep.has(q));
       },
       // "Showing N of M noun" when the row limit hides rows ("" otherwise).
       // One line per window that says where the token total comes from; the title lists why rows were not counted again.

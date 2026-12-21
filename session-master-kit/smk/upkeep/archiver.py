@@ -139,7 +139,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			closed_ts[key] = ev.get("date") or ev.get("ts") or ""
 
 	arch_keys = set()
-	pending = {ev["id"] for ev in L.unhandled_answers(events)}
+	pending = {ev["id"] for ev in L.unhandled_answers(events)} | L.continuous_questions(events)	# continuous questions stay in the ledger
 	for key, st in state.items():
 		if st != "closed" or (key[0] == "q" and key[1] in pending):
 			continue
@@ -250,14 +250,18 @@ def _archive_stats_locked(cutoff_ep, dry_run=False):
 	return {"archived": arch_count, "kept": len(final_rows), "rollups": len(rollups), "files": files}
 
 
-def _has_folder(e, copies):
-	"""True while the work folder or the project copy of agent entry E exists: the folder clean-up (work_sweep.py) needs the entry."""
+def _has_folder(e, copies, by_key=None):
+	"""True while the work folder or the project copy of agent entry E exists: the folder clean-up (work_sweep.py) needs the entry.
+	BY_KEY (job key -> copy paths, built once from COPIES) replaces the scan of every copy per entry."""
 	job = e.get("agent")
 	if not job:
 		return False
 	root = M._work_root()
 	paths = [e.get("work_dir"), os.path.join(root, job) if root else None]
-	paths += [(c or {}).get("path") for n, c in copies.items() if M._job_key(n) == M._job_key(job)]
+	if by_key is None:
+		paths += [(c or {}).get("path") for n, c in copies.items() if M._job_key(n) == M._job_key(job)]
+	else:
+		paths += by_key.get(M._job_key(job), ())
 	return any(p and os.path.lexists(p) for p in paths)
 
 
@@ -272,9 +276,12 @@ def _archive_procs(cutoff_ep, dry_run=False, closed_statuses=None):
 	kept = []
 	arch_count = 0
 	copies = M._submod("copies").read_registry()
+	by_key = {}
+	for n, c in copies.items():
+		by_key.setdefault(M._job_key(n), []).append((c or {}).get("path"))
 	for e in procs:
 		is_finished = bool(e.get("archived") or e.get("done") or e.get("ended"))
-		if not is_finished or _has_folder(e, copies):
+		if not is_finished or _has_folder(e, copies, by_key):
 			kept.append(e)
 			continue
 		if closed_statuses is not None and e.get("kind") == "agent" and not e.get("archived"):
@@ -307,7 +314,7 @@ def _archive_files(cutoff_ep, dry_run=False):
 	protected_jobs = {}	# 10.8.1: keep_jobs() is a dict {job: [reasons]}; matched with keep_match (dated and undated job names)
 	try:
 		if hasattr(M, "keep_jobs"):
-			protected_jobs = M.keep_jobs()
+			protected_jobs = M.keep_jobs(strict=True)
 	except Exception as ex:
 		if not dry_run:	# never move files when the keep-list cannot be computed
 			print("archive-state files: keep-list failed (%s): no status/brief file moved" % ex, file=sys.stderr)
@@ -372,38 +379,65 @@ def _caller_pid():
 	return M.session_pid()
 
 
+def _check_master():
+	"""Raise unless the caller may archive as master. The caller holds GUARD."""
+	owner = M.master_blocks(_caller_pid(), locked=True)
+	if owner:
+		raise KitError(f"BLOCKED (master lock): archive-state is master-only. Master is {owner}.")
+
+
+def _due(result):
+	"""True when a preview found something to change."""
+	if isinstance(result, dict):
+		return bool(result.get("archived") or result.get("archived_items") or result.get("closed_statuses"))
+	return bool(result)
+
+
 def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuses=False, results_now=None):
-	"""Run archiving routines under GUARD lock (master-only + fencing-token enforced)."""
+	"""Run the archiving routines (master-only + fencing-token enforced).
+
+	Each target is first previewed read-only without GUARD. A target with nothing due keeps its preview as the result. Otherwise
+	the target runs again under its own GUARD hold, after the master check, and plans from the files as they are then. A preview
+	that fails also falls back to the guarded run, which reports the error or recovers as before."""
 	sel = tuple(targets) if targets else ALL_TARGETS
 	for t in sel:
 		if t not in ALL_TARGETS:
 			raise KitError(f"unknown archive target: {t} (valid: {', '.join(ALL_TARGETS)})")
 	cutoff_ep = None if older_than_days <= 0 else (time.time() - float(older_than_days) * 86400.0)
 
+	def procs_step(dry):
+		"""Close proven reports, then archive finished registry entries."""
+		closed, warnings = M.close_proven_statuses(dry) if close_statuses else (None, [])
+		res = _archive_procs(cutoff_ep, dry_run=dry, closed_statuses=closed)
+		if close_statuses:
+			res.update(closed_statuses=len(closed), warnings=warnings)
+		return res
+
+	steps = {"inbox": lambda dry: _archive_inbox(cutoff_ep, dry_run=dry), "ledger": lambda dry: _archive_ledger(cutoff_ep, dry_run=dry),
+	         "stats": lambda dry: _archive_stats(cutoff_ep, dry_run=dry), "procs": procs_step,
+	         "files": lambda dry: _archive_files(cutoff_ep, dry_run=dry)}
+	plan = [(t, steps[t]) for t in ALL_TARGETS if t in sel]
+	if results_now is not None:
+		plan.append(("expired_results", lambda dry: M._submod("job_results").prune(results_now, dry)))
+
 	from smk.session import locking
 	if not dry_run:
 		os.makedirs(os.path.dirname(M.GUARD), exist_ok=True)
-	with locking.master_guard(M.GUARD, dry_run):
-		if not dry_run:
-			owner = M.master_blocks(_caller_pid(), locked=True)
-			if owner:
-				raise KitError(f"BLOCKED (master lock): archive-state is master-only. Master is {owner}.")
-		results = {}
-		if "inbox" in sel:
-			results["inbox"] = _archive_inbox(cutoff_ep, dry_run=dry_run)
-		if "ledger" in sel:
-			results["ledger"] = _archive_ledger(cutoff_ep, dry_run=dry_run)
-		if "stats" in sel:
-			results["stats"] = _archive_stats(cutoff_ep, dry_run=dry_run)
-		if "procs" in sel:
-			closed, warnings = M.close_proven_statuses(dry_run) if close_statuses else (None, [])
-			results["procs"] = _archive_procs(cutoff_ep, dry_run=dry_run, closed_statuses=closed)
-			if close_statuses:
-				results["procs"].update(closed_statuses=len(closed), warnings=warnings)
-		if "files" in sel:
-			results["files"] = _archive_files(cutoff_ep, dry_run=dry_run)
-		if results_now is not None:
-			results["expired_results"] = M._submod("job_results").prune(results_now, dry_run)
+		with locking.master_guard(M.GUARD, False):
+			_check_master()
+	results = {}
+	for name, step in plan:
+		try:
+			preview = step(True)
+		except Exception:
+			preview = None
+		if preview is not None and (dry_run or not _due(preview)):
+			results[name] = preview
+			continue
+		with locking.master_guard(M.GUARD, dry_run):
+			if not dry_run:
+				_check_master()
+			results[name] = step(dry_run)
 	return results
 
 

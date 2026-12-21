@@ -1,5 +1,5 @@
 """Code of main-context-hook.py: the script is a thin entry point that loads this module."""
-import importlib.util, json, os, sys, time
+import importlib.util, json, os, re, sys, time
 
 
 KIT_DIR = globals().get("KIT_DIR") or sys.modules["smk_kit_loader"].KIT_DIR	# the hook script sets the kit folder before this module runs
@@ -79,6 +79,19 @@ def compact_mode(prov, protocol=None, path=None):
 	return T.compact_command(prov, protocol)
 
 
+def native_window(prov, path=None, model=None):
+	"""The compaction window the host settings already hold for this session's model, or None (the host does not compact)."""
+	try:
+		model = model or (P.last_model(path) if path else None)
+		owner = P.get_provider(prov)
+		if not model or not owner.COMPACT_SETTINGS_FILE:
+			return None
+		window = owner.held_compact_window(os.path.join(PROJECT, owner.COMPACT_SETTINGS_FILE), model)
+		return window if type(window) is int and window > 0 else None
+	except Exception:
+		return None
+
+
 def compact_deferral(path=None):
 	"""Return the reasons the master is not ready to compact yet (list of short phrases), or [] when it is READY.
 
@@ -106,6 +119,10 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
 	short `compaction deferred: <reasons>` note that asks for nothing.
 	"""
 	cmd = compact_mode(prov, protocol, path)
+	window = None if cmd else native_window(prov, path)
+	if window:
+		return ("CONTEXT %dk >= %dk (main-context-hook): keep the handover current (state, running agents, next steps); "
+		        "the host compacts this session at %dk." % (ctx // 1000, hard // 1000, window // 1000))
 	if not cmd:
 		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
 		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
@@ -214,15 +231,18 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 	return None
 
 
-def message(ctx, path=None, now=None, model=None, protocol=None):
-	"""Return the context lines for a main session at CTX tokens (limit banner, cold-cache warning), or None."""
+def message(ctx, path=None, now=None, model=None, protocol=None, soft_due=True):
+	"""Return the context lines for a main session at CTX tokens (limit banner, cold-cache warning), or None.
+
+	SOFT_DUE False leaves out the soft-limit line (it was shown in this session for the same 10k step); the hard line always shows.
+	"""
 	soft, hard, banner = limits_for(path, model=model)
 	lvl = level_of(ctx, soft, hard)
 	parts = []
 	if lvl == 2:
 		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path, protocol=protocol))
-	elif lvl == 1:
-		if compact_mode(provider_for(path), protocol, path):
+	elif lvl == 1 and soft_due:
+		if compact_mode(provider_for(path), protocol, path) or native_window(provider_for(path), path, model):
 			parts.append("CONTEXT %dk (soft %dk, hard %dk): keep the handover current; at %dk the session compacts."
 			             % (ctx // 1000, soft // 1000, hard // 1000, hard // 1000))
 		else:
@@ -477,6 +497,54 @@ def shared_rag_notice():
 	)
 
 
+PCT_LEFT = re.compile(r"\d+(?:\.\d+)?% (?:\w+ )?left")	# a quota percentage moving is no meaningful change
+UPDATE_PART = 240	# characters per changed line in the PROVIDER UPDATE line
+
+
+def _kind(line):
+	"""Notice kind of a provider block line: its label before the first colon."""
+	return line.split(":", 1)[0][:60]
+
+
+def provider_block(sid, text, group="provider"):
+	"""TEXT (provider policy, routing, search index lines) in full once per session and after a compaction; afterwards one
+	PROVIDER UPDATE line naming only the lines whose meaning changed (a provider usable, low, exhausted; a rule or tier). None
+	when nothing changed."""
+	lines = [l for l in (text or "").splitlines() if l.strip()]
+	kinds = {}
+	for line in lines:
+		kinds.setdefault(_kind(line), []).append(line)
+	fresh, changed = tier_notice.deliver(STATE, sid, group, {k: PCT_LEFT.sub("left", "\n".join(v)) for k, v in kinds.items()})
+	if fresh:
+		return "\n".join(lines) or None
+	parts = []
+	for k in changed:
+		part = " ".join(kinds[k]) if k in kinds else k + " cleared"
+		parts.append(part if len(part) <= UPDATE_PART else part[:UPDATE_PART - 3] + "...")
+	return "PROVIDER UPDATE: " + " | ".join(parts) if parts else None
+
+
+def changed_only(sid, group, text):
+	"""TEXT when it differs from what this session was last shown for GROUP (or after a compaction), else None."""
+	fresh, changed = tier_notice.deliver(STATE, sid, group, {"text": text})
+	return text if text and (fresh or changed) else None
+
+
+def _first_hook(sid, kind):
+	"""True unless prompt-hook already printed the line KIND for this prompt (tier_notice.first_hook); fails open."""
+	try:
+		return tier_notice.first_hook(STATE, sid, kind, "main-context-hook")
+	except Exception:
+		return True
+
+
+def soft_step_due(sid, ctx, soft, hard):
+	"""True when the soft-limit line is due: once on reaching SOFT, then once per further 10k tokens (below HARD)."""
+	if not soft or not soft <= ctx < hard:
+		return True
+	return changed_only(sid, "context", "soft+%d" % ((ctx - soft) // 10000)) is not None
+
+
 def _policy_budget():
 	"""Seconds the provider policy may take inside the prompt hook ($MAIN_CONTEXT_POLICY_BUDGET, default 3; hook timeout is 10)."""
 	try:
@@ -526,6 +594,7 @@ def main():
 		return
 	rag_msg = shared_rag_notice()
 	if data.get("agent_id"):
+		rag_msg = provider_block("%s#%s" % (tier_sid or sid, data["agent_id"]), rag_msg, "search") if rag_msg else None
 		sub_combined = "\n".join([x for x in ([rag_msg] + nudges) if x])
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", sub_combined or None)
 		return
@@ -535,20 +604,28 @@ def main():
 	if tp and os.path.isfile(tp) and not is_subagent:
 		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)
 		ctx = last_context(tp)
-		msg = message(ctx, path=tp, protocol=proto)	# 10.8.1: the context banner is computed first and always emitted
-		soft = limits_for(tp)[0]
-		guard_msg = guard_notice(data, soft)
-		if guard_msg:
-			msg = "\n".join(x for x in (msg, guard_msg) if x)
 		state_msg = reinject_after_compaction(sid, ctx)
 		if state_msg:
-			tier_notice.reset(STATE, tier_sid)
+			tier_notice.reset(STATE, tier_sid)	# the compacted context gets every notice again
+		soft, hard = limits_for(tp)[:2]
+		msg = message(ctx, path=tp, protocol=proto, soft_due=soft_step_due(tier_sid, ctx, soft, hard))	# computed first, hard line always
+		guard_msg = guard_notice(data, soft)
+		if guard_msg and _first_hook(tier_sid, "critical"):	# prompt-hook carries the same line
+			msg = "\n".join(x for x in (msg, guard_msg) if x)
+		if state_msg:
 			msg = "\n".join(x for x in (state_msg, msg) if x)
 		elif proto == "antigravity":
 			snapshot_antigravity(data, ctx, soft)
-	inbox_msg = None if is_subagent else unread_inbox_notice(data.get("session_id"))
-	policy_msg = None if is_subagent else _time_boxed(provider_policy_notice, _policy_budget())
-	if policy_msg and tier_notice.NOTICE in policy_msg.splitlines() and not tier_notice.first_notice(STATE, tier_sid):
-		policy_msg = "\n".join(line for line in policy_msg.splitlines() if line != tier_notice.NOTICE)
+	if is_subagent:
+		inbox_msg = policy_msg = None
+	else:
+		inbox_msg = changed_only(tier_sid, "inbox", unread_inbox_notice(data.get("session_id")))
+		policy_msg = _time_boxed(provider_policy_notice, _policy_budget())
+		if policy_msg is not None:	# None = no policy or over its time budget: the recorded block stays as it is
+			lines = policy_msg.splitlines()
+			tier = tier_notice.NOTICE in lines and changed_only(tier_sid, "tier", tier_notice.NOTICE)	# shared with the Agent hook
+			policy_msg = provider_block(tier_sid, "\n".join(l for l in lines if l != tier_notice.NOTICE))
+			policy_msg = "\n".join(x for x in (policy_msg, tier) if x) or None
+	rag_msg = provider_block(tier_sid, rag_msg, "search") if rag_msg else None
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
 	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)

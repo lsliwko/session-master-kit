@@ -78,6 +78,11 @@ def run(master, dry, now):
 	if ctx.keep_error or ctx.task_error or ctx.copy_error:
 		return [], ["agent completion skipped: " + (ctx.keep_error or ctx.task_error or ctx.copy_error)]
 	actions, pending = [], []
+
+	def listing():
+		"""Command lines of all processes, one per line."""
+		return "\n".join(p.get("cmd") or "" for p in PC.list_processes())
+	early = listing()	# read before GUARD; a job is closed only after a second read under GUARD
 	with locking.master_guard(master.GUARD, dry):
 		if not dry and master.master_blocks(master._submod("archiver")._caller_pid(), locked=True):
 			return [], ["agent completion blocked by master lock"]
@@ -88,7 +93,7 @@ def run(master, dry, now):
 			clean = status_files.clean_status_path(raw)
 			if clean != raw and registry.set_status_path(e, clean, rows):
 				actions.append("repair status path for " + e["agent"])
-		commands = "\n".join(p.get("cmd") or "" for p in PC.list_processes()) if agents else ""
+		commands, fresh = (early, False) if agents else ("", True)
 		for e in agents:
 			job = e["agent"]
 			why = reason(e, rows, ctx.closed_tasks, now)
@@ -96,6 +101,10 @@ def run(master, dry, now):
 				p.get("owner") in (job, e.get("agent_id") or job) or (e.get("status") and p.get("status") == e["status"])
 				for p in ctx.procs):
 				continue
+			if not fresh:	# a process started after the early read must still keep its job
+				commands, fresh = listing(), True
+				if not commands or active(e, commands):
+					continue
 			if sweep.keep_reason(ctx, job, [e]) or any(
 				sweep._copy_reason(ctx, name, copy, copy["path"]) for name, copy in ctx.copies.items()
 				if master._job_key(name) == master._job_key(job) and copy.get("path") and os.path.lexists(copy["path"])):

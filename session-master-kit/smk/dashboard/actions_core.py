@@ -21,6 +21,11 @@ def _master_env(allow_offline=False):
 			env["SESSION_MASTER_FENCE_TOKEN"] = str(lock["fence_token"])
 		if lock.get("session_id"):
 			env["SESSION_MASTER_SESSION_ID"] = str(lock["session_id"])
+		# A detached dashboard may outlive the thread that launched it.
+		if lock.get("thread_id"):
+			thread_env = getattr(shared.P.provider(lock.get("provider")), "THREAD_ID_ENV", None)
+			if thread_env:
+				env[thread_env] = str(lock["thread_id"])
 	return env, lock
 
 

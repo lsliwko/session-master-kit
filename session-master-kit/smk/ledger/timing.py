@@ -110,14 +110,23 @@ def status_index():
 def status_activity(agent, lookup=status_index):
 	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing).
 	10.8.1: the status file registered for the agent (procs.json "status", e.g. docs/agent-status/<job>-YYYYMMDD.md) first, then
-	<status_dir>/<agent>.md."""
+	<status_dir>/<agent>.md. A file is parsed again only when its inode, size or modification time changed."""
 	for path in _status_paths(agent, lookup):
 		try:
-			with open(path) as f:
-				return [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+			s = os.stat(path)
+			key = (s.st_ino, s.st_size, s.st_mtime_ns)
+			hit = _ACTIVITY.get(path)
+			if hit is None or hit[0] != key:
+				with open(path) as f:
+					times = [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
+				hit = _ACTIVITY[path] = (key, times)
+			return list(hit[1])
 		except Exception:
 			continue
 	return []
+
+
+_ACTIVITY = {}	# status file path -> ((inode, size, mtime_ns), milestone epochs)
 
 
 _STATUS_PATHS = {}

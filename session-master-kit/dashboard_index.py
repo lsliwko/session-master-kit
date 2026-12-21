@@ -1,4 +1,4 @@
-"""Old place of the dashboard index requests: the code is in smk/dashboard/index.py. Also the worker of the search MCP server (`python dashboard_index.py KIND OP`)."""
+"""Worker of the search MCP server (`python dashboard_index.py KIND OP`); the code is in smk/dashboard/index.py."""
 import os
 import sys
 

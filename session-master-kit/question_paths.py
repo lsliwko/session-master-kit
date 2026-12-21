@@ -42,6 +42,12 @@ def references(text):
 		else:
 			label = reference = match["bare"].rstrip(".!?:")
 			end = start + len(reference)
+			# An ordinary word can also be the name of a project file or folder.
+			if not ("." in reference or "/" in reference or "\\" in reference
+			        or reference == "~" or reference.lower().startswith("file:")
+			        or re.search(r"\b(?:open|folder|directory)[ \t]+\Z", text[max(0, start - 32):start], re.I)
+			        or re.match(r"[ \t]+(?:folder|directory)\b", text[end:end + 32], re.I)):
+				continue
 		if reference:
 			yield start, end, label, reference
 

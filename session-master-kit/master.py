@@ -74,6 +74,13 @@ def _task_progress_api():
 	return loader.PluginAPI(record) if record else None
 
 
+def _services():
+	"""Services of the master above the session layer: the dashboard, then those of the loaded plugins."""
+	from smk.dashboard import service
+	from smk.pluginhost import loader
+	return [service.SERVICE] + [svc for rec in loader.loaded_plugins() for svc in rec.get("services") or ()]
+
+
 def _dispatch_event(event, **fields):
 	"""Refresh project hooks before claim listeners start background work."""
 	if event == "master_claim":
@@ -88,7 +95,8 @@ def _dispatch_event(event, **fields):
 signals.register(event=_dispatch_event, show=lambda *a, **k: __getattr__("plugin_print")(*a, **k),
                  nudge_rows=_nudge_rows, task_progress_api=_task_progress_api,
                  lines=lambda *a, **k: __getattr__("plugin_lines")(*a, **k), commands=lambda: __getattr__("BUILTIN_COMMANDS"),
-                 hook=lambda name: _run_hook(name), complete=lambda name: _submod("work_sweep").complete(name), totals=_token_totals_lines)	# looked up at call time: a replaced name reaches every caller
+                 hook=lambda name: _run_hook(name), complete=lambda name: _submod("work_sweep").complete(name), totals=_token_totals_lines,
+                 services=_services)	# looked up at call time: a replaced name reaches every caller
 _me = sys.modules.get(__name__)
 if _me is not None and vars(_me) is globals():  # run as a script or registered by its loader; a loader that uses spec() attaches the facade after exec_module
 	attach_facade(_me, eager=__name__ != "__main__")

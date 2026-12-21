@@ -30,9 +30,9 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    Keep refactors, reformatting and docstring rewrites outside the job unless requested.
    Report every bug you see, also outside your scope: found bugs are fixed first.
    Run test suites and other long commands in the foreground with a timeout long enough for them; a command started in the background is waited for until the host's completion notice. Never poll with sleep and never leave sleep watchers running. Send the final report exactly once.
-   Use the project’s shared indexes for each new topic or symbol. Query MCP `search_docs` or `search_code`, or run `python3 -I`
-   with `session-master-kit/doc-search.py` (`q`, `section`) or `session-master-kit/code-search.py` (`q`, `callers`, `def`, `outline`, `uses`, `hier`).
-   The local dashboard index endpoints are in DASHBOARD-API.md. Run the affected `index` command after edits and rerun a focused query.
+   Use the project’s shared indexes for each new topic or symbol. Run `python3 -I` with
+   `session-master-kit/doc-search.py` (`q`, `section`) or `session-master-kit/code-search.py` (`q`, `callers`, `def`, `outline`, `uses`, `hier`).
+   Run the affected `index` command after edits and rerun a focused query.
    Tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
    Then read: <the matching HOW TO(s); earlier status files of this job/area>.
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;

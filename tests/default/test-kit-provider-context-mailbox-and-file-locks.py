@@ -107,7 +107,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		project = os.path.join(cls.template, "proj")
 		os.makedirs(project)
 		subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT_SRC), "install", project],
-		               capture_output=True, check=True, timeout=30, env=dict(os.environ, SESSION_MASTER_STATE_ROOT=os.path.join(cls.template, "state-root")))
+		               capture_output=True, check=True, timeout=120, env=dict(os.environ, SESSION_MASTER_STATE_ROOT=os.path.join(cls.template, "state-root")))	# as the other install runs: about 19 s in a loaded test pack
 
 	def setUp(self):
 		"""Copy the installation into a fresh project with private state."""

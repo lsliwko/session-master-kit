@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recurring task nudges of the task loop (recurring_nudges.py): due, not due, previous task still open, one catch-up after a long sleep,
 restart, two loops at once, paused loop, provider list with an exhausted provider, invalid config, no config = no change, window,
-the `recurring` command and the preset. A fake clock drives every step; everything runs in a temporary project.
+the `recurring` command and the presets (context-files: file sizes and their change). A fake clock drives every step; everything runs in a temporary project.
 Usage: python3 test-kit-recurring-nudges.py KIT_FOLDER"""
 import atexit
 import json
@@ -159,6 +159,27 @@ ok(step(day + 10.5 * H) == "None", "window: not twice a day")
 ok(step(day + 13 * H) == "None", "window: after it nothing the same day")
 ok(step(day + 24 * H + 9.5 * H).startswith("recurring: added"), "window: next day inside it adds one")
 
+# Simulate the local clock changing at 02:00, including on systems without tzset.
+rc, out = run(py='''
+import calendar, time
+from unittest.mock import patch
+r = m._submod("recurring_nudges")
+def window(change, shift, minutes, last, now):
+    def localtime(epoch):
+        return time.gmtime(epoch + (shift if epoch >= change else 0))
+    def mktime(parts):
+        stamp = calendar.timegm(parts)
+        return stamp - (shift if stamp >= change else 0)
+    with patch.object(r.time, "localtime", localtime), patch.object(r.time, "mktime", mktime):
+        return r.decide({"enabled": True, "window": minutes}, last, None, now)
+h = 3600
+# 00:30 on a 25-hour day, then 23:30 on the eve of a 23-hour day.
+repeat = window(2*h, -h, (0, None), 0, h/2)
+expired = window(26*h, h, (540, 660), None, 23.5*h)
+assert (repeat, expired) == ((False, "not due", 25*h), (False, "not due", 32*h)), (repeat, expired)
+''')
+ok(rc == 0, "window: next local day across both daylight saving changes", out)
+
 # providers: top model of each usable provider, the exhausted one left out with its reason
 config(dict(ENTRY, id="ask", ask_providers=["claude", "gpt"], kind="kit"))
 json.dump({"follow_master_only": False, "enabled_providers": ["claude", "gpt"]}, open(os.path.join(ST, "general-settings.json"), "w"))
@@ -167,6 +188,26 @@ json.dump({"claude": {"remaining_pct": 60, "updated_epoch": time.time()},
 rc, out = run("recurring", "dry-run", "ask")
 ok(rc == 0 and "claude:" in out and "Left out: gpt" in out and "used up" in out, "dry run: exhausted provider left out with the reason", out)
 ok(count("recurring:ask") == 0, "dry run adds nothing")
+os.makedirs(os.path.join(HOME, ".ollama"), exist_ok=True)
+json.dump({"follow_master_only": False, "enabled_providers": ["ollama"], "model_tiers": {"ollama": {"top": "demo"}}},
+          open(os.path.join(ST, "general-settings.json"), "w"))
+rc, out = run(py="""
+report = m._submod("recurring_nudges").provider_report
+def catalog(pid, timeout):
+	assert pid == "ollama" and 0 < timeout <= 1
+	if status == "error":
+		raise TimeoutError()
+	return status, models
+m.P.local_models = catalog
+for status, models in (("available", ["demo:small"]), ("empty", [])):
+	used, left = report({"ask_providers": "top"})
+	assert not used and left == [("ollama", "top model 'demo' is not installed")], (used, left)
+for status in ("unavailable", "error"):
+	assert report({"ask_providers": ["ollama"]}) == ([], [("ollama", "local model list unavailable")])
+status, models = "available", ["demo:latest"]
+assert report({"ask_providers": ["ollama"]}) == ([("ollama", "demo")], [])
+""")
+ok(rc == 0, "local top model must be installed, including equivalent tags", out)
 json.dump({"follow_master_only": True}, open(os.path.join(ST, "general-settings.json"), "w"))
 rc, out = run("recurring", "dry-run", "ask")
 ok("Left out: gpt" in out and "follow the master provider" in out, "provider outside the master's follow list is left out", out)
@@ -194,6 +235,56 @@ config(dict(ENTRY, id="off", enabled=False))
 rc, out = run("recurring", "list")
 ok(" off " in out, "disabled entry shows off", out)
 ok(step(later + 500 * 24 * H) == "None" and count("recurring:off") == 0, "disabled entry adds nothing")
+
+# preset context-files: daily task with the sizes of the start-load files and the change since its last run
+def put(rel, size):
+	"""Write SIZE bytes into the project file REL."""
+	with open(os.path.join(P, rel), "wb") as f:
+		f.write(b"x" * size)
+
+
+for rel, size in (("AGENTS.md", 120), ("CLAUDE.md", 40), (os.path.join("docs", "handover.md"), 60), (".mcp.json", 30)):
+	put(rel, size)
+config({"preset": "context-files"})
+rc, out = run(py="e = m._submod('recurring_nudges').settings()[0][0]\nprint(e['id'], e['every_hours'], e['mode'], e['priority'], e.get('measure_files'), e.get('project'))")
+ok(out == "context-files 24.0 tasks low True None", "context-files: preset resolves", out)
+rc, out = run("recurring", "dry-run", "context-files")
+ok(rc == 0 and "would add a task now" in out and "AGENTS.md: 120" in out and "CLAUDE.md: 40" in out and "docs/handover.md: 60" in out
+   and ".mcp.json: 30" in out and "first run" in out and "GEMINI.md:" not in out and out.index("AGENTS.md: 120") < out.index("CLAUDE.md: 40")
+   and "Total: 250" in out and "[priority: low]" in out, "context-files: dry run lists the sizes, AGENTS.md first, missing files left out", out)
+C0 = later + 600 * 24 * H
+r = step(C0)
+ok(r.startswith("recurring: added T") and count("recurring:context-files") == 1 and "AGENTS.md: 120" in tasks(), "context-files: first run adds the task with the sizes", r)
+ok(json.load(open(STATE_FILE))["entries"]["context-files"]["sizes"] == {"AGENTS.md": 120, "CLAUDE.md": 40, "docs/handover.md": 60, ".mcp.json": 30},
+   "context-files: sizes kept in the state file")
+ok(step(C0 + 2 * H) == "None" and step(C0 + 30 * H) == "None" and count("recurring:context-files") == 1, "context-files: once a day, no second open task")
+first = json.load(open(STATE_FILE))["entries"]["context-files"]["task"]
+run("t-done", str(first), "ok")
+put("AGENTS.md", 132)
+os.remove(os.path.join(P, "CLAUDE.md"))
+r = step(C0 + 50 * H)
+txt = tasks()
+ok(r.startswith("recurring: added T") and "AGENTS.md: 132 (+12, +10.0 %)" in txt and "docs/handover.md: 60 (+0, +0.0 %)" in txt
+   and "Gone since the last run: CLAUDE.md" in txt and "Total: 222 (-28, -11.2 %)" in txt, "context-files: change against the last run", txt)
+rc, out = run(py='''
+from unittest.mock import patch
+from smk.session import handover
+r = m._submod("recurring_nudges")
+e = r.settings()[0][0]
+with patch.object(handover, "start_load_paths", side_effect=OSError("unreadable")):
+    title, text = r.compose(e, %r)
+assert "Sizes: not measured" in text and text.startswith(r.CONTEXT_FILES_TEXT), text
+print("measurement failure passed")
+''' % C0)
+ok(rc == 0 and "measurement failure passed" in out, "context-files: a failed measurement still gives the task", out)
+config({"preset": "context-files", "title": "Files", "text": "Own text.", "every_hours": 48, "priority": "high"})
+rc, out = run("recurring", "dry-run", "context-files")
+ok("title: Files (" in out and "Own text. [priority: high]" in out and "AGENTS.md: 132" in out and "Daily check" not in out,
+   "context-files: the entry's own keys replace the preset's, the sizes stay", out)
+rc, out = run(py="print(m._submod('recurring_nudges').settings()[0][0]['every_hours'])")
+ok(out == "48.0", "context-files: own every_hours", out)
+for rel in ("AGENTS.md", os.path.join("docs", "handover.md"), ".mcp.json"):
+	os.remove(os.path.join(P, rel))
 
 # A detached caller may only add a recurring task through the captured live owner fence.
 config(dict(ENTRY, id="retry"), dict(ENTRY, id="partial"), dict(ENTRY, id="unknown"))

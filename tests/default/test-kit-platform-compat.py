@@ -662,6 +662,30 @@ class OsHelpers(unittest.TestCase):
 			PC.stop_process(p.pid)
 			kill.assert_called_once_with(p.pid, signal.SIGTERM)
 
+	@unittest.skipUnless(POSIX, "zombies")
+	def test_stop_process_wait_counts_an_unreaped_zombie_as_gone(self):
+		"""A stopped child whose parent has not reaped it yet answers kill(pid, 0) but has exited: the stop is confirmed."""
+		p = subprocess.Popen(SLEEP)
+		try:
+			self.assertIs(PC.pid_zombie(p.pid), False)
+			self.assertTrue(PC.stop_process_wait(p.pid, grace=5.0, still_owned=lambda pid: True))
+			self.assertIsNone(p.returncode)	# not reaped: still in the process table
+			self.assertIs(PC.pid_zombie(p.pid), True)
+		finally:
+			if p.poll() is None:	# reaps the zombie; Python 3.8's kill() would signal it without polling first
+				p.kill()
+		self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
+
+	def test_pid_zombie_without_proc_or_ps(self):
+		"""No /proc and no ps = unknown (callers fail closed); Windows has no zombies."""
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC.subprocess, "run", side_effect=FileNotFoundError("ps")):
+			self.assertIsNone(PC.pid_zombie(5))
+		with mock.patch.object(PC, "PLATFORM", "darwin"), mock.patch.object(PC.subprocess, "run",
+		                                                                     return_value=mock.Mock(stdout="Z+\n")):
+			self.assertIs(PC.pid_zombie(5), True)
+		with mock.patch.object(PC, "PLATFORM", "win32"):
+			self.assertIs(PC.pid_zombie(5), False)
+
 
 class FilesAndPrograms(unittest.TestCase):
 	"""move_exclusive, find_program, user_data_dir, app_cache_folders, strip_root."""

@@ -10,6 +10,7 @@ from smk.pluginhost import loader
 from smk.session import home
 from smk.session import locking
 from smk.session import processes
+from smk.session import tier_notice
 from smk.session.home import P
 from smk.base import platform_compat as PC
 
@@ -148,6 +149,17 @@ def _maybe_auto_reindex(tool, tool_input):
 		pass
 
 
+def _tip_once(data, kind):
+	"""True the first time this session (or sub-agent) gets the tip KIND; a failed check shows the tip."""
+	sid = str(data.get("session_id") or "default")
+	if P.hook_agent_id(data):
+		sid += ":" + P.hook_agent_id(data)
+	try:
+		return tier_notice.once(home.STATE, sid, kind)
+	except Exception:
+		return True
+
+
 def post_hook():
 	"""Run PostToolUse callbacks, agent draft and large-output nudges, and optional auto-reindex."""
 	import types
@@ -180,12 +192,13 @@ def post_hook():
 	nudges = [_agent_draft_nudge(data, raw), _copy_head_nudge()]
 	if lg_enabled and tool in ("Bash", "Read") and lg_bytes > 0:
 		out_sz = _tool_output_bytes(data, raw)
-		if out_sz >= lg_bytes:
+		path = (ti.get("file_path") or ti.get("Path") or "") if isinstance(ti, dict) and tool == "Read" else ""
+		if out_sz >= lg_bytes and not (path and tier_notice.is_binary(path)) and _tip_once(data, "large-output-" + tool.lower()):
 			kb = out_sz / 1024.0
 			if tool == "Bash":
-				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB from Bash): consider a `--compact` wrapper script or piping through head/grep to save context tokens.")
+				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB, Bash): pipe through head/grep next time.")
 			else:
-				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB from Read): consider `code-search.py` / `doc-search.py` or narrower line ranges to save context tokens.")
+				nudges.append(f"LARGE OUTPUT ({kb:.0f} KB, Read): use code-search.py/doc-search.py or line ranges next time.")
 	nudge = "\n".join(filter(None, nudges))
 	if nudge:
 		if P.protocol_has(proto, "queued_nudges"):

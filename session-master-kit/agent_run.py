@@ -357,6 +357,9 @@ def _run(opts, queued=()):
 	config = {"agent_sandbox": {provider.NAME: previous["sandbox"]}} if previous else M.CONFIG
 	sandbox = provider.agent_sandbox(config, opts.workspace)
 	config = dict(config, agent_sandbox={provider.NAME: sandbox})
+	# A follow-up keeps the start options of the first part; runs saved without them started normally.
+	start = previous.get("start") if previous else None if follow_up else provider.agent_start(
+		M.CONFIG, str(root), opts.with_tools, opts.with_mcp, opts.full)
 	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if follow_up else effort)
 	if opts.provider_arg:
 		args = provider.agent_extra(args, opts.provider_arg)
@@ -385,11 +388,12 @@ def _run(opts, queued=()):
 	before = launch.check_quota(provider.NAME)
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
+	args = provider.agent_start_args(args, start, str(root), str(work))
 	if status:
 		Path(M.PC.checked_write_path(M.status_abspath(status))).parent.mkdir(parents=True, exist_ok=True)
 	# Never overwrite an earlier report if its results could not be saved.
 	M._submod("job_results").keep_run(opts.job, work)
-	env = _environment(root, work, index)
+	env = provider.agent_environment(_environment(root, work, index), M.CONFIG)
 	if M.PROJECTS:
 		env["SESSION_MASTER_PROJECT_ID"] = key
 		env["SESSION_MASTER_RAG_DIR"] = M.PROJECTS.rag
@@ -399,7 +403,7 @@ def _run(opts, queued=()):
 		entry = M.agent_add(owner, opts.job, f"foreground agent {opts.job}", status, tasks=tasks,
 		                    quiet=True, work_dir=str(work), provider=provider.NAME, model=model, job_kind=kind, prompt=brief_text, status_root=status_root or M.REPO)
 	details = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox,
-	               startup=provider.AGENT_STARTUP, follow_up=follow_up)
+	               startup=provider.AGENT_STARTUP, follow_up=follow_up, start=start)
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
 	if copied:
 		context["status_root"] = str(root)
@@ -556,11 +560,20 @@ def _run_chain(opts):
 				                     provider=entry["provider"], kind=entry["job_kind"], tokens=entry.get("worker_tokens"))
 
 
+def _names(value):
+	"""Split a comma-separated option value into names."""
+	names = [name.strip() for name in value.split(",")]
+	if not all(names):
+		raise argparse.ArgumentTypeError(f"empty name in {value!r}")
+	return names
+
+
 def main(argv):
 	"""Parse agent-run arguments and report configuration and launch errors without a traceback."""
 	parser = argparse.ArgumentParser(prog="master.py agent-run", allow_abbrev=False,
 	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit]\n"
 	                                       "       [--startup-timeout SECONDS] [--run-id ID]\n"
+	                                       "       [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]\n"
 	                                       "       %(prog)s --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]")
 	parser.add_argument("job", metavar="JOB")
 	parser.add_argument("brief", type=Path, metavar="BRIEF_FILE")
@@ -578,10 +591,13 @@ def main(argv):
 	parser.add_argument("--workspace", action="store_true", help="require the Codex workspace sandbox")
 	parser.add_argument("--runs-log", type=Path, help="also append each run to this JSONL file")
 	parser.add_argument("--provider-arg", action="append", default=[], help="one additional provider argument")
-	parser.add_argument("--provider")
+	parser.add_argument("--provider", help="gpt (default), gemini, kimi or claude; claude runs `claude -p` on the account's own login")
 	parser.add_argument("--model")
 	parser.add_argument("--effort")
 	parser.add_argument("--root", type=Path)
+	parser.add_argument("--with-tools", type=_names, default=[], metavar="TOOL[,TOOL]", help="Claude: built-in tools added to the lean start")
+	parser.add_argument("--with-mcp", type=_names, default=[], metavar="NAME[,NAME]", help="Claude: MCP servers of the project's .mcp.json")
+	parser.add_argument("--full", action="store_true", help="Claude: the CLI's normal start with skills, MCP servers and all tools")
 	opts = parser.parse_args(argv)
 	M.check_job_name(opts.job)
 	if not math.isfinite(opts.startup_timeout) or opts.startup_timeout <= 0:
@@ -592,6 +608,10 @@ def main(argv):
 		parser.error("invalid job name")
 	if opts.follow_up and any(v is not None for v in (opts.model, opts.effort, opts.root, opts.task, opts.kind)):
 		parser.error("--follow-up uses the earlier run's provider, model, effort and working directory")
+	if opts.follow_up and (opts.with_tools or opts.with_mcp or opts.full):
+		parser.error("--follow-up keeps the start options of the earlier run")
+	if opts.full and (opts.with_tools or opts.with_mcp):
+		parser.error("--full already includes every tool and MCP server")
 	try:
 		locks = Path(M.STATE) / "agent-run-locks"
 		locks.mkdir(parents=True, exist_ok=True)

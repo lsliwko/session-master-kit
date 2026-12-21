@@ -7,10 +7,10 @@ _HOST = {}
 
 
 def register(event=None, show=None, lines=None, commands=None, hook=None, complete=None, totals=None,
-             nudge_rows=None, task_progress_api=None):
-	"""Set callbacks for plugin events, display, commands, hooks, cleanup, usage totals and task loop services."""
+             nudge_rows=None, task_progress_api=None, services=None):
+	"""Set callbacks for plugin events, display, commands, hooks, cleanup, usage totals, task loop services and master services."""
 	_HOST.update(event=event, show=show, lines=lines, commands=commands, hook=hook, complete=complete, totals=totals,
-	             nudge_rows=nudge_rows, task_progress_api=task_progress_api)
+	             nudge_rows=nudge_rows, task_progress_api=task_progress_api, services=services)
 
 
 def nudge_rows(config, settings):
@@ -23,6 +23,12 @@ def task_progress_api():
 	"""Return the registered task loop API when available."""
 	func = _HOST.get("task_progress_api")
 	return func() if func else None
+
+
+def services():
+	"""Services of the master defined above the session layer (the dashboard, plugin services); empty without a host."""
+	func = _HOST.get("services")
+	return list(func()) if func else []
 
 
 def emit(event, **fields):

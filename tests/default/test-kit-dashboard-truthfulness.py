@@ -192,22 +192,31 @@ class PageSource(unittest.TestCase):
 			healthy = api_reads.get_panels({"server_id": "s"}, query)["panels"]
 		self.assertEqual({k: "data" in v for k, v in healthy.items()}, {"questions": True, "processes": True})
 
-	def test_docs_scan_refresh(self):
-		"""Scan progress changes the SQLite panel version even with the same cached statistics."""
+	def test_scan_refresh(self):
+		"""Questions and Docs progress change the SQLite panel version even with the same cached statistics."""
 		query = {"ids": ["sqlite"]}
 		snap = {"generated_at": "t", "sqlite": {"dbs": []}}
+		stages = (dict(processed=0, total=None), dict(processed=0, total=4), dict(processed=3, total=4))
 		with patch.object(api_core, "_snapshot", return_value=snap), \
-		     patch("smk.dashboard.embedding_queue.docs_progress") as progress:
-			for value in (None, dict(processed=0, total=None), dict(processed=0, total=4), dict(processed=3, total=4), None):
-				progress.return_value = value
+		     patch("smk.dashboard.metrics_sqlite._collect_sqlite_stats", return_value=snap["sqlite"]), \
+		     patch("smk.dashboard.embedding_queue.rebuild_status", return_value=dict(running=True, message="")), \
+		     patch("smk.dashboard.embedding_queue.question_progress") as questions, \
+		     patch("smk.dashboard.embedding_queue.docs_progress") as docs:
+			for q, d in [(None, None)] + [(s, None) for s in stages] + [(None, s) for s in stages] + [(None, None)]:
+				questions.return_value, docs.return_value = q, d
 				panel = api_reads.get_panels({}, query)["panels"]["sqlite"]
-				self.assertEqual(panel["data"]["docs_scan"], value)
+				self.assertEqual(panel["data"]["question_scan"], q)
+				self.assertEqual(panel["data"]["docs_scan"], d)
 				query["known"] = ["sqlite=" + panel["version"]]
 			self.assertTrue(api_reads.get_panels({}, query)["panels"]["sqlite"]["unchanged"])
-		self.assertNotIn("docs_scan", snap["sqlite"])
-		self.assertIn('x-if="q().docs_scan"', PAGE)
-		self.assertIn("'progress-bar-indeterminate': scan().total == null", PAGE)
-		self.assertIn('100 * scan().processed / scan().total', PAGE)
+		for key, label in (("question_scan", "Questions scan"), ("docs_scan", "Docs scan")):
+			self.assertNotIn(key, snap["sqlite"])
+			bar = PAGE.split(f'x-if="q().{key}"', 1)[1].split("</template>", 1)[0]
+			self.assertIn(f'scan: () => q().{key}', bar)
+			self.assertIn(f'role="progressbar" aria-label="{label}"', bar)
+			self.assertIn("scan().processed + ' of ' + scan().total", bar)
+			self.assertIn("'progress-bar-indeterminate': scan().total == null", bar)
+			self.assertIn('100 * scan().processed / scan().total', bar)
 
 	def test_progress_needs_a_running_worker(self):
 		"""A percent from the clock is shown only with a RUNNING or FINISHING worker; WAITING-only, registered and absent workers show none."""

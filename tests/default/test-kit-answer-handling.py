@@ -56,6 +56,22 @@ class AnswerHandling(unittest.TestCase):
 		"""Add a question through the CLI and return its numeric ID."""
 		return int(re.search(r"added Q(\d+)", self.cli("q-add", "--title", title, *flags, "Choose an option"))[1])
 
+	def test_dashboard_thread_handover(self):
+		"""A detached dashboard follows a new thread while stale or sibling writers remain blocked."""
+		with patch.dict(F.ENV, SESSION_MASTER_PROVIDER="gpt", CODEX_SESSION_ID="root", CODEX_THREAD_ID="old"), \
+		     patch.dict(os.environ, F.ENV):
+			self.cli("claim", "first")
+			old_env, _ = self.client.api.D._master_env()
+			with patch.dict(F.ENV, CODEX_THREAD_ID="new"):
+				self.cli("claim", "second")
+			with patch.dict(F.ENV, old_env):
+				self.assertIn("stale fence", F.cli("q-add", "--title", "Stale writer", "Blocked?")[1])
+			self.assertIn("thread mismatch", F.cli("q-add", "--title", "Sibling writer", "Blocked?")[1])
+			n = self.request("", {"text": "Question after handover"}, 201)["question_id"]
+			self.assertEqual(self.request(f"/{n}")["messages"][0]["text"], "Question after handover")
+			self.assertEqual(os.environ["CODEX_THREAD_ID"], "old")
+			self.assertEqual(self.client.api.D._master_env()[0]["CODEX_THREAD_ID"], "new")
+
 	def test_dashboard_chat_and_ack_across_fences(self):
 		"""Check that dashboard answers survive a master change and require a handling receipt beyond inbox acknowledgment."""
 		n = self.add("Routing")

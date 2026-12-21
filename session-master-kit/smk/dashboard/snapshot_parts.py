@@ -311,9 +311,41 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		"tuned": bool(limits.get("tuned")),
 		"tuning": _context_tuning_summary(),
 		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
+		"mcp_load": _mcp_load(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,
+		                      owner_id or master_row.get("session"), master_row.get("file")),
 		"subagents": subagent_contexts[:50] + native_contexts,
 	}
 	return context, limits, agent_sources, sources
+
+
+MCP_WARN_TOKENS = 3000	# default of main_context.mcp_warn_tokens
+
+
+def _mcp_tokens_text(n):
+	"""Format an estimated token count as `9.6k` or a plain number."""
+	return "%.1fk" % (n / 1000.0) if n >= 1000 else str(int(n))
+
+
+def _mcp_load(prov_name, session_id, path):
+	"""MCP part of the master's context against `main_context.mcp_warn_tokens`, or None when the provider cannot measure it.
+
+	The answer is the provider's estimate plus `limit` and a `warning` / `advice` pair that is set only above the limit (0 turns
+	the warning off; a missing or invalid value means MCP_WARN_TOKENS)."""
+	prov = shared.P.get_provider(shared.P.canonical_provider(prov_name))
+	measured = prov.mcp_context(shared.M.PROJECT, session_id if isinstance(session_id, str) else None,
+	                            path if isinstance(path, str) else None) if prov else None
+	if not measured:
+		return None
+	main = shared.M.CONFIG.get("main_context") if isinstance(shared.M.CONFIG.get("main_context"), dict) else {}
+	limit = main.get("mcp_warn_tokens", MCP_WARN_TOKENS)
+	limit = limit if type(limit) is int and limit >= 0 else MCP_WARN_TOKENS
+	answer = dict(measured, limit=limit, warning=None, advice=None)
+	if limit and measured["tokens"] > limit:
+		largest = ", ".join("%s %s" % (s["name"], _mcp_tokens_text(s["tokens"])) for s in measured["servers"][:3])
+		answer["warning"] = "MCP servers add about %s tokens to every request (limit %s). Largest: %s." % (
+			_mcp_tokens_text(measured["tokens"]), _mcp_tokens_text(limit), largest)
+		answer["advice"] = "Switch off the MCP servers this project does not need; the estimate counts tool names, server instructions and always-loaded tool schemas."
+	return answer
 
 
 def _usage_totals(stats_rows, by_provider, pricing):

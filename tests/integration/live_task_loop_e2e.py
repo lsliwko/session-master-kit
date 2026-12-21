@@ -282,7 +282,7 @@ class LoopE2E(unittest.TestCase):
 		self.register_worker("agent-add", "--from", "alpha", "job", "checks", "--status", "job.md", "--task", "1")
 		self.one_loop(self.claim(self.a, "alpha"))
 		rc, out, err = self.a.run("prompt-hook", stdin="{}")
-		line = "waiting T2 — task_loop.max_parallel 1"
+		line = "Waiting: T2 — task_loop.max_parallel 1"
 		self.assertIn(line, json.loads(out)["hookSpecificOutput"]["additionalContext"], err)
 		_, out, err = self.a.run("task-loop", "status")
 		self.assertIn(line, out, err)

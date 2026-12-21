@@ -32,11 +32,15 @@
 .chart-heat { flex: none; min-height: 60px; }
 .pre-wrap { white-space: pre-wrap; word-break: break-word; }
 .question-row, .question-message { min-width: 0; overflow-wrap: anywhere; }
+/* Narrow screens: the title being edited takes the first header row; the header buttons move below it. */
+@media (max-width: 575.98px) { .modal-header.question-title-editing { flex-wrap: wrap; } .modal-header.question-title-editing .question-row { flex-basis: 100%; } }
 .question-preview-collapsed { max-height: calc(var(--question-preview-lines) * 1lh); overflow: hidden; }
 .question-project { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* The native select handles input while its visible value can wrap over several lines. */
 .question-select { min-width: 0; height: auto; }
 .question-select:focus-within { outline: 2px solid var(--tblr-primary); }
+.question-title-edit { cursor: text; }
+.question-title-edit:hover, .question-title-edit:focus-visible { text-decoration: underline dotted; }
 [data-panel="tasks"] .card-actions { max-width: 100%; min-width: 0; }
 [data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
 .question-message { max-width: 92%; }
@@ -79,7 +83,8 @@
 .needs-strip strong { margin-right: .25rem; }
 .needs-dot { width: .5rem; height: .5rem; margin-right: .4rem; border-radius: 50%; background: var(--tblr-secondary); flex: none; }
 .task-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .5rem var(--tblr-card-spacer-x, 1.25rem); border-bottom: 1px solid var(--tblr-border-color); }
-.task-filter > input { flex: 0 1 14rem; width: auto; margin-left: auto; }
+.quick-filter { flex: 0 1 14rem; width: auto; margin-left: auto; }
+.quick-filter input::-webkit-search-cancel-button { display: none; }	/* the × button clears in every browser */
 .task-filter .text-secondary { flex: 0 0 100%; }
 .task-line { display: flex; flex-wrap: wrap; align-items: center; column-gap: .75rem; margin-top: .25rem; }
 .task-progress { display: flex; align-items: center; gap: .5rem; }
@@ -94,7 +99,7 @@
   .needs-strip strong { grid-column: 1 / -1; }
   .needs-strip .btn { justify-content: flex-start; text-align: left; }
   .needs-strip .btn > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-  .task-filter > input { flex: 1 1 100%; }
+  .quick-filter { flex: 1 1 100%; }
 }
 /* T273: dialogs, messages */
 .smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }

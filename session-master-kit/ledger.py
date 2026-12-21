@@ -78,7 +78,7 @@ from smk.ledger.item_facts import (
 from smk.ledger.replay import (
 	question_threads, _transcript, _with_question_fields, _set_prompt_default, _new_prompt, ledger_replay, _with_project_id, _open_numbers,
 	_raw_open_form, q_num, q_attached_pictures, _with_topic, _with_pictures, _answer_records, PRERELEASE_STATUS, POSTRELEASE_STATUS,
-	WAIT_STATUS, is_paused, is_prerelease, is_postrelease, wait_reason, is_held, _release_version
+	WAIT_STATUS, is_paused, is_prerelease, is_postrelease, wait_reason, is_held, _release_version, continuous_questions
 )
 from smk.ledger.views import (
 	question_task_waits, _read_markdown, _view_head, _sha_file, _views_file, view_check, write_view, ledger_hint, _field_date, Q_HEAD, q_load,
@@ -93,7 +93,7 @@ from smk.ledger.append import (
 	_handled_event, _handled_events, t_find, _brief_task_number, _blockable_task, _check_task_wait
 )
 from smk.ledger.chat import (
-	reply_hint, pending_questions, chat_write, question_bookmarks, set_question_bookmark, set_question_read, _item_event_saved, _project_arg,
+	reply_hint, pending_questions, chat_write, question_bookmarks, set_question_bookmark, set_question_read, set_question_title, _item_event_saved, _project_arg,
 	question_snapshot, _validate_pictures, _event_pictures, q_asked_dates, _qt_paths
 )
 from smk.ledger.history import (

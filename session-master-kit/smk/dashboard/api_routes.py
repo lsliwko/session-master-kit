@@ -5,9 +5,6 @@ import json
 import os
 import re
 import socket
-import subprocess
-import sys
-import tempfile
 import threading
 import urllib.parse
 
@@ -21,86 +18,60 @@ from smk.dashboard import snapshot_live
 
 
 _INDEX_LOCK = threading.Lock()
-_INDEX_WORKERS = threading.BoundedSemaphore(4)
-_INDEX_BYTES = 8 * 1024 * 1024
 
 
 @contextlib.contextmanager
 def _index_write():
-	"""Serialize index updates without queuing callers or holding the dashboard write lock."""
+	"""Serialize consolidation checks without queuing callers or holding the dashboard write lock."""
 	if not _INDEX_LOCK.acquire(blocking=False):
-		raise api_core.ApiError(409, "busy", "An index update or consolidation check is already running.")
+		raise api_core.ApiError(409, "busy", "A consolidation check is already running.")
 	try:
 		yield
 	finally:
 		_INDEX_LOCK.release()
 
 
-def _index_call(kind, op, **options):
-	"""Run one isolated search command against the dashboard project and state folder."""
-	env = shared.P.child_env(shared.M.PROJECT, shared.M.STATE)
-	env["SESSION_MASTER_SEARCH_VIA"] = "http"
-	if not _INDEX_WORKERS.acquire(blocking=False):
-		raise api_core.ApiError(503, "unavailable", "index workers busy")
-	try:
-		with tempfile.TemporaryFile() as output:
-			subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(shared.KIT_DIR, "dashboard_index.py"), kind, op],
-			               input=json.dumps(options).encode(), stdout=output, stderr=subprocess.DEVNULL, cwd=shared.M.PROJECT,
-			               env=env, timeout=240 if op == "update" else 35, check=True)
-			output.seek(0)
-			raw = output.read(_INDEX_BYTES + 1)
-			if len(raw) > _INDEX_BYTES:
-				raise api_core.ApiError(503, "unavailable", "index result too large")
-			data = json.loads(raw)
-	except subprocess.TimeoutExpired:
-		raise api_core.ApiError(503, "unavailable", kind + " index command timed out")
-	except (OSError, subprocess.SubprocessError, ValueError):
-		raise api_core.ApiError(503, "unavailable", kind + " index command failed; check the search tools and index")
-	finally:
-		_INDEX_WORKERS.release()
-	if "error" in data:
-		raise api_core.ApiError(*data["error"])
-	return data
+def _ledger_target(file_id):
+	"""Resolve only the serving dashboard's configured, accessible ledger."""
+	path = os.path.abspath(shared.ledger.ledger_path())
+	if file_id != snapshot_live.ledger_file(path)["id"]:
+		raise ValueError("Unknown ledger")
+	return shared.submod("question_paths").QuestionPaths(shared.M.PROJECT).preview_path(path, regular_only=True)
 
 
-def get_index(_ctx, query, kind):
-	"""Check HTTP query parameters and pass search options to the index worker."""
-	if any(len(values) != 1 for values in query.values()):
-		raise api_core.ApiError(400, "bad_request", "duplicate index parameter")
-	params = {key: values[0] for key, values in query.items()}
-	if params.pop("format", "json") not in ("json", "text"):
-		raise api_core.ApiError(400, "bad_request", "invalid index operation or format")
-	return _index_call(kind, "query", project=params.pop("project", None), params=params)
-
-
-def get_index_status(_ctx, query, kind):
-	"""Report the last complete scan and indexed file count."""
-	if set(query) - {"project"} or len(query.get("project", [None])) != 1:
-		raise api_core.ApiError(400, "bad_request", "expected an optional project")
-	return _index_call(kind, "status", project=query.get("project", [None])[0])
-
-
-def post_index_update(ctx, body, kind, handler=None):
-	"""Run the incremental indexer for all files or a set of project-relative files."""
+def post_ledger_snapshot(ctx, body, file_id, handler=None):
+	"""Compact the active ledger without accepting a path or project from the request."""
 	api_core._require_server(ctx, handler, body)
-	paths = body.get("paths", [])
-	if set(body) - {"server_id", "paths", "project"} or ("paths" in body and (
-			not isinstance(paths, list) or not 1 <= len(paths) <= 100 or
-			any(not isinstance(p, str) or not p.strip() or len(p) > 512 for p in paths))):
-		raise api_core.ApiError(400, "bad_request", "expected server_id and optional paths (1-100 files, up to 512 characters each)")
-	return 200, _index_call(kind, "update", paths=paths, project=body.get("project"))
+	if set(body) != {"server_id"} or urllib.parse.urlsplit(handler.path).query:
+		raise api_core.ApiError(400, "bad_request", "expected only server_id")
+	try:
+		target = _ledger_target(file_id)
+		path = shared.PC.checked_write_path(shared.ledger.ledger_path())
+		shared.PC.checked_write_path(path + ".flock")
+		folder = target.with_name(target.name + ".history")
+		if folder.resolve() != folder:
+			raise ValueError("Redirected ledger history")
+		if folder.exists():
+			for part in folder.iterdir():
+				if part.suffix in (".jsonl", ".snapshot", ".past"):
+					shared.PC.checked_write_path(str(part))
+	except (ValueError, OSError, RuntimeError):
+		raise api_core.ApiError(404, "not_found", "This ledger is unavailable.")
+	try:
+		return 200, dict(created=shared.ledger.create_snapshot())
+	except shared.PC.state_files().LockTimeout:
+		raise api_core.ApiError(503, "busy", "The ledger is busy. Try again shortly.")
 
 
 def get_ledger_file(handler, query, file_id):
 	"""Stream only the configured active file, bounded to its size at open."""
-	path = os.path.abspath(shared.ledger.ledger_path())
 	paths = shared.submod("question_paths")
 	headers = {"Cross-Origin-Resource-Policy": "same-origin"}
 	with contextlib.ExitStack() as stack:
 		try:
-			if query or file_id != snapshot_live.ledger_file(path)["id"]:
+			if query:
 				raise ValueError("Unknown ledger")
-			target = paths.QuestionPaths(shared.M.PROJECT).preview_path(path, regular_only=True)
+			target = _ledger_target(file_id)
 			stream = stack.enter_context(shared.PC.picture_path(str(target)))
 			remaining = os.fstat(stream.fileno()).st_size
 		except (ValueError, OSError):
@@ -126,6 +97,7 @@ ROUTES = (
 	("GET", r"/panels", api_reads.get_panels),
 	("GET", r"/panels/" + _SEG, api_reads.get_panel),
 	("GET", r"/ledgers/([a-f0-9]{20})/file", get_ledger_file),
+	("POST", r"/ledgers/([a-f0-9]{20})/snapshot", post_ledger_snapshot),
 	("GET", r"/usage/tokens", api_reads.get_usage),
 	("GET", r"/tasks", api_reads.get_tasks),
 	("POST", r"/tasks", api_actions.post_task),
@@ -135,6 +107,7 @@ ROUTES = (
 	("POST", r"/workers/" + _SEG + r"/(pause|continue)", api_actions.post_worker_action),
 	("GET", r"/questions", api_reads.get_questions),
 	("POST", r"/questions", api_actions.post_question),
+	("PATCH", r"/questions/" + _SEG + r"/continuous", api_actions.patch_question_continuous),
 	("GET", r"/questions/search", api_reads.get_question_search),
 	("GET", r"/questions/" + _SEG, api_reads.get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, api_reads.get_question_picture),
@@ -142,6 +115,7 @@ ROUTES = (
 	("POST", r"/questions/" + _SEG + r"/open-path", api_reads.post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", api_actions.patch_question_bookmark),
 	("PATCH", r"/questions/" + _SEG + r"/read", api_actions.patch_question_read),
+	("PATCH", r"/questions/" + _SEG + r"/title", api_actions.patch_question_title),
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", api_actions.post_question_action),
 	("PATCH", r"/settings", api_actions.patch_settings),
 	("GET", r"/task-loop/nudges", api_reads.get_nudges),
@@ -160,16 +134,15 @@ ROUTES = (
 	("POST", r"/sqlite/embeddings/rebuild", api_actions.post_rebuild_embeddings),
 	("POST", r"/sqlite/consolidations/run", api_actions.post_consolidation_check),
 	("GET", r"/sqlite/databases/(.+)", api_reads.get_database),
-	("GET", r"/index/(code|docs)", get_index),
-	("GET", r"/index/(code|docs)/status", get_index_status),
-	("POST", r"/index/(code|docs)/update", post_index_update),
 	("GET", r"/kit/update", api_reads.get_kit_update),
 	("POST", r"/kit/upgrade", api_actions.post_kit_upgrade),
+	("POST", r"/context/ask-master", api_actions.post_context_advice),
 	("POST", r"/sqlite/ask-master", api_actions.post_search_setup),
 	("POST", r"/server/(restart|shutdown)", api_actions.post_server_action),
 )
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup,
-                  api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, post_index_update, api_reads.post_question_open_path)
+                  api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
+                  api_actions.patch_question_title, api_actions.post_context_advice, post_ledger_snapshot, api_actions.patch_question_continuous)
 
 
 def _match(method, route):
@@ -332,28 +305,19 @@ def handle(handler, method, ctx):
 			_serve_page(handler, route)
 			return
 		fn, args = _match(method, route[len(api_core.PREFIX):] or "/")
-		index = fn in (get_index, get_index_status, post_index_update)
-		if index and method != "GET" and split.query:
-			raise api_core.ApiError(400, "bad_request", "invalid index query string")
 		if method == "GET":
 			if fn is get_ledger_file:
 				return fn(handler, split.query, *args)
-			query = urllib.parse.parse_qs(split.query, keep_blank_values=index or fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
+			query = urllib.parse.parse_qs(split.query, keep_blank_values=fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
 			with shared.ledger.fact_cache.using(ctx.get("fact_cache")) if fn is api_reads.get_question else contextlib.nullcontext():
-				data = _project_read(fn, ctx, query, args) if "project" in query and not index and fn is not api_reads.get_question_search else fn(ctx, query, *args)
+				data = _project_read(fn, ctx, query, args) if "project" in query and fn is not api_reads.get_question_search else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
 				return
-			plain = fn is get_index and query.get("format") == ["text"]
-			if plain:
-				data = data["text"]
 			ver = api_core.version_of(data)
 			if handler.headers.get("If-None-Match") == ver:
-				_send(handler, 304, b"", "text/plain; charset=utf-8" if plain else "application/json; charset=utf-8", {"ETag": ver})
-				return
-			if plain:
-				_send(handler, 200, data.encode("utf-8"), "text/plain; charset=utf-8", {"ETag": ver})
+				_send(handler, 304, b"", "application/json; charset=utf-8", {"ETag": ver})
 				return
 			_send_json(handler, 200, {"ok": True, "data": data, "version": ver}, {"ETag": ver})
 			return
@@ -365,8 +329,9 @@ def handle(handler, method, ctx):
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)
-		lock = _index_write() if fn in (post_index_update, api_actions.post_consolidation_check) else ctx["write_lock"]
-		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_question_read):
+		lock = _index_write() if fn is api_actions.post_consolidation_check else ctx["write_lock"]
+		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_question_read,
+		          api_actions.patch_question_continuous, api_actions.patch_question_title):
 			lock = _question_lock(lock)
 		with lock:
 			if ctx["restarting"].is_set():

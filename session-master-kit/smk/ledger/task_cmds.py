@@ -509,6 +509,17 @@ def _current_session_model_provider():
 	return model, prov
 
 
+def _ack_done_notices(numbers, opn, done):
+	"""Acknowledge the task-loop notices of tasks in NUMBERS that are already done. A t-done interrupted after its ledger write
+	leaves the notice unread; repeating the command repairs it before reporting that the task is no longer open."""
+	open_ids = {entries.t_num(e) for e in opn}
+	done_ids = {entries.t_num(e) for e in done}
+	if places.ledger_mode() and host.has("ack_matching"):
+		for n in numbers:
+			if n not in open_ids and n in done_ids:
+				host.up("ack_matching")("task-loop", f"T{n}")
+
+
 def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, kept=None, consolidated=(), _release=None, _resumes=()):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
 	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
@@ -516,6 +527,7 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	if not numbers:
 		raise KitError("t-done needs at least one task number", code=2)
 	head, opn, done = views.t_load()
+	_ack_done_notices(numbers, opn, done)
 	selected = [append.t_find(n, opn) for n in numbers]
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	outcome = outcome or ("superseded" if superseded_by else "duplicate" if duplicate_of else None)

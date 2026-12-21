@@ -103,7 +103,7 @@ def write(build, *, by, op="progress"):
 		"""Build and publish checked progress changes with their task ownership metadata."""
 		path = places.ledger_path()
 		store.kit_checkout_guard(path)
-		state = revisions.load(path)
+		state = revisions.load(path, fresh=True)
 		put = {}
 		result = build(state, put)
 		if result is None or not put:
@@ -120,6 +120,6 @@ def write(build, *, by, op="progress"):
 		if fence:
 			meta["fence"] = fence
 		revisions.publish(path, revisions.entry(state, by=by, project=next(iter(projects.values())), ts=store.ts_now(),
-		                                       op=op, put=put, kit=host.up("kit_version")(), **meta))
+		                                       op=op, put=put, kit=host.up("kit_version")(), **meta), base=state)
 		return result
 	return store._with_ledger_lock(locked)
