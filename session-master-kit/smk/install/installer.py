@@ -73,7 +73,63 @@ def platform_check():
 	print(f"INFO session pid (coding-agent CLI or $SESSION_MASTER_PID): {sp} (provider: {prov or 'none'})")
 	argv = M.keepawake_argv(5)
 	print("INFO keep-awake command: " + (" ".join(argv[:3]) if argv else "none on this system (no-op)"))
+	for level, text in python_report(M.KIT_DIR):
+		print(level.ljust(5) + text)
 	return 1 if bad else 0
+
+
+# ==== Python interpreter (the kit needs Python 3.12+; the version gate itself is in kit_loader.py) ====
+def _hook_python():
+	"""(version text, path) of the interpreter that hook commands start (`python3`, on Windows `py -3`), or None when it does not start."""
+	import subprocess
+	argv = ["py", "-3"] if PC.is_windows() else ["python3"]
+	try:
+		out = subprocess.run(argv + ["-I", "-c", "import sys; print('%d.%d.%d' % sys.version_info[:3], sys.executable)"],
+		                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout.decode("utf-8", "replace")
+		version, path = out.strip().split(" ", 1)
+		return version, path
+	except (OSError, ValueError, subprocess.SubprocessError):
+		return None
+
+
+def python_report(dest, record=False, dry=False):
+	"""[(level, line)] about the interpreters of the kit folder DEST (levels OK, INFO, WARN; nothing here fails a check).
+
+	RECORD saves this process's interpreter as DEST's record (kit_loader.PYTHON_FILE), which a kit script started on an older Python
+	runs again with, and clears the note of a stopped old run; DRY only says so."""
+	folder = os.path.join(dest, os.path.relpath(_KL.PYTHON_DIR, _KL.KIT_DIR))
+	path, old_run = os.path.join(folder, os.path.basename(_KL.PYTHON_FILE)), os.path.join(folder, os.path.basename(_KL.OLD_RUN_FILE))
+	rows = [("OK", "Python %d.%d.%d (%s) runs this command" % (sys.version_info[:3] + (sys.executable,)))]
+	if record:
+		if not dry:
+			if not os.path.isfile(os.path.join(folder, ".gitignore")):
+				_atomic_write(os.path.join(folder, ".gitignore"), "*\n")
+			_atomic_write(path, sys.executable + "\n")
+			if os.path.isfile(old_run):
+				os.unlink(old_run)
+		rows.append(("INFO", "%s %s as the Python of kit scripts that start on an older Python (%s)" % (
+			"would record" if dry else "recorded", sys.executable, os.path.relpath(path, os.path.dirname(dest)))))
+	try:
+		with open(path, encoding="utf-8") as f:
+			recorded = f.read().strip()
+	except (OSError, ValueError):
+		recorded = ""
+	if recorded and not os.path.isfile(recorded) and not (record and dry):
+		rows.append(("WARN", "the recorded Python %s no longer exists: run the install again with Python 3.12+" % recorded))
+	name, hook = "py -3" if PC.is_windows() else "python3", _hook_python()
+	if hook is None:
+		rows.append(("WARN", "`%s` does not start: hook commands call it, put Python 3.12+ on PATH under that name" % name))
+	elif tuple(int(n) for n in hook[0].split(".")[:2]) >= _KL.MIN_PYTHON:
+		rows.append(("OK", "`%s` of the hook commands is Python %s (%s)" % (name, hook[0], hook[1])))
+	else:
+		again = os.environ.get("SESSION_MASTER_PYTHON") or (recorded if os.path.isfile(recorded) else "") or (sys.executable if record else _KL.find_python())
+		rows.append(("INFO" if again else "WARN", "`%s` of the hook commands is Python %s (%s), older than %d.%d: %s" % (name, hook[0], hook[1],
+		             _KL.MIN_PYTHON[0], _KL.MIN_PYTHON[1], "kit scripts start again with " + again if again else
+		             "no Python 3.12+ found, hooks are skipped with a warning: install it or set SESSION_MASTER_PYTHON")))
+	if os.path.isfile(old_run) and not (record and not dry):
+		with open(old_run, encoding="utf-8", errors="replace") as f:
+			rows.append(("WARN", "a kit script stopped on an older Python: " + f.read().strip()))
+	return rows
 
 
 # ==== install / migrate (10.0.0) ====
@@ -87,9 +143,10 @@ _NOT_PAYLOAD = ("__pycache__", ".DS_Store")
 # program that starts in the middle of an update finds an entry file together with the modules and the package of its own version.
 ENTRY_FILES = frozenset((
 	"master.py", "agent-brief-hook.py", "codex-patch-hook.py", "context-cap-hook.py", "main-context-hook.py", "reread-guard-hook.py",
-	"write-gate-hook.py", "statusline.py", "dashboard.py", "kit_cli.py", "installer.py", "code-search.py", "doc-search.py", "search-mcp.py",
-	"index-watch.py", "feedback-ledger.py", "todo-open.py", "build-stale.py", "quotes-check.py", "session-procs.py", "session-procs.sh",
-	"session-stats.py", "provider_quota.py", "context_tuning.py", "helper_llm.py", "model_quality.py"))
+	"write-gate-hook.py", "statusline.py", "dashboard.py", "kit_cli.py", "installer.py", "code-search.py", "doc-search.py",
+	"index-watch.py", "feedback-ledger.py", "todo-open.py", "build-stale.py", "quotes-check.py", "session-procs.py",
+	"session-stats.py", "provider_quota.py", "context_tuning.py", "helper_llm.py", "model_quality.py", "shared-queue.py",
+	"hook.sh", "hook.cmd", "hook_client.py"))
 
 
 def copy_rank(rel):
@@ -221,7 +278,7 @@ def _provider_handover_skill(provider, label, notes=False):
 		"# Session-master handover — " + label, "",
 		"Use this when taking over a stalled master session, switching providers, or handing the master role to another session.", "",
 		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `docs/open-tasks.md`.",
-		"2. Use the host session name and provider. Claim once. If fast_handover is already enabled, `python3 -I session-master-kit/master.py handover-start <session-name> --with-stats` includes the five reads in step 4. Otherwise use `python3 -I session-master-kit/master.py claim <session-name>` and run those reads separately.",
+		"2. Use the host session name and provider. Claim once with `python3 -I session-master-kit/master.py claim <session-name>`, then run the five reads in step 4.",
 		"   Use `python3 -I session-master-kit/master.py CMD` or define `m() { python3 -I session-master-kit/master.py \"$@\"; }` in the same shell call. A command string like `$M inbox` fails in zsh.",
 		"3. Verify ownership. On UNKNOWN keep the lock and retry with host process access. Contact older live sessions via `post` and check their processes even if the UI looks idle. Monitor work with `proc-wait` in the background.",
 		"4. Verify `inbox`, `status-all`, `t-list`, `q-list` (author turns) and `q-list --master` (your replies). The plugin can mask errors. Retry missing or failed reads separately without reclaiming. After `t-progress`, use `t-list` if exact coverage matters. The plugin adds procs, disk and a bounded file scan. Omitting `--with-stats` can start detached stats.",
@@ -729,7 +786,7 @@ def _seed_provider_settings(project, dry=False):
 		print(f"Providers: would enable {', '.join(enabled)} in {path}")
 		return
 	rules = {pid: dict(_PM.provider(pid).DEFAULT_RULE) for pid in ("claude", "gpt", "gemini", "opencode", "copilot")}
-	rules["gpt"].update(master_context=272000, master_soft=250000, agent_context=250000)
+	rules["gpt"].update(master_context=272000, agent_context=250000)
 	# Use the shipped tier tables before any machine-local model selection.
 	tiers = {pid: type(_PM.provider(pid)).TIERS for pid in ("gpt", "gemini", "opencode", "copilot")}
 	settings = dict(follow_master_only=False, enabled_providers=enabled, provider_rules=rules, model_tiers=tiers,
@@ -1117,6 +1174,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		except (KitError, OSError) as ex:
 			print(f"WARNING: cannot preview ledger conversion ({ex})", file=sys.stderr)
 	_ignore_local_files(upgrade.root, dry, upgrade)
+	for level, text in python_report(dest, record=True, dry=dry):
+		print("python: %s %s" % (level, text))
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
 	       and not is_forwarder(os.path.join(target, d, "master.py"))]
 	if old:
@@ -1131,7 +1190,6 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		return 0
 	_sync_gemini_compaction_hooks(target, dry)
 	complete = missing_hooks(target)
-	print("Optional project search servers: python3 -I %s/installer.py setup %s --mcp --dry-run" % (M.KIT_FOLDER, PC.quote_arg(target)))
 	if complete is not None:
 		if complete:
 			print("hooks: complete, nothing to merge")
@@ -1393,6 +1451,11 @@ def _kit_hook_id(command):
 		except ValueError:
 			pass
 		return None
+	if isinstance(command, str) and re.match(r"sh\s", command):	# 15.0.0 launcher: `sh <kit>/hook.sh NAME` = the script of NAME
+		m = re.search(r"session-master-kit/hook\.sh\"?\s+([\w-]+)\s*$", command.replace("\\", "/"))
+		from smk.session import hook_calls
+		hook = hook_calls.HOOKS.get(m.group(1)) if m else None
+		return (hook[0], " ".join(hook[1])) if hook else None
 	if not isinstance(command, str) or not re.match(r"(?:python3?|py)\s", command):
 		return None
 	m = re.search(r"session-master-kit/([\w.-]+\.py)\"?(.*)$", command.replace("\\", "/"))
@@ -1404,6 +1467,9 @@ def _broader_matcher(current, expected):
 	literal = r"\w+(?:\|\w+)*"
 	return (isinstance(current, str) and isinstance(expected, str) and re.fullmatch(literal, current)
 	        and re.fullmatch(literal, expected) and set(expected.split("|")) < set(current.split("|")))
+
+
+_OLD_TIMEOUTS = (10, 5, 10000)	# hook timeouts of the templates before 15.0.0 (seconds; Gemini CLI: ms)
 
 
 def _merge_hooks(settings, template):
@@ -1435,6 +1501,9 @@ def _merge_hooks(settings, template):
 			same = [old for old in olds if nid and _kit_hook_id(old.get(field)) == nid]
 			if same:
 				same[0][field] = new[field]	# the kit's own hook with a changed command line is updated in place; hooks of the user are not touched
+				for key in ("timeout", "timeoutSec"):	# 15.0.0: with the launcher comes its hard timeout (8 s); a timeout of the user stays
+					if key in new and same[0].get(key, _OLD_TIMEOUTS[0]) in _OLD_TIMEOUTS:
+						same[0][key] = new[key]
 			else:
 				items[0].append(new)
 
@@ -1454,7 +1523,7 @@ def _merge_hooks(settings, template):
 					hooks = group.get("hooks", [])
 					validate(hooks)
 					groups.append([h for h in hooks if h.get("type", "command") == "command"
-					               and re.match(r"(?:python3?|py)\s", str(h.get("command", "")))])
+					               and re.match(r"(?:python3?|py|sh)\s", str(h.get("command", "")))])
 			commands(groups, entry["hooks"])
 			if pending:
 				current.append(dict(entry, hooks=pending))
@@ -1519,18 +1588,6 @@ def _sync_gemini_compaction_hooks(target, dry=False):
 			print("hooks: %s not changed: %s" % (path, ex), file=sys.stderr)
 
 
-def _merge_mcp_entry(settings, host="claude"):
-	"""Return SETTINGS (parsed `.mcp.json`) with the `session-master-search` server added; other servers and an existing entry stay as they are."""
-	key = "mcp" if host == "opencode" else "mcpServers"
-	servers = settings.setdefault(key, {})
-	if not isinstance(servers, dict):
-		raise ValueError(key + " is not an object")
-	args = ["-I", "session-master-kit/search-mcp.py"]
-	entry = {"type": "local", "command": ["python3"] + args} if host == "opencode" else {"command": "python3", "args": args}
-	servers.setdefault("session-master-search", entry)
-	return settings
-
-
 def _drift(target, kit):
 	"""Load the kit master when needed and print the drift report for TARGET."""
 	import importlib.util
@@ -1549,11 +1606,9 @@ def _setup(args, kit):
 	from pathlib import Path
 	parser = argparse.ArgumentParser(prog="smk setup", description="Install the kit and merge project hooks in a trusted project.")
 	parser.add_argument("project", nargs="?", default=".")
-	search = _KL.load("smk_index_use", str(kit / "index_use.py"), shared=True)
-	choices = sorted(set(_HOOK_HOSTS) | set(search.PROJECT_CONFIG) | set(search.MANUAL_CONFIG))
+	choices = sorted(_HOOK_HOSTS)
 	parser.add_argument("--provider", action="append", choices=choices, help="repeat to select hosts instead of detection")
 	parser.add_argument("--dry-run", action="store_true")
-	parser.add_argument("--mcp", action="store_true", help="register search in project MCP settings and list manual entries")
 	parser.add_argument("--yes", action="store_true", help="approve all listed changes without prompting")
 	opts = parser.parse_args(args)
 	root = Path(opts.project).expanduser().resolve()
@@ -1567,16 +1622,10 @@ def _setup(args, kit):
 
 	def detected(host):
 		"""True when the host application of that provider is installed on this machine."""
-		if host in ("cline", "roo"):
-			return shutil.which(host)
-		provider = _PM.provider(_HOOK_HOSTS.get(host, host))
+		provider = _PM.provider(_HOOK_HOSTS[host])
 		return provider and provider.host_detected(host)
 
-	selected = list(dict.fromkeys(opts.provider or [host for host in choices if detected(host)]))
-	hosts = [host for host in selected if host in _HOOK_HOSTS]
-	register_mcp = opts.mcp or M.P.load_config(str(root), str(dest)).get("search_mcp") is True
-	if not register_mcp:
-		print("Optional search server (off by default): set search_mcp to true or run setup --mcp for", ", ".join(selected) or "selected providers")
+	hosts = list(dict.fromkeys(opts.provider or [host for host in choices if detected(host)]))
 	print("Project:", root, "\nHook hosts:", ", ".join(hosts) or "none detected")
 	for line in resolved_folders(root, dest):
 		print(line)
@@ -1606,8 +1655,6 @@ def _setup(args, kit):
 		except ValueError as e:
 			parser.error(f"cannot merge {path}: {e}")
 		print("merge and back up" if original is not None else "create", path)
-	if register_mcp:
-		search.plan_mcp(root, selected, changes, _unique_object, _merge_mcp_entry, _PM.json5_loads)
 	# Setup from an installed kit skips install_kit but can still create a settings backup.
 	backup = dest == kit and changes.get(root / ".claude" / "settings.json", (None,))[0] is not None
 	if backup:
@@ -1672,7 +1719,7 @@ def cli():
 	kit = Path(__file__).resolve().parents[2]
 	args = sys.argv[1:]
 	if not args or args[0] in ("-h", "--help"):
-		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--mcp] [--yes]\n"
+		print("smk setup [PROJECT] [--dry-run] [--provider HOST] [--yes]\n"
 		      "smk install PROJECT [--dry-run] [--prune] [--no-self-test]\n"
 		      "  install runs without prompting. Preview with --dry-run first. Use setup for an interactive hook merge.\nsmk dashboard [OPTIONS]\n"
 		      "smk COMMAND [ARGS...]   Run a master.py command in a trusted project. See smk help.")

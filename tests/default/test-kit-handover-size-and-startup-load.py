@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Session-master kit 9.7.0 tests, any OS (Python 3.8+, stdlib only): handover size check (claim + handover-age), start-load meter,
+"""Session-master kit 9.7.0 tests, any OS (Python 3.8+, stdlib only): handover size check (claim), start-load meter,
 todo-open.py, quotes-check.py, templates for the slim handover.
 Usage: python3 test-kit-handover-size-and-startup-load.py KIT_FOLDER"""
 import atexit
@@ -44,16 +44,16 @@ w("docs/hard-rules.md", "r" * 500)
 w(".claude/skills/start/SKILL.md", "s" * 300)
 
 # handover size
-rc, out = run("master.py", "handover-age")
-ok("handover size ok: 11 lines" in out and "TOO BIG" not in out, "handover-age: small handover -> size ok")
+rc, out = run("master.py", "claim", "slim-test")
+ok(rc == 0 and "TOO BIG" not in out, "claim: small handover -> no size warning")
 w("docs/handover.md", "# Handover\n" + "line\n" * 80)
-rc, out = run("master.py", "handover-age")
-ok("HANDOVER TOO BIG" in out and "81 lines" in out, "handover-age: 81 lines -> HANDOVER TOO BIG")
+rc, out = run("master.py", "claim", "slim-test")
+ok("HANDOVER TOO BIG" in out and "81 lines" in out, "claim: 81 lines -> HANDOVER TOO BIG")
 w("docs/handover.md", "x" * 6000 + "\n")
-rc, out = run("master.py", "handover-age")
-ok("HANDOVER TOO BIG" in out and "6001 chars" in out, "handover-age: 6001 chars -> HANDOVER TOO BIG")
+rc, out = run("master.py", "claim", "slim-test")
+ok("HANDOVER TOO BIG" in out and "6001 chars" in out, "claim: 6001 chars -> HANDOVER TOO BIG")
 json.dump({"handover": {"max_lines": 500, "max_chars": 10000}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
-rc, out = run("master.py", "handover-age")
+rc, out = run("master.py", "claim", "slim-test")
 ok("TOO BIG" not in out, "config handover limits raise the limit")
 os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 rc, out = run("master.py", "claim", "slim-test")

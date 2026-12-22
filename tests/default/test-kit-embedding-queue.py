@@ -6,6 +6,9 @@ import tempfile
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "session-master-kit"))
 from smk import dashboard
@@ -148,16 +151,13 @@ class EmbeddingQueue(unittest.TestCase):
 		self.assertEqual([bool(row) for row in observations], [False, True, True, False])
 
 	def test_switch_sources(self):
-		"""A switch retires pending passages even if the model stays the same. Only docs feed semantic benchmarks."""
+		"""A switch retires pending passages even if the model stays the same."""
 		plans = [("x", False, True), ("x", True, False), (None, False, False)]
-		benchmark = Mock()
-		benchmark.step.return_value = False
+		waits = []
 		with patch.object(queue.question_search, "embedding_plan", side_effect=plans), \
-		     patch.object(queue.doc_benchmark, "Worker", return_value=benchmark), \
-		     patch.object(self.wake, "wait", side_effect=lambda delay: self.stop.set() if benchmark.step.call_count == 3 else None):
+		     patch.object(self.wake, "wait", side_effect=lambda delay: waits.append(delay) or (self.stop.set() if len(waits) == 3 else None)):
 			queue._run(self.stop, self.wake)
 		self.assertEqual(self.calls, [("x", [f"doc{i}" for i in range(16)]), ("x", ["initial"])])
-		self.assertEqual([call.args[0] for call in benchmark.step.call_args_list], ["x", None, None])
 		self.assertIsNone(queue.docs_progress())
 
 	def test_error(self):

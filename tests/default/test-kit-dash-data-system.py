@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F  # noqa: E402
@@ -91,21 +93,38 @@ def test_t145_12_finished_agent_rows_are_capped():
 	assert len([p for p in procs if p["state"] == "DONE"]) <= 50, len(procs)
 
 
+def _ledger_db():
+	"""Name of the fixture ledger's SQLite index (`ledger-store/<hash>.sqlite`), the second live database of the state folder."""
+	names = [n for n in os.listdir(os.path.join(F.STATE, "ledger-store")) if n.endswith(".sqlite")]
+	assert len(names) == 1, names
+	return "ledger-store/" + names[0]
+
+
+def _rag(dbs):
+	"""The row of the RAG database with the recorded query metrics."""
+	return next(d for d in dbs if d["name"] == "rag/code.sqlite")
+
+
 def test_sqlite_database_facts():
-	"""One database: size in pages, two tables with 7 + 3 rows, no indexes, rollback journal, status warn (one recorded query failed)."""
+	"""The RAG database: size in pages, two tables with 7 + 3 rows, no indexes, rollback journal, status warn (one recorded query failed).
+	The ledger index is listed too: its six tables, rollback journal, read probe only, status ok."""
 	sq = F.snapshot()["sqlite"]
-	assert sq["db_count"] == 1 and [d["name"] for d in sq["dbs"]] == ["rag/code.sqlite"], sq["dbs"]
-	d = sq["dbs"][0]
+	assert sq["db_count"] == 2 and [d["name"] for d in sq["dbs"]] == [_ledger_db(), "rag/code.sqlite"], sq["dbs"]
+	d = _rag(sq["dbs"])
 	assert (d["total_rows"], d["table_count"], d["index_count"], d["journal_mode"], d["status"]) == (10, 2, 0, "delete", "warn"), d
 	assert sorted((t["name"], t["rows"]) for t in d["tables"]) == [("chunks", 3), ("files", 7)]
 	assert d["size_bytes"] == d["page_size"] * d["page_count"] == d["total_bytes"] and d["wasted_bytes"] == 0
-	assert (sq["total_rows"], sq["total_tables"], sq["total_bytes"]) == (10, 2, d["total_bytes"])
+	led = sq["dbs"][0]
+	assert sorted(t["name"] for t in led["tables"]) == ["claims", "events", "ids", "meta", "requests", "vals"], led["tables"]
+	assert (led["table_count"], led["journal_mode"], led["status"], led["query_count"], led["query_source"]) == (6, "delete", "ok", 0, "probe"), led
+	assert led["total_rows"] == sum(t["rows"] for t in led["tables"]) and led["size_bytes"] == led["page_size"] * led["page_count"], led
+	assert (sq["total_rows"], sq["total_tables"], sq["total_bytes"]) == (10 + led["total_rows"], 8, d["total_bytes"] + led["total_bytes"]), sq
 
 
 def test_sqlite_recorded_timings():
 	"""Recorded queries of the database: 10, 30, 50 (failed), 20 ms -> avg 27.5, p95 50, min 10, max 50, last 20, 1 error."""
 	sq = F.snapshot()["sqlite"]
-	d = sq["dbs"][0]
+	d = _rag(sq["dbs"])
 	assert (d["query_count"], d["error_count"], d["avg_query_ms"], d["p95_query_ms"], d["min_query_ms"], d["max_query_ms"],
 	        d["last_query_ms"], d["query_source"]) == (4, 1, 27.5, 50.0, 10.0, 50.0, 20.0, "recorded"), d
 	assert (sq["total_queries"], sq["total_errors"], sq["avg_query_ms"], sq["p95_query_ms"], sq["max_query_ms"], sq["recorded_metric_rows"]) == (
@@ -128,7 +147,7 @@ def test_sqlite_probe_only_database():
 		os.remove(other)
 	d = next(x for x in s["sqlite"]["dbs"] if x["name"] == "plain.db")
 	assert (d["query_count"], d["avg_query_ms"], d["query_source"], d["total_rows"]) == (0, None, "probe", 0), d
-	assert s["sqlite"]["db_count"] == 2 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
+	assert s["sqlite"]["db_count"] == 3 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
 
 
 def test_rag_reads():
@@ -161,14 +180,15 @@ def test_sqlite_status_reasons():
 	assert status == "warn" and len(why) == 3 and why[0].startswith("2 of 9 recorded queries failed"), why
 	status, why = _sqlite_status(dict(db, error="file is locked"))
 	assert status == "error" and why == ["The database cannot be read: file is locked"], why
-	row = F.api("/panels/sqlite")["dbs"][0]
+	row = _rag(F.api("/panels/sqlite")["dbs"])
 	assert row["status"] == "warn" and row["status_reasons"][0].startswith("1 of 4 recorded queries failed"), row
 
 
 def test_api_sqlite_rows_and_rag_tables():
 	"""/api/v2/panels/sqlite carries the database with its sort data, the error count, the table count and the RAG rows."""
 	d = F.api("/panels/sqlite")
-	db = d["dbs"][0]
+	assert [x["name"] for x in d["dbs"]] == [_ledger_db(), "rag/code.sqlite"], d["dbs"]
+	db = _rag(d["dbs"])
 	assert (db["name"], db["query_count"], db["total_rows"], db["error_count"], db["table_count"]) == ("rag/code.sqlite", 4, 10, 1, 2), db
 	c = d["rag_reads"]["code-search"]
 	assert (c["read_count"], c["matched_reads"], c["empty_reads"], c["result_rows"], c["yield_pct"]) == (2, 1, 1, 2, 50.0), c
@@ -185,7 +205,7 @@ def test_t145_13_agent_copies_are_not_counted():
 		sq = F.fresh_snapshot()["sqlite"]
 	finally:
 		shutil.rmtree(os.path.join(F.STATE, "agents"))
-	assert sq["db_count"] == 1 and [d["name"] for d in sq["dbs"]] == ["rag/code.sqlite"], [d["name"] for d in sq["dbs"]]
+	assert sq["db_count"] == 2 and [d["name"] for d in sq["dbs"]] == [_ledger_db(), "rag/code.sqlite"], [d["name"] for d in sq["dbs"]]
 
 
 def test_t145_14_summary_timing_matches_database_rows():

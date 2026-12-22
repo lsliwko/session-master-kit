@@ -6,6 +6,7 @@ Usage: python3 test-kit-project-identity.py [KIT_PROJECT_ROOT] (any OS, Python 3
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -142,6 +143,33 @@ class Identifier(unittest.TestCase):
 		                   (A + "2", False), (B, False), ("", False), ("python x.py", False)):
 			self.assertEqual(M.PC.names_path(text, A), want, text)
 		self.assertFalse(M.PC.names_path("ls / x", "/"))
+
+	def test_names_path_same_as_the_pattern(self):
+		"""The plain search before the pattern changes no answer: POSIX and Windows forms, upper and lower case."""
+		def pattern_only(text, path):
+			"""The path pattern alone, without the early exit."""
+			key, text = M.PC.path_key(path), M.PC.posix_path(text)
+			if key.strip("/") in ("", "."):
+				return False
+			if M.PC.PLATFORM.startswith(("win", "darwin")):
+				text = text.lower()
+			return re.search(re.escape(key) + r"(?![^/\s\0\"':;,)\]])", text) is not None
+		paths = ("/work/App", "/work/app/", "/work/a+b (1)", "C:\\Work\\App", "c:/work/app", "/", ".", "")
+		names = ("/work/App", "/work/app", "/WORK/APP", "/work/a+b (1)", "C:\\Work\\App", "c:/work/app", "c:\\WORK/app", "/work")
+		found = set()
+		for platform in ("linux", "darwin", "win32"):
+			with mock.patch.object(M.PC, "PLATFORM", platform):
+				for path in paths:
+					for name in names:
+						for form in ("%s", "x --dir=%s run", '"%s"', "%s/x.py", "%s\\x.py", "%s-2/x.py", "%s2", "%s-2 %s", "A=%s\0B=1"):
+							text = form.replace("%s", name)
+							want = pattern_only(text, path)
+							found.add(want)
+							self.assertIs(M.PC.names_path(text, path), want, (platform, path, text))
+		self.assertEqual(found, {True, False})
+
+	def test_names_path_in_command_lines(self):
+		"""The project tests built on names_path."""
 		self.assertFalse(P.cmd_mentions_repo("claude --add-dir=" + A + "-old", A))
 		self.assertTrue(P.cmd_mentions_repo("claude --add-dir=" + A, A))
 

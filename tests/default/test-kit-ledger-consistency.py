@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
 with patch.object(sys, "path", [str(ROOT / "tests")] + sys.path):
@@ -40,7 +42,7 @@ class Consistency(unittest.TestCase):
 
 	def setUp(self):
 		"""Create per-test ledger and view paths and capture command output."""
-		folder = self.root / self._testMethodName
+		folder = self.root / str(len(list(self.root.iterdir())))	# short: a sealed history file adds 140 characters, Windows allows 259
 		folder.mkdir()
 		self.path = folder / "ledger.jsonl"
 		self.tasks = folder / "tasks.md"
@@ -53,6 +55,12 @@ class Consistency(unittest.TestCase):
 		output = redirect_stdout(StringIO())
 		output.__enter__()
 		self.addCleanup(output.__exit__, None, None, None)
+
+	def _file_store(self):
+		"""The dashboard fact cache describes text-ledger inputs; it serves only a ledger without a database."""
+		without = patch.object(self.revisions, "database_for", None)
+		without.start()
+		self.addCleanup(without.stop)
 
 	@contextmanager
 	def _writes(self, fail=()):
@@ -73,30 +81,50 @@ class Consistency(unittest.TestCase):
 			yield paths
 
 	def test_refresh_uses_one_locked_read_and_one_replay_per_kind(self):
-		"""An implicit task refresh shares the question blocks used to resolve its waits."""
+		"""The views are worked out once, before the lock; the locked read only confirms that nothing changed."""
 		from smk.ledger import replay, store, views
 		self.ledger.q_add("Ready?")
 		self.ledger.t_add("Check", "Check", after="Q1")
 		self.ledger.chat_write("ask", text="Details?")
 		read = store.ledger_events
 
-		def locked_read():
-			"""The shared snapshot must be fresh and taken inside the lock."""
-			self.assertTrue(store._LEDGER_LOCK_HELD[0])
-			return read()
+		held = []
+
+		def noted_read(*args):
+			"""Note whether the ledger lock was held during this read."""
+			held.append(store._LEDGER_LOCK_HELD[0])
+			return read(*args)
 
 		for request, order in [(("q",), "qt"), (("t", "q", "t"), "tq")]:
-			with self._writes() as writes, patch.object(store, "ledger_events", side_effect=locked_read) as reads, \
+			with self._writes() as writes, patch.object(store, "ledger_events", side_effect=noted_read), \
 			     patch.object(replay, "_replay", wraps=replay._replay) as passes, \
 			     patch.object(store, "_with_ledger_lock", wraps=store._with_ledger_lock) as locks:
 				views._write_views(request)
 			locks.assert_called_once()
-			reads.assert_called_once()
+			self.assertEqual(held, [False, True])
+			held.clear()
 			self.assertEqual([call.args[0] for call in passes.call_args_list], list(order))
 			self.assertIs(passes.call_args_list[0].args[1], passes.call_args_list[1].args[1])
 			self.assertEqual(writes, [self.questions if k == "q" else self.tasks for k in order] + [self.hashes])
 			self.assertIn("## From author", self.questions.read_text(encoding="utf-8"))
 			self.assertIn("BLOCKED", self.tasks.read_text(encoding="utf-8"))
+
+	def test_refresh_after_a_write_in_between(self):
+		"""A write between the early work and the lock makes the locked refresh work the views out again."""
+		from smk.ledger import store, views
+		self.ledger.q_add("First?")
+		lock = store._with_ledger_lock
+
+		def late(fn, *args, **kwargs):
+			"""Another writer is faster: its event is in the ledger before this refresh gets the lock."""
+			with patch.object(store, "_with_ledger_lock", lock):
+				self.ledger.q_add("Second?")
+				self.questions.write_text("old", encoding="utf-8")
+			return lock(fn, *args, **kwargs)
+
+		with patch.object(store, "_with_ledger_lock", late):
+			views._write_views(("q",))
+		self.assertIn("Second?", self.questions.read_text(encoding="utf-8"))
 
 	def test_timed_waits_and_archive(self):
 		"""Timed waits refresh tasks first even without a dependency. Archiving uses the same order."""
@@ -150,7 +178,7 @@ class Consistency(unittest.TestCase):
 		     patch.object(self.revisions, "_restore", wraps=self.revisions._restore) as restores:
 			self.ledger.q_answer(1, "Yes")
 		self.assertEqual([call.args[0].n for call in facts.call_args_list], [3, 4])
-		self.assertEqual(restores.call_count, 2)  # before and after; publishing reuses the restore rechecked under the lock
+		self.assertEqual(restores.call_count, 0)  # the database holds the state; the text ledger is not restored
 		first = passes.call_args_list[0].args[1]
 		self.assertEqual(sum(c.args[0] == "q" and c.args[1] is first for c in passes.call_args_list), 1)
 		self.assertIn("- Answer: Yes", self.questions.read_text(encoding="utf-8"))
@@ -171,99 +199,6 @@ class Consistency(unittest.TestCase):
 			self.ledger.q_answer(1, "Yes", dashboard=True, revision=1)
 		self.assertEqual(self.revisions.load(self.path).n, 2)
 		self.assertIn("Still ready?", self.ledger.q_load()[1][0])
-
-	def test_dashboard_facts_are_shared_only_for_verified_inputs(self):
-		"""Only the authenticated projection can skip replay. A writer still restores and publishes independently."""
-		from smk.base import platform_compat
-		from smk.ledger import fact_cache, records, store
-		from smk.project import folders
-		self.ledger.q_add("Ready?")
-		cache = fact_cache.Cache(project=self.root)
-		self.addCleanup(cache.close)
-		with patch.object(fact_cache, "_ram_directory", return_value=self.root), fact_cache.using(cache):
-			expected = store.ledger_events()
-			path, secret = cache.descriptor()
-			self.assertEqual(Path(path).parent.parent, self.root)
-			self.assertTrue(Path(path).parent.name.startswith("smk-%s-ledger-" % folders.project_id(self.root)))
-			with (Path(path).parent / "cache.lock").open("r+b") as guard:
-				self.assertFalse(platform_compat.lock_try(guard))
-			fact_cache.Cache((path, secret)).close()
-			self.assertTrue(Path(path).is_file())
-			with patch.object(records, "active", wraps=records.active) as project:
-				self.assertEqual(store.ledger_events(), expected)
-				with fact_cache.using(fact_cache.Cache((path, secret))):
-					self.assertEqual(store._AnswerRead().events(), expected)
-				project.assert_not_called()
-				with fact_cache.using(fact_cache.Cache((path, secret + "ff"))):
-					self.assertEqual(store._AnswerRead().events(), expected)
-				project.assert_called_once()
-			self.path.write_bytes(self.path.read_bytes().replace(b"Ready?", b"Later?"))
-			with fact_cache.using(fact_cache.Cache((path, secret))):
-				self.assertIn("Later?", str(store._AnswerRead().events()))
-			self.assertIn("Later?", str(store.ledger_events()))
-			with patch.object(self.ledger.M, "post"), fact_cache.using(fact_cache.Cache(cache.descriptor())):
-				self.ledger.q_answer(1, "Yes", dashboard=True, revision=1)
-			self.assertEqual(self.revisions.load(self.path).n, 2)
-			self.assertIn("- Answer: Yes", self.questions.read_text(encoding="utf-8"))
-			self.assertIn("Yes", str(store.ledger_events()))
-		self.assertIsNone(fact_cache.current.get())
-		cache.close()
-		self.assertFalse(Path(path).parent.exists())
-
-	def test_cache_unavailable_or_corrupt(self):
-		"""RAM setup failure uses local storage. Broken or unavailable SQLite leaves ordinary reads intact."""
-		from smk.ledger import fact_cache, store
-		self.ledger.q_add("Ready?")
-		expected = store.ledger_events()
-		cache = fact_cache.Cache()
-		self.addCleanup(cache.close)
-		with patch.object(fact_cache, "_ram_directory", return_value=self.root / "missing"), fact_cache.using(cache):
-			self.assertEqual(store.ledger_events(), expected)
-			self.assertTrue(cache.path.is_file())
-			cache.path.write_bytes(b"broken")
-			self.assertEqual(store.ledger_events(), expected)
-			with patch.object(fact_cache.sqlite3, "connect", side_effect=fact_cache.sqlite3.OperationalError("offline")):
-				self.assertEqual(store.ledger_events(), expected)
-				self.assertIsNone(cache.descriptor())
-
-	def test_cache_read_transaction_does_not_displace_ram_file(self):
-		"""A reader blocking publication leaves the existing cache usable on retry."""
-		from contextlib import closing
-		from smk.ledger import fact_cache, store
-		self.ledger.q_add("Ready?")
-		cache = fact_cache.Cache()
-		self.addCleanup(cache.close)
-		with patch.object(fact_cache, "_ram_directory", return_value=self.root), fact_cache.using(cache):
-			store.ledger_events()
-			original = cache.path
-			with closing(fact_cache.sqlite3.connect(original)) as db:
-				db.execute("BEGIN")
-				db.execute("SELECT * FROM facts").fetchone()
-				self.path.write_bytes(self.path.read_bytes().replace(b"Ready?", b"Later?"))
-				self.assertIn("Later?", str(store.ledger_events()))
-				self.assertEqual(cache.path, original)
-			self.assertIn("Later?", str(store.ledger_events()))
-			self.assertEqual(cache.path, original)
-
-	def test_cache_skips_snapshot_recovery(self):
-		"""The same active tail cannot hide a changed snapshot or damaged sealed history."""
-		from smk.ledger import fact_cache, records, store
-		self.ledger.q_add("Before")
-		with patch.object(self.revisions, "SEGMENT_BYTES", 1):
-			self.ledger.q_add("After")
-		part, = self.path.parent.glob("*.history/*.jsonl")
-		cache = fact_cache.Cache()
-		self.addCleanup(cache.close)
-		with patch.object(fact_cache, "_ram_directory", return_value=self.root), fact_cache.using(cache):
-			expected = store.ledger_events()
-			part.with_suffix(".snapshot").write_bytes(b"invalid")
-			with patch.object(records, "active", wraps=records.active) as project:
-				self.assertEqual(store.ledger_events(), expected)
-				self.assertEqual(store.ledger_events(), expected)
-				self.assertEqual(project.call_count, 2)
-			part.write_bytes(b"invalid")
-			with self.assertRaisesRegex(self.error, "Damaged ledger history"):
-				store.ledger_events()
 
 	def test_answer_notice_can_change_ledger_before_refresh(self):
 		"""A nested write after the project lookup must reach the locked refresh."""

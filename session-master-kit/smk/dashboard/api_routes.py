@@ -104,7 +104,6 @@ ROUTES = (
 	("GET", r"/tasks/" + _SEG, api_reads.get_task),
 	("PATCH", r"/tasks/" + _SEG, api_actions.patch_task),
 	("POST", r"/tasks/" + _SEG + r"/(start|pause|resume|prioritize|reopen|close|approve-close|block-on-question)", api_actions.post_task_action),
-	("POST", r"/workers/" + _SEG + r"/(pause|continue)", api_actions.post_worker_action),
 	("GET", r"/questions", api_reads.get_questions),
 	("POST", r"/questions", api_actions.post_question),
 	("PATCH", r"/questions/" + _SEG + r"/continuous", api_actions.patch_question_continuous),
@@ -309,8 +308,7 @@ def handle(handler, method, ctx):
 			if fn is get_ledger_file:
 				return fn(handler, split.query, *args)
 			query = urllib.parse.parse_qs(split.query, keep_blank_values=fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
-			with shared.ledger.fact_cache.using(ctx.get("fact_cache")) if fn is api_reads.get_question else contextlib.nullcontext():
-				data = _project_read(fn, ctx, query, args) if "project" in query and fn is not api_reads.get_question_search else fn(ctx, query, *args)
+			data = _project_read(fn, ctx, query, args) if "project" in query and fn is not api_reads.get_question_search else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
@@ -338,9 +336,7 @@ def handle(handler, method, ctx):
 				raise api_core.ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}
 			try:
-				answer = fn is api_actions.post_question_action and args[-1] == "answer"
-				with shared.ledger.fact_cache.using(ctx.get("fact_cache")) if answer else contextlib.nullcontext():
-					status, data = fn(call_ctx, body, *args, **extra)
+				status, data = fn(call_ctx, body, *args, **extra)
 			finally:	# a secondary write can fail after the ledger committed
 				if fn is not api_views.patch_view_settings:
 					api_core._invalidate()
@@ -362,6 +358,6 @@ def handle(handler, method, ctx):
 		_send_error(handler, err)
 	except Exception as ex:	# a bad state value must answer with a JSON error, not a closed connection
 		try:
-			_send_error(handler, api_core.ApiError(500, "internal_error", api_core.internal_error("request", ex)))
+			_send_error(handler, api_core.ledger_error(ex) or api_core.ApiError(500, "internal_error", api_core.internal_error("request", ex)))
 		except Exception:
 			pass

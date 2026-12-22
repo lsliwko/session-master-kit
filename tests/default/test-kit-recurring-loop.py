@@ -34,7 +34,7 @@ CONF = os.path.join(P, ".claude", "session-master-config.json")
 STATE_FILE = os.path.join(ST, "recurring-nudges.json")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "SESSION_MASTER", "CODE_SEARCH"))}
 ENV.update(HOME=HOME, USERPROFILE=HOME, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, SESSION_MASTER_DIR=ST,
-           CLAUDE_SESSION_PID=str(os.getppid()), SESSION_MASTER_PROVIDER="claude", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
+           CLAUDE_SESSION_PID=str(os.getppid()), SESSION_MASTER_PROVIDER="claude", SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1",
            MASTER_TEST_LOAD="1", MASTER_NO_BUILD_CHECK="1", AFTER_DEMO_BUSY="[]", MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"),
            MASTER_TASKS_FILE=os.path.join(D, "t.md"), MASTER_LEDGER_FILE=os.path.join(D, "ledger.jsonl"),
            SESSION_MASTER_KIT_LEDGER_OK="1", SESSION_MASTER_NO_TASK_LOOP="1", PYTHONIOENCODING="utf-8")

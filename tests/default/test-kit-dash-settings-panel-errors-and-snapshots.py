@@ -22,7 +22,7 @@ import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
-os.environ["DASHFIX_PLUGINS"] = "task_progress master_notes activity_log fast_handover"
+os.environ["DASHFIX_PLUGINS"] = "task_progress master_notes"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F  # noqa: E402
 
@@ -92,7 +92,7 @@ def panel_failed(entry):
 	return entry.get("version") == "error" and "reference" in entry.get("error", "") and "data" not in entry
 
 
-for rel, txt in (("context-limits.json", '{"models": 5}'), ("session-stats.jsonl", '{"provider": 5, "start": 5, "fresh": "x"}\n'),
+for rel, txt in (("session-stats.jsonl", '{"provider": 5, "start": 5, "fresh": "x"}\n'),
                  ("general-settings.json", '{"enabled_providers": 5}')):
 	with F.changed_files({os.path.join(F.STATE, rel): txt}):
 		status, _, raw = F.request("/api/v2/panels?ids=efficiency,providers")
@@ -104,6 +104,9 @@ for rel, txt in (("context-limits.json", '{"models": 5}'), ("session-stats.jsonl
 		body = json.loads(raw)
 		ok(status == 500 and body["ok"] is False and body["error"]["code"] == "internal_error",
 		   "D6 %s: single panel returns HTTP 500 with a JSON error" % rel)
+with F.changed_files({os.path.join(F.STATE, "context-limits.json"): '{"models": 5}'}):
+	status, _, raw = F.request("/api/v2/panels/providers")
+	ok(status == 200 and json.loads(raw)["ok"] is True, "D6 context-limits.json of an older kit or with wrong types: ignored")
 F.api("/meta", fresh=True)
 
 # ---- D7: general settings ----
@@ -131,11 +134,25 @@ with F.changed_files({ledger: tkit.read(ledger)}):
 			return F.cli("t-set", tid, field, value, *args)
 
 		before = tkit.read(ledger)
+		store = os.path.join(F.STATE, "ledger-store")
+		for name in (os.listdir(store) if os.path.isdir(store) else []):
+			if ".cut-" in name:
+				os.remove(os.path.join(store, name))	# a cut file of an earlier round (its name has only seconds)
 		with F.changed_files({ledger: before + '{"v":2'}):
-			ok(save(1, values[0])[0] != 0 and tkit.read(ledger) == before + '{"v":2', "D8 damaged ledger preserved for " + key)
+			code, out = save(1, values[0])
+			new = sorted(n for n in os.listdir(store) if ".cut-" in n)
+			kept = [tkit.read(os.path.join(store, n)) for n in new]
+			after = tkit.read(ledger)
+			added = after[len(before):].splitlines() if after.startswith(before) and after.endswith("\n") else []
+			good = (code == 0 and kept == ['{"v":2'] and len(added) == 1 and bool(json.loads(added[0]).get("n"))
+			        and lf.values(ledger)["T1"].get(key) == values[0])
+			ok(good, "D8 cut-off ledger line kept aside unchanged, the save goes on for " + key
+			   + ("" if good else " (exit %s, cut files: %s, output: %s)" % (code, new, out[-300:])))
+		tkit.drop_ledger_database(state=F.STATE)	# accept the restored file
 		parallel(lambda: save(1, values[0]), lambda: save(2, values[1]))
 		records = lf.values(ledger)
 		ok(tuple(records[f"T{tid}"].get(key) for tid in (1, 2)) == values, "D8 two parallel saves retain both " + key + " values")
+tkit.drop_ledger_database(state=F.STATE)	# accept the restored file
 
 for label, path, save_a, save_b, check in (
 	("quota overrides", os.path.join(F.STATE, "provider-quotas.json"), lambda: D.PQ.save_quota_override(F.STATE, "claude", remaining_pct=50),
@@ -158,41 +175,6 @@ res_ok, res = D.PQ.save_quota_override(F.STATE, "claude", remaining_pct=40, rese
 ok(res_ok is False, "D10 an unreadable resets_at is rejected (%s)" % (res,))
 res_ok, res = D.PQ.save_quota_override(F.STATE, "claude", remaining_pct=40, resets_at="2030-01-02 03:04")
 ok(res_ok is True and res.get("resets_epoch"), "D10 a readable resets_at is accepted")
-
-# ---- D14: torn line in the activity log ----
-class FakeApi:
-	"""Plugin api that records the command and returns real paths."""
-
-	def __init__(self, name):
-		"""Remember the plugin NAME."""
-		self.name, self.cmds, self.project_dir = name, {}, TMP
-
-	def config(self):
-		"""No configuration."""
-		return {}
-
-	def state_path(self, n):
-		"""A file in the temporary folder."""
-		return os.path.join(TMP, self.name + "-" + n)
-
-	def command(self, name, fn, *a, **kw):
-		"""Remember the command."""
-		self.cmds[name] = fn
-
-	def __getattr__(self, name):
-		"""Every other registration is ignored."""
-		return lambda *a, **k: None
-
-
-act = load(os.path.join(PLUG, "activity_log.py"), "act_t255")
-api = FakeApi("act")
-act.register(api)
-with open(api.state_path("events.jsonl"), "w", encoding="utf-8") as f:
-	f.write('{"time": "t1", "event": "t_add", "id": 1}\n{"time": "t2", "even\n{"time": "t3", "event": "t_done", "id": 2}\n')
-buf = io.StringIO()
-with redirect_stdout(buf):
-	api.cmds["activity"]([])
-ok("t1" in buf.getvalue() and "t3" in buf.getvalue() and "empty" not in buf.getvalue(), "D14 a torn line does not empty the activity log")
 
 # ---- D15: torn line in the improvement ledger ----
 led = os.path.join(TMP, "notes.jsonl")
@@ -330,6 +312,7 @@ try:
 finally:
 	with open(ledger, "wb") as stream:
 		stream.write(original)
+	tkit.drop_ledger_database(state=F.STATE)	# accept the restored file
 
 # ---- D32: show prints the observation ----
 buf = io.StringIO()
@@ -367,16 +350,6 @@ try:
 finally:
 	subprocess.run = real_run
 ok(good and "forced failure" in json.dumps(payload), "D34 a failed t-est is reported in the add answer")
-
-# ---- D35: fast_handover works in the project folder ----
-fh = load(os.path.join(PLUG, "fast_handover.py"), "fh_t255")
-api = FakeApi("fast_handover")
-fh.register(api)
-fn = next(iter(api.cmds.values()), None) if api.cmds else None
-if fn is None:
-	fn = [v for v in api.cmds.values()][0] if api.cmds else None
-cells = dict(zip(fn.__code__.co_freevars, [c.cell_contents for c in (fn.__closure__ or ())])) if fn else {}
-ok(cells.get("project_root") == TMP, "D35 fast_handover uses api.project_dir as the project folder")
 
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

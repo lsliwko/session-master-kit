@@ -3,12 +3,12 @@
 <img src="docs/banner.svg" alt="Session Master Kit: one master session, many coding agents, one shared plan, mixed providers" width="100%">
 
 [![tests](https://github.com/lsliwko/session-master-kit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lsliwko/session-master-kit/actions/workflows/tests.yml)
-![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776ab)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-16a34a)
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 14.2.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.0.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -45,10 +45,10 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 - **Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup . --dry-run` to preview, `smk setup .` to apply, and `smk dashboard` to open the dashboard.
 - **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. **Upgrades replace the enabled `plugins/task_progress.py` at its standard path, including local edits.** Save customizations before installing. The installer warns before and after replacement and keeps no backup after success. Other plugins, `briefs/` and `session-master-config.json` are preserved. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
 - **Configuration.** Copy only the settings you want to override from the [JSON5 template](session-master-config.json) into `<project>/session-master-kit/session-master-config.json`. Some examples differ from the built-in defaults.
-- **Search.** Agents query the SQLite indexes with `doc-search.py` and `code-search.py`. The optional MCP server (`search_mcp: true`, then `smk setup`) adds `search_docs` and `search_code`.
+- **Search.** Agents query the SQLite indexes with `doc-search.py` and `code-search.py`.
 - **Read-only tour.** `python3 -I examples/tour.py` prints a sample task trace without touching project files.
 
-More in [Interactive setup and CLI](INSTRUCTIONS.md#interactive-setup-and-cli), [Install into a project](INSTRUCTIONS.md#install-into-a-project), [MCP server](INSTRUCTIONS.md#mcp-server), and [root-folder scripts](INSTRUCTIONS.md#root-folder-scripts).
+More in [Interactive setup and CLI](INSTRUCTIONS.md#interactive-setup-and-cli), [Install into a project](INSTRUCTIONS.md#install-into-a-project), and [kit checkout commands](INSTRUCTIONS.md#kit-checkout-commands).
 
 </details>
 
@@ -135,7 +135,7 @@ stateDiagram-v2
 - **Project hooks.** On claim or reclaim, SMK installs the incoming provider’s hooks and refreshes existing hook files for other supported hosts. Check the `master-hooks` inbox notice for changes or failures. Run `master.py hook-status` to compare installed hooks with the templates.
 - **Session restart and compaction.** When a configured `session-hook` or `prompt-hook` is active, it can reclaim ownership for the same session and provider once the previous process is confirmed dead. Compaction support varies by host. On other hosts, run `claim NAME` manually.
 - **Worker continuation.** After a worker stops with `STATUS: HANDOFF`, run `master.py brief JOB --continue` to create a follow-up brief sharing the same status file, work folder, copy, and task links.
-- **Inbox and handover notes.** Messages posted with `post` survive crashes and master switches. Keep `docs/handover.md` short (default limits 60 lines and 5,000 characters), because `claim` and `handover-age` warn when it grows stale or oversized.
+- **Inbox and handover notes.** Messages posted with `post` survive crashes and master switches. Keep `docs/handover.md` short (default limits 60 lines and 5,000 characters), because `claim` warns when it grows stale or oversized.
 
 See [Master lock, inbox and handover](INSTRUCTIONS.md#master-lock-inbox-and-handover) and [Context limits and compaction](INSTRUCTIONS.md#context-limits-and-compaction).
 
@@ -154,15 +154,15 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - **Inspect** open work with `status-all`, `t-list`, `t-trace N`, and `report`, or in the dashboard alongside context size, hourly tokens, cost, active processes, and file locks.
 - **Review a task** by opening its current details, then expand **History** for the sequence of changes.
 - **Check the ledger** in the **Ledger** panel. Review revision counts, snapshot activity, and lock timings, or open the active JSONL file in a new tab.
-- **Inspect the shared cache** in the **SQLite** panel. Open `shared_objects_cache.sqlite` to see the size and tables of the temporary database the dashboard shares with question writers.
+- **Inspect the ledger database** in the **SQLite** panel. `ledger-store/<id>.sqlite` is the index of the project ledger that the dashboard and question writers read; the JSONL file stays the source.
 - **Suggest similar document consolidations** in the **SQLite** panel is on by default. The task loop compares cached local document embeddings daily and sends up to five unseen groups of similar documents to the master’s inbox. Review each match and remove only verified duplicates, preserving unique guidance. The scan never edits documents.
 - For a false positive, the master can run `master.py doc-exclude docs/a.md docs/b.md`. Future scans keep these paths out of the same group. Both documents can still match other guides. Use `master.py doc-exclude --undo docs/a.md docs/b.md` to restore the comparison.
 - Choose **Run consolidation check now** in the **SQLite** panel to check cached embeddings once without waiting for the daily scan. Matches reach the inbox like scheduled ones, and daily settings stay unchanged.
 - Open **SQLite → Consolidation history** to see completed consolidations, newest first. Each entry identifies the master, task, time, document kept, sources of duplicate material and result.
-- **Compare search results** in the **SQLite** panel. [Label example queries](DASHBOARD-API.md#docs-benchmark) to see how often keyword, semantic and hybrid search find the expected guidance in the first three results. Agents can also flag a useful result through optional Docs feedback, and the panel compares the top three hybrid and keyword results for those live reports.
+- **Compare search results** in the **SQLite** panel. Agents can flag a useful result through optional Docs feedback, and the panel compares the top three hybrid and keyword results for those live reports.
 - **Rebuild embeddings** with **Force rebuild embeddings** in the **SQLite** panel to regenerate vectors with the local model. The progress bar tracks Questions first, including archived conversations, then Docs. Search settings stay unchanged.
 - **See native agents** in **Context** and **Processes**. Native agents on Codex, Claude and Antigravity are matched to their registered jobs, so each agent is counted once.
-- **Ask and answer** via numbered threads. The master asks with `q-add`, you record questions with `q-ask`, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
+- **Ask and answer** via numbered threads. The master asks with `q-add`, you ask in the dashboard, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
 - **Edit and automate** tasks, priorities, answers, model tiers, and quota settings in the UI, or read the same data via `dashboard.py --json` and the [REST API](DASHBOARD-API.md).
 
 More in the [dashboard guide](INSTRUCTIONS.md#dashboard).
@@ -221,31 +221,29 @@ Run each as `python3 -I session-master-kit/master.py COMMAND`. Use `help COMMAND
 | `claim NAME` | Claim the master role and show open items and inbox summary |
 | `status-all` | Show agents needing attention, blocked tasks, and unhandled answers |
 | `t-add`, `t-amend`, `t-done`, `t-list` | Create, extend, close, and list tasks |
-| `q-add`, `q-ask`, `q-list`, `q-answer`, `q-reply`, `q-reopen` | Open, list, answer, and continue numbered question threads |
+| `q-add`, `q-list`, `q-answer`, `q-reply`, `q-reopen` | Open, list, answer, and continue numbered question threads |
 | `brief JOB --task N` | Write a brief template and register its `tN-` agent name |
 | `agent-done AGENT --result good` | Close an agent run and record a verdict |
 | `copy JOB`, `merge-copies JOB...` | [Parallel working copies](INSTRUCTIONS.md#parallel-working-copies) and three-way merge |
 | `t-trace N`, `t-history N` | Print task events, agents, decisions, and token usage |
 | `post`, `inbox` | Send and read durable messages across sessions and providers |
 | `report --weekly --by model`, `t-tokens` | Summarize tokens, duration, and estimated cost |
-| `context-tune` | Compute [context limits](INSTRUCTIONS.md#context-limits-and-compaction) from recorded sessions |
-| `quota` | Check provider allowance (requires `provider_quota_plugin`) |
-| `helper status` | Check the [optional local model](INSTRUCTIONS.md#helper-llm-optional-local-model) for search reranking via `master.py helper status` |
+| `context-tune` | Recommend [context limits](INSTRUCTIONS.md#context-limits-and-compaction) for master and sub-agents from recorded sessions |
+| `helper status` | Check the [optional local model](INSTRUCTIONS.md#helper-llm-optional-local-model) via `master.py helper status` |
 
 Full list in the [command reference](INSTRUCTIONS.md#command-reference).
 
 ## Extend it
 
-Place a Python file in `session-master-kit/plugins/` to add commands, observe events, or block actions. Validate with `master.py plugins --check`. Ready-to-copy examples live in [`examples/plugins/`](examples/plugins/) (`task_progress`, `master_notes`, `provider_quota_plugin`, `fast_handover`, `deploy_gate`, `cloud_guard`, `disk_space_guard`, `activity_log`, `host_telemetry`, `keep_awake`, `rag_index`). With `master_notes`, the verified master appends fixes and improvement notes to the append-only `docs/master-improvement-ledger.jsonl`. Guide in [PLUGINS.md](PLUGINS.md).
+Place a Python file in `session-master-kit/plugins/` to add commands, observe events, or block actions. Validate with `master.py plugins --check`. Ready-to-copy examples live in [`examples/plugins/`](examples/plugins/) (`task_progress`, `master_notes`, `rag_index`). With `master_notes`, the verified master appends fixes and improvement notes to the append-only `docs/master-improvement-ledger.jsonl`. Guide in [PLUGINS.md](PLUGINS.md).
 
-For periodic work, register `api.on("loop_tick", callback, interval_seconds=300)` with [plugin API 11](PLUGINS.md#55-periodic-plugin-work). Each callback needs an interval. **Open tasks → Task Loop** shows who supplied each row (`user`, `system` or `plugin: <name>`) and lets you change callback intervals or disable individual callbacks.
+For periodic work, register `api.on("loop_tick", callback, interval_seconds=300)` with [plugin API 11](PLUGINS.md#53-periodic-plugin-work). Each callback needs an interval. **Open tasks → Task Loop** shows who supplied each row (`user`, `system` or `plugin: <name>`) and lets you change callback intervals or disable individual callbacks.
 
 ## Data, privacy, and limits
 
 - **Kit data vs model providers.** Project documents (such as `docs/ledger.jsonl`) and briefs live in the project folder, while runtime state lives under `~/.cache/claude-master/<project>/` by default. The kit sends no telemetry. Your coding host and model providers apply their own data policies when you send prompts through them.
 - **Dashboard network access.** The dashboard listens on `127.0.0.1` only and refuses foreign `Host` or `Origin` headers. The page loads libraries from a public CDN. The server checks GitHub’s public `main/VERSION` file and caches successful checks for an hour.
-- **Providers and updates.** [Quota refreshes](INSTRUCTIONS.md#providers-and-quotas) can contact providers through signed-in CLIs or APIs, including OpenRouter. The helper LLM can send prompts or search text to its configured backend, including a remote Ollama host. Questions and hybrid docs search use only local Ollama models over loopback for embeddings. [`update.sh`](INSTRUCTIONS.md#root-folder-scripts) downloads kit updates.
-- **Command audit.** Off by default. When enabled, it records redacted metadata (timestamps, event types, hashed IDs, command shapes, and failure flags) while omitting commands, paths, prompts, and tool output. See [Command audit](INSTRUCTIONS.md#command-audit).
+- **Providers and updates.** [Quota refreshes](INSTRUCTIONS.md#providers-and-quotas) can contact providers through signed-in CLIs or APIs, including OpenRouter. The helper LLM can send prompts to its configured backend, including a remote Ollama host. Questions and hybrid docs search use only local Ollama models over loopback for embeddings. [`kit_cli.py update`](INSTRUCTIONS.md#kit-checkout-commands) downloads kit updates.
 - **Enforcement and trust.** Written rules rely on model compliance. Hooks guard only protected paths, `master_only_commands`, and brief references, and unusual commands can slip past pattern checks. Plugins run inside `master.py` without sandboxing.
 - **Lifecycle and OS limits.** Archiving a session leaves its process and tab open, and newly merged hooks may require restarting the host session. Process inspection and shell defaults vary across macOS, Linux, and Windows. See [Known limits](INSTRUCTIONS.md#known-limits).
 
@@ -256,11 +254,11 @@ For periodic work, register `api.on("loop_tick", callback, interval_seconds=300)
 - **Atomic state writes.** JSON files replace atomically under file locks, and damaged records are preserved rather than silently overwritten.
 - **Modular providers.** One module per host under `session-master-kit/providers/` ([how to add a provider](INSTRUCTIONS.md#how-to-add-a-provider)).
 - **Tested updates.** Upgrades test new files in a temporary project and roll back on failure.
-- **CI and test packs.** Smoke, default, and integration packs live in `tests/`. GitHub Actions runs smoke checks on Ubuntu (Python 3.8 and 3.12) and Windows (Python 3.12), plus optional `macos-smoke.yml` (Python 3.12). See [test suites](INSTRUCTIONS.md#test-suites).
+- **CI and test packs.** Smoke, default, and integration packs live in `tests/`. GitHub Actions runs smoke checks on Ubuntu (Python 3.12 and 3.15) and Windows (Python 3.12), plus optional `macos-smoke.yml` (Python 3.12). See [test suites](INSTRUCTIONS.md#test-suites).
 
 ## Requirements
 
-macOS, Linux, or Windows 10/11 with Python 3.8 or newer and at least one supported agent. On Windows, use `python` or `py -3`. Full notes in [Known limits](INSTRUCTIONS.md#known-limits).
+macOS, Linux, or Windows 10/11 with Python 3.12 or newer and at least one supported agent. On Windows, use `python` or `py -3`. When `python3` is older (macOS `/usr/bin/python3` is 3.9), kit commands and hooks start again with an installed Python 3.12+; older kit versions also ran on 3.8. Full notes in [Python version](INSTRUCTIONS.md#python-version) and [Known limits](INSTRUCTIONS.md#known-limits).
 
 <details>
 <summary><b>Repository layout</b></summary>

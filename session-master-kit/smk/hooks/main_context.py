@@ -22,13 +22,13 @@ if not isinstance(CFG, dict):
 	CFG = {}
 STATE = _REC.state
 # A bad configuration or environment value falls back to the default: the hook must not fail.
-SOFT = P.safe_int(os.environ.get("MAIN_CONTEXT_SOFT") or CFG.get("soft"), 200000)
-HARD = P.safe_int(os.environ.get("MAIN_CONTEXT_HARD") or CFG.get("hard"), 300000)
+HARD = P.safe_int(os.environ.get("MAIN_CONTEXT_HARD") or CFG.get("hard"), P.ROLE_DEFAULT)
 BANNER = CFG.get("banner", "TIME FOR NEW SESSION!")
 IDLE_CFG = CFG.get("idle_cold_cache") if isinstance(CFG.get("idle_cold_cache"), dict) else {}
 IDLE_ENABLED = IDLE_CFG.get("enabled", True) is not False
 IDLE_MIN_CTX = P.safe_int(IDLE_CFG.get("min_context"), 120000)
 IDLE_MINUTES = P.safe_float(IDLE_CFG.get("idle_minutes"), 10.0)
+LOCAL_PROBE_TIMEOUT = 2.0	# seconds for the local model check: a loopback server on a busy machine can take ~0.5 s, a stopped one refuses at once
 
 
 def last_context(path, nbytes=524288):
@@ -42,27 +42,20 @@ def provider_for(path=None):
 
 
 def limits_for(path=None, model=None):
-	"""Return (soft, hard, banner) for the main session of transcript PATH.
-
-	The model of the transcript's last request (or MODEL) selects a tuned per-model limit when `context-tune` computed one;
-	MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override everything.
-	"""
-	lim = P.resolve_provider_limits(CFG, path=path, defaults={"soft": 200000, "hard": 300000, "banner": BANNER})
+	"""Return (hard, banner) for the main session of transcript PATH: the master limit of its provider (providers.role_limit(); one
+	value for every model, capped by the window of the transcript's last model or MODEL; MAIN_CONTEXT_HARD wins)."""
+	lim = P.resolve_provider_limits(CFG, path=path, defaults={"banner": BANNER})
 	prov = provider_for(path)
 	if model is None and path:
 		model = P.last_model(path)
-	limits = P.context_limits(prov, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), model=model or None, state=STATE)
-	soft = P.safe_int(os.environ.get("MAIN_CONTEXT_SOFT"), limits["master_soft"])
-	hard = P.safe_int(os.environ.get("MAIN_CONTEXT_HARD"), limits["master_context"])
-	banner = lim.get("banner", BANNER)
-	return soft, hard, banner
+	hard = P.role_limit(prov, "master", _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), model=model or None)["tokens"]
+	return hard, lim.get("banner", BANNER)
 
 
-def level_of(ctx, soft=None, hard=None):
-	"""Return 2 at or above the hard limit, 1 at or above the soft limit, else 0."""
-	soft = SOFT if soft is None else soft
+def level_of(ctx, hard=None):
+	"""Return 2 at or above the hard limit, else 0 (there is no soft limit)."""
 	hard = HARD if hard is None else hard
-	return 2 if ctx >= hard else (1 if ctx >= soft else 0)
+	return 2 if ctx >= hard else 0
 
 
 def compact_mode(prov, protocol=None, path=None):
@@ -92,6 +85,30 @@ def native_window(prov, path=None, model=None):
 		return None
 
 
+def compaction_point(prov, path=None, model=None):
+	"""Return (the context at which the host compacts this session, a warning or None) for a held window, or None without one.
+
+	The point is the held window minus the provider's COMPACT_MARGIN. The host reads the window when a session starts, so a changed
+	setting reaches new sessions only: the warning names this session's last automatic compaction (transcript PATH) when it came
+	more than 10k from the point.
+	"""
+	window = native_window(prov, path, model)
+	if not window:
+		return None
+	owner = P.get_provider(prov)
+	point = window - owner.COMPACT_MARGIN
+	try:
+		seen = [e["pre_tokens"] for e in owner.compaction_events(PROJECT, None, path=path) or ()
+		        if e.get("trigger") == "automatic" and not e.get("approximate") and e.get("pre_tokens")] if path else []
+	except Exception:
+		seen = []
+	if not seen or abs(seen[-1] - point) <= 10000:
+		return point, None
+	return point, ("the setting (window %d) compacts at about %dk, but this session's last automatic compaction came at %dk: the host "
+	               "reads the window when a session starts, so expect about %dk until a new session"
+	               % (window, point // 1000, seen[-1] // 1000, seen[-1] // 1000))
+
+
 def compact_deferral(path=None):
 	"""Return the reasons the master is not ready to compact yet (list of short phrases), or [] when it is READY.
 
@@ -119,10 +136,11 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
 	short `compaction deferred: <reasons>` note that asks for nothing.
 	"""
 	cmd = compact_mode(prov, protocol, path)
-	window = None if cmd else native_window(prov, path)
-	if window:
+	point = None if cmd else compaction_point(prov, path)
+	if point:
 		return ("CONTEXT %dk >= %dk (main-context-hook): keep the handover current (state, running agents, next steps); "
-		        "the host compacts this session at %dk." % (ctx // 1000, hard // 1000, window // 1000))
+		        "the host compacts this session at about %dk%s." % (ctx // 1000, hard // 1000, point[0] // 1000,
+		                                                           "; " + point[1] if point[1] else ""))
 	if not cmd:
 		return ("CONTEXT %dk >= %dk (main-context-hook): end EVERY output with the line `%s` and hand over now "
 		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
@@ -136,23 +154,12 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
 
 
 def retune_if_stale(now=None):
-	"""Recompute the tuned limits when the cached result is stale (cheap stat calls otherwise); sync native compaction settings when configured.
-
-	Returns the new tuning document, or None when nothing was recomputed. Never raises.
-	"""
+	"""Recompute the cached tuning recommendation when it is stale (cheap stat calls otherwise). Recommend only: no limit and no
+	host setting is written here. Returns the new tuning document, or None when nothing was recomputed. Never raises."""
 	try:
 		if not T.tune_config(_FULL_CFG)["enabled"] or not T.is_stale(STATE, _FULL_CFG, now=now):
 			return None
-		doc = T.run_tune(STATE, _FULL_CFG, P, now=now)
-		target = T.compact_config(CFG)["claude_settings"]
-		if target:
-			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
-			T.apply_claude_windows(path, T.claude_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG), P, STATE), P.write_atomic)
-		target = T.compact_config(CFG)["gemini_settings"]
-		if target:
-			path = target if os.path.isabs(target) else os.path.join(PROJECT, target)
-			T.apply_gemini_windows(path, T.gemini_windows(doc, _FULL_CFG, P.saved_settings(STATE, _FULL_CFG)), P.write_atomic)
-		return doc
+		return T.run_tune(STATE, _FULL_CFG, P, now=now)
 	except Exception:
 		return None
 
@@ -176,9 +183,9 @@ def reinject_after_compaction(sid, ctx):
 		return None
 
 
-def snapshot_antigravity(data, ctx, soft):
-	"""Save the master's state above the soft limit, since Antigravity has no PreCompact hook."""
-	if ctx < soft or not compact_mode("gemini", "antigravity") or not data.get("session_id") or not _is_master_session(data["session_id"]):
+def snapshot_antigravity(data, ctx, hard):
+	"""Save the master's state at the hard limit, since Antigravity has no PreCompact hook."""
+	if ctx < hard or not compact_mode("gemini", "antigravity") or not data.get("session_id") or not _is_master_session(data["session_id"]):
 		return
 	try:
 		spec = _KL.spec("session_master_compact_snapshot", os.path.join(KIT_DIR, "master.py"))
@@ -196,8 +203,8 @@ def snapshot_antigravity(data, ctx, soft):
 		pass
 
 
-def guard_notice(data, soft):
-	"""10.10.0: the CRITICAL pre-compaction line (precompact_guard.py) while the handover is stale over SOFT, else None; fails open."""
+def guard_notice(data, hard):
+	"""10.10.0: the CRITICAL pre-compaction line (precompact_guard.py) while the handover is stale over HARD, else None; fails open."""
 	try:
 		spec = _KL.spec("session_master_precompact_guard", os.path.join(KIT_DIR, "precompact_guard.py"))
 		G = importlib.util.module_from_spec(spec)
@@ -208,7 +215,7 @@ def guard_notice(data, soft):
 		finally:
 			sys.dont_write_bytecode = _prev
 		handover = _FULL_CFG.get("handover_file") or "docs/handover.md"
-		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, soft, last_context,
+		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, hard, last_context,
 		                          since_of=P.context_over_since)
 		return G.critical_text(reasons, "prompt") if reasons else None
 	except Exception:
@@ -231,22 +238,12 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 	return None
 
 
-def message(ctx, path=None, now=None, model=None, protocol=None, soft_due=True):
-	"""Return the context lines for a main session at CTX tokens (limit banner, cold-cache warning), or None.
-
-	SOFT_DUE False leaves out the soft-limit line (it was shown in this session for the same 10k step); the hard line always shows.
-	"""
-	soft, hard, banner = limits_for(path, model=model)
-	lvl = level_of(ctx, soft, hard)
+def message(ctx, path=None, now=None, model=None, protocol=None):
+	"""Return the context lines for a main session at CTX tokens (the one hard-limit reminder, cold-cache warning), or None."""
+	hard, banner = limits_for(path, model=model)
 	parts = []
-	if lvl == 2:
+	if level_of(ctx, hard) == 2:
 		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path, protocol=protocol))
-	elif lvl == 1 and soft_due:
-		if compact_mode(provider_for(path), protocol, path) or native_window(provider_for(path), path, model):
-			parts.append("CONTEXT %dk (soft %dk, hard %dk): keep the handover current; at %dk the session compacts."
-			             % (ctx // 1000, soft // 1000, hard // 1000, hard // 1000))
-		else:
-			parts.append("CONTEXT %dk (soft %dk, hard %dk): suggest a new session at the next natural break." % (ctx // 1000, soft // 1000, hard // 1000))
 	cold = idle_cold_cache_message(ctx, path=path, now=now)
 	if cold:
 		parts.append(cold)
@@ -254,15 +251,15 @@ def message(ctx, path=None, now=None, model=None, protocol=None, soft_due=True):
 
 
 def check(path):
-	"""Dry run for transcript PATH: print its context and limits; exit code 0 = under soft, 1 = soft, 2 = hard, 3 = unreadable."""
+	"""Dry run for transcript PATH: print its context and limits; exit code 0 = under the hard limit, 2 = at or above it, 3 = unreadable."""
 	try:
 		ctx = last_context(path)
 	except Exception as ex:
 		print("cannot read %s: %s" % (path, ex))
 		return 3
-	soft, hard, _ = limits_for(path)
-	lvl = level_of(ctx, soft, hard)
-	print("%s: context %dk, soft %dk, hard %dk -> %s" % (os.path.basename(path), ctx // 1000, soft // 1000, hard // 1000, ("ok", "SOFT", "HARD")[lvl]))
+	hard, _ = limits_for(path)
+	lvl = level_of(ctx, hard)
+	print("%s: context %dk, hard %dk -> %s" % (os.path.basename(path), ctx // 1000, hard // 1000, "HARD" if lvl else "ok"))
 	return lvl
 
 
@@ -356,6 +353,7 @@ def provider_policy_notice():
 
 	is_multi = (not follow_only) and (len(enabled) > 1 or (enabled and master_prov and enabled != [master_prov]))
 	local_unavailable = []
+	local_unknown = []	# the local server did not answer: its models are unknown, not missing
 	if is_multi:
 		cfg_tiers = P.model_tiers(_FULL_CFG, gs)
 		parts = []
@@ -365,13 +363,13 @@ def provider_policy_notice():
 			raw_models = list(dict.fromkeys(str(v).strip() for v in tiers.values() if str(v or "").strip()))
 			is_loc = pid in getattr(P, "LOCAL_PROVIDERS", ())
 			if is_loc:
-				installed = P.local_models(pid)[1]
+				status, installed = P.local_models(pid, timeout=LOCAL_PROBE_TIMEOUT)
 				avail = [m for m in raw_models if P.model_installed(pid, m, installed)]
 				for im in installed:
 					if not any(P.model_installed(pid, im, [x]) for x in avail):
 						avail.append(im)
 				if not avail:
-					local_unavailable.append(pid)
+					(local_unavailable if status == "empty" else local_unknown).append(pid)
 					continue
 				raw_models = avail
 			models = "/".join(raw_models)
@@ -415,6 +413,8 @@ def provider_policy_notice():
 		notices.append(tier_notice.NOTICE)
 	if local_unavailable:
 		notices.append(f"LOCAL MODELS UNAVAILABLE: {', '.join(local_unavailable)} has no locally installed models — do not delegate to it.")
+	if local_unknown:
+		notices.append(f"LOCAL MODELS UNKNOWN: {', '.join(local_unknown)} did not answer the model check (server stopped or busy) — do not delegate to it until it answers.")
 	deleg_instr = " ".join(str(gs.get("delegation_instructions") or "").split())[:1000]
 	if deleg_instr:
 		notices.append(f"DELEGATION INSTRUCTIONS: {deleg_instr}")
@@ -538,13 +538,6 @@ def _first_hook(sid, kind):
 		return True
 
 
-def soft_step_due(sid, ctx, soft, hard):
-	"""True when the soft-limit line is due: once on reaching SOFT, then once per further 10k tokens (below HARD)."""
-	if not soft or not soft <= ctx < hard:
-		return True
-	return changed_only(sid, "context", "soft+%d" % ((ctx - soft) // 10000)) is not None
-
-
 def _policy_budget():
 	"""Seconds the provider policy may take inside the prompt hook ($MAIN_CONTEXT_POLICY_BUDGET, default 3; hook timeout is 10)."""
 	try:
@@ -602,20 +595,20 @@ def main():
 	is_subagent = bool(tp and P.is_agent_transcript(tp))
 	msg = None
 	if tp and os.path.isfile(tp) and not is_subagent:
-		retune_if_stale()	# per-model limits from the session statistics (cached; recomputed at most every max_age_hours)
+		retune_if_stale()	# recommended limits per role from the session statistics (cached; recomputed at most every max_age_hours)
 		ctx = last_context(tp)
 		state_msg = reinject_after_compaction(sid, ctx)
 		if state_msg:
 			tier_notice.reset(STATE, tier_sid)	# the compacted context gets every notice again
-		soft, hard = limits_for(tp)[:2]
-		msg = message(ctx, path=tp, protocol=proto, soft_due=soft_step_due(tier_sid, ctx, soft, hard))	# computed first, hard line always
-		guard_msg = guard_notice(data, soft)
+		hard = limits_for(tp)[0]
+		msg = message(ctx, path=tp, protocol=proto)	# computed first: the one hard-limit reminder
+		guard_msg = guard_notice(data, hard)
 		if guard_msg and _first_hook(tier_sid, "critical"):	# prompt-hook carries the same line
 			msg = "\n".join(x for x in (msg, guard_msg) if x)
 		if state_msg:
 			msg = "\n".join(x for x in (state_msg, msg) if x)
 		elif proto == "antigravity":
-			snapshot_antigravity(data, ctx, soft)
+			snapshot_antigravity(data, ctx, hard)
 	if is_subagent:
 		inbox_msg = policy_msg = None
 	else:

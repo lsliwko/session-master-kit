@@ -63,6 +63,29 @@ def q_edit(n, title=None, default=None, project=None, text=None, pictures=(), ad
 	print(f"Q{n} edited")
 
 
+def q_write(n, text, ask=False, default=None, pictures=(), project=None):
+	"""Write TEXT into question N with the one action its turn allows: reply when the author wrote last, reopen when it is answered
+	or closed, edit (replace the open message; the old text stays in q-history) while it waits for the author."""
+	if not places.ledger_mode():
+		raise KitError("q-write needs the ledger. Run master.py ledger-import first.")
+	thread = replay.question_threads(store.ledger_events(False)).get(n)
+	if not thread:
+		raise KitError(f"Q{n} not found")
+	turn = thread["turn"]
+	if turn == "master" and thread["starter"] == "author":
+		print(f"Q{n}: reply (the author wrote last)")
+		return chat.chat_write("reply", n, text, project, ask=ask or default is not None, default=default, pictures=pictures)
+	if project is not None:
+		raise KitError(f"--project applies to a reply only; change the project of Q{n} in the dashboard.")
+	if turn in ("answered", "closed"):
+		print(f"Q{n}: reopen (it is {turn})")
+		return field_cmds.item_reopen("q", n, text=text, default=default, pictures=pictures)
+	if turn == "author":
+		print(f"Q{n}: edit (it waits for the author; the old text stays in q-history {n})")
+		return q_edit(n, text=text, default=default, add_pictures=pictures)
+	raise KitError(f"Q{n} cannot take a message now (turn {turn}). Read it with master.py q-show {n}.")
+
+
 def q_unlabelled_default(text):
 	"""9.9.0: True when the text labels option b (or later) but has no option a: the default option must be labelled too."""
 	t = text or ""
@@ -319,6 +342,12 @@ def q_handled(numbers, note=""):
 def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None):
 	"""Record an answer or a structured picture decision through the regular closing and task-release flow.
 	CLOSURE "master" (q-done only, with track=False) stores the event key `closure`="master": the explicit marker of a close without an answer."""
+	with host.one_post():
+		return _q_answer(n, text, date, atype, revision, decision, dashboard=dashboard, track=track, closure=closure)
+
+
+def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None):
+	"""q_answer inside its one-post scope."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
 	if not track and places.ledger_mode() and n in replay.continuous_questions(store.ledger_events(False)):
@@ -351,6 +380,8 @@ def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, da
 			answer["answer_id"] = os.urandom(16).hex()
 		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
 		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
+		if n in replay.continuous_questions(evs):	# Q681 4: the question goes on, its tasks wait until it is settled
+			blocked = []
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard, _read=read)
 	if track and (dashboard or answer.get("answer_id")):

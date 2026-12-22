@@ -8,6 +8,8 @@ Usage (project root; normally through `master.py stats`):
   session-stats.py show [SESSION_ID]           one session (default: newest) + its sub-agents, nothing written
   session-stats.py record [SESSION_ID|--all]   as show, and upsert rows into the ledger
   session-stats.py summary [--days N]          where the tokens go, over the whole ledger (tools, files, agents)
+  session-stats.py daily [--days N] [--peak T] one cost line per UTC day (default 7 days): fresh tokens by job kind and provider, Opus share,
+                                               agents whose peak context went over T (default 150000)
   session-stats.py agent-tokens AGENT          tokens of one sub-agent from the ledger: "<tokens> <model>" (AGENT = agent id or a word of its
                                                description); prints nothing when unknown
 Ledger: <state dir>/session-stats.jsonl; state dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>
@@ -82,7 +84,7 @@ DEFAULT_ACTIVITIES = [
 	{"name": "waiting/monitoring", "tools": ["Bash"], "full_command": True, "match": _SHELL_START + r"tail\s+(?:" + _SHELL_WORD
 	 + r"\s+)*?(?:-\w*f\w*|--follow(?:=\w+)?)(?=\s|$)"},
 	{"name": "task tracking", "tools": ["Bash"], "full_command": True, "match": _SHELL_SCRIPT +
-	 r"(?:master\.py|kit_cli\.py|session-(?:stats|procs)\.py|task-trace\.py|agent-messages\.py|tasks-(?:add|list)\.(?:sh|bat))(?=\s|$)"},
+	 r"(?:master\.py|kit_cli\.py|session-(?:stats|procs)\.py|task-trace\.py|agent-messages\.py)(?=\s|$)"},
 	{"name": "git", "tools": ["Bash"], "full_command": True, "match": _SHELL_START + r"git\s+"
 	 r"(?:(?:-C|-c|--git-dir|--work-tree)(?:\s+|=)" + _SHELL_WORD + r"\s+|--(?:no-pager|no-optional-locks)\s+)*"
 	 r"(?:(?:status|diff|log|show|rev-parse|rev-list|ls-files|ls-tree|grep|blame|shortlog|describe|merge-base|cat-file|for-each-ref|show-ref)"
@@ -142,6 +144,7 @@ PROJECTS = P.project_registry(KIT_DIR, _config(CWD))
 ACTIVITY_RULES = activity_rules(_config(CWD))
 STATE = P.env_state_dir() or _state_dir_config(CWD) or P.state_dir(CWD)
 LEDGER = os.path.join(STATE, "session-stats.jsonl")
+DAILY_PEAK = 150000	# `daily`: agents above this peak context should have been split into steps
 
 
 def short(inp, limit=90):
@@ -169,6 +172,8 @@ def _read_key(inp):
 
 COLD_SPIKE_THRESHOLD = 30000
 START_REQUESTS = 20	# per-request tokens of this many first requests go into "start_requests" (warm-up cost for context tuning)
+RESTART_REQUESTS = 10	# same for the first requests after a compaction ("restarts")
+MAX_RESTARTS = 5	# newest compactions kept per transcript in "restarts"
 COST_WEIGHT_BASIS = "until_compaction"
 
 
@@ -245,6 +250,9 @@ def analyse(path, kind, provider=None):
 	results = []  # (request index at result, chars, name, summary, activity, sec, timestamp, model)
 	compactions, inferred = [], []  # (number of preceding results, number of preceding requests)
 	previous_context = 0
+	grown = 0  # context added by requests, without the drops at compactions
+	restarts = []  # one list per compaction: [input, cache_read, cache_creation, output] of the first RESTART_REQUESTS requests after it
+	compacted = False  # an explicit compaction event since the last request
 	brief_chars = 0
 	cold_spikes = 0
 	cold_tokens = 0
@@ -268,9 +276,18 @@ def analyse(path, kind, provider=None):
 			ctx = ev_in + ev_cr + (ev.get("cache_creation") or 0)
 			if _large_context_drop(previous_context, ctx):
 				inferred.append((len(results), req_index - 1))
+				compacted = True
+			if compacted and previous_context:
+				restarts = restarts[1 - MAX_RESTARTS:] + [[]]
+			elif previous_context:
+				grown += ctx - previous_context
+			compacted = False
 			previous_context = ctx
+			tokens = [ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0]
 			if len(start_reqs) < START_REQUESTS:
-				start_reqs.append([ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0])
+				start_reqs.append(tokens)
+			if restarts and len(restarts[-1]) < RESTART_REQUESTS:
+				restarts[-1].append(tokens)
 			peak, last = max(peak, ctx), ctx
 			first = first or ctx
 			model = ev.get("model") or model
@@ -282,6 +299,7 @@ def analyse(path, kind, provider=None):
 					brief_chars += len(str((cargs or {}).get("prompt") or ""))
 		elif ek == "compaction":
 			compactions.append((len(results), req_index))
+			compacted = True
 		elif ek == "tool_use_only":
 			cname, cargs = ev.get("tool"), ev.get("args") or {}
 			if cname == "Read":
@@ -343,7 +361,7 @@ def analyse(path, kind, provider=None):
 		            for k, v in sorted(targets.items(), key=lambda kv: -kv[1][2])[:15]],
 		"fresh": usage["input_tokens"] + usage["cache_creation_input_tokens"] + usage["output_tokens"],
 		"cold_cache_spikes": cold_spikes, "cold_cache_tokens": cold_tokens,
-		**({"start_requests": start_reqs} if kind == "session" else {}),	# main sessions only (context tuning)
+		"start_requests": start_reqs, "grown": max(grown, 0), **({"restarts": restarts} if restarts else {}),	# context tuning
 		"biggest": [{"tokens": b[0], "later_requests": b[1], "tool": b[2], "what": b[3]} for b in big[:8]],
 		"reread": {k: v for k, v in reads.items() if v > 1},
 	}
@@ -455,23 +473,81 @@ def newest_session(provider=None):
 	return ss[0] if ss else None
 
 
+def _registry_jobs():
+	"""{agent_id: registry entry} of the live (procs.json) and archived (archive/procs-*.jsonl) registry; the newest entry wins."""
+	sf = P.PC.state_files()
+	entries = []
+	d = os.path.join(STATE, "archive")
+	for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+		if n.startswith("procs-") and n.endswith(".jsonl"):
+			entries.extend(sf.read_rows(os.path.join(d, n)))
+	entries.extend(sf.read_json(os.path.join(STATE, "procs.json"), default=[], kind=list))
+	return {e["agent_id"]: e for e in entries if isinstance(e, dict) and e.get("agent_id")}
+
+
 def collect_sessions(sess_list, echo):
-	"""Analyse every transcript of the given sessions and return their ledger rows (printed when `echo`)."""
+	"""Analyse every transcript of the given sessions and return their ledger rows (printed when `echo`).
+	15.0.0: a transcript whose id is a registry `agent_id` also gets "job" (registry agent name) and "job_kind" (job kind of `brief` / `agent-run`);
+	"kind" stays the transcript kind (session, review, agent label)."""
 	rows = []
-	agents = {}
-	if PROJECTS:
-		procs = P.PC.state_files().read_json(os.path.join(STATE, "procs.json"), default=[], kind=list)
-		agents = {r["agent_id"]: r.get("project_id", "home") for r in procs if r.get("agent_id")}
+	jobs = _registry_jobs()
 	for s in sess_list:
 		for p, kind in s["files"]:
 			row = analyse(p, kind, provider=s["provider"])
 			row["session"] = s["sid"]
 			aid = P.transcript_agent_id(p) or os.path.splitext(os.path.basename(p))[0]
-			row["project_id"] = agents.get(aid, s.get("project_id", "home"))
+			job = jobs.get(aid) or {}
+			row["project_id"] = job.get("project_id", "home") if PROJECTS and job else s.get("project_id", "home")
+			if job.get("agent"):
+				row["job"] = str(job["agent"])
+			if job.get("job_kind"):
+				row["job_kind"] = str(job["job_kind"])
 			rows.append(row)
 			if echo:
 				print(fmt(row))
 	return rows
+
+
+def _group(row):
+	"""Cost group of a ledger row: its job kind, else review / session / agent (agent = sub-agent without a registry kind)."""
+	if row.get("job_kind"):
+		return row["job_kind"]
+	if row.get("kind") == "review" or (row.get("kind") == "session" and row.get("model") in P.review_models()):
+		return "review"
+	if row.get("kind") == "session":
+		return "agent" if row.get("job") else "session"	# a separate agent process (`claude -p`) has a top-level transcript
+	return "agent"
+
+
+def daily(days, peak_limit):
+	"""Print one cost line per UTC day of the last DAYS days: fresh tokens (input + cache creation + output) by job kind and provider,
+	the share on Opus models and the agents whose peak context went over PEAK_LIMIT."""
+	rows = _read_rows()
+	cut = timefmt.format_utc(time.time() - days * 86400, "%Y-%m-%d")
+	per_day = defaultdict(list)
+	for r in rows:
+		if r.get("start", "")[:10] >= cut:
+			per_day[r["start"][:10]].append(r)
+	if not per_day:
+		print("daily: no ledger rows in the last %d day(s): %s" % (days, LEDGER)); return
+	k = lambda n: f"{n/1e6:,.1f}M" if n >= 1e6 else (f"{n/1000:,.0f}k" if n >= 1000 else str(n))
+	for d in sorted(per_day):
+		by_kind, by_prov = Counter(), Counter()
+		total = opus = 0
+		agents = over = 0
+		for r in per_day[d]:
+			fresh = r.get("fresh", r.get("input", 0) + r.get("cache_creation", 0) + r.get("output", 0))
+			g = _group(r)
+			by_kind[g] += fresh
+			by_prov[r.get("provider") or "?"] += fresh
+			total += fresh
+			opus += fresh if "opus" in str(r.get("model", "")).lower() else 0
+			if g not in ("session", "review"):
+				agents += 1
+				over += r.get("peak_context", 0) > peak_limit
+		print(f"{d} fresh {k(total)}; kind: " + ", ".join(f"{n} {k(v)}" for n, v in by_kind.most_common(6))
+		      + "; provider: " + ", ".join(f"{n} {k(v)}" for n, v in by_prov.most_common(3))
+		      + f"; opus {100 * opus // total if total else 0} %; agents over {k(peak_limit)} peak {over}/{agents}")
 
 
 def collect(sids, echo):
@@ -557,6 +633,9 @@ def main():
 	cmd = a[0] if a else "show"
 	if cmd == "summary":
 		summary(int(a[a.index("--days") + 1]) if "--days" in a else 0); return
+	if cmd == "daily":
+		daily(int(a[a.index("--days") + 1]) if "--days" in a else 7,
+		      int(a[a.index("--peak") + 1]) if "--peak" in a else DAILY_PEAK); return
 	if cmd == "brief":
 		brief(provider=prov); return
 	if cmd == "agent-tokens" and len(a) > 1:

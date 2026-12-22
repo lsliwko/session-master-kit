@@ -73,12 +73,12 @@ def check_help(proj):
 
 
 def check_templates():
-	"""The Claude templates have SessionStart -> session-hook, timeout 10; Codex has it already."""
-	for name, py in (("claude", "python3 -I"), ("claude.windows", "python -I"), ("codex", "python3 -I")):
+	"""The Claude templates have SessionStart -> session-hook through the hook launcher, timeout 8; Codex too."""
+	for name in ("claude", "claude.windows", "codex"):
 		d = json.loads((KIT / "templates" / ("hooks.%s.example.json" % name)).read_text(encoding="utf-8"))
 		entries = [h for e in d["hooks"].get("SessionStart", []) for h in e["hooks"]]
-		ok(len(entries) == 1 and entries[0]["command"].startswith(py) and entries[0]["command"].endswith(" session-hook")
-		   and entries[0]["timeout"] == 10, "%s template: SessionStart -> session-hook (timeout 10)" % name)
+		ok(len(entries) == 1 and entries[0]["command"].startswith("sh ") and entries[0]["command"].endswith("/hook.sh\" session-hook")
+		   and entries[0]["timeout"] == 8, "%s template: SessionStart -> session-hook (timeout 8)" % name)
 
 
 def check_install_lines(proj):
@@ -115,7 +115,7 @@ def check_install_lines(proj):
 	os.remove(str(kit / "providers.py"))
 	# plugins: unknown, then known
 	plugins = kit / "plugins"
-	examples = [p for p in sorted((ROOT / "examples" / "plugins").glob("*.py"))][:3]
+	examples = [p for p in sorted((ROOT / "examples" / "plugins").glob("*.py")) if p.name != "task_progress.py"][:2]	# the installer refreshes task_progress.py
 	for p in plugins.glob("*.py"):
 		p.unlink()
 	for p in examples:
@@ -129,16 +129,19 @@ def check_install_lines(proj):
 	ok(all("%s [unknown" % p.name in out for p in examples) and len(rec_files()) == 1, "real install: unknown now, record written")
 	rec = json.loads(rec_files()[0].read_text(encoding="utf-8"))
 	ok(rec.get(examples[0].name) == hashlib.sha256(examples[0].read_bytes()).hexdigest(), "the record holds the hash of the shipped example")
-	# the previous example = the installed file for plugin 0; plugin 1 recorded differently (local edits); plugin 2 not in the record
+	# the previous example = the installed file for plugin 0; plugin 1 not in the record, then recorded differently (local edits)
 	rec[examples[0].name] = hashlib.sha256((plugins / examples[0].name).read_bytes()).hexdigest()
-	rec[examples[1].name] = "0" * 64
-	del rec[examples[2].name]
+	del rec[examples[1].name]
 	rec_files()[0].write_text(json.dumps(rec), encoding="utf-8")
 	before = {p.name: p.read_bytes() for p in plugins.glob("*.py")}
 	_, out = install(proj)
 	ok("%s [equals the example of the previous install" % examples[0].name in out, "plugin equal to the previous example: can be copied")
+	ok("%s [unknown" % examples[1].name in out, "plugin without record entry: unknown")
+	rec = json.loads(rec_files()[0].read_text(encoding="utf-8"))
+	rec[examples[1].name] = "0" * 64
+	rec_files()[0].write_text(json.dumps(rec), encoding="utf-8")
+	_, out = install(proj)
 	ok("%s [has local edits" % examples[1].name in out, "plugin that differs from the previous example: local edits")
-	ok("%s [unknown" % examples[2].name in out, "plugin without record entry: unknown")
 	ok(before == {p.name: p.read_bytes() for p in plugins.glob("*.py")}, "plugins are never overwritten")
 	# takeover skill text
 	skills = [p for p in proj.rglob("SKILL.md") if "session-master" in str(p)]

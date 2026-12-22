@@ -1,4 +1,4 @@
-"""Search usage from provider transcripts, advisory hints and project search setup."""
+"""Search usage from provider transcripts and advisory hints."""
 import json
 import ntpath
 import os
@@ -9,7 +9,7 @@ if "M" not in globals():
     from smk.base.flat import MASTER as M
 
 WARNING_AT = 10
-SEARCHES = {"doc-search.py": {"q", "section", "toc", "tool", "usage", "decision", "local"},
+SEARCHES = {"doc-search.py": {"q", "section", "toc", "tool", "usage", "local"},
             "code-search.py": {"q", "def", "outline", "callers", "callees", "uses", "hier", "str", "writers", "local"}}
 RANGES = ("offset", "limit", "StartLine", "EndLine", "start_line", "end_line", "pages", "range")
 
@@ -326,82 +326,3 @@ def query_connection(path, connect, refresh, args):
         conn = sqlite3.connect(uri + "&immutable=1", uri=True)
     print("Read-only index, results may be stale.")
     return conn
-
-
-SERVER = "session-master-search"
-PROJECT_CONFIG = {"claude": ".mcp.json", "codex": ".codex/config.toml", "gemini-cli": ".gemini/settings.json",
-                  "cursor": ".cursor/mcp.json", "opencode": "opencode.json", "kiro": ".kiro/settings/mcp.json",
-                  "roo": ".roo/mcp.json"}
-MANUAL_CONFIG = {"copilot": "~/.copilot/mcp-config.json", "windsurf": "~/.codeium/windsurf/mcp_config.json",
-                 "antigravity": "~/.gemini/antigravity/mcp_config.json", "cline": "~/.cline/data/settings/cline_mcp_settings.json"}
-
-
-def merge_toml(original):
-    """Append a single Codex table without serializing existing TOML or replacing a custom entry."""
-    text = (original or b"").decode("utf-8")
-    newline = "\r\n" if "\r\n" in text else "\n"
-    block = newline.join(("[mcp_servers." + SERVER + "]", 'command = "python3"',
-                          'args = ["-I", "session-master-kit/search-mcp.py"]', ""))
-    updated = text + (newline if text else "") + block
-    try:
-        import tomllib
-    except ImportError:  # Python 3.8-3.10
-        if SERVER in text:
-            return original
-        if re.search(r"(?m)^\s*mcp_servers\s*=", text):
-            raise ValueError("cannot extend inline mcp_servers")
-    else:
-        servers = tomllib.loads(text).get("mcp_servers", {})
-        if not isinstance(servers, dict):
-            raise ValueError("invalid mcp_servers")
-        if SERVER in servers:
-            return original
-        tomllib.loads(updated)
-    return updated.encode()
-
-
-def plan_mcp(root, hosts, changes, unique_object, merge_entry, load_jsonc):
-    """Stage project-only entries alongside hook edits, sharing the setup preview, backup and approval."""
-    from pathlib import Path
-    if root == Path.home().resolve():
-        raise ValueError("refusing MCP setup in the user home directory")
-    for host in hosts:
-        if host in MANUAL_CONFIG:
-            entry = {"command": "python3", "args": ["-I", str(root / "session-master-kit/search-mcp.py")]}
-            if host == "copilot":
-                entry["tools"] = ["*"]
-            print(host, "manual only, add to", MANUAL_CONFIG[host], json.dumps({"mcpServers": {SERVER: entry}}))
-            continue
-        if host not in PROJECT_CONFIG:
-            continue
-        path = root / PROJECT_CONFIG[host]
-        if host == "opencode":
-            path = next((root / rel for rel in ("opencode.jsonc", "opencode.json", ".opencode/opencode.json")
-                         if (root / rel).exists()), path)
-        if path.resolve() != path:
-            raise ValueError("refusing linked settings: " + str(path))
-        if path in changes:
-            original, current = changes[path]
-        else:
-            original = current = path.read_bytes() if path.exists() else None
-        try:
-            if host == "codex":
-                updated = merge_toml(current)
-            else:
-                if path.suffix == ".jsonc":
-                    settings = load_jsonc(current.decode("utf-8-sig"))
-                else:
-                    settings = json.loads(current, object_pairs_hook=unique_object) if current is not None else {}
-                if not isinstance(settings, dict):
-                    raise ValueError("settings must be an object")
-                before = json.dumps(settings)
-                merge_entry(settings, host)
-                updated = current if before == json.dumps(settings) else (
-                    json.dumps(settings, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
-        except ValueError as exc:
-            raise ValueError(f"cannot merge {path}: {exc}") from exc
-        if updated != current:
-            changes[path] = original, updated
-            print("merge and back up" if original is not None else "create", path, "for", host, "MCP")
-        else:
-            print("unchanged", path)

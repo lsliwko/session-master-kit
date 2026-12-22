@@ -28,7 +28,7 @@ def scrubbed_env(**extra):
 	env = {k: v for k, v in os.environ.items()
 	       if not any(t in k for t in ("MASTER", "PROJECT_DIR", "SESSION_ID", "SESSION_PID", "CODEX", "GEMINI", "ANTIGRAVITY", "WRITE_GATE",
 	                                   "CONTEXT_CAP", "REREAD", "LEDGER_OK", "SMK_"))}
-	env.update(MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8",
+	env.update(SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8",
 	           AGY_BIN="none")
 	env.update({k: str(v) for k, v in extra.items()})
 	return env

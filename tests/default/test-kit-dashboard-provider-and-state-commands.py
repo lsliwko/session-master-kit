@@ -321,19 +321,56 @@ class ProviderNotices(unittest.TestCase):
 		quota.resolve_thresholds.return_value = {}
 		with patch.object(HOOK, "_FULL_CFG", {"general_settings": {"follow_master_only": True}}), \
 		     patch.object(HOOK, "_load_provider_quota", return_value=quota), \
-		     patch.object(HOOK.P, "local_models", return_value=(None, [])) as models:
+		     patch.object(HOOK.P, "local_models", return_value=("empty", [])) as models:
 			text = HOOK.provider_policy_notice()
 			quota.set_cache_only.assert_called_once_with(True)
 			self.assertEqual(quota.probe_all_providers.call_args.kwargs["providers"], ["claude", "gpt", "ollama"])
 			for piece in ("QUOTA SKIP:", "claude (0% weekly left)", "QUOTA LOW WARNING: gpt", "LOCAL MODELS UNAVAILABLE: ollama",
 			              "gpt -> instructions: review changes", "DELEGATION INSTRUCTIONS: keep scope"):
 				self.assertIn(piece, text)
-			models.return_value = (None, ["local-model"])
+			self.assertNotIn("LOCAL MODELS UNKNOWN", text)
+			for status in ("unavailable", "timeout"):
+				with self.subTest(status=status):
+					models.return_value = (status, [])
+					text = HOOK.provider_policy_notice()
+					self.assertIn("LOCAL MODELS UNKNOWN: ollama did not answer", text)
+					self.assertNotIn("LOCAL MODELS UNAVAILABLE", text)
+					self.assertNotIn("ollama (", text)
+			models.return_value = ("available", ["local-model"])
 			quota.resolve_thresholds.return_value = {"skip_exhausted": False}
 			text = HOOK.provider_policy_notice()
 			self.assertNotIn("QUOTA SKIP:", text)
 			self.assertIn("local-model", text)
 			self.assertNotIn("LOCAL MODELS UNAVAILABLE", text)
+
+	def test_slow_local_server_still_counts(self):
+		"""A loopback model server that takes 0.8 s to answer (a busy machine) lists its models; no UNKNOWN line."""
+		import io
+		import socket
+		import urllib.request
+
+		def slow(req, timeout=None):
+			"""Answer /api/tags with one model, or time out like a server that needs 0.8 s when the caller waits less."""
+			if timeout is None or timeout < 0.8:
+				raise socket.timeout("timed out")
+			resp = io.BytesIO(json.dumps({"models": [{"name": "slow-model:7b"}]}).encode())
+			resp.status = 200
+			return resp
+
+		(STATE / "general-settings.json").write_text(json.dumps({"follow_master_only": False, "enabled_providers": ["claude", "ollama"]}))
+		self.addCleanup((STATE / "master.json").unlink)
+		(STATE / "master.json").write_text('{"provider":"claude"}')
+		quota = Mock()
+		quota.rank_providers_by_quota.side_effect = lambda usable, quotas: usable
+		quota.probe_all_providers.return_value = {}
+		quota.resolve_thresholds.return_value = {}
+		env = {k: v for k, v in os.environ.items() if k != "SESSION_MASTER_OLLAMA_MODELS"}
+		env["SESSION_MASTER_OLLAMA_HOST"] = "http://127.0.0.1:11434"
+		with patch.dict(os.environ, env, clear=True), patch.object(HOOK, "_load_provider_quota", return_value=quota), \
+		     patch.object(urllib.request, "urlopen", side_effect=slow):
+			text = HOOK.provider_policy_notice()
+		self.assertNotIn("LOCAL MODELS UNKNOWN", text)
+		self.assertIn("slow-model:7b", text)
 
 	def test_tier_reminder_per_session_and_claim(self):
 		"""The prompt entry point delivers the tier reminder once and evaluates live policy on each turn."""
@@ -432,8 +469,6 @@ class CompletionRuns(unittest.TestCase):
 		enter(patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path)))
 		enter(patch.object(registry, "LEDGER", str(self.path)))
 		lf.append(self.path, *(dict(kind="t", event="add", id=n, title="work") for n in (5, 6)))
-		enter(patch.object(file_locks, "FILE_LOCKS", str(tmp / "claims.json")))
-		enter(patch.object(file_locks.leases, "lease", return_value=contextlib.nullcontext()))
 		enter(patch.object(results.hints, "build_hint"))
 		enter(patch.object(results._submod("index_use"), "done"))
 		self.ledger = results._submod("ledger")
@@ -449,19 +484,22 @@ class CompletionRuns(unittest.TestCase):
 		running.write_procs([self.old])
 
 	def test_claims_after_commit(self):
-		"""Register and claim under both aliases after commit, before the first claim lease."""
+		"""Register and claim under both aliases after commit, before the first claim transaction."""
 		from smk.agents import results
 		from smk.session import file_locks
 		claims = {"a": dict(owner=self.job), "b": dict(owner="worker-id")}
 
-		def replace(*args, **kwargs):
-			"""Simulate takeover immediately before the lease is granted."""
-			if not file_locks.read_file_locks(False):
-				M.write_procs([self.new])
-				file_locks.write_file_locks(claims)
-			return contextlib.nullcontext()
+		real = self.ledger.claims_transaction
 
-		with patch.object(file_locks.leases, "lease", side_effect=replace):
+		def replace(wait):
+			"""Simulate takeover immediately before the claim transaction."""
+			with patch.object(self.ledger, "claims_transaction", real):
+				if not file_locks.read_file_locks(False):
+					M.write_procs([self.new])
+					file_locks.write_file_locks(claims)
+			return real(wait)
+
+		with patch.object(self.ledger, "claims_transaction", side_effect=replace):
 			results.agent_done(self.job, tokens=11, run_id="first", stats=False)
 		self.assertEqual(M.read_procs(), [self.new])
 		self.assertEqual(file_locks.read_file_locks(False), claims)
@@ -846,6 +884,24 @@ class StateCommands(unittest.TestCase):
 			self.assertEqual([c.args[0][3:] for c in run.call_args_list], [["start", "--automatic", "--every", "12", "--replace-generation", "gen"]])
 			run.side_effect = OSError("missing executable")
 			self.assertIn("missing executable", mod.check_watcher(False)[1][0])
+
+	def test_foreign_watcher_record(self):
+		"""A record another tool's watcher wrote into the same file (no kit role) never makes the kit start its own watcher."""
+		from smk.session import services
+		mod = M._submod("maintenance_indexes")
+		foreign = dict(pid=45, every=10, started=1.0, last_round=2.0, last_ms=500, last_error="", stopped=False)
+		path = STATE / "rag-index-watch.json"
+		with patch.object(M, "_loaded_plugins", return_value=[]), patch.object(mod, "_round_age", return_value=10**6), \
+		     patch.object(M.P.PC, "pid_alive", return_value=False), patch.object(M.P.PC, "process_row", return_value=None), \
+		     patch.object(mod.subprocess, "run", return_value=Mock(stdout="started pid 61")) as run:
+			for rec in (foreign, dict(foreign, pid=None)):
+				path.write_text(json.dumps(rec))
+				self.assertEqual(mod.check_watcher(False), ([], []))
+				self.assertFalse(services._watch_used())
+			run.assert_not_called()
+			path.write_text(json.dumps(dict(pid=None, stopped=False, every=10, role="index-watch", project=M.PC.folder_key(M.PROJECT))))
+			self.assertTrue(services._watch_used())	# the kit's own `stop --restart`: a start follows
+			self.assertIn("started the index watcher", mod.check_watcher(False)[0][0])
 
 	def test_shared_pid(self):
 		"""Refreshing an ordinary process must preserve all agent siblings."""

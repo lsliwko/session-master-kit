@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "session-master-kit"
 dynamic = ["version"]
 description = "Coordinate coding agent sessions, shared tasks and project handovers"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 readme = "README.md"
 dependencies = []
 

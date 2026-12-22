@@ -204,7 +204,7 @@ class TestProviderDetection(unittest.TestCase):
 			self.assertIn(pid, P.DEFAULT_MODEL_TIERS)
 
 	def test_hook_session_aliases(self):
-		"""Every hook wire format and the command audit use the same session identifier."""
+		"""Every hook wire format yields the same session identifier."""
 		from smk.providers.protocol import audit_ids
 		cases = (
 			("claude", {"session_id": "claude-1", "hook_event_name": "PreToolUse"}, "claude-1"),

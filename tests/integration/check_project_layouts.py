@@ -51,7 +51,7 @@ STEPS = [
 	("main-context-hook", [], PAYLOAD), ("reread-guard-hook", [], READ), ("statusline", [], STATUS),
 	("session-stats", ["--days", "1"], None), ("todo-open", [], None), ("feedback-ledger", [], None),
 	("code-search", ["index"], None), ("code-search", ["def", "shared_symbol"], None), ("doc-search", ["index"], None),
-	("doc-search", ["q", "SharedWord"], None), ("kit_cli", ["tasks-add", "--title", "Script task"], None),
+	("doc-search", ["q", "SharedWord"], None), ("kit_cli", ["dashboard", "--help"], None),
 	("master", ["t-list"], None), ("master", ["status"], None),
 ]
 

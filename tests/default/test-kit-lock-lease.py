@@ -116,14 +116,14 @@ class ShortLocks(unittest.TestCase):
 		return json.loads(r.stdout.strip().splitlines()[-1])
 
 	def test_session_lookups_run_before_the_locks(self):
-		"""The session, its ids and the tasks of a job name are looked up while the state guard and the file-claim lease are free."""
+		"""The session, its ids and the tasks of a job name are looked up while the state guard is free and no claim transaction is open."""
 		seen = self.run_code("lookups", """
 seen=[]
 def probe(name):
     real=getattr(M,name)
     def run(*a,**k):
         with open(M.GUARD,'a+') as f:
-            seen.append([name, M.lock_try(f) and not os.path.exists(M.FILE_LOCKS+'.lease')])
+            seen.append([name, M.lock_try(f) and not M._FILE_LOCKS_HELD.get()])
         return real(*a,**k)
     setattr(M,name,run)
 os.makedirs(M.STATE,exist_ok=True)
@@ -165,8 +165,38 @@ gone=subprocess.Popen([sys.executable,'-I','-c','pass']); gone.wait(); pid=gone.
 M._write_state_json(M.FILE_LOCKS,{'live.txt':{'owner':'a','pid':os.getppid(),'since':'x'},'dead.txt':{'owner':'b','pid':pid,'since':'x'}})
 M.PC.process_row=lambda p: None
 first=sorted(M.read_file_locks())
-print(json.dumps([first,sorted(json.load(open(M.FILE_LOCKS)))]))
+print(json.dumps([first,sorted(M.read_file_locks(prune=False))]))
 """), [["live.txt"], ["live.txt"]])
+
+	def test_claims_of_an_older_kit_move_into_the_database(self):
+		"""The old claims file is read at once; the first write moves it into the database, where a claim of the same path wins."""
+		self.assertEqual(self.run_code("moved", """
+me=os.getppid()
+M.lock_files('new',['both.txt'])
+M._write_state_json(M.FILE_LOCKS,{p:{'owner':'old','pid':me,'since':'x'} for p in ('both.txt','old.txt')})
+def owners(): return {k:v['owner'] for k,v in M.read_file_locks(prune=False).items()}
+before=owners()
+M.unlock_files('nobody')
+print(json.dumps([before,owners(),os.path.exists(M.FILE_LOCKS)]))
+"""), [{"both.txt": "new", "old.txt": "old"}] * 2 + [False])
+
+	def test_claims_survive_a_new_database_and_a_killed_writer(self):
+		"""A rebuild of the ledger database keeps the claims; a writer killed in its transaction leaves the saved ones and no lock."""
+		self.assertEqual(self.run_code("kept", """
+import signal, sqlite3, subprocess
+from smk.ledger import database
+M.lock_files('own',['a.txt'])
+L=M._submod('ledger')
+db=os.path.join(M.STATE,'ledger-store',os.listdir(os.path.join(M.STATE,'ledger-store'))[0])
+con=sqlite3.connect(db); con.execute("UPDATE meta SET v='\\"1\\"' WHERE k='schema'"); con.commit(); con.close()
+L._with_ledger_lock(lambda: database.ensure(L.ledger_path(),db))
+rebuilt=sorted(M.read_file_locks()), database._usable(db,L.ledger_path())
+code="import sys,time; sys.path.insert(0,sys.argv[1]); from smk.ledger import database as d\\nwith d.claims_transaction(sys.argv[2],5) as c:\\n d.write_claims(c,{}); print('in',flush=True); time.sleep(60)"
+p=subprocess.Popen([sys.executable,'-I','-c',code.replace('\\\\n','\\n'),M.KIT_DIR,db],stdout=subprocess.PIPE)
+p.stdout.readline(); p.kill(); p.wait(); p.stdout.close()
+t=time.monotonic(); M.lock_files('own',['b.txt'])
+print(json.dumps([rebuilt,sorted(M.read_file_locks()),time.monotonic()-t<10]))
+"""), [[["a.txt"], True], ["a.txt", "b.txt"], True])
 
 
 if __name__ == "__main__":

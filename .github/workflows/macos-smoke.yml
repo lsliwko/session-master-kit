@@ -20,4 +20,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Smoke tests
-        run: ./tests.sh --smoke
+        run: python -I -X utf8 tests/run-packs.py --smoke

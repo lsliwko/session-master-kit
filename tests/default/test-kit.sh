@@ -55,6 +55,7 @@ else
 	python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$P" || exit 1
 fi
 export CLAUDE_SESSION_PID=$$ CLAUDE_PROJECT_DIR="$P" CLAUDE_MASTER_DIR="$T/state" MASTER_NO_CAFFEINE=1 MASTER_QUESTIONS_FILE="$T/q.md"
+export SESSION_MASTER_SERVER="${SESSION_MASTER_SERVER:-off}"	# writes run in-process; the server checks turn it on for their own copy
 export SESSION_MASTER_KIT_LEDGER_OK=1	# $P is a temp copy of a kit checkout: its ledger may be written (10.8.1 kit-checkout guard)
 mkdir "$T/bin" && printf '#!/bin/sh\nexit 1\n' > "$T/bin/claude" && chmod +x "$T/bin/claude"	# no test starts the installed CLI
 export PATH="$T/bin:$PATH"
@@ -111,7 +112,7 @@ M procs | grep -q "job-a DONE (status file)"; ok $? "STATUS: DONE -> done"
 M agent-add --from me old-job "old" --status docs/agent-status/old.md >/dev/null
 M archive old-job --force | grep -q "archived 1"; ok $? "archive"
 M procs --all | grep -q "old-job.*archived"; ok $? "procs --all shows archived"
-M handover-age >/dev/null 2>&1; ok $? "handover-age runs (no handover file, no git)"
+M procs >/dev/null 2>&1; ok $? "procs runs (no handover file, no git)"
 printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done.\nShould I deploy it?"}]}}' > "$T/tr.jsonl"
 echo '{"transcript_path":"'"$T"'/tr.jsonl"}' | M stop-hook | grep -q "q-add before asking"; ok $? "stop-hook reminder"
 echo 'garbage' | M stop-hook; ok $? "stop-hook fails open"
@@ -125,7 +126,7 @@ M brief-check t1-jobx >/dev/null 2>&1; [ $? = 1 ]; ok $? "brief-check fails whil
 grep -q "MODEL: sonnet" "$P/session-master-kit/briefs/t1-jobx.md"; ok $? "brief uses the default mid model"
 SESSION_MASTER_PROVIDER=claude M brief jobf --no-register --model fable 2>&1 | grep -q "needs --fable-reason"; ok $? "brief --model fable without a reason refused (10.3.0)"
 [ ! -f "$P/session-master-kit/briefs/jobf.md" ]; ok $? "refused fable brief wrote nothing (10.3.0)"
-SESSION_MASTER_PROVIDER=claude M brief jobg --no-register --model fable --fable-reason "proof of save compatibility across 4 versions" >/dev/null 2>&1
+SESSION_MASTER_PROVIDER=claude M brief jobg --no-register --model fable --context-limit 200000 --fable-reason "proof of save compatibility across 4 versions" >/dev/null 2>&1
 grep -q "MODEL: fable (reason: proof of save compatibility" "$P/session-master-kit/briefs/jobg.md"; ok $? "brief --model fable with a reason writes it into MODEL (10.3.0)"
 M report --weekly >/dev/null 2>&1; ok $? "report --weekly runs (10.3.0)"
 M report --daily --monthly >/dev/null 2>&1; [ $? = 2 ]; ok $? "report with two period flags refused (10.3.0)"
@@ -155,10 +156,8 @@ M platform-check >"$T/pc.txt" 2>&1; ok $? "platform-check (locks, process table,
 hits "$T/pc.txt"
 M --help 2>&1 | grep -q "platform-check"; ok $? "usage lists platform-check"
 python3 -I -c "import json,sys; json.load(open(sys.argv[1]))" "$P/examples/hooks/claude.settings.hooks.windows.example.json"; ok $? "windows settings example is valid JSON"
-grep -q '"python -I' "$P/examples/hooks/claude.settings.hooks.windows.example.json"; ok $? "windows settings example uses python"
-[ -x "$P/session-master-kit/session-procs.sh" ] || chmod +x "$P/session-master-kit/session-procs.sh"
+grep -q 'session-master-kit/hook.sh' "$P/examples/hooks/claude.settings.hooks.windows.example.json"; ok $? "windows settings example uses the hook launcher"
 python3 -I "$P/session-master-kit/session-procs.py" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.py usage exit 2"
-"$P/session-master-kit/session-procs.sh" >/dev/null 2>&1; [ $? = 2 ]; ok $? "session-procs.sh wrapper usage exit 2"
 sleep 600 & CPID=$!
 python3 -I "$P/session-master-kit/session-procs.py" $$ >"$T/sp.txt" 2>&1; SPRC=$?
 grep -q "CHILD  $CPID " "$T/sp.txt" && [ $SPRC = 1 ]; ok $? "session-procs.py lists a child process of the session, exit 1"

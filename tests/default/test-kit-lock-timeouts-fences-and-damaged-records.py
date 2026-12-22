@@ -234,7 +234,8 @@ class LockOwners(unittest.TestCase):
 			self.assertEqual(get(path), raw)
 		put(path, b"foreign")
 		with SF.locked(self.path, wait=0):
-			self.assertEqual(get(path), b"foreign")
+			pass
+		self.assertEqual(get(path), b"foreign")	# read after the release: Windows locks the bytes against other handles
 
 	def test_provider_and_failed_metadata_io(self):
 		"""Provider timeouts close the losing handle, and failed diagnostic I/O cannot prevent release."""
@@ -500,47 +501,34 @@ class Lines(Case):
 		self.assertEqual(quiet(N._read_events, path)[0][-1]["request_id"], "QREQ-0001")
 		self.assertIn(b'"text": "cu\n', get(path))
 
-	def activity(self, max_lines):
-		"""Register the activity log with a stand-in api; return (event callback, file)."""
-		A = load("activity_t", "examples", "plugins", "activity_log.py")
-		events = {}
-		api = mock.MagicMock()
-		api.config.return_value = {"max_lines": max_lines}
-		api.state_path.side_effect = lambda name: os.path.join(STATE, name)
-		api.on.side_effect = lambda name, fn: events.setdefault(name, fn)
-		A.register(api)
-		return events["t_add"], os.path.join(STATE, "events.jsonl")
-
-	def test_activity_log(self):
-		"""Activity log: a trim keeps torn lines, uses no shared temp name and never runs without the lock."""
-		record, path = self.activity(4)
-		put(path, b'{"event": "a"}\n{"event": "b"}\n{"torn')
-		os.mkdir(path + ".tmp")
-		for i in range(2):
-			quiet(record, {"event": "t_add", "id": i})
-		self.assertEqual([l.split(b",")[0] for l in get(path).splitlines()], [b'{"event": "b"}', b'{"torn', b'{"event": "t_add"', b'{"event": "t_add"'])
-		before = get(path)
-		with mock.patch.object(SF, "HOOK_WAIT", 0), held(path + ".lock"), self.assertRaises(SF.LockTimeout):
-			record({"event": "t_add", "id": 9})
-		self.assertEqual(get(path), before)
-
 	def test_model_quality(self):
-		"""A torn revision blocks assessment reads and writes until the original ledger is restored."""
+		"""A cut-off last revision was never saved: reads leave it out, the next assessment write keeps its bytes aside unchanged
+		and goes on. A damaged whole revision blocks assessment reads and writes until the original ledger is restored."""
 		Q = load("model_quality_t", "session-master-kit", "model_quality.py")
 		Q.record_task_outcome(PROJ, 1, quality=3)
 		path = Q._store_path(PROJ, None)
 		self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+		self.addCleanup(tkit.drop_ledger_database, state=STATE)
 		before = get(path)
-		damaged = before + b'{"task_id": "2", "qua'
+		cut = b'{"task_id": "2", "qua'
+		put(path, before + cut)
+		self.assertEqual([r["task_id"] for r in quiet(Q.load_records, PROJ)[0]], ["1"])
+		self.assertEqual(get(path), before + cut)
+		quiet(Q.record_task_outcome, PROJ, 3, quality=4)
+		self.assertEqual([get(name) for name in glob.glob(os.path.join(STATE, "ledger-store", "*.sqlite.cut-*"))], [cut])
+		self.assertTrue(get(path).startswith(before) and cut not in get(path))
+		self.assertEqual([r["task_id"] for r in quiet(Q.load_records, PROJ)[0]], ["1", "3"])
+		before = get(path)
+		damaged = before + cut + b"\n"
 		put(path, damaged)
 		with self.assertRaisesRegex(M.KitError, "Unreadable ledger revision"):
-			Q.record_task_outcome(PROJ, 3, quality=4)
+			Q.record_task_outcome(PROJ, 5, quality=4)
 		with self.assertRaisesRegex(M.KitError, "Unreadable ledger revision"):
 			Q.load_records(PROJ)
 		self.assertEqual(get(path), damaged)
 		put(path, before)
-		Q.record_task_outcome(PROJ, 3, quality=4)
-		self.assertEqual([r["task_id"] for r in quiet(Q.load_records, PROJ)[0]], ["1", "3"])
+		Q.record_task_outcome(PROJ, 5, quality=4)
+		self.assertEqual([r["task_id"] for r in quiet(Q.load_records, PROJ)[0]], ["1", "3", "5"])
 
 	def test_inbox_archive_keeps_the_original(self):
 		"""archive-state: a damaged inbox line is kept unchanged beside the archive, once; the inbox holds its placeholder."""

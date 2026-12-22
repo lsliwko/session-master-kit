@@ -37,25 +37,26 @@ class Limits(unittest.TestCase):
 		return P.agent_limits({} if cap is None else {"context_cap": cap}, provider, model, settings or {})
 
 	def test_default_and_strong_factor(self):
-		"""Claude 150000 tokens and 1.5 without a setting, also without a model; the deep tier and other providers keep 200000."""
+		"""150000 tokens and 1.5 without a setting, also without a model; one sub-agent limit per provider for every model and tier."""
 		self.assertEqual(self.lim(), (150000, 1.5))
 		self.assertEqual(self.lim(model=None), (150000, 1.5))
-		self.assertEqual(self.lim(model="claude-fable-5-1"), (200000, 1.5))
-		self.assertEqual(self.lim(model="gpt-5", provider="gpt")[0], 200000)
+		self.assertEqual(self.lim(model="claude-fable-5-1"), (150000, 1.5))
+		self.assertEqual(self.lim(model="gpt-5", provider="gpt")[0], 150000)
 
 	def test_priority(self):
-		"""by_model wins over by_provider, by_provider over tokens; the longest model key wins."""
+		"""by_provider wins over tokens; by_model is a leftover key and is ignored (one limit per provider)."""
 		cap = {"tokens": 190000, "by_provider": {"claude": {"tokens": 180000}}}
 		self.assertEqual(self.lim({"tokens": 190000})[0], 190000)
 		self.assertEqual(self.lim(cap)[0], 180000)
 		cap["by_model"] = {"opus": {"tokens": 170000}, "opus-5-5": {"tokens": 160000, "strong_factor": 1.2}}
-		self.assertEqual(self.lim(cap), (160000, 1.2))
+		self.assertEqual(self.lim(cap), (180000, 1.5))
 		self.assertEqual(self.lim(cap, model="claude-sonnet-5-5")[0], 180000)
 
 	def test_small_window(self):
-		"""A general limit stays 50000 below a known window; a limit of the model itself is taken as it is."""
+		"""A limit stays HOST_MARGIN below a known window; a by_model entry is ignored."""
 		self.assertEqual(self.lim(model=HAIKU)[0], 150000)
-		self.assertEqual(self.lim({"by_model": {"haiku": {"tokens": 170000}}}, model=HAIKU)[0], 170000)
+		self.assertEqual(self.lim({"by_model": {"haiku": {"tokens": 170000}}}, model=HAIKU)[0], 150000)
+		self.assertEqual(self.lim({"tokens": 190000}, model=HAIKU)[0], 200000 - P.HOST_MARGIN)
 
 	def test_bad_values_are_skipped(self):
 		"""Text, negative and wrongly typed settings fall back to the next source."""
@@ -148,12 +149,13 @@ class Hook(Fx):
 		self.assertEqual(self.fire(self.transcript(900000, main=True)), "")
 
 	def test_limit_of_the_model(self):
-		"""by_model is read with the model of the transcript; CONTEXT_CAP_TOKENS wins, a bad value is ignored."""
+		"""One limit per provider for every model of the transcript; by_model is ignored; CONTEXT_CAP_TOKENS wins, a bad value is ignored."""
 		self.config(context_cap={"by_model": {"haiku": {"tokens": 100000}}})
-		path = self.transcript(120000, HAIKU)
-		self.assertIn("cap 100k", self.fire(path))
-		self.assertEqual(self.fire(self.transcript(120000, OPUS, name="a3")), "")
-		self.assertEqual(self.fire(self.transcript(120000, OPUS, name="a3"), CONTEXT_CAP_TOKENS="many"), "")
+		self.assertEqual(self.fire(self.transcript(120000, HAIKU)), "")
+		self.config(context_cap={"by_provider": {"claude": {"tokens": 100000}}})
+		self.assertIn("cap 100k", self.fire(self.transcript(120000, HAIKU)))
+		self.assertIn("cap 100k", self.fire(self.transcript(120000, OPUS, name="a4")))
+		self.assertIn("cap 100k", self.fire(self.transcript(120000, OPUS, name="a5"), CONTEXT_CAP_TOKENS="many"))
 		self.assertIn("cap 50k", self.fire(self.transcript(60000, OPUS, name="a3"), CONTEXT_CAP_TOKENS="50000"))
 
 	def test_switched_off(self):

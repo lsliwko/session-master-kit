@@ -133,33 +133,90 @@ class TestWatchdogLiveSigns(Fx):
 		self.assertIn("WATCHDOG", out)
 		self.assertIn("quietjob", out)
 
-	def test_overrun_reports_deepest_child_even_with_fresh_status(self):
-		"""Use a synthetic process tree and old registration, without a real long-running child."""
-		self.stalled_agent("longworker")
-		self.status("longworker", ["working"])
+	def overrun_fixture(self, job, task=False):
+		"""A registered agent with a synthetic worker; its process table has a 46 minute old tree below the worker."""
+		self.env["SESSION_MASTER_NO_TASK_LOOP"] = "1"
+		if task:
+			plugins = os.path.join(self.P, "session-master-kit", "plugins")
+			os.makedirs(plugins, exist_ok=True)
+			shutil.copy(os.path.join(ROOT, "examples", "plugins", "task_progress.py"), plugins)
+		self.run_k("claim", "tester")
+		if task:
+			self.assertEqual(self.run_k("t-add", "--title", "Long task", "Run checks")[0], 0)
+		self.run_k("agent-add", "--from", "tester", job, "work", "--status", "docs/agent-status/%s.md" % job, *(["--task", "1"] if task else []))
+		self.age_registry(3600)
 		reg = os.path.join(self.state, "procs.json")
 		with open(reg) as f:
 			entries = json.load(f)
 		entries[0].update(worker_pid=10001, worker_lstart="worker")
 		put_json(reg, entries)
-		rows = [
+		return [
 			dict(pid=10001, ppid=1, start="worker", age=2800, cmd="provider"),
 			dict(pid=10002, ppid=10001, start="shell", age=2790, cmd="bash tests.sh"),
-			dict(pid=10003, ppid=10002, start="test", age=2701, cmd="python3 tests/run-parallel.py"),
+			dict(pid=10003, ppid=10002, start="test", age=2761, cmd="python3 tests/run-parallel.py"),
 			dict(pid=10004, ppid=1, start="other", age=5000, cmd="unrelated process"),
 		]
+
+	def overrun_lines(self, rows, state):
+		"""Watchdog lines of the fixture for the agent state STATE and the process table ROWS."""
+		out = {}
+
 		def check():
 			"""Load the real watchdog in the fixture, then substitute the process table."""
 			tkit.load_path("watchdog_master", self.M, register=True)
 			from smk.agents import overview
-			with mock.patch.object(overview.PC, "list_processes", return_value=rows):
-				for state in ("RUNNING", "WAITING", "FINISHING"):
-					with mock.patch.object(overview.registry, "agent_state", return_value=state):
-						lines = overview.watchdog_lines(mark=False)
-					self.assertEqual(len(lines), 1, lines)
-					self.assertIn(">45m", lines[0])
-					self.assertIn("python3 tests/run-parallel.py", lines[0])
-					self.assertNotIn("unrelated", lines[0])
+			with mock.patch.object(overview.PC, "list_processes", return_value=rows), \
+			     mock.patch.object(overview.registry, "agent_state", return_value=state):
+				out["lines"] = overview.watchdog_lines(mark=False)
+		result = fixture_cli.run([sys.executable, "-I", self.M], cwd=self.P, env=self.env, entry=check, capture_output=True, text=True)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		return out["lines"]
+
+	def test_overrun_reports_deepest_child_of_a_quiet_agent(self):
+		"""A process tree older than 45 minutes is reported, with its deepest child, when nothing was reported for 45 minutes."""
+		rows = self.overrun_fixture("longworker")
+		self.status("longworker", ["working"], age=2900)
+		for state in ("RUNNING", "FINISHING"):
+			lines = self.overrun_lines(rows, state)
+			self.assertEqual(len(lines), 1, lines)
+			self.assertIn(">45m", lines[0])
+			self.assertIn("python3 tests/run-parallel.py", lines[0])
+			self.assertNotIn("unrelated", lines[0])
+
+	def test_overrun_timer_restarts_on_a_status_line(self):
+		"""A new status line restarts the 45 minute timer: an agent that reports is not overrunning, however old its process tree."""
+		rows = self.overrun_fixture("reporter")
+		self.status("reporter", ["- 10:00 started", "- 10:40 still measuring"], age=600)
+		self.assertEqual(self.overrun_lines(rows, "RUNNING"), [])
+
+	def test_overrun_timer_restarts_on_a_progress_note(self):
+		"""A progress note (t-est N --note) on the agent's task restarts the timer too."""
+		rows = self.overrun_fixture("noter", task=True)
+		self.status("noter", ["- 10:00 started"], age=2900)
+		self.assertEqual(len(self.overrun_lines(rows, "RUNNING")), 1)
+		rc, out = self.run_k("t-est", "1", "--state", "in_progress", "--by", "noter", "--note", "batch 3 of 8")
+		self.assertEqual(rc, 0, out)
+		self.assertEqual(self.overrun_lines(rows, "RUNNING"), [])
+
+	def test_waiting_agent_is_never_stalled(self):
+		"""An agent that waits (a shared device, a lock) raises neither the overrun nor the quiet-status alarm."""
+		rows = self.overrun_fixture("waiter")
+		self.status("waiter", ["- 10:00 started", "STATUS: WAITING for the shared test device (held by another job)"], age=7200)
+		self.assertEqual(self.overrun_lines(rows, "WAITING"), [])
+
+	def test_declared_wait_resolves_to_waiting(self):
+		"""`STATUS: WAITING <what>` as the latest status line of a live worker is the WAITING state, with the reason."""
+		def check():
+			"""Resolve a synthetic live worker with a declared wait."""
+			tkit.load_path("watchdog_master", self.M, register=True)
+			from smk.agents import state
+			entry = dict(kind="agent", agent="waiter", added="2026-01-01 00:00:00", worker_pid=10001, worker_lstart="w")
+			alive = lambda row: "alive"
+			got = state.resolve(entry, self.P, line="STATUS: WAITING for the shared test device", probe=alive)
+			self.assertEqual(got["state"], "WAITING")
+			self.assertTrue(got["active"])
+			self.assertIn("shared test device", got["reason"])
+			self.assertEqual(state.resolve(entry, self.P, line="STATUS: RUNNING", probe=alive)["state"], "RUNNING")
 		result = fixture_cli.run([sys.executable, "-I", self.M], cwd=self.P, env=self.env, entry=check, capture_output=True, text=True)
 		self.assertEqual(result.returncode, 0, result.stderr)
 

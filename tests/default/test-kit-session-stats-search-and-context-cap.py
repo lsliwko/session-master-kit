@@ -65,7 +65,7 @@ if part != "1/2":
 	# ---- stats ----
 	fixture(210000)
 	rc, out = run("master.py", "stats")
-	ok(rc == 0 and "stats: session sess1 req=3" in out and "OVER 200k: 1" in out, "stats: record + summary lines (session + agent over 200k)")
+	ok(rc == 0 and "stats: session sess1 req=3" in out and "OVER 150k: 1" in out, "stats: record + summary lines (session + agent over the 150k default limit)")
 	ledger = os.path.join(ST, "session-stats.jsonl")
 	rows = [json.loads(l) for l in open(ledger, encoding="utf-8")]
 	ok(len(rows) == 2 and {r["kind"].split(":")[0] for r in rows} == {"session", "agent"}, "stats ledger has 1 session row + 1 agent row in the kit state dir")
@@ -258,7 +258,7 @@ os.remove(os.path.join(P, ".claude", "session-master-config.json"))
 for f in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json", "examples/hooks/claude.settings.context-cap.example.json", "examples/hooks/claude.settings.context-cap.windows.example.json"):
 	try:
 		d = json.load(open(os.path.join(P, f), encoding="utf-8"))
-		ok("context-cap-hook.py" in json.dumps(d) if "context-cap" in f else True, "valid JSON: " + f)
+		ok("/hook.sh\\\" context-cap" in json.dumps(d) if "context-cap" in f else True, "valid JSON: " + f)
 	except Exception as ex:
 		ok(False, "valid JSON: %s (%s)" % (f, ex))
 

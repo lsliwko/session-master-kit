@@ -156,7 +156,7 @@ class TierEffort(unittest.TestCase):
 		self.assertNotEqual(run.returncode, 0)
 		self.assertIn("Unknown effort", run.stderr)
 		brief = self.root / "test-premium.md"
-		run = self.cmd("brief", "test-premium", "--provider", "claude", "--model", "deep", "--effort", "max",
+		run = self.cmd("brief", "test-premium", "--provider", "claude", "--model", "deep", "--effort", "max", "--context-limit", "research",
 		               "--model-reason", "Review a complex architecture change", "--no-register", "--no-work-dir", "--write", str(brief))
 		self.assertEqual(run.returncode, 0, run.stderr)
 		text = brief.read_text(encoding="utf-8")

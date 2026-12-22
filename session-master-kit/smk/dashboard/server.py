@@ -16,6 +16,7 @@ from smk.dashboard import metrics_sqlite
 from smk.dashboard import ownership
 from smk.dashboard import render
 from smk.dashboard import restart
+from smk.dashboard import server_v3
 from smk.dashboard import settings
 from smk.dashboard import shared
 from smk.dashboard import snapshot
@@ -188,8 +189,10 @@ def serve(port=None, args=()):
 	api_v2.bind(globals())
 	if "--startup-check" in args:
 		# Resolve the lazy modules used by the listener and panels without reading the underlying data.
-		if not callable(shared.ledger.fact_cache.Cache) or not callable(shared.reporting.jsonl):
+		if not callable(shared.ledger.q_field) or not callable(shared.reporting.jsonl):
 			raise KitError("dashboard: missing ledger or reporting support")
+		if "--report" in args:	# the start log of kit_cli.py server: folders and the ledger check, one JSON line
+			print(json.dumps(server_v3.startup_report()), flush=True)
 		return
 	v2_ctx = {"server_id": server_id, "kit_version": kit_version, "version_stamp": version_stamp, "command": command, "write_lock": write_lock,
 	          "restarting": restarting, "shutting_down": shutting_down}
@@ -222,6 +225,9 @@ def serve(port=None, args=()):
 		def do_GET(self):
 			"""Answer GET requests: the v2 page and API, the server id and the favicon."""
 			if not self._host_ok():
+				return
+			if server_v3.owns(self.path):
+				server_v3.handle(self, "GET")
 				return
 			if api_v2.owns(self.path):
 				api_v2.handle(self, "GET", v2_ctx)
@@ -260,6 +266,9 @@ def serve(port=None, args=()):
 		def do_POST(self):
 			"""API v2 POST."""
 			if not self._host_ok():
+				return
+			if server_v3.owns(self.path):
+				server_v3.handle(self, "POST")
 				return
 			if api_v2.owns(self.path):
 				api_v2.handle(self, "POST", v2_ctx)
@@ -329,7 +338,7 @@ def serve(port=None, args=()):
 				srv.server_close()
 				raise
 		srv.handle_error = lambda request, client_address: restart._handle_server_error(srv, request, client_address)
-		v2_ctx["fact_cache"] = shared.ledger.fact_cache.Cache(project=shared.M.PROJECT)
+		server_v3.started(port, server_id)
 		try:
 			print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
 			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
@@ -341,7 +350,7 @@ def serve(port=None, args=()):
 		finally:
 			srv.server_close()
 			srv.drain()
-			v2_ctx["fact_cache"].close()
+			server_v3.stopped(server_id)
 			if not restarting.is_set() or shutting_down.is_set():
 				with ownership.transition(state):
 					ownership.clear(pidfile, rec)
@@ -421,7 +430,7 @@ def main(argv=None):
 		serve(args=a)
 		return 0
 	if "--json" in a or "--once" in a:	# --once: the startup check a server of kit 10.10.0 or older runs on this file before it restarts
-		print(json.dumps(snapshot.collect_snapshot(), indent=2))
+		print(json.dumps(snapshot.collect_snapshot()))
 		return 0
 	port = None
 	if "--port" in a:

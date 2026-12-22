@@ -16,6 +16,7 @@ def _kit_loader():
 	return mod
 if __name__ == "__main__":
 	import runpy
+	_kit_loader()	# Python 3.12+ gate
 	runpy.run_path(os.path.join(os.path.dirname(__file__), "smk", "install", "install_check.py"), run_name="__main__")
 else:
 	_kit_loader().install()

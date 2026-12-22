@@ -11,6 +11,13 @@ The package `smk` of this folder is found by PackageFinder (install() puts it on
 for every script of the process, and a process holds one package: the first kit folder that calls install() owns the name `smk`.
 Python's -B flag does not switch the cache off: it is about __pycache__ folders, and Apple's /usr/bin/python3 always has it set.
 Keep this file small: it is the one kit module that is compiled at every start.
+
+Python version gate: the kit needs Python 3.12 or newer, and this file is the first kit code every script runs, so it checks the version.
+This file and the entry scripts must still parse on Python 3.8. On an older Python, python_gate() starts the same command again with a
+3.12+ interpreter: $SESSION_MASTER_PYTHON, else the one the installer recorded (PYTHON_FILE), else python3.N (N >= 12) on PATH or in the
+usual install folders, on Windows from the py launcher's list. Hook commands therefore keep calling `python3` / `py -3`. When none is
+found, one line goes to stderr and the exit code is 1: a command fails; a hook host shows it as a hook error and goes on (exit 2 would
+block the tool call); the status line prints a short text. The run is noted in OLD_RUN_FILE for `master.py platform-check`.
 """
 import importlib.util
 import marshal
@@ -21,6 +28,87 @@ from importlib.machinery import SourceFileLoader
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(KIT_DIR, ".state", "pycache")
 CACHE_WRITES = True
+MIN_PYTHON = (3, 12)
+PYTHON_DIR = os.path.join(KIT_DIR, ".state", "python")
+PYTHON_FILE = os.path.join(PYTHON_DIR, "interpreter.txt")	# one absolute path, written by the installer
+OLD_RUN_FILE = os.path.join(PYTHON_DIR, "old-run.txt")	# the last run that found no 3.12+ interpreter
+_RESTARTED = "SESSION_MASTER_PYTHON_RESTARTED"
+
+
+def py_launcher_pythons(out):
+	"""Paths of the 3.12+ interpreters in the text OUT of `py -0p` (Windows py launcher), oldest first."""
+	import re
+	found = sorted((int(m.group(1)), m.group(2)) for m in re.finditer(r"(?m)^\s*-(?:V:)?3\.(\d+)\S*\s+(?:\*\s+)?(\S.*?)\s*$", out))
+	return [p for minor, p in found if minor >= MIN_PYTHON[1]]
+
+
+def find_python():
+	"""Path of a Python 3.12+ interpreter for a run on an older Python, or "" when none is found (see the module text)."""
+	import shutil
+	path = os.environ.get("SESSION_MASTER_PYTHON", "")
+	if path:
+		return path
+	try:
+		with open(PYTHON_FILE, encoding="utf-8") as f:
+			path = f.read().strip()
+		if os.path.isfile(path):
+			return path
+	except (OSError, ValueError):
+		pass
+	if os.name == "nt":
+		try:
+			import subprocess
+			out = subprocess.run(["py", "-0p"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout.decode("utf-8", "replace")
+			found = [p for p in py_launcher_pythons(out) if os.path.isfile(p)]
+			if found:
+				return found[-1]
+		except Exception:
+			pass
+	dirs = os.environ.get("PATH", "").split(os.pathsep) + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+	for minor in range(30, MIN_PYTHON[1] - 1, -1):
+		name = "python3.%d" % minor
+		path = shutil.which(name, path=os.pathsep.join(dirs + ["/Library/Frameworks/Python.framework/Versions/3.%d/bin" % minor]))
+		if path:
+			return path
+	return ""
+
+
+def python_gate(argv=None):
+	"""Return on Python 3.12+. On an older Python run the command again with find_python() and exit with its code, else stop (module text)."""
+	if sys.version_info >= MIN_PYTHON:
+		os.environ.pop(_RESTARTED, None)	# programs started from here get the gate again
+		return
+	argv = list(sys.argv if argv is None else argv)
+	script = os.path.basename(argv[0]) if argv else ""
+	hook = script.endswith("-hook.py") or (script in ("master.py", "feedback-ledger.py") and argv[1:2] and argv[1].endswith("hook"))
+	target = "" if os.environ.get(_RESTARTED) or not argv or not os.path.isfile(argv[0]) else find_python()
+	if target:
+		flags = (["-I"] if sys.flags.isolated else []) + (["-B"] if sys.flags.dont_write_bytecode else []) + (["-X", "utf8"] if sys.flags.utf8_mode else [])
+		os.environ[_RESTARTED] = target
+		if os.name == "nt":	# exec on Windows ends this process before the new one is done: the host would see an early exit
+			import subprocess
+			sys.exit(subprocess.call([target] + flags + argv))
+		os.execv(target, [target] + flags + argv)
+	version = "%d.%d.%d" % sys.version_info[:3]
+	where = os.environ.get(_RESTARTED) or sys.executable
+	try:
+		import time
+		os.makedirs(PYTHON_DIR, exist_ok=True)
+		if not os.path.isfile(os.path.join(PYTHON_DIR, ".gitignore")):
+			with open(os.path.join(PYTHON_DIR, ".gitignore"), "w") as f:
+				f.write("*\n")
+		with open(OLD_RUN_FILE, "w", encoding="utf-8") as f:
+			f.write("%s Python %s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), version, where, " ".join([script] + argv[1:2])))
+	except Exception:
+		pass
+	if script == "statusline.py":
+		print("SMK: Python 3.12+ needed")
+		sys.exit(0)
+	sys.exit("session-master-kit%s: Python %d.%d or newer needed, this is Python %s (%s); install Python 3.12+ or set SESSION_MASTER_PYTHON"
+	         " to its path, then run `master.py platform-check`" % (" hook skipped" if hook else "", MIN_PYTHON[0], MIN_PYTHON[1], version, where))
+
+
+python_gate()
 
 
 def _cache_file(path):

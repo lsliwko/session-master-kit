@@ -248,20 +248,15 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		"""`quota check` exit codes (exhausted, low), Codex rate-limit telemetry, the quota hook and the dashboard quota panel."""
 		import socket, urllib.request
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
-		# Copy provider_quota plugin so `master.py quota ...` works
-		repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-		pq_plg = os.path.join(repo_root, "examples", "plugins", "provider_quota_plugin.py")
-		os.makedirs(os.path.join(self.kit, "plugins"), exist_ok=True)
-		shutil.copy2(pq_plg, os.path.join(self.kit, "plugins", "provider_quota_plugin.py"))
 		self.assertEqual(self.run_kit("master.py", "claim", "master-pq").returncode, 0)
 
 		# 1. Record Claude at 1% weekly remaining -> check must exit 2 (exhausted) and suggest healthy alternatives
 		# (alternatives come from enabled_providers; without that list only providers installed on the runner would be suggested)
 		with open(os.path.join(self.state, "general-settings.json"), "w", encoding="utf-8") as gf:
 			json.dump({"enabled_providers": ["claude", "gemini", "gpt"]}, gf)
-		r_set = self.run_kit("master.py", "quota", "set", "claude", "--remaining-pct", "1", "--window", "weekly")
+		r_set = self.run_kit("provider_quota.py", "set", "claude", "--remaining-pct", "1", "--window", "weekly")
 		self.assertEqual(r_set.returncode, 0, r_set.stderr + r_set.stdout)
-		r_chk = self.run_kit("master.py", "quota", "check", "claude", "--json")
+		r_chk = self.run_kit("provider_quota.py", "check", "claude", "--json")
 		self.assertEqual(r_chk.returncode, 2, r_chk.stderr + r_chk.stdout)
 		chk = json.loads(r_chk.stdout)
 		self.assertFalse(chk["allowed"])
@@ -269,9 +264,9 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		self.assertIn("gemini", chk["alternatives"])
 
 		# 2. Record Gemini at 12% daily -> check exits 1 (low warning, still allowed)
-		r_set2 = self.run_kit("master.py", "quota", "set", "gemini", "--remaining-pct", "12", "--window", "daily")
+		r_set2 = self.run_kit("provider_quota.py", "set", "gemini", "--remaining-pct", "12", "--window", "daily")
 		self.assertEqual(r_set2.returncode, 0, r_set2.stderr + r_set2.stdout)
-		r_chk2 = self.run_kit("master.py", "quota", "check", "gemini", "--json")
+		r_chk2 = self.run_kit("provider_quota.py", "check", "gemini", "--json")
 		self.assertEqual(r_chk2.returncode, 1, r_chk2.stderr + r_chk2.stdout)
 		chk2 = json.loads(r_chk2.stdout)
 		self.assertTrue(chk2["allowed"])
@@ -1071,8 +1066,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		os.makedirs(os.path.join(self.proj, "docs"), exist_ok=True)
 		plugins_dir = os.path.join(self.kit, "plugins")
 		os.makedirs(plugins_dir, exist_ok=True)
-		for pname in ("task_progress.py", "disk_space_guard.py", "cloud_guard.py"):
-			shutil.copy2(os.path.join(REPO_ROOT, "examples", "plugins", pname), os.path.join(plugins_dir, pname))
+		shutil.copy2(os.path.join(REPO_ROOT, "examples", "plugins", "task_progress.py"), os.path.join(plugins_dir, "task_progress.py"))
 		r_pc = self.run_kit("master.py", "plugins", "--check")
 		self.assertEqual(r_pc.returncode, 0, r_pc.stdout + r_pc.stderr)
 		# t-status emits t_status event -> task_progress transitions task to in_progress
@@ -1108,22 +1102,6 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		r_ph = self.run_kit("master.py", "post-hook", inp=ph_in)
 		self.assertEqual(r_ph.returncode, 0)
 		self.assertIn("LARGE OUTPUT", r_ph.stdout)
-		# cloud_guard blocks unapproved aws/terraform on Claude (exit 2 + stderr) and Antigravity (JSON deny) and allows with SMK_CLOUD_APPROVED=1
-		blk_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "aws s3 ls"}})
-		r_blk = self.run_kit("master.py", "hook", inp=blk_in)
-		self.assertEqual(r_blk.returncode, 2)
-		self.assertIn("CLOUD GUARD", r_blk.stderr)
-		blk_agy = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "terraform apply"}}})
-		r_blk_agy = self.run_kit("master.py", "hook", inp=blk_agy)
-		self.assertEqual(json.loads(r_blk_agy.stdout)["decision"], "deny")
-		self.assertIn("CLOUD GUARD", r_blk_agy.stdout)
-		ok_in = json.dumps({"tool_name": "Bash", "tool_input": {"command": "SMK_CLOUD_APPROVED=1 aws s3 ls"}})
-		r_allow = self.run_kit("master.py", "hook", inp=ok_in)
-		self.assertEqual(r_allow.returncode, 0)
-		self.assertNotIn("CLOUD GUARD", r_allow.stderr + r_allow.stdout)
-		# disk-check command runs
-		r_dc = self.run_kit("master.py", "disk-check")
-		self.assertIn("Disk space [", r_dc.stdout)
 
 	def test_dashboard_tasks_show_completed_model_and_tokens(self):
 		"""Completed and open tasks surface completing model name & used tokens (ledger exact + session-stats fallback)."""

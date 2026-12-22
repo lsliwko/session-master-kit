@@ -226,11 +226,12 @@ def check_decision_export_writers():
 		env = dict(f.ENV, MASTER_LEDGER_FILE=str(ledger), MASTER_QUESTIONS_FILE=str(root / "questions.md"),
 		           MASTER_TASKS_FILE=str(root / "tasks.md"))
 		base = [sys.executable, "-I", f.MASTER]
-		for command in (["q-add", "--title", "First", "--topic", "Shared", "First prompt"],
-		                ["q-add", "--title", "Second", "--topic", "Shared", "Second prompt"],
-		                ["q-export", "9001", "--auto", "on"]):
+		auto = "import sys; sys.path.insert(0, sys.argv[1]); import master; master._submod('question_topics').set_auto(9001, True)"
+		for command in (base + ["q-add", "--title", "First", "--topic", "Shared", "First prompt"],
+		                base + ["q-add", "--title", "Second", "--topic", "Shared", "Second prompt"],
+		                [sys.executable, "-I", "-c", auto, f.KIT]):	# the dashboard's export switch
 			master_state = str(root / "writer-0")
-			rc, result = itlib.run(base + command, env=dict(env, SESSION_MASTER_DIR=master_state, CLAUDE_MASTER_DIR=master_state), cwd=f.PROJ)
+			rc, result = itlib.run(command, env=dict(env, SESSION_MASTER_DIR=master_state, CLAUDE_MASTER_DIR=master_state), cwd=f.PROJ)
 			assert rc == 0, result
 		path = Path(f.PROJ) / "decisions-Q9001.md"
 		processes = []

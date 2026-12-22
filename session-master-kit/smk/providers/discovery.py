@@ -157,14 +157,30 @@ def known_project_dirs():
 	return dirs
 
 
+_REAL = {}	# path -> resolved path; emptied after 10 s or 4096 entries (one realpath = one lstat per path part)
+_REAL_AT = [0.0]
+
+
+def _realpath(path):
+	"""os.path.realpath of PATH, remembered for 10 s."""
+	now = time.monotonic()
+	if now - _REAL_AT[0] > 10 or len(_REAL) > 4096:
+		_REAL.clear()
+		_REAL_AT[0] = now
+	real = _REAL.get(path)
+	if real is None:
+		real = _REAL[path] = os.path.realpath(path)
+	return real
+
+
 def _inside_either(path, folder):
 	"""True when PATH is FOLDER or lies below it, by the path as written or by the resolved paths."""
-	return path_inside(path, folder) or path_inside(os.path.realpath(path), os.path.realpath(folder))
+	return path_inside(path, folder) or path_inside(_realpath(path), _realpath(folder))
 
 
 def _same_dir(a, b):
 	"""True when the folders A and B are the same, by the path as written or resolved."""
-	return PC.strip_trailing_sep(os.path.abspath(a)) == PC.strip_trailing_sep(os.path.abspath(b)) or os.path.realpath(a) == os.path.realpath(b)
+	return PC.strip_trailing_sep(os.path.abspath(a)) == PC.strip_trailing_sep(os.path.abspath(b)) or _realpath(a) == _realpath(b)
 
 
 def cwd_belongs(cwd, project_dir):

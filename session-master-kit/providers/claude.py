@@ -4,6 +4,7 @@
 Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
 so test patches on providers/__init__.py still apply.
 """
+import contextlib
 import glob
 import json
 import os
@@ -94,13 +95,14 @@ class ClaudeProvider(Provider):
 	SKILL_LABEL = "Claude Code"
 	COMPACT_COMMAND = "/compact"
 	MODEL_SWITCH_COMMAND = "/model"
-	COMPACT_SETTING = "modelSettings.<model>.autoCompactWindow in .claude/settings.local.json (>= 100000; `context-tune --apply-claude`)"
+	COMPACT_SETTING = "top-level autoCompactWindow = <hard + 34000> in .claude/settings.local.json (all models; `context-tune --apply-host`); sub-agents: `claude --autocompact` per run"
+	AGENT_COMPACT_FLAG = ("--autocompact", "{window}")
+	MIN_CONTEXT_LIMIT = 100000	# smallest autoCompactWindow Claude Code accepts, so also the smallest limit
 	COMPACT_SETTINGS_FILE = os.path.join(".claude", "settings.local.json")
-	COMPACT_MARGIN = 35000	# Claude Code compacts about 33k tokens below the window (400k -> ~367k); rounded up
+	MOVES_COMPACT_WINDOW = True
+	COMPACT_MARGIN = 33500	# measured: Claude Code compacts about 33.5k tokens below the window (below limits.HOST_MARGIN)
 	_COMPACT_MIN_WINDOW = 100000	# smallest autoCompactWindow Claude Code accepts
 	MODEL_WINDOWS = {"haiku": 200000, "sonnet": 1000000, "opus": 1000000, "fable": 1000000}
-	CONTEXT_DEFAULTS = {"soft": 115000, "hard": 150000, "agent": 150000, "min_hard_limit": 150000, "compact_buffer": 34000}
-	CONTEXT_DEFAULT_TIERS = ("top", "mid", "default")	# the deep tier keeps the general defaults
 	OUTPUT_STYLE_KEY = "outputStyle"	# settings key of the output style; written to COMPACT_SETTINGS_FILE by `context-tune --apply-claude`
 	OUTPUT_STYLE = "Concise"	# built-in Claude Code output style recommended for kit sessions
 	OUTPUT_STYLE_NOTE = "applies after /clear or a restart"	# Claude Code reads a style changed in a settings file at session start
@@ -179,6 +181,17 @@ class ClaudeProvider(Provider):
 			return str(data.get("name") or "").strip() if isinstance(data, dict) else ""
 		except (OSError, ValueError):
 			return ""
+
+	def session_activity(self, pid):
+		"""Return the "status" ("busy" or "idle") of ~/.claude/sessions/PID.json, or None; $SESSION_MASTER_CLAUDE_SESSIONS_DIR overrides the folder."""
+		folder = os.environ.get("SESSION_MASTER_CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+		try:
+			with open(os.path.join(folder, "%s.json" % pid), encoding="utf-8") as f:
+				data = json.load(f)
+		except (OSError, ValueError):
+			return None
+		status = data.get("status") if isinstance(data, dict) else None
+		return status if status in ("busy", "idle") else None
 
 	def session_env_extra(self, out, pid):
 		"""Add the Claude messaging socket of the process PID to the session metadata dict OUT."""
@@ -409,7 +422,7 @@ class ClaudeProvider(Provider):
 				with open(path, encoding="utf-8") as f:
 					groups = json.load(f)["hooks"][event]
 				found = [str(g.get("matcher") or "") for g in groups for h in g.get("hooks") or []
-				         if re.search(r"master\.py[\"']?\s+%s\b" % re.escape(command), str(h.get("command") or ""))]
+				         if re.search(r"(?:master\.py|hook\.sh|hook\.cmd)[\"']?\s+%s\b" % re.escape(command), str(h.get("command") or ""))]
 				if found:
 					matchers += found
 					newest = max(newest, os.path.getmtime(path))
@@ -483,25 +496,11 @@ class ClaudeProvider(Provider):
 		aid = data.get("agent_id")
 		return aid.strip() if isinstance(aid, str) else ""
 
-	# ---- native auto-compaction (modelSettings.<model>.autoCompactWindow) ----
-
-	def compact_window(self, hard, agent_cap, native_margin=None):
-		"""Return the autoCompactWindow for a master HARD limit (hard limit + buffer): at least 100000 and at least AGENT_CAP + the ~33k margin.
-
-		compact_windows() passes AGENT_CAP 0: the window is a project-wide setting of the model, so a sub-agent's own larger cap must
-		not raise it. With NATIVE_MARGIN (idle-ready compaction) the window is also at least HARD + COMPACT_MARGIN + NATIVE_MARGIN:
-		Claude Code compacts about 33k below the window, so its own compaction only fires after the master's hard limit and the kit
-		decides when to compact.
-		"""
-		floor = max(self._COMPACT_MIN_WINDOW, int(hard), int(agent_cap) + self.COMPACT_MARGIN)
-		if native_margin is not None:
-			floor = max(floor, int(hard) + self.COMPACT_MARGIN + int(native_margin))
-		return int(floor)
+	# ---- native auto-compaction (autoCompactWindow) ----
 
 	def applySessionOptimizations(self, project_dir, master):
-		"""Preview the project's per-model Claude Code windows, the recommended output style and the built-in MCP servers to switch off."""
-		return _compact_advice(self, project_dir, self.LABEL, "modelSettings.{model}.autoCompactWindow",
-		                      lambda t, doc, cfg, settings, state: t.claude_windows(doc, cfg, settings, self.P, state),
+		"""Preview the project's compaction window, the recommended output style and the built-in MCP servers to switch off."""
+		return _compact_advice(self, project_dir, self.LABEL, "autoCompactWindow",
 		                      extra=[self._output_style_advice(project_dir), self._builtin_mcp_advice(project_dir)])
 
 	def _builtin_mcp_advice(self, project_dir):
@@ -550,7 +549,7 @@ class ClaudeProvider(Provider):
 		"""Switch off the built-in MCP servers builtin_mcp_changes() recommends (only those in SERVERS when given) in PROJECT_DIR's
 		COMPACT_SETTINGS_FILE.
 
-		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_windows. Returns the list of
+		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_window. Returns the list of
 		(server, setting) changes (empty when nothing is recommended). Raises ValueError as builtin_mcp_changes() does.
 		"""
 		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
@@ -610,7 +609,7 @@ class ClaudeProvider(Provider):
 	def apply_output_style(self, project_dir, write_atomic, dry_run=False):
 		"""Write `outputStyle` = OUTPUT_STYLE into PROJECT_DIR's COMPACT_SETTINGS_FILE when output_style_change() recommends it.
 
-		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_windows. Returns the list of
+		Keeps every other key and uses the same lock and compare-before-replace as apply_compact_window. Returns the list of
 		(old, new) changes (empty when nothing is recommended). Raises ValueError when a settings file is not a JSON object.
 		"""
 		path = os.path.join(project_dir, self.COMPACT_SETTINGS_FILE)
@@ -639,26 +638,6 @@ class ClaudeProvider(Provider):
 			raise ValueError("%s is not a JSON object" % path)
 		return raw, doc
 
-	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
-		"""Set `modelSettings.<model>.autoCompactWindow` for each {model: window} in WINDOWS in the Claude settings file SETTINGS_PATH.
-
-		Keeps every other key; creates the file when missing. Returns the list of (model, old, new) changes. Raises ValueError when
-		the file exists but is not a JSON object (it is never overwritten then).
-		"""
-		if dry_run:
-			return self._compact_changes(settings_path, windows)[1]
-		sf = self.P.PC.state_files()
-		with sf.locked(settings_path):	# the host does not take this lock: the bytes are compared again before the replace
-			for _ in range(5):
-				before, changes, doc = self._compact_changes(settings_path, windows)
-				if not changes:
-					return changes
-				os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
-				if self._settings_bytes(settings_path) == before:
-					write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-					return changes
-			raise OSError("%s keeps changing; not written" % settings_path)
-
 	@staticmethod
 	def _settings_bytes(path):
 		"""Return the bytes of the file PATH, or None when it does not exist."""
@@ -668,39 +647,53 @@ class ClaudeProvider(Provider):
 		except FileNotFoundError:
 			return None
 
-	def _compact_changes(self, settings_path, windows):
-		"""Return (file bytes read, [(model, old, new)] changes, the new settings document) for apply_compact_windows."""
-		raw = self._settings_bytes(settings_path)
-		doc = {}
-		if raw is not None:
-			text = raw.decode("utf-8")
-			doc = json.loads(text) if text.strip() else {}
-			if not isinstance(doc, dict):
-				raise ValueError("%s is not a JSON object" % settings_path)
-		ms = doc.get("modelSettings")
-		if ms is not None and not isinstance(ms, dict):
-			raise ValueError("%s: modelSettings is not an object" % settings_path)
-		ms = dict(ms or {})
-		changes = []
-		for model, window in sorted(windows.items()):
-			entry = ms.get(model)
-			entry = dict(entry) if isinstance(entry, dict) else {}
-			old = entry.get("autoCompactWindow")
-			if old != window:
-				changes.append((model, old, window))
-				entry["autoCompactWindow"] = int(window)
-				ms[model] = entry
-		if changes:
-			doc["modelSettings"] = ms
-		return raw, changes, doc
-
 	def held_compact_window(self, settings_path, model):
-		"""Return `modelSettings.<model>.autoCompactWindow` of the Claude settings file SETTINGS_PATH, or None when it is not there."""
+		"""Return the top-level `autoCompactWindow` of the Claude settings file SETTINGS_PATH (one value for every MODEL), or None."""
 		try:
 			with open(settings_path, encoding="utf-8") as f:
-				return ((json.load(f).get("modelSettings") or {}).get(model) or {}).get("autoCompactWindow")
+				value = json.load(f).get("autoCompactWindow")
+			return value if type(value) is int and value > 0 else None
 		except (OSError, ValueError, AttributeError):
 			return None
+
+	def apply_compact_window(self, settings_path, window, write_atomic, dry_run=False):
+		"""Set the top-level `autoCompactWindow` = WINDOW in SETTINGS_PATH (all models); return [(None, old, new)] or [] when unchanged.
+
+		Every other key stays; leftover `modelSettings.<model>.autoCompactWindow` entries are left alone and named by
+		compact_leftovers().
+		"""
+		with contextlib.nullcontext() if dry_run else self.P.PC.state_files().locked(settings_path):	# a preview writes no lock file
+			for _ in range(5):
+				before = self._settings_bytes(settings_path)
+				doc = json.loads(before.decode("utf-8")) if before and before.strip() else {}
+				if not isinstance(doc, dict):
+					raise ValueError("%s is not a JSON object" % settings_path)
+				old = doc.get("autoCompactWindow")
+				if old == int(window):
+					return []
+				if dry_run:
+					return [(None, old, int(window))]
+				doc["autoCompactWindow"] = int(window)
+				os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
+				if self._settings_bytes(settings_path) == before:
+					write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+					return [(None, old, int(window))]
+			raise OSError("%s keeps changing; not written" % settings_path)
+
+	def apply_master_window(self, settings_path, hard, config, write_atomic, dry_run=False):
+		"""Set the top-level `autoCompactWindow` for the master's HARD limit (host_window)."""
+		window = max(self.P.host_window(self.NAME, hard, None, config), self._COMPACT_MIN_WINDOW)
+		return self.apply_compact_window(settings_path, window, write_atomic, dry_run=dry_run)
+
+	def compact_leftovers(self, settings_path):
+		"""Return the per-model keys `modelSettings.<model>.autoCompactWindow` still set in SETTINGS_PATH (ignored by the kit;
+		Claude Code may still prefer them for that model)."""
+		try:
+			with open(settings_path, encoding="utf-8") as f:
+				ms = json.load(f).get("modelSettings") or {}
+			return sorted("modelSettings.%s.autoCompactWindow" % k for k, v in ms.items() if isinstance(v, dict) and "autoCompactWindow" in v)
+		except (OSError, ValueError, AttributeError):
+			return []
 
 	# ---- quota ----
 
@@ -1301,7 +1294,7 @@ class ClaudeProvider(Provider):
 							yield {"kind": "tool_result", "ts": ts, "t_use": t_use, "tool": name, "args": args, "chars": self._result_len(c.get("content"))}
 
 
-	# ---- foreground agent jobs: `claude -p --output-format json`, one result object on stdout ----
+	# ---- foreground agent jobs: `claude -p --output-format json --verbose`, the array of all messages on stdout ----
 	_AGENT_ENV_IDENTITY = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_SESSION_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
 	                       "CLAUDE_CODE_SSE_PORT", "AI_AGENT", "SESSION_MASTER_PID", "SESSION_MASTER_SESSION_ID",
 	                       "SESSION_MASTER_FENCE_TOKEN", "SESSION_MASTER_PROVIDER")
@@ -1310,8 +1303,9 @@ class ClaudeProvider(Provider):
 	_AGENT_EXTRA = {"--add-dir", "--max-turns", "--max-budget-usd", "--append-system-prompt"}
 
 	def agent_command(self, config, root, work, index, report, model=None, effort=None):
-		"""Keep the project's settings, hooks and permissions: no permission mode or hook switch is passed."""
-		args = ["claude", "--output-format", "json", "--add-dir", work, index]
+		"""Keep the project's settings, hooks and permissions: no permission mode or hook switch is passed. --verbose prints every
+		message: without it json holds only the last result, which counts only the part after the session was last woken."""
+		args = ["claude", "--output-format", "json", "--verbose", "--add-dir", work, index]
 		if model:
 			args += ["--model", model]
 		return args + self.effort_args(model, effort)
@@ -1403,13 +1397,29 @@ class ClaudeProvider(Provider):
 		return env
 
 	@staticmethod
-	def _agent_result(lines):
-		"""Return the result object of the log lines (one JSON document; progress text before it is ignored)."""
+	def _agent_results(lines):
+		"""Return the result objects of the log lines, oldest first: the last JSON document is one result or an array of messages
+		(--verbose) with one result per part of the run; progress text before it is ignored."""
 		text = "".join(lines).strip()
-		start = text.find("{")
-		doc = json.loads(text[start:]) if start >= 0 else None
-		if not isinstance(doc, dict) or doc.get("type") != "result":
+		decoder = json.JSONDecoder()
+		doc = None
+		for match in re.finditer(r"[\[{]", text):
+			try:
+				doc, end = decoder.raw_decode(text, match.start())
+			except ValueError:
+				continue
+			if not text[end:].strip():
+				break
+			doc = None
+		results = [m for m in (doc if isinstance(doc, list) else [doc]) if isinstance(m, dict) and m.get("type") == "result"]
+		if not results:
 			raise ValueError("missing result")
+		return results
+
+	@classmethod
+	def _agent_result(cls, lines):
+		"""Return the last result object of the log lines."""
+		doc = cls._agent_results(lines)[-1]
 		if doc.get("result") is not None and not isinstance(doc["result"], str):
 			raise ValueError("invalid result")
 		sid = doc.get("session_id")
@@ -1427,15 +1437,16 @@ class ClaudeProvider(Provider):
 		return {"agent_id": doc["session_id"]} if doc.get("session_id") else {}
 
 	def agent_tokens(self, lines):
-		"""Return input, cache and output tokens of the result object, or None without one."""
+		"""Return input, cache and output tokens of all result objects (each counts only its part of the run), or None without one."""
 		try:
-			usage = self._agent_result(lines).get("usage")
+			usages = [doc.get("usage") for doc in self._agent_results(lines)]
 		except ValueError:
 			return None
-		if not isinstance(usage, dict):
+		usages = [usage for usage in usages if isinstance(usage, dict)]
+		if not usages:
 			return None
 		keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
-		return sum(usage[k] for k in keys if isinstance(usage.get(k), int) and usage[k] > 0)
+		return sum(usage[k] for usage in usages for k in keys if isinstance(usage.get(k), int) and usage[k] > 0)
 
 	def run_agent(self, args, root, env, prompt, report, log, status, kind, session, record, deadline, check_quota, stop):
 		"""Run one prompt under the shared worker deadline; the final answer goes to REPORT, the JSON result to LOG."""

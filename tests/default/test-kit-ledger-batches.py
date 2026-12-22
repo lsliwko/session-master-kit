@@ -40,6 +40,7 @@ class Batches(unittest.TestCase):
 	def setUp(self):
 		"""Reset the ledger, mock master ownership and seed two projects."""
 		self.path.write_bytes(b"")
+		kit.drop_ledger_database(self.path)
 		plugins = [{"state": "loaded", "task_progress": self.plugin}]
 		for scope in (redirect_stdout(StringIO()), patch.multiple(self.master, session_pid=Mock(return_value=3),
 		              master_blocks=Mock(return_value=None), read_lock=Mock(return_value={}), current_fence_token=Mock(return_value=8),

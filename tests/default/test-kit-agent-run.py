@@ -130,7 +130,7 @@ class AgentRun(unittest.TestCase):
 		self.assertIn("blocked for agents", log)
 		self.assertIn("log detail", log)
 		args = json.loads(next(line for line in log.splitlines() if line.startswith("[")))
-		expected = ["exec", "-c", "allow_login_shell=false", "-C", str(root), "--skip-git-repo-check", "--sandbox", mode]
+		expected = ["exec", "-c", "model_auto_compact_token_limit=184000", "-c", "allow_login_shell=false", "-C", str(root), "--skip-git-repo-check", "--sandbox", mode]
 		if mode == "workspace-write":
 			expected += ["--add-dir", str(self.work), "--add-dir", self.env["SESSION_MASTER_RAG_DIR"]]
 		if model:
@@ -304,7 +304,7 @@ class AgentRun(unittest.TestCase):
 		log = (self.work / "codex.log").read_text(encoding="utf-8")
 		self.assertIn("blocked for agents", log)
 		args = json.loads(next(line for line in log.splitlines() if line.startswith("[")))
-		self.assertEqual(args, ["exec", "-c", "allow_login_shell=false", "-C", str(self.state), "--skip-git-repo-check",
+		self.assertEqual(args, ["exec", "-c", "model_auto_compact_token_limit=184000", "-c", "allow_login_shell=false", "-C", str(self.state), "--skip-git-repo-check",
 		                       "--sandbox", "danger-full-access", "-m", "actual-model", "--color", "never",
 		                       "-o", str(self.work / "report.md"), "-c", 'model_reasoning_effort="high"', "resume", SESSION, "-"])
 		self.assertEqual((self.work / "prompt.md").read_bytes(), b"Continue the job.\r\n")

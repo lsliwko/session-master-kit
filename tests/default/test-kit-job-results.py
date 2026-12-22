@@ -51,7 +51,7 @@ class JobResults(unittest.TestCase):
 		                SESSION_MASTER_NO_TASK_LOOP="1", SESSION_MASTER_KIT_LEDGER_OK="1",
 		                SESSION_MASTER_PROVIDER="claude", MASTER_TASKS_FILE=str(self.root / "tasks.md"),
 		                MASTER_QUESTIONS_FILE=str(self.root / "questions.md"), MASTER_LEDGER_FILE=str(self.root / "ledger.jsonl"),
-		                MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_BUILD_CHECK="1")
+		                SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_BUILD_CHECK="1")
 		self.config()
 
 	def config(self, **settings):

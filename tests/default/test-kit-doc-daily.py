@@ -9,6 +9,8 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
 daily = runpy.run_path(str(ROOT / "session-master-kit" / "smk" / "upkeep" / "doc_consolidate.py"))

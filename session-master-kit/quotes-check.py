@@ -9,6 +9,11 @@ Usage: python3 -I session-master-kit/quotes-check.py --before DIR [--search GLOB
 Exit 0 = nothing missing, 1 = something missing (printed)."""
 import glob, os, re, sys
 
+_GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit_loader.py")	# Python 3.12+ gate
+if "smk_kit_loader" not in sys.modules and os.path.isfile(_GATE):
+	with open(_GATE, encoding="utf-8") as _f:
+		exec(compile(_f.read(), _GATE, "exec"), {"__name__": "smk_python_gate", "__file__": _GATE})
+
 try:
 	sys.stdout.reconfigure(encoding="utf-8", errors="replace")	# cp1252 consoles
 except Exception:

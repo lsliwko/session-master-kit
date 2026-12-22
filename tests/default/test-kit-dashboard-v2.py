@@ -112,10 +112,12 @@ for verb, tpl in calls:
 approve_buttons = re.findall(r'<button\b[^>]*>Approve &amp; Close</button>', PAGE)
 ok(len(approve_buttons) == 2 and all("approve-close" in b and 'title="Approve and mark task done"' in b and ':disabled="busy"' in b for b in approve_buttons)
    and "can(t,'approve-close')" in PAGE and "can(modal.task,'approve-close')" in PAGE, "review approval buttons in task row and detail have tooltips and use the allowed action")
-ok(PAGE.count('title="Tasks in review"') == 2 and PAGE.count("'In review: '") == 2 and "Ready-to-merge" not in PAGE + APP
-   and "inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null" in APP, "overview and tasks header show the live review count as In review with tooltips")
-ok('@click="workerAction(w)"' in PAGE and 'x-show="w.action"' in PAGE and ':title="w.action === \'pause\' ? \'Pause worker\' : \'Resume worker\'"' in PAGE
-   and "'/workers/' + w.id + '/' + w.action" in APP, "worker pause and resume use the controller action and tooltips")
+ok(PAGE.count('title="Tasks in review"') == 1 and PAGE.count("'In review: '") == 1 and "Ready-to-merge" not in PAGE + APP
+   and "@click=\"goToTasks('review')\" title=\"Tasks in review: the work is done and waits for a check\"" in PAGE and "' in review'" in PAGE
+   and "group === 'review' ? t.state === 'review'" in APP
+   and "if (group === 'review') this.tasksReview = true;" in APP and "if (this.tasksReview) return 'review';" in APP
+   and "if (id === 'tasks' && key === 'group') this.tasksReview = false;" in APP and '@click="tasksReview = false"' in PAGE
+   and "inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null" in APP, "overview button and tasks header show the live review count as In review with tooltips; the button opens the tasks in review as a passing filter that the view settings never store")
 
 # --- static: client behaviour that the API alone cannot show
 questions = PAGE.split('data-panel="questions"', 1)[1].split('data-panel="notes"', 1)[0]
@@ -184,7 +186,7 @@ for what, text, needles in (
 	("T273 item 5: Answer button, answer box before the folded details", PAGE,
 	 ["openQuestion(q.id)\" x-text=\"questionHasReply(q) ? 'Answered' : q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
 	("Question rows and dialogs can toggle bookmarks, and the saved filter includes closed questions", APP + PAGE,
-	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Only Bookmarks",
+	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Bookmarks only",
 	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
 	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
 	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_source === 'similar' ? null : t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
@@ -336,9 +338,10 @@ ok('x-text="questionProject(q)"' in questions.split('x-for="(q, i) in group.rows
 ok('questionProject(q)' in PAGE.split('id="block-question"', 1)[1].split('</fieldset>', 1)[0]
    and 'questionRef(p.question)' in PAGE and 'questionRef(n)' in PAGE and 'archived_question_projects' in APP,
    "Task question choices, waits and answered links show the question project")
-ok(PAGE.count('x-text="taskQuestionRef(q)"') == 3 and PAGE.count('@click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"') == 3
+ok(PAGE.count('x-text="taskQuestionRef(q)"') == 1 and PAGE.count('@click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"') == 1
+   and PAGE.count(':title="taskQuestionRef(q)" @click.prevent="openQuestion(q.id)" x-text="taskQuestionShort(q)"') == 2
    and "filter(q => !shown.has('Q' + q.id))" in APP,
-   "Open and completed task rows and the task dialog link to question state without repeating blockers")
+   "Open and completed task rows (short number, full text as tooltip) and the task dialog link to question state without repeating blockers")
 ok("grid-auto-flow: row dense" in CSS and all(".panel-%s { grid-row: span %d; }" % row in CSS for row in (("small", 3), ("medium", 6), ("large", 9), ("extra-large", 12))),
    "T224: panels sit on a dense grid and each height is a whole number of grid rows")
 ok("const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];" in APP and "'height',$event.target.value" in PAGE and "maxHeight" not in APP + PAGE and "'Full'" not in PAGE,

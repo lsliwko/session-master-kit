@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """helper_llm.py edge paths: configuration coercion, state folder, skip marker, request lock expiry and takeover, timing-log rotation,
-HTTP failure shapes, chat/embed fallbacks and shape errors, embedding cache deadline, rerank failure notes, status output and the
+HTTP failure shapes, chat/embed fallbacks and shape errors, embedding cache deadline, status output and the
 `helper status|ask|index` command line (usage errors, off, busy, unreachable, index sources).
 
 Requests go to a fake Ollama-compatible server on 127.0.0.1 started by the test. Usage: python3 -I test-kit-helper-llm-edge.py [KIT_ROOT]
@@ -20,6 +20,8 @@ import threading
 import time
 import unittest
 from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
@@ -110,24 +112,21 @@ class Edge(unittest.TestCase):
 
 	def cfg(self, **kw):
 		"""Enabled settings for the fake server."""
-		raw = {"enabled": True, "host": self.url, "search_timeout": 30, "connect_timeout": 10, "model": "m1", "embed_model": "e1"}
+		raw = {"enabled": True, "host": self.url, "connect_timeout": 10, "model": "m1", "embed_model": "e1"}
 		raw.update(kw)
 		return H.helper_config({"helper_llm": raw})
 
-	def test_offline_rerank(self):
-		"""Use a fixed clock and recorded JSON answers to exercise ranking and persistent vector caching."""
+	def test_offline_cache(self):
+		"""Use a fixed clock and recorded JSON answers to exercise persistent vector caching and chat answers."""
 		cfg = self.cfg()
-		with mock.patch.object(H, "check_reachable"), mock.patch.object(H.time, "monotonic", return_value=100), \
-		     mock.patch("urllib.request.urlopen") as request:
-			request.return_value.__enter__.return_value.read.return_value = b'{"embeddings":[[1,0],[0,1],[1,0]]}'
+		with mock.patch.object(H.time, "monotonic", return_value=100), mock.patch("urllib.request.urlopen") as request:
+			request.return_value.__enter__.return_value.read.return_value = b'{"embeddings":[[1,0],[0,1]]}'
 			for _ in range(2):
-				order, note = H.rerank(cfg, self.state, "query", ["first", "second"])
-				self.assertEqual(order, [1, 0], note)
+				self.assertEqual(len(H.cached_embeddings(cfg, self.state, ["first", "second"], 130)), 2)
 			request.assert_called_once()
-			self.assertEqual(json.loads(request.call_args[0][0].data)["input"], ["query", "first", "second"])
+			self.assertEqual(json.loads(request.call_args[0][0].data)["input"], ["first", "second"])
 			request.return_value.__enter__.return_value.read.return_value = b'{"message":{"content":"1, 2"}}'
-			order, note = H.rerank(self.cfg(embed_model=""), self.state, "query", ["first", "second"])
-			self.assertEqual(order, [0, 1], note)
+			self.assertEqual(H.chat(cfg, "test"), "1, 2")
 			request.return_value.__enter__.return_value.read.return_value = b"invalid"
 			with self.assertRaisesRegex(H.HelperError, "not JSON"):
 				H.chat(cfg, "test")
@@ -167,14 +166,13 @@ class Edge(unittest.TestCase):
 
 	def test_config_coercion(self):
 		"""Wrong types keep defaults, valid values apply, env switch wins, bool shorthand."""
-		c = H.helper_config({"helper_llm": {"enabled": "yes", "timeout": -1, "search_timeout": 3, "rerank_top_n": 1000, "model": " x ",
+		c = H.helper_config({"helper_llm": {"enabled": "yes", "timeout": -1, "connect_timeout": 3, "model": " x ",
 			"host": "  ", "options": {"a": 1}, "keep_alive": "5m", "bogus": 1, "ipv4_only": True, "think": False}})
-		self.assertEqual((c["enabled"], c["timeout"], c["search_timeout"], c["rerank_top_n"], c["model"]), (False, 120.0, 3.0, 100, "x"))
+		self.assertEqual((c["enabled"], c["timeout"], c["connect_timeout"], c["model"]), (False, 120.0, 3.0, "x"))
 		self.assertEqual((c["host"], c["options"], c["keep_alive"], c["ipv4_only"], c["think"]), (None, {"a": 1}, "5m", True, False))
 		self.assertNotIn("bogus", c)
 		self.assertTrue(H.helper_config({"helper_llm": True})["enabled"])
 		self.assertEqual(H.helper_config(None)["enabled"], False)
-		self.assertEqual(H.helper_config({"helper_llm": {"rerank_top_n": 1}})["rerank_top_n"], 12)
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "off"
 		self.assertFalse(H.helper_config({"helper_llm": True})["enabled"])
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "1"

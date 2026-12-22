@@ -151,9 +151,9 @@ def _collect_snapshot(live=None):
 	hourly_by_prov = {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()}
 	master_prov = lock.get("provider") or context["provider"] or ""
 	general_settings = settings._read_general_settings(master_provider=master_prov, usage_stats=usage_reports["by_provider"], native_providers=by_provider.keys() & store["7d"].keys())
-	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same (tuned) limits as the Context panel
+	for card in general_settings.get("providers_catalog") or []:	# the master's card shows the same limit as the Context panel
 		if card.get("id") == (master_prov or shared.P.DEFAULT_PROVIDER):
-			card["master_context"], card["master_soft"] = limits["master_context"], limits["master_soft"]
+			card["master_context"] = limits["master_context"]
 	sqlite_stats = metrics_sqlite._collect_sqlite_stats()
 	unread = {}
 	if shared.M.PROJECTS:
@@ -228,7 +228,7 @@ def shared_snapshot(live=None):
 
 
 def collect_snapshot(live=None):
-	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, file-locks.json, and session-stats.jsonl.
+	"""Assemble live project snapshot from master.json, procs.json, ledger.jsonl, the file claims, and session-stats.jsonl.
 	LIVE = a result of live_snapshot() to build on (its parts are not collected again).
 	10.8.1: one process-table read for the whole snapshot (was one `ps -p PID` per registry entry on macOS)."""
 	if live is not None:	# every PID lookup belongs to the live part

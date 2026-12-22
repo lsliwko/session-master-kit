@@ -6,7 +6,7 @@ import os
 from threading import Event, Lock, Thread
 import time
 
-from smk.dashboard import doc_benchmark, question_search, shared
+from smk.dashboard import question_search, shared
 
 
 _POLL = 5
@@ -15,7 +15,6 @@ _BATCH = 16
 _lock = Lock()
 _progress = None
 _question_progress = None
-_benchmark = None
 _wake = None
 _rebuild = None
 _result = ""
@@ -93,12 +92,6 @@ def settings_changed():
 	wake = _wake
 	if wake is not None:
 		wake.set()
-
-
-def docs_benchmark():
-	"""Return cached aggregate scores without reading the index or querying a model."""
-	worker = _benchmark
-	return worker.result if worker else None
 
 
 def docs_progress():
@@ -214,8 +207,6 @@ class _Queue:
 
 def _run(stop, wake):
 	"""Cancel pending passages when disabled and retry unavailable local providers after a pause."""
-	global _benchmark
-	_benchmark = benchmark = doc_benchmark.Worker()
 	queue = None
 	while not stop.is_set():
 		wake.clear()
@@ -223,15 +214,10 @@ def _run(stop, wake):
 			requested = _rebuild
 		if requested is not None:
 			_report(stop)
-			benchmark.close()
 			_rebuild_all(requested, stop, wake)
-			if not stop.is_set():
-				_benchmark = benchmark = doc_benchmark.Worker()
 			continue
-		docs_key = None
 		try:
 			key, questions, docs = question_search.embedding_plan()
-			docs_key = key if docs else None
 			if queue is None or (key, questions, docs) != (queue.key, queue.questions, queue.docs):
 				_report(stop)
 				queue = _Queue(key, stop, questions, docs) if key else None
@@ -241,17 +227,14 @@ def _run(stop, wake):
 			_report(stop)
 			queue = None
 			delay = 60
-		if not stop.is_set() and not wake.is_set() and benchmark.step(docs_key, ready=delay == _POLL, interval=_SWEEP, backoff=delay > _POLL):
-			delay = 0.25
 		if not stop.is_set():
 			wake.wait(delay)
-	benchmark.close()
 
 
 @contextmanager
 def running():
 	"""Keep the worker within a single server lifetime, including automatic restarts."""
-	global _benchmark, _wake, _rebuild, _result
+	global _wake, _rebuild, _result
 	stop = Event()
 	_wake = wake = Event()
 	worker = Thread(target=_run, args=(stop, wake), name="dashboard-embeddings", daemon=True)
@@ -264,6 +247,5 @@ def running():
 			_result = ""
 			stop.set()
 		wake.set()
-		_benchmark = None
 		_report(None)
 		worker.join(timeout=3)

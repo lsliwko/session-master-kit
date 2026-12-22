@@ -224,37 +224,6 @@ class DocSearch(unittest.TestCase):
 class Plugins(unittest.TestCase):
 	"""D2, D17, D18, D20 (example plugins)."""
 
-	def test_d17_host_telemetry_uses_the_state_folder_of_the_kit(self):
-		"""A configuration file with a comment does not move the telemetry store under the kit folder."""
-		proj, state = fresh("ht-proj"), fresh("ht-state")
-		write(os.path.join(proj, "session-master-kit", "session-master-config.json"), '// a comment\n{"state_dir": %s}\n' % json.dumps(state))
-		api = FakeApi(state, proj)
-		saved = os.environ.pop("SMK_HOST_TELEMETRY_CACHE_DIR", None)
-		try:
-			load("host_telemetry_t256", os.path.join(kit_copy(), "plugins", "host_telemetry.py")).register(api)
-			with contextlib.redirect_stdout(io.StringIO()):
-				api.commands["host-telemetry"](["record"])
-		finally:
-			if saved is not None:
-				os.environ["SMK_HOST_TELEMETRY_CACHE_DIR"] = saved
-		self.assertTrue(os.path.isdir(os.path.join(state, "host-telemetry")), os.listdir(state))
-		self.assertFalse(os.path.exists(os.path.join(proj, "session-master-kit", ".state")))
-
-	def test_d18_cloud_guard_forms(self):
-		"""Background, keyword, brace, negation, timeout and kubectl-change forms are blocked; `kubectl get` and an approved command pass."""
-		api = FakeApi(fresh("cg-state"), fresh("cg-proj"))
-		load("cloud_guard_t256", os.path.join(kit_copy(), "plugins", "cloud_guard.py")).register(api)
-		check = api.checks[0]
-
-		def verdict(cmd):
-			"""The hook verdict for a Bash command."""
-			return check("Bash", {"command": cmd}, {})
-		for cmd in ("true & aws s3 rm x", "if true; then aws s3 rm x; fi", "for i in 1; do aws x; done", "timeout 5 aws x", "{ aws x; }",
-		            "! aws x", "kubectl delete ns x"):
-			self.assertIsNotNone(verdict(cmd), cmd)
-		for cmd in ("kubectl get pods", "echo aws", "SMK_CLOUD_APPROVED=1 aws s3 ls"):
-			self.assertIsNone(verdict(cmd), cmd)
-
 	def test_d20_rag_index_checks_the_watcher_without_starting_python(self):
 		"""With a live index-watch.py pid in the state file the plugin starts nothing."""
 		pc = tkit.load("platform_compat", folder=kit_copy())

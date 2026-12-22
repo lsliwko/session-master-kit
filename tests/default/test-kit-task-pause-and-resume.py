@@ -114,6 +114,7 @@ events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
 old = [e for e in events if e.get("op") not in ("pause", "resume")]
 before = view()
 open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
+tkit.drop_ledger_database(state=os.path.join(T, "p", "state"))	# accept the rewritten file
 run("t-status", "4", "doing: x")
 rc, out, _ = run("t-list")
 ok(rc == 0 and "PAUSED" not in out and "T4 [doing: x" in out, "ledger without pause events replays and lists normally")

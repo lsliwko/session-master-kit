@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -85,33 +86,6 @@ class Routes(unittest.TestCase):
 		events = lf.facts(F.ENV["MASTER_LEDGER_FILE"])
 		done = [e for e in events if e.get("kind") == "t" and e.get("id") == tid and e.get("event") == "done"]
 		self.assertEqual([(e["outcome"], e["text"]) for e in done], [("done", "Approved from dashboard")])
-
-	def test_worker_actions(self):
-		"""Record controller requests without a real worker and respect device holds and terminal states."""
-		from smk.workers import records
-		store = records.Records(self.client.api.D.M)
-		wid = "0123456789abcdef"
-		row = dict(id=wid, job="test", run_id="fake", label="suite", task=1, device="desk", state="running", heartbeat=0, want="run")
-		store.save(row)
-		self.addCleanup(Path(store.path(wid)).unlink)
-		self.addCleanup(store.device, "desk", None)
-		path = "/workers/" + wid
-		self.call("POST", "/workers/invalid/pause", {}, 400)
-		self.call("POST", "/workers/ffffffffffffffff/pause", {}, 404)
-		self.call("POST", path + "/pause", {"want": "stop"}, 400)
-		self.assertEqual(self.call("POST", path + "/pause", {}, 202)["worker_id"], wid)
-		requested = store.read(wid)
-		self.assertEqual((requested["want"], requested["state"], requested["revision"]), ("pause", "running", 1))
-		store.device("desk", {"until": None})
-		self.call("POST", path + "/continue", {}, 409)
-		self.assertEqual(store.read(wid)["want"], "pause")
-		store.device("desk", None)
-		self.call("POST", path + "/continue", {}, 202)
-		row = store.read(wid)
-		self.assertEqual(row["want"], "run")
-		store.save(dict(row, state="done"))
-		self.call("POST", path + "/pause", {}, 409)
-		self.call("POST", path + "/continue", {}, 409)
 
 	def test_preferences_and_guards(self):
 		"""Settings, conditional reads and validation use the same handler as the dashboard."""
@@ -261,34 +235,16 @@ class Routes(unittest.TestCase):
 		     patch.object(shared.M, "PROJECTS", Mock(rows={"home": {}, "other": {}}, index=lambda k: os.path.join(F.STATE, "rag", k))):
 			with patch("smk.dashboard.metrics_sqlite._collect_sqlite_stats", return_value={"dbs": [{"name": "example", "tables": []}]}) as collect:
 				row = self.call("GET", "/panels/sqlite?project=other")
-				collect.assert_called_once_with(project_id="other", fact_cache=None)
+				collect.assert_called_once_with(project_id="other")
 				self.assertNotIn("tables", row["dbs"][0])
-				self.assertIsNone(row["docs_benchmark"])
+				self.assertNotIn("docs_benchmark", row)
 				refresh = self.call("GET", "/panels?ids=sqlite&project=other")
 				self.assertTrue(refresh["generated_at"])
 				self.assertEqual(refresh["panels"]["sqlite"]["data"], row)
 				self.assertEqual(self.call("GET", "/sqlite/databases/example?project=home")["tables"], [])
-				collect.assert_called_with(project_id="home", fact_cache=None)
+				collect.assert_called_with(project_id="home")
 				self.call("GET", "/panels?ids=sqlite&project=missing", expected=400)
 				self.call("GET", "/sqlite/databases/example?project=missing", expected=400)
-
-	def test_sqlite_docs_benchmark(self):
-		"""The SQLite endpoint drops stale model comparisons while retaining the BM25 baseline."""
-		from smk.dashboard import embedding_queue, metrics_sqlite, settings
-		active = dict(enabled_providers=["ollama"], ollama_embed_model="local")
-		bench = dict(model="local", total=2, keyword=dict(hits=1, pct=50), semantic=dict(hits=0, pct=0),
-		             hybrid=dict(hits=2, pct=100), vs_bm25=dict(wins=1, losses=0, ties=1))
-		with patch.object(embedding_queue, "docs_benchmark", return_value=bench), \
-		     patch.object(metrics_sqlite, "_collect_sqlite_stats", return_value={}), \
-		     patch.object(settings, "_read_general_settings", return_value=active) as read:
-			self.assertEqual(self.call("GET", "/panels/sqlite")["docs_benchmark"], bench)
-			for change in (dict(ollama_embed_model="other"), dict(ollama_embed_model=""),
-			               dict(semantic_docs=False), dict(enabled_providers=[])):
-				read.return_value = dict(active, **change)
-				result = self.call("GET", "/panels/sqlite")["docs_benchmark"]
-				self.assertEqual(result["keyword"], bench["keyword"])
-				for field in ("semantic", "hybrid", "vs_bm25"):
-					self.assertIsNone(result[field])
 
 	def test_run_consolidation_check(self):
 		"""A manual check shares seen IDs with the daily worker and leaves its schedule intact."""
@@ -639,20 +595,18 @@ class Routes(unittest.TestCase):
 	def test_limits(self):
 		"""Validate the whole plan before writing. No provider or native settings are changed."""
 		ct = self.client.api.D.CT
-		model = "claude-opus-5-5"
 		route = "/providers/claude/context-limits"
-		rec = {"provider": "claude", "recommended": 240000, "recommended_soft": 180000}
-		with patch.object(ct, "load_tuned", return_value={"models": {model: rec}}), \
-		     patch.object(ct, "apply_limits") as apply, patch.object(ct, "native_window_update", return_value=None), \
-		     patch.object(ct, "mark_seen", return_value=[model]) as seen:
+		doc = {"providers": {"claude": {"master": {"recommended": 240000}, "agent": {"skipped": "0 sub-agent session(s)"}}}}
+		with patch.object(ct, "load_tuned", return_value=doc), patch.object(ct, "apply_role_limits", return_value=None) as apply, \
+		     patch.object(ct, "mark_seen", return_value=["master"]) as seen:
 			self.call("POST", "/providers/missing/context-limits", {}, 404)
-			for models in ({}, {"bad model": {}}, {"unknown": {"recommended": True}}, {model: {"hard": 1, "soft": 5}}):
-				self.call("POST", route, {"models": models}, 422)
+			for limits in (None, {}, {"agent": "recommended"}, {"master": 200000, "research": "recommended"}):
+				self.call("POST", route, {"limits": limits}, 422)
 			apply.assert_not_called()
 			self.call("POST", route + "-seen", {})
 			seen.assert_called_once()
-			self.call("POST", route, {"models": {model: {"recommended": True}}})
-			self.assertEqual(apply.call_args[0][2:5], (model, 240000, 180000))
+			self.call("POST", route, {"limits": {"master": "recommended", "research": "max"}})
+			self.assertEqual(apply.call_args[0][3:5], ("claude", {"master": 240000, "research": "max"}))
 
 	def test_comments_and_restart(self):
 		"""The server id and master fence must match before a comment or restart can run."""
@@ -746,6 +700,29 @@ class Routes(unittest.TestCase):
 			self.assertIn("failed: timed out after 60.00 s", ctx["restart_error"])
 			self.assertEqual(log.getvalue().splitlines(), ["Dashboard restart postponed (busy)", ctx["restart_error"]])
 
+	def test_restart_watch_stops_without_kit(self):
+		"""A server whose kit folder was deleted (a removed test copy) stops instead of lingering; an install in progress does not count."""
+		import dashboard  # noqa: F401  (makes the smk package importable)
+		from smk.dashboard import restart
+		with tempfile.TemporaryDirectory() as gone:
+			for installing, stops in ((True, False), (False, True)):
+				ctx = dict(kit_version="old", version_stamp=(), command=[], restarting=threading.Event(), shutting_down=threading.Event())
+				clock, server = [0], Mock()
+
+				def advance(delay, ctx=ctx):
+					"""Two watcher ticks, then the end of the loop."""
+					clock[0] += delay
+					return ctx["shutting_down"].is_set() or clock[0] > 10
+
+				with patch.object(ctx["shutting_down"], "wait", side_effect=advance), patch.object(restart.time, "monotonic", side_effect=lambda: clock[0]), \
+				     patch.object(restart.shared, "KIT_DIR", gone), patch.object(restart.shared.M, "install_pending", return_value=installing), \
+				     patch.object(restart, "_kit_signature", return_value=()), patch.object(restart.shared.M, "kit_version", return_value="old"), \
+				     patch("sys.stderr", new_callable=io.StringIO) as log:
+					restart._watch_kit_files(server, ctx, set())
+				self.assertEqual(server.shutdown.called, stops, installing)
+				self.assertEqual(ctx["shutting_down"].is_set(), stops)
+				self.assertEqual("kit folder" in log.getvalue(), stops)
+
 	def test_port_search(self):
 		"""Try the remembered port first and skip occupied candidates without binding a socket."""
 		import dashboard as d
@@ -787,8 +764,10 @@ class Routes(unittest.TestCase):
 		first, second = Mock(server_port=8123), Mock(server_port=8123)
 		second.serve_forever.side_effect = KeyboardInterrupt
 
-		def watch(target, args, daemon):
-			"""Request one version restart without launching a watcher."""
+		def watch(target, args=(), daemon=None, **_):
+			"""Request one version restart without launching a watcher (the waiting-folder thread of API v3 is not started)."""
+			if not args:
+				return Mock()
 			server, ctx, attempted = args
 			if server is first:
 				ctx["restart_version"] = "next"

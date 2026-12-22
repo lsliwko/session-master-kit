@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
-os.environ["DASHFIX_PLUGINS"] = "task_progress master_notes activity_log fast_handover"
+os.environ["DASHFIX_PLUGINS"] = "task_progress master_notes"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F  # noqa: E402
 
@@ -223,10 +223,17 @@ for field, values, key in (("--importance", ("low", "critical"), "importance"), 
 		return F.cli("t-set", tid, field, value, *args)
 
 	before = ledger.read_text(encoding="utf-8")
-	damaged = before + '{"v":2'
+	damaged = before + '{"v":2\n'	# a whole damaged line (a last line without its end is a write cut off by a crash: moved aside)
 	with F.changed_files({str(ledger): damaged}):
 		ok(save(1, values[0])[0] != 0 and ledger.read_text(encoding="utf-8") == damaged,
 		   "D8 damaged ledger preserved for " + key)
+	cut = '{"v":2,"cut":"%s' % key	# no line end: a write cut off by a crash, never saved; kept aside, the save goes on
+	with F.changed_files({str(ledger): before + cut}):
+		rc = save(1, values[0])[0]
+		after = ledger.read_text(encoding="utf-8")
+		kept = [p.read_text(encoding="utf-8") for p in Path(F.STATE, "ledger-store").glob("*.cut-*")]
+		ok(rc == 0 and after.startswith(before) and cut not in after and kept.count(cut) == 1,
+		   "D8 cut-off last line kept aside, every saved line preserved for " + key)
 	n = revisions.load(ledger).n
 	results = parallel(lambda: save(1, values[0]), lambda: save(2, values[1]))
 	snapshot = revisions.load(ledger)

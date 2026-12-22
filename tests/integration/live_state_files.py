@@ -62,7 +62,7 @@ class Lock(base.Lock):
 class ApplyLimits(compact.ApplyLimits):
 	"""Verify that concurrent tuning and explicit writes preserve both limits."""
 	def test_recompute_and_apply_in_parallel(self):
-		"""run_tune and apply_limits from several threads never lose the applied limit (state file lock)."""
+		"""run_tune and apply_role_limits from several threads never lose the applied limit (state file lock)."""
 		import threading
 		errors = []
 
@@ -75,11 +75,11 @@ class ApplyLimits(compact.ApplyLimits):
 				errors.append(ex)
 
 		def apply():
-			"""Apply a limit of each model 8 times."""
+			"""Apply a limit of each role 8 times."""
 			try:
 				for i in range(8):
-					T.apply_limits(self.st, ON, self.OPUS, 200000 + i * 1000, 150000, P.write_atomic)
-					T.apply_limits(self.st, ON, self.SONNET, 160000 + i * 1000, 120000, P.write_atomic)
+					T.apply_role_limits(self.st, self.st, ON, "claude", {"master": 200000 + i * 1000}, P)
+					T.apply_role_limits(self.st, self.st, ON, "claude", {"agent": 160000 + i * 1000}, P)
 			except Exception as ex:
 				errors.append(ex)
 		threads = [threading.Thread(target=recompute), threading.Thread(target=recompute), threading.Thread(target=apply)]
@@ -88,7 +88,7 @@ class ApplyLimits(compact.ApplyLimits):
 		for t in threads:
 			t.join()
 		self.assertEqual(errors, [])
-		self.assertEqual((T.applied_limits(self.st, self.OPUS), T.applied_limits(self.st, self.SONNET)), ((150000, 207000), (120000, 167000)))
+		self.assertEqual(self.limits(), (207000, 167000))
 
 
 if __name__ == "__main__":

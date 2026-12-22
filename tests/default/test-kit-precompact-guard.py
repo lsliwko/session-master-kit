@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pre-compaction guard: handover fresh -> allow; stale over the soft limit -> CRITICAL line, one Stop block, PreCompact block;
-under the soft limit -> allow; stop_hook_active -> no second block; missing files -> fail open. Run: python3 -I tests/default/test-kit-precompact-guard.py [KIT_ROOT]"""
+"""Pre-compaction guard: handover fresh -> allow; stale over the hard limit -> CRITICAL line, one Stop block, PreCompact block;
+under the limit -> allow; stop_hook_active -> no second block; missing files -> fail open. Run: python3 -I tests/default/test-kit-precompact-guard.py [KIT_ROOT]"""
 import atexit
 import json, os, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,7 +16,7 @@ KIT = os.path.join(PROJ, "session-master-kit")
 STATE = os.path.join(TMP, "state")
 os.makedirs(STATE)
 with open(os.path.join(KIT, "session-master-config.json"), "w") as f:
-	json.dump({"state_dir": STATE, "precompact_guard": {"soft": 100000, "memory_dir": "mem"}, "handover_file": "docs/handover.md"}, f)
+	json.dump({"state_dir": STATE, "main_context": {"hard": 100000}, "precompact_guard": {"memory_dir": "mem"}, "handover_file": "docs/handover.md"}, f)
 HANDOVER = os.path.join(PROJ, "docs", "handover.md")
 MEM = os.path.join(PROJ, "mem")
 ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, CLAUDE_SESSION_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1",
@@ -71,16 +71,16 @@ def blocked(out):
 		return False
 
 
-# under the soft limit: nothing, state untouched
+# under the limit: nothing, state untouched
 reset(500)
-check("under soft: prompt silent", "CRITICAL" not in hook("prompt-hook", payload(50000, "UserPromptSubmit"))[1])
-check("under soft: precompact allows", not blocked(hook("event-hook", payload(50000, "PreCompact", trigger="auto"))[1]))
+check("under the limit: prompt silent", "CRITICAL" not in hook("prompt-hook", payload(50000, "UserPromptSubmit"))[1])
+check("under the limit: precompact allows", not blocked(hook("event-hook", payload(50000, "PreCompact", trigger="auto"))[1]))
 # first crossing at 120k with an old handover: CRITICAL on the prompt, Stop blocks once, PreCompact blocks
 reset(500)
 rc, out = hook("prompt-hook", payload(120000, "UserPromptSubmit", prompt="hi"))
-check("over soft + stale: prompt CRITICAL line", rc == 0 and "CRITICAL: write handover, reference docs, memory BEFORE compaction" in out)
+check("over the limit + stale: prompt CRITICAL line", rc == 0 and "CRITICAL: write handover, reference docs, memory BEFORE compaction" in out)
 check("crossing stored", json.load(open(os.path.join(STATE, "precompact-guard.json")))["session_id"] == "S1")
-check("over soft + stale: stop blocks", blocked(hook("stop-hook", payload(120000, "Stop", stop_hook_active=False))[1]))
+check("over the limit + stale: stop blocks", blocked(hook("stop-hook", payload(120000, "Stop", stop_hook_active=False))[1]))
 check("stop_hook_active: no second block", not blocked(hook("stop-hook", payload(120000, "Stop", stop_hook_active=True))[1]))
 for trig in ("auto", "manual"):
 	rc, out = hook("event-hook", payload(120000, "PreCompact", trigger=trig))
@@ -109,11 +109,11 @@ reset(500)
 ENV["PRECOMPACT_GUARD_OFF"] = "1"
 check("PRECOMPACT_GUARD_OFF=1: allow", not blocked(hook("event-hook", payload(120000, "PreCompact", trigger="auto"))[1]))
 del ENV["PRECOMPACT_GUARD_OFF"]
-# context falls under soft after a compaction: record cleared
+# context falls under the limit after a compaction: record cleared
 reset(500)
 hook("prompt-hook", payload(120000, "UserPromptSubmit"))
 hook("prompt-hook", payload(20000, "UserPromptSubmit"))
-check("under soft again: crossing cleared", not os.path.exists(os.path.join(STATE, "precompact-guard.json")))
+check("under the limit again: crossing cleared", not os.path.exists(os.path.join(STATE, "precompact-guard.json")))
 # files written after the request that passed the limit, but before the first hook call over it, are fresh
 def turns(*rows, now=None):
 	"""Write a transcript of (seconds ago, context) requests, oldest first; return the PreCompact payload for it."""
@@ -129,11 +129,11 @@ def turns(*rows, now=None):
 reset(100)
 crossing_clock = int(time.time())
 check("written after the crossing request: allow", not blocked(hook("event-hook", turns((300, 90000), (200, 101000), (50, 120000), now=crossing_clock))[1]))
-check("crossing time = first request over soft", json.load(open(os.path.join(STATE, "precompact-guard.json")))["crossed_ts"] == crossing_clock - 200)
+check("crossing time = first request over the limit", json.load(open(os.path.join(STATE, "precompact-guard.json")))["crossed_ts"] == crossing_clock - 200)
 reset(250)
 check("written before the crossing request: blocked", blocked(hook("event-hook", turns((300, 90000), (200, 101000), (50, 120000)))[1]))
 reset(250)
-check("an earlier run over soft does not count", blocked(hook("event-hook", turns((400, 150000), (300, 30000), (200, 101000)))[1]))
+check("an earlier run over the limit does not count", blocked(hook("event-hook", turns((400, 150000), (300, 30000), (200, 101000)))[1]))
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL OK" if not bad else "%d FAILED" % bad)
 sys.exit(1 if bad else 0)

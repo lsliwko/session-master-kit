@@ -10,8 +10,13 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 
 
@@ -45,6 +50,7 @@ class Progress(unittest.TestCase):
 	def setUp(self):
 		"""Reset the ledger and worker registry and mock the master and plugin environment."""
 		self.path.write_bytes(b"")
+		tkit.drop_ledger_database(self.path)	# accept the emptied file
 		self.registry = self.root / "procs.json"
 		self.registry.write_text("[]", encoding="utf-8")
 		plugins = [{"state": "loaded", "task_progress": self.plugin}]
@@ -122,16 +128,15 @@ class Progress(unittest.TestCase):
 		self.assertEqual(self.ledger.progress_states(), {1: "blocked"})
 
 	def test_project_batch(self):
-		"""Verify task and question project batches reject missing IDs and move valid items atomically."""
+		"""Verify task project batches reject missing IDs and move valid items atomically."""
 		for title in ("First", "Second"):
 			self.ledger.t_add(title, title)
 			self.ledger.q_add(title, title=title)
-		for name in ("t-project", "q-project"):
-			with self.assertRaises(self.master.KitError):
-				self.ledger.project_cmd(name, ["1,3", "Group"])
-			self.ledger.project_cmd(name, ["1,2", "Group"])
-		self.assertEqual(self.progress.load().n, 6)
-		for ref in ("T1", "T2", "Q1", "Q2"):
+		with self.assertRaises(self.master.KitError):
+			self.ledger.project_cmd("t-project", ["1,3", "Group"])
+		self.ledger.project_cmd("t-project", ["1,2", "Group"])
+		self.assertEqual(self.progress.load().n, 5)
+		for ref in ("T1", "T2"):
 			self.assertEqual(self.progress.load().values[ref]["project"], "Group")
 
 

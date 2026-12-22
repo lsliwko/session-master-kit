@@ -8,6 +8,9 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "session-master-kit"))
@@ -27,7 +30,7 @@ class Catalog(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.execute("create table meta(k text primary key, v text)")
-        self.sources = catalog.settings({"catalog": {"ledger": ["docs/log.jsonl"]},
+        self.sources = catalog.settings({"catalog": {},
                                          "queries": {"label": ["data/*.jsonl"]}}, True)
 
     def write(self, path, source):
@@ -44,7 +47,7 @@ class Catalog(unittest.TestCase):
 
     def search(self, cmd, text, **kw):
         """Capture the same bounded handler used by the CLI and snapshot worker."""
-        args = SimpleNamespace(cmd=cmd, query=text, **dict({"n": 8, "adapter": "label", "since": None}, **kw))
+        args = SimpleNamespace(cmd=cmd, query=text, **dict({"n": 8, "adapter": "label"}, **kw))
         with contextlib.redirect_stdout(io.StringIO()) as stream:
             count = catalog.search(args, self.db, self.root, "home", self.sources)
         return count, stream.getvalue()
@@ -77,21 +80,6 @@ class Catalog(unittest.TestCase):
         self.assertEqual(self.refresh(), (0, 2, 1))
         self.assertEqual(self.search("tool", "example")[0], 0)
 
-    def test_decisions(self):
-        """Search by question or answer, exclude other projects and ignore malformed lines."""
-        self.write("docs/decisions.md", "- 2024-02-03: Prefer compact widgets\n2024-02-03: Prefer compact widgets\nunrelated")
-        self.write("docs/log.jsonl", "{bad\n" + "\n".join(json.dumps(dict(kind="q", id=7, **event)) for event in (
-            dict(event="add", text="Which widget color?"), dict(event="answer", text="Amber", ts="2025-01-02T00:00:00Z"),
-            dict(event="answer", text="Foreign widget", project_id="other"))))
-        self.refresh()
-        count, hits = self.search("decision", "widget")
-        self.assertEqual(count, 2)
-        self.assertNotIn("Foreign", hits)
-        self.assertIn("docs/decisions.md:1", hits)
-        self.assertIn("Q7", hits)
-        self.assertEqual(self.search("decision", "widget", since="2025-01-02")[0], 1)
-        self.assertIn("docs/log.jsonl:3", self.search("decision", "amber")[1])
-
     def test_adapter(self):
         """Local queries are allowlisted and scoped to a particular configuration and project."""
         self.write("data/labels.jsonl", json.dumps({"name": "greeting", "text": "welcome " * 500}))
@@ -111,12 +99,12 @@ class Catalog(unittest.TestCase):
         self.assertEqual(self.db.execute("select count(*) from catalog").fetchone()[0], 0)
 
     def test_validation(self):
-        """Reject paths, script configuration, bad dates and invalid bounds."""
+        """Reject paths, script configuration, removed sources and invalid bounds."""
         for cfg in ({"queries": {"../file": []}}, {"queries": {"x": ["../file"]}}, {"catalog": {"command": "x"}},
-                    {"queries": {"name": "run"}}, {"catalog": {"tools": ["/tmp/file"]}}):
+                    {"queries": {"name": "run"}}, {"catalog": {"tools": ["/tmp/file"]}}, {"catalog": {"decisions": []}}):
             with self.assertRaises(KitError):
                 catalog.settings(cfg, True)
-        for check, value in ((queries.date, "2024-02-31"), (queries.text, "x"*513), (queries.limit, 101),
+        for check, value in ((queries.text, "x"*513), (queries.limit, 101),
                              (queries.limit, True), (queries.relative, "X:/file")):
             with self.assertRaises(ValueError):
                 check(value)

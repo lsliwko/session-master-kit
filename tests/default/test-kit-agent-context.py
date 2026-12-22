@@ -52,20 +52,20 @@ class AgentContext(unittest.TestCase):
 		return result.stdout
 
 	def test_estimation_and_manual_handoff(self):
-		"""Keep the default without data or opt-in, then use planned size and carry a bounded override forward."""
+		"""Keep the default without data or opt-in, then use planned size and carry an override forward."""
 		self.script("master.py", "t-add", "--title", "Review text", "--category", "story", "Review the opening.")
 		targets = [self.root / (label + ".md") for label in ("off", "empty", "estimated", "manual", "successor")]
-		self.config(estimate_per_agent=True, max_agent_tokens=320000)
+		self.config(estimate_per_agent=True)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[1])
 		self.assertIn("CONTEXT: 150,000 tokens (configured default)", targets[1].read_text(encoding="utf-8"))
 		path = self.state / "ledger.jsonl"
 		lf.append(path, dict(kind="t", event="add", id=2, category="story", title="Peer"))
 		lf.add_runs(path, [dict(agent="peer", kind="story", tasks=[2], tokens=120000)])
 		lf.put(path, {f"T{i}/progress": dict(state="idle", est_seconds=seconds) for i, seconds in ((1, 7200), (2, 3600))})
-		self.config(max_agent_tokens=320000)
+		self.config()
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[0])
 		self.assertIn("CONTEXT: 150,000 tokens (configured default)", targets[0].read_text(encoding="utf-8"))
-		self.config(estimate_per_agent=True, max_agent_tokens=320000)
+		self.config(estimate_per_agent=True)
 		self.script("master.py", "brief", "t1", "--no-register", "--write", targets[2])
 		self.assertIn("CONTEXT: 300,000 tokens (estimate: 1 finished story runs, adjusted for planned duration)", targets[2].read_text(encoding="utf-8"))
 		self.script("master.py", "brief", "t1", "--write", targets[3], "--context-limit", "380000")
@@ -76,9 +76,9 @@ class AgentContext(unittest.TestCase):
 		self.script("master.py", "brief", "t1", "--continue", "--no-register", "--write", targets[4])
 		for target in targets[3:]:
 			text = target.read_text(encoding="utf-8")
-			self.assertIn("CONTEXT: 320,000 tokens (manual override, bounded from 380,000 tokens)", text)
+			self.assertIn("CONTEXT: 380,000 tokens (manual override)", text)
 			self.assertIn("At your context limit", text)
-		self.assertEqual(entry["context_limit"]["tokens"], 320000)
+		self.assertEqual(entry["context_limit"]["tokens"], 380000)
 
 	def transcript(self, name, tokens, prompt=""):
 		"""Build one Claude sub-agent transcript with an initial brief and token usage."""
@@ -93,9 +93,9 @@ class AgentContext(unittest.TestCase):
 		"""Send a PostToolUse event and return the hook output."""
 		return self.script("context-cap-hook.py", payload={"transcript_path": str(path), "session_id": "sess", "hook_event_name": "PostToolUse"})
 
-	def test_hook_dashboard_and_windows_use_the_assigned_limit(self):
-		"""Suppress the default warning for a larger agent and use its own cap before and after registration; the window ignores it."""
-		cfg = {"context_cap": {"max_agent_tokens": 310000}, "context_tuning": {"compact_buffer": 0}}
+	def test_hook_and_dashboard_use_the_assigned_limit(self):
+		"""Suppress the default warning for a larger agent and use its own cap before and after registration."""
+		cfg = {"context_cap": {"max_agent_tokens": 310000}}
 		self.kit.joinpath("session-master-config.json").write_text(json.dumps(cfg), encoding="utf-8")
 		entry = {"agent": "job", "kind": "agent", "provider": "claude", "agent_id": "registered",
 		         "brief_model": "sonnet", "context_limit": {"tokens": 300000, "reason": "manual override"}}
@@ -111,9 +111,6 @@ class AgentContext(unittest.TestCase):
 		with mock.patch.object(D.M, "CONFIG", cfg), mock.patch.object(D.M, "STATE", str(self.state)):
 			context = D._context_part(live, [], [], quick=True)[0]
 		self.assertEqual(context["subagents"][0]["cap"], 300000)
-		doc = {"models": {"claude-sonnet-5-5": {"provider": "claude", "ceiling": 200000, "recommended": 200000}}}
-		window = D.CT.claude_windows(doc, cfg, {}, D.P, str(self.state))["claude-sonnet-5-5"]
-		self.assertEqual(window, 200000)	# the model's own limit: the registered agent's 300k cap does not raise it
 
 
 if __name__ == "__main__":

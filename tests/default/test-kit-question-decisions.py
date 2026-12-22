@@ -7,6 +7,8 @@ import re
 import shutil
 import sys
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashfix as F
@@ -70,7 +72,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertFalse(before["decision_export"]["enabled"])
 		self.request(f"/{n}/export", {"auto": True, "revision": before["revision"]}, 400)
 		self.request(f"/{n}/export", {"auto": "on", "revision": before["revision"] + 1}, 409)
-		self.assertIn(f"decisions-Q{n}-2.md", F.cli("q-export", n, "--auto", "on", check=True)[1])
+		self.assertEqual(self.auto(n, "on")["path"], f"decisions-Q{n}-2.md")
 		info = self.request(f"/{other}")["decision_export"]
 		file = root / info["path"]
 		self.assertEqual(info, {"enabled": True, "path": f"decisions-Q{n}-2.md", "warning": ""})
@@ -99,7 +101,7 @@ class QuestionDecisions(unittest.TestCase):
 		file_b = Path(F.PROJ) / self.auto(b, "on")["path"]
 		F.cli("q-answer", a, "Alpha answer", check=True)
 		# Moving the lower-numbered question into Beta must keep Beta's filename.
-		F.cli("q-topic", a, "Beta", check=True)
+		self.request(f"/{a}/topic", {"revision": self.request(f"/{a}")["revision"], "topic": "Beta"})
 		self.assertIn("No decisions recorded yet.", self.text(file_a))
 		self.assertIn("> Alpha answer", self.text(file_b))
 		self.assertEqual(self.request(f"/{a}")["decision_export"]["path"], file_b.name)
@@ -107,7 +109,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.request(f"/{a}/topic", {"revision": revision, "topic": ""})
 		self.assertIn("No decisions recorded yet.", self.text(file_b))
 		self.assertNotIn("decision_export", self.request(f"/{a}"))
-		F.cli("q-topic", b, "Renamed", check=True)
+		self.request(f"/{b}/topic", {"revision": self.request(f"/{b}")["revision"], "topic": "Renamed"})
 		self.assertEqual(self.request(f"/{b}")["decision_export"]["path"], file_b.name)
 		self.assertIn("# Decisions for Renamed", self.text(file_b))
 
@@ -219,7 +221,7 @@ class QuestionDecisions(unittest.TestCase):
 		n = int(re.search(r"added Q(\d+)", out)[1])
 		q = self.request(f"/{n}")
 		self.assertTrue(q["all_pictures"])
-		self.assertTrue(q["cli"].endswith(f"q-review {n} approve"))
+		self.assertEqual(q["cli"], "")	# picture approvals are answered in the dashboard
 		body = {"action": "approve", "revision": q["revision"]}
 		self.request(f"/{n}/review", dict(body, option="A"), 422)
 		self.request(f"/{n}/review", body)
@@ -311,7 +313,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertEqual([(p["option"], p["available"]) for p in q["pictures"]], [("A", False)])
 		self.request(path + "/review", {"action": "approve", "option": "A", "revision": q["revision"]}, 422)
 		self.request(path + "/review", {"action": "redo", "note": " ", "revision": q["revision"]}, 422)
-		F.cli("q-review", n, "redo", "--note", "Use a wider margin", check=True)
+		self.request(path + "/review", {"action": "redo", "note": "Use a wider margin", "revision": q["revision"]})
 		self.assertEqual(self.request(path)["messages"][-1]["decision"], {"action": "redo", "note": "Use a wider margin"})
 		self.assertFalse(self.request(path)["answer_handled"])
 		self.assertIn(f"Picture review for Q{n}: redo", F.cli("inbox", check=True)[1])
@@ -322,7 +324,7 @@ class QuestionDecisions(unittest.TestCase):
 		"""Setext heading underlines in prompts and decisions remain literal text."""
 		n = self.add("Choice", "Pick one\n===", "--topic", "Choices")
 		F.cli("q-answer", n, "First\n===", check=True)
-		F.cli("q-export", n, check=True)
+		self.request(f"/{n}/export", {"revision": self.request(f"/{n}")["revision"]})
 		saved = self.text(Path(F.PROJ) / f"decisions-Q{n}.md")
 		self.assertIn("> Pick one\n> " + r"\=\=\=", saved)
 		self.assertIn("> First\n> " + r"\=\=\=", saved)
@@ -351,7 +353,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertIn("> Current answer\n> Second line", saved)
 		self.assertNotIn("Other project", saved)
 		self.assertNotIn("Pending prompt", saved)
-		self.assertIn(f"decisions-Q{n}-2.md", F.cli("q-export", n, check=True)[1])
+		self.assertEqual(self.request(path + "/export", {"revision": self.request(path)["revision"]})["path"], f"decisions-Q{n}-2.md")
 		self.assertEqual(file.read_text(encoding="utf-8"), saved)
 
 	def test_topic_edits(self):
@@ -366,7 +368,7 @@ class QuestionDecisions(unittest.TestCase):
 		self.assertEqual(q["topic"], "Delivery")
 		self.assertEqual(q["messages"], before["messages"])
 		self.assertEqual(q["turn"], before["turn"])
-		F.cli("q-topic", n, "", check=True)
+		self.request(path + "/topic", {"topic": "", "revision": q["revision"]})
 		self.assertEqual(self.request(path)["topic"], "")
 
 

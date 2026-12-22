@@ -178,18 +178,19 @@ class TestV1050Enhancements(unittest.TestCase):
 		with open(os.path.join(self.kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 			json.dump({
 				"main_context": {
-					"soft": 200000, "hard": 300000,
-					"by_provider": {"gemini": {"soft": 400000, "hard": 500000}},
+					"hard": 200000,
+					"by_provider": {"gemini": {"hard": 500000}},
 				}
 			}, f)
 		tp = os.path.join(self.tmp, "agy.jsonl")
 		with open(tp, "w", encoding="utf-8") as f:
 			f.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
 			                    "input_tokens": 250000, "cache_read_tokens": 0, "output_tokens": 100}) + "\n")
-		# 250k would trigger default soft=200k, but gemini override soft=400k keeps it ok (exit 0)
+		# 250k would reach the default hard limit 200k, but the gemini hard limit 500k keeps it ok (exit 0); no soft limit any more
 		r = self.run_kit("main-context-hook.py", "--check", tp)
 		self.assertEqual(r.returncode, 0, r.stdout)
-		self.assertIn("soft 400k", r.stdout)
+		self.assertIn("hard 500k", r.stdout)
+		self.assertNotIn("soft", r.stdout)
 
 	def test_cross_provider_mailbox(self):
 		"""Check: cross provider mailbox."""

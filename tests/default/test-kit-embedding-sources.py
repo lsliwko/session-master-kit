@@ -6,6 +6,9 @@ import runpy
 import sys
 import unittest
 from unittest.mock import patch
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 fixture = runpy.run_path(str(Path(__file__).with_name("test-kit-question-embeddings.py")))
 

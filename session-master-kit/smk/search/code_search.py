@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""code-search: local code index (SQLite FTS5 + small call/hierarchy graph, stdlib only, no server, no network unless the optional
-helper LLM reranks `q` results: "helper_llm" in the configuration, off by default, see helper_llm.py; keyword order is the fallback).
+"""code-search: local code index (SQLite FTS5 + small call/hierarchy graph, stdlib only, no server, no network).
 Part of the session-master kit 9.2.0. Generic: works in any repo; project specifics come from configuration, not code.
 
 Per symbol (class, method, ctor, field, function): file:line, signature, 1-line doc comment. Graph: caller -> callee NAME (no type
@@ -8,7 +7,7 @@ resolution: a name match, so common names are noisy), class -> superclass/interf
 Readers index declarations, calls and structured entries. Python uses AST with declaration recovery on syntax errors.
 
   code-search.py index [--root DIR] [--config FILE]   incremental by timestamp, size and content
-  code-search.py q "text" [-k 12] [--code|--data] [--helper|--no-helper]   symbols matching words (camelCase split, BM25; name > owner > doc)
+  code-search.py q "text" [-k 12] [--code|--data]   symbols matching words (camelCase split, BM25; name > owner > doc)
   code-search.py def NAME [--code|--data]             definitions (`Owner.name` narrows)
   code-search.py show NAME [--pick N] [--lines 120]    source behind a definition (lists choices if ambiguous)
   code-search.py refs NAME [-n N]                     literal references grouped as defined, set, tested and used
@@ -54,7 +53,7 @@ import argparse, bisect, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
-from smk.search import catalog, paths, queries
+from smk.search import catalog, copy_index, paths, queries, scan_pool
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -89,13 +88,16 @@ DEFAULT_EXCLUDE_DIRS += [d for d in _registry().project_dirs() if d not in DEFAU
 
 
 PROJECTS = _registry().project_registry(KIT_DIR)
-if PROJECTS and __name__ == "__main__":
-    PROJECTS.search_cli(os.path.join(KIT_DIR, "code-search.py"), sys.argv)
 
 
 def find_project():
     """Return the project root using the shared provider registry."""
     return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
+
+
+COPY = copy_index.target(find_project, KIT_DIR)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
+if PROJECTS and __name__ == "__main__" and not COPY:
+    PROJECTS.search_cli(os.path.join(KIT_DIR, "code-search.py"), sys.argv)
 
 
 def main_repo(root):
@@ -177,6 +179,7 @@ def project_config(root):
     """10.0.0: <root>/.claude/session-master-config.json, then <root>/session-master-kit/session-master-config.json on top (that one wins per key)."""
     if PROJECTS:
         return PROJECTS.search_config(PROJECTS.current())
+    root = COPY.main if COPY else root	# a working copy uses the project's settings
     return _load_kit_config(root, os.path.join(root, "session-master-kit"))
 
 
@@ -198,11 +201,16 @@ def load_config(root, cfg_file=None):
         raise KitError(f"cannot read config {cfg_file}", code=2)
 
 
-def db_path():
-    """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder."""
+def db_path(project=None):
+    """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder.
+
+    In copy mode the copy's own index, unless PROJECT asks for the project's index."""
+    if COPY and project is None:
+        return COPY.db("code")
+    project = project or ROOT
     key = PROJECTS.current() if PROJECTS else "home"
-    rag = PROJECTS.rag if PROJECTS else rag_dir(os.path.abspath(ROOT))
-    p = paths.indexes(ROOT, {"code_search": CFG}, rag, PROJECTS, key)["code"]
+    rag = PROJECTS.rag if PROJECTS else rag_dir(os.path.abspath(project))
+    p = paths.indexes(project, {"code_search": CFG}, rag, PROJECTS, key)["code"]
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     return p
 
@@ -218,6 +226,7 @@ def connect(create=True, timeout=30):
     create table if not exists files(path text primary key, mtime real, kind text);
     create table if not exists sym(id integer primary key, path text, module text, line int, kind text, name text, owner text, sig text, doc text);
     create index if not exists sym_name on sym(name);
+    create index if not exists sym_lname on sym(lower(name));
     create index if not exists sym_owner on sym(owner);
     create index if not exists sym_path on sym(path);
     create table if not exists cls(sym int, name text, path text, super text, ifaces text);
@@ -247,17 +256,19 @@ def words(s):
 
 def module_of(rel):
     """Module of a relative path: its first folder, or an empty string at the top level."""
+    rel = COPY.lead + rel if COPY else rel
     return rel.split("/", 1)[0] if "/" in rel else ""
 
 
 def find_files(root):
     """Discover each path once, with all of the parsers requested for it."""
     m = data_module()
-    dirs = {d.lower() for d in CFG.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)} | {".git", ".hg", ".svn"}
+    dirs = {d.lower() for d in CFG.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)} | {".git", ".hg", ".svn"} | ({".state"} if COPY else set())
     excludes = m.source_excludes(CFG)
     selection = m.source_selection(CFG)
     roots = CFG.get("roots", ["."])
     data = CFG.get("data_files") or {}
+    lead, rebase = (COPY.lead, COPY.rebase) if COPY else ("", list)
     dc = data_cfg()
     dsel = dinc = dexc = dcrefs = None
     if data.get("ref_regex"):
@@ -269,12 +280,12 @@ def find_files(root):
         dsel = {ext.lower() for ext in (data.get("extensions") or READERS.REFERENCE_EXTENSIONS)}
     einc = m.compile_patterns(dc, "include_regex", "code_search.data_entries") if dc else []
     eexc = m.compile_patterns(dc, "exclude_regex", "code_search.data_entries") if dc else []
-    files = {path: "code" for path in m.walk_sources(root, roots, selection, dirs, excludes)}
+    files = {path: "code" for path in m.walk_sources(root, rebase(roots), selection, dirs, excludes, lead)}
     if dsel is not None:
-        for path in m.walk_sources(root, data.get("roots", roots), (dsel, (), dinc), dirs, excludes + dexc):
+        for path in m.walk_sources(root, rebase(data.get("roots", roots)), (dsel, (), dinc), dirs, excludes + dexc, lead):
             files[path] = files[path] + "+data" if path in files else "data"
     if dc:
-        for path in m.walk_sources(root, dc["roots"] or roots, (set(dc["extensions"]), (), einc), dirs, excludes + eexc):
+        for path in m.walk_sources(root, rebase(dc["roots"] or roots), (set(dc["extensions"]), (), einc), dirs, excludes + eexc, lead):
             if m.wanted_name(path, dc):
                 files[path] = files[path] + "+dent" if path in files else "dent"
     return files.items()
@@ -354,6 +365,23 @@ def stored_config(signature):
         return None, None
 
 
+def foreign_index(meta):
+    """Why the index META was written by another program (None when it is this kit's own or empty): a `schema` key, a settings
+    signature without the kit's `|version` end, a newer schema, or a parser hash of another length than SHA-256."""
+    if "schema" in meta:
+        return f"it has a 'schema' entry ({meta['schema']}) that this kit never writes"
+    if meta.get("config"):
+        version = meta["config"].rsplit("|", 1)[-1] if "|" in meta["config"] else ""
+        if not version.isdigit():
+            return "its settings signature is not in this kit's format"
+        if int(version) > SCHEMA:
+            return f"it has schema {version}, newer than this kit's {SCHEMA}"
+    psig = meta.get("parser_sig") or ""
+    if re.fullmatch(r"[0-9a-f]+", psig) and len(psig) != 64:
+        return "its parser signature is not this kit's (another hash)"
+    return None
+
+
 def content_settings(settings):
     """Return the settings without the path-membership keys, so a change to those alone keeps the indexed content rows."""
     # These two filters only change path membership. Keep rows for files that still match.
@@ -362,8 +390,10 @@ def content_settings(settings):
 
 def cmd_index(a, quiet=False, paths=None, timeout=30):
     """Index changed files, optionally restricted to PATHS. Only a full scan advances last_index."""
-    root = os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
-    if PROJECTS and os.path.realpath(root) != find_project():
+    root = COPY.folder if COPY else os.path.abspath(a.root or main_repo(find_project()))	# 9.4.0: a worktree agent refreshes the shared main index
+    if COPY and not a.config:
+        a.config = _copy_config_file()
+    if PROJECTS and not COPY and os.path.realpath(root) != find_project():
         raise KitError("index root must match the selected project")
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
@@ -387,6 +417,13 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     if had and not same_root and not force_root:
         raise KitError(f"refused: the shared index {db_path()} belongs to {had[0]}, not {root}. Index that project, set SESSION_MASTER_RAG_DIR "
               f"(or CODE_SEARCH_DB) for a separate index, or pass --force-root to replace it.", code=2)
+    # 15.0.0: another program's index in the same file (an own fork of this tool) was once replaced by a kit run
+    foreign = foreign_index(dict(c.execute("select k, v from meta")))
+    if foreign and not force_root:
+        raise KitError(f"refused: {db_path()} is not this kit's index ({foreign}). Set SESSION_MASTER_RAG_DIR (or CODE_SEARCH_DB) "
+              f"for a separate index, or pass --force-root to replace it.", code=2)
+    if foreign:
+        c.execute("delete from meta where k='schema'")
     files = find_files(root)  # Validate patterns even if the index is empty or the scan is partial.
     t0 = time.time()
     sig = index_signature()
@@ -394,10 +431,10 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     old_cfg, version = stored_config(old)
     psig = parser_sig()
     parser_changed = (c.execute("select v from meta where k='parser_sig'").fetchone() or [None])[0] != psig
-    if paths is not None and (not same_root or old != sig or parser_changed):
+    if paths is not None and (foreign or not same_root or old != sig or parser_changed):
         raise ValueError("full scan required after a root, configuration or parser change")
     catalog.ensure_file_stamps(c)
-    if not same_root or version != SCHEMA or parser_changed or content_settings(old_cfg) != content_settings(CFG):
+    if foreign or not same_root or version != SCHEMA or parser_changed or content_settings(old_cfg) != content_settings(CFG):
         for t in ("files", "sym", "cls", "ref", "fts", "dent", "dfts", "source_span", "source_fts"):
             c.execute("delete from " + t)
     c.execute("insert or replace into meta values('root', ?)", (root,))
@@ -416,8 +453,22 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     cur = set()
     m = data_module()
     skipped = 0
+    # a full scan of a filled index reads and hashes every file: a pool does that part, the loop below only reads the files that changed
+    pooled = scan_pool.scan([os.path.join(root, rel) for rel, _ in files], limit) if paths is None and known else {}
     for rel, kind in files:
         path = os.path.join(root, rel)
+        state, pooled_stamp = pooled.get(path, (None, None))
+        if state == scan_pool.GONE or state == scan_pool.SKIP:
+            continue
+        if state == scan_pool.BIG:
+            skipped += 1
+            continue
+        if state == scan_pool.OK:
+            old_file = known.get(rel)
+            if old_file and old_file[0] == pooled_stamp and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+                cur.add(rel)
+                reused += 1
+                continue
         try:
             stat = os.stat(path)
         except OSError:
@@ -435,7 +486,7 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
         cur.add(rel)
         stamp = catalog.file_stamp(stat, raw)
         old_file = known.get(rel)
-        if old_file and old_file[0] == stamp and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+        if old_file and catalog.same_content(old_file[0], stamp, bool(COPY)) and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
             reused += 1
             continue
         drop(c, rel)
@@ -515,38 +566,6 @@ def rows(c, sql, args=()):
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-def _helper_setup(use):
-    """Return (helper module, helper settings, state dir, full config) when `q` may rerank with the helper LLM, else None.
-
-    USE is True (--helper), False (--no-helper) or None (the configuration decides). The helper module is only loaded when
-    "helper_llm" is configured or switched on by env.
-    """
-    if use is False:
-        return None
-    main = main_repo(os.path.abspath(ROOT))
-    conf = project_config(main)
-    if not (conf.get("helper_llm") or os.environ.get("SESSION_MASTER_HELPER_LLM")):
-        return None
-    import importlib.util
-    prev = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec = _KL.spec("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
-        H = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(H)
-    except Exception:
-        return None
-    finally:
-        sys.dont_write_bytecode = prev
-    state = PROJECTS.state if PROJECTS else H.state_dir(main, conf)
-    cfg = H.helper_config(conf, state, PROJECTS.folder("home") if PROJECTS else main)
-    if use:
-        cfg["search"] = True
-    if H.search_mode(cfg) is None:
-        return None
-    return H, cfg, state, conf
-
-
 def fmt_data(r):
     """One output line of a data entry: location, kind/ctype, signature."""
     return f"{r['path']}:{r['line']}  {r['dkind']}/{r['ctype']}  {r['sig'][:130]}"
@@ -565,7 +584,7 @@ def data_q(c, text, k):
 
 
 def cmd_q(a, c=None):
-    """Print the symbols best matching the words of a.text (BM25, optionally reranked by the helper LLM), then matching data entries
+    """Print the symbols best matching the words of a.text (BM25), then matching data entries
     (`--code` / `--data` restrict to one kind); return the count."""
     c = c or ready(a)
     fq = fts_query(a.text)
@@ -580,19 +599,8 @@ def cmd_q(a, c=None):
         for r in ds:
             print(fmt_data(r))
         return len(ds)
-    hs = _helper_setup(getattr(a, "helper", None))
-    pool = max(a.k, hs[1]["rerank_top_n"]) if hs else a.k
     rs = rows(c, "select s.*, bm25(fts, 8.0, 3.0, 1.0, 2.0) sc from fts join sym s on s.id=fts.rowid where fts match ? "
-                 "order by sc + case s.kind when 'class' then -2 when 'field' then 1 else 0 end limit ?", (fq, pool))
-    if hs and len(rs) > 1:
-        H, cfg, state, _conf = hs
-        order, note = H.rerank(cfg, state, a.text, [H.code_symbol_text(r["kind"], r["owner"], r["name"], r["sig"], r["doc"]) for r in rs],
-                               tool="code-search")
-        if note:
-            print("(" + note + ")", file=sys.stderr)
-        if order:
-            rs = [rs[i] for i in order]
-    rs = rs[:a.k]
+                 "order by sc + case s.kind when 'class' then -2 when 'field' then 1 else 0 end limit ?", (fq, a.k))
     lines = data_module().search_source_lines(c, a.text, a.k - len(rs))
     if not rs and not ds and not lines:
         print("no match (run `index`?)")
@@ -612,6 +620,15 @@ def split_name(n):
     return n.split(".", 1) if "." in n else (None, n)
 
 
+def data_definitions(c, name, n):
+    """Data entries named NAME or `owner.NAME`, ignoring ASCII case. A match makes lower(name) equal to NAME or to a part of NAME
+    after one of its dots, so the extra IN term lets dent_lname find the rows instead of a scan of every entry."""
+    parts = [name] + [name[i + 1:] for i, ch in enumerate(name) if ch == "."]
+    sql = ("select * from dent where lower(name) in (" + ",".join("lower(?)" for _ in parts) + ") and "
+           "(lower(name)=lower(?) or lower(owner || '.' || name)=lower(?)) order by path, line, id limit ?")
+    return rows(c, sql, (*parts, name, name, n))
+
+
 def cmd_def(a, c=None):
     """`def NAME`: print where a class, method or field is defined."""
     c = c or ready(a)
@@ -625,8 +642,7 @@ def cmd_def(a, c=None):
             rs = rows(c, "select * from sym where lower(name)=lower(?) limit ?", (nm, a.n))
     if ow and not only_data and not rs:
         rs = rows(c, "select * from sym where name=? order by path, line limit ?", (a.name, a.n))
-    ds = [] if only_code else rows(c, "select * from dent where lower(name)=lower(?) or lower(owner || '.' || name)=lower(?) order by path, line limit ?",
-                                   (a.name, a.name, a.n if only_data or not rs else min(a.n, 8)))
+    ds = [] if only_code else data_definitions(c, a.name, a.n if only_data or not rs else min(a.n, 8))
     for r in rs:
         print(fmt(r))
     if ds:
@@ -647,7 +663,9 @@ def cmd_outline(a, c=None):
             or c.execute("select 1 from files where path=? or substr(path, -length(?) - 1)='/' || ? limit 1",
                          (a.cls, a.cls, a.cls)).fetchone()):
         p = a.cls[2:] if a.cls.startswith("./") else a.cls  # a file: its entries or symbols with their lines
-        ds = rows(c, "select * from dent where path=? or path like ? order by path, line, id", (p, "%/" + p))
+        # Match the few file paths first; the rows then come from the path index instead of a scan of every row
+        by_path = "path in (select path from files where path=? or path like ?)"
+        ds = rows(c, "select * from dent where " + by_path + " order by path, line, id", (p, "%/" + p))
         if ds:
             rx = re.compile(a.regex, re.I) if a.regex else None
             shown = [r for r in ds if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
@@ -655,7 +673,7 @@ def cmd_outline(a, c=None):
             for r in shown:
                 print(f"{r['line']:>5}: {r['ctype']}  {r['sig'][:130]}" + (f"   [{r['path']}]" if many else ""))
             return len(shown)
-        ss = rows(c, "select * from sym where path=? or path like ? order by line, id", (p, "%/" + p))
+        ss = rows(c, "select * from sym where " + by_path + " order by line, id", (p, "%/" + p))
         if ss:  # a source file: its symbols
             rx = re.compile(a.regex, re.I) if a.regex else None
             shown = [r for r in ss if rx is None or rx.search(r["name"] + " " + r["sig"])][:limit or 400]
@@ -919,9 +937,37 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         pass
 
 
+def _copy_config_file():
+    """Copy mode: the --config file the project's index was made with (kept in the copy index after seeding), or None."""
+    meta = copy_index.main_meta(COPY.db("code")) or copy_index.main_meta(db_path(COPY.main))
+    return meta.get("config_file") or None
+
+
+def _copy_prepare():
+    """Copy mode: load the project's settings; on first use seed the copy index from the project's index and index the copy."""
+    load_config(COPY.main)	# the project's own settings name its index file
+    main_db = db_path(COPY.main)
+    cfg_file = _copy_config_file()
+    load_config(COPY.folder, cfg_file)
+    if copy_index.built(COPY.db("code")):
+        return
+    from contextlib import closing
+    t0 = time.time()
+    with closing(connect()):
+        pass
+    taken = copy_index.seed(COPY, "code", main_db, COPY.db("code"),
+                            lambda meta: meta.get("parser_sig") == parser_sig() and meta.get("config") == index_signature())
+    args = argparse.Namespace(root=COPY.folder, config=cfg_file, force_root=False)
+    cmd_index(args, quiet=True)
+    print(f"copy index {COPY.folder}: {taken} files from the project index, {args.index_metrics['changed']} read, "
+          f"{PC.format_seconds(time.time() - t0)}", file=sys.stderr)
+
+
 def ready(a):
     """Open the index for a search, allowing a read-only copy in restricted environments."""
-    if not CFG and ROOT == ".":
+    if COPY:
+        _copy_prepare()
+    elif not CFG and ROOT == ".":
         load_config(find_project())
     usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
     return usage.query_connection(db_path(), connect, refresh, a)
@@ -930,7 +976,7 @@ def ready(a):
 def refresh(a, c):
     """Apply new path patterns or schema changes, and refresh stale results."""
     meta = dict(c.execute("select k, v from meta"))
-    if not meta.get("last_index"):
+    if not meta.get("last_index") or foreign_index(meta):
         return
     root = meta.get("root") or main_repo(find_project())
     if not os.path.isdir(root) or _registry().is_home_or_parent(root):
@@ -960,9 +1006,7 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__ + "\nCallers by name: " + labels, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
-    p = sp.add_parser("q"); p.add_argument("text"); p.add_argument("-k", type=int, default=12); add_data_filter(p)
-    p.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
-    p.add_argument("--no-helper", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
+    p = sp.add_parser("q"); p.add_argument("text"); p.add_argument("-k", type=int, default=12); add_data_filter(p); p.set_defaults(f=cmd_q)
     add_source_commands(sp)
     queries.add(sp, "writers", cmd_writers, 30)
     queries.add(sp, "local", cmd_local, 10)
@@ -992,6 +1036,8 @@ def main(argv=None):
     try:
         # Search commands return only a count so telemetry measures yield without storing query or result text.
         if a.cmd == "index":
+            if COPY:
+                _copy_prepare()
             result_count = a.f(a)
         else:
             from contextlib import closing

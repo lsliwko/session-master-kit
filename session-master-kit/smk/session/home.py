@@ -70,7 +70,7 @@ TOOLING = {
 	"status_dir": "docs/agent-status",
 	"questions_file": "docs/open-questions.md",
 	"tasks_file": "docs/open-tasks.md",
-	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", handover-age), e.g. ["backup", "assets"]
+	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", the handover check), e.g. ["backup", "assets"]
 	"watchdog_minutes": None,	# watchdog (None = task_loop stall_seconds): a RUNNING agent with a status file quiet for this long (or none this long after registration) is announced
 	"watchdog_live_minutes": 60,	# watchdog: quiet limit while the agent shows live signs (running processes, recently changed work files)
 	"max_load": 12,	# 9.3.0: brief/agent-add WARN when the 1-minute load is higher (no load average on Windows: skipped)

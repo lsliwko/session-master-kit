@@ -117,7 +117,7 @@ settings = json.loads(read(settings_path))
 rules = settings["provider_rules"]
 ok(settings["enabled_providers"] == ["claude", "gpt", "ollama"] and settings["follow_master_only"] is False
    and set(rules) == {"claude", "gpt", "gemini", "opencode", "copilot"}
-   and [rules["gpt"][key] for key in ("master_context", "master_soft", "agent_context")] == [272000, 250000, 250000]
+   and [rules["gpt"].get(key) for key in ("master_context", "master_soft", "agent_context")] == [272000, None, 250000]
    and settings["quota_thresholds"] == {"warn_below_pct": 5, "block_below_pct": 2, "skip_exhausted": True}
    and settings["ollama_embed_model"] == "qwen3-embedding:4b-q8_0", "fresh install seeds provider rules, limits, quota and embeddings")
 ok(set(settings["model_tiers"]) == {"gpt", "gemini", "opencode", "copilot"}

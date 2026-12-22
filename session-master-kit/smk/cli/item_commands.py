@@ -75,20 +75,19 @@ def cmd_q_edit(name, args):
 
 
 def cmd_q_chat(name, args):
-	"""q-ask [--project NAME] [--topic LABEL] "QUESTION" | q-reply N [--project NAME] [--ask [--default D]] [--picture PATH ...] "RESPONSE"."""
-	n = checks.item_number(args.pop(0)) if name == "q-reply" else None
+	"""q-reply N [--project NAME] [--ask [--default D]] [--picture PATH ...] "RESPONSE"."""
+	n = checks.item_number(args.pop(0))
 	literal = []
 	if "--" in args:
 		cut = args.index("--")
 		args, literal = args[:cut], args[cut + 1:]
-	pictures = options._picture_args(args, 'usage: master.py q-reply N [--picture PATH ...] "RESPONSE"') if name == "q-reply" else []
-	for flag in ("--project", "--topic" if name == "q-ask" else "--default"):
+	pictures = options._picture_args(args, 'usage: master.py q-reply N [--picture PATH ...] "RESPONSE"')
+	for flag in ("--project", "--default"):
 		if checks._opt_value_missing(args, flag, lambda value: not value.startswith("--")):
 			sys.exit("missing value for " + flag)
 	project = options._opt(args, "--project")
-	topic = options._opt(args, "--topic") if name == "q-ask" else None
-	default = options._opt(args, "--default") if name == "q-reply" else None
-	ask = name == "q-reply" and "--ask" in args
+	default = options._opt(args, "--default")
+	ask = "--ask" in args
 	if ask:
 		args.remove("--ask")
 	if default is not None and not ask:
@@ -96,7 +95,29 @@ def cmd_q_chat(name, args):
 	text = _message_text(args, literal)
 	if any(x.startswith("--") for x in args):
 		sys.exit(f"Unknown option for {name}. Use -- before literal text.")
-	_submod("ledger").chat_write("reply" if n else "ask", n, text, project, topic=topic, ask=ask, default=default, pictures=pictures)
+	_submod("ledger").chat_write("reply", n, text, project, ask=ask, default=default, pictures=pictures)
+
+
+def cmd_q_write(name, args):
+	"""q-write N [--ask] [--default D] [--picture PATH ...] [--project NAME] "TEXT": reply, reopen or edit, as the question's turn allows."""
+	usage = 'usage: master.py q-write N [--newlines] [--ask] [--default a|TEXT] [--picture PATH ...] [--project NAME] [--] "TEXT"'
+	n = checks.item_number(args.pop(0))
+	literal = []
+	if "--" in args:
+		cut = args.index("--")
+		args, literal = args[:cut], args[cut + 1:]
+	pictures = options._picture_args(args, usage)
+	for flag in ("--project", "--default"):
+		if checks._opt_value_missing(args, flag, lambda value: not value.startswith("--")):
+			sys.exit("missing value for " + flag)
+	project, default = options._opt(args, "--project"), options._opt(args, "--default")
+	ask = "--ask" in args
+	if ask:
+		args.remove("--ask")
+	text = _message_text(args, literal)
+	if not text.strip() or any(x.startswith("--") for x in args):
+		sys.exit(usage)
+	_submod("ledger").q_write(n, text, ask=ask, default=default, pictures=pictures, project=project)
 
 
 def cmd_q_read(name, args):
@@ -106,37 +127,6 @@ def cmd_q_read(name, args):
 	n, read = checks.item_number(args[0]), len(args) == 1
 	_submod("ledger").set_question_read(n, read)
 	print(f"Q{n} marked as {'read' if read else 'unread'}")
-
-
-def cmd_q_topic(name, args):
-	"""q-topic N LABEL: set the topic of a question (empty clears it)."""
-	if len(args) != 2 or checks.item_number(args[0]) is None:
-		sys.exit('usage: master.py q-topic N "LABEL"')
-	_submod("ledger").chat_write("set", checks.item_number(args[0]), topic=args[1])
-
-
-def cmd_q_export(name, args):
-	"""q-export N [--auto on|off]: export the decisions of a topic once, or switch automatic export."""
-	usage = "usage: master.py q-export N [--auto on|off]"
-	auto = options._opt(args, "--auto", usage=usage)
-	if len(args) != 1 or checks.item_number(args[0]) is None or auto not in (None, "on", "off"):
-		sys.exit(usage)
-	try:
-		topics, n = _submod("question_topics"), checks.item_number(args[0])
-		result = topics.export(n) if auto is None else topics.set_auto(n, auto == "on")
-		print(result["message"])
-	except OSError as ex:
-		sys.exit(f"Could not export decisions: {ex}")
-
-
-def cmd_q_review(name, args):
-	"""q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT."""
-	usage = "usage: master.py q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT"
-	note = options._opt(args, "--note", "", usage=usage)
-	if len(args) not in (2, 3) or checks.item_number(args[0]) is None:
-		sys.exit(usage)
-	option = args[2].upper() if len(args) == 3 else None
-	_submod("ledger").q_review(checks.item_number(args[0]), args[1], option, note)
 
 
 def cmd_q_list(name, args):
@@ -229,14 +219,17 @@ def cmd_t_trace(name, args):
 
 
 def cmd_show(name, args):
-	"""q-show N | t-show N: one question or task with its facts."""
+	"""q-show N [--full] | t-show N: one question or task with its facts; a question shows its last 3 messages unless --full."""
+	full = name == "q-show" and "--full" in args
+	if full:
+		args = [a for a in args if a != "--full"]
 	if len(args) != 1 or not args[0].lstrip("QqTt").isdigit():
 		return table.NO_MATCH
-	_submod("ledger").item_show(name[0], int(args[0].lstrip("QqTt")))	# T80
+	_submod("ledger").item_show(name[0], int(args[0].lstrip("QqTt")), full=full)	# T80
 
 
 def cmd_ledger_field(name, args):
-	"""t-set | t-redo | t-spend | t-wait | t-link | t-size | t-check | q-cost | q-rule: one ledger field of a task or question."""
+	"""t-set | t-spend | t-link: one ledger field of a task."""
 	_submod("ledger").ledger_field_cmd(name, args)
 
 
@@ -336,7 +329,7 @@ def cmd_t_provider_check(name, args):
 
 
 def cmd_project_label(name, args):
-	"""t-project N[,N] NAME | q-project N[,N] NAME: set the project label of items."""
+	"""t-project N[,N] NAME: set the project label of tasks."""
 	_submod("ledger").project_cmd(name, args)
 
 

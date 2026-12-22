@@ -68,6 +68,36 @@ def internal_error(area, error):
 	return "%s failed (reference %s)" % (area, ref)
 
 
+_LEDGER_ERRORS = ("Ledger database:", "Invalid ledger revision", "Broken ledger history", "Invalid active ledger sequence")
+
+
+def ledger_error(error):
+	"""A ledger KitError names the damaged event and the fix: show its text with the ledger file by its project path (its file name
+	when it lies outside the project), other project paths relative and state paths as <state>/...; None (stay opaque) for other
+	errors or when another absolute path remains."""
+	text = str(error)
+	if type(error).__name__ != "KitError" or not text.startswith(_LEDGER_ERRORS):
+		return None
+	try:
+		ledger = os.path.abspath(shared.ledger.ledger_path())
+	except Exception:	# no ledger configured: only the folder roots below apply
+		ledger = None
+	roots = []
+	if ledger:
+		project = getattr(shared.M, "PROJECT", None)
+		inside = isinstance(project, str) and os.path.realpath(ledger).startswith(os.path.join(os.path.realpath(project), ""))
+		name = os.path.relpath(os.path.realpath(ledger), os.path.realpath(project)) if inside else os.path.basename(ledger)
+		roots += [(form, name) for form in {ledger, os.path.realpath(ledger)}]
+	for root, label in ((getattr(shared.M, "STATE", None), "<state>/"), (getattr(shared.M, "PROJECT", None), "")):
+		if isinstance(root, str) and os.path.isabs(root):
+			roots += [(os.path.join(form, ""), label) for form in {os.path.abspath(root), os.path.realpath(root)}]
+	for prefix, label in sorted(roots, key=lambda r: -len(r[0])):
+		text = text.replace(prefix, label)
+	if re.search(r"(?:^|[\s(,:'\"])(?:/|[A-Za-z]:[\\/]|\\\\)", text):
+		return None
+	return ApiError(500, "ledger_error", text)
+
+
 def owns(path):
 	"""True when PATH belongs to the v2 page, its assets or the v2 API."""
 	route = path.split("?", 1)[0]

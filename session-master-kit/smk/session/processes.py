@@ -1,4 +1,5 @@
 """Process table, owner state, session pid and provider detection, detached spawn and load limits."""
+import contextlib
 import os
 import re
 import time
@@ -80,6 +81,12 @@ class proc_table_snapshot:
 		_PROC_SNAP.depth = max(0, getattr(_PROC_SNAP, "depth", 1) - 1)
 		if _PROC_SNAP.depth == 0:
 			_PROC_SNAP.rows = None
+
+
+def ps_snapshot():
+	"""proc_table_snapshot() where each PID lookup starts a `ps` (macOS), else a block that changes nothing: Linux reads /proc per PID
+	and Windows caches its listing, both cheaper than one whole-table read (29 lookups: macOS 410 ms vs 96 ms, Linux 2 ms vs 15 ms)."""
+	return contextlib.nullcontext() if PC.has_proc() or PC.is_windows() else proc_table_snapshot()
 
 
 def snapshot_rows():
@@ -204,13 +211,34 @@ def command_rows():
 		return []
 
 
+_WALK = {"unreadable": False}	# the last parent walk ended at a live process whose table row could not be read
+
+
+def walk_unreadable():
+	"""True when the last session_pid walk of this process stopped at a live process whose ps row stayed unreadable."""
+	return _WALK["unreadable"]
+
+
+def _ps_retry(pid):
+	"""ps(PID); a missing row of a live process (a slow or failed ps) is read twice more before giving up."""
+	info = ps(pid)
+	for pause in (0.2, 0.5):
+		if info or PC.pid_alive(pid) is not True:
+			break
+		time.sleep(pause)
+		info = ps(pid)
+	return info
+
+
 def session_pid_and_provider(start=None):
 	"""10.4.0: nearest ancestor matching Claude, Gemini/Antigravity, or GPT/Codex -> (pid, provider).
 	Fallback: $SESSION_MASTER_PID / $CLAUDE_SESSION_PID / $GEMINI_SESSION_PID / $CODEX_SESSION_PID."""
 	pid = start or os.getppid()
+	_WALK["unreadable"] = False
 	for _ in range(30):
-		info = ps(pid)
+		info = _ps_retry(pid)
 		if not info:
+			_WALK["unreadable"] = PC.pid_alive(pid) is True
 			break
 		ppid, cmd = info
 		prov = detect_provider_cmd(cmd)

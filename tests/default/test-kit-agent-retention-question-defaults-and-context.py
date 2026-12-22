@@ -216,13 +216,12 @@ def mhook(tp, **extra):
 	"""Run the main-session context hook for transcript TP; return its stdout."""
 	d = dict({"session_id": "sess", "transcript_path": tp, "hook_event_name": "UserPromptSubmit"}, **extra)
 	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=context_env, timeout=30, check=True).stdout.decode()
-m1 = transcript(os.path.join(T, "tr", "m1.jsonl"), 100000)	# Claude defaults: soft 115k, hard 150k
+m1 = transcript(os.path.join(T, "tr", "m1.jsonl"), 100000)	# Claude default: hard 150k, no soft limit
 ok(mhook(m1) == "", "main-context: 100k -> no output")
 rc, out = run("--check", m1, script=MCH, env=context_env)
 ok(rc == 0 and "100k" in out and "-> ok" in out, "main-context --check: 100k -> ok (exit 0)")
 m2 = transcript(os.path.join(T, "tr", "m2.jsonl"), 120000)
-o = mhook(m2)
-ok("suggest a new session" in o and "TIME FOR NEW SESSION" not in o, "main-context: 120k -> soft suggestion only")
+ok(mhook(m2) == "", "main-context: 120k -> no output (no soft limit)")
 m3 = transcript(os.path.join(T, "tr", "m3.jsonl"), 310000)
 o = mhook(m3)
 ok("TIME FOR NEW SESSION!" in o and json.loads(o)["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit", "main-context: 310k -> banner rule")
@@ -231,7 +230,7 @@ ok(mhook(a2) == "", "main-context: sub-agent transcript -> no output")
 rc, out = run("--check", m3, script=MCH)
 ok(rc == 2 and "HARD" in out, "main-context --check: 310k -> HARD (exit 2)")
 for f in ("examples/hooks/claude.settings.hooks.example.json", "examples/hooks/claude.settings.hooks.windows.example.json"):
-	ok("main-context-hook.py" in json.dumps(json.load(open(os.path.join(P, f), encoding="utf-8"))["hooks"].get("UserPromptSubmit", [])), f + " has the UserPromptSubmit entry")
+	ok("/hook.sh\\\" main-context" in json.dumps(json.load(open(os.path.join(P, f), encoding="utf-8"))["hooks"].get("UserPromptSubmit", [])), f + " has the UserPromptSubmit entry")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())

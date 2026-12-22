@@ -2,14 +2,14 @@
 """Main-session context hook (opt-in). UserPromptSubmit hook, no matcher.
 
 The master session itself grows expensive too. On EVERY user message this hook reads the last request's context of the MAIN
-session (input + cache_read + cache_creation tokens) and, once it is over the soft limit, adds a line to the session's context:
-  soft (default 200k): suggest a new session at the next natural break (nothing running).
-  hard (default 300k): end EVERY output with the banner line (default `TIME FOR NEW SESSION!`) and hand over now.
-Runs on every user message (UserPromptSubmit), not only at tool calls.
+session (input + cache_read + cache_creation tokens) and, at the master's hard limit, adds ONE reminder to the session's context:
+keep the handover current (hosts that compact on their own), compact now (`auto_compact`), or end every output with the banner
+line (default `TIME FOR NEW SESSION!`) and hand over. There is no soft limit.
+The limit: one hard limit per provider for every model (providers.role_limit(): MAIN_CONTEXT_HARD, provider_rules.<p>.master_context,
+main_context.hard, 150000), capped by the model window. The host's own compaction window is that limit + HOST_MARGIN (34000), so the
+reminder comes first; the PreCompact guard saves the handover where the host has that hook.
 Sub-agents are skipped (agent_id in the hook input or a sidechain/subagents transcript): context-cap-hook.py handles them.
-Per-model limits: a limit applied to the model of the transcript's last request (dashboard Apply button, `master.py context-tune
---apply MODEL`) replaces the configured one. The tuning (opt-in "context_tuning"; `master.py context-tune` or this hook, once the
-cached result is older than context_tuning.max_age_hours) only recommends (context_tuning.py, formula there).
+The tuning (opt-in "context_tuning") only recommends; this hook never writes a limit or a host setting.
 Compaction (opt-in "auto_compact"): at the hard limit the session is told to rewrite the handover and ask the user for the provider's
 compaction command instead of a new session, but only once the master is idle and ready (`master.py compact-ready`: no running
 agents or processes, no unread inbox, handover not stale, no merge in progress, no activity for idle_seconds; until then one
@@ -17,11 +17,11 @@ agents or processes, no unread inbox, handover not stale, no merge in progress, 
 added back on the next prompt.
 
 Config (optional) session-master-kit/session-master-config.json (or the older .claude/session-master-config.json):
-  "main_context": {"soft": 200000, "hard": 300000, "banner": "TIME FOR NEW SESSION!", "enabled": true,
-                   "auto_compact": {"enabled": true, "claude_settings": PATH, "require_idle": true, "idle_seconds": 30}},
-  "context_tuning": {"enabled": true, "min_hard_limit": {"top": 200000, ...}, "window_days": 7, "change_threshold": 0.1, ...}
-Env: MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
-Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk soft/hard -> ok|SOFT|HARD" (exit 0 = under soft, 1 = soft, 2 = hard).
+  "main_context": {"hard": 150000, "banner": "TIME FOR NEW SESSION!", "enabled": true,
+                   "auto_compact": {"enabled": true, "require_idle": true, "idle_seconds": 30}},
+  "context_tuning": {"enabled": true, "window_days": 7, "change_threshold": 0.1, ...}
+Env: MAIN_CONTEXT_HARD overrides, MAIN_CONTEXT_OFF=1 disables. Fails open: any error -> exit 0, no output.
+Manual: main-context-hook.py --check TRANSCRIPT  -> "context Nk, hard Nk -> ok|HARD" (exit 0 = under the hard limit, 2 = at or above it).
 """
 import os
 import sys

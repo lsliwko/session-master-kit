@@ -122,7 +122,7 @@ class Delivery(Folder):
 
 
 class MainContext(Folder):
-	"""main-context-hook helpers: provider block, changed-only lines, soft steps, the hard line where the host compacts."""
+	"""main-context-hook helpers: provider block, changed-only lines, the one reminder at the hard limit, the hard line where the host compacts."""
 
 	def setUp(self):
 		"""Point the hook state at the private folder."""
@@ -155,30 +155,44 @@ class MainContext(Folder):
 		tier_notice.reset(self.state, "s1")
 		self.assertEqual(HOOK.changed_only("s1", "inbox", "inbox: 2 unread"), "inbox: 2 unread")
 
-	def test_soft_line_once_then_every_10k(self):
-		"""The soft-limit line is due on reaching the soft limit and again at each further 10k tokens."""
-		due = lambda ctx: HOOK.soft_step_due("s1", ctx, 115000, 150000)
-		self.assertEqual([due(c) for c in (115000, 118000, 124999, 125000, 131000, 135500)], [True, False, False, True, False, True])
-		self.assertTrue(due(100000))
-		self.assertTrue(due(152000))
-		self.assertTrue(HOOK.soft_step_due("s1", 120000, 0, 150000))
-
-	def test_message_leaves_out_a_soft_line_that_is_not_due(self):
-		"""soft_due False drops the soft-limit line only."""
-		with patch.object(HOOK, "limits_for", return_value=(100000, 150000, "TIME FOR NEW SESSION!")):
-			with_line = HOOK.message(120000, soft_due=True) or ""
-			without = HOOK.message(120000, soft_due=False) or ""
-		self.assertIn("CONTEXT", with_line)
-		self.assertNotIn("CONTEXT 120k", without)
+	def test_no_line_below_the_hard_limit(self):
+		"""Nothing is said below the hard limit; at the limit the reminder comes on every prompt."""
+		with patch.object(HOOK, "limits_for", return_value=(150000, "TIME FOR NEW SESSION!")):
+			for ctx in (100000, 120000, 149999):
+				self.assertNotIn("CONTEXT", HOOK.message(ctx) or "")
+			for _ in range(2):
+				self.assertIn("CONTEXT 150k >= 150k", HOOK.message(150000))
 
 	def test_hard_line_where_the_host_compacts(self):
 		"""A held compaction window replaces the new-session ask with a keep-the-handover-current line."""
 		with patch.object(HOOK, "compact_mode", return_value=None), patch.object(HOOK, "native_window", return_value=184000):
 			line = HOOK.hard_message(151000, 150000, "TIME FOR NEW SESSION!", "claude")
-		self.assertIn("compacts this session at 184k", line)
+		self.assertIn("compacts this session at about 150k", line)	# the window minus the provider's margin
 		self.assertNotIn("NEW SESSION", line)
 		with patch.object(HOOK, "compact_mode", return_value=None), patch.object(HOOK, "native_window", return_value=None):
 			self.assertIn("TIME FOR NEW SESSION!", HOOK.hard_message(151000, 150000, "TIME FOR NEW SESSION!", "claude"))
+
+	def transcript(self, *pre_tokens, trigger="auto"):
+		"""A Claude transcript with one compaction boundary per PRE_TOKENS and a last request of 160k; return its path."""
+		fd, path = tempfile.mkstemp(suffix=".jsonl", dir=self.state)	# a new file each time: the boundary reader caches per path
+		os.close(fd)
+		lines = [{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-01-01T10:0%d:00Z" % i,
+		          "compactMetadata": {"trigger": trigger, "preTokens": n, "postTokens": 20000}} for i, n in enumerate(pre_tokens)]
+		lines.append({"type": "assistant", "message": {"id": "m", "model": "claude-opus-5-5", "usage": {"input_tokens": 100,
+		              "cache_read_input_tokens": 159900, "cache_creation_input_tokens": 0, "output_tokens": 50}}})
+		Path(path).write_text("".join(json.dumps(x) + "\n" for x in lines))
+		return path
+
+	def test_measured_compactions_against_the_setting(self):
+		"""The hard line warns when this session's automatic compactions came far from the held window's point."""
+		hard = lambda path: HOOK.hard_message(160000, 150000, "TIME FOR NEW SESSION!", "claude", path=path)
+		with patch.object(HOOK, "compact_mode", return_value=None), patch.object(HOOK, "native_window", return_value=184000):
+			line = hard(self.transcript(266400, 268300))
+			self.assertIn("about 150k", line)
+			self.assertIn("last automatic compaction came at 268k", line)
+			self.assertIn("reads the window when a session starts", line)
+			for quiet in (self.transcript(151200), self.transcript(), self.transcript(90000, trigger="manual")):
+				self.assertNotIn("automatic compaction", hard(quiet))	# near the point, none, or only manual ones
 
 
 class PromptLines(Folder):

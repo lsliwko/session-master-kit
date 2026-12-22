@@ -390,14 +390,43 @@ def is_object(row):
 	return isinstance(row, dict)
 
 
+def iter_rows(path, damaged=None):
+	"""Yield the JSON objects of the JSONL file PATH line by line: neither the whole file nor its raw lines are held next to the rows.
+	OS errors (also a missing file) are raised; DAMAGED (a list) collects the numbers of the lines that are not JSON objects."""
+	end, n = time.monotonic() + _READ_RETRY_SECONDS, 0
+	while True:
+		try:
+			f = open(path, "rb")
+			break
+		except PermissionError:	# a Windows sharing violation (a replace in progress), as in _read_bytes
+			if not PC.is_windows() or time.monotonic() >= end:
+				raise
+			time.sleep(PC.backoff(n, 0.005, 0.1))
+			n += 1
+	with f:
+		for i, raw in enumerate(f, 1):
+			raw = raw.strip()
+			if not raw:
+				continue
+			try:
+				row = json.loads(raw.decode("utf-8"))
+			except Exception:
+				row = None
+			if isinstance(row, dict):
+				yield row
+			elif damaged is not None:
+				damaged.append(i)
+
+
 def read_rows(path):
 	"""Return the JSON objects of the JSONL file PATH ([] when it is missing or unreadable); damaged lines are skipped and reported."""
+	damaged = []
 	try:
-		lines = read_jsonl(path, is_object)
+		rows = list(iter_rows(path, damaged))
 	except OSError:
 		return []
-	report_damaged(path, [i for i, row, _ in lines if row is None])
-	return [row for _, row, _ in lines if row is not None]
+	report_damaged(path, damaged)
+	return rows
 
 
 def report_damaged(path, numbers):

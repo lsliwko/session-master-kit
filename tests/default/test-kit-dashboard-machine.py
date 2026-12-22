@@ -167,6 +167,9 @@ class MachineProjects(unittest.TestCase):
 			with patch.object(kit_cli, "_child_env", return_value={}), patch.object(ownership, "launch") as launch:
 				self.assertEqual(kit_cli.cmd_dashboard(["--dir", str(self.home)]), 0)
 				launch.assert_not_called()
+				launch.return_value = dict(pid=43, port=8113)
+				self.assertEqual(kit_cli.cmd_dashboard(["--dir", str(self.home), "--own"]), 0)	# the project's own server
+				launch.assert_called_once()
 				self.assertEqual(kit_cli.cmd_dashboard(["--dir", str(self.home), "--stop"]), 1)
 				self.assertTrue(marker.exists())
 			server.main(["--port", "8112"])

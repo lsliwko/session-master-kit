@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the default pack on Linux in Docker: python:3.12-slim WITHOUT procps (no `ps`: /proc path),
-# python:3.12-slim WITH procps (only the test files of tests/procps-files.txt: the process-table tests), and python:3.8-slim (oldest supported Python).
+# python:3.12-slim WITH procps (only the test files of tests/procps-files.txt: the process-table tests), and python:3.15-slim (newest stable Python).
 # Usage: tests/test-kit-linux.sh [KIT_FOLDER]   (needs Docker running; images are pulled on first use)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 KIT="${1:-$(cd "$HERE/.." && pwd)}"
@@ -12,5 +12,5 @@ run() { # IMAGE LABEL PRE-COMMAND
 }
 run python:3.12-slim "no procps" ""
 run python:3.12-slim "with procps" "apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq procps >/dev/null 2>&1; export TEST_KIT_ONLY_FILE=/kit/tests/procps-files.txt;"
-run python:3.8-slim "python 3.8" ""
+run python:3.15-slim "python 3.15" ""
 exit $rc

@@ -42,7 +42,8 @@ for rel in service_modules():
 	if rel.split("/")[0] in ("session", "agents"):
 		ok(not re.search(r"\bplugin_(event|print|lines)\(", text), "%s calls the plugin host only through signals" % rel)
 	uses = [l for l in text.splitlines() if "__file__" in l]
-	ok(not uses, "%s does not use __file__" % rel, uses)
+	if rel != "session/shared_queue":	# it sends its own source to the remote machine
+		ok(not uses, "%s does not use __file__" % rel, uses)
 
 # cut 2: take_lock writes the lock without the hints; claim prints them
 proj = tkit.temp_project("kit-cuts61-")

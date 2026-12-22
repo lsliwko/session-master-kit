@@ -32,8 +32,14 @@ def cmd_proc_add(name, a):
 
 
 def cmd_agent_add(name, a):
-	"""agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME] [--est D] [--work-dir DIR | --no-work-dir]: register a sub-agent."""
+	"""agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME] [--est D] [--work-dir DIR | --no-work-dir] [--context-limit N|research|max]:
+	register a sub-agent. Top and deep models (--model) need --context-limit unless an earlier entry of the agent has one."""
 	a, wd_opts = checks._agent_add_split(a)
+	limit = wd_opts.pop("context_limit", None)
+	if limit is not None:
+		ctx = _submod("agent_context")
+		tokens, reason = ctx._parse(ctx.manual_limit(limit), wd_opts.get("provider") or "claude", wd_opts.get("model"))
+		wd_opts["context_limit"] = {"tokens": tokens, "reason": reason}
 	if not (len(a) in (6, 8) and a[0] == "--from" and a[4] == "--status" and (len(a) == 6 or a[6] == "--task")):
 		return table.NO_MATCH
 	workdirs.check_job_name(a[2])
@@ -44,16 +50,9 @@ def cmd_agent_add(name, a):
 	tasks = _submod("ledger").parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
 	overview.load_warnings(skip_agent=a[2])
 	wdir = workdirs.make_work_dir(a[2], wd_opts.pop("work_dir"), wd_opts.pop("no_work_dir"))
-	registry.agent_add(a[1], a[2], a[3], status, tasks=tasks, work_dir=wdir, **wd_opts)
+	registry.agent_add(a[1], a[2], a[3], status, tasks=tasks, work_dir=wdir, require_limit=True, **wd_opts)
 	if wdir:
 		print(f"work dir: {wdir}")
-
-
-def cmd_worker(name, a):
-	"""Dispatch test commands with the registry of this master."""
-	from smk.base import flat
-	from smk.workers import cli
-	return cli.command(flat.MASTER, a)
 
 
 def cmd_agent_device(name, a):

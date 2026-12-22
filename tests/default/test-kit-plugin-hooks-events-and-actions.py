@@ -345,7 +345,7 @@ for name in ("examples/hooks/claude.settings.plugin-hooks.example.json", "exampl
 	except Exception:
 		good = False
 	ok(good, name + ": valid JSON with all 10.1.0 plugin hook entries")
-ok("python -I" in open(os.path.join(P, "examples/hooks/claude.settings.plugin-hooks.windows.example.json")).read(), "windows plugin-hooks example uses python")
+ok("/hook.sh\\\" prompt-hook" in open(os.path.join(P, "examples/hooks/claude.settings.plugin-hooks.windows.example.json")).read(), "windows plugin-hooks example uses the hook launcher")
 
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())

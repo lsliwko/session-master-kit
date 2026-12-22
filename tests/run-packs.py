@@ -16,9 +16,13 @@ import traceback
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PYTHON = [sys.executable, "-I", "-B", "-X", "utf8"]
+_GATE = str(ROOT / "session-master-kit" / "kit_loader.py")	# its Python 3.12+ gate starts this run again with a newer Python
+if os.path.isfile(_GATE):	# a test-only checkout may not carry it
+	exec(compile(Path(_GATE).read_bytes(), _GATE, "exec"), {"__name__": "smk_python_gate", "__file__": _GATE})
+PYTHON =[sys.executable, "-I", "-B", "-X", "utf8"]
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+os.environ.setdefault("SESSION_MASTER_SERVER", "off")	# writes run in-process; the server checks turn it on for their own copy
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 from smk.base import platform_compat as pc  # noqa: E402
 sys.path.pop(0)
@@ -175,7 +179,7 @@ def coverage_guard(modules, jobs, command):
 	smoke_only = "--smoke" in command or any(a == "--pack" and b == "smoke" for a, b in zip(command, command[1:]))
 	full = integration or modules == "all" or (
 		"--only" not in command and not any(a.startswith("--only=") for a in command)
-		and not smoke_only and any(Path(a).name in ("tests.sh", "tests.bat", "run-packs.py", "run-parallel.py", "test-kit.sh")
+		and not smoke_only and any(Path(a).name in ("run-packs.py", "run-parallel.py", "test-kit.sh")
 		                                      for a in command))
 	serial = jobs == "1" or "--jobs=1" in command or any(a == "--jobs" and b == "1" for a, b in zip(command, command[1:]))
 	if full and serial and os.environ.get("SMK_ALLOW_SERIAL_COVERAGE") != "1":
@@ -203,7 +207,7 @@ def main(args):
 	if len(args) == 2 and args[0] == "--pack" and args[1] in ("smoke", "default", "integration"):
 		packs = (args[1],)
 	if packs is None:
-		print("usage: tests.sh | tests.bat [--jobs N] [--tmpfs] [--smoke | --integration | --pack NAME]", file=sys.stderr)
+		print("usage: run-packs.py [--jobs N] [--tmpfs] [--smoke | --integration | --pack NAME]", file=sys.stderr)
 		return 2
 	work = worker_dir()
 	if mac_full_guard(work, "integration" in packs):

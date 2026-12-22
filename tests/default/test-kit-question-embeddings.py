@@ -11,6 +11,8 @@ import sys
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashfix as F
@@ -96,7 +98,7 @@ class LocalQuestions(unittest.TestCase):
 
 	def test_switches(self):
 		"""Questions always retain keyword matches, while setup follows whichever source is enabled."""
-		from smk.dashboard import api_panels, embedding_queue
+		from smk.dashboard import api_panels
 		self.assertTrue(all(api_panels._panel_sqlite({}, [])[key] for key in ("semantic_docs", "semantic_questions")))
 		self.save(semantic_questions=False)
 		self.assertEqual([r["id"] for r in self.search()], [1, 3])
@@ -104,14 +106,9 @@ class LocalQuestions(unittest.TestCase):
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.save(semantic_docs=False)
 		self.assertEqual([r["id"] for r in self.search()], [1, 2, 3])
-		previous = dict(model="qwen3-embedding:4b-q8_0", keyword={"hits": 1}, semantic={"hits": 2}, hybrid={"hits": 3})
-		with patch.object(embedding_queue, "docs_benchmark", return_value=previous):
-			panel = api_panels._panel_sqlite({"general_settings": self.settings}, [])
+		panel = api_panels._panel_sqlite({"general_settings": self.settings}, [])
 		self.assertFalse(panel["semantic_docs"])
 		self.assertTrue(panel["semantic_questions"])
-		self.assertIsNone(panel["docs_benchmark"]["semantic"])
-		self.assertIsNone(panel["docs_benchmark"]["hybrid"])
-		self.assertEqual(panel["docs_benchmark"]["keyword"], previous["keyword"])
 		self.save(semantic_questions=False, ollama_embed_model="")
 		self.assertTrue(self.status()["needs_setup"])
 		self.save(semantic_questions=False, semantic_docs=False, ollama_embed_model="")
@@ -149,15 +146,13 @@ class LocalQuestions(unittest.TestCase):
 		vectors = [[10, -5, 0], [3, -1, 1], [1, -1, 0], [1, 0, 2], [-2, 1, 0]]
 		self.answer = lambda text: query if text == "probe" else vectors[int(text)]
 		candidates = [(dict(id=i, title="", topic="", snippet=""), [str(i)]) for i in range(len(vectors))]
-		scores = [helper_llm._cosine(query, v) for v in vectors]
+		scores = [sum(a * b for a, b in zip(query, v)) / (math.hypot(*query) * math.hypot(*v)) for v in vectors]
 		expected = sorted((i for i, score in enumerate(scores) if score >= max(0.45, max(scores) - 0.15)),
 		                  key=scores.__getitem__, reverse=True)
 		key = search.configured()
-		for dot in (getattr(math, "sumprod", None), None):
-			with patch.object(math, "sumprod", dot, create=True):
-				rows, reason = search._matches(key, "probe", candidates)
-			self.assertEqual(reason, "")
-			self.assertEqual([row["id"] for row in rows], expected)
+		rows, reason = search._matches(key, "probe", candidates)
+		self.assertEqual(reason, "")
+		self.assertEqual([row["id"] for row in rows], expected)
 		with patch.object(math, "hypot", wraps=math.hypot) as length:
 			reference, cached = search.local_vectors(key, ["0"], math.inf, "probe")
 			self.assertEqual(length.call_count, 1)

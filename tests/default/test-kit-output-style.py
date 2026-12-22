@@ -67,8 +67,7 @@ class TestOutputStyle(unittest.TestCase):
 		              result["message"].splitlines())
 		self.assertIn("how to set Claude Code output style in this project only", result["message"])
 		self.assertIn("no permission", result["message"])
-		self.assertIn("python3 -I session-master-kit/master.py context-tune --apply-claude --settings .claude/settings.local.json",
-		              result["message"].splitlines())
+		self.assertNotIn("context-tune", result["message"])	# the exact line to change, no command
 		self.assertNotIn("compaction settings", result["warning"])
 		self.assertEqual(before, self.snapshot())
 

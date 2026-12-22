@@ -55,13 +55,12 @@ def sequence(seed=7, count=COMMANDS):
 			cmds.append(rnd.choice([
 				["t-status", str(t), "doing: step %d" % i], ["t-status", str(t), "doing: other %d" % i], ["t-pause", str(t), "reason %d" % i], ["t-resume", str(t)],
 				["t-block", str(t), "--on", "Q%d" % q, "note"], ["t-tokens", str(t), str(rnd.randint(1000, 90000)), "--seconds", str(rnd.randint(5, 900)), "--model", "m%d" % (i % 3), "--agent", "a%d" % (i % 4)],
-				["t-amend", str(t), "more %d" % i], ["t-size", str(t), "--files", str(i % 7), "--plus", str(i), "--minus", str(i // 2)], ["t-done", str(t), "result %d" % i],
+				["t-amend", str(t), "more %d" % i], ["t-done", str(t), "result %d" % i],
 				["t-reopen", str(t), "--reason", "again %d" % i], ["t-prerelease", str(t), "pre"], ["t-postrelease", str(t), "post"], ["t-set", str(t), "--category", CATS[i % 4]],
-				["t-wait", str(t), "start", "--reason", "question"], ["t-wait", str(t), "end"], ["t-link", str(t), "--q", str(q)], ["t-check", str(t), "--run", "r%d" % i, "--passed", "3", "--failed", str(i % 2)],
+				["t-link", str(t), "--q", str(q)],
 				["q-edit", str(q), "--title", "Edited %d" % i], ["q-reply", str(q), "--ask", "reply %d" % i], ["q-answer", str(q), "answer %d" % i], ["q-reopen", str(q), "more %d?" % i],
-				["q-handled", str(q), "noted"], ["q-topic", str(q), "topic%d" % (i % 4)], ["q-read", str(q)], ["q-cost", str(q), "--tokens", str(i * 10)], ["q-asked", str(q)],
-				["q-ask", "--topic", "t%d" % (i % 3), "Author asks %d" % i], ["q-done", str(q), "closed %d" % i], ["q-review", str(q), "approve", "A"],
-				["t-redo", str(t), "--reason", "redo %d" % i], ["t-spend", str(t), "--usd", "1.5"], ["post", "--from", "w", "report %d" % i],
+				["q-handled", str(q), "noted"], ["q-read", str(q)], ["q-asked", str(q)],
+				["q-done", str(q), "closed %d" % i], ["t-spend", str(t), "--usd", "1.5"], ["post", "--from", "w", "report %d" % i],
 			]))
 	return cmds
 

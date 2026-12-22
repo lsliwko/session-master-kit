@@ -83,7 +83,7 @@ for host, name in installer._HOOK_HOSTS.items():
 		groups = json.loads(path.read_bytes())["hooks"]["PreToolUse"]
 		commands = [h["command"] for g in groups for h in g["hooks"]]
 		ok(sum(cmd.endswith(" hook") for cmd in commands) == 1 and
-		   sum("write-gate-hook.py" in cmd for cmd in commands) == 1, "a broader matcher keeps one command audit")
+		   sum(cmd.endswith(" write-gate") for cmd in commands) == 1, "a broader matcher keeps one write gate")
 		ok(merge_file(fresh, kit, host, provider).startswith("unchanged"), "broader matcher stays stable")
 	report = hook_status(fresh, kit, Path(case.state), host)
 	ok(report["hosts"][0]["configured"] == "yes" and not report["warnings"], "diagnose " + host)

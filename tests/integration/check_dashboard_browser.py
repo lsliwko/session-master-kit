@@ -403,15 +403,17 @@ async function checkView() {
 }
 
 try {
+  // A busy machine can need far more than the usual second to start Chrome: wait up to 90 s while the Chrome process lives.
   let target;
-  for (let i = 0; i < 60 && !target; i++) {
+  const running = () => chrome.exitCode === null && chrome.signalCode === null;
+  for (const end = Date.now() + 90000; !target && running() && Date.now() < end;) {
     await sleep(200);
     try {
       const port = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
       if (port) target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page');
     } catch (_) {}
   }
-  if (!target) throw new Error('Chrome did not start');
+  if (!target) throw new Error(running() ? 'Chrome did not start within 90 s' : `Chrome did not start (exited: ${chrome.exitCode ?? chrome.signalCode})`);
   ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise(r => ws.addEventListener('open', r));
   ws.addEventListener('message', ev => {
@@ -2215,15 +2217,15 @@ def _run_browser(view_only=False):
 					for width in (1280, 390):
 						for theme in ("light", "dark"):
 							topic = f"Plan {width} {theme}"
-							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Decision for {width} {theme}", check=True)[1]
+							out = f.ask(f"Decision for {width} {theme}", "home", topic)[1]
 							n = out.splitlines()[-1].split()[0]
 							f.cli("q-reply", n, "--ask", "--default", "b", "Which format? (a) Brief (b) Detailed", check=True)
-							out = f.cli("q-ask", "--project", "home", "--topic", topic, f"Reply for {width} {theme}", check=True)[1]
+							out = f.ask(f"Reply for {width} {theme}", "home", topic)[1]
 							n = out.splitlines()[-1].split()[0]
 							f.cli("q-reply", n, "The detailed format is ready to review.", check=True)
 					# Q1 is master-opened, so it is pinned green; a question waiting for the master keeps the Delivery header and its switch.
-					f.cli("q-ask", "--project", "home", "--topic", "Delivery", "Delivery follow-up", check=True)
-					out = f.cli("q-ask", "--project", "home", "--topic", "Export green", "Export green topic", check=True)[1]
+					f.ask("Delivery follow-up", "home", "Delivery")
+					out = f.ask("Export green topic", "home", "Export green")[1]
 					f.cli("q-reply", out.splitlines()[-1].split()[0], "Done.", check=True)
 					_picture_questions(f)
 					_bar_tasks(f)

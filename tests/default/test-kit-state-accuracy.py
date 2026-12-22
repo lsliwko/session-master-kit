@@ -8,6 +8,8 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "session-master-kit"))
@@ -376,8 +378,9 @@ class Progress(unittest.TestCase):
 		          dict(kind="t", id=1, event="add", title="New", text="Work", on=["Q3"])]
 		def save():
 			"""Replace the isolated ledger with the next fixture revision."""
-			from smk.ledger import records, revisions
+			from smk.ledger import records, revisions, store
 			path.write_bytes(b"")
+			Path(store._database_for(path)).unlink(missing_ok=True)	# accept the emptied file
 			for event in events:
 				revisions.publish(path, records.command(revisions.load(path), [event]))
 		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(view)):

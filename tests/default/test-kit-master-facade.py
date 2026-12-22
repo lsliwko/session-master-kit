@@ -43,7 +43,7 @@ def project(label):
 	proj, state = os.path.join(TMP, label, "proj"), os.path.join(TMP, label, "state")
 	os.makedirs(os.path.join(proj, ".claude"))
 	kit = tkit.copy_kit(os.path.join(proj, "session-master-kit"), tkit.kit_dir(root=ROOT), skip=("__pycache__", ".DS_Store"))
-	env = {"CLAUDE_PROJECT_DIR": proj, "CLAUDE_MASTER_DIR": state, "MASTER_NO_CAFFEINE": "1", "MASTER_NO_STATS": "1", "MASTER_NO_PLUGINS": "1",
+	env = {"CLAUDE_PROJECT_DIR": proj, "CLAUDE_MASTER_DIR": state, "SESSION_MASTER_SERVER": "off", "MASTER_NO_CAFFEINE": "1", "MASTER_NO_STATS": "1", "MASTER_NO_PLUGINS": "1",
 	       "CLAUDE_SESSION_PID": str(os.getppid()), "SESSION_MASTER_PID": str(os.getppid())}	# this process is no agent session: its live parent stands in (the kit refuses the process's own id)
 	KITS[proj] = kit
 	return proj, state, env

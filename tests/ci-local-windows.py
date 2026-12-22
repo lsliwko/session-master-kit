@@ -29,7 +29,7 @@ def windows_steps(text):
         cmds = []
         for ln in lines:
             ln = ln.strip()
-            if ln.startswith(("python", "tests.bat ")):
+            if ln.startswith("python"):
                 cmds.append(re.sub(r"\s+2>&1\s*\|.*$", "", ln))
         if cmds:
             steps.append((name.group(1).strip(), cmds, "continue-on-error: true" in chunk))

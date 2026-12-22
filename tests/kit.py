@@ -9,7 +9,7 @@ path, and the file also runs from a sandbox copy or an unpacked release):
     sys.path.pop(0)
 
 The file is no test: the runners only take `test*` files from tests/default and the integration runner lists its own files.
-Standard library only, Python 3.8 syntax. Plain functions, no framework.
+Standard library only, Python 3.12+. Plain functions, no framework.
 
     load("master")                  fresh module object of a kit module, by its public name
     load_path(name, path)           the same for any file (plugins, examples, files of a kit copy)
@@ -22,6 +22,7 @@ Standard library only, Python 3.8 syntax. Plain functions, no framework.
     copy_kit(dest)                  copy of the kit tree; copy_modules(dest, names) copies single modules
     ok(cond, what) / failures()     PASS / FAIL lines, count of failed checks
     run_script(path, args, ...)     run a Python file in isolated mode; free_port(), write(), read()
+    drop_ledger_database(...)       delete the project ledger's database after a test edits or empties the ledger file by hand
 """
 import atexit
 from contextlib import contextmanager, ExitStack
@@ -44,6 +45,7 @@ from xml.parsers.expat import ExpatError
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
+os.environ.setdefault("SESSION_MASTER_SERVER", "off")	# writes run in-process; the server checks turn it on for their own copy
 KIT_FOLDER = "session-master-kit"
 KIT = os.path.join(ROOT, KIT_FOLDER)
 
@@ -436,6 +438,8 @@ def clean_env(**extra):
 	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "SMK_AGENT_"))
 	       and not k.endswith(("_MASTER_DIR", "_PROJECT_DIR", "_RAG_DIR"))}
 	env.pop("AGENT_ROOT", None)
+	# kept through the cleaning: without it a fixture's writes start a real server that outlives the fixture's folder
+	env["SESSION_MASTER_SERVER"] = os.environ.get("SESSION_MASTER_SERVER", "off")
 	env.update(extra)
 	return env
 
@@ -523,6 +527,24 @@ def read(path):
 	"""Return the text of PATH."""
 	with open(path, encoding="utf-8") as f:
 		return f.read()
+
+
+def drop_ledger_database(ledger=None, state=None):
+	"""Delete the SQLite index of the project ledger, as a user does to accept a ledger file edited or emptied by hand (the next
+	command rebuilds it from the file). LEDGER: the database of that path in the kit loaded in this process; STATE: every
+	database below the state folder of a kit run as a command."""
+	paths = []
+	store = sys.modules.get("smk.ledger.store")
+	if ledger is not None and store is not None:
+		db = store._database_for(str(ledger))
+		paths += [db] if db else []
+	if state is not None:
+		folder = os.path.join(str(state), "ledger-store")
+		paths += [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".sqlite")] if os.path.isdir(folder) else []
+	for db in paths:
+		for name in (db, db + "-journal", db + "-wal", db + "-shm"):
+			if os.path.exists(name):
+				os.remove(name)
 
 
 def _isolate_direct_test():

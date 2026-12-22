@@ -43,7 +43,7 @@ SOLO = {}
 TIMINGS = tkit.timings("default")
 SLOW_FIRST = sorted(TIMINGS, key=TIMINGS.get, reverse=True)
 SHARDS = {"test-kit-" + name + ".py": 2 for name in (
-	"search-ways", "search-mcp", "doc-search", "code-search", "copies-refresh", "compact",
+	"doc-search", "code-search", "copies-refresh", "compact",
 	"agent-run", "cli-help-inbox-and-agent-watchdog", "session-stats-search-and-context-cap",
 )}
 
@@ -64,7 +64,6 @@ NOT_PORTABLE = {
 	"test-kit-handover-skills.py": "reads or ends processes with ps / pkill / POSIX signals",
 	"test-kit-helper-clis.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-hooks-edge.py": "relies on Unix file modes, `sleep` or fcntl",
-	"test-kit-host-telemetry.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-installer-merge.py": "relies on Unix file modes, `sleep` or fcntl",
 	"test-kit-lock-lease.py": "starts bash or a shell script",
 	"test-kit-master-lock-edge.py": "reads or ends processes with ps / pkill / POSIX signals",

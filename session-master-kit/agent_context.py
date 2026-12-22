@@ -8,13 +8,38 @@ M = globals().get("M")
 
 
 def manual_limit(value):
-	"""Parse a positive integer token count before the brief writes any state."""
+	"""Parse --context-limit before the brief writes any state: a positive token count (int), `research` or `max` (str), or None."""
 	if value is None:
 		return None
-	value = M.P.safe_int(value, 0) if re.fullmatch(r"[0-9]+", str(value)) else 0
+	text = str(value).strip().lower()
+	if text in ("research", "max"):
+		return text
+	value = M.P.safe_int(text, 0) if re.fullmatch(r"[0-9]+", text) else 0
 	if value <= 0:
-		raise KitError("--context-limit needs a positive integer token count")
+		raise KitError("--context-limit needs a positive token count, `research` or `max` (e.g. --context-limit 150000)")
 	return value
+
+
+def _parse(manual, provider, model):
+	"""Return (tokens, reason) of the MANUAL limit for MODEL of PROVIDER; KitError with the allowed range when it does not fit."""
+	try:
+		return M.P.parse_context_limit(manual, provider, model, M.CONFIG, M.P.saved_settings(M.STATE, M.CONFIG))
+	except ValueError as ex:
+		raise KitError(str(ex))
+
+
+def require(provider, model, manual):
+	"""Refuse a job on a top or deep MODEL without a context limit (one line, with an example), and a MANUAL limit outside the allowed
+	range; before any state is written. Follow-ups (`--continue`) inherit their limit and do not call this."""
+	if manual is not None:
+		_parse(manual, provider, model)
+		return
+	need, tier, hint = M.P.requires_context_limit(provider, model, M.P.saved_settings(M.STATE, M.CONFIG), M.CONFIG)
+	if need:
+		raise KitError(M.P.context_limit_missing(provider, model, tier))
+	if hint:
+		import sys
+		print("# " + hint, file=sys.stderr)
 
 
 def _estimates():
@@ -71,7 +96,7 @@ def choose(provider, model, tasks, kind, manual=None, previous=None):
 	"""Return the assigned limit and reason, or an empty mapping to keep the existing default."""
 	cfg = M.CONFIG.get("context_cap")
 	if manual is not None:
-		tokens, reason = manual, "manual override"
+		tokens, reason = _parse(manual, provider, model)
 	elif previous:
 		tokens, reason = previous["tokens"], previous["reason"]
 	elif isinstance(cfg, dict) and cfg.get("estimate_per_agent") is True:

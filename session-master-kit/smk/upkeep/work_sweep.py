@@ -32,7 +32,6 @@ import time
 from smk.base import timefmt
 from smk.agents import workdirs
 from smk.upkeep import agent_completion, artifacts
-from smk.workers import records as workers
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -150,7 +149,6 @@ class Context:
 		if grace_hours is not None:
 			self.cfg["grace_hours"] = float(grace_hours)
 		self.agents = _agents(guarded_rows)
-		self.worker_jobs = workers.active_jobs(M)
 		self.keep, self.keep_error = None, None
 		try:
 			self.keep = M.keep_jobs(known_jobs=self.agents, strict=True)
@@ -269,8 +267,6 @@ def _reference_reason(ctx, e, seen):
 def _agent_reason(ctx, job, at_done=False):
 	"""Return (entries, reason to keep or None) for JOB, considering agent activity before the keep-list and linked tasks."""
 	entries = ctx.entries_of(job)
-	if any(e.get("agent") in ctx.worker_jobs for e in entries):
-		return entries, "test worker still active"
 	if not entries:
 		return [], "agent unknown (not in the agent registry)"
 	if any(e.get("archived") and not e.get("held") for e in entries):
@@ -567,8 +563,6 @@ def summary_line(n, size, failed):
 
 def run(dry=False, grace_hours=None, out=print):
 	"""The sweep over all known folders. Dry: print every folder with size and reason, delete nothing. Return the log line or None."""
-	if not dry:
-		workers.sweep(M)
 	ctx = Context(grace_hours=grace_hours)
 	items, unknown = collect(ctx)
 	if dry:
@@ -603,7 +597,6 @@ def complete(name, out=print):
 	"""Called by agent-done: remove the folders of the agent NAME when `decide` allows it; otherwise print why they stay (the sweep
 	tries again). Never raises."""
 	try:
-		workers.sweep(M)
 		cfg = settings()
 		ctx = Context() if cfg["enabled"] else None
 		st = _read_state()
@@ -633,7 +626,6 @@ def loop_step(now=None):
 	"""One round of the master's task loop: try the folders of agents seen finished for the first time, then run the periodic sweep when
 	its interval is over. Return a log line when something was removed (else None). Never raises; a failed delete never stops the loop."""
 	try:
-		workers.sweep(M)
 		cfg = settings()
 		if not cfg["enabled"]:
 			return None

@@ -56,7 +56,16 @@ if mode == "error":
 if mode == "garbage":
 	print("not json")
 	sys.exit(0)
-print(json.dumps(doc))
+# Like the CLI: each time the session is woken after its end adds a result that counts only that part; json prints the last message,
+# json with --verbose all of them.
+legs = [doc]
+if mode == "woken":
+	legs.insert(0, dict(doc, result="first part", usage={"input_tokens": 10, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 3000,
+	                                                     "output_tokens": 40}))
+if "--verbose" in args:
+	print(json.dumps([{"type": "system", "subtype": "init", "session_id": os.environ["FAKE_SESSION"]}] + legs))
+else:
+	print(json.dumps(legs[-1]))
 sys.exit(int(os.environ.get("RC", 0)))
 '''
 
@@ -148,6 +157,14 @@ class AgentRunClaude(unittest.TestCase):
 		for row, follow_up in zip(self.rows(), (False, True)):
 			self.assertEqual((row["provider"], row["session"], row["tokens"], row["status"], row["exit"], row["follow_up"]),
 			                 ("claude", SESSION, 1106, "SUCCESS", 0, follow_up))
+
+	def test_woken_session_counts_every_part(self):
+		"""A session woken again after its end (a background task finished) reports one result per part: the tokens add up."""
+		self.env["FAKE_MODE"] = "woken"
+		result = self.run_job("job", self.brief, "--provider", "claude")
+		self.assertEqual(result.returncode, 0, result.stderr)
+		self.assertEqual((self.work / "report.md").read_text(), "initial report")
+		self.assertEqual((self.rows()[-1]["tokens"], self.rows()[-1]["status"]), (1106 + 3250, "SUCCESS"))
 
 	def test_environment_unit(self):
 		"""The child environment drops session variables of the master and the API key, keeps everything else."""

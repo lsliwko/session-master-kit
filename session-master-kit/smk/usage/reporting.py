@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Reporting & token analytics for session-master-kit (lazy-loaded by master.py)."""
+import functools
 import json
 import os
 import time
@@ -94,8 +95,7 @@ def _jsonl(path):
 	if path == M.LEDGER:
 		return M.agent_runs()
 	try:
-		rows = [d for _, d, _ in M._submod("ledger").read_jsonl(path, lambda d: isinstance(d, dict)) if d is not None]
-		return rows
+		return list(PC.state_files().iter_rows(path))	# line by line: the 12 MB stats ledger is not held as bytes and raw lines too
 	except OSError:
 		return []
 
@@ -171,6 +171,7 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 	With overlap, count the whole transcript run when it overlaps the window.
 	The dashboard can supply task events with reconciled tokens and its current stats rows."""
 	inw = lambda t: t is not None and lo <= t < hi
+	num = M._num	# one facade lookup instead of one per number
 	evs = events if events is not None else (M.ledger_events(False) if os.path.exists(M.ledger_path()) else [])
 	titles = {int(e["id"]): e.get("title", "") for e in evs if e.get("kind") == "t" and e.get("event") == "add" and str(e.get("id")).isdigit()}
 	facts = M.task_facts(evs)
@@ -194,6 +195,7 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		elif e.get("event") == "status" and e.get("text"):
 			status_of.setdefault(n, []).append(str(e["text"])[:120])
 
+	@functools.cache	# its inputs do not change during one report; asked twice per token event
 	def cat(n):
 		"""Category of task N: its recorded category, else the most common of its token kinds, else inferred from the agent job names,
 		the "doing: JOB" status texts and the title (infer_category), else uncategorized."""
@@ -215,25 +217,25 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		except Exception:
 			continue
 		if e.get("event") == "tokens":
-			for m, v in (("tokens", int(M._num(e.get("tokens")))), ("time", int(M._num(e.get("seconds"))))):
+			for m, v in (("tokens", int(num(e.get("tokens")))), ("time", int(num(e.get("seconds"))))):
 				add("task", m, label(n), v)
 				add("category", m, cat(n), v)
 				add("kit", m, e.get("kit") or "before 10.2.0", v)
 			est = e.get("_run_usd")	# dashboard transcript or native message cost, including cache and output
 			if est is None:
-				est = M.P.estimate_usd({"model": e.get("model"), "input": int(M._num(e.get("tokens")))}, M.CONFIG.get("pricing"))
+				est = M.P.estimate_usd({"model": e.get("model"), "input": int(num(e.get("tokens")))}, M.CONFIG.get("pricing"))
 			add("task", "usd", label(n), est)
 			add("category", "usd", cat(n), est)
 		elif e.get("event") == "spend":
-			add("task", "usd", label(n), M._num(e.get("usd")))
-			add("category", "usd", cat(n), M._num(e.get("usd")))
+			add("task", "usd", label(n), num(e.get("usd")))
+			add("category", "usd", cat(n), num(e.get("usd")))
 	undated = sum(1 for e in evs if e.get("kind") in ("t", "q") and not e.get("imported") and timefmt.parse_local(e.get("ts")) is None
 	              and e.get("event") in ("add", "done", "reopen", "tokens", "spend", "answer", "superseded"))	# records no window can hold
 	for r in _jsonl(M.LEDGER):	# token ledger: agents
 		if not inw(timefmt.parse_local(r.get("time"))):
 			undated += timefmt.parse_local(r.get("time")) is None
 			continue
-		for m, v in (("tokens", int(M._num(r.get("tokens")))), ("time", int(M._num(r.get("seconds"))))):
+		for m, v in (("tokens", int(num(r.get("tokens")))), ("time", int(num(r.get("seconds"))))):
 			add("kind", m, r.get("kind") or "?", v)
 			add("model", m, r.get("model_id") or r.get("model") or "?", v)
 		add("kind", "count", r.get("kind") or "?", 1)
@@ -245,45 +247,45 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		stats_rows = _jsonl(os.path.join(M.STATE_DIR, "session-stats.jsonl"))
 	for r in stats_rows:	# stats ledger: transcripts
 		st = _utc_epoch(r.get("start"))
-		if not (inw(st) or (overlap and st is not None and st < hi and st + M._num(r.get("duration_s")) >= lo)):
+		if not (inw(st) or (overlap and st is not None and st < hi and st + num(r.get("duration_s")) >= lo)):
 			continue
 		ov["transcripts"] += 1
 		is_rev = r.get("kind") == "review" or r.get("model") in review_models	# also rows recorded before T80
 		ov["reviews" if is_rev else ("sessions" if r.get("kind") == "session" else "agents")] += 1	# T80: approval reviewers apart
-		ov["requests"] += int(M._num(r.get("requests")))
-		fresh_val = int(M._num(r.get("fresh"))) or int(M._num(r.get("input")) + M._num(r.get("cache_creation")) + M._num(r.get("output")))
+		ov["requests"] += int(num(r.get("requests")))
+		fresh_val = int(num(r.get("fresh"))) or int(num(r.get("input")) + num(r.get("cache_creation")) + num(r.get("output")))
 		ov["fresh"] += fresh_val
-		ov["cache_read"] += int(M._num(r.get("cache_read")))
-		ov["in"] += int(M._num(r.get("total_in")))
-		ov["rereads"] += sum(max(int(M._num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
+		ov["cache_read"] += int(num(r.get("cache_read")))
+		ov["in"] += int(num(r.get("total_in")))
+		ov["rereads"] += sum(max(int(num(c)) - 1, 0) for c in (r.get("reread") or {}).values())
 		for pth, c in (r.get("reread") or {}).items():	# files read again (count - 1 extra reads)
-			ov["reread_files"][pth] = ov["reread_files"].get(pth, 0) + max(int(M._num(c)) - 1, 0)
+			ov["reread_files"][pth] = ov["reread_files"].get(pth, 0) + max(int(num(c)) - 1, 0)
 		for b in r.get("targets") or []:	# largest single command / tool outputs
 			if b.get("result_tokens"):
 				k = f"{b.get('tool')}: {str(b.get('what'))[:70]}"
-				ov["outputs"][k] = max(ov["outputs"].get(k, 0), int(M._num(b.get("result_tokens"))))
+				ov["outputs"][k] = max(ov["outputs"].get(k, 0), int(num(b.get("result_tokens"))))
 		if r.get("peak_context") and r.get("kind") != "session":
-			ov["long_agents"].append((int(r["peak_context"]), str(r.get("kind") or "?")[:60], int(M._num(r.get("duration_s")))))
-		ov["cold_spikes"] += int(M._num(r.get("cold_cache_spikes")))
-		ov["cold_tokens"] += int(M._num(r.get("cold_cache_tokens")))
+			ov["long_agents"].append((int(r["peak_context"]), str(r.get("kind") or "?")[:60], int(num(r.get("duration_s")))))
+		ov["cold_spikes"] += int(num(r.get("cold_cache_spikes")))
+		ov["cold_tokens"] += int(num(r.get("cold_cache_tokens")))
 		row_usd = M.P.estimate_usd(r, pricing_cfg)
 		ov["est_usd"] += row_usd
 		prov = r.get("provider") or M.P.DEFAULT_PROVIDER
 		add("provider", "tokens", prov, fresh_val)
-		add("provider", "time", prov, int(M._num(r.get("duration_s"))))
+		add("provider", "time", prov, int(num(r.get("duration_s"))))
 		add("provider", "usd", prov, row_usd)
 		add("provider", "count", prov, 1)
 		if r.get("base_context"):
 			ov["base"].append(int(r["base_context"]))
-			ov["base_x_req"] += int(r["base_context"]) * int(M._num(r.get("requests")))
+			ov["base_x_req"] += int(r["base_context"]) * int(num(r.get("requests")))
 		if r.get("peak_context"):
 			ov["peak"].append(int(r["peak_context"]))
 		if r.get("model") and r.get("kind") == "session":	# sessions are not in the token ledger: their fresh tokens per model
-			add("model", "tokens", r["model"] + " (sessions)", int(M._num(r.get("fresh"))))
+			add("model", "tokens", r["model"] + " (sessions)", int(num(r.get("fresh"))))
 		for k, v in (r.get("tools") or {}).items():
-			add("tool", "tokens", k, int(M._num(v.get("cost_weight"))))
-			add("tool", "time", k, M._num(v.get("seconds")))
-			add("tool", "count", k, int(M._num(v.get("calls"))))
+			add("tool", "tokens", k, int(num(v.get("cost_weight"))))
+			add("tool", "time", k, num(v.get("seconds")))
+			add("tool", "count", k, int(num(v.get("calls"))))
 		acts = r.get("activities")
 		if acts is None:	# rows recorded before 10.2.0: classify by tool name only
 			ov["old_rows"] = ov.get("old_rows", 0) + 1
@@ -291,16 +293,16 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 			for k, v in (r.get("tools") or {}).items():
 				a = acts.setdefault(_classify(k, ""), {"cost_weight": 0, "seconds": 0, "calls": 0})
 				for f in ("cost_weight", "seconds", "calls"):
-					a[f] += M._num(v.get(f))
+					a[f] += num(v.get(f))
 		for k, v in acts.items():
-			add("activity", "tokens", k, int(M._num(v.get("cost_weight"))))
-			add("activity", "time", k, M._num(v.get("seconds")))
-			add("activity", "count", k, int(M._num(v.get("calls"))))
-		for b in (r.get("targets") or [{"tool": b.get("tool"), "what": b.get("what"), "cost_weight": int(M._num(b.get("tokens"))) * int(M._num(b.get("later_requests")))}
+			add("activity", "tokens", k, int(num(v.get("cost_weight"))))
+			add("activity", "time", k, num(v.get("seconds")))
+			add("activity", "count", k, int(num(v.get("calls"))))
+		for b in (r.get("targets") or [{"tool": b.get("tool"), "what": b.get("what"), "cost_weight": int(num(b.get("tokens"))) * int(num(b.get("later_requests")))}
 		                               for b in r.get("biggest") or []]):
 			k = f"{b.get('tool')}: {str(b.get('what'))[:70]}"
-			add("file", "tokens", k, int(M._num(b.get("cost_weight"))))
-			add("file", "time", k, M._num(b.get("seconds")))
+			add("file", "tokens", k, int(num(b.get("cost_weight"))))
+			add("file", "time", k, num(b.get("seconds")))
 	# questions: provenance counts, answer types; tasks: rework, waits
 	rates = {"closed": 0, "reworked": 0, "rework_events": 0, "answers": 0, "default_ok": 0, "wait": 0, "work": sum(sec["task"]["time"].values()),
 	         "q_waits": [], "q_open": 0, "undated": undated, "outcomes": {}, "closed_reopened": 0, "reopened": 0, "reopened_open": 0,

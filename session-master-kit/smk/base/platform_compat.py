@@ -81,7 +81,31 @@ _STATUS_MARKUP = re.compile(rb"(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\*{1,2}|
 _FOLLOWUP = re.compile(rb"^[ \t]*(?:[-+*] )?(?:\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)? )?Follow-up started\b")
 
 
+_STATUS_MEMO = {}
+_STATUS_MEMO_MAX = 8192
+_STATUS_MEMO_SETTLE = 2.0
+
+
 def latest_agent_status(path, decorated=False):
+	"""latest_agent_status_read() with a memo: a command asks for the same status file many times, so the file is read once while its
+	stat (mtime, size) is unchanged; a write by this or another process changes the stat and so drops the entry."""
+	try:
+		st = os.stat(path)
+	except (OSError, TypeError, ValueError):
+		return None
+	key, stamp = (path, bool(decorated)), (st.st_mtime_ns, st.st_size)
+	hit = _STATUS_MEMO.get(key)
+	if hit is not None and hit[0] == stamp:
+		return hit[1]
+	value = latest_agent_status_read(path, decorated)
+	if time.time() - st.st_mtime > _STATUS_MEMO_SETTLE:	# a file written just now could be rewritten within the timestamp granularity
+		if len(_STATUS_MEMO) >= _STATUS_MEMO_MAX:
+			_STATUS_MEMO.clear()
+		_STATUS_MEMO[key] = (stamp, value)
+	return value
+
+
+def latest_agent_status_read(path, decorated=False):
 	"""Read backward to the latest status. In decorated mode normalize markup and return restart records verbatim."""
 	try:
 		with open(path, "rb") as f:
@@ -223,11 +247,23 @@ def _ps_env():
 	return env
 
 
+_PS_PATH = []
+
+
+def _ps_program():
+	"""Full path of `ps`, looked up once: with a full path and close_fds=False subprocess starts it by posix_spawn, ~1 ms cheaper
+	than fork + exec on macOS. Our descriptors are not inheritable (PEP 446), so close_fds=False passes none of them on."""
+	if not _PS_PATH:
+		_PS_PATH.append(shutil.which("ps") or "ps")
+	return _PS_PATH[0]
+
+
 def _rows_ps(pid=None, timeout=15):
 	"""macOS (and Linux without /proc): rows from `ps`. Row = {pid, ppid, cmd, start (ps lstart text, UTC), age (seconds)}."""
-	args = ["ps", "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else ["ps", "-axo", "pid=,ppid=,etime=,lstart=,command="]
+	ps = _ps_program()
+	args = [ps, "-o", "pid=,ppid=,etime=,lstart=,command=", "-p", str(pid)] if pid else [ps, "-axo", "pid=,ppid=,etime=,lstart=,command="]
 	try:
-		out = subprocess.run(args, capture_output=True, **text_kwargs(), timeout=timeout, env=_ps_env()).stdout
+		out = subprocess.run(args, capture_output=True, **text_kwargs(), timeout=timeout, env=_ps_env(), close_fds=False).stdout
 	except Exception:
 		return []
 	rows = []
@@ -527,6 +563,11 @@ def terminate(pid):
 	os.kill(int(pid), signal.SIGTERM)
 
 
+def kill_process(pid):
+	"""SIGKILL of one process (POSIX) / TerminateProcess (Windows)."""
+	os.kill(int(pid), signal.SIGTERM if is_windows() else signal.SIGKILL)
+
+
 def cmd_tokens(cmd, win=None):
 	"""Command line -> tokens. Windows: quote-aware (paths with spaces); POSIX: plain split. WIN overrides the platform."""
 	if win is None:
@@ -582,6 +623,8 @@ def names_path(text, path):
 	text = posix_path(text)
 	if PLATFORM.startswith(("win", "darwin")):
 		text = text.lower()
+	if key not in text:	# most calls end here: a plain search needs no compiled pattern per path
+		return False
 	return re.search(re.escape(key) + r"(?![^/\s\0\"':;,)\]])", text) is not None
 
 
@@ -606,6 +649,16 @@ def path_under(path, root):
 	"""True when PATH equals ROOT or lies below it (plain text compare; separators of either kind)."""
 	a, b = path or "", strip_trailing_sep(root)
 	return a == root or a.startswith(b + os.sep) or a.startswith(b + "/")
+
+
+_WIN_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                          | {p + d for p in ("COM", "LPT") for d in "123456789¹²³"})
+
+
+def windows_reserved(name):
+	"""True when the path component NAME is a Windows device name ("NUL", "con.txt", "COM1 .log").
+	Same rule as pathlib's PurePath.is_reserved, which Python 3.15 removed."""
+	return name.partition(".")[0].partition(":")[0].rstrip(" ").upper() in _WIN_RESERVED
 
 
 def _regular_picture(st):
@@ -637,7 +690,7 @@ def _windows_picture_path(path, directory, stack, *, list_dir=True):
 		raise OSError("picture paths require a local drive")
 	for i, part in enumerate(parts):
 		if i:
-			if ":" in part or part.endswith((".", " ")) or Path(part).is_reserved():
+			if ":" in part or part.endswith((".", " ")) or windows_reserved(part):
 				raise OSError("invalid picture path component")
 			current = os.path.join(current, part)
 		is_dir = directory or i + 1 < len(parts)
@@ -721,7 +774,7 @@ def checked_write_path(path):
 		from pathlib import Path
 		parts = Path(path).parts
 		if not re.fullmatch(r"[A-Za-z]:\\", parts[0]) or any(
-		        ":" in part or part.endswith((".", " ")) or Path(part).is_reserved() for part in parts[1:]):
+		        ":" in part or part.endswith((".", " ")) or windows_reserved(part) for part in parts[1:]):
 			raise OSError("invalid local write path")
 	if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
 		raise OSError("redirected write path")
@@ -800,7 +853,7 @@ def local_desktop_path(reference):
 		path = PureWindowsPath(reference)
 		if (path.anchor and not re.fullmatch(r"[A-Za-z]:\\", path.anchor)
 		        or any(":" in part or part.endswith((".", " ")) and part != ".."
-		               or PureWindowsPath(part).is_reserved() for part in path.parts[bool(path.anchor):])):
+		               or windows_reserved(part) for part in path.parts[bool(path.anchor):])):
 			raise ValueError("invalid Windows path")
 	elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", reference):
 		raise ValueError("expected a local path")
@@ -1550,6 +1603,19 @@ def replace_atomic(src, dst, retries=5):
 			if not is_windows() or attempt >= retries:
 				raise
 			time.sleep(backoff(attempt, 0.02, 0.25))
+
+
+def flush_to_disk(fd):
+	"""Flush the open file descriptor FD to the disk itself: F_FULLFSYNC on macOS (fsync there leaves the data in the drive
+	cache), os.fsync on Linux and Windows and on a macOS file system that refuses F_FULLFSYNC."""
+	if PLATFORM == "darwin":
+		try:
+			import fcntl
+			fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+			return
+		except (ImportError, AttributeError, OSError):
+			pass
+	os.fsync(fd)
 
 
 RAG_READ_WINDOW = 1024

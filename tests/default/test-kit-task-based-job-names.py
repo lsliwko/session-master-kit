@@ -92,7 +92,7 @@ class T(unittest.TestCase):
 		"""A premium brief records its justification and run in the same revision."""
 		self.add_task("existing")
 		rc, out = self.run_k("brief", "design", "--task", "1", "--provider", "gpt", "--model", "top",
-		                     "--model-reason", "Review the proposed storage design")
+		                     "--model-reason", "Review the proposed storage design", "--context-limit", "150000")
 		self.assertEqual(rc, 0, out)
 		with open(os.path.join(self.P, "docs", "ledger.jsonl"), encoding="utf-8") as ledger:
 			rows = [json.loads(line) for line in ledger]

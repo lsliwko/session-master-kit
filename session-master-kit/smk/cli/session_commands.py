@@ -92,6 +92,25 @@ def cmd_inbox(name, a):
 	inbox.inbox(recipient=rec, full="--full" in a)
 
 
+def cmd_inbox_wait(name, a):
+	"""inbox-wait [--pid N] [--hours H] [--other-after S] [--every S]: end when posts wait and the session is idle."""
+	import argparse
+	parser = argparse.ArgumentParser(prog="master.py inbox-wait", allow_abbrev=False)
+	parser.add_argument("--pid", type=int)
+	parser.add_argument("--hours", type=float, default=2.0)
+	parser.add_argument("--other-after", type=float, default=600.0)
+	parser.add_argument("--every", type=float, default=5.0)
+	args = parser.parse_args(a)
+	lock = master_lock.read_lock() or {}
+	pid = args.pid or lock.get("pid")
+	if min(args.hours, args.other_after) < 0 or args.every <= 0:
+		sys.exit("usage: master.py inbox-wait [--pid N] [--hours 2] [--other-after 600] [--every 5] (--every above 0, no negative times)")
+	if not pid:
+		sys.exit("inbox-wait: no master pid found; give --pid N")
+	provider = lock.get("provider") if not args.pid or args.pid == lock.get("pid") else processes.session_provider()
+	sys.exit(inbox.wait_for_posts(pid, provider, args.hours, args.other_after, args.every))
+
+
 def cmd_ack(name, a):
 	"""ack N: mark inbox posts up to N as read."""
 	if len(a) != 1:
@@ -139,17 +158,6 @@ def cmd_session_hook(name, a):
 def cmd_event_hook(name, a):
 	"""event-hook: observe-only lifecycle events for plugins and compaction; fails open."""
 	sys.exit(signals.run_hook(name))
-
-
-def cmd_command_audit(name, args):
-	"""Summarize retained command and permission events without changing the log."""
-	import json
-	from smk.usage import command_audit
-	if args not in ([], ["--json"]):
-		return table.NO_MATCH
-	report = command_audit.summary(home.STATE)
-	report["enabled"] = home.CONFIG.get("command_audit") is True
-	print(json.dumps(report) if args else command_audit.format_report(report))
 
 
 def cmd_caffeine(name, a):
@@ -228,14 +236,6 @@ def cmd_rules(name, args):
 	sys.exit(_submod("hard_rules").cli(args))
 
 
-def cmd_handover_age(name, args):
-	"""handover-age: minutes since the handover changed."""
-	if not handover.handover_age():
-		print("no handover file")
-	else:
-		handover.handover_stale_line(always=True)
-
-
 def cmd_handover_refresh(name, args):
 	"""handover-refresh [--preview]: generate Running, Waiting and Next from the current project state."""
 	_submod("handover").cli(args)
@@ -247,7 +247,7 @@ def cmd_fence(name, args):
 
 
 def cmd_context_tune(name, args):
-	"""context-tune [options]: per-model master context limits from the session statistics."""
+	"""context-tune [options]: recommended context limits of the master and the sub-agents, per provider."""
 	sys.exit(context_tune.context_tune_cmd(args))
 
 

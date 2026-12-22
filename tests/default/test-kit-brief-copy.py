@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tempfile
@@ -94,7 +95,8 @@ class BriefCopy(unittest.TestCase):
 		self.assertEqual((copy / "code.txt").read_bytes(), b"old\r\n")
 		self.assertFalse((copy / ".git").exists())
 		brief = target.read_text(encoding="utf-8")
-		for item in (f"COPY: {copy}", f"COPY SOURCE: {self.source}", "Git is read-only", "master.py merge-copies t1-fix"):
+		for item in (f"COPY: {copy}", f"COPY SOURCE: {self.source}", "Git is read-only", "master.py merge-copies t1-fix",
+		             "SEARCH THE COPY: SESSION_MASTER_SEARCH_COPY=" + shlex.quote(str(copy))):
 			self.assertIn(item, brief)
 		registry = self.records()
 		(copy / "code.txt").write_bytes(b"agent edit\r\n")

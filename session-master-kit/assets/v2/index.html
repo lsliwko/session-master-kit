@@ -128,11 +128,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <button type="button" class="btn btn-sm" @click="goToQuestions()" title="Questions that wait for your answer"><i class="needs-dot" :class="o().unreadQuestions && 'bg-orange'"></i><span x-text="countText(o().questions, 'open question', 'open questions')"></span></button>
   <button type="button" class="btn btn-sm" x-show="o().answers" @click="goToQuestions()"><i class="needs-dot bg-green"></i><span x-text="countText(o().answers, 'answer to read', 'answers to read')"></span></button>
   <button type="button" class="btn btn-sm" @click="goToTasks('blocked')" title="Tasks blocked on dependencies"><i class="needs-dot" :class="o().blocked && 'bg-purple'"></i><span x-text="countText(o().blocked, 'task blocked', 'tasks blocked')"></span></button>
-  <span class="badge bg-purple-lt" title="Tasks in review" x-text="'In review: ' + (o().inReview ?? '—')"></span>
+  <button type="button" class="btn btn-sm" @click="goToTasks('review')" title="Tasks in review: the work is done and waits for a check"><i class="needs-dot" :class="o().inReview && 'bg-purple'"></i><span x-text="(o().inReview ?? '—') + ' in review'"></span></button>
   <button type="button" class="btn btn-sm" @click="goToTasks('active')" title="Tasks in progress"><i class="needs-dot" :class="o().running && 'bg-blue'"></i><span x-text="countText(o().running, 'task running', 'tasks running')"></span></button>
   <button type="button" class="btn btn-sm" @click="goTo('context')" title="Running registered and native agents"><i class="needs-dot" :class="o().agents && 'bg-blue'"></i><span x-text="countText(o().agents, 'agent running', 'agents running')"></span></button>
-  <button type="button" class="btn btn-sm" @click="goTo('providers')" title="Lowest remaining quota of the enabled providers"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? o().quota.label + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
-  <button type="button" class="btn btn-sm" @click="openInbox()" title="Opens the inbox: all messages to the master session, read and unread"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="'Inbox: ' + (o().inbox ?? '—') + ' unread'"></span></button>
+  <button type="button" class="btn btn-sm" @click="goTo('providers')" :title="'Lowest remaining quota of the enabled providers' + (o().quota ? ': ' + o().quota.label : '')"><i class="needs-dot" :class="o().quota && 'bg-' + o().quota.quota_view.color"></i><span x-text="o().quota ? shortProvider(o().quota.label) + ' ' + Math.round(o().quota.quota_view.left_pct) + '% left' : 'No quota data'"></span></button>
+  <button type="button" class="btn btn-sm" @click="openInbox()" title="Opens the inbox: all messages to the master session, read and unread"><i class="needs-dot" :class="o().inbox && 'bg-azure'"></i><span x-text="(o().inbox ?? '—') + ' unread in inbox'"></span></button>
 </nav>
 
 <div class="page-body" x-show="!machineKey"><div class="container-fluid">
@@ -150,20 +150,21 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="card-body panel-body">
     <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
       <div class="d-flex flex-wrap align-items-baseline column-gap-2 row-gap-1"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
-        <div class="text-secondary text-break" x-text="'of ' + fmtK(c().hard) + ' (soft ' + fmtK(c().soft) + ') · ' + (c().model || '')"></div>
+        <div class="text-secondary text-break" x-text="'of ' + fmtK(c().hard) + ' · ' + (c().model || '')"></div>
         <span class="d-inline-flex flex-nowrap align-items-baseline column-gap-2">
           <span class="badge bg-secondary-lt text-nowrap" x-show="c().compaction_count != null && !(c().compaction_count > 0 && c().compaction_key)" :title="compactionTitle(c().last_compaction)" x-text="compactionText(c().compaction_count)"></span>
         <button type="button" class="p-0 border-0 bg-transparent cursor-pointer" x-show="c().compaction_count > 0 && c().compaction_key" @click="openCompactions(c().compaction_key, 'Master')" :aria-label="compactionText(c().compaction_count) + ', show history'"><span class="badge bg-secondary-lt text-nowrap" :title="(compactionTitle(c().last_compaction) || '') + ' Click for the history.'" x-text="compactionText(c().compaction_count)"></span></button>
         <span class="badge bg-secondary-lt text-nowrap fast-copies" tabindex="0" role="note" x-show="c().fast_copies" :title="fastCopiesTitle(c().fast_copies)" :aria-label="fastCopiesText(c().fast_copies) + '. ' + fastCopiesTitle(c().fast_copies)" x-text="fastCopiesText(c().fast_copies)"></span></span></div>
       <div role="progressbar" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.min(100, Math.round(100 * (c().last_tokens || 0) / (c().hard || 1)))" class="progress progress-sm my-2"><div class="progress-bar" :style="'width:' + Math.min(100, 100 * (c().last_tokens || 0) / (c().hard || 1)) + '%'"
-        :class="c().last_tokens >= c().hard ? 'bg-danger' : c().last_tokens >= c().soft ? 'bg-warning' : 'bg-success'"></div></div>
-      <div class="small text-secondary" x-text="'Started ' + (fmtStart(c().start) || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s) + (c().tuned ? ' · tuned limits' : '')"></div>
+        :class="c().last_tokens >= c().hard ? 'bg-danger' : 'bg-success'"></div></div>
+      <div class="small text-secondary" x-text="'Started ' + (fmtStart(c().start) || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s)"></div>
       <div class="small"><span x-text="'Master ' + (m().name || '(none)') + ' · ' + (m().state || '') + ' · '"></span><span title="Number of the current claim of the master role. Every takeover gets the next number (fence token)" x-text="'claim no. ' + (m().fence_token ?? '—')"></span> · <button type="button" class="btn btn-link btn-sm p-0 align-baseline text-decoration-underline inbox-link" @click="openInbox()" :aria-label="'Open inbox, ' + (m().inbox_unread ?? '—') + ' unread'" x-text="'inbox unread ' + (m().inbox_unread ?? '—')"></button></div>
       <template x-for="advice in (c().session_optimization ? [c().session_optimization] : [])" :key="advice.fence_token">
-        <div class="alert alert-warning d-block mt-2 mb-0 p-2" role="status" x-data="{ sent: false }">
-          <div class="fw-bold text-break" x-text="advice.warning"></div>
+        <div class="alert alert-warning advice-alert d-block mt-2 mb-0" role="status" x-data="{ sent: false }">
+          <div class="advice-title fw-semibold mb-1">⚠ Settings differ from the recommended ones</div>
+          <div class="text-break" x-text="advice.warning"></div>
           <div class="small mb-1">This only sends an inbox message asking the master to explain the settings in the console. It grants no approval and changes no settings.</div>
-          <button type="button" class="btn btn-sm btn-warning text-wrap" :disabled="busy || sent"
+          <button type="button" class="btn btn-sm btn-outline-warning text-wrap" :disabled="busy || sent"
                   @click="if (!busy && !sent) act('POST', '/context/ask-master', { server_id: meta.server_id, fence_token: advice.fence_token }).then(saved => { sent = !!saved })"
                   x-text="sent ? 'Request sent' : 'Ask Master to apply optimized settings'"></button>
         </div>
@@ -180,7 +181,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <template x-for="device in (a.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
             <span class="badge ms-auto" :class="'bg-' + (['RUNNING', 'WAITING', 'FINISHING'].includes(a.state) ? 'blue' : 'secondary') + '-lt'" :title="hint('process', a.state)" x-text="cap(a.state)"></span></div>
           <template x-if="!a.native_id"><div>
-          <div role="progressbar" :aria-label="'Context used by ' + a.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(a.pct || 0)" class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : a.last_tokens >= a.soft ? 'bg-warning' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
+          <div role="progressbar" :aria-label="'Context used by ' + a.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(a.pct || 0)" class="progress progress-sm my-1" :title="fmtK(a.last_tokens) + ' / ' + fmtK(a.cap)"><div class="progress-bar" :class="a.last_tokens >= a.cap ? 'bg-danger' : 'bg-success'" :style="'width:' + (a.pct || 0) + '%'"></div></div>
           <div class="small text-secondary" x-text="'Started ' + (fmtStart(a.start) || '—') + ' · span ' + fmtDur(a.duration_s) + ' · active ' + activeText(a)"></div>
           <div class="small text-secondary"><span x-text="contextText(a) + (a.tokens_total ? ' · ' + tokensText(a) : '')"></span>
             <span class="badge bg-secondary-lt text-nowrap" x-show="a.compaction_count != null && !(a.compaction_count > 0 && a.compaction_key)" :title="compactionTitle(a.last_compaction)" x-text="compactionText(a.compaction_count)"></span>
@@ -211,7 +212,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div role="progressbar" aria-label="Cache hit share" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="t().cache_hit_pct || 0" class="progress progress-sm mt-2" title="Cache hit share"><div class="progress-bar bg-teal" :style="'width:' + (t().cache_hit_pct || 0) + '%'"></div></div>
       <div class="small text-secondary mt-2" x-text="(t().transcripts || 0) + ' transcripts · ' + fmtK(t().total_in) + ' input incl. cache'"></div>
       <div class="small text-secondary" x-show="opt('efficiency','showColdCache',true)" title="Cold-cache spikes: requests that sent a large context in full because none of it was in the cache, for example after a long break" x-text="'Large requests without cache: ' + (t().cold_cache_spikes || 0) + ' (' + fmtK(t().cold_cache_tokens) + ' tokens)'"></div>
-      <table class="table table-sm mt-2 mb-0"><thead><tr><th title="Last 24 h / 7 d; a session counts with all its tokens when its run overlaps the window">Window</th><th>Fresh</th><th>All input</th><th>Cost</th><th>Sessions</th></tr></thead>
+      <table class="table table-sm mt-2 mb-0 nums-from-2"><thead><tr><th title="Last 24 h / 7 d; a session counts with all its tokens when its run overlaps the window">Window</th><th>Fresh</th><th>All input</th><th>Cost</th><th>Sessions</th></tr></thead>
         <tbody><template x-for="k in ['daily','weekly']" :key="k"><tr x-show="w()[k]"><td x-text="cap(k)"></td><td x-text="fmtK((w()[k]||{}).fresh)"></td>
           <td x-text="fmtK((w()[k]||{}).total_in)"></td><td x-text="fmtUsd((w()[k]||{}).est_usd)"></td><td x-text="(w()[k]||{}).sessions"></td></tr></template></tbody></table>
     </div></template>
@@ -240,11 +241,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <span class="badge" x-show="!showsBar(pc)" :class="'bg-' + pc.quota_view.color + '-lt'" :title="quotaTitle(pc)" x-text="pc.quota_view.label"></span>
             <span class="badge bg-azure-lt" x-show="pc.complexity" title="Level of task complexity this provider is meant for (provider rules)" x-text="'Complexity ' + cap(pc.complexity)"></span>
             <span class="badge bg-yellow-lt" x-show="(pc.new_limits || []).length" :title="newLimitsTitle(pc)">New limits</span>
-            <div class="ms-auto btn-list">
-              <button class="btn btn-sm" @click="openTiers(pc)" :title="'Models: ' + pc.models.concat(pc.models_note || []).join(', ')">Model tiers</button>
-              <button class="btn btn-sm" @click="openRules(pc)" title="Limits: context, task level, instructions and what to do when the allowance is low">Limits</button>
-              <button class="btn btn-sm" @click="openQuota(pc)">Set quota</button>
-            </div>
+            <div class="ms-auto dropdown"><button type="button" class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' aria-haspopup="true" :aria-label="'Settings of ' + pc.label" title="Model tiers, limits and quota">Settings</button>
+              <div class="dropdown-menu dropdown-menu-end">
+                <button type="button" class="dropdown-item" @click="openTiers(pc)" :title="'Models: ' + pc.models.concat(pc.models_note || []).join(', ')">Model tiers</button>
+                <button type="button" class="dropdown-item" @click="openRules(pc)" title="Limits: context, task level, instructions and what to do when the allowance is low">Limits</button>
+                <button type="button" class="dropdown-item" @click="openQuota(pc)">Set quota</button>
+              </div></div>
           </div>
           <template x-if="pc.master_model_warning"><div class="alert alert-warning d-flex align-items-start gap-2 px-2 py-1 my-2 small" role="status" data-master-model-warning>
             <span class="flex-shrink-0" aria-hidden="true">⚠</span><span class="text-break" x-text="pc.master_model_warning"></span>
@@ -291,7 +293,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </details>
       <div class="alert mt-2 mb-2" :class="(s().quota_warnings||[]).length ? 'alert-warning' : 'alert-info'"
            x-text="(s().cross_provider_allowed ? 'Multi-provider: the master can use models from ' + (s().enabled_providers||[]).join(', ') : 'Master provider only: ' + (s().master_provider || 'master')) + '. ' + (s().quota_warnings||[]).join(' ')"></div>
-      <table class="table table-sm mb-0" x-show="opt('providers','showUsage',true)"><thead><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
+      <table class="table table-sm mb-0 nums-from-2" x-show="opt('providers','showUsage',true)"><thead><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
         <tbody><template x-for="u in sorted(usageRows(), 'providers')" :key="u.id"><tr>
           <td x-text="u.label"></td><td x-text="u.sessions"></td><td x-text="fmtK(u.fresh)"></td><td x-text="fmtK(u.total_in)"></td><td x-text="fmtUsd(u.est_usd)"></td></tr></template></tbody></table>
     </div></template>
@@ -326,7 +328,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('task-groups')" x-effect="syncProjectSelect($el, 'task-groups')" @change="setOpt('task-groups','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'task-groups' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
+    <table class="table table-sm table-striped card-table mb-0 nums-from-2"><thead class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
       <tbody><template x-for="r in limited(sorted(d('task-groups') ? d('task-groups').rows : [], 'task-groups'), 'task-groups')" :key="r.group"><tr>
         <td x-text="r.group"></td><td x-text="r.open"></td><td x-text="r.done"></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="fmtUsd(r.daily_usd)"></td><td x-text="fmtUsd(r.weekly_usd)"></td></tr></template></tbody></table>
     <div class="small text-secondary token-totals"><template x-for="l in tokenTotals()" :key="l.label"><div x-text="l.text" :title="l.title"></div></template></div>
@@ -340,7 +342,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('agents')" x-effect="syncProjectSelect($el, 'agents')" @change="setOpt('agents','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'agents' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
+    <table class="table table-sm table-striped card-table mb-0 nums-from-3"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(sorted(d('agents') ? d('agents').rows : [], 'agents'), 'agents')" :key="i"><tr>
         <td x-text="projectTag(r) + r.agent"></td><td><span x-text="r.model"></span><small class="d-block text-secondary" x-show.important="r.efforts" x-text="r.efforts && ('Effort ' + r.efforts.join(', '))"></small></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="r.daily_runs + ' / ' + r.weekly_runs"></td></tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2" x-show="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"><span x-text="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'agents' })">⚙ settings</a></div>
@@ -372,7 +374,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div data-panel="tasks" :class="panelClass('tasks')" x-show="!isHidden('tasks')">
   <div class="card"><div class="card-header"><h3 class="card-title">
     <span x-text="d('tasks') ? countTitle('Open tasks', tasksShown().length, d('tasks').open.length) : 'Open tasks'"></span>
-    <span class="badge bg-purple-lt" title="Open tasks blocked on dependencies" x-show="d('tasks')" x-text="'Blocked ' + overview().blocked"></span>
+    <span class="badge bg-purple-lt" title="Open tasks blocked on dependencies" x-show="d('tasks')" x-text="'Blocked: ' + overview().blocked"></span>
     <span class="badge bg-purple-lt" title="Tasks in review" x-show="d('tasks')" x-text="'In review: ' + overview().inReview"></span>
   </h3>
     <div class="card-actions d-flex gap-2 align-items-center">
@@ -390,7 +392,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <button type="button" class="btn btn-sm" @click="refresh()">Retry</button>
   </div>
   <template x-if="d('tasks')?.verification"><div class="execution-check" x-data="{ check: () => d('tasks').verification }">
-    <time :class="!check().last_verified && 'text-warning'" x-text="check().last_verified ? 'Last verified ' + new Date(check().last_verified * 1000).toLocaleString() : 'Not verified: no execution report'"></time>
+    <time :class="!check().last_verified && 'text-warning'" x-text="check().last_verified ? 'Last verified ' + fmtWhen(check().last_verified) : 'Not verified: no execution report'"></time>
     <strong x-show="check().last_verified && (check().stale || now / 1000 - check().last_verified > 120)">Stale</strong>
     <details x-show="check().drift.length"><summary title="The task loop automatically rechecks these differences and fixes those it can verify."><strong x-text="'Drift · ' + check().drift.length"></strong></summary>
       <template x-for="(item, i) in check().drift" :key="i"><div x-text="[item.task ? 'T' + item.task : '', item.agent, item.reason].filter(Boolean).join(' · ')"></div></template>
@@ -412,6 +414,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="task-filter" x-show="d('tasks')">
     <div class="btn-list" role="group" aria-label="Task state" x-data="{ n: () => taskCounts() }">
       <template x-for="g in TASK_GROUPS" :key="g.id"><button type="button" class="btn btn-sm" :class="taskFilter() === g.id && 'active'" :aria-pressed="taskFilter() === g.id" :title="g.hint" @click="setOpt('tasks','group',g.id)" x-text="g.label + ' (' + n()[g.id] + ')'"></button></template></div>
+    <button type="button" class="btn btn-sm active" x-show="taskFilter() === 'review'" aria-pressed="true" title="Tasks in review, opened from the overview strip; click to show the previous filter again" @click="tasksReview = false" x-text="'In review (' + taskCounts().review + ') ×'"></button>
     <label class="form-check form-switch mb-0"><input type="checkbox" role="switch" class="form-check-input" :checked="!opt('tasks','showRecent',true)"
       @change="setOpt('tasks','showRecent',!$event.target.checked)"><span class="form-check-label">Show non-closed only</span></label>
     <div class="input-group input-group-sm quick-filter"><input type="search" class="form-control" placeholder="Filter (a, b, *x*)" x-model="taskQuery" @keydown.enter.prevent @keydown.escape.prevent.stop="taskQuery = ''"
@@ -446,9 +449,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="device in (t.devices || [])" :key="device"><span class="badge device-chip" title="Device used by a running agent" x-text="'Device: ' + device"></span></template>
           <template x-for="c in t.view.chips" :key="c"><span class="badge bg-secondary-lt" :title="chipHint(c)" x-text="cap(c)"></span></template>
           <div class="ms-auto btn-list flex-nowrap">
+            <span class="small text-warning text-wrap" data-outstanding="row" x-show="can(t,'approve-close') && (t.outstanding || []).length" x-text="'Outstanding: ' + (t.outstanding || []).join('; ')"></span>
             <button class="btn btn-sm" x-show="can(t,'start')" @click="taskAction(t.id,'start')" :disabled="busy">Start</button>
             <button class="btn btn-sm" x-show="can(t,'pause') || can(t,'resume')" @click="taskAction(t.id, isResumable(t) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(t) ? 'Resume' : 'Pause'"></button>
-            <span class="small text-warning text-wrap" data-outstanding="row" x-show="can(t,'approve-close') && (t.outstanding || []).length" x-text="'Outstanding: ' + (t.outstanding || []).join('; ')"></span>
             <button class="btn btn-sm btn-success" x-show="can(t,'approve-close')" @click="taskAction(t.id,'approve-close')" :disabled="busy" title="Approve and mark task done">Approve &amp; Close</button>
             <div class="dropdown"><button type="button" class="btn btn-sm" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' aria-haspopup="true" :aria-label="'More actions for T' + t.id" title="More actions">⋯</button>
               <div class="dropdown-menu dropdown-menu-end">
@@ -469,7 +472,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </template>
         <div class="small text-danger task-wait" x-show="t.only_provider_blocked && !(t.blockers || []).some(b => b.kind === 'provider')" x-text="t.only_provider_blocked"></div>
         <div class="small" x-data="{ links: () => taskQuestionLinks(t) }" x-show="links().length">Questions
-          <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
+          <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" :class="q.state === 'open' ? 'fw-semibold' : 'question-done'" :title="taskQuestionRef(q)" @click.prevent="openQuestion(q.id)" x-text="taskQuestionShort(q)"></a></span></template>
         </div>
         <div class="small text-secondary task-note" x-show="t.note && !(t.blockers || []).some(b => b.kind === 'hold' || b.kind === 'dependency' && t.origin === 'ledger')" :title="t.note" x-text="t.note"></div>
         </div>
@@ -486,7 +489,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
           <span class="badge bg-teal-lt" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span>
           <div class="small w-100" x-data="{ links: () => taskQuestionLinks(t) }" x-show="links().length">Questions
-            <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" @click.prevent="openQuestion(q.id)" x-text="taskQuestionRef(q)"></a></span></template>
+            <template x-for="(q, i) in links()" :key="q.id"><span><span x-text="i ? ', ' : ''"></span><a :href="'#Q' + q.id" class="question-project" :class="q.state === 'open' ? 'fw-semibold' : 'question-done'" :title="taskQuestionRef(q)" @click.prevent="openQuestion(q.id)" x-text="taskQuestionShort(q)"></a></span></template>
           </div>
           <div class="small text-secondary w-100 times" x-text="timesText(t.times)"></div></div></template>
       </div>
@@ -502,12 +505,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: defaultProjectChoice(), topic: '', bookmarked: false, continuous: false })">+ Add question</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
-    <div class="d-flex flex-wrap gap-3 mb-1">
-      <label class="form-check form-switch mb-0"><input type="checkbox" class="form-check-input" x-model="showClosed" :disabled="inQuestionSearch() || opt('questions','onlyBookmarks',false)"><span class="form-check-label">Show closed only</span></label>
-      <label class="form-check mb-0"><input type="checkbox" class="form-check-input" :checked="opt('questions','onlyBookmarks',false)" :disabled="inQuestionSearch()"
-        @change="setOpt('questions','onlyBookmarks',$event.target.checked)"><span class="form-check-label">Only Bookmarks</span></label>
-      <label class="form-check form-switch mb-0"><input type="checkbox" role="switch" class="form-check-input" :checked="inQuestionSearch()" :disabled="!hasQuestionSearch()"
-        @change="showSearchResults = $event.target.checked"><span class="form-check-label">Show last search results</span></label>
+    <div class="d-flex flex-wrap gap-3 mb-1 question-filter">
+      <label class="form-check form-switch mb-0" title="Show closed questions only"><input type="checkbox" role="switch" class="form-check-input" x-model="showClosed" :disabled="inQuestionSearch() || opt('questions','onlyBookmarks',false)"><span class="form-check-label">Closed only</span></label>
+      <label class="form-check form-switch mb-0" title="Show bookmarked questions only"><input type="checkbox" role="switch" class="form-check-input" :checked="opt('questions','onlyBookmarks',false)" :disabled="inQuestionSearch()"
+        @change="setOpt('questions','onlyBookmarks',$event.target.checked)"><span class="form-check-label">Bookmarks only</span></label>
+      <label class="form-check form-switch mb-0" title="Show the results of the last search"><input type="checkbox" role="switch" class="form-check-input" :checked="inQuestionSearch()" :disabled="!hasQuestionSearch()"
+        @change="showSearchResults = $event.target.checked"><span class="form-check-label">Last search</span></label>
       <div class="input-group input-group-sm quick-filter"><input type="search" class="form-control" placeholder="Filter (a, b, *x*)" x-model="questionQuery" @keydown.enter.prevent @keydown.escape.prevent.stop="questionQuery = ''"
         aria-label="Filter the listed questions by number, title, topic or project. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text"
         title="Number, title, topic or project of the listed questions. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text, *x* anywhere. Escape clears">
@@ -554,7 +557,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <template x-for="(n, i) in (q.blocking_tasks || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" @click.prevent="openTask(n)" x-text="'T' + n"></a></span></template>
           </div></div>
         <button type="button" class="btn question-bookmark flex-shrink-0" x-show="q.can_bookmark" :disabled="busy"
-                :aria-label="'Bookmark Q' + q.id" :aria-pressed="q.bookmarked" :class="q.bookmarked ? 'btn-primary' : 'btn-ghost-secondary'"
+                :aria-label="'Bookmark Q' + q.id" :aria-pressed="q.bookmarked" :class="q.bookmarked && 'is-set'"
                 :title="q.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleQuestionBookmark(q)" x-text="q.bookmarked ? '★' : '☆'"></button>
         <div class="question-state d-flex flex-column gap-1 align-items-end">
           <button type="button" class="btn btn-sm text-wrap" :class="questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-primary' : 'btn-outline-secondary'"
@@ -576,7 +579,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="card-actions"><button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'notes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <template x-for="n in (d('notes') ? d('notes').notes : [])" :key="n.note_id"><div class="mb-3">
-      <div class="d-flex gap-2"><span class="fw-bold" x-text="n.note_id + ' ' + n.title"></span><span class="badge bg-secondary-lt" :title="hint('note', n.status)" x-text="cap(n.status)"></span>
+      <div class="d-flex gap-2 note-head"><span class="fw-bold" x-text="n.note_id + ' ' + n.title"></span><span class="badge bg-secondary-lt" :title="hint('note', n.status)" x-text="cap(n.status)"></span>
         <span class="badge bg-orange-lt" title="Priority of the note" x-text="cap(n.priority)"></span><button class="btn btn-sm ms-auto" @click="openComment(n)">Comment</button></div>
       <div class="small" x-text="n.details"></div>
       <div class="small text-secondary" x-show="n.recommendation" x-text="'Recommendation: ' + n.recommendation"></div>
@@ -593,12 +596,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('models')" x-effect="syncProjectSelect($el, 'models')" @change="setOpt('models','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click.prevent="openModal('panel', { pid: 'models' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
-  <div class="card-body panel-body p-0"><table class="table table-sm table-striped card-table mb-0">
+  <div class="card-body panel-body p-0"><table class="table table-sm table-striped card-table mb-0 nums-from-3 nums-text-last names-nowrap">
     <thead class="sticky-top"><tr><th>Provider / model</th><th>Kind</th><th>Runs</th><th>Judged</th><th>Good</th><th>Fixed</th><th>Partial</th><th>Bad</th><th>Median tokens</th><th>Median s</th><th>Recent notes</th></tr></thead>
     <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
-      <td x-text="r.provider + ' / ' + r.model"></td><td x-text="r.kind"></td><td x-text="r.runs"></td><td x-text="r.judged"></td>
+      <td :title="r.provider + ' / ' + r.model" x-text="modelName(r.provider, r.model)"></td><td x-text="r.kind"></td><td x-text="r.runs"></td><td x-text="r.judged"></td>
       <template x-for="k in ['good','fixed','partial','bad']" :key="k"><td x-text="r.judged ? Math.round(100 * r.shares[k]) + '%' : '–'"></td></template>
-      <td x-text="r.median_tokens ?? '–'"></td><td x-text="fmtSeconds(r.median_seconds, false)"></td><td x-text="r.notes.join(' · ')"></td>
+      <td :title="r.median_tokens == null ? '' : Number(r.median_tokens).toLocaleString()" x-text="r.median_tokens == null ? '–' : fmtK(r.median_tokens)"></td><td x-text="fmtSeconds(r.median_seconds, false)"></td><td x-text="r.notes.join(' · ')"></td>
     </tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2">Record a verdict with <code>master.py agent-done JOB --result good|fixed|partial|bad</code>.</div>
   </div></div>
@@ -611,10 +614,6 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <label class="form-check m-0"><input type="checkbox" class="form-check-input" :checked="runningOnly()" @change="setOpt('processes','runningOnly',$event.target.checked)"><span class="form-check-label">Running only</span></label>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'processes' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <template x-for="item in (d('processes')?.worker_capacity || [])" :key="item.device"><div class="d-flex flex-wrap align-items-center gap-2 px-3 py-1">
-      <span class="badge device-chip" :title="'Worker capacity on ' + item.device" x-text="item.label"></span><span class="small" x-text="item.used + ' / ' + item.max_workers + ' worker slots used'"></span>
-      <span class="badge bg-orange-lt" x-show="item.paused" title="No new workers can start on this device">Device paused</span>
-    </div></template>
     <template x-for="item in (d('processes')?.busy_devices || [])" :key="item.device"><div class="d-flex flex-wrap align-items-center gap-2 px-3 py-1">
       <span class="badge device-chip" title="Device in use" x-text="'Busy: ' + item.device"></span><span class="small text-break" x-text="item.agents.join(', ')"></span>
     </div></template>
@@ -623,11 +622,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
           <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div>
           <div class="small text-break" x-show="r.run_id" x-text="[(r.tasks || []).map(n => 'T' + n).join(', '), r.run_id].filter(Boolean).join(' · ')"></div>
-          <template x-for="device in (r.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template>
-          <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
-            <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
-            <button class="btn btn-sm" x-show="w.action" @click="workerAction(w)" :disabled="busy" :title="w.action === 'pause' ? 'Pause worker' : 'Resume worker'" x-text="w.action === 'pause' ? 'Pause' : 'Resume'"></button>
-          </div></template></td>
+          <template x-for="device in (r.devices || [])" :key="device"><span class="badge device-chip" title="Device in use" x-text="'Device: ' + device"></span></template></td>
         <td><span class="badge" :class="({RUNNING: 'bg-blue-lt', WAITING: 'bg-blue-lt', FINISHING: 'bg-blue-lt', FAILED: 'bg-red-lt', BLOCKED: 'bg-orange-lt', HANDOFF: 'bg-yellow-lt', PARTIAL: 'bg-yellow-lt'})[r.state] || 'bg-secondary-lt'" :title="hint('process', r.state)" x-text="cap(r.state)"></span>
           <div class="small" x-show="r.reason" x-text="r.reason"></div>
           <div class="small" :class="r.heartbeat_age >= HEARTBEAT_STALE_SECONDS && 'text-warning'" x-show="r.heartbeat_age != null" x-text="'Heartbeat ' + r.heartbeat_age + ' s ago' + (r.heartbeat_age >= HEARTBEAT_STALE_SECONDS ? ' (stale)' : '')"></div>
@@ -640,10 +635,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
         <tbody><template x-for="(r, i) in limited(processesDone(), 'processes')" :key="i"><tr>
           <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
-            <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div>
-            <template x-for="w in (r.workers || [])" :key="w.id"><div class="ms-3 mt-1 small">
-              <span x-text="(w.label || 'Worker') + ' · ' + w.id"></span> <span class="badge device-chip" title="Device assigned to this worker" x-text="w.device"></span> <strong x-text="w.state"></strong>
-            </div></template></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
+            <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
       <div class="small text-secondary px-3 py-2" x-show="limitText(processesDone(), 'processes', 'finished processes')"><span x-text="limitText(processesDone(), 'processes', 'finished processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     </details>
   </div></div>
@@ -716,12 +708,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <dl class="row mb-2">
         <dt class="col-6">Active file</dt><dd class="col-6" x-text="stats.active_bytes == null ? '—' : fmtBytes(stats.active_bytes)"></dd>
         <dt class="col-6">Total lines</dt><dd class="col-6" x-text="stats.lines?.toLocaleString() ?? '—'"></dd>
-        <dt class="col-6">Last verified snapshot</dt><dd class="col-6 text-break" x-text="stats.snapshot_mtime || (stats.since_snapshot == null ? 'None' : '—')" title="Snapshot file modification time (UTC)"></dd>
+        <dt class="col-6">Last verified snapshot</dt><dd class="col-6 text-break" x-text="fmtWhen(stats.snapshot_mtime) || (stats.since_snapshot == null ? 'None' : '—')" :title="'Snapshot file modification time, local time' + (stats.snapshot_mtime ? ' (' + stats.snapshot_mtime + ')' : '')"></dd>
         <dt class="col-6">Lines since snapshot</dt><dd class="col-6" x-text="stats.since_snapshot?.toLocaleString() ?? '—'"></dd>
         <dt class="col-6">Average lines/s</dt><dd class="col-6"><span x-text="stats.lines_per_second == null ? '—' : Number(stats.lines_per_second.toPrecision(4))"></span>
           <div class="small text-secondary" x-show="stats.interval_s != null" x-text="(stats.since_snapshot == null ? 'Since first revision' : 'Since snapshot') + ' · ' + fmtDur(stats.interval_s)"></div></dd>
       </dl>
-      <table class="table table-sm mb-2"><thead><tr><th>Ledger lock</th><th>Average</th><th>p95</th></tr></thead><tbody>
+      <table class="table table-sm mb-2 nums-from-2"><thead><tr><th>Ledger lock</th><th>Average</th><th>p95</th></tr></thead><tbody>
         <tr><td>Wait</td><td x-text="fmtMs(stats.wait_avg_ms)"></td><td x-text="fmtMs(stats.wait_p95_ms)"></td></tr>
         <tr><td>Hold</td><td x-text="fmtMs(stats.hold_avg_ms)"></td><td x-text="fmtMs(stats.hold_p95_ms)"></td></tr>
       </tbody></table>
@@ -799,7 +791,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
       </div></template>
       <div class="small text-secondary" x-text="'SQLite ' + (q().sqlite_version || '') + ' · ' + (q().db_count || 0) + ' databases · ' + fmtBytes(q().total_bytes) + ' (WAL ' + fmtBytes(q().total_wal_bytes) + ') · ' + fmtK(q().total_rows) + ' rows · wasted ' + (q().wasted_pct || 0) + '% · queries ' + (q().total_queries || 0) + ' (errors ' + (q().total_errors || 0) + ') · avg ' + fmtMs(q().avg_query_ms || 0) + ' · p95 ' + fmtMs(q().p95_query_ms || 0)"></div>
-      <table class="table table-sm table-hover mt-2"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
+      <table class="table table-sm table-hover mt-2 nums-from-2 nums-text-last"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
         <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
           <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a>
             <span class="badge bg-blue-lt" title="SQLite stores this database in RAM." x-show="db.in_memory === true">Memory</span></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
@@ -807,7 +799,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="db.name + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
       <div class="small text-secondary mb-2" x-show="q().discovery_pending">Checking for more databases…</div>
       <div class="small text-secondary mb-2" x-show="!q().discovery_pending && !(q().dbs || []).length">No databases.</div>
-      <table class="table table-sm mb-0" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
+      <table class="table table-sm mb-0 nums-from-2 nums-text-last" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
         <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
           <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
       <template x-if="q().docs_usefulness"><div class="small mt-2 text-break" x-data="{ live: () => q().docs_usefulness }">
@@ -815,24 +807,6 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div x-text="live().reports + ' reports from ' + live().eligible + ' paired searches · ' + fmtPct(live().coverage_pct) + ' coverage'"></div>
         <strong x-text="live().reports ? 'Wins ' + live().wins + ' · Ties ' + live().ties + ' · Losses ' + live().losses : 'No results rated yet'"></strong>
         <div class="text-secondary">Only reported documents count. With just three results shown, agents cannot report a hybrid miss.</div>
-      </div></template>
-      <template x-if="q().docs_benchmark"><div class="small mt-2 text-break" x-data="{ bench: () => q().docs_benchmark }" data-docs-benchmark>
-        <strong>Docs benchmark · Top 3 accuracy</strong>
-        <template x-if="bench().total"><div>
-          <div class="text-secondary">Expected guidance in the first three results · <span x-text="bench().total + (bench().total === 1 ? ' query' : ' queries')"></span></div>
-          <div class="d-flex flex-wrap gap-3 my-1">
-            <template x-for="mode in ['keyword', 'semantic', 'hybrid']" :key="mode">
-              <div><span x-text="mode === 'keyword' ? 'Keyword (BM25)' : cap(mode)"></span>
-                <strong x-text="bench()[mode] ? fmtPct(bench()[mode].pct) + ' (' + bench()[mode].hits + '/' + bench().total + ')' : '—'"></strong></div>
-            </template>
-          </div>
-          <div class="d-flex flex-wrap column-gap-3 mb-1">
-            <span>Hybrid vs BM25</span>
-            <strong x-text="bench().vs_bm25 ? 'Wins ' + bench().vs_bm25.wins + ' · Losses ' + bench().vs_bm25.losses + ' · Ties ' + bench().vs_bm25.ties : '—'"></strong>
-          </div>
-          <span class="text-secondary" x-text="new Date(bench().measured_at).toLocaleString() + (bench().model ? ' · ' + bench().model : '')"></span>
-        </div></template>
-        <span class="text-secondary" x-text="bench().note"></span>
       </div></template>
     </div></template>
   </div></div>
@@ -871,7 +845,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                 <span class="small text-secondary" x-text="r.timing || 'Every'"></span>
                 <template x-if="r.seconds !== null"><div class="input-group input-group-sm w-auto">
                   <input class="form-control" type="number" required :step="Number.isInteger(r.seconds) ? 1 : 'any'" :min="r.id.startsWith('task:') ? 3600 / r.unit : Math.min(r.seconds, 1)" style="width:5rem" :aria-label="'Interval for ' + (r.title || r.text)" x-model.number="r.amount" :disabled="busy">
-                  <select class="form-select" :aria-label="'Time unit for ' + (r.title || r.text)" x-model.number="r.unit" :disabled="busy">
+                  <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" x-model.number="r.unit" :disabled="busy">
                     <option value="1">seconds</option><option value="60">minutes</option><option value="3600">hours</option>
                   </select>
                 </div></template>
@@ -993,12 +967,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="alert alert-danger" x-show="modal.error" x-text="modal.error"></div>
     </div>
     <div class="modal-footer"><template x-if="modal.task.open"><div class="btn-list">
+        <span class="small text-warning text-wrap" data-outstanding="modal" x-show="can(modal.task,'approve-close') && (modal.task.outstanding || []).length" x-text="'Outstanding: ' + (modal.task.outstanding || []).join('; ')"></span>
         <button class="btn btn-primary" x-show="modal.task.editable" @click="openTaskForm(modal.task)">Edit</button>
         <button class="btn" x-show="can(modal.task,'start')" @click="taskAction(modal.task.id,'start')" :disabled="busy">Start</button>
         <button class="btn" x-show="can(modal.task,'prioritize')" @click="taskAction(modal.task.id,'prioritize')" :disabled="busy">Prioritize</button>
         <button class="btn" x-show="can(modal.task,'block-on-question')" @click="openTaskBlock(modal.task)" :disabled="busy">Block on question</button>
         <button class="btn" x-show="can(modal.task,'pause') || can(modal.task,'resume')" @click="taskAction(modal.task.id, isResumable(modal.task) ? 'resume' : 'pause')" :disabled="busy" x-text="isResumable(modal.task) ? 'Resume' : 'Pause'"></button>
-        <span class="small text-warning text-wrap" data-outstanding="modal" x-show="can(modal.task,'approve-close') && (modal.task.outstanding || []).length" x-text="'Outstanding: ' + (modal.task.outstanding || []).join('; ')"></span>
         <button class="btn btn-success" x-show="can(modal.task,'approve-close')" @click="taskAction(modal.task.id,'approve-close')" :disabled="busy" title="Approve and mark task done">Approve &amp; Close</button>
         <button class="btn btn-outline-danger" @click="openClose('task', modal.task.id, modal.task.title)">Close task</button></div></template>
       <template x-if="!modal.task.open"><button class="btn" @click="reopenTask(modal.task)" :disabled="busy">Reopen</button></template>
@@ -1130,7 +1104,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <template x-for="(msg,i) in modal.question.messages" :key="i"><div class="question-message rounded p-2"
           :class="msg.side === 'author' ? 'align-self-end bg-blue-lt' : 'align-self-start bg-secondary-lt'">
           <div class="d-flex gap-2 flex-wrap small mb-1"><strong x-text="msg.side === 'author' ? 'Author' : 'Master'"></strong>
-            <time :datetime="msg.time" :title="msg.time" x-text="msg.time.replace('T',' ').slice(0,16)"></time></div>
+            <time :datetime="msg.time" :title="msg.time" x-text="fmtWhen(msg.time)"></time></div>
           <div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.reference"><a :href="questionFileUrl(part.reference)" target="_blank" rel="noopener" @click="openQuestionPath($event, part.reference)" x-text="part.text"></a></template><template x-if="!part.reference"><span x-text="part.text"></span></template></span></template></div>
         </div></template>
       </div>
@@ -1261,21 +1235,15 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <template x-if="modal.kind === 'rules'"><form class="d-contents" @submit.prevent="submitRules(false)">
     <div class="modal-header"><h5 class="modal-title" x-text="'Provider limits · ' + modal.pc.label"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body row g-2">
-      <div class="col-12" x-show="modal.limits.length"><h6 class="mb-1">Context limits</h6>
-        <div class="text-secondary small mb-2">One limit pair per model. The context tuning only recommends: nothing changes until you click Apply or save typed values. A model limit wins over the provider-wide limits below. Saving a hard limit also moves Claude's native compaction window when the settings file already sets one for that model; open sessions may need a restart.</div>
-        <template x-for="r in modal.limits" :key="r.model"><div class="border rounded p-2 mb-2">
-          <div class="fw-semibold text-break"><span x-text="r.model"></span> <span class="badge bg-yellow-lt ms-1" x-show="r.is_new" title="This recommendation appeared since you last opened this dialog">New</span></div>
-          <div class="row g-2">
-            <div class="col-6"><label class="form-label small mb-0">Hard (tokens)</label><input type="number" min="1" required class="form-control form-control-sm" x-model="r.hard"></div>
-            <div class="col-6"><label class="form-label small mb-0">Soft (tokens)</label><input type="number" min="1" required class="form-control form-control-sm" x-model="r.soft"></div></div>
-          <div class="d-flex flex-wrap align-items-center gap-2 mt-1"><span class="small text-secondary" x-text="r.recommendation"></span>
-            <button type="button" class="btn btn-sm btn-primary" x-show="r.recommended &amp;&amp; !r.matches" @click="applyLimits(r)" :disabled="busy">Apply</button></div>
+      <div class="col-12" x-show="modal.limits.length"><h6 class="mb-1">Context limits (tokens)</h6>
+        <div class="text-secondary small mb-2">One hard limit per role, for every model of the provider. The context tuning only recommends: nothing changes until you click Apply or save a typed value. Empty = the default. <span x-show="modal.pc.moves_compact_window">A master limit also moves the compaction window of the settings file when it already holds one.</span></div>
+        <template x-for="r in modal.limits" :key="r.role"><div class="border rounded p-2 mb-2">
+          <div class="row g-2 align-items-center"><label class="col-6 fw-semibold mb-0" :for="'limit-' + r.role"><span x-text="cap(r.label)"></span> <span class="badge bg-yellow-lt ms-1" x-show="r.new" title="This recommendation appeared since you last opened this dialog">New</span></label>
+            <div class="col-6"><input type="text" inputmode="numeric" class="form-control form-control-sm" :id="'limit-' + r.role" x-model="r.value" :placeholder="r.role === 'research' ? 'max or a number' : 'default'"></div></div>
+          <div class="d-flex align-items-center gap-2 mt-1" x-show.important="r.recommendation"><span class="small text-secondary flex-fill text-break" x-text="r.recommendation"></span>
+            <button type="button" class="btn btn-sm btn-primary flex-shrink-0" x-show="r.recommended &amp;&amp; !r.matches" @click="applyLimits(r)" :disabled="busy" :aria-label="'Apply the recommended ' + r.label + ' limit'">Apply</button></div>
         </div></template>
         <div class="alert alert-success py-1 mb-1" x-show="modal.note" x-text="modal.note"></div></div>
-      <div class="col-12" x-show="modal.limits.length"><h6 class="mb-0">Provider-wide limits</h6><div class="text-secondary small">Used for models without a limit of their own.</div></div>
-      <div class="col-md-4"><label class="form-label">Master hard limit (tokens)</label><input type="number" min="1" required class="form-control" x-model="modal.rule.master_context"></div>
-      <div class="col-md-4"><label class="form-label">Master soft limit (tokens)</label><input type="number" min="1" class="form-control" x-model="modal.rule.master_soft"></div>
-      <div class="col-md-4"><label class="form-label">Sub-agent context (tokens)</label><input type="number" min="1" required class="form-control" x-model="modal.rule.agent_context"></div>
       <div class="col-12"><label class="form-check"><input type="checkbox" class="form-check-input" x-model="modal.rule.task_loop_enabled"><span class="form-check-label">Automatically get the next task</span></label></div>
       <div class="col-12"><label class="form-label">Task complexity level</label><select class="form-select" x-model="modal.rule.complexity"><option value="">(not set)</option>
         <template x-for="l in meta.complexity_levels" :key="l.id"><option :value="l.id" x-text="l.label"></option></template></select></div>
@@ -1318,7 +1286,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="text-secondary" x-show="modal.data && !modal.data.items.length" x-text="modal.filter === 'unread' ? 'No unread messages' : 'No messages'"></div>
       <div class="list-group list-group-flush" x-show="modal.data && modal.data.items.length">
         <template x-for="p in (modal.data ? modal.data.items : [])" :key="p.id"><div class="list-group-item px-0">
-          <div class="d-flex gap-2 align-items-baseline flex-wrap"><b x-text="'#' + p.id"></b><span class="small text-secondary" x-text="p.ts"></span>
+          <div class="d-flex gap-2 align-items-baseline flex-wrap"><b x-text="'#' + p.id"></b><span class="small text-secondary" :title="p.ts" x-text="fmtWhen(p.ts)"></span>
             <span class="small" x-text="projectTag(p) + p.from + (p.to ? ' → ' + p.to : '')"></span>
             <span class="badge ms-auto" :class="p.unread ? 'bg-blue-lt' : 'bg-secondary-lt'" :title="p.unread ? 'The master session has not read this message yet' : 'The master session has read this message'" x-text="p.unread ? 'unread' : 'read'"></span></div>
           <div class="pre-wrap" x-text="p.text"></div>
@@ -1355,7 +1323,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="msg in modal.chat.messages.slice().reverse()" :key="msg.id">
             <div class="question-message rounded p-2 align-self-end bg-blue-lt flex-shrink-0">
               <div class="d-flex gap-2 flex-wrap align-items-center small mb-1">
-                <time :datetime="msg.time" :title="msg.time" x-text="msg.time.replace('T',' ').slice(0,16)"></time>
+                <time :datetime="msg.time" :title="msg.time" x-text="fmtWhen(msg.time)"></time>
                 <strong :class="msg.state === 'failed' ? 'text-danger' : msg.state === 'forwarded' ? 'text-success' : ''"
                   x-text="msg.state === 'failed' ? 'Not delivered' : msg.state === 'forwarded' ? 'Forwarded' : msg.automatic ? 'Queued for follow-up' : 'Waiting for master'"></strong>
               </div>

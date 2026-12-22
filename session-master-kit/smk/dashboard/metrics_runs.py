@@ -1,5 +1,7 @@
 """Metrics: token runs matched to tasks and sessions."""
+import bisect
 import datetime
+import math
 import os
 import posixpath
 import re
@@ -152,6 +154,18 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None, reasons
 			by_job.setdefault((sr.get("project_id", "home"), link["agent"]), []).append(candidate)
 		candidates.append(candidate)
 		by_model.setdefault(model, []).append(candidate)
+	# Rows without identity or job name (the by_model pool) match only transcripts whose span passes the time tests below, and
+	# never masters, native rows or non-gpt sessions: find those spans by bisection on the start.
+	spans = {}
+	for n, (sr, start, end, sr_model, *_rest) in enumerate(candidates):
+		if not (id(sr) in masters or sr.get("_native") or (sr.get("kind") == "session" and sr_model[0] != "gpt")):
+			spans.setdefault(sr_model, []).append((start, end, n))
+	for sr_model, rows in spans.items():
+		finite = sorted(r for r in rows if math.isfinite(r[0]) and math.isfinite(r[1]))
+		loose = [n for start, end, n in rows if not (math.isfinite(start) and math.isfinite(end))]
+		# 1 s more than the longest span: float rounding never drops a transcript; the loop below runs the exact tests.
+		longest = max([end - start for start, end, _n in finite] + [0]) + 1
+		spans[sr_model] = ([r[0] for r in finite], finite, longest, loose)
 
 	edges = []
 	for lr in ledger_rows:
@@ -165,7 +179,14 @@ def _match_token_runs(stats_rows, ledger_rows, links=None, masters=None, reasons
 		agent = str(lr.get("agent_id") or "")
 		legacy_task = lr.get("from_stats") and re.fullmatch(r"t\d+", agent)
 		named = by_job.get((lr.get("project_id", "home"), lr.get("agent")))
-		pool = candidates if path or sessions or agent else named or by_model.get(model, ())
+		if path or sessions or agent or named:
+			pool = candidates if path or sessions or agent else named
+		elif finish is None or model not in spans:
+			pool = ()
+		else:
+			starts, finite, longest, loose = spans[model]
+			window = finite[bisect.bisect_left(starts, begin - 59 - longest):bisect.bisect_right(starts, finish)]
+			pool = [candidates[n] for n in sorted([n for _start, end, n in window if begin <= end + 59] + loose)]
 		for sr, start, end, sr_model, sr_jobs, sr_path, sr_agents, sr_sessions in pool:
 			if sr.get("project_id", "home") != lr.get("project_id", "home"):
 				continue
@@ -277,7 +298,19 @@ def cohort_runs(stats_rows, ledger_rows, project_id):
 			yield shared.ledger.epoch(row.get("time")), row.get("kind") or "?", int(shared.ledger.num(row["tokens"])), None
 
 
-def token_totals(stats_rows, ledger_rows, project_id=None, lo=None, hi=None, window=None):
+def _token_matching(stats_rows, ledger_rows, project_id=None):
+	"""The rows of PROJECT_ID (None = all projects) and their matches: (stats rows, ledger rows, links, masters, reasons, labels,
+	matched). The matching ignores time windows, so callers that need several windows compute it once."""
+	stats_rows = [r for r in stats_rows if project_id is None or r.get("project_id", "home") == project_id]
+	ledger_rows = [r for r in ledger_rows if project_id is None or r.get("project_id", "home") == project_id]
+	links = _run_links(stats_rows, ledger_rows)
+	masters = _master_sessions(stats_rows)
+	reasons = {}
+	labels, matched = _match_token_runs(stats_rows, ledger_rows, links, masters, reasons)
+	return stats_rows, ledger_rows, links, masters, reasons, labels, matched
+
+
+def token_totals(stats_rows, ledger_rows, project_id=None, lo=None, hi=None, window=None, matching=None):
 	"""Explain the token totals of the window [LO, HI) (epoch seconds, None = open) for PROJECT_ID (None = all projects).
 
 	Used by the dashboard and by `report`, so both give the same numbers for the same filters.
@@ -285,13 +318,9 @@ def token_totals(stats_rows, ledger_rows, project_id=None, lo=None, hi=None, win
 	estimated = token-ledger rows without a matching transcript (the number the agent reported);
 	duplicates = ledger rows dropped because a transcript in the window already carries the run, grouped by the reason of the match;
 	unassigned = the part of measured + estimated that no task owns (master sessions are listed apart).
-	measured + estimated = total = assigned + unassigned. A ledger row matches one transcript at most; runs are never merged."""
-	stats_rows = [r for r in stats_rows if project_id is None or r.get("project_id", "home") == project_id]
-	ledger_rows = [r for r in ledger_rows if project_id is None or r.get("project_id", "home") == project_id]
-	links = _run_links(stats_rows, ledger_rows)
-	masters = _master_sessions(stats_rows)
-	reasons = {}
-	labels, matched = _match_token_runs(stats_rows, ledger_rows, links, masters, reasons)
+	measured + estimated = total = assigned + unassigned. A ledger row matches one transcript at most; runs are never merged.
+	MATCHING: a _token_matching result of the same rows and project."""
+	stats_rows, ledger_rows, links, masters, reasons, labels, matched = matching or _token_matching(stats_rows, ledger_rows, project_id)
 	synthetic = metrics_sqlite._registry().synthetic_models()
 	out = {"measured": {"tokens": 0, "runs": 0}, "estimated": {"tokens": 0, "rows": 0},
 	       "duplicates": {"tokens": 0, "rows": 0, "reasons": {}}, "unassigned": {"tokens": 0, "runs": 0, "master_tokens": 0},

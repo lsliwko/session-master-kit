@@ -91,7 +91,7 @@ ok(rc == 0 and "asked-about-20260101" in out, "the open question protects the jo
 rc, out = run(py=FAIL_READ + "m.keep_list(names_only=True)")
 ok(rc != 0 and "keep-list failed" in out and "simulated read failure" in out, "keep-list exits with an error instead of listing nothing", out)
 rc, out = run(py=FAIL_READ + "print('reasons', m.keep_match('asked-about-20260101'))")
-ok(rc != 0 and "simulated read failure" in out and "reasons" not in out, "keep_match raises instead of answering 'not kept'", out)
+ok(rc != 0 and "simulated read failure" in out and not any(l.startswith("reasons ") for l in out.splitlines()), "keep_match raises instead of answering 'not kept'", out)	# 3.13+ tracebacks quote the -c line
 rc, out = run(py=FAIL_READ + "print(m.keep_jobs())")
 ok(rc == 0 and "asked-about-20260101" not in out, "keep_jobs without strict keeps its lenient result for display callers", out)
 

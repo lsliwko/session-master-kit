@@ -30,6 +30,9 @@ def _kit_loader():
 	return mod
 
 
+_kit_loader()	# Python 3.12+ gate
+
+
 def newest(root, exts, skip):
 	"""Return ((newest mtime, its path), file count, [(mtime, path) of every file]) for the source files under ROOT with the given extensions."""
 	best = (0.0, None)

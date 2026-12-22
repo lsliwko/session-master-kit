@@ -5,3 +5,10 @@ _SELF_PROXY # file modules get the master module itself (or a facade stand-in) a
 _SelfProxy # see _SELF_PROXY
 _lazy_forwarder # the lazy functions are answered by the facade
 _s # loop variable of the UTF-8 stream setup
+_YN # yes/no flag values of the removed t-check --recheck
+_check_q_ask # q-ask is removed; author questions start in the dashboard
+cmd_handover_age # handover-age is removed; claim and procs print the handover lines
+cmd_q_export # q-export is removed; the dashboard writes decision exports
+cmd_q_review # q-review is removed; picture approvals are answered in the dashboard
+cmd_q_topic # q-topic is removed; the dashboard sets topics
+_context_tune_start_load # context-tune no longer prints the start-load estimate

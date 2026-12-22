@@ -9,8 +9,13 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+import kit as tkit  # noqa: E402  (shared test helper)
+sys.path.pop(0)
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 
 
@@ -32,6 +37,7 @@ class Messages(unittest.TestCase):
 	def setUp(self):
 		"""Give each case a fresh run and ledger."""
 		Path(self.ledger.ledger_path()).write_bytes(b"")
+		tkit.drop_ledger_database(self.ledger.ledger_path())	# accept the emptied file
 		Path(self.master.INBOX).write_bytes(b"")
 		self.entry = dict(kind="agent", agent="worker", run_id="a", agent_id="child", provider="claude")
 		self.master.write_procs([self.entry])

@@ -202,7 +202,7 @@ sl.wait()
 rc, out, err = run("proc-wait", str(sl.pid))
 with open(os.path.join(P, "docs", "handover.md"), "w") as f:
 	f.write("# Handover\n")
-run("handover-age")
+run("claim", "tester")
 ev = {e["event"]: e for e in events()}
 ok(ev.get("q_add", {}).get("id") == 1 and ev["q_add"].get("title") == "Plug" and ev["q_add"].get("default") == "(a) yes", "q_add event with id, title, default")
 ok(ev.get("q_answer", {}).get("id") == 1 and ev["q_answer"].get("text") == "yes", "q_answer event")
@@ -265,15 +265,14 @@ ok(rc != 0, "config dirs replaces the default folder")
 config({"plugins": {"files": ["myplugins/z_extra.py"]}})
 rc, out, err = run("plugins")
 ok("LOADED   z_extra 2.0" in out and "LOADED   a_first" in out, "config files adds single plugin files to the default folder")
-# ---- example plugins
+# ---- a plugin with a command, a hook check, a claim line and a brief pitfall
 for n in os.listdir(PD):
 	if n.endswith(".py"):
 		os.remove(os.path.join(PD, n))
-for n in ("deploy_gate.py", "activity_log.py"):
-	shutil.copy(os.path.join(P, "examples", "plugins", n), PD)
+shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "plugins", "deploy_gate.py"), PD)
 config({"plugins": {"deploy_gate": {"folders": ["dist"]}}})
 rc, out, err = run("plugins", "--check")
-ok(rc == 0 and "LOADED   activity_log 1.0.0" in out and "LOADED   deploy_gate 1.0.0" in out, "example plugins load cleanly (plugins --check)")
+ok(rc == 0 and "LOADED   deploy_gate 1.0.0" in out, "fixture plugin loads cleanly (plugins --check)")
 rc, out, err = hook("Write", {"file_path": os.path.join(P, "dist", "app.js")})
 ok(rc == 2 and "deploy gate closed" in err, "deploy_gate: Write under dist/ denied while closed")
 rc, out, err = hook("Bash", {"command": "cp build/app.js dist/app.js"})
@@ -291,11 +290,6 @@ ok("[deploy_gate] deploy gate is OPEN" in out, "deploy_gate: claim line while op
 run("deploy-gate", "close")
 rc, out, err = run("brief", "gatejob", "--no-register")
 ok("blocked while the deploy gate is closed" in open(os.path.join(P, "session-master-kit", "briefs", "gatejob.md"), encoding="utf-8").read(), "deploy_gate: brief pitfall")
-run("t-add", "--title", "Logged", "log me")
-rc, out, err = run("activity", "5")
-ok(rc == 0 and "t_add" in out and "title=Logged" in out, "activity_log: records events, `activity` shows them")
-rc, out, err = run("claim", "tester")
-ok("[activity_log] activity log:" in out, "activity_log: claim line counts new events")
 # ---- docs
 ins = open(os.path.join(P, "INSTRUCTIONS.md"), encoding="utf-8").read()
 ok("## Plugins" in ins and "register(api)" in ins and "hook_check" in ins and "never downloads" in ins, "INSTRUCTIONS has the Plugins section")

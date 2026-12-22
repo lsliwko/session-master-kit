@@ -9,6 +9,8 @@ import sys
 import tempfile
 import types
 from unittest.mock import Mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 KIT = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 KIT = os.path.join(KIT, "session-master-kit") if os.path.isdir(os.path.join(KIT, "session-master-kit")) else KIT

@@ -50,7 +50,6 @@ def hook():
 		gate = re.match(r"BLOCKED \((master lock|file lock)\)", blocked)
 		common._record_refusal(data, gate[1].capitalize() if gate else "Built-in check")
 		return P.emit_pre_tool_result(proto, denied_reason=blocked)
-	common.audit_command(data, "start")
 	try:
 		common.record_file_write(data)
 	except Exception:

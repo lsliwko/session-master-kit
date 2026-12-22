@@ -55,6 +55,8 @@ def resolve(entry, project, root=None, line=None, now=None, probe=None):
 			if wait.get("resource") and isinstance(wait.get("at"), (float, int)) and 0 <= now - wait["at"] < 60:
 				facts["wait"] = wait
 				return result("WAITING", "worker", str(wait["resource"]))
+			if report == "WAITING":	# the agent's own `STATUS: WAITING <what>` line, until its next STATUS line
+				return result("WAITING", "status", line)
 			return result("RUNNING", "worker")
 		if identity != "dead":
 			drift.append("worker-unverified")

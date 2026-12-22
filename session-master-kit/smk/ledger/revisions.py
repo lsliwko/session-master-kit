@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 import threading
 import weakref
 
@@ -11,6 +12,16 @@ from smk.base import platform_compat
 from smk.base.errors import KitError
 
 state_files = platform_compat.state_files()
+database_for = None	# set by the ledger store: PATH -> its SQLite database (the project ledger), None for other files
+
+
+def _database(path):
+	"""(module smk.ledger.database, database path) for the project ledger, else (None, None)."""
+	db = database_for(path) if database_for else None
+	if db is None:
+		return None, None
+	from smk.ledger import database
+	return database, db
 
 
 def encode(row):
@@ -73,12 +84,48 @@ def replay(lines, state=None, *, metrics=None):
 	return state
 
 
-def _active(path):
-	"""Only a missing file means a new ledger."""
+def _complete(data):
+	"""DATA without a last line that has no line end and is no whole revision: an append in progress, or one cut off by a crash
+	(the line end is written last). A damaged line that ends with a line end stays and fails the replay."""
+	if not data or data.endswith(b"\n"):
+		return data
+	start = data.rfind(b"\n") + 1
 	try:
-		return state_files._read_bytes(str(path))
+		if isinstance(json.loads(data[start:]), dict):
+			return data
+	except (ValueError, UnicodeError):
+		pass
+	return data[:start]
+
+
+_CUT = {}	# project ledger path -> the cut-off last line the last read of it left out (smk.ledger.database completes or moves it)
+_NOTICED = set()	# paths whose cut-off last line was reported in this process
+
+
+def _active(path):
+	"""Only a missing file means a new ledger. The project ledger is appended to in place, so there a cut-off last line is left
+	out; other files are replaced whole and keep every byte."""
+	try:
+		data = state_files._read_bytes(str(path))
 	except FileNotFoundError:
+		_CUT.pop(str(path), None)
 		return b""
+	if not (database_for and database_for(path)):
+		return data
+	whole = _complete(data)
+	if whole != data:
+		_CUT[str(path)] = data[len(whole):]
+	else:
+		_CUT.pop(str(path), None)
+	return whole
+
+
+def cut_notice(path):
+	"""One notice per process when the last read of PATH left out a cut-off last line."""
+	if str(path) in _CUT and str(path) not in _NOTICED:
+		_NOTICED.add(str(path))
+		print("Ledger: the last line of %s has no line end and is no whole revision (a write in progress, or one cut off by a crash); "
+		      "it is left out, and the next write moves it aside." % path, file=sys.stderr)
 
 
 # Take the snapshot before the next command, so a failed snapshot never leaves
@@ -257,7 +304,14 @@ def load(path, *, metrics=None, fresh=False):
 
 	Readers in one process share a restore while the history names, the active bytes and the newest snapshot are unchanged, and
 	must not modify it. FRESH returns a private restore: writers under the ledger lock use it for the state they hand on."""
+	db, where = _database(path) if metrics is None else (None, None)
+	if db:
+		state = db.load(path, where, cache=None if fresh else db._SHARED)
+		if state is not None:
+			cut_notice(path)
+			return state
 	archives, data = _parts(path, metrics=metrics)
+	cut_notice(path)
 	names = tuple(p.name for p in archives)
 	snapshot = None if fresh or metrics is not None else _snapshot_bytes(archives)
 	if snapshot is None:
@@ -282,7 +336,16 @@ class _Read:
 
 	def load(self, path):
 		"""Reuse only identical bytes and the newest verified snapshot. Always redo recovery."""
+		db, where = _database(path)
+		if db:
+			state = db.load(path, where, cache=self.__dict__.setdefault("db_cache", {}))
+			if state is not None:
+				self.key = self.snapshot = None	# no fact-cache key: those keys describe file inputs
+				self.state, self.past = state, ()
+				cut_notice(path)
+				return state
 		archives, data = _parts(path)
+		cut_notice(path)
 		key = (path, archives, data)
 		if self.key == key and (not archives or self._same_snapshot(archives[-1])):
 			for part in self.past:
@@ -351,6 +414,9 @@ def _seal(path, archives, data, state):
 
 def create_snapshot(path):
 	"""Seal a nonempty active file under the caller's ledger lock without adding a revision."""
+	db, where = _database(path)
+	if db:
+		return db.create_snapshot(path, where)
 	archives, data = _parts(path, sealing=True)
 	if not data:
 		return False
@@ -363,6 +429,9 @@ def publish(path, row=None, *, base=None, **fields):
 
 	BASE is the caller's restore taken under the same lock. When the files still hold its exact inputs and no seal is due, only
 	its sequence number is needed and the restore is not repeated; BASE itself is never changed."""
+	db, where = _database(path)
+	if db:
+		return db.publish(path, where, row, **fields)
 	archives, data = _parts(path)
 	if base is not None and len(data) < SEGMENT_BYTES and _INPUTS.get(base) == (tuple(p.name for p in archives), data):
 		state = State()

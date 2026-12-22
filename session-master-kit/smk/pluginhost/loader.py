@@ -19,7 +19,6 @@ from smk.session import inbox
 from smk.session import locking
 from smk.session import master_lock
 from smk.session import processes
-from smk.usage import command_audit
 from smk.base import signals
 from smk.pluginhost import names as _names
 from smk.base import platform_compat as PC
@@ -126,8 +125,8 @@ _RUN_BYTES = 1024 * 1024
 def _drain(pipe, data):
 	"""Drain a child pipe through EOF, retaining a bounded prefix and one overflow byte."""
 	with pipe:
-		while True:
-			chunk = pipe.read(65536)
+		while True:	# the raw descriptor: a daemon thread blocked in a buffered read aborts Python 3.12 at exit
+			chunk = os.read(pipe.fileno(), 65536)
 			if not chunk:
 				return
 			data.extend(chunk[:_RUN_BYTES + 1 - len(data)])
@@ -180,6 +179,20 @@ def _as_lines(r):
 	return [str(x) for x in r if x is not None and str(x).strip()]
 
 
+def _command_shape(command):
+	"""Classify the syntax of a plugin command for the plugin log (a bounded prefix; no prediction of permission decisions)."""
+	if not isinstance(command, str) or not command:
+		return "unknown"
+	text = command[:4096].strip()
+	for shape, pattern in (("substitution", r"\$\(|`"), ("multiline", r"\n"), ("chain", r"&&|\|\||;"),
+	                       ("pipeline", r"\|"), ("redirect", r"[<>]"), ("background", r"&"),
+	                       ("change-directory", r"^cd\s"), ("environment", r"^[\w]+="),
+	                       ("absolute-path", r"(?:^|\s)(?:/|[a-zA-Z]:[\\/])")):
+		if re.search(pattern, text):
+			return shape
+	return "simple"
+
+
 class PluginAPI:
 	"""The object passed to a plugin's register(api). Registrations take effect only when register() returns without an error."""
 
@@ -194,8 +207,9 @@ class PluginAPI:
 		self.platform = PC.platform_name()
 		self._rec = rec
 
-	def command(self, name, func, help="", args="", min_args=0):
-		"""New subcommand `master.py NAME ARGS...`: func(list_of_args) -> exit code (None = 0). Refused (warning, plugin still
+	def command(self, name, func, help="", args="", min_args=0, writes=False):
+		"""New subcommand `master.py NAME ARGS...`: func(list_of_args) -> exit code (None = 0); WRITES: it writes the ledger, so the
+		SMK server runs it (smk.session.server_client). Refused (warning, plugin still
 		loads) when NAME is a built-in command, already taken by another plugin, or not lower-case letters/digits/'-'."""
 		why = None
 		if not isinstance(name, str) or not _PLUGIN_CMD.match(name):
@@ -211,7 +225,7 @@ class PluginAPI:
 		if why:
 			self._rec["warnings"].append("command '%s' refused: %s" % (name, why))
 			return False
-		self._rec["pending_cmds"][name] = {"func": func, "help": str(help or ""), "args": str(args or ""), "min_args": int(min_args)}
+		self._rec["pending_cmds"][name] = {"func": func, "help": str(help or ""), "args": str(args or ""), "min_args": int(min_args), "writes": bool(writes)}
 		return True
 
 	def _add(self, kind, func):
@@ -508,7 +522,7 @@ class PluginAPI:
 
 	def _run_log(self, args, cwd, res, t0):
 		"""Log an api.run call (and append it to the optional command log)."""
-		shape = command_audit._shape(args[0] if isinstance(args, (list, tuple)) and args else None)
+		shape = _command_shape(args[0] if isinstance(args, (list, tuple)) and args else None)
 		seconds = round(time.time() - t0, 3)
 		self.log("run", shape, "rc=%s ok=%s timed_out=%s seconds=%s" % (res["rc"], res["ok"], res["timed_out"], PC.format_seconds(seconds, unit=False)))
 		pat = home.CONFIG.get("plugin_command_log")

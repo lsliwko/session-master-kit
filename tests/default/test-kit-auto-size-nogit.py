@@ -19,7 +19,7 @@ os.makedirs(os.path.join(PROJ, ".claude"))
 os.makedirs(STATE)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_"))}
 ENV["PATH"] = "/nonexistent"	# no git (or any tool) on PATH: the auto-size path must not need it
-ENV.update(CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
+ENV.update(CLAUDE_SESSION_PID=str(os.getpid()), CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
            MASTER_LEDGER_FILE=os.path.join(PROJ, "l.jsonl"), MASTER_TASKS_FILE=os.path.join(PROJ, "t.md"))
 MASTER = tkit.kit_path("master", root=ROOT)
 LOG = os.path.join(STATE, "write-log.jsonl")

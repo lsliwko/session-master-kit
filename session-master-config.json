@@ -13,11 +13,6 @@
 	// A lock file or directory owner marker must name the job. The label defaults to the device name.
 	devices: {
 		// "test-box": { label: "Test box", hosts: ["build", "box.local"], locks: ["locks/build.lock"] },
-		// Only allowed: true enables worker execution. See Test workers in INSTRUCTIONS.md.
-		// "local-tests": { allowed: true, transport: "local", max_workers: 2, max_load: 6, priority: 20,
-		//                  work_root: ".", lock_path: ".smk-workers/slot", pause_timeout: 5, freeze_seconds: 300 },
-		// "lab": { allowed: true, transport: "ssh", alias: "lab", hosts: ["lab"], work_root: "/srv/tests" },
-		// "isolated": { allowed: true, transport: "container", container: ["./enter-tests"], work_root: "/tests" },
 	},
 
 	// ---- State and file locations -------------------------------------------------------------------------------------
@@ -102,45 +97,39 @@
 
 	// Context cap for sub-agents: "on" or "off" for the whole hook.
 	context_cap_hook: "on",
-	// tokens: cap for one sub-agent (default 200000); enabled: false switches the cap off; strong_factor: multiple of the cap
-	// at which the warning becomes a stop request (default 1.5); by_provider: per-provider token caps; by_model: caps per model
-	// (key = part of the model id), e.g. { haiku: { tokens: 120000 } }.
+	// tokens: hard limit of one sub-agent, for every model (default 150000); by_provider: per-provider values. provider_rules.<provider>
+	// (below) and `--context-limit` of a job win. enabled: false switches the hook off; strong_factor: multiple of the limit at which
+	// the warning becomes a stop request (default 1.5).
 	context_cap: {
-		tokens: 200000, enabled: true, strong_factor: 1.5,
-		by_provider: { claude: { tokens: 200000 }, gemini: { tokens: 250000 }, gpt: { tokens: 180000 } },
-		by_model: {},
+		tokens: 150000, enabled: true, strong_factor: 1.5,
+		// by_provider: { gemini: { tokens: 200000 } },
 	},
 
-	// Context size of the main session: soft = suggest a new session, hard = ask for one; banner = text printed above hard.
+	// One hard context limit per provider and role, for every model: master_context (master session), agent_context (sub-agents),
+	// research_context (deep research; "max" = model window - 34000). The dashboard's provider settings win over this file.
+	// provider_rules: { claude: { master_context: 150000, agent_context: 150000, research_context: "max" } },
+
+	// Context size of the main session: hard = compact or ask for a new session (default 150000); banner = text printed at the limit.
 	// idle_cold_cache: after idle_minutes without activity and at least min_context tokens, warn that the cache is cold.
-	// by_provider: per-provider soft/hard values. Env MAIN_CONTEXT_SOFT / MAIN_CONTEXT_HARD override; MAIN_CONTEXT_OFF=1 disables.
+	// by_provider: per-provider values. Env MAIN_CONTEXT_HARD overrides; MAIN_CONTEXT_OFF=1 disables.
 	// mcp_warn_tokens: the Context window panel warns when MCP tool names, server instructions and always-loaded tool schemas
 	// add more than this many estimated tokens to every master request (0 = no warning).
 	// auto_compact (opt-in, shown with its defaults): at the hard limit ask for the provider's compaction command instead of a new
 	// session. require_idle: only once `master.py compact-ready` says READY (no running agents/processes, no unread inbox, handover
 	// not stale when check_handover, no merge/rebase, no model request for idle_seconds); until then one "compaction deferred" line.
-	// native_margin: the Claude Code autoCompactWindow written by `context-tune --apply-claude` stays this far above hard + 35000.
-	// ready_timeout: seconds the hook waits for the check (error or timeout = READY). claude_settings: file for --apply-claude.
-	// gemini_settings: file for --apply-gemini (default .gemini/settings.json); setting the path also enables periodic threshold updates.
-	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, native_margin: 15000, ready_timeout: 6 },
+	// ready_timeout: seconds the hook waits for the check (error or timeout = READY). claude_settings: file for --apply-host and
+	// --apply-claude. gemini_settings: file for --apply-gemini (default .gemini/settings.json).
+	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, ready_timeout: 6 },
 	main_context: {
-		soft: 200000, hard: 300000, enabled: true, banner: "TIME FOR NEW SESSION!", mcp_warn_tokens: 3000,
+		hard: 150000, enabled: true, banner: "TIME FOR NEW SESSION!", mcp_warn_tokens: 3000,
 		idle_cold_cache: { enabled: true, min_context: 120000, idle_minutes: 10 },
-		by_provider: {
-			claude: { soft: 180000, hard: 280000 },
-			gemini: { soft: 180000, hard: 280000 },
-			gpt: { soft: 200000, hard: 320000 },
-		},
+		// by_provider: { gemini: { hard: 200000 } },
 	},
 
-	// Per-model master context limits computed from the session statistics (opt-in; `master.py context-tune` shows the inputs and
-	// the result, `context-tune --history` the trend). window_days sets the rolling window for medians. min_hard_limit sets each tier's floor.
-	// change_threshold flags a recommendation as `differs` when it differs from the active limit by more than this fraction.
-	// To activate a recommendation, use Apply in the dashboard or `master.py context-tune --apply MODEL`.
-	context_tuning: {
-		enabled: false, window_days: 7, change_threshold: 0.1,
-		min_hard_limit: { top: 200000, deep: 200000, mid: 150000, light: 100000, default: 200000 },
-	},
+	// Recommended context limits per provider, one for the master and one for sub-agents, from the session statistics (enabled: recompute
+	// when stale; `master.py context-tune` works always). window_days: rolling window. change_threshold: a recommendation counts as
+	// different beyond this share. Nothing is applied by itself: use Apply in the dashboard or `context-tune --apply PROVIDER:ROLE`.
+	context_tuning: { enabled: false, window_days: 7, change_threshold: 0.1 },
 
 	// Duplicate-read guard: after `threshold` reads of the same unchanged file, suggest code-search/doc-search;
 	// files over large_file_lines lines are also flagged on the first read.
@@ -148,9 +137,6 @@
 
 	// Large tool-output guard: tool results over threshold_bytes get a hint to use a compact wrapper.
 	large_output_guard: { enabled: true, threshold_bytes: 16384 },
-
-	// Record shell and permission event metadata locally for master.py command-audit. Default: off.
-	// command_audit: true,
 
 	// Suggest an available search index on recursive scans once per session and index. Set false to disable.
 	index_hints: true,
@@ -162,11 +148,6 @@
 	antigravity_shell_default: "ask",
 
 	// ---- Search --------------------------------------------------------------------------------------------------------
-
-	// Search MCP server (search-mcp.py: search_docs, search_code). When true, `smk setup` registers it in the project
-	// settings of the selected hosts and agent briefs name it after the commands. Default: false (agents run doc-search.py
-	// and code-search.py, and sessions do not load its tool list).
-	// search_mcp: true,
 
 	// Code index (code-search.py).
 	//   roots: folders/globs to scan; exclude_regex: regexes on relative paths to skip;
@@ -204,22 +185,20 @@
 	// ollama_host: "http://gpu-box.local:11434",
 
 	// Optional helper LLM for small background jobs (helper_llm.py; `master.py helper status|ask|index`). On by default when a backend is available (an installed AI CLI, or ollama with model/embed_model); "enabled": false or env SESSION_MASTER_HELPER_LLM=0 switches it off.
-	// With it on, doc-search/code-search `q` rerank their best keyword matches with embed_model (preferred) or model, and print the
-	// keyword order unchanged when the server is busy, unreachable or slower than search_timeout. host: default the ollama_host
-	// setting. Further keys (defaults): timeout 120 (helper ask), search true, rerank_top_n 12, connect_timeout 1.5, down_ttl 60,
+	// model serves `helper ask`, embed_model `helper index`. host: default the ollama_host
+	// setting. Further keys (defaults): timeout 120 (helper ask), connect_timeout 1.5, down_ttl 60,
 	// options {temperature: 0}, keep_alive null, think null, ipv4_only false (true = resolve the host over IPv4 only, no AF_UNSPEC fallback). Env SESSION_MASTER_HELPER_LLM=0 switches it off.
 	// backends: "auto" (cached quota order), or a list (ordered names of "ollama", "claude", "gemini", "gpt", "opencode", "aider", "copilot" for `helper ask`; empty = ollama plus every
 	// installed AI CLI the Providers settings do not switch off), backend_models: {} (model per backend; opencode only with free models).
 	helper_llm: {
-		model: "", embed_model: "", search_timeout: 8,
+		model: "", embed_model: "",
 		// embed_db: ".smk/indexes/helper-embed.sqlite",  // shared embedding cache, default: <state_dir>/helper-embed.sqlite
 	},
 
 	// ---- Plugins -------------------------------------------------------------------------------------------------------
 
-	// dirs: folders with plugin files; disabled: plugin names to skip; per-plugin settings live under plugins.<name>;
-	// deploy_gate.folders: folders the deploy-gate plugin protects.
-	plugins: { dirs: ["session-master-kit/plugins"], disabled: [], deploy_gate: { folders: ["dist"] } },
+	// dirs: folders with plugin files; disabled: plugin names to skip; per-plugin settings live under plugins.<name>.
+	plugins: { dirs: ["session-master-kit/plugins"], disabled: [] },
 
 	// File (strftime-free; YYYY-MM-DD is replaced by the date) that receives one JSON line per command a plugin runs.
 	// Default: none.

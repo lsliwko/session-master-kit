@@ -4,6 +4,8 @@ import os
 import sys
 import unittest
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from setup_fixture import KIT, ROOT, SetupCase
@@ -42,13 +44,13 @@ class Setup(SetupCase):
         self.assertEqual(Path(str(self.settings) + ".bak").read_bytes(), initial)
         for rel in (".codex/hooks.json", ".cursor/hooks.json", ".gemini/settings.json", ".agents/hooks.json",
                     ".windsurf/hooks.json", ".github/hooks/session-master.json"):
-            self.assertIn("master.py", (self.project / rel).read_text())
+            self.assertRegex((self.project / rel).read_text(), r'session-master-kit/hook\.sh(\\")? hook"')
         gemini_merged = json.loads(gemini.read_bytes())
         self.assertEqual(gemini_merged["model"], gemini_initial["model"])
         self.assertEqual(gemini_merged["extra"], 17)
         self.assertEqual(gemini_merged["hooks"]["PreCompress"][0]["hooks"][0], custom["hooks"][0])
-        self.assertIn("master.py\" event-hook", gemini_merged["hooks"]["PreCompress"][0]["hooks"][1]["command"])
-        self.assertIn("main-context-hook.py", gemini_merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"])
+        self.assertIn("hook.sh\" event-hook", gemini_merged["hooks"]["PreCompress"][0]["hooks"][1]["command"])
+        self.assertIn("hook.sh\" main-context", gemini_merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"])
         self.assertEqual(json.loads(gemini.with_suffix(".json.bak").read_bytes()), gemini_initial)
         self.assertEqual(self.setup(*args, "--yes").count("unchanged /" if os.name != "nt" else "unchanged "), 7)
         self.assertEqual(len(list(self.project.rglob("*.bak*"))), 2)
@@ -76,7 +78,7 @@ class Setup(SetupCase):
         updated = json.loads(path.read_bytes())
         self.assertNotIn("hooks", updated)
         self.assertEqual(updated["PreToolUse"][0]["hooks"][0], custom["hooks"][0])
-        self.assertIn("master.py hook", updated["PreToolUse"][0]["hooks"][1]["command"])
+        self.assertIn("hook.sh hook", updated["PreToolUse"][0]["hooks"][1]["command"])
         self.assertEqual(path.with_suffix(".json.bak").read_bytes(), initial)
         self.assertTrue((self.project / ".windsurf/hooks.json").is_file())
         self.assertEqual(self.setup("--provider", "devin-desktop", "--yes").count("unchanged "), 1)

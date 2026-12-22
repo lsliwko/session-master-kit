@@ -1,12 +1,11 @@
 """Bounded search arguments shared by the CLI and snapshot workers."""
-import datetime
 import re
 
 
 MAX_QUERY_LENGTH = 512
 MAX_LIMIT = 100
 QUERY_OPS = {"code": ("q", "def", "outline", "callers", "callees", "uses", "hier", "show", "refs", "writers", "local"),
-             "docs": ("q", "section", "toc", "tool", "usage", "decision", "local")}
+             "docs": ("q", "section", "toc", "tool", "usage", "local")}
 
 
 def text(value):
@@ -30,13 +29,6 @@ def adapter(value):
     return value
 
 
-def date(value):
-    """Accept an ISO calendar date."""
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
-        raise ValueError("expected YYYY-MM-DD")
-    return datetime.date.fromisoformat(value).isoformat()
-
-
 def limit(value):
     """Parse a bounded CLI or HTTP result limit."""
     if isinstance(value, str) and re.fullmatch("[0-9]{1,3}", value):
@@ -51,8 +43,6 @@ def add(parsers, op, handler, default):
     p = parsers.add_parser(op, allow_abbrev=False)
     if op == "local":
         p.add_argument("adapter", type=adapter)
-    if op == "decision":
-        p.add_argument("--since", type=date)
     if op == "writers":
         p.add_argument("--no-init", action="store_true")
     p.add_argument("query", type=relative if op in ("toc", "usage") else text)

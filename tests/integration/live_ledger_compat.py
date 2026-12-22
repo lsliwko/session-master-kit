@@ -114,6 +114,7 @@ with open(L2, "w", encoding="utf-8") as f:
 		f.write(json.dumps(e) + "\n")
 	f.write(json.dumps({"ts": "2026-01-08T10:00:00", "session": "m", "kind": "t", "id": 3, "event": "status", "text": "doing: more"}) + "\n")
 	f.write(json.dumps({"ts": "2026-01-08T10:00:00", "session": "m", "kind": "q", "id": 1, "event": "tokens", "tokens": 5}) + "\n")
+tkit.drop_ledger_database(state=S2)	# the rewritten file holds other events than the database: accept it as it is
 with open(os.path.join(P2, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
 	json.dump({"state_dir": S2, "tooling": {"ledger_file": L2, "questions_file": Q2F, "tasks_file": T2F}}, f)
 upgrade = subprocess.run([sys.executable, "-I", os.path.join(SRC, "session-master-kit", "master.py"), "install", P2],

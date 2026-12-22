@@ -11,6 +11,7 @@ from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import replay
+from smk.ledger import revisions
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
@@ -90,10 +91,8 @@ def _write_views(kinds, report=None, *, _read=None):
 		views[key] = _sha_file(path)
 		return path
 
-	def _do_write():
-		"""Publish the hashes of all completed replacements, even if a later one fails."""
-		places.ledger_mode()
-		events = _read.events() if _read else store.ledger_events()
+	def _entries(events):
+		"""Yield (kind, open, closed, author messages) of each view, in request order."""
 		order = dict.fromkeys(kinds)
 		if "q" in order and "t" not in order and any(ev.get("kind") == "t" and ev.get("on") for ev in events):
 			order["t"] = None	# tasks wait for questions: their Status follows
@@ -104,6 +103,27 @@ def _write_views(kinds, report=None, *, _read=None):
 			"""Task waits may need the open questions before the question file is written."""
 			return replay.ledger_replay("q", events, author=author)
 
+		for kind in order:
+			if kind == "q":
+				yield (kind, *questions(), author)
+			else:
+				yield (kind, *replay._replay(kind, events, question_view=questions if "q" in order else None), None)
+
+	def _prepare():
+		"""Work the views out before the lock is taken: (ledger state, entries), or None when the locked write must do it."""
+		if _read or store._LEDGER_LOCK_HELD[0]:
+			return None
+		try:
+			state = revisions.load(places.ledger_path())
+			return state, list(_entries(store.ledger_events(False)))
+		except Exception:
+			return None	# the locked write reports the problem
+
+	def _do_write():
+		"""Publish the hashes of all completed replacements, even if a later one fails."""
+		places.ledger_mode()
+		events = _read.events() if _read else store.ledger_events()
+		current = ready is not None and revisions.load(places.ledger_path()) is ready[0]
 		hashes = _views_file()
 		views = host.up("_read_json")(hashes, {})
 
@@ -113,12 +133,8 @@ def _write_views(kinds, report=None, *, _read=None):
 
 		written = False
 		try:
-			for kind in order:
-				if kind == "q":
-					path = _write_one(kind, *questions(), author, views)
-				else:
-					blocks = replay._replay(kind, events, question_view=questions if "q" in order else None)
-					path = _write_one(kind, *blocks, None, views)
+			for kind, opn, closed, author in ready[1] if current else _entries(events):
+				path = _write_one(kind, opn, closed, author, views)
 				written = True
 				if report:
 					report(path)
@@ -130,6 +146,7 @@ def _write_views(kinds, report=None, *, _read=None):
 					print(f"WARNING: could not save view hashes: {ex}", file=sys.stderr)
 			raise
 		publish()
+	ready = _prepare()
 	store._with_ledger_lock(_do_write)
 
 

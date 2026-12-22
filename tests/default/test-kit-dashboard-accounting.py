@@ -381,6 +381,27 @@ class LedgerPanel(unittest.TestCase):
 		self.assertEqual(self.panel()["since_snapshot"], 0)
 		self.assertEqual(list(self.rev.history(self.path)), [row])
 
+	def test_auto_seal_snapshot_retry(self):
+		"""A snapshot write that fails in the automatic seal of a write is finished by the next write, not left for a full replay."""
+		args = dict(by="worker", project="home", op="advance")
+		write = self.rev.state_files.write_file
+
+		def fail(path, data):
+			"""Interrupt only the snapshot publication after the history segment is written."""
+			if str(path).endswith(".snapshot"):
+				raise OSError("interrupted")
+			return write(path, data)
+
+		with patch.object(self.rev, "SEGMENT_BYTES", 1):
+			first = self.rev.append(self.path, ts=stamp(NOW - 10), put={"next/T": 2}, **args)
+			with patch.object(self.rev.state_files, "write_file", side_effect=fail), self.assertRaisesRegex(Exception, "interrupted"):
+				self.rev.append(self.path, ts=stamp(NOW - 5), put={"next/T": 3}, **args)
+			last = self.rev.append(self.path, ts=stamp(NOW), put={"next/T": 4}, **args)
+		segment, = sorted(Path(str(self.path) + ".history").glob("*.jsonl"))
+		self.assertTrue(segment.with_suffix(".snapshot").is_file())
+		self.assertEqual(list(self.rev.history(self.path)), [first, last])
+		self.assertEqual(self.panel()["since_snapshot"], 1)
+
 	@unittest.skipIf(os.name == "nt", "symbolic links need extra rights on Windows")
 	def test_snapshot_refuses_redirected_past_values(self):
 		"""A linked `.past` file in the history refuses the snapshot like a linked segment."""

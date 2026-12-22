@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Dashboard data correctness, Providers and Context panels: a fixture project with known session-stats rows, a weekly token budget,
-tuned context limits and a RUNNING sub-agent is read through `dashboard.py --json` and `/api/v2`. Asserted with exact values: the
+a stored model limit and a RUNNING sub-agent is read through `dashboard.py --json` and `/api/v2`. Asserted with exact values: the
 provider catalog (models, tiers, enabled/master flags), usage (24h, 7d tokens and USD) and its agreement with the usage windows,
-the allowance states of the budget (ok, low, exhausted), the self-test, the Context gauge limits (tuned, rule override, off)
+the allowance states of the budget (ok, low, exhausted), the self-test, the Context gauge limits (default, rule override, tuning off)
 and the sub-agent gauges. T145 findings that are still wrong pin the CORRECT value and are listed as expected failures.
 Usage: python3 test-kit-dash-data-providers.py KIT_PROJECT_ROOT"""
 import json
 import os
 import re
 import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F  # noqa: E402
@@ -153,32 +155,28 @@ def test_self_test_gap_without_budget_and_api_line():
 		assert [(p["id"], p["status"]) for p in st["providers"]] == [("claude", "GAP")], st
 
 
-def test_context_limits_tuned():
-	"""Context gauge: the limits tuned for the master model (soft 120000, hard 180000), 40000 used, model and provider named."""
+def test_context_limits_ignore_a_stored_model_limit():
+	"""Context gauge: the default master limit of 150000 also with the tuning on and a limit stored for the model."""
 	c = F.snapshot()["context"]
-	assert (c["soft"], c["hard"], c["tuned"], c["model"], c["provider"], c["last_tokens"]) == (
-		120000, 180000, True, "claude-opus-5-5", "claude", 40000), c
-	assert c["tuning"]["enabled"] is True and c["tuning"]["models"]["claude-opus-5-5"]["hard"] == 180000
+	assert (c["hard"], c["model"], c["provider"], c["last_tokens"]) == (150000, "claude-opus-5-5", "claude", 40000), c
 
 
 def test_context_limits_agree_with_provider_catalog():
-	"""T145 #9 (fixed): the provider catalog shows the same master limits as the Context gauge."""
+	"""T145 #9 (fixed): the provider catalog shows the same master limit as the Context gauge."""
 	s = F.snapshot()
-	r = _row(s)
-	assert (r["master_soft"], r["master_context"]) == (s["context"]["soft"], s["context"]["hard"]) == (120000, 180000), r
+	assert _row(s)["master_context"] == s["context"]["hard"] == 150000, _row(s)
 
 
 def test_context_limits_defaults_without_tuning():
-	"""Tuning off: the Claude defaults 115000 / 150000 apply, tuned is false, and the catalog agrees."""
+	"""Tuning off: the same default applies and the catalog agrees."""
 	cfg = dict(F.CONFIG, context_tuning={"enabled": False})
 	with F.changed_files({CFG: json.dumps(cfg)}):
 		s = F.fresh_snapshot()
-	assert (s["context"]["soft"], s["context"]["hard"], s["context"]["tuned"]) == (115000, 150000, False), s["context"]
-	assert (_row(s)["master_soft"], _row(s)["master_context"]) == (115000, 150000)
+	assert s["context"]["hard"] == _row(s)["master_context"] == 150000, s["context"]
 
 
 def test_context_limits_rule_overrides():
-	"""A dashboard rule (provider_rules.claude master_context / agent_context) wins over the tuned and default limits."""
+	"""A dashboard rule (provider_rules.claude master_context / agent_context) wins over the default limits."""
 	rules = {"provider_rules": {"claude": {"master_context": 250000, "agent_context": 100000}}}
 	with F.changed_files({os.path.join(F.STATE, "general-settings.json"): json.dumps(rules)}):
 		s = F.fresh_snapshot()
@@ -193,8 +191,8 @@ def test_subagent_gauge():
 	subs = F.snapshot()["context"]["subagents"]
 	assert [s["name"] for s in subs] == ["t9-running-job"], subs
 	s = subs[0]
-	assert (s["state"], s["provider"], s["model"], s["last_tokens"], s["peak_tokens"], s["cap"], s["soft"], s["pct"], s["requests"]) == (
-		"RUNNING", "claude", "claude-sonnet-5-5", 75000, 80000, 150000, 112500, 50, 12), s
+	assert (s["state"], s["provider"], s["model"], s["last_tokens"], s["peak_tokens"], s["cap"], s["pct"], s["requests"]) == (
+		"RUNNING", "claude", "claude-sonnet-5-5", 75000, 80000, 150000, 50, 12), s
 	assert s["start"] and s["duration_s"] == 600
 
 

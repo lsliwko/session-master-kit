@@ -19,6 +19,9 @@ def _kit_loader():
 
 _KL = _kit_loader()
 _KL.install()
+if __name__ == "__main__":
+	import gc
+	gc.set_threshold(50000)  # one command makes few reference cycles; the default threshold collects again and again while the ledger loads
 if __name__ == "__main__" and sys.argv[1:2] in (["t-release"], ["hook-status"]):
 	_KL.CACHE_WRITES = False  # Dry runs and rejected selections leave a cold cache untouched.
 # One set of service modules per master: a master loaded later in the same process must not take over the modules of an earlier one.
@@ -127,6 +130,9 @@ def _run():
 	"""Dispatch hook calls directly and all other commands through the CLI."""
 	if len(sys.argv) == 2 and sys.argv[1] in HOOKS:
 		sys.exit(_run_hook(sys.argv[1]))
+	if len(sys.argv) == 3 and sys.argv[1] == "hook-server":	# the hook process of the SMK server (smk/hooks/served.py)
+		from smk.hooks import served
+		sys.exit(served.zygote(os.path.dirname(os.path.abspath(__file__)), int(sys.argv[2])))
 	from smk.cli import main
 	return main.main()
 

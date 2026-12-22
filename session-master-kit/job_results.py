@@ -4,12 +4,12 @@ import fnmatch
 import hashlib
 import math
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import shutil
 import stat
 import sys
 import time
-from smk.base import timefmt
+from smk.base import platform_compat, timefmt
 
 M = globals().get("M")
 MIB = 1024 * 1024
@@ -48,7 +48,7 @@ def keep_runs():
 
 def _component(name):
 	"""Validate a single portable, literal path component."""
-	return (bool(name) and name.rstrip(". ") == name and not PureWindowsPath(name).is_reserved()
+	return (bool(name) and name.rstrip(". ") == name and not platform_compat.windows_reserved(name)
 	        and not any(ord(c) < 32 or c in '/\\:<>"|?*' for c in name))
 
 

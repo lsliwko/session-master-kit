@@ -59,7 +59,7 @@ class GeminiProvider(Provider):
 	SKILL_LABEL = "Gemini CLI / Antigravity"
 	COMPACT_COMMAND = "/compress"
 	COMPACT_COMMANDS = {"antigravity": "/compact", "gemini-cli": "/compress"}
-	COMPACT_SETTING = "model.compressionThreshold = <(hard + compact_buffer) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed)"
+	COMPACT_SETTING = "model.compressionThreshold = <(hard + 34000) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed; no per-run setting)"
 	COMPACT_SETTINGS_FILE = os.path.join(".gemini", "settings.json")
 	MODEL_WINDOWS = {"gemini": 1000000}
 	HELPER_CLI = {"bins": ("gemini",), "model": "", "model_flag": ["-m"], "argv": ["-p", "{prompt}"]}
@@ -135,15 +135,16 @@ class GeminiProvider(Provider):
 		"""Preview the shared threshold only for a verified Gemini CLI session."""
 		if master.get("protocol") != "gemini-cli":
 			return None
-		return _compact_advice(self, project_dir, "Gemini CLI", "model.compressionThreshold",
-		                      lambda t, doc, cfg, settings, state: t.gemini_windows(doc, cfg, settings))
+		return _compact_advice(self, project_dir, "Gemini CLI", "model.compressionThreshold")
 
-	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
-		"""Write the smallest threshold in WINDOWS to the shared model.compressionThreshold setting."""
-		if not windows:
+	def apply_master_window(self, settings_path, hard, config, write_atomic, dry_run=False):
+		"""Write model.compressionThreshold, a share of the window of the top model, for the master's HARD limit."""
+		model = self.P.resolve_model_tier("top", self.NAME, config, None)
+		tuning = self.P._context_tuning_module()
+		window = tuning.model_window(model, tuning.tune_config(config)["model_windows"]) if model else None
+		if not window:
 			return []
-		model = min(sorted(windows), key=windows.get)
-		threshold = windows[model]
+		threshold = min(1.0, (int(hard) + self.P.HOST_MARGIN) / window)
 		path = pathlib.Path(settings_path)
 
 		def read_bytes():

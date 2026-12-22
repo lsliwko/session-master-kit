@@ -203,6 +203,17 @@ def _run_stats(provider, log):
 		            index_searches=counts["cli"] + counts["mcp"], greps=counts["greps"])
 
 
+def _with_compact(provider, args, assigned, model):
+	"""Put the host's per-run compaction setting (claude --autocompact, codex -c) after the command words: the host compacts at the
+	job's hard limit + HOST_MARGIN, the assigned limit (brief, agent-add, inherited by follow-ups) or the provider's sub-agent limit."""
+	tokens = M.P.safe_int((assigned or {}).get("tokens"), 0) if isinstance(assigned, dict) else 0
+	if tokens <= 0:
+		tokens = M.P.role_limit(provider.NAME, "agent", M.CONFIG, M.P.saved_settings(M.STATE, M.CONFIG), model)["tokens"]
+	extra = provider.agent_compact_args(tokens, model)
+	at = 2 if len(args) > 1 and args[1] == "exec" else 1
+	return args[:at] + extra + args[at:] if extra else args
+
+
 def _launch_selection(opts, provider, brief, registered, kind):
 	"""Resolve explicit launch options, a matching brief, and applicable tier defaults in that order."""
 	pid = provider.NAME
@@ -361,6 +372,7 @@ def _run(opts, queued=()):
 	start = previous.get("start") if previous else None if follow_up else provider.agent_start(
 		M.CONFIG, str(root), opts.with_tools, opts.with_mcp, opts.full)
 	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if follow_up else effort)
+	args = _with_compact(provider, args, (limit if not follow_up else None) or entry.get("context_limit") or (saved or {}).get("context_limit"), model)
 	if opts.provider_arg:
 		args = provider.agent_extra(args, opts.provider_arg)
 	if session:

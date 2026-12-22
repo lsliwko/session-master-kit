@@ -291,7 +291,10 @@ def master_blocks(me, session_id=None, fence_token=None, locked=False):
 		        "write a new lock)" % LOCK)
 	if state != "alive":
 		return "UNKNOWN (cannot verify master process, retry with host process access)"
-	return owner_mismatch(lock, me, session_id, fence_token)
+	mismatch = owner_mismatch(lock, me, session_id, fence_token)
+	if mismatch == lock_label(lock) and processes.walk_unreadable():
+		return "UNKNOWN (process list unreadable: cannot tell whether this session is the master, retry)"
+	return mismatch
 
 
 def verify_owner_fence(expected):

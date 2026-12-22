@@ -70,8 +70,6 @@ def _collect_live():
 	lock = shared.M.read_lock() or {}
 	from smk.agents.devices import devices_for_agent
 	from smk.agents import state
-	from smk.workers import records as workers
-	by_run, capacity = workers.dashboard(shared.M)
 	device_cache = {}
 	master_state = shared.M.owner_state(lock)
 	procs = []
@@ -93,9 +91,7 @@ def _collect_live():
 		st = facts["state"] if agent else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
 		active = facts.get("active")
 		devices = devices_for_agent(e, device_cache) if active and facts.get("source") != "native" else []
-		children = by_run.get((e.get("agent"), e.get("run_id")), [])
 		if active:
-			devices = sorted(set(devices).union(w["device"] for w in children if w["state"] not in workers.TERMINAL))
 			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"), native=bool(native))
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
@@ -109,7 +105,6 @@ def _collect_live():
 			**({k: facts[k] for k in ("reason", "source", "heartbeat_age", "wait", "drift") if facts.get(k) or facts.get(k) == 0} if agent else {}),
 			**({k: e[k] for k in ("run_id", "tasks") if e.get(k)} if agent else {}),
 			**({"worker_pid": e["worker_pid"]} if active and e.get("worker_pid") else {}),
-			**({"workers": children} if children else {}),
 			**({"unassigned": True} if active and not e.get("tasks") else {}),
 			"what": e.get("what") or "",
 			**({"effort": effort} if effort else {}),
@@ -203,7 +198,6 @@ def _collect_live():
 			"inbox_unread": None if inbox_cur is None else sum(not p.get("handled") for p in inbox_posts[inbox_cur:]),
 		},
 		"procs": procs,
-		"worker_capacity": capacity,
 		"verification": verification,
 		"open_tasks": open_tasks,
 		"tasks_detail": tasks_detail,

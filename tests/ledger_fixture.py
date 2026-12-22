@@ -16,7 +16,7 @@ def modules():
 def append(path, *commands):
 	"""Publish each command separately. A list represents one compound command."""
 	records, revisions = modules()
-	state = revisions.load(path)
+	state = revisions.load(path, fresh=True)	# private: the shared restore of load() must not be changed
 	for command in commands:
 		row = records.command(state, command if isinstance(command, list) else [command])
 		revisions.publish(path, row)

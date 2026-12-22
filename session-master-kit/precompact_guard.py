@@ -1,14 +1,14 @@
 """Pre-compaction guard: no compaction of the master session before the handover (and optionally the memory folder)
 was rewritten.
 
-Once the master's context passes the soft limit, the moment of the first crossing is stored in `<STATE>/precompact-guard.json`.
+Once the master's context reaches its hard limit, the moment of the first crossing is stored in `<STATE>/precompact-guard.json`.
 The handover file (config `precompact_guard.handover`, default the kit's handover file) must then have an mtime newer than that
 moment. Until it has, the guard
   - adds a `CRITICAL: write handover, reference docs, memory BEFORE compaction` line to every prompt (UserPromptSubmit),
   - blocks the end of a turn once (Stop hook; `stop_hook_active` ends the chain),
   - blocks the compaction itself (PreCompact hook, `{"decision": "block"}`; auto and manual).
-Config (session-master.json): "precompact_guard": {"enabled": true, "handover": "docs/handover.md", "memory_dir": null, "soft": null}
-`soft` null = the master's soft context limit; `memory_dir` (optional) must hold a file newer than the crossing too.
+Config (session-master.json): "precompact_guard": {"enabled": true, "handover": "docs/handover.md", "memory_dir": null}
+The limit is the master's hard context limit (providers.role_limit); `memory_dir` (optional) must hold a file newer than the crossing too.
 Env PRECOMPACT_GUARD_OFF=1 disables. Every error fails open (no block, no line).
 """
 import json
@@ -42,7 +42,7 @@ def config(cfg):
 	c = cfg.get("precompact_guard") if isinstance(cfg, dict) else None
 	c = c if isinstance(c, dict) else {}
 	return {"enabled": c.get("enabled", True) is not False and os.environ.get("PRECOMPACT_GUARD_OFF") != "1",
-	        "handover": c.get("handover"), "memory_dir": c.get("memory_dir"), "soft": c.get("soft")}
+	        "handover": c.get("handover"), "memory_dir": c.get("memory_dir")}
 
 
 def _mtime(path):
@@ -71,10 +71,10 @@ def _is_master(state, sid):
 	return not owner or not sid or owner == str(sid)
 
 
-def _crossing(state, sid, ctx, soft, now, write, since=None):
-	"""Moment the soft limit was first passed by session SID (stored), None under SOFT.
+def _crossing(state, sid, ctx, limit, now, write, since=None):
+	"""Moment the hard limit was first passed by session SID (stored), None under LIMIT.
 
-	The first call over SOFT takes the time from SINCE() (the request that passed it, at most NOW), or NOW when that is unknown.
+	The first call over LIMIT takes the time from SINCE() (the request that passed it, at most NOW), or NOW when that is unknown.
 	"""
 	path = os.path.join(state, STATE_FILE)
 	try:
@@ -84,7 +84,7 @@ def _crossing(state, sid, ctx, soft, now, write, since=None):
 	except (OSError, ValueError):
 		rec = {}
 	same = rec.get("session_id") == sid and isinstance(rec.get("crossed_ts"), (int, float))
-	if ctx < soft:
+	if ctx < limit:
 		if same and write:
 			os.remove(path)
 		return None
@@ -95,16 +95,16 @@ def _crossing(state, sid, ctx, soft, now, write, since=None):
 		os.makedirs(state, exist_ok=True)
 		tmp = "%s.tmp.%d" % (path, os.getpid())
 		with open(tmp, "w", encoding="utf-8") as f:
-			json.dump({"session_id": sid, "crossed_ts": now, "context": ctx, "soft": soft}, f)
+			json.dump({"session_id": sid, "crossed_ts": now, "context": ctx, "limit": limit}, f)
 		PC.replace_atomic(tmp, path)
 	return now
 
 
-def stale_reasons(project, state, cfg, handover, data, soft, ctx_of, now=None, write=True, since_of=None):
+def stale_reasons(project, state, cfg, handover, data, limit, ctx_of, now=None, write=True, since_of=None):
 	"""Reasons the handover/memory is not fresh yet (list of short phrases); [] = fine, compaction may go on.
 
-	DATA is the hook payload (session_id, transcript_path); SOFT the soft limit in tokens; CTX_OF(path) the context of a transcript;
-	SINCE_OF(path, soft) the time of the request that passed SOFT (None = unknown).
+	DATA is the hook payload (session_id, transcript_path); LIMIT the hard limit in tokens; CTX_OF(path) the context of a transcript;
+	SINCE_OF(path, limit) the time of the request that passed LIMIT (None = unknown).
 	Fails open (returns []): disabled, sub-agent, other session is master, unreadable transcript, no handover file, any error.
 	"""
 	try:
@@ -118,9 +118,8 @@ def stale_reasons(project, state, cfg, handover, data, soft, ctx_of, now=None, w
 		if not tp or not os.path.isfile(tp):
 			return []
 		ctx = ctx_of(tp) or 0
-		soft = int(g["soft"] or soft)
 		now = time.time() if now is None else now
-		crossed = _crossing(state, sid, ctx, soft, now, write, since=(lambda: since_of(tp, soft)) if since_of else None)
+		crossed = _crossing(state, sid, ctx, limit, now, write, since=(lambda: since_of(tp, limit)) if since_of else None)
 		if crossed is None:
 			return []
 		reasons = []
@@ -129,12 +128,12 @@ def stale_reasons(project, state, cfg, handover, data, soft, ctx_of, now=None, w
 		if m is None:
 			return []	# nothing to check
 		if m < crossed:
-			reasons.append("handover %s not rewritten since the context passed %dk" % (g["handover"] or handover, soft // 1000))
+			reasons.append("handover %s not rewritten since the context passed %dk" % (g["handover"] or handover, limit // 1000))
 		if g["memory_dir"]:
 			mem = os.path.join(project, os.path.expanduser(str(g["memory_dir"])))
 			mm = _mtime(mem) if os.path.isdir(mem) else None
 			if mm is not None and mm < crossed:
-				reasons.append("memory %s not updated since the context passed %dk" % (g["memory_dir"], soft // 1000))
+				reasons.append("memory %s not updated since the context passed %dk" % (g["memory_dir"], limit // 1000))
 		return reasons
 	except Exception:
 		return []

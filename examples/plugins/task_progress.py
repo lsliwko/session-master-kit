@@ -1868,13 +1868,10 @@ def _loop_file_claims(tasks, titles, master, running, explain=False):
 
 
 def _loop_start_limit(master, project_dir):
-	"""Return a reason to defer starts using the existing machine-load and optional disk-guard thresholds."""
+	"""Return a reason to defer starts using the machine-load threshold."""
 	load_reason = master.load_limit_reason(master.load_1min()) if hasattr(master, "load_limit_reason") else ""
 	if load_reason:
 		return load_reason
-	guard = sys.modules.get("session_master_plugin_disk_space_guard")
-	if hasattr(guard, "agent_start_block"):
-		return guard.agent_start_block(project_dir, (master.CONFIG.get("plugins") or {}).get("disk_space_guard"))
 	return ""
 
 
@@ -2031,8 +2028,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 			if resource:
 				slots, limit_note = 0, resource
 				if blockers is not None:
-					limit = dict(kind="resource", reason=resource, retry_when="the load returns within the limit"
-					             if resource.startswith("1-minute load ") else "the disk space check passes")
+					limit = dict(kind="resource", reason=resource, retry_when="the load returns within the limit")
 		except Exception as ex:
 			warnings.append(WARNING_PREFIX + "machine resource check failed (%s)" % _short_error(ex))
 	nudge_titles = {tid: meta for tid, meta in titles.items() if not meta.get("ledger_status", "").lower().startswith("blocked: waits for ")}
@@ -3018,7 +3014,7 @@ def register(api):
 		return out or None
 
 	def on_master_claim(payload):
-		"""Autostart after claim / handover-start unless stopped, paused, disabled, unverified, already running or already
+		"""Autostart after claim unless stopped, paused, disabled, unverified, already running or already
 		starting. An unreadable pause file is removed (it would otherwise keep the loop off without a reason)."""
 		if os.environ.get("SESSION_MASTER_NO_TASK_LOOP"):
 			return
@@ -3459,6 +3455,7 @@ def register(api):
 		help="register a new task with an initial time estimate, importance, and status (wraps t-add)",
 		args='--title T --est DUR [--importance critical|high|medium|low] [--state S] [--pct P] [--category C] "TASK"',
 		min_args=1,
+		writes=True,
 	)
 	api.command(
 		"t-est",
@@ -3466,6 +3463,7 @@ def register(api):
 		help="update a task's time estimate, remaining time, importance, progress %, or status (master or sub-agent)",
 		args="N[,N] [--est DUR | --remaining DUR] [--importance I] [--pct 0..100] [--state S] [--on DEPENDENCIES] [--by NAME] [--note TEXT]",
 		min_args=1,
+		writes=True,
 	)
 	api.command(
 		"t-progress",
@@ -3474,7 +3472,7 @@ def register(api):
 		args="[--all] [--json] [--next] [--history N] | --repair",
 		min_args=0,
 	)
-	api.command("t-snooze", cmd_t_snooze, args="N SECONDS", help="delay stall and quiet-agent warnings for a running task (master only)", min_args=2)
+	api.command("t-snooze", cmd_t_snooze, args="N SECONDS", help="delay stall and quiet-agent warnings for a running task (master only)", min_args=2, writes=True)
 	api.command("task-loop-check", cmd_loop_check, args="[--pause | --resume]", help="check pending tasks and progress stalls (task_loop.stall_seconds) once using local quota")
 	api.command("task-loop", cmd_task_loop, args="start | stop | status", help="background loop that pushes the master (inbox) about pending and stalled tasks; stop = off until start (also across re-claims)")
 	api.on_prompt(on_prompt_loop)

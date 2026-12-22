@@ -201,7 +201,7 @@ def command(state, events):
 				put[ref] = body
 			else:
 				put[ref + "/receipt"] = dict(body, delivery=action)
-	meta = {k: first[k] for k in ("kit", "fence", "batch", "date") if first.get(k) is not None}
+	meta = {k: first[k] for k in ("kit", "fence", "batch", "date", "req") if first.get(k) is not None}	# req: the SMK server's request id (a retry is never saved twice)
 	return revisions.entry(state, by=first.get("session") or "unknown", project=first.get("project_id") or "home",
 	                       ts=first.get("ts") or first.get("date") or "unknown", op=first["event"], put=put, **meta)
 

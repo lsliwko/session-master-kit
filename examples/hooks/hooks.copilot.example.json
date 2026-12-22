@@ -2,15 +2,15 @@
   "version": 1,
   "hooks": {
     "sessionStart": [
-      { "type": "command", "bash": "python3 -I session-master-kit/main-context-hook.py" }
+      { "type": "command", "bash": "sh session-master-kit/hook.sh main-context", "timeoutSec": 8 }
     ],
     "preToolUse": [
-      { "type": "command", "bash": "python3 -I session-master-kit/master.py hook" },
-      { "type": "command", "bash": "python3 -I session-master-kit/agent-brief-hook.py" },
-      { "type": "command", "bash": "python3 -I session-master-kit/write-gate-hook.py" }
+      { "type": "command", "bash": "sh session-master-kit/hook.sh hook", "timeoutSec": 8 },
+      { "type": "command", "bash": "sh session-master-kit/hook.sh agent-brief", "timeoutSec": 8 },
+      { "type": "command", "bash": "sh session-master-kit/hook.sh write-gate", "timeoutSec": 8 }
     ],
     "postToolUse": [
-      { "type": "command", "bash": "python3 -I session-master-kit/master.py post-hook" }
+      { "type": "command", "bash": "sh session-master-kit/hook.sh post-hook", "timeoutSec": 8 }
     ]
   }
 }

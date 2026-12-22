@@ -63,8 +63,27 @@ def item_history(kind, n):
 			print(f"Q{n} created: {pv}")
 
 
-def item_show(kind, n):
-	"""t-show / q-show: one task or question in full (open or done) plus its last 3 ledger events."""
+SHOW_MESSAGES = 3	# q-show prints the last messages of a conversation; --full prints all
+
+
+def _trim_conversation(block, n, keep=SHOW_MESSAGES):
+	"""BLOCK with only the last KEEP messages of its "- Conversation:" section and a line naming the left-out ones."""
+	head, sep, rest = block.partition("\n- Conversation:\n")
+	if not sep:
+		return block
+	lines = rest.split("\n")
+	end = next((i for i, line in enumerate(lines) if line and not line.startswith("  ")), len(lines))
+	starts = [i for i, line in enumerate(lines[:end]) if line.startswith("  ") and not line.startswith("   ")]
+	if len(starts) <= keep:
+		return block
+	skipped = len(starts) - keep
+	note = "  (%d earlier message%s: q-show %d --full)" % (skipped, "" if skipped == 1 else "s", n)
+	return head + sep + "\n".join([note] + lines[starts[skipped]:])
+
+
+def item_show(kind, n, full=False):
+	"""t-show / q-show: one task or question (open or done) plus its last 3 ledger events; a question shows the last 3 messages
+	of its conversation unless FULL."""
 	active_waits = {}
 	dependencies = {}
 	head, opn, done = (views.t_load(active_waits, dependencies) if kind == "t" else views.q_load())
@@ -77,6 +96,8 @@ def item_show(kind, n):
 	if not found:
 		raise KitError(f"{kind.upper()}{n} not found (see {kind}-list --all)")
 	block = _display_task_block(found[0], active_waits.get(int(n))) if kind == "t" else found[0]
+	if kind == "q" and not full:
+		block = _trim_conversation(block, int(n))
 	print(block.rstrip("\n"))
 	wait = dependencies.get(int(n))
 	if wait:

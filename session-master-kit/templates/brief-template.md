@@ -37,7 +37,8 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    Then read: <the matching HOW TO(s); earlier status files of this job/area>.
    Status file: docs/agent-status/<job>-<yyyymmdd>.md. Log as you go: one dated line per milestone (`- YYYY-MM-DD HH:MM what`;
    numbers, decisions). When you finish, the LAST line of the status file is `STATUS: DONE` (or `STATUS: FAILED <why>`): the
-   master's registry marks you done from it (master.py procs/proc-wait/status-all).
+   master's registry marks you done from it (master.py procs/proc-wait/status-all). While you wait for a shared machine or another
+   job, write `STATUS: WAITING <what>` (no stall alarm); `STATUS: RUNNING` ends the wait.
 
 1. USER'S WORDS (verbatim, with date; screenshots / marked pictures / feedback files by path):
    "<exact quote>"  (<paths>)

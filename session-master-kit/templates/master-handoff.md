@@ -6,8 +6,7 @@ Keep the checklist SHORT (~1.5k chars): it is read at every session start.
 
 ## Claim checklist
 1. Read the hard rules first. Use the host session name and provider. Claim once.
-   If fast_handover is already enabled, `handover-start <session-name> --with-stats` includes the reads below.
-   Otherwise use `python3 -I session-master-kit/master.py claim <session-name>` and run each read.
+   Use `python3 -I session-master-kit/master.py claim <session-name>` and run each read.
    Verify ownership. On UNKNOWN (exit 4) keep the lock and retry with host access. Never use the CLI PID.
    Check `inbox`, `status-all`, `t-list`, `q-list` (author) and `q-list --master` (your replies). Retry missing or failed reads without reclaiming. After `t-progress`, use `t-list` for exact coverage.
 2. Read and act before `ack N`. Check `file-locks` before shared edits. Start `master.py proc-wait` with Bash `run_in_background`.
@@ -31,5 +30,4 @@ A new request that touches a task that is not started (open or paused) goes into
 
 ## Reference (read whole when handing over or closing sessions)
 The claim lists older sessions, registered work, UNREGISTERED/NO STATUS LINE warnings, HANDOVER STALE / HANDOVER TOO BIG, start-load size, CONTEXT CAP hook state and "compile now".
-The optional fast_handover plugin also checks processes, disk and recent changes (bounded scan). Without `--with-stats` it may start detached statistics collection.
 <!-- Move the long details here: lock mechanics, handoff steps, inbox rules, registry, closing old sessions. -->

@@ -22,25 +22,6 @@ time = base.time
 write = base.write
 
 
-class Plugins(base.Plugins):
-	"""Check that keep-awake cleanup leaves unrelated processes alone."""
-	def test_d2_keep_awake_never_signals_an_unrelated_process(self):
-		"""A stored pid that belongs to some other process is not stopped by `keep-awake stop`."""
-		other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
-		try:
-			state = fresh("ka-state")
-			api = FakeApi(state, fresh("ka-proj"))
-			load("keep_awake_t256", os.path.join(kit_copy(), "plugins", "keep_awake.py")).register(api)
-			write(os.path.join(state, "plugins", "plugin", "keep-awake.json"), json.dumps({"pid": other.pid, "until": time.time() - 5}))
-			with contextlib.redirect_stdout(io.StringIO()):
-				api.commands["keep-awake"](["stop"])
-			time.sleep(0.5)
-			self.assertIsNone(other.poll(), "the unrelated process was signalled")
-		finally:
-			other.kill()
-			other.wait()
-
-
 class IndexWatch(unittest.TestCase):
 	"""D41 (index-watch.py)."""
 
@@ -70,4 +51,4 @@ class Suite(base.Suite):
 
 
 if __name__ == "__main__":
-	cases.run(Plugins, IndexWatch, Suite)
+	cases.run(IndexWatch, Suite)

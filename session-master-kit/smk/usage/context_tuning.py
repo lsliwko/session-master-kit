@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
-"""Per-model master context limits from the session statistics, compaction commands per provider, and compaction safety.
+"""Recommended context limits per provider and role from the session statistics, compaction commands, and compaction safety.
 
-Limit tuning (opt-in `context_tuning.enabled`; `master.py context-tune` any time, and `main-context-hook.py` once the cached result is
-older than `context_tuning.max_age_hours` and the statistics changed):
+Limit tuning (`master.py context-tune` any time; with the opt-in `context_tuning.enabled` also `main-context-hook.py` once the cached
+result is older than `context_tuning.max_age_hours` and the statistics changed). It learns two independent limits per provider, one from
+the MASTER sessions and one from the SUB-AGENT sessions (role: session_roles.py), each for all models of the provider together:
   Every request re-reads the whole context from the prompt cache, so the cost of a request grows with the context. Starting over
-  resets the context but costs once: the old session writes the handover at the full context, and the new session pays its warm-up
-  (start files written to the cache, handover and working files read again) before it does useful work. For a session whose useful
-  work starts at W tokens, grows by D tokens per request and is restarted at L tokens, the cost per useful request is
+  resets the context but costs once. For sessions of one model whose useful work starts at W tokens, grows by D tokens per request and
+  is restarted at L tokens, the cost per useful request is
       f(L) = r_cr (W + L) / 2  +  c  +  D (R + h r_cr L) / (L - W)
   with r_cr the cache-read price per token, c the per-request cost that does not depend on L (new tokens written to the cache,
-  output), R the restart cost in USD apart from the re-reads at L, and h the requests at the full context spent on the handover.
-  f(L) is smallest at
-      L* = W + sqrt(2 D (R / r_cr + h W)).
-  New session (default): W = median context after the first `warmup_requests` requests of fresh sessions, R = median USD of those
-  requests (measured from `start_requests` in session-stats.jsonl; estimated from the start context for older rows) plus the
-  handover output (`handover_tokens`), h = `handover_requests`. Compaction (`main_context.auto_compact`): W = B + O + S (start
-  context, files read again, summary), R = r_cc W + r_out S, h = 1 (the summary request reads the full context once).
-  Inputs are medians over the main-session rows of one model that ended within the last `window_days` days. The recommendation is
-  rounded down to 10k and kept between the floor (`min_hard_limit` for the model's tier, and at least twice the start context) and
-  the ceiling (`max_hard_limit`, default the configured main_context hard limit; never above the model's context window). The tuning
-  only RECOMMENDS (`recommended`, `recommended_soft`, with the cost per request of both): a recompute never moves the active limit
-  (`hard`, `soft`) of a model. A limit becomes active by `apply_limits` (dashboard button, `master.py context-tune --apply MODEL`, or
-  typed values): it is stored with `applied: true`, wins over the provider-wide limit, works with the tuning off, and survives every
-  recompute. `change_threshold` only sets the share by which a recommendation counts as noticeably different (`differs`). Every
-  saved recompute and every apply appends one line per model to <state>/context-tune-history.jsonl.
+  output), R the restart cost in USD apart from the re-reads at L, and h the requests at the full context spent on the restart.
+  The limit of a role is one number for every model, so the models are weighted by what they really use:
+      F(L) = sum over the models of  N * f(min(L, cap))
+  with N the useful requests of the model in the window and cap its window - HOST_MARGIN (the largest context seen when the window is
+  unknown). F is in USD, so a model counts by its requests, its context growth and its own rates. The recommendation is the multiple of
+  10k with the smallest F between the floor (the smallest limit the host accepts, and twice the start context) and the largest cap.
+Restart cost, measured per role:
+  Sub-agent: a successor reads the brief and the files again. W = median context after the first `warmup_requests` requests, R = median
+  USD of those requests (`start_requests` in session-stats.jsonl; estimated from the start context for rows without it) plus the
+  handover output (`handover_tokens`), h = `handover_requests`.
+  Master: a compaction. W and R = the same medians over the requests after each recorded compaction (`restarts`) plus the summary output
+  (`summary_tokens`), h = 1. With fewer than `min_sessions` recorded compactions: the estimate B + O + S (start context, files read
+  again, summary) when `main_context.auto_compact` is on, else a new session, as for a sub-agent.
+Inputs are medians over the sessions that ended within the last `window_days` days. Deep-research jobs are left out and only counted. A role
+with fewer than `min_sessions` sessions gets no recommendation, only the count.
+The tuning only RECOMMENDS: a recompute never changes a limit. A limit changes through apply_role_limits() (the Apply button of the
+dashboard, typed values, `master.py context-tune --apply PROVIDER:ROLE`), which writes provider_rules.<provider>.master_context /
+agent_context, the values role_limit() reads. `change_threshold` is the share by which a recommendation counts as noticeably different
+(`differs`). Every saved recompute appends one line per provider and role to <state>/context-tune-history.jsonl.
 
 Compaction safety: the PreCompact hook (`master.py event-hook`) writes a snapshot of the master role (name, pid, fence token, session
 id), the running sub-agents and the handover path to <state>/compact-snapshot.json; SessionStart with source `compact`
@@ -35,11 +39,11 @@ import json
 import math
 import os
 import statistics
-import sys
 import time
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
+from smk.usage import session_roles
 try:
 	import smk_kit_loader as _KL
 except ImportError:
@@ -48,32 +52,31 @@ except ImportError:
 KIT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TUNED_FILE = "context-limits.json"
+TUNED_VERSION = 2	# 2 = one entry per provider and role; files of older kits (one entry per model) are ignored
 SEEN_FILE = "context-limits-seen.json"
 HISTORY_FILE = "context-tune-history.jsonl"
 SNAPSHOT_FILE = "compact-snapshot.json"
 COMPACTIONS_FILE = "compactions.jsonl"
 LEDGER_FILE = "session-stats.jsonl"
 START_REQUESTS = 20	# session-stats.py records the tokens of this many first requests per transcript ("start_requests")
+TUNED_ROLES = ("master", "agent")	# the roles with a recommendation; deep research ("research") is a setting only
+ROLE_LABELS = {"master": "master", "agent": "sub-agent", "research": "deep research"}
 
 DEFAULT_TUNE = {
-	"enabled": False,	# opt-in: the hooks use tuned limits and recompute them only when true (context-tune always works)
-	"min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},	# floor per model tier (Provider.CONTEXT_DEFAULTS can lower it)
-	"max_hard_limit": None,	# ceiling (int or per-tier dict); None = the configured main_context hard limit of the provider
-	"model_windows": {},	# {model id substring: context window} over default_model_windows(); the ceiling never exceeds it
+	"enabled": False,	# opt-in: the hook recomputes the recommendation when it is stale (context-tune always works)
+	"model_windows": {},	# {model id substring: context window} over default_model_windows(); no limit exceeds it
 	"window_days": 7,	# rolling window: only sessions that ended in the last N days (0 = all)
-	"change_threshold": 0.10,	# a recommendation counts as `differs` from the active limit beyond this share (nothing moves by itself)
-	"min_sessions": 3,	# main sessions of one model in the window needed before a limit is recommended for it
+	"change_threshold": 0.10,	# a recommendation counts as `differs` from the limit in use beyond this share (nothing moves by itself)
+	"min_sessions": 3,	# sessions of one role (all models of the provider) in the window needed for a recommendation
 	"min_requests": 20,	# shorter sessions say little about growth and are skipped
-	"warmup_requests": 10,	# first requests of a fresh session counted as restart cost, not useful work (1..START_REQUESTS)
-	"handover_requests": 3,	# requests at the full context spent on writing the handover before a restart
+	"warmup_requests": 10,	# first requests of a fresh session or after a compaction counted as restart cost, not useful work (1..START_REQUESTS)
+	"handover_requests": 3,	# requests at the full context spent on writing the handover before a new session
 	"handover_tokens": 3000,	# output tokens of the handover
-	"overhead_tokens": 20000,	# O: tokens read again after a compaction (estimate of the warm-up for rows without start data)
+	"overhead_tokens": 20000,	# O: tokens read again after a restart (only for sessions without recorded warm-up)
 	"summary_tokens": 8000,	# S: output tokens of the compaction summary
 	"max_age_hours": 24,	# the hook recomputes when the cached result is older than this and the ledger changed
 	"history_max_lines": 2000,	# the history file is cut to its newest lines beyond this
-	"compact_buffer": 45000,	# `--apply-claude` writes autoCompactWindow = hard limit + this (Provider.CONTEXT_DEFAULTS can set another default; Claude: 34000)
 }
-TIERS = ("top", "deep", "mid", "light", "default")
 
 _REGISTRY = None	# the providers registry: set by the loader (providers/__init__.py) or loaded once by _providers()
 
@@ -118,25 +121,13 @@ def _is_num(v):
 	return type(v) in (int, float) and math.isfinite(v)
 
 
-def _tier_limit_spec(v):
-	"""Return V when it is a valid limit spec (positive int, or dict of tier -> positive int), else None."""
-	if _is_num(v) and v > 0:
-		return int(v)
-	if isinstance(v, dict):
-		out = {k: int(x) for k, x in v.items() if k in TIERS and _is_num(x) and x > 0}
-		return out or None
-	return None
-
-
 def tune_config(config):
 	"""Return the `context_tuning` settings of the kit CONFIG merged over DEFAULT_TUNE.
 
-	`"context_tuning": true` / `false` is short for `{"enabled": true}` / `{"enabled": false}`. Values of the wrong type are ignored;
-	`warmup_requests` is kept between 1 and START_REQUESTS.
+	`"context_tuning": true` / `false` is short for `{"enabled": true}` / `{"enabled": false}`. Unknown keys and values of the wrong
+	type are ignored; `warmup_requests` is kept between 1 and START_REQUESTS.
 	"""
-	out = dict(DEFAULT_TUNE)
-	out["min_hard_limit"] = dict(DEFAULT_TUNE["min_hard_limit"])
-	out["model_windows"] = {}
+	out = dict(DEFAULT_TUNE, model_windows={})
 	raw = config.get("context_tuning") if isinstance(config, dict) else None
 	if isinstance(raw, bool):
 		out["enabled"] = raw
@@ -144,17 +135,9 @@ def tune_config(config):
 		for k, v in raw.items():
 			if k == "enabled" and isinstance(v, bool):
 				out[k] = v
-			elif k == "min_hard_limit":
-				spec = _tier_limit_spec(v)
-				if isinstance(spec, dict):
-					out[k].update(spec)
-				elif spec:
-					out[k] = spec
-			elif k == "max_hard_limit":
-				out[k] = _tier_limit_spec(v)
 			elif k == "model_windows" and isinstance(v, dict):
 				out[k] = {str(m).lower(): int(x) for m, x in v.items() if _is_num(x) and x > 0}
-			elif k in out and k not in ("enabled", "min_hard_limit", "max_hard_limit", "model_windows") and _is_num(v) and v >= 0:
+			elif k in out and k not in ("enabled", "model_windows") and _is_num(v) and v >= 0:
 				out[k] = v
 	out["warmup_requests"] = int(min(max(int(out["warmup_requests"]), 1), START_REQUESTS))
 	return out
@@ -164,14 +147,13 @@ COMPACT_READY_DEFAULTS = {
 	"require_idle": True,	# the hard-limit compaction request waits until the master is idle and ready (`master.py compact-ready`)
 	"check_handover": True,	# a stale handover defers the compaction
 	"idle_seconds": 30,	# no model request for this long (checked by the hook; `compact-ready --transcript`)
-	"native_margin": 15000,	# Claude Code's own window sits this far above the kit's hard limit + Provider.COMPACT_MARGIN
 	"ready_timeout": 6,	# seconds the hook waits for the readiness check; on a timeout or error it behaves as READY
 }
 
 
 def compact_config(main_cfg):
 	"""Return the `auto_compact` settings of the `main_context` config: mode ("compact" | "new_session"), provider settings paths and the
-	readiness settings (require_idle, check_handover, idle_seconds, native_margin, ready_timeout; COMPACT_READY_DEFAULTS).
+	readiness settings (require_idle, check_handover, idle_seconds, ready_timeout; COMPACT_READY_DEFAULTS).
 
 	Opt-in: without `auto_compact` the hard limit keeps the hand-over banner. `"auto_compact": true` or `{"enabled": true}` (or
 	`{"mode": "compact"}`) switches it to compaction.
@@ -189,7 +171,7 @@ def compact_config(main_cfg):
 		for key in ("require_idle", "check_handover"):
 			if isinstance(raw.get(key), bool):
 				out[key] = raw[key]
-		for key in ("idle_seconds", "native_margin", "ready_timeout"):
+		for key in ("idle_seconds", "ready_timeout"):
 			if _is_num(raw.get(key)) and raw[key] >= 0:
 				out[key] = raw[key]
 	return out
@@ -274,53 +256,6 @@ def model_window(model, windows=None):
 	return None
 
 
-def project_tune(config, key):
-	"""Return the value the project sets for `context_tuning.KEY` in CONFIG, or None when it sets none (kit defaults apply)."""
-	raw = config.get("context_tuning") if isinstance(config, dict) else None
-	return raw.get(key) if isinstance(raw, dict) else None
-
-
-def provider_default(provider, key, model=None, tiers=None):
-	"""Return the kit default KEY of PROVIDER (Provider.CONTEXT_DEFAULTS) for the tier of MODEL, or None.
-
-	The value only applies to the tiers in Provider.CONTEXT_DEFAULT_TIERS (empty = every tier); without MODEL the tier is "default".
-	TIERS is the provider tier table (providers.model_tiers). Values a project sets itself are checked by the callers and win.
-	"""
-	P = _providers()
-	prov = P.get_provider(provider) if P is not None and provider else None
-	value = (getattr(prov, "CONTEXT_DEFAULTS", None) or {}).get(key) if prov is not None else None
-	if not _is_num(value) or value < 0:
-		return None
-	allowed = getattr(prov, "CONTEXT_DEFAULT_TIERS", ()) or ()
-	tier = model_tier(model, provider, tiers) if model else "default"
-	return int(value) if not allowed or tier in allowed else None
-
-
-def tune_floor(config, tune, provider, model, tier, tiers=None):
-	"""Return the tuning floor of MODEL: the project's `min_hard_limit`, else the provider default for its tier, else DEFAULT_TUNE."""
-	own = tier_limit(_tier_limit_spec(project_tune(config, "min_hard_limit")), tier)
-	if own:
-		return own
-	return provider_default(provider, "min_hard_limit", model, tiers) or tier_limit(tune["min_hard_limit"], tier)
-
-
-def tune_buffer(config, tune, provider, model=None, tiers=None):
-	"""Return the compact buffer of MODEL: the project's `compact_buffer`, else the provider default for its tier, else DEFAULT_TUNE."""
-	own = project_tune(config, "compact_buffer")
-	if _is_num(own) and own >= 0:
-		return int(own)
-	value = provider_default(provider, "compact_buffer", model, tiers)
-	return int(tune["compact_buffer"]) if value is None else value
-
-
-def tier_limit(spec, tier):
-	"""Return the limit of TIER from SPEC (int for every tier, or {tier: int} with a "default" key), or None."""
-	if isinstance(spec, dict):
-		v = spec.get(tier, spec.get("default"))
-		return int(v) if _is_num(v) and v > 0 else None
-	return int(spec) if _is_num(spec) and spec > 0 else None
-
-
 def optimal_limit(warm, growth, restart_tokens, handover_requests):
 	"""Return L* = W + sqrt(2 D (R / r_cr + h W)): the restart point with the lowest cost per useful request.
 
@@ -337,11 +272,6 @@ def cost_per_request(limit, warm, growth, r_cr, restart_usd, handover_requests, 
 	        + max(growth, 1.0) * (restart_usd + handover_requests * r_cr * limit) / span)
 
 
-def _round_down(n, step=10000):
-	"""Return N rounded down to a multiple of STEP."""
-	return int(n // step * step)
-
-
 def row_end(row):
 	"""Return the end of a ledger row in epoch seconds (`start` in UTC + `duration_s`), or None without a start time."""
 	s = row.get("start") if isinstance(row, dict) else None
@@ -353,18 +283,25 @@ def row_end(row):
 	return t + float(row.get("duration_s") or 0)
 
 
-def session_samples(rows, min_requests=20):
-	"""Group main-session ledger rows by (provider, model): {(provider, model): [sample, ...]}.
+def _request_rows(value):
+	"""Return VALUE when it is a list of [input, cache read, cache creation, output] requests, else None."""
+	ok = isinstance(value, list) and all(isinstance(x, list) and len(x) == 4 and all(_is_num(n) for n in x) for x in value)
+	return value if ok else None
 
-	Only rows of kind "session" with at least MIN_REQUESTS requests and a real model id are used. A sample holds base, peak,
-	requests, output per request, end time and the per-request tokens of the first requests (`start_requests`, or None).
-	A row without a provider counts for the registry's DEFAULT_PROVIDER.
+
+def role_samples(rows, index, tune, deep=None, cutoff=None):
+	"""Group the ledger ROWS by provider: {provider: {"master": [sample], "agent": [sample], "research": n, "unknown": n}}.
+
+	INDEX is session_roles.role_index(). Only sessions with at least `min_requests` requests and a real model id count, and with CUTOFF
+	only those that ended after it. DEEP(provider, model) tells a deep-tier model; deep-research jobs and sessions of an unknown role are
+	only counted. A row without a provider counts for the registry's DEFAULT_PROVIDER.
 	"""
 	P = _providers()
 	default_provider = P.DEFAULT_PROVIDER if P is not None else ""
 	out = {}
 	for r in rows:
-		if not isinstance(r, dict) or r.get("kind") != "session":
+		role = session_roles.session_role(r, index) if isinstance(r, dict) else ""
+		if not role:
 			continue
 		model = str(r.get("model") or "")
 		try:
@@ -373,158 +310,176 @@ def session_samples(rows, min_requests=20):
 			out_tokens = float(r.get("output") or 0)
 		except (TypeError, ValueError, OverflowError):
 			continue
-		if not model or model.startswith("<") or n < max(2, min_requests) or base <= 0 or peak <= base:
+		if not model or model.startswith("<") or n < max(2, tune["min_requests"]) or base <= 0 or peak <= base:
 			continue
-		start = r.get("start_requests")
-		if not (isinstance(start, list) and all(isinstance(x, list) and len(x) == 4 for x in start)):
-			start = None
-		out.setdefault((r.get("provider") or default_provider, model), []).append({
-			"base": base, "peak": peak, "requests": n, "out": out_tokens / n, "end": row_end(r), "start": start})
+		end = row_end(r)
+		if cutoff is not None and (end is None or end < cutoff):
+			continue
+		prov = r.get("provider") or default_provider
+		group = out.setdefault(prov, {"master": [], "agent": [], "research": 0, "unknown": 0})
+		if role == "unknown":
+			group["unknown"] += 1
+		elif role == "agent" and session_roles.is_research(r, index, "deep" if deep and deep(prov, model) else ""):
+			group["research"] += 1
+		else:
+			restarts = [x for x in map(_request_rows, r.get("restarts") if isinstance(r.get("restarts"), list) else ()) if x]
+			group[role].append({"model": model, "base": base, "peak": peak, "requests": n, "out": out_tokens / n,
+			                    "start": _request_rows(r.get("start_requests")), "restarts": restarts,
+			                    "grown": r["grown"] if type(r.get("grown")) is int and r["grown"] > 0 else None})
 	return out
 
 
-def sample_inputs(s, rates, tune, mode="new_session"):
-	"""Return (warm, growth, warmup_usd, measured) of one session sample S at RATES (USD per 1M: input, cache read/write, output).
+def _warm_up(requests, rates, n):
+	"""Return (context after the first N REQUESTS, their USD cost) at RATES (USD per token), or None with fewer requests."""
+	if not requests or len(requests) < n:
+		return None
+	return int(sum(requests[n - 1][:3])), sum(r * t for req in requests[:n] for r, t in zip(rates, req))
 
-	New session: the context after the first `warmup_requests` requests and their measured cost when the row has `start_requests`;
-	otherwise the start context plus `overhead_tokens`, written once and read on each warm-up request (estimate). Compaction: the
-	start context plus the files read again and the summary; the cost is added by recommend().
+
+def _sample_inputs(s, rates, tune):
+	"""Return (warm, growth, warm-up USD) of the session sample S as a fresh start, at RATES (USD per token: input, cache read,
+	cache creation, output). Without recorded first requests: the start context plus `overhead_tokens`, written once and read on each
+	warm-up request (estimate)."""
+	n_w, n, base = int(tune["warmup_requests"]), s["requests"], s["base"]
+	first = _warm_up(s["start"], rates, n_w) if n > n_w + 1 else None
+	if first:
+		warm, usd = first
+	else:
+		warm = base + int(tune["overhead_tokens"])
+		usd = rates[2] * warm + n_w * rates[1] * (base + warm) / 2.0 + n_w * rates[3] * s["out"]
+	if s["grown"] is None:	# a row of an older kit: the drop at a compaction hides growth
+		return warm, (max(s["peak"] - warm, 0) / float(n - n_w) if first else (s["peak"] - base) / float(n - 1)), usd
+	grown, useful = s["grown"], n
+	for part in [s["start"]] + s["restarts"]:	# growth of the useful requests only: without each warm-up
+		if part and len(part) >= n_w:
+			grown -= max(sum(part[n_w - 1][:3]) - sum(part[0][:3]), 0)
+			useful -= n_w
+	return warm, max(grown, 0) / float(max(useful, 1)), usd
+
+
+def model_inputs(model, samples, rates, tune, role, compact, window, margin):
+	"""Return the cost inputs of the SAMPLES of one MODEL in ROLE (medians, see the module text) as a dict for pooled_cost().
+
+	RATES: USD per 1M tokens. COMPACT: "measured", "estimated" (the role restarts through compaction) or "" (a new session).
 	"""
-	r_in, r_cr, r_cc, r_out = (float(x) / 1e6 for x in rates)
+	rates = [float(x) / 1e6 for x in rates]
 	n_w = int(tune["warmup_requests"])
-	base, peak, n = s["base"], s["peak"], s["requests"]
-	if mode == "compact":
-		return base + tune["overhead_tokens"] + tune["summary_tokens"], (peak - base) / float(n - 1), 0.0, False
-	st = s.get("start")
-	if st and len(st) >= n_w and n > n_w + 1:
-		first = st[:n_w]
-		warm = int(sum(first[-1][:3]))
-		usd = sum(r_in * a + r_cr * b + r_cc * c + r_out * d for a, b, c, d in first)
-		return warm, max(peak - warm, 0) / float(n - n_w), usd, True
-	warm = base + int(tune["overhead_tokens"])
-	usd = r_cc * warm + n_w * r_cr * (base + warm) / 2.0 + n_w * r_out * s["out"]
-	return warm, (peak - base) / float(n - 1), usd, False
+	median = lambda values: float(statistics.median(values))
+	per = [_sample_inputs(s, rates, tune) for s in samples]
+	base, growth = median(s["base"] for s in samples), median(p[1] for p in per)
+	after = [w for s in samples for w in (_warm_up(x, rates, n_w) for x in s["restarts"]) if w] if compact == "measured" else []
+	if after:
+		warm, restart, h = median(w[0] for w in after), median(w[1] for w in after) + rates[3] * tune["summary_tokens"], 1
+	elif compact:
+		warm = base + tune["overhead_tokens"] + tune["summary_tokens"]
+		restart, h = rates[2] * warm + rates[3] * tune["summary_tokens"], 1
+	else:
+		warm, restart, h = median(p[0] for p in per), median(p[2] for p in per) + rates[3] * tune["handover_tokens"], tune["handover_requests"]
+	seen = max(s["peak"] for s in samples)
+	return {"model": model, "sessions": len(samples), "requests": sum(max(s["requests"] - n_w, 1) for s in samples), "window": window,
+	        "cap": window - margin if window and window > 2 * margin else window or seen, "base": int(base), "warm": int(warm),
+	        "growth": round(growth, 1), "cache_read_usd_per_token": rates[1], "restart_usd": round(restart, 4), "handover_requests": h,
+	        "fixed_usd": round(rates[2] * growth + rates[3] * median(s["out"] for s in samples), 6)}
 
 
-def _prev_entry(prev, model, prov=None):
-	"""Return the entry of MODEL in the previous tuning document PREV, or {}."""
-	models = ((prev or {}).get("models") or {}) if isinstance(prev, dict) else {}
-	e = models.get("%s/%s" % (prov, model)) or models.get(model)	# "provider/model" = the same model under a second provider
-	return e if isinstance(e, dict) else {}
+def pooled_cost(models, limit):
+	"""Return F(LIMIT): the USD cost of the useful requests of all MODELS (model_inputs rows) when every session restarts at LIMIT, each model at
+	most at its own cap. None when the stored rows are unusable."""
+	try:
+		return sum(m["requests"] * cost_per_request(min(limit, m["cap"]), m["warm"], m["growth"], m["cache_read_usd_per_token"],
+		                                            m["restart_usd"], m["handover_requests"], m["fixed_usd"]) for m in models)
+	except (KeyError, TypeError, ValueError):
+		return None
 
 
-def recommend(rows, config, model_rates, hard_for=None, now=None, prev=None, tiers=None):
-	"""Return the tuning document for the ledger ROWS.
+STEP = 10000	# recommendations are multiples of this
 
-	CONFIG is the kit config (context_tuning, main_context); MODEL_RATES(model) returns (input, cache_read, cache_creation, output)
-	USD per 1M tokens or None; HARD_FOR(provider, model) returns the configured (soft, hard); PREV is the previous document: its active
-	limits (`hard`, `soft`, `applied`) are always carried over unchanged, also for models without enough data now. A model without a
-	previous limit has none (the configured limits apply). TIERS is the provider tier table for the floor per tier. Models without
-	prices or with too few sessions in the window are listed with a `skipped` reason.
+
+def recommend_role(role, samples, tune, model_rates, compact_mode="new_session", margin=34000, minimum=0):
+	"""Return the tuning entry of ROLE for its SAMPLES: the recommended limit with its inputs, or `skipped` with the reason.
+
+	MODEL_RATES(model) returns (input, cache_read, cache_creation, output) USD per 1M tokens or None, COMPACT_MODE is the configured restart
+	of the master (compact_config), MARGIN the room kept below a model window, MINIMUM the smallest limit the host accepts.
 	"""
-	cfg = config if isinstance(config, dict) else {}
-	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
-	tune = tune_config(cfg)
-	mode = compact_config(main_cfg)["mode"]
+	by_model = {}
+	for s in samples:
+		by_model.setdefault(s["model"], []).append(s)
+	priced = {m: (model_rates(m), found) for m, found in by_model.items()}
+	unpriced = sorted(m for m, (rates, _) in priced.items() if not rates or not rates[1])
+	priced = {m: v for m, v in priced.items() if m not in unpriced}
+	used = sum(len(found) for _, found in priced.values())
+	entry = {"sessions": len(samples)}
+	if unpriced:
+		entry["unpriced"] = unpriced
+	if used < max(tune["min_sessions"], 1):
+		entry["skipped"] = "%d %s session(s) %s, %d needed" % (used, ROLE_LABELS[role],
+			"in the last %g days" % tune["window_days"] if tune["window_days"] else "in the statistics", tune["min_sessions"])
+		if unpriced:
+			entry["skipped"] += "; no cache-read price for %s (config \"pricing\")" % ", ".join(unpriced)
+		return entry
+	compact, n_w = "", int(tune["warmup_requests"])
+	if role == "master":
+		measured = sum(1 for _, found in priced.values() for s in found for x in s["restarts"] if len(x) >= n_w)
+		compact = "measured" if measured >= tune["min_sessions"] and measured else "estimated" if compact_mode == "compact" else ""
+		entry["restart"] = "%d compaction(s) measured" % measured if compact == "measured" else "compaction, estimated" if compact else "new session"
+	else:
+		entry["restart"] = "successor"
+	models = [model_inputs(m, found, rates, tune, role, compact, model_window(m, tune["model_windows"]), margin) for m, (rates, found) in priced.items()]
+	models.sort(key=lambda m: (-m["requests"], m["model"]))
+	total = sum(m["requests"] for m in models)
+	ceiling = max(int(max(m["cap"] for m in models) // STEP * STEP), STEP)
+	base = sum(m["requests"] * m["base"] for m in models) / float(total)
+	floor = min(int(math.ceil(max(minimum, 2 * base) / STEP) * STEP), ceiling)
+	grid = range(STEP, ceiling + STEP, STEP)
+	optimum = min(grid, key=lambda x: pooled_cost(models, x))
+	rec = min((x for x in grid if x >= floor), key=lambda x: pooled_cost(models, x))
+	shares = ", ".join("%s %d %%" % (m["model"], round(100.0 * m["requests"] / total)) for m in models[:3]) + (", ..." if len(models) > 3 else "")
+	reason = "cheapest restart point of %d session(s): %s of the requests" % (used, shares)
+	if rec != optimum:
+		reason += "; raised from %dk to the floor" % (optimum // 1000)
+	elif rec == ceiling:
+		reason += "; at the largest limit the models allow"
+	entry.update(recommended=rec, optimum=optimum, floor=floor, ceiling=ceiling, reason=reason, models=models)
+	return entry
+
+
+def recommend(rows, config, model_rates, index, deep=None, now=None, margin=34000, minimum=None):
+	"""Return the tuning document for the ledger ROWS: {"version", "computed", "providers": {provider: {"unknown": n, "master": entry, "agent": entry}}}.
+
+	INDEX is session_roles.role_index(), DEEP(provider, model) tells a deep-tier model, MINIMUM(provider) the smallest limit the host accepts;
+	see role_samples() and recommend_role().
+	"""
+	tune = tune_config(config)
+	mode = compact_config(config.get("main_context") if isinstance(config, dict) else None)["mode"]
 	now = time.time() if now is None else now
-	days = float(tune["window_days"])
-	cutoff = now - days * 86400 if days > 0 else None
-	doc = {"computed": timefmt.format_local(now, "%Y-%m-%dT%H:%M:%S"), "computed_ts": int(now), "mode": mode,
-	       "params": {k: tune[k] for k in sorted(tune) if k not in ("enabled", "model_windows")}, "models": {}}
-	for (prov, model), samples in sorted(session_samples(rows, tune["min_requests"]).items()):
-		soft_cfg, hard_cfg = hard_for(prov, model) if hard_for else (200000, 300000)
-		tier = model_tier(model, prov, tiers)
-		window = model_window(model, tune["model_windows"])
-		ceiling = tier_limit(tune["max_hard_limit"], tier) or int(hard_cfg)
-		if window:
-			ceiling = min(ceiling, window)
-		recent = [s for s in samples if cutoff is None or (s["end"] is not None and s["end"] >= cutoff)]
-		old = _prev_entry(prev, model, prov)
-		mkey = model if (model not in doc["models"] or doc["models"][model].get("provider") == prov) else "%s/%s" % (prov, model)
-		old_hard = old.get("hard") if type(old.get("hard")) is int and old.get("hard") > 0 else None
-		entry = {"provider": prov, "tier": tier, "sessions": len(recent), "sessions_total": len(samples), "ceiling": ceiling,
-		         "window": window, "previous": old_hard}
-		if old_hard and type(old.get("soft")) is int and old["soft"] > 0:
-			entry.update({"hard": old_hard, "soft": old["soft"]})	# the active limit never moves here
-			if old.get("applied") is True:
-				entry["applied"] = True
-		rates = model_rates(model)
-		if len(recent) < tune["min_sessions"]:
-			entry["skipped"] = "%d session(s) in the window (%s), %d needed" % (
-				len(recent), ("last %g days" % days) if cutoff else "all", tune["min_sessions"])
-		elif not rates or not rates[1]:
-			entry["skipped"] = "no cache-read price for this model (config \"pricing\")"
-		if "skipped" in entry:
-			if "hard" in entry:
-				entry["kept"] = True
-			doc["models"][mkey] = entry
-			continue
-		r_cr, r_cc, r_out = rates[1] / 1e6, rates[2] / 1e6, rates[3] / 1e6
-		per = [sample_inputs(s, rates, tune, mode) for s in recent]
-		base = int(statistics.median(s["base"] for s in recent))
-		warm = int(statistics.median(p[0] for p in per))
-		growth = float(statistics.median(p[1] for p in per))
-		out_req = float(statistics.median(s["out"] for s in recent))
-		if mode == "compact":
-			restart_usd, handover_n = r_cc * warm + r_out * tune["summary_tokens"], 1
-		else:
-			restart_usd = float(statistics.median(p[2] for p in per)) + r_out * tune["handover_tokens"]
-			handover_n = tune["handover_requests"]
-		fixed = r_cc * growth + r_out * out_req
-		opt = optimal_limit(warm, growth, restart_usd / r_cr, handover_n)
-		floor = min(max(tune_floor(cfg, tune, prov, model, tier, tiers) or 0, 2 * base), ceiling)
-		rec = max(min(_round_down(opt), ceiling), floor)
-		ratio = float(soft_cfg) / float(hard_cfg) if hard_cfg else 2.0 / 3.0
-		rec_soft = _round_down(base + (rec - base) * min(max(ratio, 0.1), 1.0), 1000) if rec > base else rec
-
-		def cost(limit):
-			"""Return the cost per useful request when restarting at LIMIT."""
-			return cost_per_request(limit, warm, growth, r_cr, restart_usd, handover_n, fixed)
-
-		at_ceiling, at_rec = cost(ceiling), cost(rec)
-		at_active = cost(old_hard) if old_hard and old_hard > warm else None
-		entry.update({"measured": sum(1 for p in per if p[3]), "base": base, "warm": warm, "growth": round(growth, 1),
-		              "output_per_request": int(out_req), "restart_usd": round(restart_usd, 4), "handover_requests": handover_n,
-		              "optimum": int(opt), "floor": floor, "recommended": rec, "recommended_soft": rec_soft,
-		              "differs": bool(old_hard and abs(rec - old_hard) > float(tune["change_threshold"]) * old_hard),
-		              "cache_read_usd_per_token": r_cr, "fixed_usd": round(fixed, 6),
-		              "usd_per_request_at_ceiling": round(at_ceiling, 4), "usd_per_request_recommended": round(at_rec, 4),
-		              "saving_pct": round(100.0 * (at_ceiling - at_rec) / at_ceiling, 1) if at_ceiling > 0 else 0.0})
-		if at_active is not None:
-			entry["usd_per_request"] = round(at_active, 4)	# at the active limit
-		doc["models"][mkey] = entry
-	for model, e in ((prev or {}).get("models") or {}).items():	# an applied limit survives a model that has no statistics now
-		if model not in doc["models"] and isinstance(e, dict) and e.get("applied") is True and type(e.get("hard")) is int and type(e.get("soft")) is int:
-			doc["models"][model] = {k: e[k] for k in ("provider", "hard", "soft", "applied") if k in e}
-			doc["models"][model]["kept"] = True
+	cutoff = now - float(tune["window_days"]) * 86400 if tune["window_days"] else None
+	doc = {"version": TUNED_VERSION, "computed": timefmt.format_local(now, "%Y-%m-%dT%H:%M:%S"), "computed_ts": int(now), "providers": {}}
+	for prov, group in sorted(role_samples(rows, index, tune, deep, cutoff).items()):
+		entry = doc["providers"][prov] = {"unknown": group["unknown"]}
+		for role in TUNED_ROLES:
+			entry[role] = recommend_role(role, group[role], tune, model_rates, mode, margin, minimum(prov) if minimum else 0)
+		entry["agent"]["research"] = group["research"]
 	return doc
 
 
 def run_tune(state, config, P, ledger=None, save=True, now=None):
-	"""Recompute the tuned limits from <STATE>/session-stats.jsonl (or LEDGER) with the providers module P.
+	"""Recompute the recommendations from <STATE>/session-stats.jsonl (or LEDGER) with the providers module P.
 
-	Unless SAVE is false, writes <STATE>/context-limits.json and appends the history lines. Returns the document (also when no model
-	has enough data: it then records the time of the check, so the hook does not parse the ledger again before `max_age_hours`).
+	Unless SAVE is false, writes <STATE>/context-limits.json and appends the history lines. Returns the document (also when no role has
+	enough data: it then records the time of the check, so the hook does not parse the ledger again before `max_age_hours`).
 	"""
 	cfg = config if isinstance(config, dict) else {}
 	rows = read_ledger(ledger or os.path.join(state, LEDGER_FILE))
-	main_cfg = cfg.get("main_context") if isinstance(cfg.get("main_context"), dict) else {}
-
-	def hard_for(prov, model=None):
-		"""Return the configured (soft, hard) master limits of provider PROV for MODEL (the default ceiling)."""
-		lim = P.resolve_provider_limits(main_cfg, provider=prov, defaults=P.main_defaults(main_cfg, prov, model, tiers))
-		return int(lim["soft"]), int(lim["hard"])
-
 	pricing = cfg.get("pricing") if isinstance(cfg.get("pricing"), dict) else None
 	try:
-		tiers = P.model_tiers(cfg)
+		tiers = P.model_tiers(cfg, P.saved_settings(state, cfg))
 	except Exception:
 		tiers = None
-	with _state_lock(state, save, PC.state_files().HOOK_WAIT):	# load + save under the lock of apply_limits: a parallel apply is never lost
-		prev = load_tuned(state)
-		doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), hard_for, now, prev=prev, tiers=tiers)
-		doc["ledger_rows"] = len(rows)
-		if save:
+	doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), session_roles.role_index(state, rows),
+	                lambda prov, model: model_tier(model, prov, tiers) == "deep", now, P.HOST_MARGIN, P.min_context_limit)
+	doc["ledger_rows"] = len(rows)
+	if save:
+		with _state_lock(state, True, PC.state_files().HOOK_WAIT):
 			save_tuned(state, doc, P.write_atomic)
 			append_history(state, doc, tune_config(cfg)["history_max_lines"])
 	return doc
@@ -560,25 +515,16 @@ def history_path(state):
 	return os.path.join(state, HISTORY_FILE)
 
 
-def history_rows(doc):
-	"""Return the history lines of the tuning document DOC: one per model (time, old/new limit, inputs, sample size)."""
-	keys = ("provider", "tier", "previous", "hard", "soft", "applied", "recommended", "recommended_soft", "optimum", "differs", "kept", "skipped",
-	        "sessions", "measured", "base", "warm", "growth", "restart_usd", "floor", "ceiling")
-	out = []
-	for model, e in sorted((doc.get("models") or {}).items()):
-		row = {"ts": doc.get("computed"), "mode": doc.get("mode"), "model": model}
-		row.update({k: e[k] for k in keys if k in e and e[k] is not None})
-		out.append(row)
-	return out
-
-
 def append_history(state, doc, max_lines=2000):
-	"""Append the history lines of DOC to <STATE>/context-tune-history.jsonl; keep the newest MAX_LINES lines. Errors are ignored."""
+	"""Append one line per provider and role of DOC to <STATE>/context-tune-history.jsonl; keep the newest MAX_LINES lines. Errors are ignored."""
 	path = history_path(state)
+	keys = ("recommended", "optimum", "floor", "ceiling", "sessions", "research", "restart", "skipped")
+	rows = [dict({k: e[role][k] for k in keys if k in e[role]}, ts=doc.get("computed"), provider=prov, role=role)
+	        for prov, e in sorted(doc["providers"].items()) for role in TUNED_ROLES]
 	try:
 		sf = PC.state_files()
-		sf.append_jsonl(path, history_rows(doc), sort_keys=True)
-		if max_lines and os.path.getsize(path) > int(max_lines) * 400:
+		sf.append_jsonl(path, rows, sort_keys=True)
+		if max_lines and os.path.getsize(path) > int(max_lines) * 200:
 			lines = [raw for _, _, raw in sf.read_jsonl(path)]
 			if len(lines) > max_lines:
 				sf.rewrite_jsonl(path, lines[-int(max_lines):])
@@ -586,88 +532,10 @@ def append_history(state, doc, max_lines=2000):
 		pass
 
 
-def read_history(state, n=20, model=None):
-	"""Return the newest N history rows of STATE (all models, or only MODEL), oldest first."""
-	rows = [r for r in PC.state_files().read_rows(history_path(state)) if model is None or r.get("model") == model]
+def read_history(state, n=20, provider=None):
+	"""Return the newest N history rows of STATE (all providers, or only PROVIDER), oldest first; lines of older kits (per model) are left out."""
+	rows = [r for r in PC.state_files().read_rows(history_path(state)) if r.get("role") and (provider is None or r.get("provider") == provider)]
 	return rows[-int(n):] if n else rows
-
-
-def active_summary(state, config):
-	"""Return {enabled, computed, models: {model: {hard, soft, previous, applied, kept}}} of the active limits in the cached tuning result (for the dashboard)."""
-	tune = tune_config(config)
-	doc = load_tuned(state)
-	models = {}
-	for model, e in sorted((doc.get("models") or {}).items()):
-		if isinstance(e, dict) and type(e.get("hard")) is int:
-			models[model] = {k: e.get(k) for k in ("provider", "hard", "soft", "previous", "applied", "kept")}
-	return {"enabled": tune["enabled"], "computed": doc.get("computed") or "", "models": models}
-
-
-def compact_windows(provider, doc, config, settings, P, state=None):
-	"""Return {model: native auto-compaction window} for the PROVIDER models of the tuning document DOC (Provider.compact_window).
-
-	The window is the hard limit of that model + `context_tuning.compact_buffer` (default 45000, Claude 34000). The hard limit: an
-	applied model limit (also with tuning off), then provider_rules.<provider>.master_context, the tuned limit (tuning enabled), then
-	the model's recommendation; a model with none of these is left out (its window is left alone). Sub-agent caps never raise the
-	window: it is shared by every session of the model. With idle-ready compaction on (auto_compact, require_idle), the window keeps
-	`native_margin` above the hard limit plus the host's own margin, so the kit's request comes first. STATE is accepted for
-	compatibility and not read.
-	"""
-	cfg = config if isinstance(config, dict) else {}
-	rules = (settings or {}).get("provider_rules") if isinstance(settings, dict) else None
-	rule = (rules or {}).get(provider) if isinstance(rules, dict) else None
-	fixed = rule.get("master_context") if isinstance(rule, dict) and type(rule.get("master_context")) is int else None
-	tune = tune_config(cfg)
-	tuned_on = tune["enabled"]
-	ccfg = compact_config(cfg.get("main_context"))
-	native_margin = ccfg["native_margin"] if ccfg["mode"] == "compact" and ccfg["require_idle"] else None
-	try:
-		tiers = P.model_tiers(cfg)
-	except Exception:
-		tiers = None
-	out = {}
-	for model, e in sorted((doc.get("models") or {}).items()):
-		if isinstance(e, dict) and e.get("provider") == provider:
-			active_hard = e.get("hard")
-			if type(active_hard) is not int or active_hard <= 0:
-				active_hard = None
-			hard = active_hard if active_hard and e.get("applied") is True else fixed
-			if not hard and tuned_on:
-				hard = active_hard
-			if not hard and type(e.get("recommended")) is int and e["recommended"] > 0:
-				hard = e["recommended"]
-			if not hard:
-				continue	# no limit of its own: never borrow another model's or tier's limit
-			out[model] = P.get_provider(provider).compact_window(int(hard) + tune_buffer(cfg, tune, provider, model, tiers), 0, native_margin)
-	return out
-
-
-def claude_windows(doc, config, settings, P, state=None):
-	"""Return compact_windows() of the provider "claude" (`context-tune --apply-claude`, config `claude_settings`)."""
-	return compact_windows("claude", doc, config, settings, P, state)
-
-
-def gemini_windows(doc, config, settings):
-	"""Return {model: compression threshold} for Gemini models with a known context window."""
-	tune = tune_config(config)
-	rules = (settings or {}).get("provider_rules")
-	rule = rules.get("gemini") if isinstance(rules, dict) else None
-	fixed = rule.get("master_context") if isinstance(rule, dict) else None
-	if type(fixed) is not int or fixed <= 0:
-		fixed = None
-	out = {}
-	for model, entry in (doc.get("models") or {}).items():
-		if not isinstance(entry, dict) or entry.get("provider") != "gemini":
-			continue
-		window = model_window(model, tune["model_windows"])
-		if not window:
-			continue
-		active = entry.get("hard")
-		hard = active if entry.get("applied") is True else fixed
-		if not hard:
-			hard = active if tune["enabled"] and active else entry.get("ceiling") or 300000
-		out[model] = min(1.0, (int(hard) + int(tune["compact_buffer"])) / window)
-	return out
 
 
 def tuned_path(state):
@@ -675,14 +543,26 @@ def tuned_path(state):
 	return os.path.join(state, TUNED_FILE)
 
 
-def load_tuned(state):
-	"""Return the cached tuning document of STATE, or {} when there is none or it is unreadable."""
+def _read_tuned(state):
+	"""Return the JSON object in <STATE>/context-limits.json, or {} when it is missing or unreadable."""
 	try:
 		with open(tuned_path(state), encoding="utf-8") as f:
 			doc = json.load(f)
 		return doc if isinstance(doc, dict) else {}
 	except (OSError, ValueError):
 		return {}
+
+
+def load_tuned(state):
+	"""Return the cached tuning document of STATE, or {} when there is none, it is unreadable or an older kit wrote it."""
+	doc = _read_tuned(state)
+	return doc if doc.get("version") == TUNED_VERSION and isinstance(doc.get("providers"), dict) else {}
+
+
+def old_tuned(state):
+	"""Return one line when <STATE>/context-limits.json holds per-model limits of an older kit, else ""."""
+	doc = _read_tuned(state)
+	return "%s of an older kit (limits per model) is ignored: limits are set per provider and role" % TUNED_FILE if doc.get("models") and doc.get("version") != TUNED_VERSION else ""
 
 
 def save_tuned(state, doc, write_atomic):
@@ -693,78 +573,101 @@ def save_tuned(state, doc, write_atomic):
 	write_atomic(tuned_path(state), json.dumps(doc, indent=1, sort_keys=True))
 
 
-def tuned_limits(state, model, config=None):
-	"""Return (soft, hard) of the active limit of MODEL in STATE, or None (no active limit, or an unapplied one while the tuning is off in CONFIG)."""
-	if not model:
-		return None
-	e = (load_tuned(state).get("models") or {}).get(model)
-	if isinstance(e, dict) and type(e.get("hard")) is int and type(e.get("soft")) is int and e["hard"] > 0:
-		if e.get("applied") is True or tune_config(config)["enabled"]:
-			return e["soft"], e["hard"]
-	return None
+def role_view(P, state, config, settings, provider, role, doc=None):
+	"""Return the limit in use and the recommendation of PROVIDER for ROLE (master | agent | research), for the CLI and the dashboard.
 
-
-def applied_limits(state, model):
-	"""Return (soft, hard) applied for MODEL (`apply_limits`: dashboard, `context-tune --apply`), or None; independent of `context_tuning.enabled`."""
-	e = (load_tuned(state).get("models") or {}).get(model) if model else None
-	if isinstance(e, dict) and e.get("applied") is True and type(e.get("hard")) is int and type(e.get("soft")) is int and e["hard"] > 0:
-		return e["soft"], e["hard"]
-	return None
-
-
-def cost_at(entry, limit):
-	"""Return the cost per useful request (USD) of restarting at LIMIT, from the inputs stored in the tuning ENTRY of a model, or None."""
-	try:
-		warm, growth, r_cr = float(entry["warm"]), float(entry["growth"]), float(entry["cache_read_usd_per_token"])
-		restart, n, fixed = float(entry["restart_usd"]), float(entry["handover_requests"]), float(entry["fixed_usd"])
-	except (KeyError, TypeError, ValueError):
-		return None
-	if not _is_num(limit) or limit <= warm:
-		return None
-	return cost_per_request(limit, warm, growth, r_cr, restart, n, fixed)
-
-
-def check_limits(config, model, hard, soft):
-	"""Return (hard, soft) as ints when they are valid limits for MODEL, else raise ValueError: positive whole numbers, soft <= hard, hard within the model window."""
-	for name, v in (("hard", hard), ("soft", soft)):
-		if type(v) is not int or v <= 0:
-			raise ValueError("The %s limit must be a positive whole number of tokens" % name)
-	if soft > hard:
-		raise ValueError("The soft limit must not be above the hard limit")
-	window = model_window(model, tune_config(config)["model_windows"])
-	if window and hard > window:
-		raise ValueError("The hard limit must not be above the context window of %s (%d tokens)" % (model, window))
-	return hard, soft
-
-
-def apply_limits(state, config, model, hard, soft, write_atomic, provider="", now=None):
-	"""Make (HARD, SOFT) the active limit of MODEL: `hard`, `soft` and `applied: true` in its entry of <STATE>/context-limits.json.
-
-	Creates the entry (with PROVIDER) when missing, keeps every other field and entry, appends one history line, and returns the
-	entry. Raises ValueError for an empty model or invalid limits (check_limits) and writes nothing then. The read-modify-write runs
-	under the lock of the state file, so a parallel recompute (run_tune) neither loses it nor is lost.
+	{"role", "limit" (tokens in use), "source", "set" (the value before the model window caps it), "model" and "window" (the provider's top
+	or deep model the limit is shown for), "note"}; for master and agent also "sessions", "recommended" or None, "reason", "cost_change_pct"
+	(cost of the recorded sessions at the recommendation against the limit in use), "matches", "differs", and "research" / "unknown", the
+	sessions the tuning left out.
 	"""
-	model = str(model or "").strip()
-	if not model:
-		raise ValueError("A model is required")
-	hard, soft = check_limits(config, model, hard, soft)
-	now = time.time() if now is None else now
-	with _state_lock(state):
-		doc = load_tuned(state)
-		models = doc.setdefault("models", {})
-		if not isinstance(models, dict):
-			models = doc["models"] = {}
-		entry = models.get(model) if isinstance(models.get(model), dict) else {}
-		old = entry.get("hard") if type(entry.get("hard")) is int else None
-		entry.update({"hard": hard, "soft": soft, "applied": True, "previous": old})
-		if provider:
-			entry["provider"] = provider
-		entry.pop("kept", None)
-		models[model] = entry
-		save_tuned(state, doc, write_atomic)
-		append_history(state, {"computed": timefmt.format_local(now, "%Y-%m-%dT%H:%M:%S"), "mode": doc.get("mode"),
-		                       "models": {model: entry}}, tune_config(config)["history_max_lines"])
-	return entry
+	model = P.resolve_model_tier("deep" if role == "research" else "top", provider, config, settings)
+	got = P.role_limit(provider, role, config, settings, model)
+	limit = got["tokens"]
+	raw = limit if role == "research" and got["source"].startswith("max") else P.role_limit(provider, role, config, settings, None)["tokens"]
+	out = {"role": role, "limit": limit, "source": got["source"], "set": raw, "model": model or "", "window": got["window"],
+	       "note": "set to %s, the window of %s allows %s" % (format(raw, ","), model, format(limit, ",")) if raw > limit else ""}
+	if role not in TUNED_ROLES:
+		return out
+	doc = load_tuned(state) if doc is None else doc
+	entry = (doc.get("providers") or {}).get(provider) or {}
+	e = entry.get(role) or {}
+	rec = e.get("recommended") if type(e.get("recommended")) is int else None
+	tune = tune_config(config)
+	out.update(sessions=e.get("sessions", 0), research=e.get("research", 0), unknown=entry.get("unknown", 0), recommended=rec,
+	           reason=e.get("reason") or e.get("skipped") or ("no sessions in the last %g days" % tune["window_days"] if doc else "not computed yet (master.py context-tune)"),
+	           cost_change_pct=None, matches=False, differs=False)
+	if rec:
+		now_cost, rec_cost = pooled_cost(e.get("models") or [], raw), pooled_cost(e.get("models") or [], rec)
+		out["cost_change_pct"] = round(100.0 * (rec_cost - now_cost) / now_cost) if now_cost and rec_cost is not None else None
+		out["matches"] = limit // STEP * STEP == rec if limit < raw else raw == rec	# a capped limit is no multiple of STEP
+		out["differs"] = abs(rec - limit) > float(tune["change_threshold"]) * limit
+	return out
+
+
+def move_host_window(project, config, provider, hard, P):
+	"""Move the host's compaction window to HARD + HOST_MARGIN; return {path, old, new} or None.
+
+	Only when the settings file (main_context.auto_compact.claude_settings, else the provider's default under PROJECT) already holds a window
+	(Provider.held_compact_window): nothing is created. Open sessions read the file at start. Errors leave the file as it was (None).
+	"""
+	prov = P.get_provider(provider)
+	if prov is None or not prov.COMPACT_SETTINGS_FILE:
+		return None
+	target = (compact_config((config or {}).get("main_context"))["claude_settings"] if provider == "claude" else None) or prov.COMPACT_SETTINGS_FILE
+	path = os.path.join(project, target)
+	try:
+		old = prov.held_compact_window(path, None)
+		changes = prov.apply_master_window(path, hard, config, P.write_atomic) if old else []
+		return {"path": path, "old": old, "new": changes[0][2]} if changes else None
+	except (OSError, ValueError, AttributeError, TypeError):
+		return None
+
+
+def apply_role_limits(state, project, config, provider, limits, P):
+	"""Set the context LIMITS = {role: tokens | "max" (research only) | None (back to the default)} of PROVIDER; return the moved host window
+	(move_host_window) or None.
+
+	Writes provider_rules.<provider>.<role>_context in <STATE>/general-settings.json under its lock; every other setting stays. Raises
+	ValueError for an unknown role or an invalid value (check_role_limit) and writes nothing then.
+	"""
+	for role, value in limits.items():
+		check_role_limit(P, state, config, provider, role, value)
+
+	def change(doc):
+		"""Set the keys of the provider's rule in the saved settings DOC."""
+		if not isinstance(doc.get("provider_rules"), dict):	# the first saved rule replaces the configured ones: start from those
+			doc["provider_rules"] = dict(P.saved_settings(state, config).get("provider_rules") or {})
+		rules = doc["provider_rules"]
+		rule = rules[provider] = dict(rules[provider]) if isinstance(rules.get(provider), dict) else {}
+		for role, value in limits.items():
+			if value is None:
+				rule.pop(role + "_context", None)
+			else:
+				rule[role + "_context"] = value
+		return doc
+
+	os.makedirs(state, exist_ok=True)
+	PC.state_files().update_json(os.path.join(state, "general-settings.json"), change, indent=2)
+	if "master" not in limits:
+		return None
+	return move_host_window(project, config, provider, P.role_limit(provider, "master", config, P.saved_settings(state, config))["tokens"], P)
+
+
+def check_role_limit(P, state, config, provider, role, value):
+	"""Raise ValueError when VALUE is no valid context limit of PROVIDER for ROLE (positive token count; for research also "max", and a number
+	between the smallest limit the host accepts and the window of the provider's deep model). None = back to the default is valid."""
+	if role not in ROLE_LABELS:
+		raise ValueError("unknown role %s (master, agent, research)" % role)
+	if value is None or (role == "research" and value == "max"):
+		return
+	low, high = 1, None
+	if role == "research":
+		low = P.min_context_limit(provider)
+		high = model_window(P.resolve_model_tier("deep", provider, config, P.saved_settings(state, config)), tune_config(config)["model_windows"])
+	if type(value) is not int or value < low or (high and value > high):
+		raise ValueError("The %s limit must be %s" % (ROLE_LABELS[role], "a positive whole number of tokens" if role != "research" else
+			"`max` or a whole number of tokens from %s%s" % (format(low, ","), " to %s" % format(high, ",") if high else "")))
 
 
 def seen_path(state):
@@ -773,44 +676,42 @@ def seen_path(state):
 
 
 def load_seen(state):
-	"""Return {model: {provider, hard, soft, time}} of the recommendations shown so far; {} when missing or unreadable."""
+	"""Return {"provider/role": {recommended, time}} of the recommendations shown so far; {} when missing, unreadable or of an older kit."""
 	try:
 		with open(seen_path(state), encoding="utf-8") as f:
 			doc = json.load(f)
-		models = doc.get("models") if isinstance(doc, dict) else None
-		return {m: e for m, e in models.items() if isinstance(e, dict)} if isinstance(models, dict) else {}
+		roles = doc.get("roles") if isinstance(doc, dict) else None
+		return {k: e for k, e in roles.items() if isinstance(e, dict)} if isinstance(roles, dict) else {}
 	except (OSError, ValueError):
 		return {}
 
 
-def is_new_recommendation(rec, active_hard, seen, threshold):
-	"""Return True when the recommended hard limit REC differs from ACTIVE_HARD by more than THRESHOLD (share) and was not shown
-	before: SEEN = the entry of load_seen for the model (or None) holds a hard limit that REC differs from by more than THRESHOLD."""
-	if type(rec) is not int or not active_hard or abs(rec - active_hard) <= threshold * active_hard:
+def is_new_recommendation(view, seen, threshold):
+	"""Return True when the recommendation of the role VIEW (role_view) differs from the limit in use and was not shown before: SEEN = the
+	entry of load_seen (or None) holds a limit that it differs from by more than THRESHOLD (share)."""
+	if not view.get("differs"):
 		return False
-	old = seen.get("hard") if isinstance(seen, dict) else None
-	return type(old) is not int or old <= 0 or abs(rec - old) > threshold * old
+	old = seen.get("recommended") if isinstance(seen, dict) else None
+	return type(old) is not int or old <= 0 or abs(view["recommended"] - old) > threshold * old
 
 
 def mark_seen(state, provider, recommendations, write_atomic, now=None):
-	"""Record RECOMMENDATIONS = {model: (hard, soft)} of PROVIDER as shown; returns the models written.
+	"""Record RECOMMENDATIONS = {role: tokens} of PROVIDER as shown; returns the roles written.
 
 	The read-modify-write runs under the state file lock. A damaged old file is backed up and replaced (state_files.protect);
 	an unreadable one raises OSError and nothing is written."""
-	now = time.time() if now is None else now
-	stamp = timefmt.format_local(now, "%Y-%m-%dT%H:%M:%S")
+	stamp = timefmt.format_local(time.time() if now is None else now, "%Y-%m-%dT%H:%M:%S")
 	with _state_lock(state):
-		models = load_seen(state)
-		for model, (hard, soft) in recommendations.items():
-			models[model] = {"provider": provider, "hard": hard, "soft": soft, "time": stamp}
+		roles = load_seen(state)
+		roles.update({"%s/%s" % (provider, role): {"recommended": tokens, "time": stamp} for role, tokens in recommendations.items()})
 		os.makedirs(state, exist_ok=True)
 		PC.state_files().protect(seen_path(state), dict)
-		write_atomic(seen_path(state), json.dumps({"models": models}, indent=1, sort_keys=True))
+		write_atomic(seen_path(state), json.dumps({"roles": roles}, indent=1, sort_keys=True))
 	return sorted(recommendations)
 
 
 def is_stale(state, config, ledger=None, now=None):
-	"""Return True when the cached result is older than `max_age_hours` and the ledger changed after it (or there is no result)."""
+	"""Return True when there is no result (or only one of an older kit), or it is older than `max_age_hours` and the ledger changed after it."""
 	tune = tune_config(config)
 	ledger = ledger or os.path.join(state, LEDGER_FILE)
 	try:
@@ -822,7 +723,7 @@ def is_stale(state, config, ledger=None, now=None):
 	except OSError:
 		return True
 	now = time.time() if now is None else now
-	return now - tm >= float(tune["max_age_hours"]) * 3600 and lm > tm
+	return bool(old_tuned(state)) or (now - tm >= float(tune["max_age_hours"]) * 3600 and lm > tm)
 
 
 def write_snapshot(state, snap, write_atomic):
@@ -902,45 +803,3 @@ def reinject_text(snap, lock_line=None, agents=None, kit_rel="session-master-kit
 	if snap.get("handover"):
 		lines.append("Read `%s` again before the next step (it is the state that survives compaction)." % snap["handover"])
 	return "\n".join(lines)
-
-
-def claude_window(hard, agent_cap, native_margin=None):
-	"""Return Provider.compact_window() of the provider "claude"."""
-	return _providers().get_provider("claude").compact_window(hard, agent_cap, native_margin)
-
-
-def apply_claude_windows(settings_path, windows, write_atomic, dry_run=False):
-	"""Return the changes of Provider.apply_compact_windows() of the provider "claude"."""
-	return _providers().get_provider("claude").apply_compact_windows(settings_path, windows, write_atomic, dry_run)
-
-
-def apply_gemini_windows(settings_path, windows, write_atomic, dry_run=False):
-	"""Return the changes to the shared Gemini CLI compression threshold."""
-	return _providers().get_provider("gemini").apply_compact_windows(settings_path, windows, write_atomic, dry_run)
-
-
-def native_window_update(project, config, provider, model, hard, P):
-	"""Move the native auto-compaction window of MODEL after its hard limit became HARD; return {path, model, old, new} or None.
-
-	Only for a PROVIDER with a settings-file window (Provider.COMPACT_SETTINGS_FILE), and only when the settings file
-	(main_context.auto_compact.claude_settings, else the provider's default under PROJECT) already holds a window for MODEL
-	(Provider.held_compact_window): nothing is created. The window is computed by compact_windows (hard limit + compact_buffer, above
-	the sub-agent cap) and written by Provider.apply_compact_windows. Open sessions read the file at start, so they need a restart.
-	Errors leave the file as it was (None).
-	"""
-	prov = P.get_provider(provider)
-	if prov is None or not prov.COMPACT_SETTINGS_FILE:
-		return None
-	target = compact_config((config or {}).get("main_context"))["claude_settings"] or prov.COMPACT_SETTINGS_FILE
-	path = target if os.path.isabs(target) else os.path.join(project, target)
-	try:
-		held = prov.held_compact_window(path, model)
-		if type(held) is not int:
-			return None
-		cfg = dict(config or {}, context_tuning=dict(tune_config(config), enabled=True))
-		doc = {"models": {model: {"provider": provider, "hard": int(hard), "ceiling": int(hard)}}}
-		windows = compact_windows(provider, doc, cfg, {}, P, P.state_dir(project, cfg))
-		changes = prov.apply_compact_windows(path, windows, P.write_atomic)
-	except (OSError, ValueError, AttributeError, TypeError):
-		return None
-	return {"path": path, "model": model, "old": held, "new": windows.get(model)} if changes else None

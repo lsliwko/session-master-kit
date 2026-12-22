@@ -265,11 +265,8 @@ class Conversations(unittest.TestCase):
 		self.assertEqual(self.call(path)["turn"], "master")
 		self.assertIn("Two", F.cli("q-show", n, check=True)[1])
 		self.assertIn("followup", F.cli("q-history", n, check=True)[1])
-		F.cli("q-project", n, "Third", check=True)
+		self.call(path + "/project", {"project": "Third", "revision": self.call(path)["revision"]})
 		self.assertEqual(self.call(path)["project"], "Third")
-		F.cli("q-cost", n, "--tokens", "2", check=True)
-		F.cli("q-rule", n, "--doc", "notes.md", check=True)
-		self.assertIn("notes.md", F.cli("q-show", n, check=True)[1])
 		F.cli("q-reply", n, "All done", check=True)
 
 	def test_reply_ack_and_inline_preview(self):
@@ -340,11 +337,11 @@ class Conversations(unittest.TestCase):
 		self.call("", {"text": "x" * 20000}, 413)
 		for text in ("", " ", [], "x" * 4001):
 			self.call("", {"text": text}, 422)
-		for args in (("q-ask",), ("q-ask", "--bad"), ("q-list", "--all", "--master"), ("q-reply", 1, "wrong"),
+		for args in (("q-ask", "removed"), ("q-list", "--all", "--master"), ("q-reply", 1, "wrong"),
 		             ("q-reply", "x"), ("q-reopen", "Q3", " "), ("q-reopen", "T3"), ("q-answer", 1, " ")):
 			rc, out = F.cli(*args)
 			self.assertTrue(rc and "Traceback" not in out, (args, out))
-		for name in ("q-ask", "q-reply", "q-reopen"):
+		for name in ("q-reply", "q-reopen"):
 			self.assertIn(name, F.cli(name, "--help", check=True)[1])
 
 	def test_reply_asking_for_decision(self):
@@ -447,6 +444,48 @@ class Conversations(unittest.TestCase):
 		F.cli("q-answer", n, "b", check=True)
 		self.assertEqual((self.call(path)["open"], self.call(path)["turn"]), (False, "master"))
 
+	def test_write_picks_the_action(self):
+		"""q-write replies when the author wrote last, reopens an answered question, edits one that waits for the author and names
+		its action; the refusals of the single commands name q-write."""
+		n = self.call("", {"text": "Which colour?", "project": "Planning"}, 201)["question_id"]
+		path = "/%d" % n
+		out = F.cli("q-write", n, "Blue or red?", check=True)[1]
+		self.assertIn("Q%d: reply" % n, out)
+		self.assertEqual(self.call(path)["turn"], "answered")
+		self.assertIn("q-write %d" % n, F.cli("q-reply", n, "Again")[1])
+		out = F.cli("q-write", n, "--default", "a", "Pick: (a) Blue (b) Red", check=True)[1]
+		self.assertIn("Q%d: reopen" % n, out)
+		q = self.call(path)
+		self.assertEqual((q["turn"], q["default"]), ("author", "(a) Blue"))
+		out = F.cli("q-write", n, "Pick: (a) Blue (b) Green", check=True)[1]
+		self.assertIn("Q%d: edit" % n, out)
+		self.assertEqual(self.call(path)["messages"][-1]["text"], "Pick: (a) Blue (b) Green")
+		self.assertIn("Pick: (a) Blue (b) Red", F.cli("q-history", n, check=True)[1])
+		m = self.ledger.q_add("Opened? (a) yes (b) no", title="Opened", project="First", default="a")
+		self.assertIn("q-write %d" % m, F.cli("q-reopen", m, "Again?")[1])
+		self.assertIn("Q%d: edit" % m, F.cli("q-write", m, "Opened now? (a) yes (b) no", check=True)[1])
+		self.call("/%d/answer" % m, {"answer": "A"})
+		self.assertIn("Q%d: reopen" % m, F.cli("q-write", m, "Sure? (a) yes (b) no", check=True)[1])
+		self.assertEqual(self.call("/%d" % m)["turn"], "author")
+		for args in (("q-write", m), ("q-write", "x", "text"), ("q-write", 99999, "text"), ("q-write", m, "--project", "First", "text")):
+			self.assertNotEqual(F.cli(*args)[0], 0, args)
+
+	def test_show_last_messages(self):
+		"""q-show prints the last 3 messages of a conversation and names the left-out ones; --full prints all."""
+		n = self.call("", {"text": "Message one", "project": "Planning"}, 201)["question_id"]
+		F.cli("q-reply", n, "Message two", check=True)
+		for i, text in enumerate(("Message three", "Message five")):
+			self.call("/%d/followup" % n, {"text": text})
+			F.cli("q-reply", n, "Message %s" % ("four", "six")[i], check=True)
+		short, full = F.cli("q-show", n, check=True)[1], F.cli("q-show", n, "--full", check=True)[1]
+		self.assertIn("(3 earlier messages: q-show %d --full)" % n, short)
+		self.assertNotIn("Message two", short.partition("- Conversation:")[2])
+		self.assertIn("Message four", short)
+		self.assertIn("Message six", short)
+		self.assertTrue(all("Message " + w in full for w in ("one", "two", "three", "four", "five", "six")))
+		self.assertNotIn("earlier message", full)
+		self.assertNotEqual(F.cli("q-show", n, "--all")[0], 0)
+
 	def test_author_prompt_order_and_task_wait(self):
 		"""Replay uses the latest asked date and releases a linked task on a follow-up."""
 		events = [
@@ -465,31 +504,6 @@ class Conversations(unittest.TestCase):
 		followup = dict(kind="q", id=1, event="followup", text="Can we wait?")
 		released = self.ledger._question_releases(events, [followup])
 		self.assertEqual(released[1]["answers"], {1: "Can we wait?"})
-
-	def test_handover(self):
-		"""A handover checks both queues even if optional inbox, progress or stats helpers are unavailable."""
-		path = Path(F.SRC) / "examples" / "plugins" / "fast_handover.py"
-		plugin = tkit.load_path("fixture_handover", str(path))
-		api = Mock(project_dir=F.PROJ)
-		plugin.register(api)
-		command = api.command.call_args[0][1]
-		for error in (OSError, SystemExit):
-			master = Mock(_PLUGIN_CMDS={"t-progress": Mock(side_effect=error)})
-			master.inbox.side_effect = error
-			master.status_all.side_effect = master.procs_list.side_effect = SystemExit
-			master.PC.detach_kwargs.return_value = {}
-			master.__file__ = F.MASTER
-			# Both an imported master and a CLI master must reach the two queues.
-			modules = {"fixture" if error is OSError else "__main__": master}
-			with patch.object(plugin, "sys", Mock(modules=modules, executable=sys.executable)), \
-			     patch.object(plugin.subprocess, "Popen", side_effect=OSError), \
-			     patch.object(plugin.os, "walk", return_value=[]), patch.object(plugin.shutil, "disk_usage", side_effect=OSError), \
-			     patch.object(plugin.os.path, "isfile", return_value=error is OSError):
-				self.assertEqual(command([]), 0)
-				master.q_list.assert_not_called()
-				self.assertEqual(command(["handover"]), 0)
-			self.assertEqual(master.q_list.call_count, 2)
-			master.q_list.assert_called_with(master=True)
 
 	def test_legacy(self):
 		"""An old Markdown fixture and equivalent pre-chat events retain their fields and ordering."""
@@ -530,7 +544,7 @@ class Conversations(unittest.TestCase):
 		self.call("/1/answer", {"answer": "OK"})
 		self.assertEqual(len(self.call("/1")["messages"]), 4)
 		self.assertNotIn("BLOCKED", F.cli("t-show", 1)[1])
-		self.assertIn("Ship?", F.cli("q-show", 1)[1])
+		self.assertIn("Ship?", F.cli("q-show", 1, "--full")[1])
 		F.cli("report", "--by", "questions", check=True)
 		F.cli("q-reopen", 1, "One last detail?", check=True)
 		self.assertEqual(self.call("/1")["default"], "")
@@ -544,7 +558,7 @@ class Conversations(unittest.TestCase):
 		env = dict(SESSION_MASTER_DIR=str(state), CLAUDE_MASTER_DIR=str(state), MASTER_LEDGER_FILE=str(state / "events"),
 		           MASTER_QUESTIONS_FILE=str(state / "questions.md"), MASTER_TASKS_FILE=str(state / "tasks.md"))
 		with patch.dict(F.ENV, env):
-			F.cli("q-ask", "First message", check=True)
+			F.ask("First message")
 			self.assertIn("q-reply 1", F.cli("inbox", check=True)[1])
 			F.cli("claim", "first", check=True)
 			F.cli("ack", "1", check=True)
@@ -581,7 +595,7 @@ class Conversations(unittest.TestCase):
 		self.assertIn("Really?", F.cli("q-show", n)[1])
 		self.call(path + "/project", {"project": self.ledger.PROJECT_UNDECIDED, "revision": 4})
 		self.assertIn(hint, self.hook("prompt-hook"))
-		F.cli("q-project", n, "Third", check=True)
+		self.call(path + "/project", {"project": "Third", "revision": 5})
 		F.cli("q-reply", n, "Yes", check=True)
 		self.call(path + "/close", {"revision": 7})
 		self.call(path + "/project", {"project": "Fourth", "revision": 8})
@@ -603,7 +617,7 @@ class Conversations(unittest.TestCase):
 
 	def test_race(self):
 		"""Both writers use the same initial revision. Exactly one author action can win, in either order."""
-		out = F.cli("q-ask", "--", "--literal", check=True)[1]
+		out = F.ask("--literal")[1]
 		n = int(re.search(r"Q(\d+) saved", out)[1])
 		F.cli("q-reply", n, "--project", "Second", "Visible", check=True)
 		def write(action):

@@ -14,8 +14,8 @@ How an agent is told from the main session (checked in this order):
   3. first record of transcript_path has "isSidechain": true
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
-Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 200000, "enabled": true, "strong_factor": 1.5, "by_model": {"sonnet": {"tokens": 180000}}}  (or `"context_cap": false` = off)
-Per model and provider: providers.agent_limits(). A general limit stays 50000 below a known smaller context window (a 200k model: 150000).
+Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)
+The cap: the limit of the job, else the sub-agent limit of the provider for every model (providers.agent_limits()), at most the model window - 34000.
 Env: CONTEXT_CAP_TOKENS overrides the cap, CONTEXT_CAP_OFF=1 disables. State (what was warned): <state dir>/context-cap.json.
 State dir = $CLAUDE_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name>.
 Dry run (9.6.0): context-cap-hook.py --check TRANSCRIPT  -> last context + "WOULD FIRE level N" / "would not fire" (exit 0 / 1).

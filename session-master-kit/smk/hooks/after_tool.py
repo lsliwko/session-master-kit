@@ -167,7 +167,6 @@ def post_hook():
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
-	common.audit_command(data, "finish")
 	common._hook_beat(data.get("session_id"))
 	tool = data.get("tool_name", "")
 	ti = data.get("tool_input", {})

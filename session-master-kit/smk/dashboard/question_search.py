@@ -1,7 +1,6 @@
 """Optional semantic matches for Questions. Keyword search remains independent of the model and cache."""
 from collections import Counter
 import math
-import operator
 import sqlite3
 import threading
 import time
@@ -142,10 +141,9 @@ def _matches(key, query, candidates):
 	if data is None:
 		return [], f"{key[2]} is unavailable locally. Select an installed embedding model."
 	reference, vectors = data
-	sumprod = getattr(math, "sumprod", None)
 	scores = {}
 	for text, vector in zip(texts, vectors):
-		scores[text] = sumprod(reference, vector) if sumprod else sum(map(operator.mul, reference, vector))
+		scores[text] = math.sumprod(reference, vector)
 	if time.monotonic() > deadline:
 		raise TimeoutError()
 	hits = []

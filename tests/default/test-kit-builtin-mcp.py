@@ -63,7 +63,7 @@ class TestBuiltinMcp(unittest.TestCase):
 		return CLAUDE.builtin_mcp_changes(str(self.project), servers)
 
 	def test_preview_is_read_only(self):
-		"""Nothing set: one warning naming both servers, one line per server, the apply commands and the --only hint; nothing written."""
+		"""Nothing set: one warning naming both servers and one line per server to change; nothing written."""
 		before = self.snapshot()
 		with mock.patch.object(P, "write_atomic", side_effect=AssertionError), mock.patch("subprocess.Popen", side_effect=AssertionError):
 			result = self.advice()
@@ -76,18 +76,19 @@ class TestBuiltinMcp(unittest.TestCase):
 		self.assertIn("claude-artifacts off: enableArtifact = false in .claude/settings.local.json (applies to new sessions)", lines)
 		self.assertIn("how to set Claude Code built-in MCP servers in this project only", result["message"])
 		self.assertIn("no permission", result["message"])
-		self.assertIn("python3 -I session-master-kit/master.py context-tune --apply-claude --settings .claude/settings.local.json", lines)
-		self.assertIn("To apply only some items, add --only ITEM[,ITEM] to both commands; items here: builtin-mcp", lines)
+		self.assertNotIn("context-tune", result["message"])	# the exact lines to change, no command or --only hint
+		self.assertNotIn("--only", result["message"])
 		self.assertEqual(before, self.snapshot())
 
 	def test_items_listed_together(self):
-		"""With the output style also advised, the notice names both items and the --only hint lists both."""
+		"""With the output style also advised, the notice names both items and the message lists the lines of both."""
 		with mock.patch.object(CLAUDE, "output_style_change", return_value=(None, "Concise")):
 			result = self.advice()
 		self.assertIn("output style to Concise", result["warning"])
 		self.assertIn("Switch off the built-in", result["warning"])
 		self.assertIn("Claude Code output style and built-in MCP servers", result["message"])
-		self.assertIn("items here: output-style, builtin-mcp", result["message"])
+		self.assertIn('outputStyle = "Concise"', result["message"])
+		self.assertIn("enableArtifact = false", result["message"])
 
 	def test_already_off_at_any_level(self):
 		"""A deny entry or an Artifacts switch at the project, local or user level needs no change for that server."""

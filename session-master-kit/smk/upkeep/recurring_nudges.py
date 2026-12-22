@@ -301,13 +301,16 @@ def provider_report(entry):
 	return used, left
 
 
+MCP_CONFIGS = (".mcp.json", ".codex/config.toml", ".gemini/settings.json", ".cursor/mcp.json", "opencode.json", ".kiro/settings/mcp.json",
+               ".roo/mcp.json")	# project MCP configurations: their servers load tools into every session
+
+
 def context_sizes():
 	"""Return [(name, bytes)] of the files every session loads at start (as `master.py start-load` lists them, AGENTS.md first) and of
 	the project MCP configurations. Missing files are left out; a failed measurement returns []."""
 	try:
-		from smk.search.index_use import PROJECT_CONFIG
 		from smk.session import handover, home
-		paths = handover.start_load_paths() + [os.path.join(home.REPO, f) for f in dict.fromkeys(PROJECT_CONFIG.values())]
+		paths = handover.start_load_paths() + [os.path.join(home.REPO, f) for f in MCP_CONFIGS]
 	except Exception:
 		return []
 	paths.sort(key=lambda p: os.path.basename(p) != "AGENTS.md")

@@ -48,8 +48,8 @@ OWNED = {
 		),
 		'provider_limits': (
 			'REFRESH_SECONDS _COMPLEXITY_LABELS _COMPLEXITY_LEVELS _DEFAULT_PROVIDER_RULES _MAX_INSTRUCTIONS_LEN _PROVIDER_LABELS '
-			'_REVIEW_MODELS _context_rule _detect_provider_available _general_settings_path _ktok _low_rule _mark_limits_seen _model_limit_rows '
-			'_normalize_provider_rules _save_model_limits '
+			'_REVIEW_MODELS _context_rule _detect_provider_available _general_settings_path _ktok _limit_text _low_rule _mark_limits_seen _role_limit_rows '
+			'_normalize_provider_rules _save_role_limits '
 		),
 		'questions': (
 			'_add_task_question_links _collect_questions_detail _parse_md_fields _question_detail _question_task_links '
@@ -79,7 +79,7 @@ OWNED = {
 		),
 		'snapshot_parts': (
 			'_FAST_COPIES_STATE _LAST_STATS_REFRESH _STATS_REFRESH_INTERVAL _active_agent_stats _collect_improvement_notes_detail _context_part '
-			'_context_tuning_summary _fast_copies _live_codex_stats _maybe_refresh_stats _provider_self_test _unread_by_agent _usage_totals '
+			'_fast_copies _live_codex_stats _maybe_refresh_stats _provider_self_test _unread_by_agent _usage_totals '
 		),
 		'task_tokens': (
 			'FINISHED_PROCS_MAX _TIER_RANK _apply_started_progress _apply_task_usage _collect_task_usage_by_id '
@@ -119,11 +119,6 @@ OWNED = {
 		'render': (
 			'REPOSITORY_URL _FAVICON_DATA_URI _FAVICON_SVG _active_time _fmt_dur _fmt_k _load_favicon _recorded_session_timing '
 			'_render_provider_model_availability _rollup_token_buckets _savings_note '
-		),
-	},
-	'dashboard_index.py': {
-		'index': (
-			'MAX_LIMIT MAX_PICK MAX_QUERY_LENGTH MAX_SOURCE_LINES QUERY_OPS SCRIPTS _inside _query _run query_options run '
 		),
 	},
 	'dashboard_api_v2.py': {
@@ -166,7 +161,6 @@ IMPORTED = {
 	'dashboard.py': 'BaseHTTPRequestHandler SimpleNamespace ThreadingHTTPServer copy hashlib html importlib json math os re socket sqlite3 subprocess sys threading time urllib',
 	'dashboard_metrics.py': 'calendar datetime json os posixpath re sqlite3 threading time',
 	'dashboard_render.py': 'base64 html os time',
-	'dashboard_index.py': 'contextlib functools io json os sqlite3 sys time',
 	'dashboard_api_v2.py': 'contextlib hashlib html json os re subprocess sys threading time urllib',
 }
 

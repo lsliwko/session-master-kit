@@ -89,6 +89,31 @@ class WindowsPicturePaths(unittest.TestCase):
 				self.fail("conversion succeeded")
 		self.assertEqual(self.kernel.CloseHandle.call_args_list, [mock.call(12), mock.call(11), mock.call(10)])
 
+	def test_reserved_names_without_pathlib_method(self):
+		"""Device names stay rejected on Python versions whose pathlib has no is_reserved method."""
+		owners = [c for c in PureWindowsPath.__mro__ if "is_reserved" in vars(c)]
+		saved = [(c, vars(c)["is_reserved"]) for c in owners]
+		for c in owners:
+			delattr(c, "is_reserved")
+		self.addCleanup(lambda: [setattr(c, "is_reserved", m) for c, m in saved])
+		for name in ("NUL", "con.txt", "Com1 .log", "lpt9", "AUX:stream", "conin$", "COM\u00b9"):
+			with self.subTest(name=name):
+				self.assertTrue(PC.windows_reserved(name))
+		for name in ("NULL", "console.txt", "COM0", "LPT10", "photos", "", ".."):
+			with self.subTest(name=name):
+				self.assertFalse(PC.windows_reserved(name))
+		with self.assertRaisesRegex(OSError, "component"):
+			with PC.picture_path(r"C:\photos\NUL.png"):
+				self.fail("device name opened")
+		with self.assertRaisesRegex(OSError, "invalid local write path"):
+			PC.checked_write_path(r"C:\photos\aux")
+		self.assertEqual(PC.checked_write_path(r"C:\photos\preview.png"), r"C:\photos\preview.png")
+		with self.assertRaisesRegex(ValueError, "invalid Windows path"):
+			PC.local_desktop_path(r"C:\Work\NUL.txt")
+		calls = [str(p.relative_to(ROOT)) for p in (ROOT / "session-master-kit").rglob("*.py")
+		         if ".is_reserved(" in p.read_text(encoding="utf-8")]
+		self.assertEqual(calls, [], "pathlib's is_reserved is gone in Python 3.15; use platform_compat.windows_reserved")
+
 
 class Branches(unittest.TestCase):
 	"""PLATFORM decides every branch."""
@@ -360,6 +385,7 @@ class Branches(unittest.TestCase):
 		     mock.patch.object(PC, "kill_tree") as group, \
 		     mock.patch.object(PC, "_agent_run_pids", return_value=[4245]) as orphans, \
 		     mock.patch.object(PC, "process_environment", return_value="SMK_AGENT_RUN_TOKEN=unique"), \
+		     mock.patch.object(signal, "SIGKILL", 9, create=True), \
 		     mock.patch.object(PC.os, "kill") as kill:
 			PC.kill_agent_tree(proc, "unique")
 			group.assert_called_once_with(proc)
@@ -634,6 +660,26 @@ class OsHelpers(unittest.TestCase):
 			with self.assertRaises(PermissionError):
 				PC.replace_atomic("a", "b")
 			self.assertEqual(rep.call_count, 1)
+
+	def test_flush_to_disk(self):
+		"""macOS asks for F_FULLFSYNC and falls back to fsync when the file system refuses it; Linux and Windows use fsync."""
+		fake = types.SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock())
+		for platform, module, refuse, full, sync in (("darwin", fake, None, 1, 0), ("darwin", fake, OSError(45, "refused"), 1, 1),
+		                                             ("darwin", None, None, 0, 1), ("linux", fake, None, 0, 1), ("win32", None, None, 0, 1)):
+			fake.fcntl.reset_mock(side_effect=True)
+			fake.fcntl.side_effect = refuse
+			with mock.patch.object(PC, "PLATFORM", platform), mock.patch.dict(sys.modules, fcntl=module), \
+			     mock.patch.object(PC.os, "fsync") as fsync:
+				PC.flush_to_disk(7)
+			self.assertEqual((fake.fcntl.call_count, fsync.call_count), (full, sync), (platform, module, refuse))
+			if full:
+				fake.fcntl.assert_called_with(7, 51)
+			if sync:
+				fsync.assert_called_once_with(7)
+		with tempfile.TemporaryFile() as f:
+			f.write(b"x")
+			f.flush()
+			PC.flush_to_disk(f.fileno())
 
 	def test_load_average(self):
 		"""The 1-minute load, or None when the OS has no getloadavg."""

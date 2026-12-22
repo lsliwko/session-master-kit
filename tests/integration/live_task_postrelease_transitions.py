@@ -126,6 +126,7 @@ run("t-add", "--title", "Rebuild trigger", "Do it", project="Alpha")  # a ledger
 ok("- Status: PAUSED (POST-RELEASE): rebuild (" in view().partition("## Done")[0], "the view rebuilt from the ledger keeps the PAUSED (POST-RELEASE) state")
 # a ledger without the event loads as before
 Path(LEDGER).write_bytes(before_postrelease)
+tkit.drop_ledger_database(state=os.path.join(T, "p", "state"))	# the older file lacks saved events: accept it as it is
 open(TASKS, "w", encoding="utf-8").write(EMPTY_T)
 rc, out, _ = run("t-list")
 ok(rc == 0 and "Alpha post" in out and "PAUSED (POST-RELEASE)" not in out, "a ledger without postrelease events replays and lists normally")

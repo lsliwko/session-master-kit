@@ -402,7 +402,7 @@ def _panel_processes(snap, _args):
 		for device in row.get("devices", []):
 			busy.setdefault(device, []).append(row["name"])
 	return {"rows": rows, "busy_devices": [{"device": d, "agents": sorted(names)} for d, names in sorted(busy.items())],
-	        "verification": snap.get("verification"), "worker_capacity": snap.get("worker_capacity", [])}
+	        "verification": snap.get("verification")}
 
 
 def _panel_locks(snap, _args):
@@ -443,13 +443,6 @@ def _panel_sqlite(snap, _args):
 	rebuilding = sq["embedding_rebuild"]["running"]
 	sq["question_scan"] = embedding_queue.question_progress() if rebuilding else None
 	sq["docs_scan"] = embedding_queue.docs_progress() if not sq["question_scan"] and (sq["semantic_docs"] or rebuilding) else None
-	sq["docs_benchmark"] = embedding_queue.docs_benchmark() if snap.get("_project_id") in (None, "home", "all") else None
-	bench = sq["docs_benchmark"]
-	if bench and bench.get("model") and (not sq["semantic_docs"] or
-	                                   ("enabled_providers" in settings and "ollama" not in (settings["enabled_providers"] or [])) or
-	                                   (settings and bench["model"] != sq["question_search"]["model"])):
-		sq["docs_benchmark"] = dict(bench, model=None, semantic=None, hybrid=None, vs_bm25=None,
-		                            note="Waiting for local embeddings." if sq["semantic_docs"] else "Docs use keywords only.")
 	sq["dbs"] = [{k: v for k, v in db.items() if k not in ("tables", "indexes", "recent_queries")} for db in sq.get("dbs") or []]
 	for db in sq["dbs"]:
 		db["in_memory"] = _sqlite_in_memory(db)

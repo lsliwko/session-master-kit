@@ -1,8 +1,7 @@
 # Architecture
 
-Session Master Kit runs on Python 3.8+ with the standard library on macOS, Linux and Windows.
-Commands and hooks share files and can run without a server. The [dashboard](DASHBOARD-API.md) and
-[search server](INSTRUCTIONS.md#mcp-server) are optional.
+Session Master Kit runs on Python 3.12+ with the standard library on macOS, Linux and Windows.
+Commands and hooks share files and can run without a server. The [dashboard](DASHBOARD-API.md) is optional.
 
 This page describes the code layout for contributors. To install and use the kit, start with [INSTRUCTIONS.md](INSTRUCTIONS.md).
 To extend a project without changing kit code, see [PLUGINS.md](PLUGINS.md).
@@ -11,7 +10,7 @@ To extend a project without changing kit code, see [PLUGINS.md](PLUGINS.md).
 
 Install [session-master-kit/](session-master-kit/) into a project with [`master.py install PROJECT`](INSTRUCTIONS.md#install-into-a-project).
 The checkout also contains [examples](examples/), [benchmarks](benchmark/), the [smoke](tests/smoke/),
-[default](tests/default/) and [integration](tests/integration/) test packs, and [command shortcuts](INSTRUCTIONS.md#root-folder-scripts).
+[default](tests/default/) and [integration](tests/integration/) test packs, and [kit checkout commands](INSTRUCTIONS.md#kit-checkout-commands).
 
 ## The kit folder
 
@@ -23,7 +22,7 @@ Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-mas
 | `master.py` | Master commands and hooks |
 | `kit_cli.py` | Helper for the task, dashboard and update scripts in the checkout |
 | `dashboard.py`, `assets/v2/` | HTTP server entry point and browser assets |
-| `code-search.py`, `doc-search.py`, `index-watch.py`, `search-mcp.py` | Index queries, background indexing and MCP |
+| `code-search.py`, `doc-search.py`, `index-watch.py` | Index queries and background indexing |
 | `providers/`, `templates/` | Provider implementations and templates for hooks, rules, briefs and handover |
 | `plugins/`, `briefs/`, `session-master-config.json` | Upgrades preserve project files except the enabled `plugins/task_progress.py` at its standard path. The installer replaces differing copies, including local edits, and keeps no backup after success |
 
@@ -35,7 +34,7 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 |---|---|---|
 | 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and recovery |
 | 6 | `upkeep`, `pluginhost` | Maintenance, archiving, recurring tasks, plugin loading and compatibility |
-| 5 | `agents`, `copies`, `usage`, `search`, `workers` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model, test worker supervision |
+| 5 | `agents`, `copies`, `usage`, `search` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model |
 | 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
 | 3 | `ledger` | Task and question events, replay, views, history and token totals |
 | 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
@@ -65,19 +64,18 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
-| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `doc_benchmark`, `embedding_queue`, `embedding_sources`, `forward`, `index`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
-| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `session_start`, `statusline`, `stop`, `write_gate` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `embedding_queue`, `embedding_sources`, `forward`, `hook_api`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `server_v3`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
+| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `write_gate` |
 | `install` | `favicon`, `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
-| `ledger` | `api`, `append`, `archive`, `chat`, `entries`, `fact_cache`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `progress`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `ledger` | `api`, `append`, `archive`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `progress`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
 | `pluginhost` | `drift`, `facade`, `loader`, `names` |
 | `project` | `config`, `folders`, `record`, `registry` |
 | `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
-| `search` | `catalog`, `code_search`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `search_mcp` |
-| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `services`, `tier_notice` |
+| `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
+| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `server_client`, `services`, `shared_queue`, `tier_notice` |
 | `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `work_sweep` |
-| `usage` | `command_audit`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_stats` |
-| `workers` | `cli`, `controller`, `records`, `runner` |
+| `usage` | `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_roles`, `session_stats` |
 
 </details>
 
@@ -131,19 +129,27 @@ In `smk/dashboard/`, `server.py` serves HTTP and [`api_routes.py`](session-maste
 routes v2 requests to handlers in `api_reads.py`, `api_actions.py` and related modules. Snapshots combine cached data with live updates.
 Actions can run master commands such as `t-pause` or call [`smk.ledger.api`](session-master-kit/smk/ledger/api.py)
 in a child process. `names.py` and `forward.py` map names from `dashboard.py`, `dashboard_metrics.py`,
-`dashboard_render.py`, `dashboard_api_v2.py` and `dashboard_index.py` to their implementations.
+`dashboard_render.py` and `dashboard_api_v2.py` to their implementations.
 
 `smk/agents/native.py` matches native children for the dashboard and periodic task verification using the provider method `native_agent_jobs(project_dir, now=None)`.
 The Codex, Claude Code and Antigravity adapters read recent transcripts and logs to report each child's identity and state.
 Other providers return `None`. Discovery leaves the registry, scheduling and worker capacity unchanged. The
 [REST API](DASHBOARD-API.md) describes the matching rules and read limits.
 
-Question details and answer submissions share a temporary SQLite cache of facts derived from the ledger.
-Each dashboard server creates its own private directory on demand, preferring a RAM-backed `/dev/shm`
-and falling back to the system temporary directory. It keeps SQLite's default page cache and removes the
-directory at shutdown. The answer writer receives read-only access through stdin. Reuse requires matching
-ledger path, active bytes, verified history and latest snapshot. A miss or unavailable cache falls back to
-the ledger. Writers still check the current revision under lock before publishing.
+The dashboard process is also the SMK server: [`server_v3.py`](session-master-kit/smk/dashboard/server_v3.py) serves `/api/v3`
+(key in `<state>/server.key`) and runs forwarded `master.py` write commands one at a time as children (`SMK_SERVER_CHILD=1`,
+request id in `SMK_REQUEST_ID`, stamped into every event). [`smk.session.server_client`](session-master-kit/smk/session/server_client.py)
+is the client side: `enabled()` picks the write commands, `forward()` sends them, and an unreachable server queues the request in
+`<state>/server-waiting/`, which the server takes in at its next start. Readers use the ledger database read-only.
+
+Hooks are clients of the same server. The host settings call `hook.sh NAME` (or `hook.cmd NAME`); the launcher posts the
+input and environment to `/api/v3/hook` with curl, using `<state>/server.curl` (first line `# pid N`, then the URL and key header).
+[`smk/dashboard/hook_api.py`](session-master-kit/smk/dashboard/hook_api.py) keeps one hook process
+(`master.py hook-server FD`, [`smk/hooks/served.py`](session-master-kit/smk/hooks/served.py)) that has the hook modules loaded and
+forks one child per call over a Unix socket pair (Windows: one child process per call). Results are kept 300 s per request id and
+input hash, so a retried call runs once. [`hook_client.py`](session-master-kit/hook_client.py) is the fallback when curl or the
+server is missing: it starts the server, retries, then runs guards here, queues record-keeping hooks in the waiting folder and
+answers nothing for the rest. `HOOKS`, `GUARDS` and `QUEUED` in [`smk/session/hook_calls.py`](session-master-kit/smk/session/hook_calls.py) are the one table of hook names.
 
 ## State
 
@@ -153,13 +159,23 @@ The [ledger](INSTRUCTIONS.md#ledger) defaults to `docs/ledger.jsonl` in the proj
 `put` contains the complete replacement values of the records that changed. For example, an answer updates the question summary
 and adds a turn. A handling receipt names that turn. Task dependencies, progress and run measurements have independent keys.
 
-Writers validate permissions and current revisions under the project lock before replacing the active file. At 4 MiB the next
+Writers validate permissions and current revisions under the project lock before appending to the active file. At 4 MiB the next
 writer seals the segment in `ledger.jsonl.history/` and verifies a snapshot before starting the next segment. Keep this folder
 with the ledger. The reader loads the latest verified snapshot, then replays the remaining lines. Missing or invalid snapshots
 can be rebuilt from the ordered JSONL segments. Older question turns stay out of the snapshot; a `.past` file beside it holds them,
 bound to the snapshot by checksum, and otherwise they are read from the sealed segments when first needed. Readers in one process
 share one restore while the ledger files are unchanged; a writer restores afresh under the lock and publishes from that restore.
 Archiving a closed item changes its visibility without removing its history.
+
+`smk/ledger/database.py` keeps a SQLite index of the project ledger in the state folder (`ledger-store/<hash>.sqlite`). The text
+ledger is the truth and the index can be rebuilt from it at any time. Only the table `claims` (file claims, `session/file_locks.py`)
+exists nowhere else: a rebuild carries it over, deleting the file by hand drops the claims. A writer appends the line to the active file and flushes it to
+disk, then commits the event and its state to the database, then returns. Readers leave out a last line without a line end that is
+no whole revision (an append in progress); after a crash the next writer moves such a line to `<database>.cut-TIME`. Events the
+database lacks are imported by the next writer and replayed in memory by readers. A missing, unreadable, older or other-schema
+database is rebuilt from the file by the next writer. When the file lacks or changed an event the database holds, commands stop and
+name the event; a last saved event cut short on disk is completed from the database. The database uses the rollback journal, so
+read commands and dry runs create, rebuild or change nothing.
 
 ## Where to add things
 

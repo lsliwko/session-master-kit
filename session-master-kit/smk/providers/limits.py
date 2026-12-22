@@ -1,4 +1,4 @@
-"""Context limits, tuning of the limits and guard events per provider and model."""
+"""One hard context limit per provider and role, pricing and guard events."""
 import hashlib
 import json
 import os
@@ -30,50 +30,203 @@ def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
 	return out
 
 
-AGENT_CAP = 200000	# context limit of a sub-agent without a configured one
-AGENT_CAP_ROOM = 50000	# room a general limit leaves below a known model window, else the host compacts before the limit is reached
+ROLES = ("master", "agent", "research")	# the master session, a sub-agent, a sub-agent on deep research
+ROLE_DEFAULT = 150000	# hard limit of every role where nothing is set; the same for every provider and model, old and future
+HOST_MARGIN = 34000	# host compaction window = hard limit + HOST_MARGIN, so the kit's one reminder comes before the host compacts
+MIN_CONTEXT_LIMIT = 20000	# smallest per-task limit a provider without its own minimum accepts
+AGENT_CAP = ROLE_DEFAULT	# older name of the sub-agent default
+AGENT_CAP_ROOM = HOST_MARGIN	# older name of the room a limit keeps below a known model window
 BRIEF_CONTEXT_LINE = re.compile(r"(?m)^[ \t]*CONTEXT: ([\d,]+) tokens \(([^\r\n]*)\)\.[ \t]*\r?$")
+_ROLE_KEYS = {"master": "master_context", "agent": "agent_context", "research": "research_context"}
+_ROLE_ENV = {"master": "MAIN_CONTEXT_HARD", "agent": "CONTEXT_CAP_TOKENS", "research": "CONTEXT_CAP_TOKENS"}
+_LEFTOVER = (	# (where, key, why it is gone): read nowhere any more; named once by leftover_limit_keys()
+	("main_context", "soft", "soft limits were removed: one reminder at the hard limit"),
+	("main_context", "by_model", "per-model limits were removed: one limit per provider and role"),
+	("context_cap", "by_model", "per-model limits were removed: one limit per provider and role"),
+	("context_cap", "max_agent_tokens", "the model window caps every limit"),
+	("precompact_guard", "soft", "soft limits were removed: the guard uses the hard limit"),
+	("context_tuning", "soft_ratio", "soft limits were removed"),
+	("context_tuning", "min_hard_limit", "the tuning takes its bounds from the measured start context and the model window"),
+	("context_tuning", "max_hard_limit", "the tuning takes its bounds from the measured start context and the model window"),
+	("context_tuning", "compact_buffer", "the host compacts at the limit + %d" % HOST_MARGIN),
+)
 
 
-def _provider_default(provider, key, model=None, tiers=None):
-	"""Return context_tuning.provider_default(PROVIDER, KEY, MODEL, TIERS), or None without the module."""
-	tuning = _context_tuning_module()
+def _model_window(model, config=None):
+	"""Return the context window of MODEL (config context_tuning.model_windows, then the provider tables), or None when unknown."""
+	tuning = _context_tuning_module() if model else None
+	if tuning is None:
+		return None
 	try:
-		return tuning.provider_default(provider, key, model, tiers) if tuning is not None else None
+		return tuning.model_window(model, tuning.tune_config(config or {})["model_windows"])
 	except Exception:
 		return None
 
 
-def main_defaults(main_cfg, provider, model=None, tiers=None):
-	"""Return the default {"soft", "hard"} master limits of PROVIDER for MODEL under the config section `main_context` MAIN_CFG.
+def _rule(settings, provider):
+	"""Return the dashboard's provider_rules.<PROVIDER> mapping of SETTINGS, else {}."""
+	rules = (settings or {}).get("provider_rules")
+	rule = rules.get(provider) if isinstance(rules, dict) else None
+	return rule if isinstance(rule, dict) else {}
 
-	The provider's own defaults (Provider.CONTEXT_DEFAULTS for its tiers) apply only when the project sets neither a soft nor a hard
-	limit for it (main_context or main_context.by_provider); otherwise, and for other providers, 200000 / 300000.
+
+def _config_value(config, provider, role):
+	"""Return the provider-wide limit of ROLE in the config file (main_context.hard / context_cap.tokens, by_provider first), or 0."""
+	section, key = ("main_context", "hard") if role == "master" else ("context_cap", "tokens")
+	cfg = config.get(section) if isinstance(config, dict) else None
+	if not isinstance(cfg, dict):
+		return 0
+	own = resolve_provider_limits(cfg, provider=provider)
+	return safe_int(own.get(key), 0)
+
+
+def _cap(tokens, window):
+	"""TOKENS, at most WINDOW - HOST_MARGIN when the window is known and larger than twice the margin."""
+	return min(tokens, window - HOST_MARGIN) if window and window > 2 * HOST_MARGIN else tokens
+
+
+def _capped(value, source, window):
+	"""Return the role_limit() result of the wanted VALUE; `wanted` is in it only when the model window lowered the value."""
+	tokens = _cap(value, window)
+	return dict({"tokens": tokens, "source": source, "window": window}, **({"wanted": value} if tokens < value else {}))
+
+
+def role_limit(provider, role, config, settings, model=None, override=None):
+	"""Return {"tokens", "source", "window"}: the one hard context limit of ROLE (master | agent | research) of PROVIDER for MODEL.
+
+	Highest priority first: the environment (MAIN_CONTEXT_HARD for the master, CONTEXT_CAP_TOKENS for sub-agents), the per-task
+	OVERRIDE (a token count, or "research" = the research limit; sub-agent roles only), provider_rules.<provider>.research_context
+	(research; unset or "max" = the model window - HOST_MARGIN), provider_rules.<provider>.master_context / agent_context, the config
+	file (main_context.hard / context_cap.tokens), ROLE_DEFAULT. Every value is valid for all models of the provider; the model's
+	window (when known) caps it at window - HOST_MARGIN; a lowered value is returned as `wanted`. SOURCE: env, override,
+	override (research), set, config, max, default.
 	"""
-	own = resolve_provider_limits(main_cfg, provider=provider)
-	soft, hard = _provider_default(provider, "soft", model, tiers), _provider_default(provider, "hard", model, tiers)
-	if "soft" in own or "hard" in own or not soft or not hard:
-		return {"soft": 200000, "hard": 300000}
-	return {"soft": min(soft, hard), "hard": hard}
+	role = role if role in ROLES else "agent"
+	window = _model_window(model, config)
+	env = safe_int(os.environ.get(_ROLE_ENV[role]), 0)
+	if env > 0:
+		return {"tokens": env, "source": "env", "window": window}
+	if role != "master" and override == "research":
+		got = role_limit(provider, "research", config, settings, model)
+		return dict(got, source="override (research)")
+	if role != "master" and type(override) is int and override > 0:
+		return _capped(override, "override", window)
+	rule = _rule(settings, provider)
+	if role == "research":
+		value = rule.get("research_context", "max")
+		if type(value) is int and value > 0:
+			return _capped(value, "set", window)
+		if window and window > 2 * HOST_MARGIN:
+			return {"tokens": window - HOST_MARGIN, "source": "max", "window": window}
+		got = role_limit(provider, "agent", config, settings, model)
+		return dict(got, source="max (window unknown: sub-agent limit)")
+	value = rule.get(_ROLE_KEYS[role])
+	if type(value) is int and value > 0:
+		return _capped(value, "set", window)
+	value = _config_value(config, provider, role)
+	if value > 0:
+		return _capped(value, "config", window)
+	return _capped(ROLE_DEFAULT, "default", window)
+
+
+def host_window(provider, limit, model=None, config=None):
+	"""Return the host compaction window for the hard LIMIT (LIMIT + HOST_MARGIN, at most the model window), or None when the
+	provider has no compaction setting the kit knows."""
+	owner = _owner(provider)
+	if owner is None or not getattr(owner, "COMPACT_SETTING", ""):
+		return None
+	window = _model_window(model, config)
+	value = int(limit) + HOST_MARGIN
+	return min(value, window) if window else value
+
+
+def agent_host_args(provider, limit, model=None):
+	"""Return the start arguments that make a PROVIDER sub-agent compact after its hard LIMIT ([] without a per-run setting)."""
+	owner = _owner(provider)
+	return owner.agent_compact_args(limit, model) if owner is not None else []
+
+
+def min_context_limit(provider):
+	"""Return the smallest per-task limit PROVIDER accepts (Provider.MIN_CONTEXT_LIMIT, else MIN_CONTEXT_LIMIT)."""
+	owner = _owner(provider)
+	return safe_int(getattr(owner, "MIN_CONTEXT_LIMIT", 0), 0) or MIN_CONTEXT_LIMIT
+
+
+def parse_context_limit(value, provider, model=None, config=None, settings=None):
+	"""Return (tokens, reason) for a per-task --context-limit VALUE: a token count, `research` or `max`.
+
+	Raises ValueError with the allowed range when VALUE is no positive count, is below the provider minimum or above the model window.
+	"""
+	text = str(value or "").strip().lower().replace(",", "").replace("_", "")
+	window = _model_window(model, config)
+	low = min_context_limit(provider)
+	allowed = "allowed: %s to %s tokens, `research` or `max`" % (format(low, ","), format(window, ",") if window else "the model window")
+	if text in ("research", "max"):
+		got = role_limit(provider, "research", config or {}, settings or {}, model) if text == "research" else None
+		if got is None:
+			tokens = _cap(window, window) if window else role_limit(provider, "agent", config or {}, settings or {}, model)["tokens"]
+			return tokens, "model maximum"
+		return got["tokens"], "research limit"
+	tokens = safe_int(text, 0) if re.fullmatch(r"[0-9]+", text) else 0
+	if tokens <= 0 or tokens < low or (window and tokens > window):
+		raise ValueError("--context-limit %s: %s" % (value, allowed))
+	return tokens, "manual override"
+
+
+def requires_context_limit(provider, model, settings=None, config=None):
+	"""Return (required, tier, hint): jobs on a top or deep model must name their context limit; an unknown model counts as mid."""
+	tuning = _context_tuning_module()
+	from smk.providers.models import model_tiers
+	try:
+		tier = tuning.model_tier(model, provider, model_tiers(config or {}, settings or {})) if tuning is not None and model else "default"
+	except Exception:
+		tier = "default"
+	if tier in ("top", "deep"):
+		return True, tier, ""
+	if tier in ("mid", "light"):
+		return False, tier, ""
+	return False, "mid", "model %s has no known tier: treated as mid (no --context-limit needed)" % (model or "?")
+
+
+def context_limit_missing(provider, model, tier):
+	"""The one refusal line when a top/deep job names no context limit."""
+	return ("--context-limit is required for %s models (%s %s): add e.g. --context-limit 150000, or --context-limit research for "
+	        "the deep-research limit" % (tier, provider, model))
+
+
+def leftover_limit_keys(config, settings):
+	"""Return one line per limit key that is set but read nowhere any more (soft and per-model limits), else []."""
+	out = []
+	for section, key, why in _LEFTOVER:
+		cfg = config.get(section) if isinstance(config, dict) else None
+		subs = [cfg] + list((cfg.get("by_provider") or {}).values()) if isinstance(cfg, dict) and isinstance(cfg.get("by_provider"), dict) else [cfg]
+		if any(isinstance(c, dict) and key in c for c in subs):
+			out.append("%s.%s is ignored: %s" % (section, key, why))
+	rules = (settings or {}).get("provider_rules")
+	for pid, rule in sorted(rules.items()) if isinstance(rules, dict) else ():
+		if isinstance(rule, dict) and "master_soft" in rule:
+			out.append("provider_rules.%s.master_soft is ignored: soft limits were removed" % pid)
+	return out
+
+
+def _owner(provider):
+	"""Return the Provider object of PROVIDER, or None."""
+	try:
+		return View().get_provider(provider) if provider else None
+	except Exception:
+		return None
 
 
 def agent_context_ceiling(config, model=None):
-	"""Upper bound for estimated and manual per-agent caps, including the model's context window."""
-	cfg = config.get("context_cap")
-	maximum = safe_int(cfg.get("max_agent_tokens"), 400000) if isinstance(cfg, dict) else 400000
-	ceiling = maximum if maximum > 0 else 400000
-	if model:
-		tuning = _context_tuning_module()
-		window = tuning.model_window(model, tuning.tune_config(config)["model_windows"])
-		if window:
-			ceiling = min(ceiling, window - AGENT_CAP_ROOM if window > 2 * AGENT_CAP_ROOM else window)
-	return ceiling
+	"""Upper bound for estimated and manual per-agent caps: the model window - HOST_MARGIN, else no bound (a large number)."""
+	window = _model_window(model, config)
+	return _cap(window, window) if window else 10 ** 9
 
 
 def brief_context_limit(text):
 	"""Recover an assigned limit from the generated CONTEXT line, leaving default limits unset."""
 	match = BRIEF_CONTEXT_LINE.search(text)
-	if match and match[2].startswith(("manual override", "estimate: ")):
+	if match and match[2].startswith(("manual override", "estimate: ", "research limit", "model maximum")):
 		tokens = safe_int(match[1].replace(",", ""), 0)
 		if tokens > 0:
 			return {"tokens": tokens, "reason": match[2]}
@@ -88,79 +241,23 @@ def agent_context_rows(state):
 
 
 def agent_limits(config, provider, model=None, settings=None, agent_cap=None):
-	"""Return (context limit in tokens, strong factor) of a sub-agent of PROVIDER that runs MODEL.
-
-	Limit, highest priority first: CONTEXT_CAP_TOKENS, the assigned AGENT_CAP, `context_cap.by_model` (longest matching model key), the
-	dashboard's provider_rules.<provider>.agent_context, context_cap.by_provider, context_cap.tokens, the provider default
-	(Provider.CONTEXT_DEFAULTS "agent" for the model's tier), AGENT_CAP. A limit that is not
-	set for the model stays AGENT_CAP_ROOM below the model's context window when that window is known. Bad values are skipped.
-	"""
-	cap = config.get("context_cap")
+	"""Return (context limit in tokens, strong factor) of a sub-agent of PROVIDER that runs MODEL: role_limit() of the sub-agent role,
+	the assigned AGENT_CAP as the per-task override."""
+	cap = config.get("context_cap") if isinstance(config, dict) else None
 	lim = resolve_provider_limits(cap, provider=provider)
-	tuning = _context_tuning_module() if model else None
-	by_model = lim.get("by_model") if isinstance(lim.get("by_model"), dict) else {}
-	own = {}
-	for key in sorted(by_model, key=len, reverse=True) if tuning else ():
-		if key and isinstance(by_model[key], dict) and tuning._key_in_name(key.lower(), str(model).lower()):
-			own = by_model[key]
-			break
-	factor = safe_float(own.get("strong_factor"), safe_float(lim.get("strong_factor"), 1.5))
-	env = safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0)
-	if env > 0:
-		return env, factor
-	if type(agent_cap) is int and agent_cap > 0:
-		return min(agent_cap, agent_context_ceiling(config, model)), factor
-	tokens = safe_int(own.get("tokens"), 0)
-	if tokens > 0:
-		return tokens, factor
-	rules = (settings or {}).get("provider_rules")
-	rule = rules.get(provider) if isinstance(rules, dict) else None
-	base = cap if isinstance(cap, dict) else {}
-	for value in (rule.get("agent_context") if isinstance(rule, dict) else None, lim.get("tokens"), base.get("tokens"),
-	              _provider_default(provider, "agent", model), AGENT_CAP):
-		tokens = safe_int(value, 0)
-		if tokens > 0:
-			break
-	window = tuning.model_window(model) if tuning else None
-	if window and window > 2 * AGENT_CAP_ROOM:
-		tokens = min(tokens, window - AGENT_CAP_ROOM)
-	return tokens, factor
+	factor = safe_float(lim.get("strong_factor"), 1.5)
+	return role_limit(provider, "agent", config, settings, model, override=agent_cap)["tokens"], factor
 
 
 def context_limits(provider, config, settings, model=None, state=None):
-	"""Return the role-specific token limits shared by the dashboard and the hooks (`agent_context`: the provider's, see agent_limits()).
-
-	Master limits, highest priority first: the limit applied to MODEL (dashboard button or `master.py context-tune --apply`, stored in
-	<STATE>/context-limits.json with its soft limit; only when MODEL and STATE are given; works with the tuning off), the dashboard's
-	provider_rules.<provider>.master_context / master_soft (provider-wide), the active limit of an older tuning run for MODEL (not
-	applied; only with `context_tuning.enabled`), then main_context(.by_provider) of the config, then main_defaults() (the provider's
-	defaults for the model's tier, else 200000 / 300000). The tuning
-	itself only recommends. A soft limit is never above its hard limit.
-	"""
-	main = resolve_provider_limits(config.get("main_context"), provider=provider, defaults=main_defaults(config.get("main_context"), provider, model))
-	rules = settings.get("provider_rules")
-	rule = rules.get(provider) if isinstance(rules, dict) else None
-	rule = rule if isinstance(rule, dict) else {}
-	def limit(key, default):
-		"""Return the positive integer the provider rule sets for KEY, else DEFAULT."""
-		value = rule.get(key)
-		return value if type(value) is int and value > 0 else int(default)
-	soft_base, hard_base, tuned, applied = int(main["soft"]), int(main["hard"]), None, None
-	if model and state:
-		applied = _applied_limits(state, model)
-		tuned = None if applied else _tuned_limits(state, model, config)
-		if tuned:
-			soft_base, hard_base = tuned
-	if applied:
-		hard, soft = applied[1], applied[0]
-	else:
-		hard, soft = limit("master_context", hard_base), limit("master_soft", soft_base)
-	out = {"master_context": hard, "master_soft": min(soft, hard),
-	       "agent_context": agent_limits(config, provider, settings=settings)[0], "task_loop_enabled": rule.get("task_loop_enabled") is not False}
-	if applied:
-		out["applied"] = True
-	elif tuned and type(rule.get("master_context")) is not int:
-		out["tuned"] = True
+	"""Return the limits of PROVIDER shared by the dashboard, the CLI and the hooks: master_context, agent_context, research_context
+	(tokens for MODEL, see role_limit()), their sources and task_loop_enabled. STATE is accepted for older callers and not read."""
+	out = {"sources": {}}
+	for role in ROLES:
+		got = role_limit(provider, role, config, settings, model)
+		out[_ROLE_KEYS[role]] = got["tokens"]
+		out["sources"][role] = got["source"]
+	out["task_loop_enabled"] = _rule(settings, provider).get("task_loop_enabled") is not False
 	return out
 
 
@@ -188,28 +285,6 @@ def _context_tuning_module():
 		mod = None
 	_CONTEXT_TUNING_MODULE.append(mod)
 	return mod
-
-
-def _applied_limits(state, model):
-	"""Return (soft, hard) applied for MODEL from context_tuning.py, or None (module missing, nothing applied)."""
-	mod = _context_tuning_module()
-	if mod is None:
-		return None
-	try:
-		return mod.applied_limits(state, model)
-	except Exception:
-		return None
-
-
-def _tuned_limits(state, model, config):
-	"""Return (soft, hard) of the active limit of MODEL from context_tuning.py, or None (module missing, no limit, unapplied and tuning off)."""
-	mod = _context_tuning_module()
-	if mod is None:
-		return None
-	try:
-		return mod.tuned_limits(state, model, config)
-	except Exception:
-		return None
 
 
 def model_rates(model, pricing_cfg=None):

@@ -27,6 +27,7 @@ def _kit_loader():
 	return mod
 
 
+_kit_loader()	# Python 3.12+ gate
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(KIT_DIR) if os.path.basename(KIT_DIR) == "session-master-kit" else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 def _load_kit_config(project, kit_dir):

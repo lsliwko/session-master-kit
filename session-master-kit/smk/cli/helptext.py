@@ -24,18 +24,14 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
                                                # claimed master only, one home Git command (default commit, 5 minutes). Both permits either once.""",
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
 	"inbox": """  python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes""",
+	"inbox-wait": """  python3 -I session-master-kit/master.py inbox-wait [--pid N] [--hours 2] [--other-after 600] [--every 5]   # run as a background call of the master: ends (and prints the posts) when posts wait while the session is idle; dashboard posts at once, others after --other-after s; exit 0 posts, 3 nothing within --hours, 4 session ended; start it again after each wake""",
 	"ack": """  python3 -I session-master-kit/master.py ack N        # master: mark inbox posts up to N as read""",
 	"doc-exclude": """  python3 -I session-master-kit/master.py doc-exclude [--undo] docs/a.md docs/b.md
                                                  # Master only. Skip this pair in future consolidation suggestions. Use --undo to restore it.""",
 	"proc-add": """  python3 -I session-master-kit/master.py proc-add --from NAME PID "WHAT IT DOES" [--log FILE] [--status FILE]
                                                  # register a long-running process (registry procs.json in the state dir)""",
-	"agent-add": """  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME]... [--run-id ID [--worker-pid PID --worker-start START] [--provider P] [--model M] [--effort LEVEL]] [--est DURATION] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none)""",
+	"agent-add": """  python3 -I session-master-kit/master.py agent-add --from NAME AGENT "WHAT IT DOES" --status FILE [--task N[,N]] [--device NAME]... [--run-id ID [--worker-pid PID --worker-start START] [--provider P] [--model M] [--effort LEVEL]] [--est DURATION] [--context-limit N|research|max] [--work-dir DIR | --no-work-dir]   # register a sub-agent (--est: estimate for the linked tasks that have none; --context-limit: required with a top or deep --model)""",
 	"agent-device": """  python3 -I session-master-kit/master.py agent-device JOB NAME|--clear   # add a device or clear all manual tags for this run""",
-	"worker": """  python3 -I session-master-kit/master.py worker start --device D [--job JOB] [--task N] [--label L] [--checkpoint-cmd CMD] [--continue-cmd CMD] -- COMMAND ...
-                  python3 -I session-master-kit/master.py worker list|status [ID]
-                  python3 -I session-master-kit/master.py worker pause|continue|freeze|thaw|stop ID
-                  python3 -I session-master-kit/master.py worker pause-device D [--reason R] [--until TIMESTAMP]
-                  python3 -I session-master-kit/master.py worker continue-device D""",
 	"agent-message": """  python3 -I session-master-kit/master.py agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"
                                                  # (10.2.0: --task links it to tasks T<n>; its tokens go to them at agent-done)""",
 	"index-use": """  python3 -I session-master-kit/master.py index-use [JOB] [--json]   # search and whole-file read counts from agent transcripts""",
@@ -61,14 +57,12 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-edit": """python3 -I session-master-kit/master.py q-edit N [--newlines] [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]  # edit supplied fields of an open question; --picture replaces its pictures, --add-picture adds; both count as new in this round""",
 	"q-list": """python3 -I session-master-kit/master.py q-list [--all|--master] [--full] | q-asked N | q-answer N [--newlines] "ANSWER" [--date D] | q-done N [REASON]  # REASON is stored as "Closed by the master: REASON"
                                                # q-list shows unhandled answers; use q-handled after acting on them""",
-	"q-ask": """python3 -I session-master-kit/master.py q-ask [--newlines] [--project NAME] [--topic LABEL] "QUESTION"  # start a question from the author""",
-	"q-review": """python3 -I session-master-kit/master.py q-review N approve [A|B|C] [--note TEXT] | q-review N redo --note TEXT""",
 	"q-handled": """python3 -I session-master-kit/master.py q-handled N[,N] [NOTE]   # acknowledge answers after acting on them""",
-	"q-topic": """python3 -I session-master-kit/master.py q-topic N LABEL | q-export N [--auto on|off]  # set the topic (empty clears it), export once, or turn automatic export on or off""",
 	"q-reply": """python3 -I session-master-kit/master.py q-reply N [--newlines] [--project NAME] [--ask [--default a|TEXT]] [--picture PATH ...] "RESPONSE"  # --ask waits for the author's answer; --picture names pictures new in this round""",
 	"q-reopen": """python3 -I session-master-kit/master.py q-reopen N [--newlines] [--default a|TEXT] [--picture PATH ...] ["MORE DETAILS?"]  # ask the author again on the same number; --picture names pictures new in this round""",
+	"q-write": """python3 -I session-master-kit/master.py q-write N [--newlines] [--ask] [--default a|TEXT] [--picture PATH ...] [--project NAME] [--] "TEXT"  # one command to write into a question: reply when the author wrote last, reopen when answered or closed, edit while it waits for the author; prints the action it took""",
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
-	"q-show": """python3 -I session-master-kit/master.py q-show N | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
+	"q-show": """python3 -I session-master-kit/master.py q-show N [--full] | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
 	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--on DEPENDENCIES | --after DEPENDENCIES] "TASK\"""",
 	"t-list": """python3 -I session-master-kit/master.py t-list [--all | --state open] [--full | --flat] [--paused | --active] [--no-prerelease] [--only-provider P] | t-status N "doing: ..." | t-done N[,N] "RESULT" [--date D]
                                                # --active skips held tasks; --no-prerelease only skips DONE, PRE-RELEASE tasks. t-done closes selected tasks together.""",
@@ -77,23 +71,23 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"t-dep-done": """python3 -I session-master-kit/master.py t-dep-done N KEY   # close the author action in --on "author KEY TEXT" """,
 	"t-block": """python3 -I session-master-kit/master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]   # also accepts agent JOB, date YYYY-MM-DD, author KEY TEXT. Use t-resume N to clear a wait.""",
 	"t-prerelease": """python3 -I session-master-kit/master.py t-prerelease N [NOTE] | t-postrelease N [NOTE] | t-release [--project NAME | --all-projects] [--dry-run] [N[,N...]] [NOTE]   # Close pre-release tasks and reopen post-release tasks in the current project by default. --dry-run previews both actions.""",
-	"t-list-2": """python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | q-project N[,N] NAME | t-project|q-project --unassigned NAME   # 10.10.0: entries without a project label""",
+	"t-list-2": """python3 -I session-master-kit/master.py t-list|q-list|t-pause|t-resume ... --unassigned | t-project N[,N] NAME | t-project --unassigned NAME   # 10.10.0: entries without a project label""",
 	"t-tokens": """python3 -I session-master-kit/master.py t-tokens N[,N] TOKENS [--seconds S] [--model M] [--agent A] [--kind K] [--note TEXT]   # 10.2.0: tokens + time
                                                # spent on a task (manual entry; split evenly over several tasks); t-list/t-history/ledger-stats/tokens show them""",
-	"t-set": """python3 -I session-master-kit/master.py t-set N --category C | t-set N --only-provider P|none | t-set N --after DEPENDENCIES|none | t-provider-check --provider P N[,N] | t-redo N --reason R [--note T] | t-spend N --usd X [--provider P] [--requests R] [--redos K]""",
-	"t-wait": """python3 -I session-master-kit/master.py t-wait N start|end [--reason question|demo|review|other] | t-link N [--q N[,N]] [--demo ID] [--review PATH]""",
-	"t-size": """python3 -I session-master-kit/master.py t-size N [--files F] [--plus P] [--minus M] [--assets A] | t-check N [--run R] [--passed P] [--failed F] [--recheck yes|no]""",
-	"q-cost": """python3 -I session-master-kit/master.py q-cost N [--tokens T] [--usd X] | q-rule N --doc PATH   # 10.2.0: ledger fields (views: "- Ledger:" line when present)
-                                               # also: t-add --category C --batch ID; t-done --outcome O [--superseded-by N] [--duplicate-of N];
+	"t-set": """python3 -I session-master-kit/master.py t-set N --category C | t-set N --only-provider P|none | t-set N --after DEPENDENCIES|none | t-provider-check --provider P N[,N] | t-spend N --usd X [--provider P] [--requests R] [--redos K]""",
+	"t-link": """python3 -I session-master-kit/master.py t-link N [--q N[,N]] [--demo ID] [--review PATH]""",
+	"fields": """python3 -I session-master-kit/master.py t-add|t-done|t-reopen|q-add|q-asked|q-answer ...   # optional ledger fields (views: "- Ledger:" line when present)
+                                               # t-add --category C --batch ID; t-done --outcome O [--superseded-by N] [--duplicate-of N];
                                                # t-reopen N --reason R; q-add --task N[,N] --agent JOB --session NAME --model ID --source S --category C --blocks N
                                                # --batch ID; q-asked N --reason TEXT; q-answer N TEXT --type default-ok|option|free-text|superseded""",
 	"report": """python3 -I session-master-kit/master.py report [--daily|--weekly|--monthly|--days D] [--by task|category|kind|model|kit|activity|tool|file|questions|estimates] [--metric tokens|time|usd] [--top N] [--md]
                                                # 10.2.0: what consumes tokens / time / spend; trend vs the previous D days; --md writes a file
 python3 -I session-master-kit/master.py report --baseline FROM..TO --current FROM..TO
                                                # Compare usage and context by kind over two UTC date ranges (exclusive ends).""",
-	"brief": """python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE | --out FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE (alias --out FILE) writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
-                                               # --copy: prepare or reuse the job's copy; SOURCE defaults to copies.source or the project. Config brief.auto_copy_kinds enables copies by kind with brief.auto_copy_max_bytes (default 2 GiB). --no-copy skips the automatic copy.""",
-	"brief-2": """python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit TOKENS] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE | --out FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)""",
+	"brief": """python3 -I session-master-kit/master.py brief JOB [--provider P] [--model M] [--effort LEVEL] [--context-limit N|research|max] [--model-reason TEXT] [--fable-reason TEXT] [--board B] [--from OWNER] [--no-register] [--continues JOB2[,JOB3]] [--task N[,N]] [--register-only | --write FILE | --out FILE] [--work-dir DIR | --no-work-dir] [--kind K[,K]] [--copy [SOURCE] | --no-copy]   # Takes an open task number or creates a task for a new job label. Use the resulting tN-prefixed name for agent commands. Without --provider, recommend by kind and cached quota. --write FILE (alias --out FILE) writes the skeleton to FILE (never overwrites). --kind: the agent reads only the hard rules of these kinds
+                                               # --copy: prepare or reuse the job's copy; SOURCE defaults to copies.source or the project. Config brief.auto_copy_kinds enables copies by kind with brief.auto_copy_max_bytes (default 2 GiB). --no-copy skips the automatic copy.
+                                               # --context-limit: the job's hard context limit, required for top and deep models; research = the provider's research limit, max = model window - 34000.""",
+	"brief-2": """python3 -I session-master-kit/master.py brief JOB --continue [--model M] [--effort LEVEL] [--context-limit N|research|max] [--model-reason TEXT] [--provider P] [--kind K[,K]] [--from OWNER] [--task N[,N]] [--write FILE | --out FILE] [--no-register]   # the short brief of the agent that continues JOB after `STATUS: HANDOFF` (same status file, work folder, copy, tasks)""",
 	"rules": """python3 -I session-master-kit/master.py rules [--project KEY] [--kind K[,K]] [--list]   # the hard rules for these kinds of job, word for word (tag `[for: art, board]` on a
                                                # rule or heading; kinds = task_categories); --list: one line per rule with its kinds; --project: that registered project's hard_rules file""",
 	"brief-check": """python3 -I session-master-kit/master.py brief-check JOB [--file FILE]   # exit 1 for <placeholders>; warn about missing copies and Git blocked for agents""",
@@ -110,7 +104,6 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # Archive hides agents but keeps their records visible in procs --all.
                                                # It may delete job work folders unless you use --keep-dir.""",
 	"start-load": """python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total""",
-	"handover-age": """python3 -I session-master-kit/master.py handover-age # minutes since the handover changed + files changed after it (HANDOVER STALE)""",
 	"handover-refresh": """python3 -I session-master-kit/master.py handover-refresh [--preview] # generate Running, Waiting and Next from current project state""",
 	"ci-timings-import": """python3 -I session-master-kit/master.py ci-timings-import JOBS.json [JOBS.json ...] # add exported CI job durations to the dashboard""",
 	"archive-state": """python3 -I session-master-kit/master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]   # master-only: move old closed records into archive/""",
@@ -120,11 +113,9 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
 	"post-hook": """python3 -I session-master-kit/master.py post-hook    # 10.1.0: PostToolUse hook: plugin on_post_tool + large-output nudge + optional auto-reindex (fails open)""",
 	"session-hook": """python3 -I session-master-kit/master.py session-hook | event-hook   # 10.1.0: SessionStart hook / observe-only lifecycle events (PreCompact, PostCompact, SessionEnd ...) for plugins and compaction (fail open)""",
 	"hook-status": """python3 -I session-master-kit/master.py hook-status [--host HOST] [--host-report FILE] [--json]
-                                               # read-only comparison of project hooks, saved host trust and activity in the last 24 hours
+                                               # read-only comparison of project hooks with saved host trust and activity in the last 24 hours
                                                # FILE is JSON with hooks[] or result.data[].hooks[]. Match sourcePath (absolute), eventName, matcher and command.
-                                               # Optional fields are enabled (boolean), trustStatus (trusted/untrusted) and lastObservedAt (UTC ending in Z).
-                                               # Shell guard activity also uses command-audit.jsonl. Local calls can appear there independently of host trust.""",
-	"command-audit": """python3 -I session-master-kit/master.py command-audit [--json]   # paired shell calls and permission causes from local hook events (enable with command_audit: true)""",
+                                               # Optional fields are enabled (boolean), trustStatus (trusted/untrusted) and lastObservedAt (UTC ending in Z).""",
 	"lock-files": """python3 -I session-master-kit/master.py lock-files JOB PATH... [--session ID] | unlock-files JOB [PATH...] | file-locks   # 10.5.0: advisory file claims between agents; agent-done releases them""",
 	"fence": """python3 -I session-master-kit/master.py fence   # 10.5.0: the current fencing token of the master lock""",
 	"caffeine": """python3 -I session-master-kit/master.py caffeine [MINUTES|stop|status]   # keep-awake process of the master (one per project)""",
@@ -133,14 +124,14 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
 	"version": """python3 -I session-master-kit/master.py version     # kit version (VERSION file; 9.3.0)""",
 	"help": """python3 -I session-master-kit/master.py help [CMD]  # focused usage for one subcommand (avoids reading master.py)""",
 	"plugin-api": """python3 -I session-master-kit/master.py plugin-api  # concise Plugin API cheat sheet (events, api.* methods, hooks)""",
-	"stats": """python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically""",
+	"stats": """python3 -I session-master-kit/master.py stats [show|record|backfill|summary [--days N]|daily [--days N] [--peak T]|brief|agent-tokens AGENT]   # 9.1.0: token statistics of sessions + agents (session-stats.py); no args = record + 3-line summary; `claim` and `agent-done` run it automatically""",
 	"push-record": """python3 -I session-master-kit/master.py push-record HASH | push-check [--limit N]   # 10.10.0: daily push counter (ledger events; config push_limit_per_day, default 3, 0 = off); push-check exits 1 when the next push would exceed the limit""",
-	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply MODEL] [--apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]   # 10.9.0: per-model
-                                               # master context limits from the session statistics incl. the restart cost (formula:
-                                               # context_tuning.py; opt-in "context_tuning" for the hooks); --apply-claude writes Claude
-                                               # Code's per-model autoCompactWindow, output style and built-in MCP server switches
-                                               # (--only windows,output-style,builtin-mcp picks items); --apply-gemini writes Gemini CLI's compressionThreshold;
-                                               # --apply MODEL makes the recommendation active; `--history [N] [--model M]` prints the trend""",
+	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply PROVIDER:master|agent] [--apply-host | --apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]   # 10.9.0: recommended
+                                               # context limit of the master and of the sub-agents, per provider, from the session statistics incl. the restart cost
+                                               # (formula: context_tuning.py); nothing is applied on its own: --apply claude:agent makes one recommendation the limit;
+                                               # --apply-host writes Claude Code's autoCompactWindow (master limit + 34000); --apply-claude also the output style and the
+                                               # built-in MCP server switches (--only windows,output-style,builtin-mcp picks items); --apply-gemini writes Gemini CLI's
+                                               # compressionThreshold; `--history [N] [--provider P]` prints the trend""",
 	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction""",
 	"copy": """python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies [--overlap]   # 10.10.0: own local copy per agent (any
@@ -188,7 +179,7 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # config "machine": max_heavy_runs (1), max_agents (0 = off), heavy_commands (regexes for the hook)""",
 	"helper": """python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend auto|B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]
                                                # 10.10.0: optional local helper LLM (Ollama-compatible, "helper_llm", on when a backend is available):
-                                               # status + latencies, one chat answer (auto uses cached quota), embedding cache for search reranking (helper_llm.py)""",
+                                               # status + latencies, one chat answer (auto uses cached quota), embedding cache (helper_llm.py)""",
 	"platform-check": """python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK""",
 	"plugins": """python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem""",
 	"install": """python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
@@ -197,7 +188,7 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # exit 1 = failed, previous version back; 3 = incomplete""",
 	"migrate": """python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths""",
-	"text-4": """Works on macOS, Linux and Windows (Python 3.8+, stdlib only); all OS differences are in platform_compat.py.
+	"text-4": """Works on macOS, Linux and Windows (Python 3.12+, stdlib only; an older python3 starts the command again with a 3.12+ one); all OS differences are in platform_compat.py.
 Agents finish by writing `STATUS: DONE` (or `STATUS: FAILED <why>`) as the LAST line of their status file: procs/proc-wait/status-all
 then mark them done ("DONE (status file)") like agent-done. `STATUS: HANDOFF` = stopped at the context limit: neither done nor
 failed, the job stays open for its successor (brief JOB --continue).

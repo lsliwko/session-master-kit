@@ -6,13 +6,12 @@ Root: --root, else $SESSION_MASTER_PROJECT_DIR or a provider alias, else the nea
 Indexing the home directory or one of its ancestors requires --force-root.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by timestamp, size and content (--default-globs restores the configured globs)
-  doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid|--helper|--no-helper]   top sections (heading path, file:lines, text)
+  doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid]   top sections (heading path, file:lines, text)
   doc-search.py useful TOKEN N                           optionally report one useful result by number (from 1)
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
   doc-search.py toc FILE [-n 100]                         headings with line numbers and sizes
   doc-search.py tool TEXT [-k 8]                          find a tool by purpose
   doc-search.py usage PATH [-n 8]                         tool header and documented examples
-  doc-search.py decision TEXT [--since YYYY-MM-DD] [-k 10]  dated decisions and ledger answers
   doc-search.py local ADAPTER TEXT [-k 10]                project-defined records
   doc-search.py stats                                     db path, size, chunk count
 
@@ -22,9 +21,8 @@ last explicit `index`); `--no-index` skips it. A db that was never built is not 
 Default indexed files: AGENTS.md, CLAUDE.md, README.md, docs/**/*.md except docs/agent-status/ and the questions/tasks files.
 Configure in <project>/session-master-kit/session-master-config.json (or .claude/session-master-config.json): "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
 (--glob on the command line overrides the globs). The root is also searched when `q`/`section` run from a sub folder.
-By default `q` combines BM25 and cached local Ollama matches when available. If unavailable, it keeps keyword results
-and any configured helper reranking. Use --no-hybrid or --no-helper for BM25 alone, --helper for the configured
-reranker or --hybrid to skip helper fallback. Set semantic_docs to false in general_settings for keyword search only.
+By default `q` combines BM25 and cached local Ollama matches when available, else it keeps the keyword order.
+Use --no-hybrid for BM25 alone. Set semantic_docs to false in general_settings for keyword search only.
 To compare the top three hybrid and keyword results, request six with -k 6. If a section helped, you can run the
 printed command once with its result number, e.g. useful TOKEN 5 for the fifth section.
 DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
@@ -36,7 +34,7 @@ import argparse, glob, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
-from smk.search import catalog, paths, queries
+from smk.search import catalog, copy_index, paths, queries
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -60,13 +58,16 @@ def _registry():
 
 
 PROJECTS = _registry().project_registry(KIT_DIR)
-if PROJECTS and __name__ == "__main__":
-    PROJECTS.search_cli(os.path.join(KIT_DIR, "doc-search.py"), sys.argv)
 
 
 def find_project():
     """Return the project root using the shared provider registry."""
     return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
+
+
+COPY = copy_index.target(find_project, KIT_DIR)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
+if PROJECTS and __name__ == "__main__" and not COPY:
+    PROJECTS.search_cli(os.path.join(KIT_DIR, "doc-search.py"), sys.argv)
 
 
 def main_repo(root):
@@ -86,7 +87,7 @@ def main_repo(root):
     return root
 
 
-PROJECT = main_repo(find_project())	# 9.4.0: worktree agents index and search the main checkout's shared index
+PROJECT = COPY.main if COPY else main_repo(find_project())	# 9.4.0: worktree agents index and search the main checkout's shared index
 
 
 def _load_kit_config(project, kit_dir):
@@ -106,8 +107,11 @@ DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + list(DOCUMENT
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise
 
 
-def db_path():
-    """Return the configured documentation index or the shared docs.sqlite and create its parent."""
+def db_path(project=False):
+    """Return the configured documentation index or the shared docs.sqlite and create its parent (in copy mode the copy's own
+    index unless PROJECT is true)."""
+    if COPY and not project:
+        return COPY.db("docs")
     key = PROJECTS.current() if PROJECTS else "home"
     path = paths.indexes(PROJECT, _CONF, RAG_DIR, PROJECTS, key)["doc"]
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -129,18 +133,19 @@ def connect(timeout=30):
 def find_files(root, globs):
     """Relative paths of the files under ROOT matching GLOBS, minus the excluded folders and files, sorted."""
     seen = set()
-    for g in globs:
+    lead = COPY.lead if COPY else ""
+    for g in (COPY.rebase(globs) if COPY else globs):
         for p in glob.glob(os.path.join(root, g), recursive=True):
             rel = os.path.relpath(p, root).replace(os.sep, "/")
-            if os.path.isfile(p) and not rel.startswith(EXCLUDE):
+            if os.path.isfile(p) and not (lead + rel).startswith(EXCLUDE):
                 seen.add(rel)
     return sorted(seen)
 
 
 def cmd_index(a, quiet=False, paths=None, timeout=30):
     """Index changed documents, optionally restricted to PATHS. Only a full scan advances last_index."""
-    root = os.path.abspath(a.root)
-    if PROJECTS and os.path.realpath(root) != find_project():
+    root = COPY.folder if COPY else os.path.abspath(a.root)
+    if PROJECTS and not COPY and os.path.realpath(root) != find_project():
         raise KitError("index root must match the selected project")
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
@@ -154,6 +159,11 @@ def parser_sig():
     """Fingerprint the Markdown reader and the code that stores its chunks."""
     package = os.path.join(KIT_DIR, "smk", "readers")
     return catalog.parser_signature(__file__, os.path.join(package, "base.py"), os.path.join(package, "markdown.py"))
+
+
+def config_sig():
+    """Signature of the settings an index was made with; a change rebuilds it."""
+    return json.dumps([DEFAULT_GLOBS, EXCLUDE, CFG], sort_keys=True)
 
 
 def _index_files(c, a, root, force_root, quiet, paths):
@@ -171,7 +181,7 @@ def _index_files(c, a, root, force_root, quiet, paths):
     stored = json.loads(meta["globs"]) if same_root and meta.get("globs") else None
     custom = a.glob or (None if getattr(a, "default_globs", False) else stored)
     globs = custom or DEFAULT_GLOBS
-    sig = json.dumps([DEFAULT_GLOBS, EXCLUDE, CFG], sort_keys=True)
+    sig = config_sig()
     psig = parser_sig()
     rebuild = not same_root or meta.get("config") != sig or meta.get("parser_sig") != psig
     if paths is not None and (rebuild or custom != stored):
@@ -196,7 +206,7 @@ def _index_files(c, a, root, force_root, quiet, paths):
             stat = os.fstat(stream.fileno())
             text = stream.read()
         stamp = catalog.file_stamp(stat, text.encode())
-        if known.get(rel) == stamp:
+        if catalog.same_content(known.get(rel), stamp, bool(COPY)):
             reused += 1
             continue
         drop(c, rel)
@@ -288,8 +298,26 @@ def cap(t, n, q=""):
     return t[:n].rstrip() + "\n[...cut, use: section FILE \"Heading\"]"
 
 
+def copy_prepare():
+    """Copy mode, first use: seed the copy index from the project's index, then index the copy."""
+    if copy_index.built(COPY.db("docs")):
+        return
+    t0 = time.time()
+    from contextlib import closing
+    with closing(connect()):
+        pass
+    taken = copy_index.seed(COPY, "docs", db_path(True), COPY.db("docs"),
+                            lambda meta: meta.get("parser_sig") == parser_sig() and meta.get("config") == config_sig())
+    args = argparse.Namespace(root=COPY.folder, glob=None)
+    cmd_index(args, quiet=True)
+    print(f"copy index {COPY.folder}: {taken} files from the project index, {args.index_metrics['changed']} read, "
+          f"{PC.format_seconds(time.time() - t0)}", file=sys.stderr)
+
+
 def ready(a):
     """Open the index for a search, allowing a read-only copy in restricted environments."""
+    if COPY:
+        copy_prepare()
     usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
     return usage.query_connection(db_path(), connect, refresh_index, a)
 
@@ -312,67 +340,16 @@ def refresh_index(a, c):
             a.index_metrics = args.index_metrics
 
 
-def _helper_module():
-    """Return helper_llm.py next to this script (loaded without writing bytecode), or None when it is missing or broken."""
-    import importlib.util
-    prev = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec = _KL.spec("session_master_helper_llm", os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper_llm.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-    except Exception:
-        return None
-    finally:
-        sys.dont_write_bytecode = prev
-
-
-def helper_rerank(rows, question, k, use):
-    """Return the best K of ROWS reranked by the optional helper LLM, or the first K in keyword order.
-
-    USE is True (--helper: rerank even with helper_llm.search off), False (--no-helper) or None (the configuration decides). The
-    helper is only loaded when "helper_llm" is configured or switched on by env; a short note on stderr says what happened.
-    """
-    if use is False or len(rows) < 2 or not (_CONF.get("helper_llm") or os.environ.get("SESSION_MASTER_HELPER_LLM")):
-        return rows[:k]
-    if _registry().saved_settings(STATE, _CONF).get("semantic_docs", True) is not True:
-        return rows[:k]
-    H = _helper_module()
-    if H is None:
-        return rows[:k]
-    cfg = H.helper_config(_CONF, STATE, PROJECTS.folder("home") if PROJECTS else PROJECT)
-    if use:
-        cfg["search"] = True
-    if H.search_mode(cfg) is None:
-        return rows[:k]
-    order, note = H.rerank(cfg, STATE, question, [H.doc_chunk_text(r[3], r[4]) for r in rows], tool="doc-search")
-    if note:
-        print("(" + note + ")", file=sys.stderr)
-    return [rows[i] for i in order][:k] if order else rows[:k]
-
-
-def helper_pool(k, use):
-    """Return how many keyword results to fetch: K, or the helper's rerank_top_n when reranking may happen."""
-    if use is False or not (_CONF.get("helper_llm") or os.environ.get("SESSION_MASTER_HELPER_LLM")):
-        return k
-    raw = _CONF.get("helper_llm")
-    n = raw.get("rerank_top_n", 12) if isinstance(raw, dict) else 12
-    return max(k, n if isinstance(n, int) and 2 <= n <= 100 else 12)
-
-
 def cmd_q(a, c=None):
     """Print matching sections and return their count for CLI, MCP and REST callers."""
     c = c or ready(a)
-    keyword = search(c, a.question, helper_pool(a.k, False if a.hybrid else a.helper))
+    keyword = search(c, a.question, a.k)
     rows = keyword[:a.k]
     semantic = None
-    if a.helper is None:
+    if a.hybrid is not False:
         from smk.search import doc_hybrid
         home = PROJECTS.folder("home") if PROJECTS else PROJECT
         semantic, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE)
-    if semantic is None and not a.hybrid:
-        rows = helper_rerank(keyword, a.question, a.k, a.helper)
     if not rows:
         print("no match (run `index`?)")
     for path, l1, l2, head, txt, s in rows:
@@ -391,7 +368,9 @@ def cmd_section(a, c=None):
     """`section FILE HEADING`: print one section of a document (capped); returns the number of chunks printed."""
     c = c or ready(a)
     name = a.file.replace(os.sep, "/")	# the index holds "/" paths on every OS
-    sql = "select path,l1,l2,heading,text from chunks where (path=? or path like ?) and lower(heading) %s lower(?) order by l1"
+    # Match the few file paths first, so the chunks come from the path index instead of a scan of every chunk
+    sql = ("select path,l1,l2,heading,text from chunks where path in (select path from files where path=? or path like ?) "
+           "and lower(heading) %s lower(?) order by l1, id")
     rows = c.execute(sql % "=", (name, "%/" + name, a.heading)).fetchall()  # exact section path first, then substring
     if not rows:
         rows = c.execute(sql % "like", (name, "%/" + name, "%" + a.heading + "%")).fetchall()
@@ -419,7 +398,7 @@ def cmd_toc(a, c=None):
 
 def cmd_catalog(a, c):
     """Search the selected project's configured sources."""
-    return catalog.search(a, c, PROJECT, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True))
+    return catalog.search(a, c, COPY.folder if COPY else PROJECT, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True))
 
 
 def cmd_stats(a, c=None):
@@ -463,12 +442,11 @@ def parse_args(argv=None):
     p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("question"); p.add_argument("-k", type=int, default=3); p.add_argument("--cap", type=int, default=1500)
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--hybrid", action="store_true", help="combine BM25 with enabled local semantic matches, skipping helper fallback")
-    mode.add_argument("--helper", dest="helper", action="store_true", default=None, help="rerank with the helper LLM (helper_llm.enabled must be on)")
-    mode.add_argument("--no-helper", "--no-hybrid", dest="helper", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
+    mode.add_argument("--hybrid", dest="hybrid", action="store_true", default=None, help="combine BM25 with enabled local semantic matches (default)")
+    mode.add_argument("--no-hybrid", dest="hybrid", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
     p = sp.add_parser("section"); p.add_argument("file"); p.add_argument("heading"); p.add_argument("--cap", type=int, default=6000); p.set_defaults(f=cmd_section)
     queries.add(sp, "toc", cmd_toc, queries.MAX_LIMIT)
-    for name, default in (("tool", 8), ("usage", 8), ("decision", 10), ("local", 10)):
+    for name, default in (("tool", 8), ("usage", 8), ("local", 10)):
         queries.add(sp, name, cmd_catalog, default)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
     p = sp.add_parser("useful"); p.add_argument("token"); p.add_argument("number", type=int)
@@ -495,6 +473,8 @@ def main():
     try:
         # Search commands return only a count so telemetry measures yield without storing query or result text.
         if a.cmd == "index":
+            if COPY:
+                copy_prepare()
             result_count = a.f(a)
         else:
             from contextlib import closing

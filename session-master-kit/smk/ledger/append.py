@@ -9,6 +9,9 @@ from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
 from smk.ledger import store
+
+_REQUEST = re.compile(r"[0-9a-f]{32}")
+_SAVED_HERE = set()	# server request ids this process has checked: its own later writes are parts of the same command
 from smk.ledger import entries
 from smk.ledger import format
 from smk.ledger import item_facts
@@ -62,6 +65,8 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	w.bookmark_new = bookmark_new
 	w.continuous_new = continuous_new
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
+	if not _read:
+		_warm()
 	with open(host.up("GUARD"), "a+") as g:
 		host.up("lock_ex")(g)
 		nid = store._with_ledger_lock(lambda: _do_append(w, operation))
@@ -70,8 +75,44 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	return nid
 
 
+def _warm():
+	"""Read the ledger into the cache of this process before the locks are taken: the reads under them stay short unless another
+	writer was faster. Problems are reported by the read under the locks."""
+	try:
+		store.ledger_events(False)
+	except Exception:
+		pass
+
+
+def request_saved(rid):
+	"""True when an event of the SMK server request RID is in the active ledger file (written first) or in the ledger database."""
+	import io
+	path = places.ledger_path()
+	try:
+		with io.open(path, "rb") as f:
+			if rid.encode("ascii") in f.read():
+				return True
+	except OSError:
+		pass
+	from smk.ledger import database
+	db = store._database_for(path)
+	return bool(db and os.path.exists(db)) and database.has_request(db, rid)
+
+
+def _check_request(w):
+	"""Refuse (exit 0) a write of a server request that is saved already: the child of a killed server can still finish
+	its write after the retry was checked, so the check runs again here, under the ledger lock."""
+	rid = os.environ.get("SMK_REQUEST_ID", "")
+	if not _REQUEST.fullmatch(rid) or rid in _SAVED_HERE:	# a later write of the same command saves its next part
+		return
+	if not all(ev.get("imported") for ev in w.evs) and request_saved(rid):
+		raise KitError("SMK server: request %s was saved earlier; not saved again" % rid, code=0)
+	_SAVED_HERE.add(rid)
+
+
 def _do_append(w, operation=None):
 	"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
+	_check_request(w)
 	_check_owner(w)
 	_check_stale_edits(w)
 	_collect(w)
@@ -367,6 +408,8 @@ def _compose(w):
 		d = {"ts": store.ts_now(), "session": w.session, "kit": host.up("kit_version")()}	# 10.2.0: ISO time with the UTC offset (+HH:MM); kit version
 		if w.cur_fence > 0:
 			d["fence"] = w.cur_fence
+		if _REQUEST.fullmatch(os.environ.get("SMK_REQUEST_ID", "")):
+			d["req"] = os.environ["SMK_REQUEST_ID"]	# the SMK server's request id: a retried request is never saved twice
 		d.update(ev)
 		if "doc_consolidation" in d:
 			if not w.actor:
@@ -401,12 +444,13 @@ def _check_turn(ev, threads):
 	if (not thread or ev.pop("_revision", thread["revision"]) != thread["revision"]
 	        or (action not in ("set", "continuous") and (thread["turn"] not in allowed[action]
 	                                 or (not author_started and action in ("reply", "followup", "close"))))):
-		raise KitError(f"Q{n} changed or cannot accept {action} now. Read the latest conversation with master.py q-show {n}.")
+		raise KitError(f"Q{n} changed or cannot accept {action} now. Read the latest conversation with master.py q-show {n}; "
+		               f"master.py q-write {n} \"TEXT\" picks the action the question allows.")
 	if action == "reply" or (action == "reopen" and author_started):
 		if ev.get("project", thread["project"]) == entries.PROJECT_UNDECIDED:
-			raise KitError(f"Choose a project with q-reply {n} --project NAME or q-project {n} NAME first.")
+			raise KitError(f"Choose a project with q-reply {n} --project NAME first.")
 		if "project" in ev and thread["project"] not in (None, entries.PROJECT_UNDECIDED, ev["project"]):
-			raise KitError(f"Q{n} already has a project. Check q-show {n} and use q-project {n} NAME to change it.")
+			raise KitError(f"Q{n} already has a project. Check q-show {n} and change it in the dashboard.")
 
 
 def approval_options(block):

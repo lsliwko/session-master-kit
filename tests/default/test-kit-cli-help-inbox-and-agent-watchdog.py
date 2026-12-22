@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T80 tests (kit 10.8.x log-analysis improvements): compact unknown command, t-show/q-show, inbox own/dashboard collapse, brief --repo and
 brief-check, post --from default, stalled-agent watchdog, 6-line-report closing, close-status --auto, context-cap nag by provider,
-review sessions in stats, installer --drift, nudge TTL, slim handover-start. Usage: python3 test-kit-cli-help-inbox-and-agent-watchdog.py [KIT_PROJECT_ROOT]"""
+review sessions in stats, installer --drift, nudge TTL. Usage: python3 test-kit-cli-help-inbox-and-agent-watchdog.py [KIT_PROJECT_ROOT]"""
 import io
 import json
 import os
@@ -275,23 +275,6 @@ class TestContextCap(Fx):
 		self.assertNotIn("CONTEXT CAP", out)
 		rc, out = self.run_k("claim", "a", env={"SESSION_MASTER_PROVIDER": "claude"})
 		self.assertIn("CONTEXT CAP", out)
-
-
-class TestHandover(Fx):
-	"""Tests for the slim handover start."""
-	def test_handover_start_slim(self):
-		"""Check: handover start slim."""
-		self.plugins("fast_handover.py")
-		for i in range(40):
-			open(os.path.join(self.P, "f%02d.txt" % i), "w").write("x")
-		self.run_k("claim", "older")
-		self.run_k("post", "--from", "dash", "something to read")
-		rc, out = self.run_k("handover-start", "tester")
-		self.assertIn("files changed (top 5 below", out)
-		git = out.split("--- CHANGED FILES (24 h) ---")[1]
-		self.assertLessEqual(len([l for l in git.strip().splitlines() if not l.startswith("LEDGER:")]), 7, git)
-		self.assertLess(out.count("something to read"), 2)
-		self.assertNotIn("INBOX:", out)
 
 
 class TestStats(unittest.TestCase):

@@ -69,10 +69,10 @@ class Provider(object):
 	COMPACT_COMMANDS = {}	# optional protocol-specific overrides
 	MODEL_SWITCH_COMMAND = ""	# command the user types to choose a model ("" = generic guidance)
 	COMPACT_SETTING = ""	# where the host's own auto-compaction threshold is set ("" = no setting known)
-	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_compact_windows() writes by default ("" = the host has no such setting)
+	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_master_window() writes by default ("" = the host has no such setting)
+	MOVES_COMPACT_WINDOW = False	# True: a saved master limit also moves the window its settings file holds (held_compact_window)
 	COMPACT_MARGIN = 0	# tokens below its configured window at which the host compacts on its own
-	CONTEXT_DEFAULTS = {}	# kit defaults where the project sets none: soft, hard (master), agent (sub-agent cap), min_hard_limit (tuning floor), compact_buffer
-	CONTEXT_DEFAULT_TIERS = ()	# model tiers CONTEXT_DEFAULTS applies to (empty = every tier)
+	MIN_CONTEXT_LIMIT = 0	# smallest per-task context limit the host accepts (0 = limits.MIN_CONTEXT_LIMIT)
 
 	# ---- dashboard ----
 	CHART_LABEL = ""	# label of this provider's own series in the token chart ("" = counted only under "All providers")
@@ -166,6 +166,10 @@ class Provider(object):
 	def session_title(self, pid):
 		"""Return the title the host shows for the session with process PID, or "" when the host exposes none."""
 		return ""
+
+	def session_activity(self, pid):
+		"""Return "busy" or "idle" for the session with process PID, or None when the host exposes no activity."""
+		return None
 
 	def applySessionOptimizations(self, project_dir, master):
 		"""Return a warning and a suggested inbox message, or None. Never change session settings."""
@@ -530,20 +534,32 @@ class Provider(object):
 		return ""
 
 	# ---- native auto-compaction ----
-	def compact_window(self, hard, agent_cap, native_margin=None):
-		"""Return the window that makes the host's own compaction come after the master's HARD limit, or None without such a setting.
+	def apply_master_window(self, settings_path, hard, config, write_atomic, dry_run=False):
+		"""Make the host compact after the master's HARD limit: write its setting to SETTINGS_PATH (not with DRY_RUN, which only previews).
 
-		AGENT_CAP is the sub-agent context cap, NATIVE_MARGIN the extra distance kept when the kit asks for the compaction itself.
-		"""
-		return None
-
-	def apply_compact_windows(self, settings_path, windows, write_atomic, dry_run=False):
-		"""Write {model: window} WINDOWS to the host settings file SETTINGS_PATH; return the [(model, old, new)] changes."""
+		Returns the [(model or None, old, new)] changes; [] when nothing changes or the host has no such setting."""
 		return []
 
 	def held_compact_window(self, settings_path, model):
 		"""Return the window the host settings file SETTINGS_PATH already holds for MODEL, or None (no file, no entry, no such setting)."""
 		return None
+
+	def apply_compact_window(self, settings_path, window, write_atomic, dry_run=False):
+		"""Write the one compaction WINDOW of all models to the host settings file SETTINGS_PATH; return the [(None, old, new)] changes."""
+		return []
+
+	def compact_leftovers(self, settings_path):
+		"""Return the per-model window keys still set in SETTINGS_PATH (the kit writes one window for all models)."""
+		return []
+
+	AGENT_COMPACT_FLAG = ()	# per-run argument that sets a sub-agent's compaction point: (flag, "template with {window}"); () = none
+
+	def agent_compact_args(self, limit, model=None):
+		"""Return the start arguments that make a sub-agent's host compact after its hard LIMIT ([] when the host has no per-run setting)."""
+		if not self.AGENT_COMPACT_FLAG:
+			return []
+		window = self.P.host_window(self.NAME, limit, model)
+		return [self.AGENT_COMPACT_FLAG[0], self.AGENT_COMPACT_FLAG[1].format(window=window)] if window else []
 
 	# ---- recommended output style ----
 	OUTPUT_STYLE_KEY = ""	# host settings key of the output style ("" = the host has no such setting)

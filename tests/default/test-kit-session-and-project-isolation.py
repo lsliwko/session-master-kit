@@ -65,24 +65,32 @@ del os.environ["CLAUDE_CODE_SESSION_ID"]
 ok("env_session_ids(me, provider=processes.session_provider())" in tkit.master_text(folder=KIT), "1 lock-files passes the session's provider")
 
 # 2. parallel writers of the Claude settings file keep every update
-settings = os.path.join(TMP, "settings", "settings.json")
-write(settings, json.dumps({"other": {"keep": True}}))
-helper = write(os.path.join(TMP, "writer.py"), '''import importlib.util, sys
+sproj = os.path.join(TMP, "settings")
+settings = os.path.join(sproj, ".claude", "settings.local.json")
+helper = write(os.path.join(TMP, "writer.py"), """import importlib.util, sys
 spec = importlib.util.spec_from_file_location("q", sys.argv[1] + "/provider_quota.py")
 m = importlib.util.module_from_spec(spec); sys.modules["q"] = m; spec.loader.exec_module(m)
-m.P.get_provider("claude").apply_compact_windows(sys.argv[2], {sys.argv[3]: 200000 + int(sys.argv[4])}, m.P.write_atomic)
-''')
+prov, project, item = m.P.get_provider("claude"), sys.argv[2], sys.argv[3]
+if item == "style":
+	prov.apply_output_style(project, m.P.write_atomic)
+elif item.isdigit():
+	prov.apply_compact_window(sys.argv[4], int(item), m.P.write_atomic)
+else:
+	prov.apply_builtin_mcp(project, m.P.write_atomic, servers=[item])
+""")
 lost = 0
 for rnd in range(4):
 	write(settings, json.dumps({"other": {"keep": True}}))
-	procs = [subprocess.Popen([sys.executable, "-I", helper, KIT, settings, "model-%d" % i, str(i)], env=dict(os.environ), stderr=subprocess.PIPE) for i in range(6)]
+	procs = [subprocess.Popen([sys.executable, "-I", helper, KIT, sproj, item, settings], env=dict(os.environ), stderr=subprocess.PIPE)
+	         for item in ("style", "claude-in-chrome", "claude-artifacts", "200000", "210000", "220000")]
 	errs = [p.communicate()[1] for p in procs]
 	with open(settings, encoding="utf-8") as f:
 		doc = json.load(f)
-	lost += 6 - len(doc.get("modelSettings", {}))
+	lost += [doc.get("outputStyle") == "Concise", doc.get("deniedMcpServers") == [{"serverName": "claude-in-chrome"}], doc.get("enableArtifact") is False,
+	         doc.get("autoCompactWindow") in (200000, 210000, 220000)].count(False)
 	ok(doc.get("other") == {"keep": True} and not any(errs), "2 round %d: other keys kept, no writer failed %s" % (rnd, [e[-200:] for e in errs if e]))
 ok(lost == 0, "2 six parallel writers x 4 rounds: updates lost = %d" % lost)
-ok(P.get_provider("claude").apply_compact_windows(settings, {"model-0": 200000}, P.write_atomic) == [], "2 an unchanged window writes nothing")
+ok(P.get_provider("claude").apply_compact_window(settings, doc["autoCompactWindow"], P.write_atomic) == [], "2 an unchanged window writes nothing")
 
 # 3. Codex: the session's working folder decides, a mention does not
 proj = os.path.join(TMP, "work", "app")

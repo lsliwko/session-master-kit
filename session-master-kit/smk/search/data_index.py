@@ -153,8 +153,10 @@ def inside_source(root, relative):
     return None
 
 
-def walk_sources(root, roots, selection, excluded_dirs, excludes):
-    """Yield the indexable files under the configured roots, skipping excluded directories and patterns and anything that resolves outside ROOT."""
+def walk_sources(root, roots, selection, excluded_dirs, excludes, lead=""):
+    """Yield the indexable files under the configured roots, skipping excluded directories and patterns and anything that resolves outside ROOT.
+
+    LEAD is put before each relative path when it is matched against the patterns (ROOT is a copy of the project folder LEAD)."""
     extensions, names, includes = selection
     seen = set()
     root = os.path.realpath(root)
@@ -172,14 +174,14 @@ def walk_sources(root, roots, selection, excluded_dirs, excludes):
                 prefix = os.path.relpath(folder, root).replace(os.sep, "/")
                 prefix = "" if prefix == "." else prefix + "/"
                 dirs[:] = sorted(d for d in dirs if d.lower() not in excluded_dirs
-                                 and not any(rx.search(prefix + d + "/") for rx in excludes)
+                                 and not any(rx.search(lead + prefix + d + "/") for rx in excludes)
                                  and (not check_junctions or inside_source(root, prefix + d)))
                 for name in sorted(files):
                     if extensions is not None and os.path.splitext(name)[1].lower() not in extensions and name.lower() not in names:
                         continue
                     rel = prefix + name
-                    if (rel in seen or any(rx.search(rel) for rx in excludes)
-                            or (includes and not any(rx.search(rel) for rx in includes))
+                    if (rel in seen or any(rx.search(lead + rel) for rx in excludes)
+                            or (includes and not any(rx.search(lead + rel) for rx in includes))
                             or os.path.islink(os.path.join(folder, name))):
                         continue
                     seen.add(rel)

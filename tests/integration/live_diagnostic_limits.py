@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,19 @@ from smk.pluginhost import loader
 
 SECRET = "synthetic-canary-5f3bf"
 URL = "https://user:%s@example.invalid/path?token=%s" % (SECRET, SECRET)
+
+
+def pipe(data):
+	"""The read end of a real pipe that delivers DATA (the kit reads the raw descriptor)."""
+	r, w = os.pipe()
+
+	def send():
+		"""Write DATA and close the pipe."""
+		with os.fdopen(w, "wb") as f:
+			f.write(data)
+
+	threading.Thread(target=send, daemon=True).start()
+	return os.fdopen(r, "rb")
 
 
 class Diagnostics(unittest.TestCase):
@@ -38,7 +52,7 @@ class Diagnostics(unittest.TestCase):
 
 	def test_logs(self):
 		"""Arguments, cwd, stderr and callback exceptions stay out of all automatic logs."""
-		proc = Mock(pid=42, returncode=1, stdout=io.BytesIO(b""), stderr=io.BytesIO(SECRET.encode()))
+		proc = Mock(pid=42, returncode=1, stdout=pipe(b""), stderr=pipe(SECRET.encode()))
 		with patch.object(loader.subprocess, "Popen", side_effect=[proc, OSError(URL)]):
 			self.assertEqual(self.api.run([SECRET, URL], cwd=SECRET)["stderr"], SECRET)
 			self.assertNotIn(SECRET, str(self.api.run([SECRET])))
@@ -64,7 +78,7 @@ class Diagnostics(unittest.TestCase):
 
 	def test_capture(self):
 		"""Drain both streams past the cap and mark the bounded files."""
-		proc = Mock(pid=42, returncode=0, stdout=io.BytesIO(b"x" * 90000), stderr=io.BytesIO(b"y" * 90000))
+		proc = Mock(pid=42, returncode=0, stdout=pipe(b"x" * 90000), stderr=pipe(b"y" * 90000))
 		with patch.object(loader.subprocess, "Popen", return_value=proc), patch.object(loader, "_RUN_BYTES", 8192):
 			result = self.api.run(["sample"])
 		self.assertTrue(result["ok"])

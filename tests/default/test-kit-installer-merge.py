@@ -64,9 +64,6 @@ ok(f.read_bytes() == b'{"a": 9}\n' and backups(p) == ["settings.json.bak"], "_sa
 inst._save_hooks(f.resolve(), b'{"a": 9}\n', b'{"a": 10}\n')
 ok(len(backups(p)) == 2 and (p / "settings.json.bak").read_bytes() == b"x", "an existing .bak is not overwritten (timestamped copy added)")
 
-custom = {"mcpServers": {"session-master-search": {"command": "mine"}}}
-ok(inst._merge_mcp_entry(json.loads(json.dumps(custom))) == custom, "_merge_mcp_entry keeps an existing session-master-search entry")
-
 # ---- 11. pure helpers
 tmpl = json.loads((KIT / "templates" / "hooks.claude.example.json").read_text(encoding="utf-8"))
 merged = inst._merge_hooks({}, tmpl)
@@ -133,9 +130,9 @@ merged = json.loads(gemini.read_bytes())
 ok(merged["model"] == original["model"] and merged["extra"] == 23 and merged["hooks"]["BeforeTool"] == original["hooks"]["BeforeTool"],
    "Gemini sync preserves unrelated settings and hooks")
 pre = merged["hooks"]["PreCompress"][0]["hooks"]
-ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "master.py\" event-hook" in pre[1]["command"],
+ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "hook.sh\" event-hook" in pre[1]["command"],
    "Gemini sync adds the PreCompress hook alongside the custom hook")
-ok("main-context-hook.py" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
+ok("hook.sh\" main-context" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
 installed = gemini.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
 ok(gemini.read_bytes() == installed and gemini.with_suffix(".json.bak").read_bytes() == raw and len(backups(gemini.parent)) == 1,

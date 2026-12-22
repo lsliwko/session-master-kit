@@ -44,7 +44,7 @@ class Projects(unittest.TestCase):
 		env = {k: v for k, v in os.environ.items() if not any(
 			part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SESSION_ID", "SMK_"))}
 		env.update(HOME=str(root), USERPROFILE=str(root), SESSION_MASTER_DIR=str(cls.state),
-		           SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
+		           SESSION_MASTER_PID=str(os.getpid()), SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
 		patch = mock.patch.dict(os.environ, env, clear=True)
 		patch.start()
 		cls.addClassCleanup(patch.stop)

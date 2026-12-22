@@ -92,25 +92,6 @@ def post_task_action(_ctx, body, tid, action):
 	return api_core._result(*actions_tasks._close_task(n, outcome=outcome, result=body.get("result") or ""))
 
 
-def post_worker_action(_ctx, body, wid, action):
-	"""Send a pause or continue request through the worker controller's record."""
-	from smk.workers import records
-	if body or not re.fullmatch(r"[0-9a-f]{16}", wid):
-		raise api_core.ApiError(400, "bad_request", "expected a worker ID and an empty body")
-	store = records.Records(shared.M)
-	try:
-		try:
-			store.read(wid)
-		except ValueError:
-			raise api_core.ApiError(404, "not_found", "unknown worker")
-		store.control(wid, "run" if action == "continue" else "pause")
-	except ValueError as ex:
-		raise api_core.ApiError(409, "conflict", str(ex))
-	except OSError:
-		raise api_core.ApiError(503, "unavailable", "worker state unavailable")
-	return 202, {"worker_id": wid, "message": ("Resume" if action == "continue" else "Pause") + " requested"}
-
-
 def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
 	if set(body) - {"text", "project", "topic", "bookmarked", "continuous"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
@@ -262,9 +243,9 @@ def delete_quota(_ctx, _body, provider):
 
 
 def post_context_limits(_ctx, body, provider):
-	"""Make per-model master context limits active; body {"models": {model: {"hard": N, "soft": N} | {"recommended": true}}}."""
+	"""Set the context limits of a provider; body {"limits": {"master" | "agent" | "research": tokens | "recommended" | "max" | null}}."""
 	_known_provider(provider)
-	return api_core._result(*provider_limits._save_model_limits(provider, body.get("models")))
+	return api_core._result(*provider_limits._save_role_limits(provider, body.get("limits")))
 
 
 def post_context_limits_seen(_ctx, _body, provider):

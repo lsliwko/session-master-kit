@@ -1,0 +1,61 @@
+#!/bin/sh
+# Hook launcher of the kit: the hook settings of every host run `sh "<kit>/hook.sh" NAME` (NAME: see smk/hooks/served.py).
+# Sends the hook input and this environment to the SMK server with curl: 3 tries with the same request id, at most ~5 s.
+# The server key is read from the curl config file of the state folder (owner-only), never from the command line.
+# No curl, no server or no answer: hook_client.py (starts the server, runs guards here, keeps the records of the other hooks
+# in the waiting folder). Errors never fail the host: only a guard can deny (exit 2).
+N=$1
+case "$0" in */*) K=${0%/*} ;; *) K=. ;; esac	# no subshells or extra programs: every process start costs time
+umask 077
+set -C	# the temp files are new files of this user: an existing name (another user's link) is never written through
+T="${TMPDIR:-/tmp}/smk-hook.$$"
+trap '[ "$T" = - ] || rm -f "$T" "$T.h" "$T.o"' EXIT
+trap 'exit 1' HUP INT TERM
+if ! cat > "$T" 2>/dev/null; then
+	T=$(mktemp "${TMPDIR:-/tmp}/smk-hook.XXXXXX" 2>/dev/null) || T=-	# no temp file (disk full): the Python client reads the input itself
+	[ "$T" = - ] || cat >| "$T"
+fi
+set +C
+I="h$$x${RANDOM:-0}x${RANDOM:-0}"	# request id: pid and two random numbers (the server pairs it with a hash of the body)
+C="$K/.state/server.curl"
+[ -n "${SESSION_MASTER_DIR:-}" ] && C="$SESSION_MASTER_DIR/server.curl"
+Z=
+[ -r "$C" ] && read -r _ _ Z < "$C"	# first line: "# pid N" of the server (a killed server leaves this file behind)
+A=$$ W=
+if [ -r "/proc/$$/winpid" ]; then	# Git Bash, Cygwin: the server and the hooks see Windows pids
+	read -r A < "/proc/$$/winpid"
+	W=1
+fi
+if [ -n "$Z" ] && [ "$T" != - ] && { [ -n "$W" ] || kill -0 "$Z" 2>/dev/null; } && command -v curl >/dev/null 2>&1; then
+	{ cat "$T"; printf '\036'; env; } | curl -sS -K "$C" -H "X-SMK-Hook: $N" -H "X-SMK-Id: $I" -H "X-SMK-Pid: $A" \
+		-H "Content-Type: application/octet-stream" --data-binary @- -D "$T.h" -o "$T.o" \
+		--retry 2 --retry-connrefused --retry-delay 1 --connect-timeout 1 --max-time 4.5 --retry-max-time 4 2>/dev/null
+	E=$?
+	R=; O=0; X=0
+	if [ "$E" = 0 ]; then
+		while IFS= read -r L; do	# X-SMK-Rc comes only with an answer of the hook (HTTP 200)
+			case "$L" in [Xx]-[Ss][Mm][Kk]-[Rr][Cc]:*) R=${L#*: } ;; [Xx]-[Ss][Mm][Kk]-[Oo][Uu][Tt]-[Bb][Yy][Tt][Ee][Ss]:*) O=${L#*: } ;;
+				[Xx]-[Ss][Mm][Kk]-[Ee][Rr][Rr]-[Bb][Yy][Tt][Ee][Ss]:*) X=${L#*: } ;; esac
+		done < "$T.h"
+	fi
+	R=${R%%[!0-9]*}; O=${O%%[!0-9]*}; X=${X%%[!0-9]*}	# drop the CR of the header lines
+	if [ -n "$R" ]; then
+		if [ "${X:-0}" -gt 0 ]; then
+			[ "${O:-0}" -gt 0 ] && head -c "$O" "$T.o"
+			tail -c +"$((${O:-0} + 1))" "$T.o" >&2
+		elif [ "${O:-0}" -gt 0 ]; then
+			cat "$T.o"
+		fi
+		exit "$R"
+	fi
+	# the server took the whole budget (or, on Windows, curl waited for a dead port): the client only asks once more (same id)
+	{ [ "$E" = 28 ] || [ -n "$W" ]; } && export SMK_HOOK_BUDGET=1
+fi
+for P in python3.14 python3.13 python3.12 python3 python; do
+	if command -v "$P" >/dev/null 2>&1 && "$P" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+		"$P" -I "$K/hook_client.py" "$N" "$I" "$T"
+		exit $?
+	fi
+done
+echo "SMK hooks: no Python 3.12 or newer found; hook $N did not run" >&2
+exit 0

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-model context limits and compaction safety: the limit formula on a fixture statistics ledger, `master.py context-tune`, the
+"""Context limits per provider and role, and compaction safety: the limit formula on a fixture statistics ledger, `master.py context-tune`, the
 main-context hook at and below the limits per provider, the Claude Code auto-compact window, and the master state written before a
 compaction and added back after it. Usage: python3 test-kit-compact.py [KIT_PROJECT_ROOT] [-v]"""
 import json
@@ -46,8 +46,9 @@ def iso_utc(days_ago):
 
 
 def session_row(model, base, peak, requests, kind="session", provider="claude", days_ago=1.0, start_requests=None, output=0):
-	"""Return one session-stats ledger row with the fields the tuning reads (ended about DAYS_AGO days ago)."""
-	row = {"file": "%s-%d-%d.jsonl" % (model, base, peak), "kind": kind, "provider": provider, "model": model, "requests": requests,
+	"""Return one session-stats ledger row with the fields the tuning reads (ended about DAYS_AGO days ago); an agent row in the ledger makes
+	its session a master session."""
+	row = {"file": "%s-%d-%d.jsonl" % (model, base, peak), "session": "s", "kind": kind, "provider": provider, "model": model, "requests": requests,
 	       "base_context": base, "peak_context": peak, "total_in": 0, "output": output, "tools": {}, "biggest": [],
 	       "start": iso_utc(days_ago), "duration_s": 3600}
 	if start_requests is not None:
@@ -61,9 +62,9 @@ def warmup(base, step, n=20, cache_write=0):
 
 
 FIXTURE = ([session_row("claude-opus-5-5", 50000 + i * 2000, 50000 + i * 2000 + 1500 * 99, 100) for i in range(5)]
-           + [session_row("claude-sonnet-5-5", 40000, 140000, 50) for _ in range(2)]	# too few sessions
+           + [session_row("claude-sonnet-5-5", 40000, 140000, 50) for _ in range(2)]	# a second model of the same role
            + [session_row("mystery-model-1", 40000, 140000, 50) for _ in range(4)]	# no price
-           + [session_row("claude-opus-5-5", 50000, 400000, 100, kind="agent:x")]	# agents are not master sessions
+           + [session_row("claude-opus-5-5", 50000, 400000, 100, kind="agent:x")]	# the parent session is the master
            + [session_row("claude-opus-5-5", 50000, 60000, 5)])	# too short
 
 
@@ -88,9 +89,9 @@ ON = {"context_tuning": {"enabled": True}}
 TIERS = P.model_tiers({})
 
 
-def rec(rows, config=None, hard=(200000, 300000), prev=None):
-	"""Return the tuning document of ROWS with CONFIG, the configured (soft, hard) HARD and the previous document PREV."""
-	return T.recommend(rows, config or {}, rates, lambda p, m=None: hard, prev=prev, tiers=TIERS)
+def rec(rows, config=None, role="master", provider="claude"):
+	"""Return the tuning entry of PROVIDER and ROLE for ROWS with CONFIG; every session of ROWS is a master session."""
+	return T.recommend(rows, config or {}, rates, {"agents": {}, "masters": {"s"}}, margin=P.HOST_MARGIN, minimum=P.min_context_limit)["providers"][provider][role]
 
 
 class Formula(unittest.TestCase):
@@ -111,80 +112,41 @@ class Formula(unittest.TestCase):
 		cheap = [session_row("claude-opus-5-5", 50000, 50000 + 1500 * 99, 100, start_requests=warmup(50000, 1500)) for _ in range(3)]
 		dear = [session_row("claude-opus-5-5", 50000, 50000 + 1500 * 99, 100, start_requests=warmup(50000, 1500, cache_write=30000))
 		        for _ in range(3)]
-		low, high = rec(cheap)["models"]["claude-opus-5-5"], rec(dear)["models"]["claude-opus-5-5"]
-		self.assertEqual((low["measured"], high["measured"]), (3, 3))
-		self.assertEqual(low["warm"], 50000 + 9 * 1500)	# context after warmup_requests (10) requests
-		self.assertGreater(high["restart_usd"], low["restart_usd"])
+		low, high = rec(cheap), rec(dear)
+		self.assertEqual(low["models"][0]["warm"], 50000 + 9 * 1500)	# context after warmup_requests (10) requests
+		self.assertGreater(high["models"][0]["restart_usd"], low["models"][0]["restart_usd"])
 		self.assertGreater(high["optimum"], low["optimum"])
-		more = rec(cheap, {"context_tuning": {"handover_requests": 10, "handover_tokens": 20000}})["models"]["claude-opus-5-5"]
+		more = rec(cheap, {"context_tuning": {"handover_requests": 10, "handover_tokens": 20000}})
 		self.assertGreater(more["optimum"], low["optimum"])
-		self.assertGreater(more["restart_usd"], low["restart_usd"])
+		self.assertGreater(more["models"][0]["restart_usd"], low["models"][0]["restart_usd"])
 		zero = T.optimal_limit(80000, 1500, 0, 0)
 		self.assertEqual(zero, 80000)	# no restart cost: restarting at once would be cheapest
 		self.assertGreater(T.optimal_limit(80000, 1500, 2000000, 3), T.optimal_limit(80000, 1500, 1000000, 3))
 
 	def test_estimate_without_start_requests(self):
-		"""Rows recorded before start_requests existed use the start context plus overhead_tokens as the warm-up (measured 0)."""
-		e = rec(FIXTURE)["models"]["claude-opus-5-5"]
-		self.assertEqual(e["measured"], 0)
-		self.assertEqual(e["warm"], e["base"] + T.DEFAULT_TUNE["overhead_tokens"])
-		self.assertGreater(e["restart_usd"], 0)
+		"""Rows without recorded first requests use the start context plus overhead_tokens as the warm-up."""
+		m = rec(FIXTURE)["models"][0]
+		self.assertEqual(m["warm"], m["base"] + T.DEFAULT_TUNE["overhead_tokens"])
+		self.assertGreater(m["restart_usd"], 0)
 
 	def test_recommend_from_fixture(self):
-		"""Enough sessions -> a limit between floor and ceiling; too few sessions or no price -> skipped; agents ignored."""
-		doc = rec(FIXTURE)
-		opus = doc["models"]["claude-opus-5-5"]
-		self.assertEqual(opus["sessions"], 5)
-		self.assertEqual(opus["base"], 54000)
-		self.assertAlmostEqual(opus["growth"], 1500.0, delta=1)
-		self.assertEqual(opus["tier"], "top")
-		self.assertEqual(opus["floor"], 150000)	# the Claude default floor of the top tier
-		self.assertTrue(150000 <= opus["recommended"] <= 300000 and opus["recommended"] % 10000 == 0, opus)
-		self.assertTrue(opus["base"] < opus["recommended_soft"] < opus["recommended"], opus)
-		self.assertNotIn("hard", opus)	# nothing active without a previous limit: the configured limits apply
-		self.assertGreaterEqual(opus["saving_pct"], 0)
-		self.assertIn("2 session(s)", doc["models"]["claude-sonnet-5-5"]["skipped"])
-		self.assertIn("price", doc["models"]["mystery-model-1"]["skipped"])
-		self.assertNotIn("hard", doc["models"]["mystery-model-1"])
+		"""All priced models of the role give one limit between floor and ceiling; a model without a price is named; a short session is ignored."""
+		e = rec(FIXTURE)
+		self.assertEqual([(m["model"], m["sessions"]) for m in e["models"]], [("claude-opus-5-5", 5), ("claude-sonnet-5-5", 2)])
+		self.assertEqual((e["models"][0]["base"], e["unpriced"]), (54000, ["mystery-model-1"]))
+		self.assertAlmostEqual(e["models"][0]["growth"], 1500.0, delta=1)
+		self.assertTrue(e["floor"] <= e["recommended"] <= e["ceiling"] and e["recommended"] % 10000 == 0, e)
+		self.assertIn("price for mystery-model-1", rec([r for r in FIXTURE if r["model"].startswith("mystery")])["skipped"])
 
 	def test_ceiling_and_floor(self):
-		"""A fast-growing session is capped at the configured hard limit; a slow one never goes below the floor."""
+		"""A fast-growing session is capped below the model window; a slow one never goes below twice the start context."""
 		fast = [session_row("claude-opus-5-5", 50000, 50000 + 40000 * 49, 50) for _ in range(3)]
-		self.assertEqual(rec(fast, hard=(200000, 250000))["models"]["claude-opus-5-5"]["recommended"], 250000)
+		self.assertGreater(rec(fast)["recommended"], 400000)
+		e = rec(fast, {"context_tuning": {"model_windows": {"opus": 250000}}})
+		self.assertEqual((e["models"][0]["window"], e["ceiling"], e["recommended"]), (250000, 210000, 210000))	# 250k - 34k, whole steps
 		slow = [session_row("claude-opus-5-5", 90000, 90000 + 10 * 99, 100) for _ in range(3)]
-		e = rec(slow, {"context_tuning": {"min_hard_limit": 150000}})["models"]["claude-opus-5-5"]
-		self.assertEqual(e["floor"], 180000)	# twice the start context beats the configured floor
-		self.assertEqual(e["recommended"], 180000)
-
-	def test_floor_per_tier(self):
-		"""Slow growth -> the hard limit is the tier floor: Claude top/mid 150k, light 100k (kit: top/deep 200k); an int floor applies to all tiers."""
-		def slow(model):
-			"""Return three slow-growing sessions of MODEL."""
-			return [session_row(model, 40000, 40000 + 10 * 99, 100) for _ in range(3)]
-		rows = slow("claude-opus-5-5") + slow("claude-sonnet-5-5") + slow("claude-haiku-5")
-		models = rec(rows)["models"]
-		self.assertEqual({m: (e["tier"], e["recommended"]) for m, e in models.items()},
-		                 {"claude-opus-5-5": ("top", 150000), "claude-sonnet-5-5": ("mid", 150000), "claude-haiku-5": ("light", 100000)})
-		self.assertEqual(T.tier_limit(T.tune_config({})["min_hard_limit"], "deep"), 200000)
-		tune = T.tune_config({})
-		self.assertEqual(T.tune_floor({}, tune, "claude", "claude-fable-5-1", "deep", TIERS), 200000)	# the deep tier keeps the kit floor
-		self.assertEqual(T.tune_floor({}, tune, "gpt", "gpt-5", "top", TIERS), 200000)	# other providers keep the kit floor
-		self.assertEqual(T.tune_floor({"context_tuning": {"min_hard_limit": {"top": 250000}}}, tune, "claude", "claude-opus-5-5", "top", TIERS), 250000)
-		models = rec(rows, {"context_tuning": {"min_hard_limit": 120000}})["models"]
-		self.assertEqual({e["recommended"] for e in models.values()}, {120000})
-		models = rec(rows, {"context_tuning": {"min_hard_limit": {"mid": 170000}}})["models"]
-		self.assertEqual((models["claude-sonnet-5-5"]["recommended"], models["claude-opus-5-5"]["recommended"]), (170000, 150000))
-
-	def test_ceiling_never_above_the_model_window(self):
-		"""max_hard_limit may raise the ceiling over main_context.hard, but never over the model's window; the floor obeys it too."""
-		fast = [session_row("claude-opus-5-5", 50000, 50000 + 40000 * 49, 50) for _ in range(3)]
-		self.assertEqual(rec(fast, {"context_tuning": {"max_hard_limit": 400000}})["models"]["claude-opus-5-5"]["recommended"], 400000)
-		cfg = {"context_tuning": {"max_hard_limit": 400000, "model_windows": {"opus": 250000}}}
-		e = rec(fast, cfg)["models"]["claude-opus-5-5"]
-		self.assertEqual((e["ceiling"], e["recommended"], e["window"]), (250000, 250000, 250000))
-		slow = [session_row("claude-haiku-5", 40000, 40000 + 10 * 99, 100) for _ in range(3)]
-		e = rec(slow, {"context_tuning": {"min_hard_limit": 500000}})["models"]["claude-haiku-5"]
-		self.assertEqual((e["window"], e["floor"], e["recommended"]), (200000, 200000, 200000))	# haiku window 200k
+		e = rec(slow)
+		self.assertEqual((e["floor"], e["recommended"]), (180000, 180000))
 		self.assertEqual(T.model_window("claude-opus-5-5"), 1000000)
 		self.assertIsNone(T.model_window("mystery-model-1"))
 
@@ -192,57 +154,18 @@ class Formula(unittest.TestCase):
 		"""Only sessions that ended within window_days count; window_days 0 uses all; too few recent sessions -> skipped."""
 		recent = [session_row("claude-opus-5-5", 50000, 50000 + 1000 * 99, 100, days_ago=1) for _ in range(3)]
 		old = [session_row("claude-opus-5-5", 50000, 50000 + 20000 * 99, 100, days_ago=30) for _ in range(5)]
-		e = rec(recent + old)["models"]["claude-opus-5-5"]
-		self.assertEqual((e["sessions"], e["sessions_total"]), (3, 8))
-		self.assertAlmostEqual(e["growth"], 1000.0, delta=1)
-		self.assertEqual(rec(recent + old, {"context_tuning": {"window_days": 0}})["models"]["claude-opus-5-5"]["sessions"], 8)
-		self.assertIn("0 session(s) in the window (last 7 days)", rec(old)["models"]["claude-opus-5-5"]["skipped"])
-		undated = [dict(r, start="") for r in recent]
-		self.assertIn("skipped", rec(undated)["models"]["claude-opus-5-5"])
-
-	def test_recommend_never_moves_the_active_limit(self):
-		"""The active limit stays whatever the recommendation is (close, far, outside floor and ceiling); `differs` uses change_threshold."""
-		fast = [session_row("claude-opus-5-5", 50000, 50000 + 40000 * 49, 50) for _ in range(3)]	# recommends the ceiling 300k
-		for old in (280000, 250000, 90000, 900000):	# within the threshold, beyond it, below the floor, above the ceiling
-			prev = {"models": {"claude-opus-5-5": {"hard": old, "soft": 150000}}}
-			e = rec(fast, prev=prev)["models"]["claude-opus-5-5"]
-			self.assertEqual((e["recommended"], e["hard"], e["soft"], e["previous"]), (300000, old, 150000, old))
-			self.assertNotIn("applied", e)
-		e = rec(fast, prev={"models": {"claude-opus-5-5": {"hard": 280000, "soft": 150000}}})["models"]["claude-opus-5-5"]
-		self.assertFalse(e["differs"])	# 7 % away
-		e = rec(fast, prev={"models": {"claude-opus-5-5": {"hard": 250000, "soft": 150000}}})["models"]["claude-opus-5-5"]
-		self.assertTrue(e["differs"])
-		e = rec(fast, {"context_tuning": {"change_threshold": 0.25}}, prev={"models": {"claude-opus-5-5": {"hard": 250000, "soft": 150000}}})["models"]["claude-opus-5-5"]
-		self.assertFalse(e["differs"])
-		self.assertEqual(e["hard"], 250000)
-		slow = [session_row("claude-opus-5-5", 40000, 40000 + 10 * 99, 100) for _ in range(3)]	# recommends the floor 150k
-		e = rec(slow, prev={"models": {"claude-opus-5-5": {"hard": 190000, "soft": 150000}}})["models"]["claude-opus-5-5"]
-		self.assertEqual((e["recommended"], e["hard"]), (150000, 190000))
-
-	def test_recommendation_costs(self):
-		"""The entry holds the soft recommendation and the cost per request at the recommended and (with a limit) the active hard limit."""
-		e = rec(FIXTURE, prev={"models": {"claude-opus-5-5": {"hard": 300000, "soft": 200000}}})["models"]["claude-opus-5-5"]
-		self.assertTrue(e["base"] < e["recommended_soft"] < e["recommended"])
-		self.assertGreater(e["usd_per_request"], 0)
-		self.assertLessEqual(e["usd_per_request_recommended"], e["usd_per_request"])
-		self.assertAlmostEqual(T.cost_at(e, e["recommended"]), e["usd_per_request_recommended"], delta=0.0002)
-		self.assertAlmostEqual(T.cost_at(e, 300000), e["usd_per_request"], delta=0.0002)
-		self.assertIsNone(T.cost_at(e, e["warm"]))	# not above the warm-up context
-		self.assertIsNone(T.cost_at({"skipped": "x"}, 300000))
-		self.assertNotIn("usd_per_request", rec(FIXTURE)["models"]["claude-opus-5-5"])	# no active limit, no active cost
-
-	def test_previous_limit_kept_without_data(self):
-		"""A model with too few sessions in the window keeps its previous active limit (kept) instead of losing it."""
-		old = [session_row("claude-opus-5-5", 50000, 50000 + 1000 * 99, 100, days_ago=30) for _ in range(3)]
-		e = rec(old, prev={"models": {"claude-opus-5-5": {"hard": 220000, "soft": 160000}}})["models"]["claude-opus-5-5"]
-		self.assertEqual((e["hard"], e["soft"], e.get("kept")), (220000, 160000, True))
-		self.assertIn("skipped", e)
+		e = rec(recent + old)
+		self.assertEqual(e["sessions"], 3)
+		self.assertAlmostEqual(e["models"][0]["growth"], 1000.0, delta=1)
+		self.assertEqual(rec(recent + old, {"context_tuning": {"window_days": 0}})["sessions"], 8)
+		self.assertEqual(rec(recent[:1] + old)["skipped"], "1 master session(s) in the last 7 days, 3 needed")
+		self.assertEqual(rec(recent[:1] + [dict(r, start="") for r in recent])["sessions"], 1)
 
 	def test_compaction_mode(self):
 		"""With auto_compact the restart is a compaction: one request at the limit, warm = start + overhead + summary."""
-		e = rec(FIXTURE, {"main_context": {"auto_compact": True}})["models"]["claude-opus-5-5"]
-		self.assertEqual(e["handover_requests"], 1)
-		self.assertEqual(e["warm"], e["base"] + T.DEFAULT_TUNE["overhead_tokens"] + T.DEFAULT_TUNE["summary_tokens"])
+		m = rec(FIXTURE, {"main_context": {"auto_compact": True}})["models"][0]
+		self.assertEqual(m["handover_requests"], 1)
+		self.assertEqual(m["warm"], m["base"] + T.DEFAULT_TUNE["overhead_tokens"] + T.DEFAULT_TUNE["summary_tokens"])
 
 	def test_model_tier(self):
 		"""Tier aliases of the provider table decide, then family words; unknown models get the default tier."""
@@ -259,29 +182,22 @@ class Formula(unittest.TestCase):
 		self.assertEqual(T.model_tier("mystery-model-1", "claude", TIERS), "default")
 
 	def test_disabled_by_default(self):
-		"""Without `context_tuning.enabled` the cached result is ignored; true / {"enabled": true} turn it on."""
+		"""Without `context_tuning.enabled` the hook does not recompute; true / {"enabled": true} turn it on."""
 		self.assertFalse(T.tune_config({})["enabled"])
-		self.assertFalse(T.tune_config({"main_context": {"soft": 1}})["enabled"])
-		with tempfile.TemporaryDirectory() as st:
-			T.save_tuned(st, {"models": {"m": {"hard": 150000, "soft": 120000}}}, P.write_atomic)
-			self.assertIsNone(T.tuned_limits(st, "m", {}))
-			self.assertEqual(T.tuned_limits(st, "m", ON), (120000, 150000))
-			self.assertEqual(T.tuned_limits(st, "m", {"context_tuning": True}), (120000, 150000))
-			self.assertIsNone(T.tuned_limits(st, "m", {"context_tuning": {"enabled": False}}))
-			self.assertIsNone(T.tuned_limits(st, "other", ON))
-			self.assertEqual(P.context_limits("claude", {}, {}, model="m", state=st)["master_context"], 150000)	# the Claude default
-			self.assertEqual(P.context_limits("gpt", {}, {}, model="m", state=st)["master_context"], 300000)	# the kit default
+		self.assertFalse(T.tune_config({"main_context": {"hard": 1}})["enabled"])
+		self.assertTrue(T.tune_config({"context_tuning": True})["enabled"])
+		self.assertTrue(T.tune_config(ON)["enabled"])
 
 	def test_bad_config_values_are_ignored(self):
 		"""Wrong types keep the defaults; warmup_requests is clamped to 1..START_REQUESTS."""
-		t = T.tune_config({"context_tuning": {"enabled": "yes", "window_days": "7", "min_hard_limit": "x", "warmup_requests": 99}})
+		t = T.tune_config({"context_tuning": {"enabled": "yes", "window_days": "7", "min_sessions": "x", "warmup_requests": 99}})
 		self.assertFalse(t["enabled"])
 		self.assertEqual(t["window_days"], 7)
-		self.assertEqual(t["min_hard_limit"]["top"], 200000)
+		self.assertEqual(t["min_sessions"], 3)
 		self.assertEqual(t["warmup_requests"], T.START_REQUESTS)
 
 	def test_history_lines_and_trim(self):
-		"""run_tune appends one history line per model per saved recompute (none on a dry run); the file is cut to max lines."""
+		"""run_tune appends one history line per provider and role per saved recompute (none on a dry run); the file is cut to max lines."""
 		with tempfile.TemporaryDirectory() as st:
 			with open(os.path.join(st, "session-stats.jsonl"), "w") as f:
 				f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
@@ -290,62 +206,27 @@ class Formula(unittest.TestCase):
 			T.run_tune(st, ON, P)
 			T.run_tune(st, ON, P)
 			rows = T.read_history(st, 0)
-			n_models = len(T.load_tuned(st)["models"])
-			self.assertEqual(len(rows), 2 * n_models)
-			opus = T.read_history(st, 5, "claude-opus-5-5")
-			self.assertEqual(len(opus), 2)
-			self.assertIsNone(opus[0].get("previous"))
-			self.assertEqual(opus[1].get("previous"), opus[0].get("hard"))
-			for k in ("ts", "recommended", "recommended_soft", "sessions", "base", "warm", "growth", "restart_usd"):
-				self.assertIn(k, opus[1])
+			self.assertEqual([(r["provider"], r["role"]) for r in rows], [("claude", "master"), ("claude", "agent")] * 2)
+			self.assertEqual((T.read_history(st, 5, "claude"), T.read_history(st, 5, "gpt")), (rows, []))
+			for k in ("ts", "recommended", "floor", "ceiling", "sessions", "restart"):
+				self.assertIn(k, rows[0])
+			self.assertIn("skipped", rows[1])
 			for _ in range(10):
 				T.append_history(st, T.load_tuned(st), max_lines=3)
 			self.assertLess(len(T.read_history(st, 0)), 10)
 
-	def test_active_summary(self):
-		"""active_summary lists the active limits (the dashboard context panel serves it as `tuning`) and says when tuning is off."""
-		with tempfile.TemporaryDirectory() as st:
-			self.assertEqual(T.active_summary(st, ON), {"enabled": True, "computed": "", "models": {}})
-			T.save_tuned(st, {"computed": "2026-01-02T03:04:05", "models": {"a-model": {"hard": 150000, "soft": 120000},
-			             "claude-opus-5-5": {"hard": 200000, "soft": 150000}, "skipped-model": {"skipped": "x"}}}, P.write_atomic)
-			s = T.active_summary(st, ON)
-			self.assertEqual(sorted(s["models"]), ["a-model", "claude-opus-5-5"])
-			self.assertEqual((s["models"]["claude-opus-5-5"]["hard"], s["models"]["claude-opus-5-5"]["soft"]), (200000, 150000))
-			self.assertEqual((s["models"]["a-model"]["hard"], s["models"]["a-model"]["soft"]), (150000, 120000))
-			self.assertEqual(s["computed"], "2026-01-02T03:04:05")
-			self.assertFalse(T.active_summary(st, {})["enabled"])
-
 	def test_context_limits_precedence(self):
-		"""Dashboard rule > tuned > config; without model/state the old result is unchanged."""
+		"""Dashboard rule > config; a recommendation is never the limit in use, also with the tuning on."""
 		with tempfile.TemporaryDirectory() as st:
-			T.save_tuned(st, {"models": {"m": {"hard": 150000, "soft": 110000}}}, P.write_atomic)
-			cfg = {"main_context": {"soft": 200000, "hard": 300000}, "context_tuning": {"enabled": True}}
-			self.assertEqual(P.context_limits("claude", cfg, {})["master_context"], 300000)
-			tuned = P.context_limits("claude", cfg, {}, model="m", state=st)
-			self.assertEqual((tuned["master_soft"], tuned["master_context"], tuned.get("tuned")), (110000, 150000, True))
+			with open(os.path.join(st, "session-stats.jsonl"), "w") as f:
+				f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
+			self.assertTrue(T.run_tune(st, ON, P)["providers"]["claude"]["master"]["recommended"])
+			self.assertEqual(P.context_limits("claude", ON, {}, state=st)["master_context"], 150000)
+			cfg = dict(ON, main_context={"hard": 300000})
+			self.assertEqual(P.context_limits("claude", cfg, {}, state=st)["master_context"], 300000)
 			rule = {"provider_rules": {"claude": {"master_context": 90000}}}
-			self.assertEqual(P.context_limits("claude", cfg, rule, model="m", state=st)["master_context"], 90000)
-
-	def test_claude_window(self):
-		"""The window is >= 100000 and >= sub-agent cap + margin; apply keeps other keys and refuses a non-object file."""
-		self.assertEqual(T.claude_window(120000, 150000), 150000 + T._providers().get_provider("claude").COMPACT_MARGIN)
-		self.assertEqual(T.claude_window(300000, 150000), 300000)
-		self.assertEqual(T.claude_window(50000, 20000), 100000)
-		with tempfile.TemporaryDirectory() as d:
-			p = os.path.join(d, "settings.local.json")
-			with open(p, "w") as f:
-				json.dump({"permissions": {"allow": ["Bash(ls)"]}, "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}, f)
-			ch = T.apply_claude_windows(p, {"claude-opus-5-5": 185000}, P.write_atomic)
-			self.assertEqual(ch, [("claude-opus-5-5", None, 185000)])
-			doc = jload(p)
-			self.assertEqual(doc["permissions"], {"allow": ["Bash(ls)"]})
-			self.assertEqual(doc["modelSettings"]["claude-opus-5-5"], {"effortLevel": "high", "autoCompactWindow": 185000})
-			self.assertEqual(T.apply_claude_windows(p, {"claude-opus-5-5": 185000}, P.write_atomic), [])
-			with open(p, "w") as f:
-				f.write("[1, 2]")
-			with self.assertRaises(ValueError):
-				T.apply_claude_windows(p, {"claude-opus-5-5": 185000}, P.write_atomic)
-			self.assertEqual(text(p), "[1, 2]")
+			for model in ("claude-opus-5-5", "claude-sonnet-5-5", None):
+				self.assertEqual(P.context_limits("claude", cfg, rule, model=model, state=st)["master_context"], 90000)
 
 
 class StartRequests(unittest.TestCase):
@@ -362,14 +243,14 @@ class StartRequests(unittest.TestCase):
 					f.write(json.dumps({"type": "assistant", "message": {"id": "m%d" % i, "model": "claude-opus-5-5", "usage": u,
 					                    "content": []}}) + "\n")
 			row = S.analyse(p, "session")
-			self.assertNotIn("start_requests", S.analyse(p, "agent"))	# sub-agent rows stay small
+			self.assertEqual(S.analyse(p, "agent")["start_requests"], row["start_requests"])	# a successor's warm-up is measured too
 		self.assertEqual(row["requests"], 25)
 		self.assertEqual(len(row["start_requests"]), S.START_REQUESTS)
 		self.assertEqual(S.START_REQUESTS, T.START_REQUESTS)
 		self.assertEqual(row["start_requests"][0], [10, 50000, 900, 40])
 		self.assertEqual(row["start_requests"][19], [10, 69000, 900, 59])
-		e = rec([dict(row, file="r%d" % i, start=iso_utc(1), peak_context=200000) for i in range(3)])["models"]["claude-opus-5-5"]
-		self.assertEqual((e["measured"], e["warm"]), (3, 10 + 59000 + 900))
+		m = rec([dict(row, session="s", start=iso_utc(1), peak_context=200000) for i in range(3)])["models"][0]
+		self.assertEqual(m["warm"], 10 + 59000 + 900)
 
 
 class Project(unittest.TestCase):
@@ -468,20 +349,13 @@ class TuneCommand(Project):
 		rc, out, err = self.run_k("master.py", "context-tune", "--json")
 		self.assertEqual(rc, 0, err)
 		doc = json.loads(out)
-		self.assertIn("recommended", doc["models"]["claude-opus-5-5"])
-		self.assertNotIn("hard", doc["models"]["claude-opus-5-5"])	# the command only recommends
+		master = doc["providers"]["claude"]["master"]
+		self.assertGreater(master["recommended"], 0)
 		self.assertEqual(doc["ledger_rows"], len(FIXTURE))
-		self.assertEqual(jload(os.path.join(self.state, "context-limits.json"))["models"]["claude-opus-5-5"]["recommended"],
-		                 doc["models"]["claude-opus-5-5"]["recommended"])
-		with open(os.path.join(self.proj, "CLAUDE.md"), "w") as f:
-			f.write("x" * 8000)	# ~2k tokens loaded at session start
+		self.assertEqual(jload(os.path.join(self.state, "context-limits.json"))["providers"], doc["providers"])
 		rc, out, err = self.run_k("master.py", "context-tune")
-		self.assertIn("claude-opus-5-5", out)
-		self.assertIn("autoCompactWindow", out)
-		self.assertIn("start-load estimate: ~2k tokens", out)
-		for part in ("tuning is off", "inputs: start 54k", "restart $", "recommended: ", "optimum", "floor 150k", "cost per useful request",
-		             "no active limit", "apply: master.py context-tune --apply claude-opus-5-5",
-		             "restart = new session (warm-up 10 requests + handover)", "start-load estimate"):
+		for part in ("limit 150,000 (default)", "recommended " + format(master["recommended"], ","), "claude-opus-5-5 85 %", "autoCompactWindow",
+		             "no recommendation: 1 sub-agent session(s) in the last 7 days, 3 needed", "apply: master.py context-tune --apply claude:master"):
 			self.assertIn(part, out)
 		rc, out, err = self.run_k("master.py", "context-tune", "--bogus")
 		self.assertEqual(rc, 2)
@@ -496,19 +370,19 @@ class TuneCommand(Project):
 		for args in (("--dry-run",), (), ()):
 			self.assertEqual(self.run_k("master.py", "context-tune", *args)[0], 0)
 		hist = os.path.join(self.state, T.HISTORY_FILE)
-		self.assertEqual(len(text(hist).splitlines()), 2 * 3)	# two saved recomputes x three models
-		rc, out, err = self.run_k("master.py", "context-tune", "--history", "4")
+		self.assertEqual(len(text(hist).splitlines()), 2 * 2)	# two saved recomputes x two roles
+		rc, out, err = self.run_k("master.py", "context-tune", "--history", "3")
 		self.assertEqual(rc, 0, err)
-		self.assertIn("newest 4 line(s)", out)
-		self.assertIn("trend claude-opus-5-5", out)
-		self.assertIn("(recommended ", out)	# no limit is active: the history shows the recommendation only
-		rc, out, err = self.run_k("master.py", "context-tune", "--history", "--model", "claude-opus-5-5", "--json")
+		self.assertIn("newest 3 line(s)", out)
+		self.assertIn("trend claude master", out)
+		self.assertIn("skipped: 1 sub-agent session(s)", out)
+		rc, out, err = self.run_k("master.py", "context-tune", "--history", "--provider", "claude", "--json")
 		self.assertEqual(rc, 0, err)
 		rows = [json.loads(l) for l in out.splitlines()]
-		self.assertEqual([r["model"] for r in rows], ["claude-opus-5-5"] * 2)
+		self.assertEqual([r["role"] for r in rows], ["master", "agent"] * 2)
 
-	def test_apply_claude_writes_model_windows(self):
-		"""--apply-claude --settings FILE writes modelSettings.<model>.autoCompactWindow; --dry-run writes nothing."""
+	def test_apply_claude_writes_one_window(self):
+		"""--apply-claude --settings FILE writes one top-level autoCompactWindow for all models; --dry-run writes nothing."""
 		with open(os.path.join(self.state, "session-stats.jsonl"), "w") as f:
 			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
 		target = os.path.join(self.tmp, "s.json")
@@ -518,9 +392,8 @@ class TuneCommand(Project):
 		self.assertFalse(os.path.exists(os.path.join(self.state, "context-limits.json")))
 		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--settings", target)
 		self.assertEqual(rc, 0, err)
-		ms = jload(target)["modelSettings"]
-		self.assertEqual(ms["claude-opus-5-5"]["autoCompactWindow"], 150000 + 34000)	# its recommendation + the Claude buffer
-		self.assertNotIn("gpt-5", ms)
+		self.assertEqual(jload(target)["autoCompactWindow"], 150000 + 34000)	# the master limit + the host margin
+		self.assertNotIn("modelSettings", jload(target))	# no window per model
 		self.assertNotIn("outputStyle", jload(target))	# the style goes only into the project's .claude/settings.local.json
 		self.assertNotIn("deniedMcpServers", jload(target))	# so do the built-in MCP server switches
 
@@ -576,23 +449,20 @@ class TuneCommand(Project):
 			json.dump({}, f)
 		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "output-style,windows")
 		self.assertEqual(rc, 0, err)
-		self.assertEqual(jload(local), {"outputStyle": "Concise"})
+		self.assertEqual(jload(local), {"autoCompactWindow": 184000, "outputStyle": "Concise"})	# "windows": the one window of all models
 		for bad in (["--apply-claude", "--only", "nothing"], ["--apply-claude", "--only", ","], ["--only", "builtin-mcp"],
 		            ["--apply-gemini", "--only", "builtin-mcp"]):
 			rc, out, err = self.run_k("master.py", "context-tune", *bad)
 			self.assertEqual(rc, 2, bad)
 			self.assertIn("--only needs --apply-claude", err)
-		self.assertEqual(jload(local), {"outputStyle": "Concise"})
+		self.assertEqual(jload(local), {"autoCompactWindow": 184000, "outputStyle": "Concise"})
 
 
 class HookTuningOffByDefault(Project):
-	"""Without `context_tuning.enabled` the hook neither uses a cached result nor recomputes one."""
+	"""Without `context_tuning.enabled` the hook does not recompute."""
 
-	def test_cached_result_ignored_and_no_recompute(self):
-		"""A cached 100k limit does not trigger at 105k, and a ledger does not make the hook write context-limits.json."""
-		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 100000, "soft": 80000}}}, P.write_atomic)
-		self.assertEqual(self.prompt(self.claude_transcript("d", 105000)), "")
-		os.remove(T.tuned_path(self.state))
+	def test_no_recompute(self):
+		"""A ledger does not make the hook write context-limits.json."""
 		with open(os.path.join(self.state, "session-stats.jsonl"), "w") as f:
 			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
 		self.prompt(self.claude_transcript("a", 50000))
@@ -601,47 +471,43 @@ class HookTuningOffByDefault(Project):
 
 
 class HookDefault(Project):
-	"""Tuning on, without auto_compact: the hard limit keeps the hand-over banner; a tuned limit moves the threshold."""
+	"""Tuning on, without auto_compact: the hard limit keeps the hand-over banner; the tuning only recommends."""
 
 	CONFIG = {"context_tuning": {"enabled": True}}
 
 	def test_below_and_at_the_limits(self):
-		"""Claude defaults 115k / 150k: 100k nothing; 120k soft; 160k banner; a tuned 100k limit makes 105k a hard hit."""
+		"""Default 150k: nothing at 100k and 149k; 160k banner; a file with per-model limits of an older kit changes nothing."""
 		self.assertEqual(self.prompt(self.claude_transcript("a", 100000)), "")
-		self.assertIn("suggest a new session", self.prompt(self.claude_transcript("b", 120000)))
+		self.assertEqual(self.prompt(self.claude_transcript("b", 149000)), "")
 		self.assertIn("TIME FOR NEW SESSION!", self.prompt(self.claude_transcript("c", 160000)))
 		T.save_tuned(self.state, {"models": {"claude-opus-5-5": {"hard": 100000, "soft": 80000}}}, P.write_atomic)
-		out = self.prompt(self.claude_transcript("d", 105000))
-		self.assertIn(">= 100k", out)
-		self.assertIn("TIME FOR NEW SESSION!", out)
-		self.assertEqual(self.prompt(self.claude_transcript("e", 105000, model="claude-sonnet-5-5")), "")	# other model: not tuned
+		self.assertEqual(self.prompt(self.claude_transcript("d", 105000)), "")
 
 	def test_hook_retunes_when_stale(self):
 		"""No cached result + a ledger -> the prompt hook computes context-limits.json itself."""
 		with open(os.path.join(self.state, "session-stats.jsonl"), "w") as f:
 			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
 		self.prompt(self.claude_transcript("a", 50000))
-		self.assertIn("claude-opus-5-5", jload(os.path.join(self.state, "context-limits.json"))["models"])
-		self.assertEqual(len(T.read_history(self.state, 0)), 3)	# one history line per model
+		self.assertGreater(T.load_tuned(self.state)["providers"]["claude"]["master"]["recommended"], 0)
+		self.assertEqual(len(T.read_history(self.state, 0)), 2)	# one history line per role
 		self.prompt(self.claude_transcript("b", 50000))	# fresh result: no second recompute
-		self.assertEqual(len(T.read_history(self.state, 0)), 3)
+		self.assertEqual(len(T.read_history(self.state, 0)), 2)
 
 	def test_gemini_hooks_retune_when_stale(self):
-		"""Both Gemini hosts retune from the ledger and sync a configured Gemini CLI compression threshold."""
+		"""Both Gemini hosts recompute the recommendation from the ledger and leave the configured Gemini CLI settings file alone."""
 		cfg = {"context_tuning": {"enabled": True}, "main_context": {"auto_compact": {"gemini_settings": ".gemini/settings.json"}}}
 		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), json.dumps(cfg))
 		row = session_row("gemini-2.5-pro", 40000, 140000, 50, provider="gemini")
 		P.write_atomic(os.path.join(self.state, "session-stats.jsonl"), json.dumps(row) + "\n")
 		self.antigravity_transcript("tune", 40000)
 		self.antigravity_prompt("tune")
-		self.assertIn("gemini-2.5-pro", jload(T.tuned_path(self.state))["models"])
+		self.assertIn("gemini", T.load_tuned(self.state)["providers"])
 		settings = os.path.join(self.proj, ".gemini", "settings.json")
-		self.assertEqual(jload(settings)["model"]["compressionThreshold"], 0.345)
+		self.assertFalse(os.path.exists(settings))	# recommend only
 		os.remove(T.tuned_path(self.state))
-		os.remove(settings)
 		self.prompt(self.gemini_transcript("tune", 40000), event="BeforeAgent")
-		self.assertIn("gemini-2.5-pro", jload(T.tuned_path(self.state))["models"])
-		self.assertEqual(jload(settings)["model"]["compressionThreshold"], 0.345)
+		self.assertIn("gemini", T.load_tuned(self.state)["providers"])
+		self.assertFalse(os.path.exists(settings))
 
 
 class HookCompact(Project):
@@ -650,7 +516,7 @@ class HookCompact(Project):
 	CONFIG = {"main_context": {"auto_compact": {"enabled": True}}}
 
 	def test_compact_message_per_provider(self):
-		"""At the hard limit: Claude and Codex -> /compact, Gemini CLI -> /compress; below soft -> nothing."""
+		"""At the hard limit: Claude and Codex -> /compact, Gemini CLI -> /compress; below it -> nothing."""
 		out = self.prompt(self.claude_transcript("c", 310000))
 		self.assertIn("COMPACT NOW", out)
 		self.assertIn("type `/compact`", out)
@@ -659,22 +525,21 @@ class HookCompact(Project):
 		self.assertIn("type `/compact`", self.prompt(self.codex_transcript("x", 310000)))
 		self.assertIn("type `/compress`", self.prompt(self.gemini_transcript("g", 310000), event="BeforeAgent"))
 		self.assertEqual(self.prompt(self.codex_transcript("y", 100000)), "")
-		self.assertIn("at 150k the session compacts", self.prompt(self.claude_transcript("s", 120000)))	# the Claude defaults
-		self.assertIn("at 300k the session compacts", self.prompt(self.codex_transcript("t", 250000)))	# other providers: 200k / 300k
+		self.assertEqual(self.prompt(self.claude_transcript("s", 149000)), "")
+		for path in (self.claude_transcript("u", 150000), self.codex_transcript("v", 150000)):	# one default for every provider
+			self.assertIn("CONTEXT 150k >= 150k", self.prompt(path))
 
 	def test_antigravity_limits_and_transcript_fallback(self):
 		"""Resolve the conversation's brain transcript by payload or environment and request /compact at the hard limit."""
 		self.antigravity_transcript("default-brain", 100000)
 		self.assertEqual(self.antigravity_prompt("default-brain"), "")
-		self.antigravity_transcript("default-brain", 200000)
-		out = self.antigravity_prompt("default-brain")
-		self.assertIn("keep the handover current", out)
-		self.assertNotIn("COMPACT NOW", out)
+		self.antigravity_transcript("default-brain", 149000)
+		self.assertNotIn("COMPACT NOW", self.antigravity_prompt("default-brain"))
 		brain = os.path.join(self.tmp, "custom-brain")
 		p = self.antigravity_transcript("env-id", 300000, brain=brain)
 		env = dict(self.env, ANTIGRAVITY_BRAIN_DIR=brain, ANTIGRAVITY_CONVERSATION_ID="env-id")
 		out = self.antigravity_prompt(env=env)
-		self.assertIn("CONTEXT 300k >= 300k", out)
+		self.assertIn("CONTEXT 300k >= 150k", out)
 		self.assertIn("COMPACT NOW", out)
 		self.assertIn("TIME TO COMPACT: type /compact", out)
 		self.assertNotIn("/compress", out)
@@ -684,21 +549,22 @@ class HookCompact(Project):
 		self.assertEqual(T.compact_command("gemini", "antigravity"), "/compact")
 		self.assertEqual(T.compact_command("gemini", "gemini-cli"), "/compress")
 
-	def test_antigravity_applied_model_limit_and_guard(self):
-		"""The resolved transcript selects an applied model limit and lets the handover guard see the soft crossing."""
-		model = "gemini-2.5-pro"
-		T.apply_limits(self.state, self.CONFIG, model, 150000, 100000, P.write_atomic, provider="gemini")
+	def test_antigravity_provider_limit_and_guard(self):
+		"""The resolved transcript selects the provider's master limit and lets the handover guard see the crossing."""
+		P.write_atomic(os.path.join(self.state, "general-settings.json"), json.dumps({"provider_rules": {"gemini": {"master_context": 110000}}}))
 		handover = os.path.join(self.proj, "docs", "handover.md")
 		P.write_atomic(handover, "# Handover\n")
 		os.utime(handover, (1, 1))
+		self.antigravity_transcript("guard", 100000)
+		self.assertNotIn("CRITICAL: write handover", self.antigravity_prompt("guard"))
 		self.antigravity_transcript("guard", 120000)
 		out = self.antigravity_prompt("guard")
-		self.assertIn("soft 100k, hard 150k", out)
+		self.assertIn("CONTEXT 120k >= 110k", out)
 		self.assertIn("CRITICAL: write handover", out)
 		os.utime(handover, None)
-		self.assertNotIn("CRITICAL: write handover", self.antigravity_prompt("guard"))
-		self.antigravity_transcript("guard", 150000)
-		self.assertIn("TIME TO COMPACT: type /compact", self.antigravity_prompt("guard"))
+		out = self.antigravity_prompt("guard")
+		self.assertNotIn("CRITICAL: write handover", out)
+		self.assertIn("TIME TO COMPACT: type /compact", out)
 
 	def test_unknown_provider_falls_back_to_the_banner(self):
 		"""A provider without a compaction command keeps the hand-over banner."""
@@ -855,209 +721,91 @@ class CompactionSafety(Project):
 
 
 class ApplyLimits(unittest.TestCase):
-	"""The tuning only recommends; apply_limits makes a model's limit active, validated, locked, and kept by every recompute."""
-
-	OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
+	"""The tuning only recommends; apply_role_limits writes the limit of one role into the provider rules, and every recompute leaves it."""
 
 	def setUp(self):
-		"""Create a state folder with a fixture ledger (opus: 5 sessions, sonnet: 3) and run the first recompute."""
+		"""Create a state folder with a fixture ledger (five master sessions, three sub-agents) and run the first recompute."""
 		self.st = tempfile.mkdtemp(prefix="kitapply-")
 		self.addCleanup(shutil.rmtree, self.st, True)
-		self.rows = FIXTURE + [session_row(self.SONNET, 40000, 40000 + 1500 * 99, 100) for _ in range(3)]
-		self.write_ledger(self.rows)
-		self.doc = T.run_tune(self.st, ON, P)
-
-	def write_ledger(self, rows):
-		"""Write ROWS as the statistics ledger of the state folder."""
 		with open(os.path.join(self.st, "session-stats.jsonl"), "w") as f:
-			f.write("".join(json.dumps(r) + "\n" for r in rows))
+			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE + [session_row("claude-sonnet-5-5", 40000, 190000, 100, kind="agent") for _ in range(3)]))
+		self.doc = T.run_tune(self.st, ON, P)["providers"]["claude"]
 
-	def entry(self, model=None):
-		"""Return the saved tuning entry of MODEL (opus by default)."""
-		return T.load_tuned(self.st)["models"][model or self.OPUS]
-
-	def test_first_recompute_activates_nothing(self):
-		"""Without a previous limit neither model gets an active limit; the hooks and the dashboard keep the configured ones."""
-		for model in (self.OPUS, self.SONNET):
-			e = self.entry(model)
-			self.assertIn("recommended", e)
-			self.assertNotIn("hard", e)
-			self.assertIsNone(T.tuned_limits(self.st, model, ON))
-			self.assertEqual(P.context_limits("claude", {}, {}, model=model, state=self.st)["master_context"], 150000)
+	def limits(self):
+		"""Return the (master, sub-agent) limits in use of the provider claude."""
+		settings = P.saved_settings(self.st, ON)
+		return tuple(P.role_limit("claude", role, ON, settings)["tokens"] for role in ("master", "agent"))
 
 	def test_apply_then_recompute_keeps_the_limit(self):
-		"""An applied limit survives recomputes with a far recommendation, other statistics and a model without statistics."""
-		T.apply_limits(self.st, ON, self.OPUS, 123000, 91000, P.write_atomic, provider="claude")
-		T.apply_limits(self.st, ON, "ghost-model", 150000, 100000, P.write_atomic, provider="claude")
-		fast = [session_row(self.OPUS, 50000, 50000 + 40000 * 49, 50) for _ in range(5)]	# recommends the ceiling
-		self.write_ledger(fast)
+		"""The first recompute activates nothing; each applied role keeps its limit in later recomputes, None goes back to the default."""
+		self.assertEqual(self.limits(), (150000, 150000))
+		T.apply_role_limits(self.st, self.st, ON, "claude", {"master": 123000}, P)
+		self.assertEqual(self.limits(), (123000, 150000))
+		T.apply_role_limits(self.st, self.st, ON, "claude", {"agent": self.doc["agent"]["recommended"]}, P)
 		T.run_tune(self.st, ON, P)
-		e = self.entry()
-		self.assertEqual((e["hard"], e["soft"], e["applied"], e["previous"]), (123000, 91000, True, 123000))
-		self.assertEqual(e["recommended"], 150000)	# the ceiling: the Claude default hard limit
-		self.assertTrue(e["differs"])
-		self.assertEqual(T.applied_limits(self.st, self.OPUS), (91000, 123000))
-		ghost = self.entry("ghost-model")
-		self.assertEqual((ghost["hard"], ghost["soft"], ghost["applied"], ghost.get("kept")), (150000, 100000, True, True))
-		self.assertNotIn("hard", self.entry(self.SONNET) if self.SONNET in T.load_tuned(self.st)["models"] else {})
-
-	def test_apply_keeps_everything_else_and_logs(self):
-		"""apply_limits changes hard, soft, applied only (other entries and fields stay) and appends one history line."""
-		before = T.load_tuned(self.st)
-		n = len(T.read_history(self.st, 0))
-		e = T.apply_limits(self.st, ON, self.OPUS, 210000, 160000, P.write_atomic)
-		after = T.load_tuned(self.st)
-		self.assertEqual(e, after["models"][self.OPUS])
-		self.assertEqual({k: v for k, v in after["models"][self.OPUS].items() if k not in ("hard", "soft", "applied", "previous")},
-		                 {k: v for k, v in before["models"][self.OPUS].items() if k not in ("hard", "soft", "applied", "previous")})
-		self.assertEqual(after["models"][self.SONNET], before["models"][self.SONNET])
-		hist = T.read_history(self.st, 0)
-		self.assertEqual(len(hist), n + 1)
-		self.assertEqual((hist[-1]["model"], hist[-1]["hard"], hist[-1]["applied"]), (self.OPUS, 210000, True))
-		T.apply_limits(self.st, ON, self.OPUS, 220000, 170000, P.write_atomic)
-		self.assertEqual(self.entry()["previous"], 210000)
-
-	def test_apply_validation(self):
-		"""Not positive whole numbers, soft above hard, hard above the model window, no model: ValueError, nothing written."""
-		raw = text(T.tuned_path(self.st))
-		for model, hard, soft in ((self.OPUS, 0, 0), (self.OPUS, -5, -9), (self.OPUS, True, 1), (self.OPUS, "200000", 100000),
-		                          (self.OPUS, 200000, 1.5), (self.OPUS, 100000, 150000), ("claude-haiku-5", 250000, 100000),
-		                          (self.OPUS, 2000000, 100000), ("", 200000, 100000), (None, 200000, 100000)):
-			with self.assertRaises(ValueError, msg=(model, hard, soft)):
-				T.apply_limits(self.st, ON, model, hard, soft, P.write_atomic)
-		self.assertEqual(text(T.tuned_path(self.st)), raw)
-		self.assertEqual(T.check_limits(ON, "claude-haiku-5", 200000, 200000), (200000, 200000))
-		T.apply_limits(self.st, {"context_tuning": {"model_windows": {"opus": 400000}}}, self.OPUS, 400000, 300000, P.write_atomic)
-		with self.assertRaises(ValueError):
-			T.check_limits({"context_tuning": {"model_windows": {"opus": 400000}}}, self.OPUS, 400001, 300000)
-
-	def test_priority(self):
-		"""applied > provider-wide rule > not-applied active limit (tuning on) > configured; applied works with the tuning off."""
-		model = self.OPUS
-		cfg_off = {"main_context": {"soft": 200000, "hard": 300000}}
-		cfg_on = dict(cfg_off, context_tuning={"enabled": True})
-		rule = {"provider_rules": {"claude": {"master_context": 90000, "master_soft": 70000}}}
-		got = lambda cfg, settings, m=model: P.context_limits("claude", cfg, settings, model=m, state=self.st)
-		doc = T.load_tuned(self.st)
-		doc["models"][model].update({"hard": 150000, "soft": 110000})	# an active limit of an older version: not applied
-		T.save_tuned(self.st, doc, P.write_atomic)
-		self.assertEqual((got(cfg_off, {})["master_context"], got(cfg_off, {})["master_soft"]), (300000, 200000))
-		tuned = got(cfg_on, {})
-		self.assertEqual((tuned["master_context"], tuned["master_soft"], tuned.get("tuned"), tuned.get("applied")), (150000, 110000, True, None))
-		self.assertEqual(got(cfg_on, rule)["master_context"], 90000)	# provider-wide beats a not-applied limit
-		self.assertEqual(got(cfg_on, rule)["master_soft"], 70000)
-		T.apply_limits(self.st, cfg_off, model, 240000, 170000, P.write_atomic)
-		for cfg in (cfg_off, cfg_on):
-			for settings in ({}, rule):
-				a = got(cfg, settings)
-				self.assertEqual((a["master_context"], a["master_soft"], a.get("applied")), (240000, 170000, True))
-		other = got(cfg_on, rule, self.SONNET)	# a second model of the provider keeps its own value
-		self.assertEqual((other["master_context"], other["master_soft"], other.get("applied")), (90000, 70000, None))
-		T.apply_limits(self.st, cfg_off, self.SONNET, 120000, 80000, P.write_atomic)
-		self.assertEqual(got(cfg_off, rule, self.SONNET)["master_context"], 120000)
-		self.assertEqual(got(cfg_off, rule)["master_context"], 240000)
-		self.assertEqual(P.context_limits("claude", cfg_off, rule)["master_context"], 90000)	# no model: provider-wide as before
-
-	def test_provider_wide_soft_limit(self):
-		"""The provider-wide master_soft is used without a model limit and is never above the hard limit."""
-		cfg = {"main_context": {"soft": 200000, "hard": 300000}}
-		self.assertEqual(P.context_limits("claude", cfg, {"provider_rules": {"claude": {"master_soft": 120000}}})["master_soft"], 120000)
-		lim = P.context_limits("claude", cfg, {"provider_rules": {"claude": {"master_context": 100000, "master_soft": 120000}}})
-		self.assertEqual((lim["master_context"], lim["master_soft"]), (100000, 100000))
-
-	def test_cached_summary_lists_applied(self):
-		"""active_summary reports only models with an active limit and whether it is applied."""
-		T.apply_limits(self.st, ON, self.OPUS, 210000, 160000, P.write_atomic, provider="claude")
-		s = T.active_summary(self.st, ON)
-		self.assertEqual(sorted(s["models"]), [self.OPUS])
-		self.assertTrue(s["models"][self.OPUS]["applied"])
+		self.assertEqual(self.limits(), (123000, self.doc["agent"]["recommended"]))
+		T.apply_role_limits(self.st, self.st, ON, "claude", {"master": None}, P)
+		self.assertEqual(self.limits(), (150000, self.doc["agent"]["recommended"]))
 
 
 class ApplyCommandAndHook(Project):
-	"""`context-tune --apply`, the native Claude window, and the hook that recomputes a stale cache."""
+	"""`context-tune --apply PROVIDER:ROLE`, the host settings, and the hook that recomputes a stale cache."""
 
 	CONFIG = {"context_tuning": {"enabled": True}}
 
-	def ledger(self, rows=None):
-		"""Write the fixture ledger (opus 5 sessions + sonnet 3 sessions) into the isolated state dir."""
-		rows = rows or FIXTURE + [session_row("claude-sonnet-5-5", 40000, 40000 + 1500 * 99, 100) for _ in range(3)]
+	def ledger(self):
+		"""Write the fixture ledger into the isolated state dir."""
 		with open(os.path.join(self.state, "session-stats.jsonl"), "w") as f:
-			f.write("".join(json.dumps(r) + "\n" for r in rows))
+			f.write("".join(json.dumps(r) + "\n" for r in FIXTURE))
 
-	def settings_file(self, doc=None):
-		"""Write the project's .claude/settings.local.json (DOC, or one that holds an opus window of 300000); return its path."""
-		path = os.path.join(self.proj, ".claude", "settings.local.json")
-		os.makedirs(os.path.dirname(path), exist_ok=True)
-		with open(path, "w") as f:
-			json.dump(doc if doc is not None else {"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 300000, "effortLevel": "high"}}}, f)
-		return path
+	def rule(self):
+		"""Return the stored provider rule of claude ({} without one)."""
+		path = os.path.join(self.state, "general-settings.json")
+		return jload(path)["provider_rules"]["claude"] if os.path.exists(path) else {}
 
 	def test_apply_command(self):
-		"""--apply MODEL makes the recommended limits active (also in --json output order), --dry-run and unknown models change nothing."""
+		"""--apply PROVIDER:ROLE makes the recommendation the limit in use; --dry-run, a role without one and unknown targets change nothing."""
 		self.ledger()
-		rc, out, err = self.run_k("master.py", "context-tune", "--dry-run", "--apply", "claude-opus-5-5")
+		rc, out, err = self.run_k("master.py", "context-tune", "--dry-run", "--apply", "claude:master")
 		self.assertEqual(rc, 0, err)
 		self.assertIn("dry run, nothing written", out)
-		self.assertFalse(os.path.exists(T.tuned_path(self.state)))
-		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude-nope")
-		self.assertEqual(rc, 2)
-		self.assertIn("no recommendation for claude-nope", err)
-		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")
+		for target, line in (("claude:agent", "1 sub-agent session(s)"), ("claude-opus-5-5", "use PROVIDER:master"), ("claude:research", "use PROVIDER:master")):
+			rc, out, err = self.run_k("master.py", "context-tune", "--dry-run", "--apply", target)
+			self.assertEqual(rc, 2, target)
+			self.assertIn("no recommendation for %s: %s" % (target, line), err)
+		self.assertEqual((os.path.exists(T.tuned_path(self.state)), self.rule()), (False, {}))
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude:master")
 		self.assertEqual(rc, 0, err)
-		e = jload(T.tuned_path(self.state))["models"]["claude-opus-5-5"]
-		self.assertEqual((e["hard"], e["soft"], e["applied"]), (e["recommended"], e["recommended_soft"], True))
-		self.assertIn("(active, applied)", out)
-		self.assertNotIn("hard", jload(T.tuned_path(self.state))["models"]["claude-sonnet-5-5"])
-		rc, out, err = self.run_k("master.py", "context-tune")
-		self.assertNotIn("apply: master.py context-tune --apply claude-opus-5-5", out)	# matches now: no hint
-		self.assertIn("apply: master.py context-tune --apply claude-sonnet-5-5", out)
-		self.assertIn("(applied)", out)
+		self.assertEqual(self.rule(), {"master_context": T.load_tuned(self.state)["providers"]["claude"]["master"]["recommended"]})
+		self.assertNotIn("--apply claude:master", self.run_k("master.py", "context-tune")[1])	# matches now: no hint
 		self.assertEqual(self.run_k("master.py", "context-tune", "--apply")[0], 2)
 
-	def test_native_window_only_when_present(self):
-		"""The Claude window moves only when the settings file already holds one for the model; nothing is created otherwise."""
+	def test_apply_moves_only_an_existing_window(self):
+		"""--apply claude:master moves the top-level window it finds; a missing, a per-model or a damaged settings file stays as it is."""
 		self.ledger()
 		path = os.path.join(self.proj, ".claude", "settings.local.json")
-		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")
-		self.assertEqual(rc, 0, err)
-		self.assertFalse(os.path.exists(path))	# no file: not created
-		self.assertNotIn("native window", out)
-		self.settings_file({"modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 250000}}, "other": 1})
-		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")
-		self.assertEqual(jload(path), {"modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 250000}}, "other": 1})	# no window for opus
-		self.settings_file()
-		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")
-		self.assertEqual(rc, 0, err)
-		doc = jload(path)
-		hard = jload(T.tuned_path(self.state))["models"]["claude-opus-5-5"]["hard"]
-		self.assertEqual(doc["modelSettings"]["claude-opus-5-5"]["effortLevel"], "high")
-		self.assertEqual(doc["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"], T.claude_window(hard + 45000, 150000))
-		self.assertIn("native window claude-opus-5-5 300000", out)
-		self.assertIn("open sessions need a restart", out)
-		self.settings_file({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "x"}}})
-		self.assertEqual(self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")[0], 0)
-		self.assertEqual(jload(path)["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"], "x")	# not a number: left alone
-		with open(path, "w") as f:
-			f.write("[1]")
-		self.assertEqual(self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")[0], 0)
-		self.assertEqual(text(path), "[1]")
+		self.assertEqual(self.run_k("master.py", "context-tune", "--apply", "claude:master")[0], 0)
+		self.assertFalse(os.path.exists(path))
+		os.makedirs(os.path.dirname(path))
+		for doc in ({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 300000}}}, [1], {"autoCompactWindow": 300000, "other": 1}):
+			P.write_atomic(path, json.dumps(doc))
+			rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude:master")
+			self.assertEqual(rc, 0, err)
+			if "other" in doc:
+				doc["autoCompactWindow"] = self.rule()["master_context"] + P.HOST_MARGIN
+			self.assertEqual(jload(path), doc)
 
 	def test_stale_cache_recompute_keeps_the_limit(self):
-		"""A stale cache is recomputed by the prompt hook; the applied limit stays and the hook uses it."""
+		"""A stale cache is recomputed by the prompt hook; the applied limit stays."""
 		self.ledger()
-		self.assertEqual(self.run_k("master.py", "context-tune", "--apply", "claude-opus-5-5")[0], 0)
-		e = jload(T.tuned_path(self.state))["models"]["claude-opus-5-5"]
-		applied = (e["hard"], e["soft"])
-		fast = [session_row("claude-opus-5-5", 50000, 50000 + 40000 * 49, 50) for _ in range(5)]
-		self.ledger(fast)
+		self.assertEqual(self.run_k("master.py", "context-tune", "--apply", "claude:master")[0], 0)
+		before = self.rule()
+		self.ledger()
 		old = time.time() - 3 * 86400
 		os.utime(T.tuned_path(self.state), (old, old))	# stale: older than max_age_hours and older than the ledger
-		out = self.prompt(self.claude_transcript("a", applied[1] + 1000))
-		e2 = jload(T.tuned_path(self.state))["models"]["claude-opus-5-5"]
-		self.assertEqual((e2["hard"], e2["soft"], e2["applied"]), (applied[0], applied[1], True))
-		self.assertEqual(e2["recommended"], 150000)	# the ceiling: the Claude default hard limit
-		self.assertIn("suggest a new session", out)	# the applied soft limit is used by the hook
-		self.assertGreater(len(T.read_history(self.state, 0)), 3)	# the hook did recompute
+		self.prompt(self.claude_transcript("a", 90000))
+		self.assertEqual(self.rule(), before)
+		self.assertEqual(len(T.read_history(self.state, 0)), 4)	# the hook did recompute
 
 
 load_tests = tkit.load_shard

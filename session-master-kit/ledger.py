@@ -54,7 +54,8 @@ from smk.ledger.places import (
 )
 from smk.ledger.store import (
 	_LEDGER_WARNED, read_jsonl, _is_event, ledger_events, project_ids, ledger_damaged_lines, BATCH_SECONDS, ts_now, _LEDGER_LOCK_HELD,
-	_LEDGER_THREAD_LOCK, _atomic_write_bytes, _open_read, _ledger_flock_path, _with_ledger_lock, kit_checkout_guard, master_only_write
+	_LEDGER_THREAD_LOCK, _atomic_write_bytes, _open_read, _ledger_flock_path, _with_ledger_lock, kit_checkout_guard, master_only_write,
+	file_claims, claims_transaction
 )
 from smk.ledger.entries import (
 	_q_block, task_ids, tasks_text, _with_tasks, PROJECT_UNDECIDED, task_project, _named_home_owner, dashboard_task_project, _with_project,
@@ -107,7 +108,7 @@ from smk.ledger.task_cmds import (
 
 # The modules of the rarely used commands (import, statistics) load when their first name is asked for: a process that lists tasks does not read them.
 _OWN = {n: m for n, m in sys.modules.items() if n == "smk.ledger" or n.startswith("smk.ledger.")}  # the package modules of this copy of ledger.py
-_LAZY = {'ledger_import': 'imports', 'ledger_stats': 'stats', 'task_tokens_add': 'field_cmds', 'resolve_model_id': 'field_cmds', 'item_event': 'field_cmds', '_INT': 'field_cmds', '_USD': 'field_cmds', '_YN': 'field_cmds', '_QIDS': 'field_cmds', '_bad_value': 'field_cmds', '_project_scope': 'field_cmds', '_only_provider_arg': 'field_cmds', '_task_override_provider': 'field_cmds', 'only_provider_conflict': 'field_cmds', 'ledger_category': 'field_cmds', 'task_provider_check': 'field_cmds', 'LEDGER_FIELD_CMDS': 'field_cmds', 'ledger_field_cmd': 'field_cmds', 'project_cmd': 'field_cmds', 'item_reopen': 'field_cmds', 'is_unassigned': 'field_cmds', '_task_wait_refs': 'field_cmds', 'q_picture_split': 'question_cmds', 'q_add_pictures': 'question_cmds', 'q_edit': 'question_cmds', 'q_unlabelled_default': 'question_cmds', 'q_add': 'question_cmds', 'q_list': 'question_cmds', 'q_asked': 'question_cmds', 'answer_type': 'question_cmds', 'unhandled_answers': 'question_cmds', 'answer_warning': 'question_cmds', 'print_unhandled_answers': 'question_cmds', 'q_handled': 'question_cmds', 'q_answer': 'question_cmds', '_notice_answer': 'question_cmds', 'q_review': 'question_cmds', '_waiting_tasks': 'question_cmds', '_print_freed': 'question_cmds'}
+_LAZY = {'ledger_import': 'imports', 'ledger_stats': 'stats', 'task_tokens_add': 'field_cmds', 'resolve_model_id': 'field_cmds', 'item_event': 'field_cmds', '_INT': 'field_cmds', '_USD': 'field_cmds', '_QIDS': 'field_cmds', '_bad_value': 'field_cmds', '_project_scope': 'field_cmds', '_only_provider_arg': 'field_cmds', '_task_override_provider': 'field_cmds', 'only_provider_conflict': 'field_cmds', 'ledger_category': 'field_cmds', 'task_provider_check': 'field_cmds', 'LEDGER_FIELD_CMDS': 'field_cmds', 'ledger_field_cmd': 'field_cmds', 'project_cmd': 'field_cmds', 'item_reopen': 'field_cmds', 'is_unassigned': 'field_cmds', '_task_wait_refs': 'field_cmds', 'q_picture_split': 'question_cmds', 'q_add_pictures': 'question_cmds', 'q_edit': 'question_cmds', 'q_write': 'question_cmds', 'q_unlabelled_default': 'question_cmds', 'q_add': 'question_cmds', 'q_list': 'question_cmds', 'q_asked': 'question_cmds', 'answer_type': 'question_cmds', 'unhandled_answers': 'question_cmds', 'answer_warning': 'question_cmds', 'print_unhandled_answers': 'question_cmds', 'q_handled': 'question_cmds', 'q_answer': 'question_cmds', '_notice_answer': 'question_cmds', 'q_review': 'question_cmds', '_waiting_tasks': 'question_cmds', '_print_freed': 'question_cmds'}
 _LAZY_LOCK = threading.Lock()
 
 

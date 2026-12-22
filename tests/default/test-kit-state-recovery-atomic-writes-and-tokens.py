@@ -50,7 +50,7 @@ def scrubbed_env(**extra):
 	env = {k: v for k, v in os.environ.items()
 	       if not any(t in k for t in ("MASTER", "PROJECT_DIR", "SESSION_ID", "SESSION_PID", "CODEX", "GEMINI", "ANTIGRAVITY", "WRITE_GATE",
 	                                   "CONTEXT_CAP", "REREAD", "LEDGER_OK", "SMK_"))}
-	env.update(MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8",
+	env.update(SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1", PYTHONIOENCODING="utf-8",
 	           AGY_BIN="none")
 	env.update({k: str(v) for k, v in extra.items()})
 	return env
@@ -320,39 +320,6 @@ class QuotaAndHooks(unittest.TestCase):
 		hook = load("kit1081_mch", tkit.kit_path("main-context-hook", folder=KIT))
 		self.assertEqual(hook._time_boxed(lambda: "fast", None), "fast")
 		self.assertIsNone(hook._time_boxed(lambda: 1 / 0, None))
-
-
-class ExamplePlugins(unittest.TestCase):
-	"""Command filtering of the example cloud and disk guard plugins."""
-
-	def _register(self, name, cfg=None, project_dir=None):
-		"""Load the example plugin `name`, register it on a stub API and return the module with its check hook."""
-		mod = load("kit1081_" + name, os.path.join(ROOT, "examples", "plugins", name + ".py"))
-		hooks = []
-		api = types.SimpleNamespace(config=lambda *a: cfg or {}, hook_check=hooks.append, brief_pitfalls=lambda f: None,
-		                            on_claim=lambda f: None, on_status=lambda f: None, command=lambda *a, **k: None,
-		                            project_dir=project_dir or tempfile.gettempdir(), state_dir=tempfile.gettempdir())
-		mod.register(api)
-		return mod, hooks[0]
-
-	def test_cloud_guard_wrappers_and_marker_scope(self):
-		"""Cloud commands are blocked behind wrappers and substitutions, and the approval marker covers only the command it prefixes."""
-		_, check = self._register("cloud_guard")
-		deny = lambda cmd: (check("Bash", {"command": cmd}, {}) or (None,))[0] == "deny"
-		for cmd in ("aws s3 ls", "command aws s3 ls", "nice -n 5 terraform apply", "echo $(gcloud auth list)", "\\aws s3 ls",
-		            "bash -c 'aws s3 rm x'", "SMK_CLOUD_APPROVED=1 aws s3 ls && aws s3 rm s3://b/k"):
-			self.assertTrue(deny(cmd), cmd)
-		for cmd in ("SMK_CLOUD_APPROVED=1 aws s3 ls", "git commit -m 'aws s3 notes'", "ls aws-notes"):
-			self.assertFalse(deny(cmd), cmd)
-
-	def test_disk_guard_cleanup_must_be_the_whole_command(self):
-		"""A command counts as cleanup only when it is entirely a cleanup command, not part of a chain or substitution."""
-		mod = load("kit1081_dsg", os.path.join(ROOT, "examples", "plugins", "disk_space_guard.py"))
-		self.assertTrue(mod._is_cleanup_command("du -sh ."))
-		self.assertTrue(mod._is_cleanup_command("docker builder prune -af"))
-		self.assertFalse(mod._is_cleanup_command("make build && du -sh ."))
-		self.assertFalse(mod._is_cleanup_command("df; rm -rf src"))
-		self.assertFalse(mod._is_cleanup_command("du -sh $(touch x)"))
 
 
 if __name__ == "__main__":

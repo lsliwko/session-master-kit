@@ -6,13 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$GEMINI_PROJECT_DIR/session-master-kit/master.py\" hook",
-            "timeout": 10000
+            "command": "sh \"$GEMINI_PROJECT_DIR/session-master-kit/hook.sh\" hook",
+            "timeout": 8000
           },
           {
             "type": "command",
-            "command": "python3 -I \"$GEMINI_PROJECT_DIR/session-master-kit/write-gate-hook.py\"",
-            "timeout": 10000
+            "command": "sh \"$GEMINI_PROJECT_DIR/session-master-kit/hook.sh\" write-gate",
+            "timeout": 8000
           }
         ]
       }
@@ -22,8 +22,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$GEMINI_PROJECT_DIR/session-master-kit/main-context-hook.py\"",
-            "timeout": 10000
+            "command": "sh \"$GEMINI_PROJECT_DIR/session-master-kit/hook.sh\" main-context",
+            "timeout": 8000
           }
         ]
       }
@@ -33,8 +33,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$GEMINI_PROJECT_DIR/session-master-kit/master.py\" event-hook",
-            "timeout": 10000
+            "command": "sh \"$GEMINI_PROJECT_DIR/session-master-kit/hook.sh\" event-hook",
+            "timeout": 8000
           }
         ]
       }

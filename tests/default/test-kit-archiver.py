@@ -174,6 +174,7 @@ class Archiver(unittest.TestCase):
 						if value.get(k):
 							value[k] = OLD
 		wlines(LEDGER, rows)
+		tkit.drop_ledger_database(state=STATE)	# accept the rewritten file
 		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "1")
 		self.assertEqual(rc, 0, err)
 		self.assertIn("archived 1 closed item", out)
@@ -198,18 +199,26 @@ class Archiver(unittest.TestCase):
 		self.assertEqual(tree(), snap, "second ledger run changed files")
 
 	def test_ledger_truncated_line_loses_no_other_event(self):
-		"""A cut revision prevents archival and leaves all bytes intact."""
+		"""A cut last line was never saved: the writer moves it aside unchanged, every saved event stays and archival goes on."""
 		cli("t-add", "--title", "a", "task a")
 		cli("t-add", "--title", "b", "task b")
 		cli("t-done", "1", "finished one")
+		saved = rlines(LEDGER)
+		cut = b'{"ts": "2026-01-01T00:00", "event": "ad'
 		with open(LEDGER, "ab") as f:
-			f.write(b'{"ts": "2026-01-01T00:00", "event": "ad')
-		before = tkit.read(LEDGER)
+			f.write(cut)
 		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "0")
-		self.assertNotEqual(rc, 0)
-		self.assertIn("ledger revision", err)
+		self.assertEqual(rc, 0, err)
 		self.assertNotIn("Traceback", err)
-		self.assertEqual(tkit.read(LEDGER), before)
+		self.assertIn("never saved", err)
+		kept = glob.glob(os.path.join(STATE, "ledger-store", "*.sqlite.cut-*"))
+		self.assertEqual(len(kept), 1, kept)
+		with open(kept[0], "rb") as f:
+			self.assertEqual(f.read(), cut)
+		self.assertIn("archived 1 closed item", out)
+		self.assertEqual(rlines(LEDGER)[:-1], saved)
+		self.assertEqual(set(rlines(LEDGER)[-1]["put"]), {"archive/T1"})
+		self.assertNotIn(cut, tkit.read(LEDGER).encode("utf-8"))
 
 	def test_stats_rollup_and_row_appended_during_archive(self):
 		"""Old stats rows leave a monthly rollup with the exact totals; a row appended between the read and the rewrite is kept (unit call)."""

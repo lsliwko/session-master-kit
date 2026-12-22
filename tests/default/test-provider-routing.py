@@ -91,7 +91,7 @@ class TestRouting(unittest.TestCase):
             main = load("main-context-hook")
             agent = load("context-cap-hook")
             main.STATE = agent.STATE = str(self.root)
-            self.assertEqual(main.limits_for()[1], 82000)
+            self.assertEqual(main.limits_for()[0], 82000)
             self.assertEqual(agent.cap_for()[0], 27000)
 
     def test_justification(self):
@@ -113,7 +113,7 @@ class TestRouting(unittest.TestCase):
                 with self.assertRaises(m.KitError):
                     m.brief("denied", model=model, provider="claude", tasks=[1])
             with self.assertRaises(m.KitError):
-                m.brief("denied", model="top", provider="gpt", tasks=[1,2], reason=reason)
+                m.brief("denied", model="top", provider="gpt", tasks=[1,2], reason=reason, context_limit="150000")
             self.assertEqual(len(path.read_text().splitlines()), 1)
             for model in ("mid", "gpt-6.2-sol"):
                 job = "normal-" + model
@@ -125,7 +125,7 @@ class TestRouting(unittest.TestCase):
                 with self.subTest(model=model), self.assertRaisesRegex(m.KitError, "--model-reason"):
                     m.brief("denied", model=model, provider="gpt", tasks=[1])
             for tier in ("top", "deep"):
-                m.brief("design-" + tier, model=tier, provider="gpt", tasks=[1], reason=reason)
+                m.brief("design-" + tier, model=tier, provider="gpt", tasks=[1], reason=reason, context_limit="150000")
                 event = lf.facts(path)[-1]
                 self.assertEqual((event["event"], event["model"], event["tier"], event["reason"]),
                                  ("model_reason", "gpt-6.3-astra", tier, reason))

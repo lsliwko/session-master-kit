@@ -2,16 +2,50 @@
 import hashlib
 import math
 import os
+import sys
 import threading
 import time
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
-from smk.ledger import fact_cache, places, records, revisions
+from smk.ledger import places, records, revisions
 
 
 _LEDGER_WARNED = set()
+
+
+def _database_for(path):
+	"""The project ledger PATH has a SQLite index in the state dir (never in the project): `ledger-store/<hash of the ledger
+	path>.sqlite` (smk.ledger.database). Other files, and the package used without ledger.py (no host), use the text file only."""
+	try:
+		path = os.path.abspath(path)
+		if path != os.path.abspath(places.ledger_path()):
+			return None
+		if sys.version_info < (3, 12):
+			raise KitError("the ledger database needs Python 3.12 or newer")
+		return os.path.join(host.up("STATE"), "ledger-store", hashlib.sha256(os.fsencode(path)).hexdigest()[:16] + ".sqlite")
+	except RuntimeError:
+		return None
+
+
+revisions.database_for = _database_for
+
+
+def file_claims():
+	"""The file claims kept in the ledger database (they are not part of the text ledger)."""
+	from smk.ledger import database
+	return database.load_claims(_database_for(places.ledger_path()))
+
+
+def claims_transaction(wait):
+	"""Context manager: one write transaction for the file claims; yields its connection. A missing database is built first."""
+	from smk.ledger import database
+	path = places.ledger_path()
+	db = _database_for(path)
+	if not (os.path.exists(db) and database._usable(db, path)):
+		_with_ledger_lock(lambda: database.ensure(path, db))
+	return database.claims_transaction(db, wait)
 
 
 def read_jsonl(path, valid=None):
@@ -44,9 +78,7 @@ class _AnswerRead:
 		"""Project the verified revision once."""
 		state = self.reader.load(places.ledger_path())
 		if state is not self.state:
-			cache = fact_cache.current.get()
-			rows = cache.writer_events(self.reader) if cache else None
-			self.rows = _AnswerEvents(rows if rows is not None else records.active(state))
+			self.rows = _AnswerEvents(records.active(state))
 			self.state = state
 		return self.rows
 
@@ -64,9 +96,6 @@ def ledger_events(warn=True, *, metrics=None):
 	"""Read the current facts from the single revision store. Invalid history fails closed.
 	The facts of one restore are projected once per process; each caller gets its own list and must not change the rows."""
 	path = places.ledger_path()
-	cache = fact_cache.current.get()
-	if metrics is None and cache is not None:
-		return cache.events(path)
 	if metrics is None:
 		state = revisions.load(path)
 		hit = _EVENTS.get(path)

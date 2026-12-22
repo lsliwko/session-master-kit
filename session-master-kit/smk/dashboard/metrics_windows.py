@@ -48,9 +48,13 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		ledger_rows = list(shared.reporting.jsonl(shared.M.LEDGER))
 	if project_id:
 		ledger_rows = [r for r in ledger_rows if r.get("project_id") == project_id]
-	links = metrics_runs._run_links(stats_rows, ledger_rows)
-	masters = metrics_runs._master_sessions(stats_rows)
-	stats_label, ledger_matched = metrics_runs._match_token_runs(stats_rows, ledger_rows, links, masters)
+	matching = metrics_runs._token_matching(stats_rows, ledger_rows, project_id)
+	if project_id is None:	# token_totals matches the same rows
+		links, masters, stats_label, ledger_matched = matching[2], matching[3], matching[5], matching[6]
+	else:
+		links = metrics_runs._run_links(stats_rows, ledger_rows)
+		masters = metrics_runs._master_sessions(stats_rows)
+		stats_label, ledger_matched = metrics_runs._match_token_runs(stats_rows, ledger_rows, links, masters)
 	evs = events if events is not None else (shared.ledger.ledger_events(False) if os.path.exists(shared.ledger.ledger_path()) else [])
 	if project_id:
 		evs = [r for r in evs if r.get("project_id", "home") == project_id]
@@ -310,6 +314,6 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		"ledger_fallback": ledger_fallback,
 		"by_agent": by_agent,
 		"by_agent_over_window": {"daily": over_window["daily_tokens"], "weekly": over_window["weekly_tokens"]},
-		"token_totals": {"daily": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, day_lo, hi, "24h"),
-		                 "weekly": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, week_lo, hi, "7d")},
+		"token_totals": {"daily": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, day_lo, hi, "24h", matching),
+		                 "weekly": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, week_lo, hi, "7d", matching)},
 	}

@@ -12,7 +12,7 @@ Work through these in order. Each step points to the file that holds the details
 3. **Verify ownership.** Follow the Claim checklist once, including the inbox, work lists and TODO. Read it with
    `python3 -I session-master-kit/doc-search.py section docs/master-handoff.md "Claim checklist"` (if missing, run `doc-search.py index` first).
    Read the whole file when handing over or closing sessions. For a question, follow the checklist and stay in its thread.
-   Use `q-project N NAME` to reassign or `q-reopen N "details?"` to follow up. Keep required chat and picture approvals.
+   Use `q-reply N --project NAME "RESPONSE"` to reassign or `q-reopen N "details?"` to follow up. Keep required chat and picture approvals.
 4. Generate each brief with `master.py brief JOB`. The hook checks for hard rules. Name agents after their tasks (job `t12-t14-loop`, Agent description "T12 T14 loop").
 5. Tell the user in 2-3 lines where things stand and what is next. Follow the Work cycle in `docs/master-handoff.md` for pending tasks and self-improvement notes. Group compatible tasks in one brief and keep starting runnable work without waiting for a prompt.
 

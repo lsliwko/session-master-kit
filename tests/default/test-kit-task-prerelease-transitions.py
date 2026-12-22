@@ -117,17 +117,18 @@ run("t-prerelease", "4", "n4")
 run("push-record", "abc1234")
 run("push-record", "def5678")
 before = Path(LEDGER).read_bytes()
-replace = os.replace
+write = os.write
 
 
-def fail_release(src, dst):
-	"""Fail the ledger replacement that would persist the first release event."""
-	if Path(dst) == Path(LEDGER) and any(any("/release/" in key for key in json.loads(line)["put"]) for line in Path(src).read_bytes()[len(before):].splitlines()):
+def fail_release(fd, data):
+	"""Fail the ledger append that would persist the first release event after half of its bytes (the append is cut back)."""
+	if b"/release/" in bytes(data):
+		write(fd, bytes(data)[:len(data) // 2])
 		raise OSError("simulated release write failure")
-	return replace(src, dst)
+	return write(fd, data)
 
 
-with patch.object(os, "replace", fail_release):
+with patch.object(os, "write", fail_release):
 	try:
 		rc, out, err = run("t-release", "--project", "Beta")
 	except OSError as exc:
@@ -178,6 +179,7 @@ ok("no longer blocked: T8" in out and "### T6" in view().partition("## Done")[2]
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
 old = [e for e in events if e.get("op") != "prerelease"]
 open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
+tkit.drop_ledger_database(state=os.path.join(T, "p", "state"))	# accept the rewritten file
 rc, out, _ = run("t-list", "--all")
 ok(rc == 0 and "PRE-RELEASE" not in out, "ledger without prerelease events replays and lists normally")
 open(LEDGER, "a", encoding="utf-8").write("not json\n")

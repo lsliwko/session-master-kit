@@ -1,7 +1,7 @@
 """Services of the master: background programs that belong to the current master session.
 
 A service has a name and four calls: check() describes the running program, start(env) and stop() change it, used() says whether
-the project uses it at all. `claim` and `handover-start` take every service over (take_over "claim"): a program started under a
+the project uses it at all. `claim` takes every service over (take_over "claim"): a program started under a
 former master is restarted from the new master session with a clean environment, one that already belongs to this session is
 left alone, a missing one is started. After a compaction or a resume the same pass only verifies (take_over "verify") and starts
 just what is not running. The task loop restarts a service that died (loop_step), with back-off. A service stopped on purpose or
@@ -166,7 +166,8 @@ def _watch_used():
 	rec = _watch_rec()
 	conf = (home.CONFIG.get("plugins") or {}).get("rag_index") if isinstance(home.CONFIG.get("plugins"), dict) else None
 	plugin = os.path.isfile(os.path.join(home.KIT_DIR, "plugins", "rag_index.py")) and not (isinstance(conf, dict) and conf.get("enabled") is False)
-	return plugin or rec.get("stopped") is False or bool(rec.get("pid") and "mono" in rec)
+	kit = rec.get("role") == "index-watch" or "mono" in rec	# neither: another tool's watcher wrote the same file, never the kit's to start
+	return plugin or (rec.get("stopped") is False and kit) or bool(rec.get("pid") and "mono" in rec)
 
 
 BUILTIN = (

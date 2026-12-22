@@ -66,9 +66,9 @@ class PackGuards(unittest.TestCase):
 	def test_serial_coverage_custom_command(self):
 		"""A custom full pack gets the same serial guard, but a targeted file is allowed."""
 		with patch.dict(os.environ, {}, clear=True), patch.object(PACKS, "worker_dir", return_value=None):
-			self.assertEqual(PACKS.coverage_guard("module", "", ["tests.sh", "--jobs", "1"]), 2)
+			self.assertEqual(PACKS.coverage_guard("module", "", ["run-packs.py", "--jobs", "1"]), 2)
 			self.assertEqual(PACKS.coverage_guard("module", "", ["run-parallel.py", "--jobs", "1", "--only", "test.py"]), 0)
-			self.assertEqual(PACKS.coverage_guard("module", "", ["tests.sh", "--pack", "smoke", "--jobs", "1"]), 0)
+			self.assertEqual(PACKS.coverage_guard("module", "", ["run-packs.py", "--pack", "smoke", "--jobs", "1"]), 0)
 
 
 class Parallel(unittest.TestCase):
@@ -436,6 +436,44 @@ class TempStorage(unittest.TestCase):
 			self.assertFalse(os.path.exists(os.path.dirname(runner.itlib.TMP)))
 			command.assert_not_called()
 		self.assert_restored()
+
+
+class DirectIsolation(unittest.TestCase):
+	"""Every default file gets the direct-run isolation of the shared helper before any kit code runs."""
+
+	def test_every_default_file_imports_the_helper_first(self):
+		"""The helper (`kit`, or a tests/ module importing it at top level) comes before every top-level import of other modules and
+		every top-level run_path / load_path / importlib call."""
+		import ast
+
+		def modules(node):
+			"""Return the top-level modules NODE imports."""
+			if isinstance(node, ast.Import):
+				return [a.name.split(".")[0] for a in node.names]
+			return ["."] if node.level else [(node.module or "").split(".")[0]]
+
+		def tree(path):
+			"""Return the syntax tree of the file at PATH."""
+			return ast.parse(Path(path).read_text(encoding="utf-8"))
+
+		helpers = {"kit"} | {n[:-3] for n in os.listdir(HERE) if n.endswith(".py") and n != "kit.py" and any(
+			"kit" in modules(s) for s in tree(os.path.join(HERE, n)).body if isinstance(s, (ast.Import, ast.ImportFrom)))}
+		default = os.path.join(HERE, "default")
+		late = []
+		for name in sorted(n for n in os.listdir(default) if n.endswith(".py")):
+			for node in tree(os.path.join(default, name)).body:
+				if isinstance(node, (ast.Import, ast.ImportFrom)):
+					if any(m in helpers for m in modules(node)):
+						break
+					if all(m in sys.stdlib_module_names for m in modules(node)):
+						continue
+				elif not any(s in ast.unparse(node) for s in ("run_path", "load_path", "importlib", "exec(", "__import__")):
+					continue
+				late.append("%s:%d" % (name, node.lineno))
+				break
+			else:
+				late.append(name + ": no helper import")
+		self.assertEqual(late, [], "a direct run of these files keeps the caller's state, project and index folders")
 
 
 if __name__ == "__main__":

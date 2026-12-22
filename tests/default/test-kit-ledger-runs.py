@@ -8,15 +8,18 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
 
 
 def setUpModule():
 	"""Install an isolated kit and initialize the ledger and run accounting modules."""
-	global root, ledger, registry, results, records, revisions, quality, events
+	global root, ledger, registry, results, records, revisions, quality, events, tkit
 	with patch.object(sys, "path", [str(ROOT / "tests")] + sys.path):
 		import kit
+	tkit = kit
 	tmp = tempfile.TemporaryDirectory()
 	unittest.addModuleCleanup(tmp.cleanup)
 	root = Path(tmp.name).resolve()
@@ -50,6 +53,7 @@ class Runs(unittest.TestCase):
 		stack.enter_context(patch.object(registry.master_lock, "repo_sessions", return_value=[]))
 		stack.enter_context(patch.object(events.M, "session_pid", return_value=os.getpid()))
 		ledger.write_bytes(b"")
+		tkit.drop_ledger_database(ledger)	# accept the emptied file
 		for n in range(3):
 			events.t_add("Example", f"Task {n}")
 

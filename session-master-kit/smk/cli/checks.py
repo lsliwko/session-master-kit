@@ -72,7 +72,7 @@ def _agent_add_split(args):
 	args = [a for a in args if a != "--no-work-dir"]
 	opts["work_dir"] = options._opt(args, "--work-dir")
 	opts["est"] = options._opt(args, "--est")
-	for key in ("run-id", "worker-pid", "worker-start", "provider", "model", "effort"):
+	for key in ("run-id", "worker-pid", "worker-start", "provider", "model", "effort", "context-limit"):
 		value = options._opt(args, "--" + key)
 		if value is not None:
 			opts[key.replace("-", "_")] = value
@@ -165,11 +165,6 @@ def _check_close_status(a):
 	return "a number after --min-hours" if a[:1] == ["--all"] and _opt_value_missing(a, "--min-hours", _has_num) else None
 
 
-def _check_q_ask(a):
-	"""q-ask: the question text."""
-	return "the question" if not a else None
-
-
 def _check_q_reply(a):
 	"""q-reply: a question number and the response."""
 	return "question number or text" if not a or not re.fullmatch(r"[Qq]?[1-9][0-9]*", a[0]) or len(a) < 2 else None
@@ -231,5 +226,10 @@ def _check_archive(a):
 _check_q_number_text = _numbered("Q", True)
 _check_q_number = _numbered("Q", False)
 _check_t_number_text = _numbered("T", True)
+def _check_q_show(a):
+	"""q-show: one question number, optionally --full."""
+	return _single_number("Q")([x for x in a if x != "--full"])
+
+
 _check_q_one = _single_number("Q")
 _check_t_one = _single_number("T")

@@ -63,33 +63,54 @@ def hook(tool, inp):	# the PreToolUse JSON Claude Code pipes into `master.py hoo
 	return run("hook", stdin=json.dumps({"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": R, "tool_name": tool, "tool_input": inp}))
 
 
-# ---- 1. fresh install (INSTRUCTIONS "Install into a project" + "Plugins"), copy both example plugins, enable them
+# ---- 1. fresh install (INSTRUCTIONS "Install into a project" + "Plugins"), add two fixture plugins, enable them
 _r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
 ok(_r.returncode == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-master-kit", "templates", "brief-template.md")),
    "1 `master.py install PROJECT` (10.0.0) puts the kit into PROJECT/session-master-kit/ with templates/")
 ok(not os.path.isdir(PD), "fresh install has no plugins folder (kit ships examples only)")
 os.makedirs(PD)
-for n in ("keep_awake.py", "deploy_gate.py"):
-	shutil.copy(os.path.join(KIT, "examples", "plugins", n), PD)
-BASE = {"plugins": {"enabled": ["keep_awake", "deploy_gate"], "deploy_gate": {"folders": ["dist"]}, "keep_awake": {"on_events": []}}}
+shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "plugins", "deploy_gate.py"), PD)
+with open(os.path.join(PD, "probe.py"), "w", encoding="utf-8") as f:
+	f.write('''"""Fixture plugin: one command with a state file, a claim line and a status line."""
+import json
+import os
+version = "1.0.0"
+requires = ">=9.10"
+def register(api):
+	path = api.state_path("probe.json")
+	def line():
+		return "probe: " + ("on" if os.path.exists(path) else "off")
+	def command(args):
+		if args == ["stop"]:
+			if os.path.exists(path):
+				os.remove(path)
+			print("probe: stopped")
+			return
+		with open(path, "w") as fh:
+			json.dump({"minutes": int(args[0]) if args else 60}, fh)
+		print(line())
+	api.command("probe", command, help="fixture command", args="[MINUTES|stop]")
+	api.on_claim(line)
+	api.on_status(line)
+''')
+BASE = {"plugins": {"enabled": ["probe", "deploy_gate"], "deploy_gate": {"folders": ["dist"]}}}
 config(BASE)
 rc, out, err = run("plugins")
-ok(rc == 0 and "LOADED   keep_awake 1.0.0" in out and "LOADED   deploy_gate 1.0.0" in out, "1 `plugins` lists both example plugins as loaded with versions")
+ok(rc == 0 and "LOADED   probe 1.0.0" in out and "LOADED   deploy_gate 1.0.0" in out, "1 `plugins` lists both plugins as loaded with versions")
 ok("folders: session-master-kit/plugins" in out, "1 default plugins folder is session-master-kit/plugins")
 rc, out, err = run("plugins", "--check")
 ok(rc == 0 and "plugins --check: OK" in out, "1 `plugins --check` exit 0")
 # ---- 2. commands, state files, claim and status-all lines
-rc, out, err = run("keep-awake", "1")
-ka_state = os.path.join(STATE, "plugins", "keep_awake", "keep-awake.json")
-ok(rc == 0 and out.startswith("keep-awake: ") and os.path.exists(ka_state), "2 keep-awake command runs; state file under <state>/plugins/keep_awake/")
+rc, out, err = run("probe", "1")
+probe_state = os.path.join(STATE, "plugins", "probe", "probe.json")
+ok(rc == 0 and out.startswith("probe: on") and os.path.exists(probe_state), "2 plugin command runs; state file under <state>/plugins/probe/")
 rc, out, err = run("claim", "e2e")
-ok(rc == 0 and "[keep_awake] keep-awake: " in out, "2 claim prints the keep_awake claim line")
+ok(rc == 0 and "[probe] probe: on" in out, "2 claim prints the plugin's claim line")
 rc, out, err = run("status-all")
-ok("[keep_awake] keep-awake: " in out, "2 status-all prints the keep_awake status line")
-rc, out, err = run("keep-awake", "stop")
-st = json.load(open(ka_state))
-ok(rc == 0 and "stopped" in out and not st.get("pid"), "2 keep-awake stop clears the state")
+ok("[probe] probe: on" in out, "2 status-all prints the plugin's status line")
+rc, out, err = run("probe", "stop")
+ok(rc == 0 and "stopped" in out and not os.path.exists(probe_state), "2 probe stop clears the state")
 rc, out, err = run("deploy-gate", "status")
 ok(rc == 0 and "deploy gate closed (folders: dist)" in out, "2 deploy-gate status")
 rc, out, err = run("deploy-gate", "open")
@@ -126,7 +147,7 @@ def register(api):
 		api.on(e, rec)
 	api.brief_pitfalls(lambda job, model, board: "Run the smoke test before reporting " + job + ".")
 ''')
-config(dict(BASE, plugins=dict(BASE["plugins"], enabled=["keep_awake", "deploy_gate", "my_events"])))
+config(dict(BASE, plugins=dict(BASE["plugins"], enabled=["probe", "deploy_gate", "my_events"])))
 rc, out, err = run("plugins", "--check")
 ok(rc == 0 and "LOADED   my_events 0.1.0" in out, "4 custom plugin loads after adding it to the enabled list")
 run("q-add", "--title", "Colour", "--default", "a", "Which colour? (a) blue (b) red")
@@ -150,8 +171,8 @@ with open(os.path.join(PD, "broken_syntax.py"), "w") as f:
 	f.write("def register(api)\n\tpass\n")
 with open(os.path.join(PD, "future_only.py"), "w") as f:
 	f.write('requires = ">=99"\ndef register(api):\n\tpass\n')
-config(dict(BASE, plugins=dict({k: v for k, v in BASE["plugins"].items() if k != "enabled"}, disabled=["keep_awake"])))
-for args in (["version"], ["status"], ["status-all"], ["q-list"], ["t-list"], ["procs"], ["claim", "e2e"], ["handover-age"], ["deploy-gate", "status"]):
+config(dict(BASE, plugins=dict({k: v for k, v in BASE["plugins"].items() if k != "enabled"}, disabled=["probe"])))
+for args in (["version"], ["status"], ["status-all"], ["q-list"], ["t-list"], ["procs"], ["claim", "e2e"], ["deploy-gate", "status"]):
 	rc, out, err = run(*args)
 	ok(rc == 0, "5 `%s` still runs with a broken plugin in the folder" % " ".join(args))
 rc, out, err = run("version")
@@ -159,9 +180,9 @@ ok(len([l for l in err.splitlines() if "broken_syntax" in l]) == 1 and "plugin b
 rc, out, err = run("plugins")
 ok("FAILED   broken_syntax" in out and "SyntaxError" in out, "5 plugins shows the syntax error as failed")
 ok("SKIPPED  future_only" in out and "requires >=99" in out, "5 plugins shows the requires mismatch as skipped")
-ok("DISABLED keep_awake" in out and "LOADED   deploy_gate" in out and "LOADED   my_events" in out, "5 disabled plugin not loaded, the others keep working")
-rc, out, err = run("keep-awake", "status")
-ok(rc != 0 and "keep-awake: " not in out, "5 a disabled plugin's command is not available")
+ok("DISABLED probe" in out and "LOADED   deploy_gate" in out and "LOADED   my_events" in out, "5 disabled plugin not loaded, the others keep working")
+rc, out, err = run("probe", "1")
+ok(rc != 0 and "probe: " not in out, "5 a disabled plugin's command is not available")
 rc, out, err = hook("Write", {"file_path": target, "content": "x"})
 ok(rc == 2, "5 deploy_gate hook still works next to broken plugins")
 rc, out, err = run("plugins", "--check")
@@ -207,7 +228,6 @@ rc, out, err = run("plugins", "--check")
 ok(rc == 0 and "LOADED   deploy_gate" in out and "LOADED   my_events" in out and "LOADED   release_note" in out, "7 plugins still load after the upgrade")
 rc, out, err = run("release-note", "after", "upgrade")
 ok(rc == 0 and "RELEASE NOTE: after upgrade" in out, "7 plugin command works after the upgrade")
-run("keep-awake", "stop")
 shutil.rmtree(T, ignore_errors=True)
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

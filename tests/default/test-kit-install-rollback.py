@@ -61,6 +61,10 @@ probe = ("import sys, json; sys.path.insert(0, sys.argv[1]); import install_chec
          "print(json.dumps(install_check.package_files(sys.argv[1])))")
 out = subprocess.check_output([sys.executable, "-I", "-c", probe, str(V1)], cwd=T, env=ENV, timeout=60)
 ok(json.loads(out) == check.package_files(str(V1)), "a cold import exposes the same installer checks as the master")
+found = check.hook_commands(str(V1), M.kit_payload(str(V1)))
+from smk.session.hook_calls import GUARDS, HOOKS  # noqa: E402  (the package of V1, loaded with its master.py)
+ok({(HOOKS[n][0], tuple(HOOKS[n][1])) for n in GUARDS} <= {(s, tuple(a)) for s, a in found} and all((V1 / s).is_file() for s, _ in found),
+   "the self-test finds the hooks of the templates, every guard among them: %s" % found)
 loose = T / "loose"
 (loose / "providers").mkdir(parents=True)
 (loose / "master.py").write_text("X = 1\n")

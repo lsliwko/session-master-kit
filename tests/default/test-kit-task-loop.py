@@ -355,7 +355,7 @@ class Hooks(unittest.TestCase):
 		self.master.owner_state = lambda lock: "dead"
 		self.assertIn("Start T1, T2, T4", self.call(self.prompt, "hi", {})[0])
 
-	def test_prompt_names_load_disk_and_quota(self):
+	def test_prompt_names_load_and_quota(self):
 		"""Resource checks name the waiting task and leave the stop hook unblocked."""
 		self.blocks("## Open\n### T1 | pending\n- Status: open\n")
 		self.master.load_1min = lambda: 18
@@ -363,11 +363,6 @@ class Hooks(unittest.TestCase):
 		self.assertEqual(self.call(self.prompt, "hi", {}), ["Waiting: T1 — 1-minute load 18 > 12"])
 		self.assertIsNone(self.call(self.stop, {}))
 		self.master.load_limit_reason = lambda value: ""
-		disk = tkit.load_path("disk_test", ROOT / "examples/plugins/disk_space_guard.py")
-		self.master.CONFIG = {"plugins": {"disk_space_guard": {"min_free_gb": 6}}}
-		with patch.dict(sys.modules, {"session_master_plugin_disk_space_guard": disk}), \
-		     patch.object(disk, "_free_gib", return_value=(5, 100)):
-			self.assertIn("Waiting: T1 — free disk space 5.00 GiB below 6 GiB", self.call(self.prompt, "hi", {})[0])
 		with patch.object(tp, "_loop_quota", return_value=False):
 			reason, lines = tp._loop_snapshot(self.api, self.master, self.owner)
 		self.assertEqual((reason, lines), ("quota low or unconfirmed", ["Waiting: T1 — quota low or unconfirmed"]))

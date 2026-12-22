@@ -35,7 +35,7 @@ This manual describes the current version of Session Master Kit: installation, d
 
 Long sessions get expensive. Either the host compacts the context and the same session stays master ([Compacting at the hard limit](#compacting-at-the-hard-limit-main_contextauto_compact)), or a new session starts whenever the context gets large and the old one stays open until its background agents finish. In the second case, without rules, two sessions act at once: duplicated work, clashing builds, two rewrites of the handover, lost reports. Session Master Kit makes the newest session the **master**. Older sessions finish their own work, report to the master and go idle.
 
-**Requirements:** Python 3.8+ (standard library only) and the programs of the OS base install (`ps`, `lsof`, `tasklist`/`taskkill`, `caffeinate`, `systemd-inhibit`, `bash`/`sh`). The kit needs no git, pip packages, node, curl or docker. It runs on macOS, Linux and Windows. OS-specific code is in `session-master-kit/smk/base/platform_compat.py` and `platform_optimise.py`.
+**Requirements:** Python 3.12+ (standard library only; see [Python version](#python-version)) and the programs of the OS base install (`ps`, `lsof`, `tasklist`/`taskkill`, `caffeinate`, `systemd-inhibit`, `bash`/`sh`). The kit needs no git, pip packages, node, curl or docker. It runs on macOS, Linux and Windows. OS-specific code is in `session-master-kit/smk/base/platform_compat.py` and `platform_optimise.py`.
 
 **Hosts:** 12 providers (Claude Code, Gemini CLI / Antigravity, GPT / Codex, Cursor, Devin Desktop / Windsurf, Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, Kimi Code, Ollama / local). Cross-session messages between sessions on one machine need the host's agent-messaging calls (Claude Code: `ListAgents` / `SendMessage`).
 
@@ -47,7 +47,7 @@ Long sessions get expensive. Either the host compacts the context and the same s
 - Numbered questions and tasks in an append-only ledger, with tokens, time and spend per task.
 - Agent briefs from a template, a hard-rules file every agent must read, and a fixed 6-line report.
 - Parallel working copies with an ordered 3-way merge.
-- Context limits per model, compaction at the hard limit and a pre-compaction guard.
+- One context limit per provider for the master and one for sub-agents, compaction at that limit and a pre-compaction guard.
 - Token statistics, section search for docs, symbol search for code and a duplicate-read guard.
 - A plugin system, a quota check per provider, an optional helper LLM and a live dashboard.
 
@@ -74,21 +74,20 @@ smk dashboard
 
 For a temporary environment use `uvx --from /path/to/session-master-kit smk setup .`. Once the package is published, `pipx install session-master-kit` and `uvx session-master-kit setup .` resolve it from a package index. Both console commands (`smk`, and the entry point of the wheel) use the same code; `smk --version` shows the packaged version. Inside a trusted project, `smk version` and the other master commands use the nearest installed `session-master-kit/master.py` up to the repository root. Setup and install use the packaged files. The wheel has no runtime dependencies. Build it from a clean checkout with `python3 -m pip wheel --no-deps .`.
 
-Setup detects candidate hosts from local CLI names and configuration directories. Review the listed paths before answering yes. The default answer for setup is no. A later master claim [installs and refreshes project hooks](#hooks) automatically, even if you skipped setup. `--dry-run` previews without writing and `--yes` approves the listed actions. Repeat `--provider` to replace detection with explicit choices among `claude`, `codex`, `gemini-cli`, `antigravity`, `cursor`, `windsurf`, `devin-desktop` and `copilot`. For [search registration](#mcp-server), `smk setup --mcp` also accepts `opencode`, `kiro`, `cline` and `roo`. Before the list of changes, setup prints the resolved `State folder`, `Inbox` and `Copies` folders of the project (nothing is created). `python3 -I examples/tour.py` shows a task history from invented events, rendered like `t-trace`, without touching any folder.
+Setup detects candidate hosts from local CLI names and configuration directories. Review the listed paths before answering yes. The default answer for setup is no. A later master claim [installs and refreshes project hooks](#hooks) automatically, even if you skipped setup. `--dry-run` previews without writing and `--yes` approves the listed actions. Repeat `--provider` to replace detection with explicit choices among `claude`, `codex`, `gemini-cli`, `antigravity`, `cursor`, `windsurf`, `devin-desktop` and `copilot`. Before the list of changes, setup prints the resolved `State folder`, `Inbox` and `Copies` folders of the project (nothing is created). `python3 -I examples/tour.py` shows a task history from invented events, rendered like `t-trace`, without touching any folder.
 
 The installer writes project-local hooks only. It preserves unrelated settings and existing options for matching commands. It refuses malformed JSON, conflicting template versions and linked settings paths. An existing file is backed up beside the original with a `.bak` suffix (a timestamp is added if needed). Keep backups private. To undo a merge, restore the backup or remove only the newly added entries. Review hooks in the host before trusting them. Setup leaves host trust and global configuration untouched.
 
 `installer.py --drift TARGET` (also `smk --drift TARGET`) lists the files that differ between this kit and an installed copy. `plugins/`, `briefs/`, `.state/` and `session-master-config.json` are excluded. Exit 0 means identical.
 
-### Root-folder scripts
+### Kit checkout commands
 
-The kit checkout has `tasks-add`, `tasks-list`, `dashboard` and `update` scripts, each as `.sh` and `.bat`. They call `session-master-kit/kit_cli.py`. `--dir PROJECT` names the project the kit is installed in (default: `$SESSION_MASTER_PROJECT_DIR`, else the current directory).
+`session-master-kit/kit_cli.py` in the kit checkout has three commands: `python3 -I session-master-kit/kit_cli.py dashboard|server|update [OPTIONS]`; the root scripts `smk-server.sh` and `smk-server.bat` run `server`. `--dir PROJECT` names the project the kit is installed in (default: `$SESSION_MASTER_PROJECT_DIR`, else the current directory).
 
-| Script | Arguments | Action |
+| Command | Arguments | Action |
 |---|---|---|
-| `tasks-add` | `[--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]` | Runs `master.py t-add` in PROJECT. With no explicit label, it uses the configured project default or stores `(master decides)` and posts an inbox notice. |
-| `tasks-list` | `[--dir PROJECT] [--project LABEL] [--all] [--full \| --flat] [--paused] [--only-provider PROVIDER]` | runs `master.py t-list` in PROJECT: the current tasks; `--all` adds the closed ones |
 | `dashboard` | `[--dir PROJECT] [--port N] [--stop] [--foreground]` | starts the dashboard detached on the last port used or the first free port from 8765 (`--port N` binds exactly N) and prints the URL. A dashboard of this project that already runs is announced. `--stop` ends the recorded dashboard of this project |
+| `server` (`smk-server.sh`, `.bat`) | `[--dir PROJECT] [--port N] [--stop \| --status]` | starts the SMK server of PROJECT (the dashboard process, the one writer of master.py commands) or prints `SMK server running at URL (pid N)`, exit 0. A failed start prints what failed, what to do and the start log path, exit 1. `--status` only reports: exit 0 when the server runs, 1 when not; it never starts one. See [SMK server](#smk-server) |
 | `update` | `[--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]` | downloads the newest kit archive from GitHub (or `$SESSION_MASTER_UPDATE_URL`) and runs its installer. `--no-pull` uses the checkout. |
 
 Use a trusted update source. The downloaded installer runs with your permissions. To verify the archive before extraction, pass an independently obtained SHA-256 digest as 64 hexadecimal digits with `--sha256` or `SESSION_MASTER_UPDATE_SHA256`. The option takes precedence. A downloaded `--dry-run` stops after archive validation and extraction. Use `--no-pull --dry-run` for the local installer's file preview. Limits are 32 MiB downloaded, 4096 members, 16 MiB per file and 128 MiB expanded.
@@ -105,7 +104,7 @@ Omit `--dry-run` to apply the file changes immediately. `install` runs without p
 
 **Read the upgrade notes.** A successful upgrade saves `session-master-kit/UPGRADE-<from>-<to>.md` in the project. The guide covers releases after the installed version through the new version. It puts migration instructions and breaking changes first, followed by changes in release order. Expand **Added** to check new defaults and automatic actions. If the installer cannot find a matching changelog, the guide flags the gap. Check the checkout's `CHANGELOG.md` in that case. `--prune` preserves the notes. If the project has its own `docs/smk-upgrade-log.md`, the installer prints its location and leaves it unchanged.
 
-1. Run `python3 -I <kit checkout>/session-master-kit/master.py install <project>` (`--dry-run` lists the files first). The kit goes into `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`, `session-procs.sh`, `agent-brief-hook.py`, `write-gate-hook.py`, ...), `VERSION`, `smk/`, `providers/`, `assets/` and `templates/`. This manual is copied into that folder too. The command also creates takeover skills for the supported providers in their project skill directories. Generated files carry a marker and are refreshed on every run; unmarked project files are kept, and a generated file the project deleted is not created again. `takeover_skills` in the configuration limits them to the listed providers. At the end the command lists the hook entries of the templates that the project's hook settings do not have, with the `setup` command that merges them. It also reports project plugin drift against `examples/plugins/` of the checkout, with a compare command for readable differing files (`installer.py --diff INSTALLED KIT`, unified diff, exit 1 = differs), and says what a running dashboard and task loop of the project do with the new code: from 11.1.0 both restart themselves after the kit files changed, older ones keep the old code until restarted (the command prints the restart commands; it never stops or starts a process). The same command from a newer kit upgrades an installed kit. `plugins/`, `briefs/` and `session-master-config.json` in that folder belong to the project. The installer replaces an enabled `plugins/task_progress.py` at its standard path even if locally edited. Review the plugin warning above. An upgrade removes unchanged retired files from the installation. It lists local edits to retired files and other files found only in the installation. `--prune` moves those files to `.state/pruned-<time>/`. An install empties the [compiled-code cache](#compiled-code-cache) of the target. Installing into the folder the command runs from is refused (exit 2).
+1. Run `python3 -I <kit checkout>/session-master-kit/master.py install <project>` (`--dry-run` lists the files first). The kit goes into `<project>/session-master-kit/`, next to `docs/` and `tools/`: the scripts (`master.py`, `session-procs.py`, `agent-brief-hook.py`, `write-gate-hook.py`, ...), `VERSION`, `smk/`, `providers/`, `assets/` and `templates/`. This manual is copied into that folder too. The command also creates takeover skills for the supported providers in their project skill directories. Generated files carry a marker and are refreshed on every run; unmarked project files are kept, and a generated file the project deleted is not created again. `takeover_skills` in the configuration limits them to the listed providers. At the end the command lists the hook entries of the templates that the project's hook settings do not have, with the `setup` command that merges them. It also reports project plugin drift against `examples/plugins/` of the checkout, with a compare command for readable differing files (`installer.py --diff INSTALLED KIT`, unified diff, exit 1 = differs), and says what a running dashboard and task loop of the project do with the new code: from 11.1.0 both restart themselves after the kit files changed, older ones keep the old code until restarted (the command prints the restart commands; it never stops or starts a process). The same command from a newer kit upgrades an installed kit. `plugins/`, `briefs/` and `session-master-config.json` in that folder belong to the project. The installer replaces an enabled `plugins/task_progress.py` at its standard path even if locally edited. Review the plugin warning above. An upgrade removes unchanged retired files from the installation. It lists local edits to retired files and other files found only in the installation. `--prune` moves those files to `.state/pruned-<time>/`. An install empties the [compiled-code cache](#compiled-code-cache) of the target. Installing into the folder the command runs from is refused (exit 2).
 2. Copy `session-master-kit/templates/hard-rules.md` to `docs/hard-rules.md` and fill it in.
 3. For optional [configuration](#configuration), copy just the settings you want from the checkout's `session-master-config.json` into `session-master-kit/session-master-config.json`. Copying the whole JSON5 template activates every uncommented setting. As shipped, it sets the feedback folder to `.smk/feedback`, applies provider-specific context limits, enables the duplicate-read guard, excludes `generated/` from code search and adds example pricing for `my-model`.
 4. Review the [hook templates](#hooks) in `session-master-kit/templates/`. Each successful master claim installs the incoming provider's available project hooks and refreshes existing supported project hook files without prompting. Check the `master-hooks` inbox post and `master.py hook-status`. Reload the host if needed.
@@ -154,7 +153,7 @@ The file is `session-master-kit/session-master-config.json` (JSON5; the older na
 - `gate_dirs` and `gate_install_command`: the optional install gate (see [Install gate](#install-gate)); empty = off.
 - `messages`: own wording, `{"KEY": "text with {fields}"}`. Keys: `blocked_protected` {file}, `blocked_master_only` {marker} (the "(allowed with ...)" suffix is added only to the default text), `blocked_rules`, `stop_hook`, `inbox_act` {n}, `older_session_close` {kit} {pid}, `elected` {kit}, `brief_fill`; `brief_hook_blocked` {rules} {template} in `agent-brief-hook.py`. `{kit}` is the kit folder relative to the project. A text with an unknown field falls back to the default.
 - `questions_head` and `tasks_head`: head of a new questions or tasks view (an existing file keeps its own head).
-- `handover`: `{"max_lines": 60, "max_chars": 5000}`; `claim` and `handover-age` print `HANDOVER TOO BIG` above either limit.
+- `handover`: `{"max_lines": 60, "max_chars": 5000}`; `claim` prints `HANDOVER TOO BIG` above either limit.
 - `start_load`: `{"files": [...], "memory_index": "path", "token_chars": 4}`.
 - `todo_file`: the user's TODO file read by `todo-open.py`.
 - Further sections are described where they are used: `main_context`, `context_tuning`, `context_cap`, `precompact_guard`, `copies`, `plugins`, `helper_llm`, `code_search`, `doc_search`, `reread_guard`, `task_loop`, `provider_quotas`, `model_tiers`, `pricing`, `report`, `feedback_ledger`, `push_limit_per_day`, `task_categories`, `master_model`.
@@ -168,6 +167,17 @@ Every hook and command is a new Python process. `kit_loader.py` keeps the compil
 - Nothing is written next to a source file or into `plugins/`. Plugins in other folders and a kit installed as a Python package are not cached.
 - `python3 -B` does not switch the cache off (the `/usr/bin/python3` of macOS always runs with it).
 
+### Python version
+
+The kit needs Python 3.12 or newer; versions up to 14.2.0 also ran on 3.8. Hook commands and launchers keep calling `python3` (Windows: `py -3`), so an upgrade needs no change to hook settings. `kit_loader.py` and the entry scripts still parse on Python 3.8. When they run on an older Python, the same command starts again with a 3.12+ interpreter and its exit code is passed through. The kit looks for the interpreter in this order:
+
+1. `SESSION_MASTER_PYTHON` (an absolute path).
+2. `session-master-kit/.state/python/interpreter.txt`: the interpreter that ran the last `install` or upgrade.
+3. On Windows, the newest 3.12+ entry of `py -0p`.
+4. `python3.N` (N 12 and newer) on `PATH` and in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and the python.org framework folders on macOS.
+
+If no 3.12+ interpreter is found, a command prints one line naming the version it found and exits 1. A hook prints the same line with `hook skipped` and exits 1, which hosts show as a hook error without blocking the session; a hook never exits 2 because of the Python version. The status line prints `SMK: Python 3.12+ needed`. Each such run is recorded in `.state/python/old-run.txt`. `install` writes `interpreter.txt` and prints a `python:` line about the interpreter the hooks get from `python3`. `master.py platform-check` shows the same lines: `OK` when that interpreter is 3.12+, `INFO` when kit scripts start again with a newer one, and `WARN` when hooks are skipped or a run was recorded in `old-run.txt`. Fix a `WARN` by installing Python 3.12+ or setting `SESSION_MASTER_PYTHON`, then run `platform-check` again. macOS ships `/usr/bin/python3` 3.9. With a python.org or Homebrew 3.12+ first on `PATH`, nothing starts twice. `.state/python/` belongs to the project install; removing the kit folder removes it too.
+
 ### Install gate
 
 An optional gate makes one project script the only way to write into important output folders. `gate_install_command` (for example `tools/install.py`) checks that nothing is open or running, makes a backup, runs verification, checks provenance and logs the install. `write-gate-hook.py` blocks other writes into `gate_dirs` (Edit and Write paths and write-looking Bash commands), but only while the flag file exists: `<state dir>/install-gate.on` (environment variable `WRITE_GATE_FLAG` for tests). Create the flag only when no agent is still installing the old way. The install script itself is project-specific.
@@ -178,7 +188,7 @@ An optional gate makes one project script the only way to write into important o
 
 Read `docs/hard-rules.md` in full and check the handover. Use the host session name and provider. Run commands as `python3 -I session-master-kit/master.py CMD` or define `m() { python3 -I session-master-kit/master.py "$@"; }` in the same shell. A command stored in a shell variable fails in zsh.
 
-**Claim once.** If `fast_handover` is already enabled, `python3 -I session-master-kit/master.py handover-start NAME --with-stats` combines the claim and five reads below. Otherwise use the individual commands.
+**Claim once**, then run the five reads below.
 
 ```sh
 python3 -I session-master-kit/master.py claim NAME
@@ -202,7 +212,7 @@ Generate `brief review --task 12` (add `--copy [SOURCE]` for isolated edits), fi
 
 - **Native Agent.** `brief-launch t12-review` includes the brief check. Follow the project's `launch_preference` when available. For Codex, pass `tool_input.prompt` as the `spawn_agent` message, choose a valid `task_name` and use the recommended `fork_turns` value. For Claude Code, pass `tool_input` to `Agent`. Keep short follow-ups with the current owner. Use `brief-check` alone for preflight.
 - **Foreground provider.** After required validation, `agent-run t12-review FILE --task 12 --kind review` runs the provider directly, registers missing jobs and handles eligible completions. It skips the native launch hook. See [foreground jobs](#foreground-agent-jobs) for permissions, quota and completion conditions.
-- **External or supervised worker.** Keep the [external registration](#processes-agents-and-status) with run ID, PID and start token, or use the [worker controls](#test-workers) for supervised work.
+- **External or supervised worker.** Keep the [external registration](#processes-agents-and-status) with run ID, PID and start token.
 
 Check the status file's `Hard rules read:` line. Inspect changes and merge conflicts, rerun checks and review the report before closing the task. For manual completion use `agent-done t12-review --tokens 120000 --model sonnet --task 12` with actual usage. Keep `--run-id ID` for external jobs.
 
@@ -233,6 +243,7 @@ All commands run as `python3 -I session-master-kit/master.py CMD ...`. "Master" 
 | `am-i` | anyone | Exit 0 = no conflicting owner. Confirm the named owner with `who` before treating it as a claim |
 | `post --from NAME "TEXT"` (`--to B`) | non-master | Durable copy of a report or question. `--from` defaults to the verified master name for the master itself; the master's own post waits in the inbox |
 | `inbox [--for B] [--full]` / `ack N` | master | Unread posts / mark handled up to N. The master's own posts are not unread; 3 or more posts from one sender that differ only in `Tn` fold into one line |
+| `inbox-wait [--pid N] [--hours 2] [--other-after 600] [--every 5]` | master | Wait in a background shell until the session PID (default: the master lock's) is idle and has new posts: dashboard posts count at once, other posts after `--other-after` seconds. Prints them and exits 0; 3 = nothing within `--hours`; 4 = the session ended. A busy session keeps waiting. Claude Code reports busy or idle in `~/.claude/sessions/PID.json`; providers without that count as idle |
 | `fence`, `archive-state` | master | Monotonic fencing tokens (a stale supplied fence is rejected); archive old ledger records while keeping the `T<n>` / `Q<n>` watermarks and monthly stats rollups |
 | `lock-files JOB PATH...`, `unlock-files JOB`, `file-locks` | any | Advisory file claims between agents. `master.py hook` enforces them; the end of the agent releases them (`agent-done`, final STATUS line, `archive`, session gone) |
 | `caffeine [MINUTES\|stop\|status]` | master | Keep-awake, see below |
@@ -244,7 +255,7 @@ All commands run as `python3 -I session-master-kit/master.py CMD ...`. "Master" 
 |---|---|---|
 | `proc-add --from NAME PID "what" [--log F] [--status F]` | anyone | Register a long-running process (PID and start time, so reused PIDs are detected) |
 | `agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES \| --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]` [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]` | anyone | Run a [foreground agent job](#foreground-agent-jobs) and print the exit code, token count and report |
-| `agent-add --from NAME AGENT "what" --status F [--task N[,N]] [--device NAME]... [--est DURATION] [--work-dir DIR \| --no-work-dir]` | anyone | Register a sub-agent. With the task progress plugin, `--est` sets the estimate of the linked tasks that have none, and one hint line names a linked task without an estimate. With `tooling.agent_cache_dir` set (or `--work-dir`), `agent-add` and `brief` create `<root>/AGENT` and record it as `work_dir` |
+| `agent-add --from NAME AGENT "what" --status F [--task N[,N]] [--device NAME]... [--est DURATION] [--context-limit N\|research\|max] [--work-dir DIR \| --no-work-dir]` | anyone | Register a sub-agent. `--context-limit` is required with a top or deep `--model` (see [Context cap for sub-agents](#context-cap-for-sub-agents)). With the task progress plugin, `--est` sets the estimate of the linked tasks that have none, and one hint line names a linked task without an estimate. With `tooling.agent_cache_dir` set (or `--work-dir`), `agent-add` and `brief` create `<root>/AGENT` and record it as `work_dir` |
 | `agent-device JOB NAME` or `agent-device JOB --clear` | anyone | Add a manual device to this run or clear all its manual tags. Automatic tags remain visible. |
 | `agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S \| --duration-ms MS] [--files F --plus P --minus M --assets A]` | master | Finish an agent, write the token ledger line and the task events. See [Tokens and reports](#tokens-and-reports) |
 | `procs [--all]` | master | RUNNING / DONE / HANDOFF (stopped at its context limit, start the successor) / ORPHANED (owner session died first) / QUIET (status file older than 1 h), log tails, and the `recent:` files of each RUNNING agent |
@@ -255,7 +266,6 @@ All commands run as `python3 -I session-master-kit/master.py CMD ...`. "Master" 
 | `keep-list [--names]` | master | Jobs no cleanup may delete: named in an open question, or whose status says NOT installed / ready to install / waiting. With `tooling.agent_cache_dir` the list adds `cache: ...`. Scripts that delete work folders import `keep_match(name)` from `master.py` or read `--names`. When the list cannot be computed (an unreadable ledger), `keep-list` exits with an error and `keep_match` raises; the kit's own clean-up then keeps everything |
 | `results [JOB] [--run N]` | anyone | List [saved job results](#saved-job-results) and the dated runs of a job with date, total size and file names; `--run N` shows one run and its report |
 | `code-agents [FILE ...]` | master | RUNNING agents whose status file or brief names FILE |
-| `handover-age` | master | Minutes since the handover (first `protected_files` entry) changed, plus the number of project files changed after it (folder walk, no git, capped at 2 s / 200000 files, then `N+`). Inside an installed kit only configuration files, `plugins/` and `briefs/` count. Kit source checkouts still count package changes. `claim` and `procs` print `HANDOVER STALE` above 25 files or 3 h |
 | `rules [--project KEY] [--kind K[,K]] [--list]` | anyone | The hard rules for these kinds of job, word for word, then one line with the numbers left out and the full file; without `--kind` all rules. `--list`: one line per rule with its kinds. `--project`: the rules of that registered project (default: the selected or working-folder project). See [Briefs](#briefs) |
 | `start-load [--agents] [--days N]` | master | Characters and approximate tokens of every file loaded at session start, biggest first, with a total; then the measured base context (first request) per provider and model from the statistics ledger (`--agents`: agent rows too, `--days N`: recent rows only), the not itemised rest (host tools, system prompt, MCP servers), and hints with numbers (file over 2000 tokens, lines present in two loaded files, loaded file that most agents read again). A provider without recorded transcripts prints "not available". The files a host loads come from `Provider.INSTRUCTION_FILES` / `PROJECT_DIRS` / `memory_index`. Changes nothing |
 | `stats [show\|record\|backfill\|summary\|brief\|agent-tokens AGENT]` | anyone | Token statistics, see [Tokens and reports](#tokens-and-reports) |
@@ -278,7 +288,7 @@ A lock path can be absolute, start with `~` or be relative to the project. Put t
 
 For short connections or clients with an implicit target, use `--device test-box --device tablet` on `agent-add` or run `agent-device JOB tablet` later. Manual names work without configuration and last until cleared or the run ends. `status-all` and `procs` show `[device: Tablet]`. Dashboard chips appear on running agents and their open tasks. The Processes panel lists the agents using each busy device.
 
-`session-procs.py SESSION_PID [JOB ...]` (or the `session-procs.sh` wrapper) lists the child processes of a session (minus its MCP servers) and the detached processes of the project. Exit 0 = nothing left, 1 = something left, 2 = usage. `SESSION_PID` is the host process (in a session's own Bash: `$PPID`). The script skips its own process chain, so a session can check itself.
+`session-procs.py SESSION_PID [JOB ...]` lists the child processes of a session (minus its MCP servers) and the detached processes of the project. Exit 0 = nothing left, 1 = something left, 2 = usage. `SESSION_PID` is the host process (in a session's own Bash: `$PPID`). The script skips its own process chain, so a session can check itself.
 
 **After-demo queue.** The master often needs "do X when the user closes this demo" (install a picture, rebuild, start the next demo). `after-demo "cmd"` (or `--pid N` for a specific process) appends to a queue; the command runs when a process matching a `tooling.busy` rule is gone for 2 polls, or when PID N ends. One detached watcher (own session, parent init; Windows: detached process group; registered with `proc-add`, log `after-demo.log` in the state dir, ends when the queue is empty) runs the commands in queue order. Matching happens in Python on parsed `ps` output. A `pgrep -f` pattern inside the waiting shell matches itself and deadlocks, so never write an `until ! pgrep -f ...` loop in a `bash -c`. Do not edit a shell script while it runs (bash reads it incrementally); queue the `cp` instead. Queued commands run through `$MASTER_SHELL -c` if set, else `bash` (POSIX) or `cmd.exe` (Windows). `demo-open` exits 0 when a `game: true` busy rule matches (`--any`: any busy rule).
 
@@ -293,53 +303,6 @@ If a registry write is interrupted, the stale-record maintenance pass can recove
 `external-launches/` only while the worker identity and prior registration still match.
 
 **Caffeine.** `caffeine [MINUTES|stop|status]` starts one detached keep-awake process (macOS `caffeinate -dimsu -t`; Linux `systemd-inhibit --what=idle:sleep sleep N`; Windows a Python child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` through `SetThreadExecutionState`; a no-op where none exists; state in `caffeine.json`). Every action command (`claim`, `agent-add`, `proc-add`, `after-demo`, `brief`, `proc-wait`, `post`) renews it to one hour from now. `MASTER_NO_CAFFEINE=1` turns the renewal off. Agents that run hidden test windows keep the display awake for one run (`caffeinate -d -u -t SECONDS`): a sleeping display makes window creation fail on macOS.
-
-### Test workers
-
-Enable a device explicitly in the project configuration. Device tags alone grant no execution access. Use trusted targets and foreground commands that keep their children in the same process group.
-
-```json
-{
-  "devices": {
-    "desk": {"allowed": true, "transport": "local", "max_workers": 2, "max_load": 6, "priority": 20},
-    "lab": {"allowed": true, "transport": "ssh", "alias": "lab", "work_root": "/srv/tests", "lock_path": "/srv/locks/test"},
-    "isolated": {"allowed": true, "transport": "container", "container": ["./enter-tests"], "work_root": "/tests"}
-  }
-}
-```
-
-Local commands run in the calling directory unless `work_root` selects another folder. For SSH and containers, prepare the target work root and matching kit beforehand. The default target script is `<work_root>/session-master-kit/smk/workers/runner.py`. Override `runner` with an absolute target path if needed. SSH uses the configured alias in batch mode. The container entry argv must run the appended Python command inside the container and forward stdin and stdout without a terminal or banners. Both transports use a JSON line protocol. Only command arguments and runner settings cross the channel. The kit does no project sync.
-
-Each device reserves up to `max_workers` slots (default 1). The target takes an advisory file lock per slot at `lock_path` (default `.smk-workers/slot` under the work root, then suffixes `.1`, `.2`, …). Use the same absolute path and limit on all controllers sharing a device. `max_load` defaults to 0 (disabled). A positive limit requires the target's one-minute load to be available and below that limit on start and continue. A busy lock or high load rejects a start. A pending continuation retries while held by either gate. `priority` sets the nice increment from 1 to 20 (default 20, capped at 19 on Linux). macOS also uses background policy, Linux uses idle I/O when available and Windows uses idle process priority.
-
-```sh
-python3 -I session-master-kit/master.py worker start --device desk --job verify --task 4 --label suite --continue-cmd "python3 suite.py --resume" -- python3 suite.py
-python3 -I session-master-kit/master.py worker list
-python3 -I session-master-kit/master.py worker status ID
-python3 -I session-master-kit/master.py worker pause ID
-python3 -I session-master-kit/master.py worker continue ID
-python3 -I session-master-kit/master.py worker pause-device desk --reason maintenance --until 2030-01-01T18:00:00Z
-python3 -I session-master-kit/master.py worker continue-device desk
-python3 -I session-master-kit/master.py worker stop ID
-```
-
-`start` prints a worker ID. Use a registered job. `agent-run` sets `SMK_AGENT_JOB` and `SMK_AGENT_RUN` so its agents can omit `--job`. A single linked task is inferred. `list` and `status` return JSON with workers and device holds, or one record when given an ID. Records under `<state_dir>/workers` track the agent run, device, task, PID and start token, state, checkpoint path, heartbeat and tail of combined output. The target appends output to `<work_root>/.smk-workers/<ID>/output.log`.
-
-**Cooperative pause.** The worker and optional `--checkpoint-cmd CMD` helper receive `SMK_WORKER_ID`, `SMK_PAUSE_FILE` and `SMK_CHECKPOINT_DIR`. On pause the runner clears any old acknowledgement, creates the request file and launches the helper if configured. At a safe point, save all state durably before creating `ack` in the checkpoint directory. This example runs inside a Python test loop using `os`, `pathlib.Path` and a project function `save_state`.
-
-```python
-if Path(os.environ["SMK_PAUSE_FILE"]).exists():
-    folder = Path(os.environ["SMK_CHECKPOINT_DIR"])
-    save_state(folder)
-    (folder / "ack").touch()
-    break
-```
-
-The acknowledgement authorizes termination of the remaining group. A helper must also exit successfully. A paused worker releases the target lock and keeps its reservation. `continue` runs `--continue-cmd CMD` or the original command with the same checkpoint directory. Both optional commands are split into arguments without shell evaluation.
-
-If a live process fails to acknowledge within `pause_timeout` seconds (1–300, default 5), the runner freezes the group with SIGSTOP. `freeze ID` skips the checkpoint attempt. `thaw ID` or `continue ID` sends SIGCONT. Windows requires cooperation and reports an unavailable freeze. A frozen worker holds its lock and is stopped after `freeze_seconds` (1–300, default 300). A freeze does not save progress.
-
-`pause-device` blocks new starts and requests a pause for every worker on that device. Check the returned states before using the device. A frozen worker can still hold resources. `--until` accepts Unix seconds or an ISO timestamp (local time without an offset). Expiry or `continue-device` releases only the device hold. Individual pauses remain in effect. Worker supervision and work sweeps stop tests when the owning agent ends or its run changes. The target stops the command if the control channel closes or stays silent for 15 seconds.
 
 ### Questions, tasks and the ledger
 
@@ -364,9 +327,7 @@ See [Tasks and questions](#tasks-and-questions) for the commands.
 | `push-record HASH`, `push-check [--limit N]` | master | Daily push counter. `push-record` appends a `push` ledger event (hash, local time; a hash recorded before is ignored). `push-check` prints `pushes today: N of LIMIT` and exits 1 when one more push would exceed the limit (config `push_limit_per_day`, default 3; `0` = no limit) |
 | `dashboard [--port N] [--json]` | anyone | The live dashboard, see [Dashboard](#dashboard) |
 | `task-loop start\|stop\|status`, `task-loop-check`, `t-snooze N SECONDS` | master (plugin `task_progress.py`) | [Task loop and lease locks](#task-loop-and-lease-locks) |
-| `quota ...` | master (plugin `provider_quota_plugin.py`) | [Providers and quotas](#providers-and-quotas) |
 | `improvements ...`, `q-request`, `q-requests`, `q-promote`, `q-dismiss` | plugin `master_notes.py` | [PLUGINS.md section 14](PLUGINS.md#14-master-notes-and-sub-agent-question-requests) |
-| `host-telemetry [--json] [--limit N]`, `host-telemetry record` | plugin `host_telemetry.py` | [PLUGINS.md section 15](PLUGINS.md#15-host-telemetry) |
 
 A command of an example plugin (`improvements`, `q-request`, `q-requests`, `q-promote`, `q-dismiss`) used without its plugin prints `CMD: provided by plugin NAME, not installed` and exits 0.
 
@@ -457,6 +418,7 @@ Both are master-only: the `hook` blocks Edit and Write on the protected files an
 `docs/ledger.jsonl` (config `tooling.ledger_file`, environment `MASTER_LEDGER_FILE`, default next to the questions file) stores tasks, questions, progress, run measurements and model assessments. Each accepted command writes one version 2 revision. Its `n` gives the sequence number and `put` holds complete values for the changed records. Keep the `.history/` folder beside the ledger when moving or backing up the project. It contains earlier segments, restart snapshots and, beside each snapshot, a `.past` file with the older question turns that the snapshot leaves out. The kit can replay the segments if a snapshot or `.past` file is unavailable.
 
 - `docs/ledger.jsonl` is in the default `protected_files`.
+- The project ledger has a SQLite index in the state folder, `ledger-store/<hash of the ledger path>.sqlite` (Python 3.12 or newer). The text ledger is the truth: a write is saved once its line is in the file, and the database can be deleted at any time (the next command rebuilds it). It also holds the file claims of `lock-files`: after deleting it, running agents must claim their files again. It also indexes the request ids of the SMK server, so a repeated request is recognised by one key lookup. After a crash the next writer adds the events the database lacks and moves a cut-off last line, which was never saved, to `<database>.cut-TIME` (if the database holds that event as saved, the line is completed from it instead). Read commands and dry runs write nothing. When the file lacks or changed an event the database holds (for example an older copy from git), every command stops and names the event: restore the file, or delete the database file to accept the file as it is. An unreadable database is kept as `NAME.bad-TIME` and rebuilt.
 - Do not edit the two markdown files by hand: the next command warns and the next write regenerates them (the edited copy is kept as `<file>.hand-edit.bak`). A damaged revision stops replay. Restore the intact ledger and its history before continuing.
 - Run the installer to migrate earlier ledgers and archives. If only Markdown exists, the installer imports it and keeps `<file>.pre-ledger.bak` for converted views. You can also use `ledger-import` to seed an empty ledger. Commands no longer edit Markdown directly.
 - Each revision records the timestamp, writer, project and operation. New items have `batch` (same session within 20 s = same id; `--batch ID` on `q-add` and `t-add`). These fields are not shown in views.
@@ -496,15 +458,13 @@ Enter an optional **Topic** when asking a question, or edit it in the conversati
 
 The kit chooses a filename using the lowest question number when you first enable export, such as `decisions-Q12.md`. It uses a free numbered suffix if the candidate belongs to another file. The name stays fixed as questions join or leave. Changing the last question's topic to a new label in the same project renames the topic and keeps the export. Moving a question to an existing topic updates both topics according to their own settings. Turning export off leaves the file in place. Turn it back on to resume writing to that file. A warning beside the checkbox reports write failures. The conversation is saved and the next change to the topic retries the export.
 
-`q-export Q12` writes a separate, one-off file, including when Q12 is archived. Later one-off exports use free numbered suffixes.
-
 Tick **Continuous** in a conversation, or in **Add question**, for a question that should stay open, such as a running status thread. The flag saves at once, and ticking it on a closed question opens it again with the same number. A continuous question stays in the Questions panel with a **continuous** marker. Read replies join its topic group instead of staying pinned among the green **Answered** rows. **Close question** is hidden. The master cannot close it: `q-done`, supersession and a close from any client are refused with `Q<n> is continuous: only the user can untick it in the dashboard`. Answers, replies, `q-handled`, read receipts and bookmarks work as usual, and archiving keeps the question. Only the dashboard can set or clear the flag. Untick it to close the question normally. `q-list` lists continuous questions as `Q<n> [continuous, <state>]`, and `q-show` prints `Continuous: yes`.
 
 Use the bookmark button on a question row or in its conversation. Bookmarks are shared through the project ledger and stay visible after archiving. **Only Bookmarks** is saved with the dashboard view and shows bookmarks across all question states within the selected project filter. Each row shows **Conversations (N)**. A question or follow-up starts an exchange, and its reply belongs to the same exchange. Pending questions count as soon as they are sent.
 
-For a picture review, use `q-add --title "Choose a layout" --topic "Layout" --approval --picture "previews/one.png" --picture "previews/two.png" "Which layout should we use?"`. Explicit attachments get letters A, B and C in flag order. When all pictures show one proposal, add `--all-pictures` and select **Approve all pictures** or run `q-review N approve` without a letter. In the dashboard choose a picture and select **Approve**, or add a note and select **Redo**. An approval can also carry a note. Both actions record the result in the conversation, notify the master and release any tasks whose waits are satisfied. Use another approval question in the same topic for a new set of pictures.
+For a picture review, use `q-add --title "Choose a layout" --topic "Layout" --approval --picture "previews/one.png" --picture "previews/two.png" "Which layout should we use?"`. Explicit attachments get letters A, B and C in flag order. When all pictures show one proposal, add `--all-pictures` and select **Approve all pictures**. In the dashboard choose a picture and select **Approve**, or add a note and select **Redo**. An approval can also carry a note. Both actions record the result in the conversation, notify the master and release any tasks whose waits are satisfied. Use another approval question in the same topic for a new set of pictures.
 
-The master checks `q-list --master`, reads `q-show N` and answers with `q-reply N "response"`. For **Master decides**, choose the project with `q-reply N --project NAME "response"`. The assignment and reply are recorded together. Use `q-project N NAME` to change an existing assignment. A new author turn posts the command to the inbox even without a running master. Prompt, session and stop hooks read pending turns from the ledger, independently of inbox acknowledgement. Providers without these hooks can use the same commands at handover and during work.
+The master checks `q-list --master`, reads `q-show N` and answers with `q-reply N "response"`. For **Master decides**, choose the project with `q-reply N --project NAME "response"`. The assignment and reply are recorded together. Change an existing assignment in the dashboard. A new author turn posts the command to the inbox even without a running master. Prompt, session and stop hooks read pending turns from the ledger, independently of inbox acknowledgement. Providers without these hooks can use the same commands at handover and during work.
 
 Only questions awaiting the author appear in plain `q-list`, count as open or block tasks. To request a decision in an author-started conversation, use `q-reply N --ask [--default a|TEXT] "question"`. The master message becomes the active prompt. The author's next answer or follow-up returns the conversation to the master's queue and releases tasks whose other dependencies are satisfied. A plain reply with trailing options prints a hint to use `--ask`.
 
@@ -519,10 +479,7 @@ The ledger records author conversations as `ask`, `reply`, `followup` and `close
 | Command | What |
 |---|---|
 | `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME --task N[,N] --topic LABEL --approval [--all-pictures] --picture PATH ...] "QUESTION"` | New question. `--title` is required. Without `--project`, the label follows the same defaults as `t-add`. `--supersedes N` adds the question and moves Q N to Answered as "superseded by Q<new>" (a warning when Q N is not open). Picture approval takes one to three distinct pictures and requires a choice unless `--all-pictures` is set. |
-| `q-handled N[,N] [NOTE]` | Record that the master has acted on the answers to these questions. `claim`, `status-all` and `q-list` show up to ten unhandled answers, newest first. Dashboard answers and answers recorded with `q-answer` or `q-review` start unhandled and post to the inbox. Use `q-handled` after acting on them. An inbox acknowledgement marks the post read. Reopening or asking again retires the previous answer. Tracking covers answers saved in ledger mode by the installed version. The command reports newly handled answers separately from unchanged ones. A repeat leaves the original note intact. If any number lacks a current tracked answer, the entire batch is refused. |
-| `q-ask [--project NAME] [--topic LABEL] "QUESTION"` | Start an author question. The default is **Master decides**. Use `--` before literal text that starts with a flag. |
-| `q-review N approve [A\|B\|C] [--note TEXT]`, `q-review N redo --note TEXT` | Record a picture decision through the CLI. |
-| `q-topic N LABEL`, `q-export N [--auto on\|off]` | Set or clear a conversation's topic, export its decisions once, or set its automatic export checkbox. `q-show N` reports enabled exports. |
+| `q-handled N[,N] [NOTE]` | Record that the master has acted on the answers to these questions. `claim`, `status-all` and `q-list` show up to ten unhandled answers, newest first. Dashboard answers and answers recorded with `q-answer` start unhandled and post to the inbox. Use `q-handled` after acting on them. An inbox acknowledgement marks the post read. Reopening or asking again retires the previous answer. Tracking covers answers saved in ledger mode by the installed version. The command reports newly handled answers separately from unchanged ones. A repeat leaves the original note intact. If any number lacks a current tracked answer, the entire batch is refused. |
 | `q-list --master [--full] [--project NAME]` | List pending master replies. Use `--unassigned` instead of a project label to select unassigned questions. |
 | `q-reply N [--project NAME] [--ask [--default a\|TEXT]] [--picture PATH ...] "RESPONSE"` | Reply as master. Use `--ask` to request an answer and supply a project if the choice was left to the master. `--picture` names pictures that are new in this round. |
 | `q-reopen N [--default TEXT] [--picture PATH ...] ["QUESTION"]` | Ask the author for more detail after an answer. `--picture` names pictures that are new in this round; with no text it reopens with the pictures only. |
@@ -531,17 +488,16 @@ The ledger records author conversations as `ask`, `reply`, `followup` and `close
 | `q-asked N [--reason TEXT]` | Record that Q N was asked again |
 | `q-answer N "ANSWER" [--date D] [--type default-ok\|option\|free-text\|superseded]` | Answer and move to Answered; `answer_type` defaults to default-ok / option / free-text by the text |
 | `q-done N [REASON]` | Close as master and record `closure: "master"`. An optional reason appears as “Closed by the master: REASON”. |
-| `q-show N`, `q-history N` | Conversation, read status and last three events, or the ledger history oldest first with provenance when available |
+| `q-write N [--ask [--default a\|TEXT]] [--picture PATH ...] [--project NAME] "TEXT"` | One command for the next master message: a reply when the author wrote last in an author-started conversation, a reopen when the question is answered or closed, an edit of the open message (the old text stays in `q-history N`) while it waits for the author. It prints the action it took |
+| `q-show N [--full]`, `q-history N` | Conversation (the last three messages; `--full` all), read status and last three events, or the ledger history oldest first with provenance when available |
 | `q-edit N [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]` | Edit one or more fields of a question awaiting the author; `--picture` replaces the attached pictures, `--add-picture` adds to them (same checks as `q-add --picture`; the history keeps the old pictures); both count as new in this round. `q-history N` records the edit and the dashboard shows the new values. The question keeps its number and the master receives no notification. |
 | `q-note N[,N]` | One line of demo turn-log text: options and what a bare "OK" means |
 | `q-picture N PATH [PATH ...]` | Attach pictures to an open question using the same file rules as `q-add --picture`. The question keeps its number and the master receives no notification. `q-note N --picture PATH [--picture PATH ...]` also works. |
-| `q-project N[,N] NAME`, `q-project --unassigned NAME` | Label live questions, including closed ones, through a ledger `set` event. The bulk form covers active unassigned questions. |
-| `q-cost N [--tokens T] [--usd X]`, `q-rule N --doc PATH` | Cost of asking, and the doc that now holds the rule |
 
 Question rules:
 
 - Put each option on its own line. Label every option, including the default. Use `- ` or `* ` for bullets and `1. `, `2. ` for numbered steps. Separate paragraphs with a blank line.
-- Quote multiline text in `q-add`, `q-edit --text`, `q-ask`, `q-reply`, `q-reopen` and `q-answer`. To enter it on one shell line, use `q-add --title Layout --default a --newlines "Which layout?\n(a) List\n(b) Grid"`. Only `--newlines` converts literal `\n` in the message. Keep titles and defaults on one line. Use `q-show N` to read the full text.
+- Quote multiline text in `q-add`, `q-edit --text`, `q-reply`, `q-reopen` and `q-answer`. To enter it on one shell line, use `q-add --title Layout --default a --newlines "Which layout?\n(a) List\n(b) Grid"`. Only `--newlines` converts literal `\n` in the message. Keep titles and defaults on one line. Use `q-show N` to read the full text.
 - In the dashboard, press Enter for a new line and Ctrl+Enter or Command+Enter to send. Inbox previews stay on one line.
 - `q-add` warns when option (b) or later is labelled but (a) is missing. The question is still added.
 - `--default "keep as is"` or `--default b` (picks option "(b) ..." of the question text). `q-list` and `q-asked` print `OK = ...`; options without a default print `OK = ?` and `q-add` warns.
@@ -577,7 +533,7 @@ Question rules:
 | `t-tokens N[,N] TOKENS [--seconds S] [--model ID] [--agent A] [--kind K] [--note TEXT]` | Tokens and time spent on a task (manual entry). TOKENS: `1200`, `1,200`, `340k`, `1.2M`. S: seconds or `45s`, `30m`, `1.5h`, `2h10m`, `1d4h`. An unknown task is refused. A correction is a negative count after `--`: `t-tokens N --note REASON -- -TOKENS` (the note is required; the event has `"correction": true`) |
 | `t-set N --category C [--project NAME] [--only-provider P\|none] [--after DEPENDENCIES\|none]` | Set ledger fields without rewriting history. `--only-provider none` clears the provider binding. `--after none` clears dependencies |
 | `t-provider-check --provider P N[,N]` | Exit 1 with the reason when provider P may not run one of the tasks (bound to another provider, or BLOCKED). Used by the agent brief hook |
-| `t-redo N --reason R`, `t-spend N --usd X [--provider P] [--requests R] [--redos K]`, `t-wait N start\|end [--reason question\|demo\|review\|other]`, `t-link N [--q N[,N]] [--demo ID] [--review PATH]`, `t-size N [--files F] [--plus P] [--minus M] [--assets A]`, `t-check N [--run R] [--passed P] [--failed F] [--recheck yes\|no]` | Task fields: rework without reopening, spend, author waits, links, size, checks |
+| `t-spend N --usd X [--provider P] [--requests R] [--redos K]`, `t-link N [--q N[,N]] [--demo ID] [--review PATH]` | Task fields: spend and links |
 | `ledger-stats` | Open and closed counts, median time to close, most re-asked questions, closed today, tokens per task, unlinked agents (items imported from markdown have no real timestamps and are left out of the median) |
 
 Tasks and projects:
@@ -620,7 +576,7 @@ Where data shows. Only items with data get the extra lines, after the Status lin
   - `process` recommends `agent-run JOB FILE --provider P`. It is the default for Claude Code, which runs `claude -p` as a separate agent on the account's own login. Use this route for an explicit process request, a different provider from the current host, or an unavailable native tool or context option. Only Codex has a mapped inherited-context launch. The kit never starts a second coordinator.
   - `auto` leaves dispatch to the host and omits `launch_preference`. Selecting Auto overrides a configured native or process preference.
 - **Native children in the lists.** The Processes panel and `procs` show a registered native child (matched by its agent ID) and list an unregistered one by its description with its task (`T<n>` in the description), model and last activity. A child counts as `DONE` only on evidence: its final assistant record, its task notification (completed, failed or stopped) in the parent session's transcript, or the exit of the parent session's process. Otherwise it is `RUNNING` while its last activity is under 30 minutes old and the parent session lives (also during a long tool call), then `UNKNOWN`. A status file with a final `STATUS:` line still decides first for a registered job.
-- **Working copy.** `brief JOB --copy [SOURCE]` prepares `copy/` inside the job's work folder and records the edit path, the source, the read-only Git rule and the master's merge command in the brief. `SOURCE` defaults to `copies.source` or the project folder. A registered copy is reused, also by `brief JOB --continue`. Without a configured work root a copy brief uses `<state>/agents/JOB/`. `"brief": {"auto_copy_kinds": ["code"], "auto_copy_max_bytes": 2147483648}` in `session-master-config.json` makes `brief` prepare copies for the listed kinds or linked task categories (default: none); an automatic copy uses the copy ignore list and stops before registration when the source is larger than the limit (2 GiB by default), then prints the explicit `brief ... --copy` command. Explicit copies ignore the limit. `--no-copy` skips the copy for one brief. `brief-check` and `brief-launch` warn about a missing copy folder and about Git commands that the agent guard blocks.
+- **Working copy.** `brief JOB --copy [SOURCE]` prepares `copy/` inside the job's work folder and records the edit path, the source, the read-only Git rule and the master's merge command in the brief. `SOURCE` defaults to `copies.source` or the project folder. A registered copy is reused, also by `brief JOB --continue`. Without a configured work root a copy brief uses `<state>/agents/JOB/`. `"brief": {"auto_copy_kinds": ["code"], "auto_copy_max_bytes": 2147483648}` in `session-master-config.json` makes `brief` prepare copies for the listed kinds or linked task categories (default: none); an automatic copy uses the copy ignore list and stops before registration when the source is larger than the limit (2 GiB by default), then prints the explicit `brief ... --copy` command. Explicit copies ignore the limit. `--no-copy` skips the copy for one brief. The brief also names the search command for the copy ([Search in a working copy](#search-in-a-working-copy)). `brief-check` and `brief-launch` warn about a missing copy folder and about Git commands that the agent guard blocks.
 - `copy-prewarm JOB... [--source DIR]` prepares copies for final job names such as `t12-parser` and `t15-tests`. Run `brief JOB --copy` to reuse the prepared copy once the task is ready. Pre-warming creates no task, brief or agent registration.
 - **Provider choice.** With several providers enabled, `brief` recommends a provider and model from the cached quota; the task loop shows the same order for unbound tasks. A known healthy quota ranks ahead of an unknown cloud quota, and an exhausted provider waits for its reset. `--provider P` chooses explicitly. `helper_llm.backends` defaults to `auto` (quota order); a list keeps its order and skips exhausted entries. Judged results change the order as described in [Agent results](#agent-results).
 - Load gate: `brief` and `agent-add` warn when the 1-minute load exceeds `tooling.max_load` (default 12). The task loop defers new starts at the same threshold. Windows skips the load check. A positive `tooling.max_heavy_agents` enables an additional count warning for `brief` and `agent-add`.
@@ -743,7 +699,7 @@ The CLI equivalent is `python3 -I session-master-kit/master.py agent-message sen
 - The periodic task loop can ask the master to review an unclosed agent's output after five quiet minutes. It sends the reminder at most once per agent per day. Set `task_loop.completion_nudges` to `false` to disable it or set `task_loop.completion_quiet_seconds` to change the quiet period.
 - An agent that stops at its context limit ends its status file with `STATUS: HANDOFF`. This is not an end: the registry shows `HANDOFF`, no `agent_done` event is sent, the task stays open, the work folder and the project copy stay, and `close-status` does not offer the file as quiet. `agent-done` then records only its tokens and time (in the tasks ledger as `JOB handoff ID`). `brief JOB --continue` starts the successor; to give the job up, run `archive JOB`.
 - **Auto-register:** the PostToolUse hook on `Agent` (`master.py agent-hook`) runs `agent-add` when a brief names `<status_dir>/<job>.md` (name `<job>`, owner = the session's name from the master lock, else `session-pid-N`, agent id from the tool response when it carries one under `agentId`, `agent_id` or similar keys). Agents without a status file in the brief are not registered. `agent-add` is idempotent (same name, same agent id or same not-done status file = one entry), and `agent-done` accepts the agent id. The hook always exits 0. Check `procs` after the first agent start in a new host version, because the tool response shape is not documented.
-- **Watchdog:** a RUNNING registered agent with no status file or no new status line for `tooling.watchdog_minutes` (default: `task_loop.stall_seconds`, 1200 s) is announced once per state in the master's prompt-hook context and in the task-loop push (`WATCHDOG: agent X ...`). A quiet status file is not announced while the agent shows live signs until `tooling.watchdog_live_minutes` (default 60) have passed. Live signs: a registered live process of the agent, a running command naming `tools/<job>/`, `agents/<job>` or the status file, a changed file under `tools/<job>/` or named in the status file, or a changed registry `transcript`, `output`, `log`, `cache` or `workdir` path within the window. An agent with no status file is always announced.
+- **Watchdog:** a RUNNING registered agent with no status file or no new status line for `tooling.watchdog_minutes` (default: `task_loop.stall_seconds`, 1200 s) is announced once per state in the master's prompt-hook context and in the task-loop push (`WATCHDOG: agent X ...`). A quiet status file is not announced while the agent shows live signs until `tooling.watchdog_live_minutes` (default 60) have passed. Live signs: a registered live process of the agent, a running command naming `tools/<job>/`, `agents/<job>` or the status file, a changed file under `tools/<job>/` or named in the status file, or a changed registry `transcript`, `output`, `log`, `cache` or `workdir` path within the window. An agent with no status file is always announced. A progress note on one of its tasks (`t-est N --note TEXT`) counts as a new status line. An agent that waits for something (a shared device, another job) writes `STATUS: WAITING <what>`: it is WAITING, not stalled, until its next `STATUS:` line; the watchdog never announces a WAITING agent.
 - **Reports reach the current master:** when the latest status is a final result, the first `proc-wait`, `status-all` or master prompt hook that sees it posts the report to the current master's inbox as `agent-report`. An interrupted post can be retried after 120 seconds. Reports are skipped for agents owned by the current master or already closed through `agent-done`. Status scans also recognize a complete legacy six-line report (DONE to COST) as finished.
 - **Codex agents** with several brief registrations: include the exact marker `agent_path=/root/worker` in the `agent-add` description. The dashboard then matches a recorded launch on the current master's thread and checks registration ownership. Each agent's unread count uses `inbox --for JOB` and the shared acknowledgment cursor.
 - **Registry fields:** `agent_id`, `archived`, `done_by`, `tasks`, `work_dir`, `transcript`, `output`, `log`, `cache`, `workdir` are optional.
@@ -834,7 +790,7 @@ The shared kit reads that variable or infers a registered working directory.
 Keep status files and work directories in the coordination home or its state directory.
 Free-form labels retain their display text. Only registered keys route new work.
 Rows without `project_id` belong to `home`, even when an old label matches a key.
-Use `t-project` or `q-project` to reassign them explicitly. Import a legacy Markdown
+Use `t-project` to reassign tasks explicitly. Import a legacy Markdown
 ledger with `ledger-import` before assigning work across projects.
 
 An agent belongs to a project through `SESSION_MASTER_PROJECT_ID` or through the
@@ -930,15 +886,29 @@ python3 -I session-master-kit/master.py merge-copies JOB1 JOB2 --test "python3 -
 - **Hook and fail-open.** `master.py hook` (PreToolUse) blocks `Edit` / `Write` of the protected files, Bash commands that write them (`>`, `sed -i`, `open(...,'w')`, `write`) and Bash commands that match `master_only_commands` (unless they contain `private_marker`). It fails open: no lock, a dead master, an unreadable lock or any hook error means allowed.
 - **Inbox.** `post` writes `master-inbox.jsonl` in the state dir; the inbox survives master changes and crashes. `post --to B` and `inbox --for B` address one recipient.
 - **Inbox recovery.** Post numbers stay stable across archives. `master-inbox.cursor` counts handled rows in the live file and `master-inbox.jsonl.offset` counts archived posts. Keep both with the inbox. Before compacting, the kit saves the cursor change, retained rows and archive append positions in `master-inbox.jsonl.pending`. The next session start, regular command or inbox access finishes the operation under the master guard. Leave the pending and staged files in place until recovery completes.
-- **Handover.** The handover file is the first `protected_files` entry. Keep it short ([Slim handover](#slim-handover)). `handover-age`, `claim` and `procs` print `HANDOVER STALE` and `HANDOVER TOO BIG`. A plugin can warn through the `handover_check` event. The generated per-provider takeover skills name `q-requests` and `improvements` only when `plugins/master_notes.py` is present at install time.
-- **Handover start.** The optional `fast_handover.py` plugin [claims and reads session state](#session-start). It also reports processes, disk space and recent changes (24 h by timestamp, up to 20,000 files, skipping hidden directories). `--git-full` shows up to 30 paths. Without `--with-stats` it can start a detached statistics refresh. The claim summary limits `NO STATUS LINE` reminders to once per file per 24 h (`close-nag.json`).
+- **Handover.** The handover file is the first `protected_files` entry. Keep it short ([Slim handover](#slim-handover)). `claim` and `procs` print `HANDOVER STALE` and `HANDOVER TOO BIG`. A plugin can warn through the `handover_check` event. The generated per-provider takeover skills name `q-requests` and `improvements` only when `plugins/master_notes.py` is present at install time.
 - **Session takeover skills.** `install` creates [handover-session-master](#handover-skill) for the providers selected by `takeover_skills`. See `session-master-kit/templates/skill-template.md`.
+
+### SMK server
+
+The dashboard process of a project is also its SMK server: the one writer of `master.py` commands. A write command (`t-add`, `q-reply`, `q-write`, plugin commands registered with `writes=True`, ...) sends its arguments and the caller's identity to `POST /api/v3/run`; the server runs one command at a time and returns its output and exit code. Two masters never write at once, and a retry with the same request id is never saved twice. Reads stay local and open the ledger database read-only.
+
+- **Key.** `<state>/server.key` (mode 0600) authenticates `/api/v3`; `<state>/server.json` names the pid and port.
+- **Retries.** A connection error, a timeout or a 5xx answer is tried up to 3 times within 5 s (pauses 0.2, 0.5, 1 s), every try with the same request id; a 4xx answer is never repeated.
+- **Server down.** The client starts it (waits up to 5 s for it) and sends again with the same id. Still down: the write goes into `<state>/server-waiting/`, the client prints one `QUEUED:` line with the start log path and exits 75. The server runs the waiting writes in name order at its next start, before any new one; the failed ones make one inbox post.
+- **Start log.** Every start attempt writes `<state>/server-start/YYYYMMDD-HHMMSS-PID.log` (last 20 kept). The first line is `RESULT ok: ...` or `RESULT failed: WHAT -- WHAT TO DO`, followed by each step with its duration: Python, kit, state folder (writable, free space), ledger (first damaged line), database check, port and its holder, master lock. A damaged database or a taken remembered port does not stop the start. `GET /api/v2/meta` reports the newest failed start after which none succeeded as `last_failed_start`.
+- **Hooks.** The hook settings of every host run `sh "<kit>/hook.sh" NAME` (Windows without a POSIX shell: `hook.cmd NAME`) with a host timeout of 8 s. The launcher sends the hook input and its environment to `POST /api/v3/hook` with curl (3 tries, same request id, about 5 s in all); the key comes from `<state>/server.curl` (mode 0600), never from the command line. The server's hook process forks one child per call with the caller's environment, folder and process id. Without curl, a server or an answer the launcher hands over to `hook_client.py` (Python 3.12+), which starts the server, tries again with the same id, and then:
+  - a guard (`hook`, `write-gate`, `agent-brief`) runs here and keeps its check (it can still deny, exit 2);
+  - a hook whose records are kept (`agent-hook`, `stop-hook`, `prompt-hook`, `post-hook`, `session-hook`, `event-hook`) waits in `<state>/server-waiting/` (environment without secret names) and prints one line; the server runs it at its next start;
+  - every other hook (status line, context lines) answers nothing.
+  Every error is caught and written to `<state>/hook-errors.log` (`guard-local`, `queued`, `skipped`, `timeout`, `server-run`, `client-error`, `retry`); only a guard can fail the host. A repeat of the same call (same id and input) within 300 s is answered from memory (`X-SMK-Repeated: 1`) and does not run the hook twice.
+- **In-process.** `SESSION_MASTER_SERVER=off` runs every command in-process (the kit's tests do this by default); the server's own children carry `SMK_SERVER_CHILD=1`.
 
 ### Services of the master
 
 Some background programs belong to the master session, not to the shell that happened to start them: the dashboard, the kit's index watcher (when the `rag_index` plugin is on) and services that project plugins add with [`api.service`](PLUGINS.md). The task loop is listed too; it keeps its own start and stop rules.
 
-- **Claim.** `claim` and `handover-start` print one line per service. A program started under a former master, or one without a recorded owner, is stopped and started again from the new master session. A program this session already owns is left alone. A missing one is started. A program that cannot be confirmed, one stopped on purpose, one switched off in the configuration and a shared dashboard served by another project's master are left as they are. A failed start is reported; the claim still succeeds.
+- **Claim.** `claim` prints one line per service. A program started under a former master, or one without a recorded owner, is stopped and started again from the new master session. A program this session already owns is left alone. A missing one is started. A program that cannot be confirmed, one stopped on purpose, one switched off in the configuration and a shared dashboard served by another project's master are left as they are. A failed start is reported; the claim still succeeds.
 - **Compaction and resume.** After a compaction (SessionStart `compact`) or a resume, the same pass only verifies: live programs are left alone, and only a program that is not running is started.
 - **Task loop.** Every minute the loop checks the services of the current master and starts a dead one again: at once, then after 5 and 30 minutes, at most three times an hour, each time with one inbox post. After that it reports once and stops trying. It does nothing during an install, for a stale fence or after a stop on purpose.
 - **Owner and environment.** A service starts without the per-session variables of any provider (session ids, process ids, messaging sockets and tokens) and without the `SESSION_MASTER_PROJECT_ID` of an agent, so it serves every registered project; the provider registry lists the provider variables. It carries its owner (session name, fence, process) in `SESSION_MASTER_SERVICE_OWNER`, and a dashboard keeps it through a self-restart. `procs` and `status-all` show each service with its pid and owner.
@@ -971,50 +941,92 @@ The master sessions of different projects, with any provider, share the folder `
 
 ## Context limits and compaction
 
-The master session's context limits can be tuned per model from the kit's own session statistics. At the hard limit the master can compact instead of handing over to a new session. Code: `session-master-kit/context_tuning.py`; hook: `main-context-hook.py`. Both are opt-in: without `context_tuning.enabled` the hooks use the configured limits, and without `main_context.auto_compact` the hard limit keeps the new-session banner.
+Every provider has one hard context limit for the master session, one for sub-agents and one for deep research. Each is valid for all models of the provider, so a new model version needs no new setting. There are no soft limits and no limits per model. At the hard limit the master can compact instead of handing over to a new session. The kit's own session statistics can recommend other values. Code: `smk/providers/limits.py` (`role_limit()`), `context_tuning.py`; hook: `main-context-hook.py`. Without `main_context.auto_compact` the hard limit keeps the new-session banner.
+
+### Role limits
+
+| Role | Key in `provider_rules.<provider>` | Default |
+|---|---|---|
+| Master session | `master_context` | 150000 |
+| Sub-agent | `agent_context` | 150000 |
+| Sub-agent on deep research | `research_context` | `max` (model window - 34000) |
+
+    "provider_rules": {"claude": {"master_context": 150000, "agent_context": 150000, "research_context": "max"}}
+
+Priority, highest first:
+
+1. The environment: `MAIN_CONTEXT_HARD` (master), `CONTEXT_CAP_TOKENS` (sub-agents).
+2. The limit of the job (`--context-limit`, sub-agents only).
+3. `provider_rules.<provider>` (configuration file or dashboard).
+4. `main_context.hard` (master) or `context_cap.tokens` (sub-agents), `by_provider.<provider>` first.
+5. The default.
+
+The model's known context window caps every value except the environment at window - 34000. `context-tune` names a capped value, for example `set to 272,000, the window of MODEL allows 238,000`, and lists keys that are set but no longer read (`main_context.soft`, `main_context.by_model`, `context_cap.by_model`, `context_cap.max_agent_tokens`, `precompact_guard.soft`, `context_tuning.soft_ratio`, `master_soft`).
+
+The host compacts 34000 tokens above the kit's limit, so the kit's reminder comes first:
+
+| Host | Master session | Sub-agent started by `agent-run` |
+|---|---|---|
+| Claude Code | top-level `autoCompactWindow` = limit + 34000 (`context-tune --apply-host`) | `claude --autocompact` |
+| Codex | `model_auto_compact_token_limit` in `config.toml` | `codex -c model_auto_compact_token_limit=` |
+| Gemini CLI | `model.compressionThreshold` (`context-tune --apply-gemini`) | no setting per run |
+
+Other hosts have no setting the kit can write. A sub-agent started with the host's own agent tool uses the compaction point of its session.
 
 ### Limits per check
 
-`main-context-hook.py` (UserPromptSubmit) checks the master's context on every user message. At `main_context.soft` (default 200000; Claude top, mid and default tiers 115000) it suggests a new session at the next break, once at the limit and then every 10k tokens; at `main_context.hard` (default 300000; Claude 150000) it asks to end every output with `TIME FOR NEW SESSION!` and hand over. Where the session compacts (auto compaction enabled, or a native compaction window set for the model in the host's project settings, such as Claude Code `autoCompactWindow`), the lines ask to keep the handover current instead and never for a new session. Sub-agents are skipped. Dry run: `main-context-hook.py --check TRANSCRIPT`. Optional `by_provider.{claude,gemini,gpt}` inside `main_context` and `context_cap` set limits per provider.
+`main-context-hook.py` (UserPromptSubmit) checks the master's context on every user message. Below the hard limit it prints nothing about the context. At the limit it asks to end every output with `TIME FOR NEW SESSION!` and hand over. Where the session compacts (auto compaction enabled, or a native compaction window set in the host's project settings, such as Claude Code `autoCompactWindow`), the line asks to keep the handover current instead and never for a new session. With a native window it names its compaction point (the window minus the provider's margin, Claude about 33.5k); the host reads the window when a session starts, so when this session's last automatic compaction came more than 10k from that point, the line says so and expects that value until a new session. Sub-agents are skipped. Dry run: `main-context-hook.py --check TRANSCRIPT`.
 
-Priority of the master limits: `MAIN_CONTEXT_SOFT` / `MAIN_CONTEXT_HARD`, then the limit applied to the model of the transcript's last request (see below; works with the tuning off), then the dashboard's provider-wide limit (`master_context`, `master_soft`), then a not-applied active limit of that model written by an older version (tuning enabled), then `main_context(.by_provider)`, then the provider's kit default (Claude top, mid and default tiers: 115000 / 150000), then 200000 / 300000. Without an applied limit nothing changes.
+The limits do not depend on `context_tuning.enabled`: the tuning only recommends, and the hook writes neither a limit nor a host setting.
 
-### Per-model hard limit (`master.py context-tune`)
+### Recommended limits per role (`master.py context-tune`)
 
-Every request re-reads the whole context from the prompt cache, so its cost grows with the context. Starting over resets the context but costs once: the old session writes the handover at the full context, and the new session pays its warm-up (start files written to the cache, handover and working files read again) before it does useful work. For a session whose useful work starts at `W` tokens, grows by `D` tokens per request and is restarted at `L` tokens, the cost per useful request is
+The tuning recommends one hard limit per provider for the master session and one for sub-agents, each from the recorded sessions of that role. A recommendation never changes a limit; you apply it per role.
+
+Every request re-reads the whole context from the prompt cache, so its cost grows with the context. Starting over resets the context but costs once. For sessions of one model whose useful work starts at `W` tokens, grows by `D` tokens per request and is restarted at `L` tokens, the cost per useful request is
 
     f(L) = r_cr (W + L) / 2  +  c  +  D (R + h r_cr L) / (L - W)
 
-with `r_cr` the cache-read price per token, `c` the per-request cost that does not depend on `L` (new tokens written to the cache, output), `R` the restart cost in USD apart from the re-reads at `L`, and `h` the requests at the full context spent on the handover. `f` is smallest at
+with `r_cr` the cache-read price per token, `c` the per-request cost that does not depend on `L` (new tokens written to the cache, output), `R` the restart cost in USD apart from the re-reads at `L`, and `h` the requests at the full context spent on the restart.
 
-    L* = W + sqrt(2 D (R / r_cr + h W))
+**Several models, one limit.** The limit is valid for every model of the provider, so the models are weighted by what they really use:
 
-Inputs, per model, as medians over its main sessions in `<state>/session-stats.jsonl`:
+    F(L) = sum over the models of  N * f(min(L, model window - 34000))
 
-- New session (default): `W` = context after the first `warmup_requests` (10) requests, `R` = the cost of those requests plus the handover output (`handover_tokens`, 3000), `h` = `handover_requests` (3). The warm-up is measured from `start_requests` (tokens of the first 20 requests, recorded by `session-stats.py`); rows recorded before that field existed use the start context plus `overhead_tokens` (20000), written once and read on each warm-up request. `master.py stats backfill` re-records old rows. `D` = growth per request after the warm-up. The output also shows the start-load estimate of the files loaded at session start (`master.py start-load`); the measured start context adds the system prompt and tools.
-- Compaction (`main_context.auto_compact`): `W` = start context + `overhead_tokens` + `summary_tokens` (8000), `R` = cache write of `W` plus the summary output, `h` = 1 (the summary request reads the full context once).
-- Prices: only `r_cr` and the price ratios matter; config `pricing`, else the built-in table. A model without a price is skipped.
-- Sample: main sessions with at least `min_requests` (20) requests that ended within the last `window_days` (7; 0 = all) days. A model needs `min_sessions` (3) of them, otherwise it is skipped and keeps its previous active limit.
+`N` is the number of useful requests of the model in the statistics window. `F` is in USD, so a model counts by its requests, its context growth and its own prices. The recommendation is the multiple of 10000 with the smallest `F`.
 
-Bounds and smoothing:
+**Restart cost, measured per role:**
 
-- Recommended limit = `L*` rounded down to 10k, kept between the floor and the ceiling. Floor: `min_hard_limit` for the model's tier (top and deep 200000, mid 150000, light 100000, unknown 200000; Claude top, mid and unknown 150000; tiers from `model_tiers`), and at least twice the start context. Ceiling: `max_hard_limit` (int or per tier; default the configured `main_context.hard` of the provider), never above the model's context window (`model_windows` over the built-in table; the floor obeys it too).
-- The tuning only recommends. A recompute never changes the active limit of a model (`hard`, `soft`, `applied` in its entry of `<state>/context-limits.json`), also when the recommendation is far away or outside the floor or ceiling; a model without an active limit has none and uses the configured limits. `change_threshold` (10 %) only decides whether an entry is flagged `differs` (the recommendation is more than this share away from the active hard limit).
-- The recommended soft limit (`recommended_soft`) lies at the configured soft/hard ratio of the way from the start context to the recommended hard limit.
-- Each entry also holds the cost per useful request at the ceiling, at the recommended limit and (with an active limit) at the active limit.
+| Role | Restart | `W` and `R` | `h` |
+|---|---|---|---|
+| Sub-agent | a successor reads the brief and the files again | median context after, and cost of, the first `warmup_requests` (10) requests of the recorded sub-agents, plus the handover output (`handover_tokens`, 3000) | `handover_requests` (3) |
+| Master | compaction | the same medians over the requests after each recorded compaction, plus the summary output (`summary_tokens`, 8000) | 1 |
+| Master, fewer than `min_sessions` recorded compactions | compaction when `main_context.auto_compact` is on, else a new session | estimate: start context + `overhead_tokens` (20000) + `summary_tokens` written to the cache; a new session is calculated as for a sub-agent | 1 (new session: 3) |
 
-Applying a recommendation:
+**Sample.** Sessions with at least `min_requests` (20) requests that ended within the last `window_days` (7; 0 = all) days, as medians. The role comes from the state files:
 
-- Dashboard: the Limits dialog of a provider (the button was called Rules) has a "Context limits" section with one row per model that has a tuning entry: Hard and Soft inputs (the limits in use), the recommendation ("Recommended: 200k hard / 152k soft · cost per request -9 %"), and an Apply button that saves the recommended hard and soft limit of that model at once and keeps the dialog open. A model whose limits equal the recommendation shows "Matches the recommendation" without a button; a model without a recommendation shows the reason. Typed values are saved with "Save limits"; only changed fields are sent. The provider-wide fields below (hard, soft, sub-agent) apply to models without a limit of their own.
-- CLI: `master.py context-tune --apply MODEL` makes the recommended hard and soft limit of MODEL active (`--dry-run` shows it only).
-- An applied limit is stored with `applied: true`, wins over the provider-wide limit, works with `context_tuning.enabled` off, survives every recompute (also for a model without statistics in the window), and is logged in the history. Limits must be positive whole numbers, soft at most hard, hard at most the model's context window. Changing a model's limits takes a lock on the state file, so a parallel recompute cannot lose it.
-- Claude: saving or applying a hard limit also moves the model's native window (hard limit + `compact_buffer`, see below) when the Claude settings file (`auto_compact.claude_settings`, else `.claude/settings.local.json`) already holds `modelSettings.<model>.autoCompactWindow`; otherwise the file is not touched. Open sessions read the file at start and need a restart.
+- Sub-agent: the session is recorded as an agent or registered in `procs.json`, `agent-runs.jsonl` or `codex-runs.jsonl`.
+- Master: the session holds the master lock, was compacted as the master, or started recorded sub-agents.
+- Unknown: every other session. It counts for no role; the output shows how many there are.
+- Deep-research jobs (a deep-tier model, or a job started with the research limit) are left out of the sub-agent tuning; the output shows how many there are.
 
-Commands and monitoring:
+A role with fewer than `min_sessions` (3) sessions gets no recommendation, only a line with the count. A model without a price (config `pricing`, else the built-in table) is skipped and named.
 
-- `master.py context-tune` recomputes, saves `<state>/context-limits.json` and appends one line per model to `<state>/context-tune-history.jsonl` (time, previous and active limit, recommendation, optimum, inputs, sample size; cut to the newest `history_max_lines` lines; every apply adds a line too). It prints per model the inputs (sessions in the window, measured warm-ups, start and warm-up context, growth, output, restart cost) and the result: the recommended hard and soft limit (optimum, floor, ceiling, window), the active limit or "no active limit", the cost per useful request at the ceiling, at the recommended and at the active limit, and the command to apply it. `--json` prints the document, `--dry-run` saves and logs nothing, `--ledger FILE` reads another ledger, `--apply MODEL` applies the recommendation. `context-tune --history [N] [--model M] [--json]` prints the newest N (20) history lines and the trend of the recommendation per model.
-- Periodic recompute (tuning enabled): `main-context-hook.py` recomputes on a prompt when the cached result is older than `max_age_hours` (24) and the ledger changed since (`master.py stats`, which `claim` and `agent-done` run, updates the ledger). Otherwise the hook only reads the config and checks two file times.
-- Dashboard: the context panel uses the active limit of the master's model and lists the active hard and soft limits per model with the last recompute time ("Tuning off · suggested" while tuning is disabled). Recommendations are shown in the provider's Limits dialog (REST: `model_limits` in the providers panel, `POST /api/v2/providers/{id}/context-limits`, see [DASHBOARD-API.md](DASHBOARD-API.md)). A provider row shows the badge "New limits" (hint: models and values; REST: `new_limits` on the provider, `new` on a `model_limits` row) while a model has a recommendation that differs from its active hard limit by more than `change_threshold` and from the values last shown by more than `change_threshold`. Opening the provider's Limits dialog (`POST /providers/{id}/context-limits-seen`) records the shown values in `<state>/context-limits-seen.json`; the badge goes away, the dialog keeps marking those models "New" for that opening. A GET never marks anything.
+**Bounds.** The floor is the smallest limit the host accepts (Claude Code 100000, others 20000) and at least twice the start context. The ceiling is the largest model window - 34000 (`model_windows` over the built-in table; the largest context seen when the window is unknown).
+
+**Applying a recommendation:**
+
+- Dashboard: the Limits dialog of a provider has one row each for Master, Sub-agent and Deep research: the limit in use, the recommendation with the change in cost per request, and an Apply button. Apply saves that role at once and keeps the dialog open. Typed values are saved with "Save limits"; an empty field returns to the default. Deep research has no recommendation: it takes `max` or a number from the host's smallest limit to the model window.
+- CLI: `master.py context-tune --apply PROVIDER:master` or `--apply PROVIDER:agent` (`--dry-run` shows it only).
+- Both write `provider_rules.<provider>.master_context` or `agent_context` into the saved settings. A master limit of Claude Code or Gemini CLI also moves the compaction window of the host settings file, when the file already holds one. Open sessions need a restart to read it.
+
+**Commands and monitoring:**
+
+- `master.py context-tune` recomputes, saves `<state>/context-limits.json` and prints per provider and role the limit in use, the recommendation, the models with their share and the restart cost. `--json` prints the document, `--dry-run` saves nothing, `--ledger FILE` reads another ledger. `context-tune --history [N] [--provider P] [--json]` prints the newest N (20) lines of `<state>/context-tune-history.jsonl` and the trend per role.
+- Rows recorded before the measured restart data existed use estimates. `master.py stats backfill` records them again from the transcripts that still exist.
+- With `context_tuning.enabled`, `main-context-hook.py` recomputes on a prompt when the result is older than `max_age_hours` (24) and the ledger changed since. It changes no limit and no host setting.
+- A provider row of the dashboard shows the badge "New limits" while a role has a recommendation that differs by more than `change_threshold` (10 %) from the limit in use and from the value last shown. Opening the Limits dialog records the shown values in `<state>/context-limits-seen.json` and removes the badge.
+- A `context-limits.json` with limits per model (written by an older version) is ignored, and `context-tune` says so in one line.
 
 ### Compacting at the hard limit (`main_context.auto_compact`)
 
@@ -1027,60 +1039,58 @@ No supported provider lets a hook or the model start a compaction; it is either 
 | sub-agents running | a registered agent is RUNNING (`procs`) |
 | processes running | a registered non-agent process of the project is alive |
 | unread inbox | posts after the inbox cursor |
-| handover stale | `handover-age` reports HANDOVER STALE (only with `check_handover`) |
+| handover stale | `claim` and `procs` report HANDOVER STALE (only with `check_handover`) |
 | git operation | `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`/`rebase-apply` or `index.lock` in the git dir |
 | recent activity | the last model request of `--transcript` is younger than `idle_seconds` (the hook passes the session's transcript; without it the check is skipped) |
 
-While DEFERRED, the hard-limit hook prints one line per prompt, `CONTEXT 310k >= 300k (main-context-hook): compaction deferred: <reasons>.`, asks for nothing and blocks nothing. Once READY it prints the usual `COMPACT NOW` steps. A failed or slow check (over `ready_timeout` seconds) counts as READY. `require_idle: false` requests immediately. Settings under `main_context.auto_compact`: `require_idle`, `check_handover` (true), `idle_seconds` (30), `native_margin` (15000), `ready_timeout` (6).
+While DEFERRED, the hard-limit hook prints one line per prompt, `CONTEXT 160k >= 150k (main-context-hook): compaction deferred: <reasons>.`, asks for nothing and blocks nothing. Once READY it prints the usual `COMPACT NOW` steps. A failed or slow check (over `ready_timeout` seconds) counts as READY. `require_idle: false` requests immediately. Settings under `main_context.auto_compact`: `require_idle`, `check_handover` (true), `idle_seconds` (30), `ready_timeout` (6).
 
 Provider thresholds (official documentation):
 
 | Provider | Automatic compaction threshold | Manual | Hooks used by the kit |
 |---|---|---|---|
-| Claude Code | `autoCompactWindow` (any settings file, at least 100000) or per model `modelSettings.<model>.autoCompactWindow`; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` wins over both. Compaction runs about 33k below the window | `/compact [focus]` | PreCompact (stdout = summary instructions), PostCompact, SessionStart `compact` |
+| Claude Code | `autoCompactWindow` (any settings file, at least 100000) or per model `modelSettings.<model>.autoCompactWindow`, which wins over the top-level one; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` wins over both. Compaction runs about 33.5k below the window | `/compact [focus]` | PreCompact (stdout = summary instructions), PostCompact, SessionStart `compact` |
 | Codex | `model_auto_compact_token_limit` in `config.toml` | `/compact` | PreCompact, PostCompact, SessionStart `compact` |
 | Gemini CLI | `model.compressionThreshold` (fraction of the window, restart needed) | `/compress` | PreCompress (advisory); no compact SessionStart |
 | Antigravity | — | `/compact` | PreInvocation |
 | Copilot CLI | not configurable (about 80-95 % of the window) | `/compact` | - |
 | OpenCode | `compaction.auto`, `compaction.buffer` | `/compact` | - |
 
-**Claude Code window.** `master.py context-tune --apply-claude [--settings FILE]` writes `modelSettings.<model>.autoCompactWindow` for every Claude model in the statistics into FILE (default `auto_compact.claude_settings`, else `.claude/settings.local.json`), keeping all other keys (the write holds the file's lock and compares the bytes again before the replace). With `auto_compact.claude_settings` set (a leading `~` is expanded), the periodic recompute writes it too. The window is the model's hard limit + `context_tuning.compact_buffer` (default 45000, Claude 34000; 0 = none), so Claude Code's own compaction, about 33k below the window, lands at the hard limit, and the turns between the soft limit and that point are left to write handover, docs and memory. The hard limit is the model's applied limit, else the provider-wide limit, else (tuning enabled) its tuned limit, else its recommendation; a model with none of these keeps its current window. Sub-agent caps never raise the window, since every session of the model shares it. Claude Code compacts about 33k tokens below the window, so with `require_idle` the written window is at least the master's hard limit + 35000 + `native_margin`: the native compaction never fires before the kit's ready point and the kit decides when to compact (the native one stays the backstop for a master that never becomes idle). A rerun of `--apply-claude` keeps the buffer.
+**Claude Code window.** `master.py context-tune --apply-host [--dry-run] [--settings FILE]` writes one top-level `autoCompactWindow` = Claude master limit + 34000 into FILE (default `auto_compact.claude_settings`, else `.claude/settings.local.json`), keeping all other keys (the write holds the file's lock and compares the bytes again before the replace). The window is valid for every model. Claude Code compacts about 33.5k below it, so its own compaction comes just after the kit's reminder. A `modelSettings.<model>.autoCompactWindow` entry overrides the top-level window for its model; the command names such entries and does not remove them. `--apply-claude` writes the same window as its `windows` item. Nothing writes the window by itself. Open sessions read the file at start and need a restart.
 
 **Claude Code output style.** The Claude recommendation also includes `outputStyle` = `"Concise"`, a built-in Claude Code style, in the project's `.claude/settings.local.json`. It is recommended only while no settings level (`.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/settings.json`) chooses a style other than `"default"`; a style the user chose is kept, and a file that is not a JSON object stops the advice. The Context notice lists it with the compaction window when both apply. `context-tune --apply-claude` writes it, under the same lock and compare-before-replace as the windows and keeping all other keys, only when the target is the project's `.claude/settings.local.json` (the default and the command the notice shows); `--dry-run` previews it. The periodic recompute and the global settings never get it. Claude Code uses the new style after `/clear` or a restart.
 
 **Claude Code built-in MCP servers.** Connected MCP servers add their tool definitions and instructions to every session. The Claude recommendation therefore also switches off two built-in servers for the project, in `.claude/settings.local.json`: `claude-in-chrome` with a `{"serverName": "claude-in-chrome"}` entry in `deniedMcpServers` (Claude Code merges deny lists from all settings levels; Chrome has no other project-level switch) and `claude-artifacts` with `"enableArtifact": false` (project and local settings may only turn Artifacts off; this also removes the Artifact tool). A server that a settings level already switches off needs no change. The user's own choice is kept: an `allowedMcpServers` entry naming the server, or any `enableArtifact` value. `context-tune --apply-claude` writes the entries under the same rules as the output style (explicit command, project-local file only, lock and compare-before-replace, other keys kept; `--dry-run` previews). New sessions pick up the change.
 
-`--only ITEM[,ITEM]` limits `--apply-claude` to some items: `windows` (the per-model compaction windows), `output-style`, `builtin-mcp` (all recommended servers) or the name of one server (`claude-in-chrome`, `claude-artifacts`). Without `--only` every recommended item is written. The Context notice names the items it lists.
+`--only ITEM[,ITEM]` limits `--apply-claude` to some items: `windows` (the top-level compaction window), `output-style`, `builtin-mcp` (all recommended servers) or the name of one server (`claude-in-chrome`, `claude-artifacts`). Without `--only` every recommended item is written. The Context notice names the items it lists.
 
-**Gemini CLI threshold.** `master.py context-tune --apply-gemini [--settings FILE]` writes `model.compressionThreshold` into FILE (default `auto_compact.gemini_settings`, else `.gemini/settings.json`), preserving the other settings. The threshold is `(hard limit + context_tuning.compact_buffer) / model window`, capped at 1. It is shared by all models, so the smallest calculated fraction across Gemini models with known windows is used. `--dry-run` previews the change. With `auto_compact.gemini_settings` set, the periodic recompute also writes the threshold. Restart the CLI to pick up settings changes. Setup for Gemini CLI installs `BeforeAgent` and `PreCompress`; kit install/update merges those two hooks into an existing project `.gemini/settings.json` and backs up the original when it changes.
+**Gemini CLI threshold.** `master.py context-tune --apply-gemini [--settings FILE]` writes `model.compressionThreshold` into FILE (default `auto_compact.gemini_settings`, else `.gemini/settings.json`), preserving the other settings. The threshold is `(master limit + 34000) / model window` for the window of the top-tier model, capped at 1. `--dry-run` previews the change. Restart the CLI to pick up settings changes. Setup for Gemini CLI installs `BeforeAgent` and `PreCompress`; kit install/update merges those two hooks into an existing project `.gemini/settings.json` and backs up the original when it changes.
 
-**Antigravity.** Setup and kit install/update merge `master.py prompt-hook` and `main-context-hook.py` into `PreInvocation` in the project's `.agents/hooks.json` (install/update merges into an existing file). When Antigravity omits the transcript path, the hook uses the conversation ID from the payload or `ANTIGRAVITY_CONVERSATION_ID` to find the transcript in the brain directory (`ANTIGRAVITY_BRAIN_DIR` or `~/.gemini/antigravity/brain`, including the IDE and CLI variants). With auto-compaction enabled, the prompt hook asks for `/compact` at the hard limit and saves the master state at or above the soft limit because Antigravity has no compaction lifecycle hooks. The next prompt with context below 60 % of the saved snapshot restores the state once.
+**Antigravity.** Setup and kit install/update merge `master.py prompt-hook` and `main-context-hook.py` into `PreInvocation` in the project's `.agents/hooks.json` (install/update merges into an existing file). When Antigravity omits the transcript path, the hook uses the conversation ID from the payload or `ANTIGRAVITY_CONVERSATION_ID` to find the transcript in the brain directory (`ANTIGRAVITY_BRAIN_DIR` or `~/.gemini/antigravity/brain`, including the IDE and CLI variants). With auto-compaction enabled, the prompt hook asks for `/compact` and saves the master state at the hard limit because Antigravity has no compaction lifecycle hooks. The next prompt with context below 60 % of the saved snapshot restores the state once.
 
 **State that survives.** The PreCompact hook (`master.py event-hook`; Gemini CLI: PreCompress) of the master session writes `<state>/compact-snapshot.json` (master name, pid, fence token, session id, running agents, handover path, context) and, for Claude Code, prints instructions that make the summary keep them. After the compaction the SessionStart hook with source `compact` (`master.py session-hook`) re-checks the lock live and adds to the compacted context: `Master role: KEPT` (still the lock owner) or `NOT CONFIRMED` (another session holds the lock; no master-only writes), the running agents from the live registry, agents that finished meanwhile, and the handover file to read again. Gemini CLI has no compact SessionStart: `main-context-hook.py` adds the same text once on the next prompt (compaction detected by a PostCompact record or the context falling below 60 % of the snapshot). Sub-agent compactions (hook input with `agent_id`) and sessions that are not the master write nothing. Events are logged to `<state>/compactions.jsonl` (`pre`, `post`, `reinject`).
 
-**Pre-compaction guard** (`precompact_guard.py`). Once the master's context passes the soft limit, the first crossing is stored in `<state>/precompact-guard.json`. Until the handover file (`precompact_guard.handover`, default `handover_file`) and, when configured, the newest file in `precompact_guard.memory_dir` have an mtime newer than that moment, the guard:
+**Pre-compaction guard** (`precompact_guard.py`). Once the master's context passes the hard limit, the first crossing is stored in `<state>/precompact-guard.json`. Until the handover file (`precompact_guard.handover`, default `handover_file`) and, when configured, the newest file in `precompact_guard.memory_dir` have an mtime newer than that moment, the guard:
 
 1. adds the line `CRITICAL: write handover, reference docs, memory BEFORE compaction` to every prompt (`prompt-hook` or `main-context-hook.py`, whichever runs first; the other skips it for that prompt);
 2. blocks the end of a turn once (`stop-hook`; `stop_hook_active` ends the chain);
 3. blocks the compaction: the PreCompact hook (`master.py event-hook`, Claude Code, `trigger` auto and manual) answers `{"decision": "block", "reason": ...}`. A blocked proactive auto-compaction is skipped and the session continues uncompacted; one that follows an API context-limit error surfaces the error.
 
-The record is removed when the context falls below the soft limit again. Config: `"precompact_guard": {"enabled": true, "handover": null, "memory_dir": null, "soft": null}` (`soft` null = the master soft limit). It fails open for sub-agents, sessions other than the master, a missing transcript or handover file, and any error. `PRECOMPACT_GUARD_OFF=1` disables it. Keep the soft limit well below the compaction point (`context-tune --apply-claude` writes `autoCompactWindow` above the hard limit) so the guard gets turns to act.
+The record is removed when the context falls below the hard limit again. Config: `"precompact_guard": {"enabled": true, "handover": null, "memory_dir": null}`. It fails open for sub-agents, sessions other than the master, a missing transcript or handover file, and any error. `PRECOMPACT_GUARD_OFF=1` disables it. The host compacts shortly after the hard limit, so keep the handover current before it.
 
 **Hooks.** Claude Code: `examples/hooks/claude.settings.plugin-hooks.example.json` (SessionStart, PreCompact, PostCompact). Codex and Gemini CLI: the compaction entries in `session-master-kit/templates/hooks.codex.example.json` and `session-master-kit/templates/hooks.gemini-cli.example.json`.
 
 **Configuration** (`session-master-kit/session-master-config.json`; all keys optional, the values shown are the defaults except `enabled` (default false), `auto_compact` (default off) and the `model_windows` example):
 
-    "main_context": {"soft": 200000, "hard": 300000, "mcp_warn_tokens": 3000,
+    "main_context": {"hard": 150000, "mcp_warn_tokens": 3000,
                      "auto_compact": {"enabled": true, "claude_settings": ".claude/settings.local.json"}},
     "context_tuning": {"enabled": true,
-                       "min_hard_limit": {"top": 200000, "deep": 200000, "mid": 150000, "light": 100000, "default": 200000},
-                       "max_hard_limit": null, "model_windows": {"opus": 1000000},
+                       "model_windows": {"opus": 1000000},
                        "window_days": 7, "change_threshold": 0.1, "min_sessions": 3, "min_requests": 20,
                        "warmup_requests": 10, "handover_requests": 3, "handover_tokens": 3000,
-                       "overhead_tokens": 20000, "summary_tokens": 8000, "max_age_hours": 24, "history_max_lines": 2000,
-                       "compact_buffer": 45000}
+                       "overhead_tokens": 20000, "summary_tokens": 8000, "max_age_hours": 24, "history_max_lines": 2000}
 
-`"context_tuning": true` is short for `{"enabled": true}`. Claude models of the top, mid and default tiers use their own kit defaults where the project sets none: soft 115000, hard 150000, sub-agent cap 150000, `min_hard_limit` 150000 and `compact_buffer` 34000 (window 184000). The deep tier and other providers keep the general defaults; every value the project sets wins.
+`"context_tuning": true` is short for `{"enabled": true}`.
 
 **MCP share of the context.** The Context window panel warns when the MCP servers of the master add more than `main_context.mcp_warn_tokens` (default 3000; `0` turns the warning off) estimated tokens to every request. The notice gives the total and the three largest servers; switch off the servers the project does not need. The estimate uses four characters per token and counts what is always loaded: deferred MCP tool names, server instructions and the MCP tool schemas sent in full. Schemas fetched later through tool search are not counted. Claude Code transcripts record these parts (`deferred_tools_delta`, `mcp_instructions_delta`, `prompt_snapshot`); the panel reads them incrementally with the cached compaction reader. For other providers the value is not available and no notice is shown.
 
@@ -1088,9 +1098,11 @@ The record is removed when the context falls below the soft limit again. Config:
 
 An opt-in hook (`context-cap-hook.py`, PostToolUse) watches sub-agents. Merge `examples/hooks/claude.settings.context-cap.example.json` (Windows: the `.windows.` file) into `.claude/settings.json`; `claim` prints `CONTEXT CAP hook NOT installed` (Claude sessions only) until a settings file names `context-cap-hook.py`. For a sub-agent whose last request context (input + cache read + cache creation) is above the cap it adds a message: at the cap "finish when only a few steps are left, else hand over", at 1.5 times the cap (`strong_factor`) "STOP NOW", each once per agent (state `context-cap.json`). To hand over, the agent writes the finished steps, changed files, open steps with the next command and running processes to its status file, with `STATUS: HANDOFF` as the last line; the master starts a fresh agent with `brief JOB --continue`. `CONTEXT_CAP_OFF=1` or `context_cap.enabled=false` turns the hook off. The main session is never touched.
 
-The cap, highest priority first: environment `CONTEXT_CAP_TOKENS`; an assigned per-agent cap; `context_cap.by_model` (`{"haiku": {"tokens": 120000, "strong_factor": 1.3}}`, the longest key that occurs in the model id); the dashboard's sub-agent context of the provider; `context_cap.by_provider.<provider>.tokens`; `context_cap.tokens`; 200000. A cap that is not set for the model itself stays 50000 tokens below its known context window (a 200k model: 150000). The dashboard and hook use the assigned cap, and `context-tune --apply-claude` leaves room for it. The hook needs transcript token counts and a host that accepts text after a tool call.
+The cap is the sub-agent limit of the provider, or the limit of the job when it has one (see [Role limits](#role-limits)). The dashboard, the hook and `agent-run` use the same value. The hook needs transcript token counts and a host that accepts text after a tool call.
 
-Set `context_cap.estimate_per_agent: true` to let briefs raise the cap using recent runs of the same kind or category. The estimate uses peak context when recorded, falls back to recorded token usage and adjusts for comparable planned duration or recorded change size when available. Without comparable data the usual limit applies. `brief JOB --context-limit TOKENS` sets the limit directly, including with `--continue`. Both kinds of assignment respect `context_cap.max_agent_tokens` (default 400000) and the model window. The brief gives the limit, its reason and the handoff instruction. A continuation carries its predecessor's assignment unless a new one is supplied.
+**Limit of one job.** `brief`, `brief-launch` and `agent-add` accept `--context-limit N|research|max`: a token count, the provider's research limit, or the model window - 34000. Jobs on a top or deep model must name it; without it the command stops before it writes anything and shows an example. Mid and light models use the sub-agent limit, and a model without a known tier counts as mid. A value below the host's minimum (Claude Code 100000, others 20000) or above the model window is refused with the allowed range. The brief gives the limit, its reason and the handoff instruction. Continuations (`brief JOB --continue`) and follow-ups inherit the limit unless a new one is given. `agent-run` passes it to the host as the compaction point of that run.
+
+Set `context_cap.estimate_per_agent: true` to let briefs without a limit of their own raise it using recent runs of the same kind or category. The estimate uses peak context when recorded, falls back to recorded token usage and adjusts for comparable planned duration or recorded change size when available. Without comparable data the sub-agent limit applies. The model window - 34000 is the upper bound.
 
 `"context_cap_hook": "off"` (default `"on"`) or `"context_cap": false` silences the `claim` line and makes the hook do nothing. Dry run: `context-cap-hook.py --check TRANSCRIPT`.
 
@@ -1100,7 +1112,7 @@ How the hook finds the agent: agents have their own transcript `<session>/subage
 
 ### Statistics
 
-`master.py stats` (`session-stats.py`) records the newest session and its agents and prints 3 summary lines. Subcommands: `stats show [SESSION]`, `stats record [--all]`, `stats backfill`, `stats summary [--days N]` (tools by cost weight, biggest results, heaviest agents, base-context share), `stats brief`, `stats agent-tokens AGENT`. Ledger: `session-stats.jsonl` in the state dir. It runs by itself in `claim` and `agent-done` (best effort; `MASTER_NO_STATS=1` = off). Look at `stats summary` weekly and change the rules where the weight is.
+`master.py stats` (`session-stats.py`) records the newest session and its agents and prints 3 summary lines. Subcommands: `stats show [SESSION]`, `stats record [--all]`, `stats backfill`, `stats summary [--days N]` (tools by cost weight, biggest results, heaviest agents, base-context share), `stats daily [--days N] [--peak T]` (one line per UTC day, default 7 days: fresh tokens = input + cache creation + output by job kind and by provider, the share on Opus models, and how many agents went over the peak context T, default 150000), `stats brief`, `stats agent-tokens AGENT`. Ledger: `session-stats.jsonl` in the state dir. A row whose transcript id is the `agent_id` of a registry entry (`procs.json` or `archive/procs-*.jsonl`) also has `job` (agent name) and `job_kind` (the job kind given to `brief` or `agent-run`); `kind` stays the transcript kind. In `daily`, rows without `job_kind` count as `session`, `review` or `agent`; a separate agent process with a registry entry counts as `agent` although its transcript is a top-level session. It runs by itself in `claim` and `agent-done` (best effort; `MASTER_NO_STATS=1` = off). Look at `stats summary` weekly and change the rules where the weight is.
 
 Most input tokens are cache re-reads, so what matters is the context size multiplied by the number of requests:
 
@@ -1110,7 +1122,7 @@ Most input tokens are cache re-reads, so what matters is the context size multip
 | Short agent base context | the fixed start context is paid on every request | [Tokens](#tokens) |
 | Section search instead of whole-doc reads | whole documents are read again and again; section search returns only the best matches and needs fewer round trips | `doc-search.py` |
 | Small tool outputs | A large result stays in context across later requests until compaction | `stats` shows the biggest results; read by line range |
-| Right model | work that does not need the top model runs on a cheaper tier | brief template, `stats summary` |
+| Right model | work that does not need the top model runs on a cheaper tier | brief template, `stats summary`, `stats daily` |
 
 Transcripts are read from `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder) and from the Antigravity (`transcript.jsonl`), Gemini CLI (session JSON) and Codex transcript locations (`session-stats.py --provider claude|gemini|gpt|all`). A session belongs to a project by the working folder in its transcript (`cwd`; Codex `session_meta.payload.cwd`): the project or a folder inside it, the deepest known kit project wins; Gemini CLI by the folder hash. Without a working folder it counts only when it names this project and no other known project. `codex-auto-review` (approval reviewer) rows get kind `review` and are counted apart from sessions and agents.
 
@@ -1193,27 +1205,24 @@ All search tools use only the standard library (SQLite full-text index). A query
 
 ### Docs (`doc-search.py`)
 
-`python3 -I session-master-kit/doc-search.py index` builds the initial index. Use `q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid|--helper|--no-helper]`, `section FILE "Heading"`, `toc FILE` or `stats`. Configure `doc_search.globs` and `doc_search.exclude` to select files.
+`python3 -I session-master-kit/doc-search.py index` builds the initial index. Use `q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid]`, `section FILE "Heading"`, `toc FILE` or `stats`. Configure `doc_search.globs` and `doc_search.exclude` to select files.
 
-Ordinary docs queries and `--hybrid` combine BM25 and local semantic ranks when **Semantic search for docs** is on. Use `--no-hybrid` or `--no-helper` for BM25 alone, or `--helper` for helper reranking. Hybrid search uses cached section embeddings and falls back to BM25 if the model or cache is unavailable. See [Configuration](#configuration). One-line table rows come back whole.
+Ordinary docs queries and `--hybrid` combine BM25 and local semantic ranks when **Semantic search for docs** is on. Use `--no-hybrid` for BM25 alone. Hybrid search uses cached section embeddings and falls back to BM25 if the model or cache is unavailable. See [Configuration](#configuration). One-line table rows come back whole.
 
-**Comparing live searches.** Searches return three results by default, which suits ordinary lookups. Six results are optional. To compare hybrid and keyword search, request six with `python3 -I session-master-kit/doc-search.py q "car repair" -k 6` or MCP `search_docs` with `{"query":"car repair","limit":6}`. One query supplies both rankings. Results 4–6 can reveal a useful file that only keyword search placed in its top three.
+**Comparing live searches.** Searches return three results by default, which suits ordinary lookups. Six results are optional. To compare hybrid and keyword search, request six with `python3 -I session-master-kit/doc-search.py q "car repair" -k 6`. One query supplies both rankings. Results 4–6 can reveal a useful file that only keyword search placed in its top three.
 
-If a result helped, optionally run the command printed below the results once. Count sections from 1 and replace `N` with the section number, keeping the supplied token. For example, if the fifth result helped, use `python3 -I session-master-kit/doc-search.py useful TOKEN 5`. Skip reporting if nothing helped or no command appears. The comparison counts whether the file appears in each top three. Live reports are separate from the labelled benchmark.
+If a result helped, optionally run the command printed below the results once. Count sections from 1 and replace `N` with the section number, keeping the supplied token. For example, if the fifth result helped, use `python3 -I session-master-kit/doc-search.py useful TOKEN 5`. Skip reporting if nothing helped or no command appears. The comparison counts whether the file appears in each top three.
 
 ### Project catalog
 
 Enable `doc_search.catalog` with `true` or an object of project-relative file globs. The defaults scan
-`tools/` recursively for Python, shell, JavaScript, MJS and PowerShell files, `docs/tools.md` for examples,
-and `docs/decisions.md` and `docs/decisions/**/*.md` for decisions. Each list replaces its default.
-Ledger indexing requires an explicit list. Select only files suitable for everyone with access to search.
+`tools/` recursively for Python, shell, JavaScript, MJS and PowerShell files and `docs/tools.md` for examples.
+Each list replaces its default. Select only files suitable for everyone with access to search.
 
     "doc_search": {
       "catalog": {
         "tools": ["scripts/**/*.py", "scripts/**/*.sh"],
-        "usage": ["docs/commands.md"],
-        "decisions": ["docs/design/*.md"],
-        "ledger": ["docs/ledger.jsonl"]
+        "usage": ["docs/commands.md"]
       },
       "queries": {"label": ["exports/labels.jsonl"]}
     }
@@ -1225,7 +1234,6 @@ updates reuse unchanged sources in the same SQLite database. Catalog records sta
 |---|---|
 | `tool "verify bundles" [-k 8]` | Paths ranked by header comments, docstrings, argument help and usage lines. Dated scripts appear last. |
 | `usage scripts/check.py [-n 8]` | Header and examples mentioning the exact relative path, with source lines. |
-| `decision "bundle format" [--since YYYY-MM-DD] [-k 10]` | Dated lines such as `2025-01-03: Keep the manifest` and historical ledger answers with question IDs. The date filter includes the given day. |
 | `local label greeting [-k 10]` | Matching records from the configured adapter. |
 
 For a local adapter, export one JSON object per line, for example `{"name":"greeting","text":"Welcome"}`.
@@ -1266,7 +1274,7 @@ secret files are skipped. `max_bytes` defaults to 2,000,000 per file.
 Invalid expressions are reported with their setting and pattern, and the previous index is preserved.
 The watch loop or a CLI query with auto-refresh applies changes to `include_patterns` or `exclude_patterns`,
 reusing still-selected files. An explicit `index` applies other configuration changes. Parser and schema
-changes re-index automatically. Python uses the syntax tree and recovers declarations on syntax errors. Other readers
+changes re-index automatically. `index` refuses a database another program wrote (a `schema` entry, a settings signature without the kit's `|version` end, a newer schema, or a parser hash other than SHA-256) and leaves it unchanged: set `SESSION_MASTER_RAG_DIR` or `CODE_SEARCH_DB` for a separate index, or pass `--force-root` to replace it. Python uses the syntax tree and recovers declarations on syntax errors. Other readers
 use structured parsers or lightweight declaration patterns. Run `code-search.py --help` for caller support. Reference categories are lexical and depend on the surrounding
 syntax. Source displayed by `show` and `refs` comes from the current files at indexed paths.
 
@@ -1277,6 +1285,10 @@ syntax. Source displayed by `show` and `refs` comes from the current files at in
                     "xml": {"files": {"catalog": "inventory"}, "elements": [{"tag": "item", "name_attr": "id", "ctype": "item", "ctype_attr": "kind"}]}}}
 
 XML = one entry per file (named by the file stem, type from the root tag via `xml.files`) plus one per configured element; `.properties` = one entry per key; JSON, JSON5 and YAML = scalars and top keys by dotted path. `q` and `def` search code and data (`--code` / `--data` restrict); `outline data/file.xml` lists a file's entries. Broken or oversized files are counted in the `index` summary.
+
+### Search in a working copy
+
+`SESSION_MASTER_SEARCH_COPY=DIR` makes `code-search.py` and `doc-search.py` (run from the project folder) index and search the working copy DIR instead of the project. The copy's index lives in `DIR/.state/search/` (`copy`, `merge-copies` and the change patch skip `.state`). The first query takes the rows of the files that exist in the copy from the project's index, when that index was made by the same parser with the same settings, and then re-reads only the files whose size or content differs (timestamps are ignored in a copy), adds new files and drops deleted ones. The project's index is opened read-only. `SESSION_MASTER_SEARCH_PREFIX=P` says that DIR holds the project folder P: paths in the copy are relative to DIR, and roots, globs and exclude patterns still apply to `P/<path>`. Both values are kept in `DIR/.state/search/copy.json`; another prefix starts the copy index again. `brief JOB --copy` writes the ready command into the brief.
 
 ### Switching search implementations
 
@@ -1290,7 +1302,7 @@ XML = one entry per file (named by the file stem, type from the root tag via `xm
 The watcher records its process start token, project, role and generation. A stop request stays visible until exit is confirmed.
 If ownership is unknown, inspect the recorded process before retrying. A live legacy PID alone cannot authorize termination.
 
-`index-watch.py start|stop|status|run [--every 10]` re-indexes code and docs every 10 s at nice 19 with `SMK_SEARCH_NO_METRICS=1` (no `sqlite-metrics.jsonl` rows from the rounds). State: `<state dir>/rag-index-watch.json`; errors: `rag-index-watch.log`. The plugin `examples/plugins/rag_index.py` keeps it running ([PLUGINS.md section 16](PLUGINS.md#16-search-index-keeper)), and the [periodic maintenance](#periodic-maintenance) starts a dead or stuck one again. `stop` records in the state file that the stop was on purpose, so the maintenance leaves it stopped; `stop --restart` does not.
+`index-watch.py start|stop|status|run [--every 10]` re-indexes code and docs every 10 s at nice 19 with `SMK_SEARCH_NO_METRICS=1` (no `sqlite-metrics.jsonl` rows from the rounds). State: `<state dir>/rag-index-watch.json`; errors: `rag-index-watch.log`. The plugin `examples/plugins/rag_index.py` keeps it running ([PLUGINS.md section 15](PLUGINS.md#15-search-index-keeper)), and the [periodic maintenance](#periodic-maintenance) starts a dead or stuck one again. `stop` records in the state file that the stop was on purpose, so the maintenance leaves it stopped; `stop --restart` does not.
 
 ### Agent search usage
 
@@ -1300,42 +1312,9 @@ Counts measure calls visible in the log. A query counts even if it finds nothing
 
 The pre-tool hook checks for the corresponding SQLite file on recursive source and documentation scans. It offers a command once per session per index without querying SQLite or changing the permission decision. Set `index_hints: false` to disable hints. The `reread_guard.search_dir` setting also applies to these commands.
 
-### MCP server
-
-`session-master-kit/search-mcp.py` serves `search_docs` and `search_code`. The server is off by default: install, upgrade, master claims and `smk setup` leave host MCP settings unchanged, and agent briefs name the `doc-search.py` and `code-search.py` commands only. A registered server adds its tool list to every session of that host, while the commands return the same results.
-
-To switch it on, set `search_mcp: true` in `session-master-config.json`. Then `smk setup` registers the server for the selected hosts, and briefs also name `search_docs` and `search_code`. `smk setup --mcp` registers it for a single run without changing the setting. Preview either form with `--dry-run`. Existing server definitions take precedence, and upgrades never remove a registration. To switch it off, set `search_mcp` to false and delete the `session-master-search` entry from the project files below. Setup backs up each changed file and combines hook and server edits in Gemini CLI settings.
-
-For a docs query (`op=q`), pass `"hybrid": false` to `search_docs` for BM25 alone. Omitting the option or supplying `true` respects the docs switch.
-
-| Host | Project file |
-| --- | --- |
-| Claude Code | `.mcp.json` |
-| Codex | `.codex/config.toml` |
-| Gemini CLI | `.gemini/settings.json` |
-| Cursor | `.cursor/mcp.json` |
-| Kiro | `.kiro/settings/mcp.json` |
-| Roo Code | `.roo/mcp.json` |
-| OpenCode | `opencode.json` or an existing `opencode.jsonc` or `.opencode/opencode.json` |
-
-Setup prints manual entries for Copilot CLI, Windsurf, Antigravity and Cline. It leaves global files untouched. A changed OpenCode JSONC file is saved as JSON with the original file in the backup. For manual Claude Code configuration, use the following object in the project’s `.mcp.json`.
-
-    {"mcpServers": {"session-master-search": {"command": "python3", "args": ["-I", "session-master-kit/search-mcp.py"]}}}
-
-Build each index once with `python3 -I session-master-kit/code-search.py index` or `python3 -I session-master-kit/doc-search.py index`; the two indexes can be used independently. Both tools take the search text, symbol, class or file in `query`, and `op` defaults to `q`:
-
-| Tool | Operations and options |
-| --- | --- |
-| `search_code` | `q`, `def`, `outline`, `callers`, `callees`, `uses`, `hier`, `show`, `refs`, `writers` and `local`. For Java `writers`, `"no_init": true` excludes initializers. |
-| `search_docs` | `q`, `section`, `toc`, `usage`, `tool`, `decision` and `local`. For `section`, supply `file` and use the query for the heading. For `toc` or `usage`, use the query for the project-relative file. Only `decision` accepts `since` (`YYYY-MM-DD`, inclusive). |
-
-For `op=local`, supply `adapter` with a name configured in that project's [query allowlist](#project-catalog). An optional numeric `limit` from 1 through 100 sets the number of outline lines or the CLI `-k` or `-n` per result group. Outlines default to 100 lines, and `refs` defaults to 100 entries per category. `show` accepts `pick` to select a numbered match and `lines` from 1 through 2000 to cap source output (default 120). `limit` also caps source lines for `show` when `lines` is absent. A section lookup returns one section. Each query value and path is limited to 512 characters. Supply project-relative file paths with forward slashes; parent traversal and links outside the project are rejected. `project` takes a project key or `all`; a combined search returns each project's text under a `[KEY]` label, and the limit applies per project.
-
-Calls with search options read a committed snapshot like the CLI with `--no-index`, even during an index update. Calls with only `query` use the CLI's automatic refresh behavior and trim surrounding whitespace from the output. A missing index, an index of another project or a missing search tool returns a tool error. The metric row gets `"via": "mcp"` and the dashboard shows "Docs RAG (MCP)" and "Code RAG (MCP)" next to the CLI rows.
-
 ### Metrics
 
-When write access to an existing index fails, the CLI and MCP calls with only `query` use a read-only connection and include a line saying results may be stale. Run the index command in a writable environment to refresh it.
+When write access to an existing index fails, the CLI uses a read-only connection and includes a line saying results may be stale. Run the index command in a writable environment to refresh it.
 
 The dashboard shows successful searches, empty reads, result rows, yield and mean and p95 command latency. Index checks report unchanged files reused, files reindexed, deletions and the latest check and refresh. Metrics omit queries and result text. Reuse divides unchanged files by unchanged plus reindexed files across retained checks. Docs checks run on reads and index runs; code checks on index runs only. A refresh includes additions, changes and removals. Command time includes automatic checks and output.
 
@@ -1364,7 +1343,7 @@ Hooks connect the kit to the host. Copy the entries from the provider files in `
 | status line | `statusline.py` | Claude plan allowance for the dashboard |
 
 - The Claude Code templates and the Codex template (matcher `^compact$`) have a SessionStart entry for `master.py session-hook`; no other supported host has a session start event that the kit handles.
-- All hooks except the blocking ones fail open and exit 0. `hook` exits 2 with `BLOCKED ...` on stderr when it denies a call.
+- All hooks except the blocking ones fail open and exit 0. `hook` exits 2 with `BLOCKED ...` on stderr when it denies a call. On a Python older than 3.12 with no newer interpreter found, every hook exits 1 with `hook skipped` on stderr ([Python version](#python-version)).
 - A hook has about 10 seconds: plugins must be fast.
 - Hooks read the protocol of their host automatically: Claude Code (`.claude/settings.json`), Codex (`.codex/hooks.json`), Gemini CLI (`.gemini/settings.json`), Antigravity (`.agents/hooks.json`, camelCase protojson), Cursor, Devin Desktop and Copilot. The hook examples for the same host in `templates/` and `examples/hooks/` contain the same hooks.
 - Devin Desktop uses provider key `windsurf`. Set up Devin Local tool hooks with `--provider devin-desktop` (`.devin/hooks.v1.json`). Use `--provider windsurf` for Cascade (`.windsurf/hooks.json`).
@@ -1385,36 +1364,9 @@ Hook texts are delivered once and then only when they change, so long sessions d
 - **Provider block** (`PROVIDER POLICY`, `PROVIDER ROUTING`, `DELEGATION INSTRUCTIONS`, `QUOTA SKIP`, `QUOTA LOW WARNING`, the search index notice): in full on the first prompt of a session, after a new master claim and after a compaction or a cleared context. Afterwards a change gives one line, `PROVIDER UPDATE: KIND: new text | KIND cleared`; a moving percentage alone (`45% left`) is no change.
 - **Inbox, waiting and task loop lines, question reminders, watchdog lines and plugin texts** of `prompt-hook` and `main-context-hook.py` are shown again only when their text changed. Percentages are ignored for this comparison. A line one hook printed is not repeated by the other.
 - **Always shown:** the role of a restarted master, model warnings, the `CRITICAL` pre-compaction line, the hard-limit line and blocked calls.
-- **CONTEXT line:** once at the soft limit, then every 10k tokens (see [Limits per check](#limits-per-check)).
+- **CONTEXT line:** only at and above the hard limit (see [Limits per check](#limits-per-check)).
 - **LARGE OUTPUT and LARGE FILE TIP** (PostToolUse): at most once per session and type, one short line, never for pictures or other binary files (by suffix, else a NUL byte in the first 4 KB). The record survives a compaction.
 - **Task loop texts** are one short line each, for example `Start T4, T5 (5 pending, 1 agent; order claude, gpt).` or `Waiting: T7 — 1-minute load 12.5 > 12`; the rules behind them are in [Task loop and lease locks](#task-loop-and-lease-locks).
-
-### Command audit
-
-Set `command_audit: true` in the installed `session-master-kit/session-master-config.json` to record events delivered to the kit.
-The default is off. The audit never registers hooks, edits provider settings or answers permission requests.
-
-```sh
-python3 -I session-master-kit/master.py command-audit
-python3 -I session-master-kit/master.py command-audit --json
-```
-
-- `hook` records a shell start after the kit checks pass. It logs kit blocks separately for all tools.
-  A start alone does not establish execution.
-- `post-hook` records shell finishes. A structured error or nonzero exit code counts as a failure.
-- `event-hook` can observe `PermissionRequest`, `PermissionDenied` and `PostToolUseFailure` when the host forwards them.
-  A request alone says nothing about the decision. Zero requests can also mean the host sent no permission events.
-
-The report pairs each finish with one earlier start by protocol and a hash of the session, agent (if present)
-and call IDs. Missing session or call IDs leave events unmatched. The text report shows the 20 most frequent
-permission and block groups. JSON includes every group. Cause labels classify reported reasons by keyword.
-An unknown reason stays `unknown`. Command shapes such as `pipeline` and `redirect` describe syntax in the
-first 4,096 characters, including quoted text. They are clues for investigating repeated prompts.
-
-The local `<state_dir>/command-audit.jsonl` holds UTC timestamps, event and protocol labels, hashed IDs,
-shapes, cause labels and failure flags. It omits commands, paths, raw reasons, prompts and tool output.
-At 1 MiB the kit keeps roughly the newest half of the log. A busy lock or write error can drop an event.
-The report skips damaged rows and reads retained events even after recording is disabled.
 
 ## Plugins
 
@@ -1429,7 +1381,6 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
   session-master-kit/
     master.py, VERSION, templates/, ...   # kit files: replaced by `master.py install`
     plugins/                        # project plugins including the optional task progress plugin
-      deploy_gate.py
       my_feature.py
       _helpers.py                   # names starting with "_" are not loaded as plugins
     session-master-config.json      # "plugins": {...} (folders, enabled/disabled lists, one config section per plugin)
@@ -1437,19 +1388,19 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files + plugin.log (api.log)
 ```
 
-The kit ships example plugins in `examples/plugins/` (not loaded until copied): `deploy_gate.py`, `keep_awake.py`, `activity_log.py`, `task_progress.py`, `disk_space_guard.py`, `cloud_guard.py`, `master_notes.py`, `fast_handover.py`, `host_telemetry.py`, `provider_quota_plugin.py`, `rag_index.py`.
+The kit ships example plugins in `examples/plugins/` (not loaded until copied): `task_progress.py`, `master_notes.py`, `rag_index.py`.
 
 **Install a plugin.**
 
-1. Create `session-master-kit/plugins/` and copy or write a `.py` file there, for example `cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/`.
+1. Create `session-master-kit/plugins/` and copy or write a `.py` file there, for example `cp <kit>/examples/plugins/rag_index.py session-master-kit/plugins/`.
 2. Configure it in `session-master-kit/session-master-config.json` (all keys optional):
    ```json
    "plugins": {
-     "enabled": ["deploy_gate"],
+     "enabled": ["rag_index"],
      "disabled": [],
      "dirs": ["session-master-kit/plugins"],
      "files": [],
-     "deploy_gate": {"folders": ["dist"]}
+     "rag_index": {"every": 10}
    }
    ```
    Without `"enabled"` every plugin in the folders loads; with it, only the listed ones. `"disabled"` turns single plugins off (never imported). `"dirs"` replaces the default folder (paths relative to the project); `"files"` adds single plugin files. `dirs`, `files`, `enabled` and `disabled` are reserved and cannot be plugin names. `"<plugin name>": {...}` is that plugin's config section (`api.config()`). Environment `MASTER_NO_PLUGINS=1` loads no plugin (one command, to rule a plugin out while debugging).
@@ -1466,15 +1417,12 @@ The kit ships example plugins in `examples/plugins/` (not loaded until copied): 
 
 **Migrating local edits.** A project that edited `master.py` locally moves each change into a plugin, one at a time, running `master.py plugins --check` after each move: [PLUGINS.md section 7](PLUGINS.md#7-adopting-plugins-in-an-existing-project).
 
-**After a kit install.** Check the replacement notice for `plugins/task_progress.py` and run `master.py plugins --check`. A mismatched `requires` declaration skips the plugin. In API 11, every `loop_tick` registration needs an explicit interval. For example, use `api.on("loop_tick", check_queue, interval_seconds=300)` with `requires = ">=11.0"`. A missing interval fails registration. See [periodic plugin work](PLUGINS.md#55-periodic-plugin-work).
+**After a kit install.** Check the replacement notice for `plugins/task_progress.py` and run `master.py plugins --check`. A mismatched `requires` declaration skips the plugin. In API 11, every `loop_tick` registration needs an explicit interval. For example, use `api.on("loop_tick", check_queue, interval_seconds=300)` with `requires = ">=11.0"`. A missing interval fails registration. See [periodic plugin work](PLUGINS.md#53-periodic-plugin-work).
 
 **Optional plugins.**
 
 - **Task progress and the task loop** (`task_progress.py`): see [Task loop and lease locks](#task-loop-and-lease-locks). With the plugin installed, a percentage reported with `t-est --pct` wins, including zero; otherwise progress is active elapsed time divided by the estimate, held at 99 % until completion. Idle and blocked states pause a running estimate. A started task (in progress, review, or paused or blocked after work began) without an estimate or percentage gets a fallback estimate in the dashboard: the median active time of finished tasks of the same project and category, else the same category, else all tasks (each scope needs 3 finished tasks, samples count at most 4 hours), else 30 minutes. For a running agent, the fallback uses at least 30 minutes and counts only work since the earliest active agent started. Total elapsed time includes earlier attempts. The progress source is `similar` ("est. from similar tasks"). A typed estimate or percentage always wins, and nothing is written to the ledger or the database. A task that is not started shows no bar. Update the project's copy from `examples/plugins/task_progress.py` for a fresh elapsed clock and automatic percentage estimates after reopening a task.
 - **Master notes** (`master_notes.py`): sub-agents use `q-request` to save a structured question request to shared plugin state and notify the master inbox. The master reviews with `q-requests`, then `q-promote` creates a real master-owned `Q` entry or `q-dismiss` records the reason. `api.ask` and `q-add` stay master-only. Append-only improvement ledger: record fixes with `improvements add --kind bug`, including evidence and the task ID; the verified master appends to `docs/master-improvement-ledger.jsonl`. `improvements comment MI-0001 --text "..."` (or **Comment** in the dashboard) adds a timestamped instruction. When idle, run `improvements queue` and execute the resulting numbered tasks; existing links and blocked notes are skipped. See [PLUGINS.md section 14](PLUGINS.md#14-master-notes-and-sub-agent-question-requests).
-- **Host telemetry** (`host_telemetry.py`): `master.py host-telemetry [--json] [--limit N]` reviews events and `host-telemetry record` adds a local observation. Events expire after 30 days or 1,000 records on write. `SESSION_MASTER_HEALTH_SAMPLES=1` collects lifetime CPU percentage and resident bytes on Linux and macOS with an exposed provider PID. Post-tool heartbeats are limited to once a minute per session. No raw prompts, code, process arguments or identifiers are sampled; a missing heartbeat alone cannot identify a termination cause. See [PLUGINS.md section 15](PLUGINS.md#15-host-telemetry).
-- **Provider quota** (`provider_quota_plugin.py`): `master.py quota ...`, see [Providers and quotas](#providers-and-quotas).
-- **Fast handover** (`fast_handover.py`), **keep awake**, **deploy gate**, **activity log**, **disk space guard**, **cloud guard**: see the plugin files and [PLUGINS.md](PLUGINS.md).
 - **Search index keeper** (`rag_index.py`): see [Search](#search).
 
 ## Providers and quotas
@@ -1485,9 +1433,9 @@ The kit ships example plugins in `examples/plugins/` (not loaded until copied): 
 
 **Providers.** The `session-master-kit/providers/` package holds one file per AI host (`base.py` is the interface). The registry (`providers/__init__.py`, code in `smk/providers/`) lists the ids in `PROVIDERS` (`smk/providers/registry.py`) (detection and display order; the first id is `DEFAULT_PROVIDER`): `claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `kimi`, `ollama`. Each provider has CLI, process and environment detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, tool aliases, hook wire-protocol adapters and transcript parsers. Local Ollama models cost $0. Detected executables: `claude`/`claude-code`, `agy`/`gemini`/`antigravity` (including `--add-dir=<repo>`), `codex`/`@openai/codex`, `kimi` (Kimi Code, config under `~/.kimi-code` or `$KIMI_CODE_HOME`). For Claude Code the nearest ancestor process whose command is `claude` / `claude.exe` (quoted paths with spaces handled) or `node`/`bun` running a claude-code script is the session.
 
-**Dashboard settings.** The Providers settings (also `PATCH /api/v2/settings`) manage the allowed session providers, model tiers, provider limits and free-text routing instructions, the global delegation instructions and the quota thresholds. They reach the master through `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING` and `DELEGATION INSTRUCTIONS`. Model discovery uses the OpenAI catalog from Codex `model/list` and Ollama `GET /api/tags`; these checks run no inference. The dashboard caches a complete Codex result for 60 seconds and retries failures after 15 seconds. A missing CLI or failed probe shows an availability warning. Other providers take manual model IDs; configured tiers still guide routing. Each provider has separate master (hard and soft) and sub-agent context limits, which apply to models without a limit of their own (see [Context limits and compaction](#context-limits-and-compaction)); the next-task loop defaults to enabled. Saving sends only the fields that changed. Settings are stored in `general-settings.json` in the state dir. **Tier question.** `master.py claim` adds one open question for each enabled provider (`enabled_providers`; the session's provider while `follow_master_only` is on) whose tier table has no usable model: a tier with no name, or a name that equals or is contained in none of the provider's model ids when the list (`provider_models` in the configuration, else the built-in known models) is not empty. Aliases and family names match as substrings (`opus` matches `claude-opus-5-5`, `_` reads as `-`). The question lists all missing tiers of the provider, recommends per tier the first listed model of that family (`family_tier`; "no listed model fits" otherwise), defaults to (a) use the recommendation (to (b) keep the names when a tier has none), and names `model_tiers.PROVIDER` in the configuration or the dashboard Providers settings as the place to apply it. Its Where field `tier-models:PROVIDER:TIERS` is the key: no second question while one for the provider is open, none again for the same tier set once answered. A provider without a list gets no question, and the check makes no network call. Nothing is configured automatically.
+**Dashboard settings.** The Providers settings (also `PATCH /api/v2/settings`) manage the allowed session providers, model tiers, provider limits and free-text routing instructions, the global delegation instructions and the quota thresholds. They reach the master through `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING` and `DELEGATION INSTRUCTIONS`. Model discovery uses the OpenAI catalog from Codex `model/list` and Ollama `GET /api/tags`; these checks run no inference. The dashboard caches a complete Codex result for 60 seconds and retries failures after 15 seconds. A missing CLI or failed probe shows an availability warning. Other providers take manual model IDs; configured tiers still guide routing. Each provider has one context limit for the master, one for sub-agents and one for deep research (see [Context limits and compaction](#context-limits-and-compaction)); the next-task loop defaults to enabled. Saving sends only the fields that changed. Settings are stored in `general-settings.json` in the state dir. **Tier question.** `master.py claim` adds one open question for each enabled provider (`enabled_providers`; the session's provider while `follow_master_only` is on) whose tier table has no usable model: a tier with no name, or a name that equals or is contained in none of the provider's model ids when the list (`provider_models` in the configuration, else the built-in known models) is not empty. Aliases and family names match as substrings (`opus` matches `claude-opus-5-5`, `_` reads as `-`). The question lists all missing tiers of the provider, recommends per tier the first listed model of that family (`family_tier`; "no listed model fits" otherwise), defaults to (a) use the recommendation (to (b) keep the names when a tier has none), and names `model_tiers.PROVIDER` in the configuration or the dashboard Providers settings as the place to apply it. Its Where field `tier-models:PROVIDER:TIERS` is the key: no second question while one for the provider is open, none again for the same tier set once answered. A provider without a list gets no question, and the check makes no network call. Nothing is configured automatically.
 
-**Quota checks** (`provider_quota.py`, plus `examples/plugins/provider_quota_plugin.py` for `master.py quota`). Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>`. Sources, first match wins:
+**Quota checks** (`provider_quota.py`). Run `python3 -I session-master-kit/provider_quota.py status|check <prov>|set <prov> --remaining-pct N [--window weekly|daily|5h] [--resets-at ISO]|clear <prov>`. Sources, first match wins:
 
 1. live account limits through the authenticated `codex app-server` for Codex and the signed-in GitHub CLI (`gh`) for Copilot;
 2. a manual or dashboard override (`quota set`, expires at its `resets_at`);
@@ -1549,12 +1497,12 @@ A follow-up uses the saved session ID, model, effort, working directory and sand
 | `gpt` (default, aliases `openai`, `codex`, `codex-cli`) | `codex exec -c allow_login_shell=false` with the prompt on stdin | `workspace` (default) gives `--sandbox workspace-write` and adds the job folder and shared index folder (`SESSION_MASTER_RAG_DIR` or `<state>/rag`) as writable directories |
 | `gemini` (alias `agy`) | Antigravity CLI with JSON output and a saved conversation ID | Default CLI permissions and the same read-only git guard |
 | `kimi` (aliases `kimi-code`, `kimi.ai`) | `kimi -p` with `--output-format stream-json` and `-S` for follow-ups | Kimi prompt-mode auto permissions and the same read-only git guard |
-| `claude` (alias `claude-code`) | `claude -p` with `--output-format json`, `--resume` for follow-ups, `--add-dir` for the job and index folders and a lean start (below) | The project's own Claude Code settings, hooks and permissions apply, with the same read-only git guard. The launcher never passes a permission mode or a flag that disables hooks, and a tool call that needs a prompt is denied |
+| `claude` (alias `claude-code`) | `claude -p` with `--output-format json --verbose` (all messages: a session woken again after its end adds one result per part, and the tokens of all of them count), `--resume` for follow-ups, `--add-dir` for the job and index folders and a lean start (below) | The project's own Claude Code settings, hooks and permissions apply, with the same read-only git guard. The launcher never passes a permission mode or a flag that disables hooks, and a tool call that needs a prompt is denied |
 | Other providers | Agent jobs unsupported | — |
 
 Before starting, the runner checks quota and login state. It warns at 10% remaining or less and refuses at 2% or less. Gemini also requires at least 5% in its five-hour window when available. A low balance returns 4 before registration or changes to job files. Unknown quota permits launch.
 
-For all foreground providers, `--limit MINUTES` accepts positive fractional minutes and defaults to 60. A timeout stops the worker process group and its descendants and returns 124. On POSIX, an inherited launch token also identifies detached descendants. The watchdog warns when an active process tree exceeds 45 minutes and includes its deepest command. Gemini requires a JSON response with a nonempty answer and a fresh `STATUS: DONE`. A `sweep` job can finish without a status file. On early exit 3 or an unfinished response, Gemini checks quota and resumes the same conversation up to three times within the original deadline. A block, failure or handoff stops continuation. Unfinished jobs return 3 and retain their work. A malformed response or changed conversation ID fails the run.
+For all foreground providers, `--limit MINUTES` accepts positive fractional minutes and defaults to 60. A timeout stops the worker process group and its descendants and returns 124. On POSIX, an inherited launch token also identifies detached descendants. The watchdog warns when an active process tree exceeds 45 minutes and the agent wrote no status line or progress note for 45 minutes, and includes its deepest command. Gemini requires a JSON response with a nonempty answer and a fresh `STATUS: DONE`. A `sweep` job can finish without a status file. On early exit 3 or an unfinished response, Gemini checks quota and resumes the same conversation up to three times within the original deadline. A block, failure or handoff stops continuation. Unfinished jobs return 3 and retain their work. A malformed response or changed conversation ID fails the run.
 
 Kimi Code jobs use the configured CLI model by default. Set `model_tiers.kimi` or `--model` to a configured Kimi model alias to select another model. Prompt mode enables auto permissions itself (the explicit `--auto` flag conflicts with `-p`). The job and index directories are passed with `--add-dir`. To replace auto-discovered skills, use `--provider-arg=--skills-dir --provider-arg=DIR`. Follow-ups use the saved session ID instead of `--continue`, which selects the latest session in the working directory. The final assistant reply and `session.resume_hint` are read from stdout. `kimi doctor` validates the local configuration without an API request. Kimi stream JSON does not report token totals or account allowance, so those values are unknown unless supplied independently.
 
@@ -1596,12 +1544,7 @@ After queued messages, the launcher can finish the current unarchived job once t
 
 A free model on an Ollama-compatible server (this machine or another one on the network) can take small background jobs whose result no agent step depends on. It is on by default whenever a backend is available (an installed AI CLI, or Ollama with a configured model) and never needed: every call has a deadline and a fallback without the helper, only one request runs at a time per state folder, and hooks never call it (`session-master-kit/helper_llm.py`).
 
-**Search reranking.** With the helper on, `doc-search.py q` and `code-search.py q` fetch the best `rerank_top_n` keyword matches (BM25), let the helper order them and print the best `-k`. Two modes:
-
-- **embed** (`embed_model` set, recommended): the question and every candidate are embedded (`POST /api/embed`, older servers `/api/embeddings`) and ordered by cosine similarity. Vectors are cached per model and text in `<state>/helper-embed.sqlite`, so a repeated search needs one small request. `master.py helper index [--docs] [--code] [--limit N]` fills the cache for every indexed doc section and code symbol; run it in the background after large doc changes (while it runs, searches use the keyword order).
-- **chat** (only `model` set): the candidates are sent as numbered passages (`POST /api/chat`, older servers `/api/generate`) and the answer's numbers give the order. Slower; suited to fast hosts.
-
-The keyword order is printed unchanged when the helper is off, has no model, is busy with another request, cannot be reached within `connect_timeout`, fails, or needs longer than `search_timeout` for the whole rerank. An unreachable or failing server is skipped for `down_ttl` seconds (`<state>/helper-llm-down.json`), so a sleeping host costs one short connection attempt, not one per search. A one-line note on stderr says what happened (`reranked by helper ...` or `helper not used (...); keyword order`); stdout keeps its format. `--no-helper` forces the keyword order for one search, `--helper` reranks even with `"search": false`.
+**Embedding cache.** `master.py helper index [--docs] [--code] [--limit N]` embeds every indexed doc section and code symbol with `embed_model` (`POST /api/embed`, older servers `/api/embeddings`). Vectors are cached per model and text in `<state>/helper-embed.sqlite`. An unreachable or failing server is skipped for `down_ttl` seconds (`<state>/helper-llm-down.json`), so a sleeping host costs one short connection attempt.
 
 **Commands.** `master.py helper status [--json]` prints the configuration, whether the server answers, whether the configured models are installed (`GET /api/tags`), every provider with its binary, headless capability, enabled flag, model and last latency, and the median and last latency per operation. `master.py helper ask [--backend B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT` (or `-` to read the prompt from stdin) prints one answer; exit 3 when the helper is off, busy or every backend fails. Timings, counts and the backend name go to `<state>/helper-llm.jsonl`; prompts, queries and answers are never written.
 
@@ -1616,17 +1559,16 @@ The keyword order is printed unchanged when the helper is off, has no model, is 
 | `aider` | `aider --no-git --no-auto-commits --no-pretty --no-stream ... [--model M] --message PROMPT` | argument |
 | `copilot` | `copilot -p PROMPT -s --no-ask-user --no-custom-instructions --deny-tool=shell --deny-tool=write [--model M]` | argument |
 
-Cursor, Windsurf, Cline and Kiro have no headless mode here and are only detected. Detection is `shutil.which` (cached per process, no network). Backends are tried in order until one answers; a timeout (the budget is split between the backends still to try), a non-zero exit or an empty answer goes on to the next one. A `backends` list enables its entries in order. The default `auto` uses cached quota and breaks ties in the order ollama, opencode, claude, gemini, gpt, copilot, aider. Exhausted backends are skipped. An explicit `enabled_providers` list restricts the helper to installed CLIs on that list. With **Master provider only** or no list, all installed helper CLIs are candidates. OpenCode also needs a free model. Ollama counts as local and fails fast without a model. The master switch `helper_llm.enabled` is automatic: on when at least one backend is available; `false` or the environment variable `SESSION_MASTER_HELPER_LLM=0` forces it off. Search reranking uses only Ollama and the CLIs named in `"backends"` (a listed backend switches chat-mode reranking on without `model`), because plan CLIs rarely answer within `search_timeout`. Models: `"backend_models": {"claude": "haiku", "opencode": "opencode/NAME-free"}` (Ollama uses `model`).
+Cursor, Windsurf, Cline and Kiro have no headless mode here and are only detected. Detection is `shutil.which` (cached per process, no network). Backends are tried in order until one answers; a timeout (the budget is split between the backends still to try), a non-zero exit or an empty answer goes on to the next one. A `backends` list enables its entries in order. The default `auto` uses cached quota and breaks ties in the order ollama, opencode, claude, gemini, gpt, copilot, aider. Exhausted backends are skipped. An explicit `enabled_providers` list restricts the helper to installed CLIs on that list. With **Master provider only** or no list, all installed helper CLIs are candidates. OpenCode also needs a free model. Ollama counts as local and fails fast without a model. The master switch `helper_llm.enabled` is automatic: on when at least one backend is available; `false` or the environment variable `SESSION_MASTER_HELPER_LLM=0` forces it off. Models: `"backend_models": {"claude": "haiku", "opencode": "opencode/NAME-free"}` (Ollama uses `model`).
 
 **Configuration** (`session-master-config.json`; all keys optional, values shown are the defaults):
 
     "helper_llm": {"enabled": null, "host": null, "model": "", "embed_model": "",
-                   "timeout": 120, "search": true, "search_timeout": 8, "rerank_top_n": 12,
-                   "connect_timeout": 1.5, "down_ttl": 60, "options": {"temperature": 0},
+                   "timeout": 120, "connect_timeout": 1.5, "down_ttl": 60, "options": {"temperature": 0},
                    "keep_alive": null, "think": null, "ipv4_only": false,
                    "backends": [], "backend_models": {}}
 
-`host` defaults to the `ollama_host` setting (then `SESSION_MASTER_OLLAMA_HOST`, `OLLAMA_HOST`, `http://127.0.0.1:11434`). `options` is sent as Ollama's `options` object (for example `num_ctx`, `num_predict`); `keep_alive` and `think` are sent only when set. Host names (`NAME.local`) are resolved IPv4 first (`getaddrinfo` with `AF_INET`), then with `AF_UNSPEC` when the name has no IPv4 address; the address is cached for the process and the original `Host` header is sent. macOS otherwise waits about 5 s per new connection for the IPv6 answer of an mDNS name. `"ipv4_only": true` skips the `AF_UNSPEC` fallback (a name without an IPv4 address is unreachable); the Ollama model checks in `providers/` follow the same switch. Loopback, address literals and https URLs are used as given. `"enabled": null` (or unset) = automatic. `"helper_llm": true` is short for `{"enabled": true}`. `SESSION_MASTER_HELPER_LLM=0` (or `off`) switches the helper off for one process, `1` (or `on`) switches it on. Pick small models: an embedding model such as `nomic-embed-text` (about 0.3 GB) for search, a 1-8B chat model for `helper ask`. Larger models work but often exceed `search_timeout` on small hosts. A server that keeps only one model loaded swaps models between chat and embedding requests; give such a host one job type.
+`host` defaults to the `ollama_host` setting (then `SESSION_MASTER_OLLAMA_HOST`, `OLLAMA_HOST`, `http://127.0.0.1:11434`). `options` is sent as Ollama's `options` object (for example `num_ctx`, `num_predict`); `keep_alive` and `think` are sent only when set. Host names (`NAME.local`) are resolved IPv4 first (`getaddrinfo` with `AF_INET`), then with `AF_UNSPEC` when the name has no IPv4 address; the address is cached for the process and the original `Host` header is sent. macOS otherwise waits about 5 s per new connection for the IPv6 answer of an mDNS name. `"ipv4_only": true` skips the `AF_UNSPEC` fallback (a name without an IPv4 address is unreachable); the Ollama model checks in `providers/` follow the same switch. Loopback, address literals and https URLs are used as given. `"enabled": null` (or unset) = automatic. `"helper_llm": true` is short for `{"enabled": true}`. `SESSION_MASTER_HELPER_LLM=0` (or `off`) switches the helper off for one process, `1` (or `on`) switches it on. Pick small models: an embedding model such as `nomic-embed-text` (about 0.3 GB) for `helper index`, a 1-8B chat model for `helper ask`. A server that keeps only one model loaded swaps models between chat and embedding requests; give such a host one job type.
 
 ## Task loop and lease locks
 
@@ -1732,7 +1674,7 @@ The nudge names at most eight questions (number, short title, age since asked an
 
 ### Lease locks, heartbeat and backoff
 
-`flock` and `msvcrt` locks (the guard lock, the ledger lock) vanish with their process, so they cannot go stale. Cross-process read-modify-write state that outlives a call (the file-claim registry `file-locks.json`, the task loop singleton) uses a lease file instead: `{pid, lstart, token, heartbeat, ttl, holder}`, created with `O_EXCL`.
+`flock` and `msvcrt` locks (the guard lock, the ledger lock) vanish with their process, so they cannot go stale. Cross-process read-modify-write state that outlives a call (the task loop singleton) uses a lease file instead: `{pid, lstart, token, heartbeat, ttl, holder}`, created with `O_EXCL`.
 
 - The holder refreshes `heartbeat` every ttl/3 from a daemon thread (`with lease(path, ttl, holder, timeout)`).
 - A lease is reclaimed only when its heartbeat is older than ttl and `owner_state()` is `dead` (positive evidence), rechecked under the per-lease guard flock (`<lease>.guard`) so a holder that heartbeats meanwhile keeps it. A live holder, even one that stopped heartbeating (hung), an unknown owner (no process visibility, bad pid) and an unreadable fresh file are preserved; the waiter times out with `TimeoutError` instead of stealing.
@@ -1746,7 +1688,7 @@ The dashboard launcher waits for the child to report readiness on initial start 
 `.state/dashboard-PORT.pid` has an adjacent `.pid.json` ownership record. A stop requires both records and
 a matching server ID and project. A dashboard started before this format may need to be closed in its original terminal.
 
-`python3 -I session-master-kit/dashboard.py [--port N]` (or `master.py dashboard [--port N] [--json]`, or the root-folder script) serves one page at `http://localhost:PORT/v2/dashboard` (the address is printed). Without `--port` it first announces a running local dashboard or a verified [shared dashboard](#several-projects-on-one-machine) that lists this installation. Otherwise it tries the last successfully bound port from `<state>/dashboard-port`, then searches from 8765 (at most 100 search candidates). With `--port N` a taken port ends the start with one stderr line and exit code 1 (a restart keeps its port and retries it for a few seconds). The port in use is recorded in `.state/dashboard-PORT.pid`. The page is served at `/v2/dashboard` (`/`, `/index.html` and `/v2` redirect to it) and its REST API under `/api/v2`. The API is documented in [DASHBOARD-API.md](DASHBOARD-API.md). `dashboard.py --json` prints the snapshot without a server; `dashboard.py --self-test` runs the provider self-test (exit 1 on any GAP). The server side needs only Python. The page loads Tabler, Alpine.js, ECharts and SortableJS from a public CDN with pinned versions and integrity hashes and needs internet access; when a library does not load, the page shows a notice.
+`python3 -I session-master-kit/dashboard.py [--port N]` (or `master.py dashboard [--port N] [--json]`, or `kit_cli.py dashboard`) serves one page at `http://localhost:PORT/v2/dashboard` (the address is printed). Without `--port` it first announces a running local dashboard or a verified [shared dashboard](#several-projects-on-one-machine) that lists this installation. Otherwise it tries the last successfully bound port from `<state>/dashboard-port`, then searches from 8765 (at most 100 search candidates). With `--port N` a taken port ends the start with one stderr line and exit code 1 (a restart keeps its port and retries it for a few seconds). The port in use is recorded in `.state/dashboard-PORT.pid`. The page is served at `/v2/dashboard` (`/`, `/index.html` and `/v2` redirect to it) and its REST API under `/api/v2`. The API is documented in [DASHBOARD-API.md](DASHBOARD-API.md). `dashboard.py --json` prints the snapshot without a server; `dashboard.py --self-test` runs the provider self-test (exit 1 on any GAP). The server side needs only Python. The page loads Tabler, Alpine.js, ECharts and SortableJS from a public CDN with pinned versions and integrity hashes and needs internet access; when a library does not load, the page shows a notice.
 
 - **Panels.** The default order starts with Questions, Tasks, Context window (the master's and each sub-agent's context, model and effort when recorded), Providers and the two Token Usage panels. Agent results by model, Efficiency with the guard savings, Tokens by task group (with a line per window: measured, estimated, unassigned and duplicates dropped; the tooltip gives the reasons), SQLite (full width), Activities, Safety refusals by agent, Tokens by agent, Self-improvement notes, Test and CI durations, Processes, File locks and Ledger follow. Ledger starts visible at medium height. Questions, Tasks, Context window and Providers are large; Token Usage, Efficiency and the other statistics panels are medium; Processes, Test and CI durations, Self-improvement notes and File locks are small. Six panels start hidden: Agent results by model, Safety refusals by agent, Test and CI durations, File locks, Processes and Self-improvement notes. Tick one in the **Panels** menu to show it (the other five stay hidden); hidden panels stay listed there. This default applies only while no hidden list is saved: a saved list, also an empty one, always wins, and **Reset layout** returns to it. The strip at the top and the tab title read their data also while a panel is hidden. Token Usage supports 24 h, 7 d, 14 d and 30 d ranges and defaults to 24 h and 14 d. The heatmap colours by tokens. Drag a panel by its header to move it. Its gear sets the height (Small, Medium, Large, Extra large), full width, rows shown and sorting. Heights are fixed, the content scrolls inside, and panels stack without gaps in both columns. The first load after a start reads every session transcript and can take up to a minute. Layout, panel options, refresh interval and colour mode changes are saved to the browser and to `<state>/dashboard-view-settings.json`. On load, existing browser settings take precedence. A missing browser setting uses the project preference if available. **Reset layout** restores the built-in layout and panel options and uses the server's refresh interval. Without a saved colour mode, the page follows `prefers-color-scheme`. The compaction count of the Context window panel (master and sub-agents) is a button wherever a history exists: it opens a dialog with the number of compactions, the average context before and after, the tokens dropped in total, a bar chart before / after per compaction and a table (time, before, after, dropped, percent, trigger, duration), newest first, scrolling inside the dialog. Claude Code supplies sizes, trigger and duration from its compaction records, Codex sizes from the nearest token counts (shown with `~`), other providers the time, trigger and size before from the kit's compaction hook log; unknown values show a dash. The list is fetched only on click (`GET /compactions`). Next to the master's compaction count the panel shows **Fast copies: on**, **off** or **unknown**: whether agent copies of the project are copy-on-write clones (see [Parallel working copies](#parallel-working-copies)). A tooltip explains the idea and, for off, the reason (for example the copies folder is on another volume, or the file system cannot clone). The answer comes from a probe that clones one temporary file from the state folder into the copies folder, runs in the background at most every four hours per pair of volumes and writes nothing in the project sources.
 - **Overview.** The row under the header shows the open questions, blocked tasks, running tasks, running agents, the lowest provider quota and the unread inbox messages; a click opens the panel (or the inbox) and clears filters that hide the counted rows. The browser tab shows open questions + blocked tasks before the project name. Blocked tasks count only when they wait for the user, not when they wait for a provider or another task.
@@ -1849,7 +1791,7 @@ default suite before shipping. The package is included by the installer, update 
 
    PROVIDER = AcmeProvider()
    ```
-   Set only the members the host has: detection (`BINS`, `BIN_DIRS`, `DIRS`, `ENVS`, `SESSION_ENVS`, `detect_cmd`), models (`KNOWN_MODELS`, `TIERS`, `PRICING`, `MODEL_KEYWORDS`, `MODEL_WINDOWS`, `live_models`, `local_models`), hooks (`PROTOCOLS`, `detect_protocol`, `normalize`, `emit_*`), transcripts (`TRANSCRIPT_FORMATS`, `discover`, `sniff_*`, `parse_events`, `usage_rows`, `record_items`, `session_files`, `agent_transcript_path`, `transcript_agent_id`), context tuning (`COMPACT_SETTINGS_FILE`, `COMPACT_MARGIN`, `compact_window`, `apply_compact_windows`), quota (`quota_live`, `quota_native`, `quota_error`, `QUOTA_CACHE`, `QUOTA_HINT`), helper backend (`HELPER_CLI`, `HELPER_PRIORITY`, `helper_models`, `helper_chat`, `helper_embed`), installer (`SKILL_PATH`, `HOOK_TEMPLATE_HOSTS`), dashboard (`CHART_LABEL`, `DEFAULT_RULE`, `MODEL_LIST_NOTES`) and other names users write for the host (`ALIASES`). The docstring and comment of each member in `providers/base.py` say what it means. Shared helpers are reached through `self.P` (a live view of registry helpers including `self.P.write_atomic` and `self.P.PC` for `platform_compat`), never by importing kit modules. No public module-level names besides `PROVIDER`; helpers are `_private` methods.
+   Set only the members the host has: detection (`BINS`, `BIN_DIRS`, `DIRS`, `ENVS`, `SESSION_ENVS`, `detect_cmd`), models (`KNOWN_MODELS`, `TIERS`, `PRICING`, `MODEL_KEYWORDS`, `MODEL_WINDOWS`, `live_models`, `local_models`), hooks (`PROTOCOLS`, `detect_protocol`, `normalize`, `emit_*`), transcripts (`TRANSCRIPT_FORMATS`, `discover`, `sniff_*`, `parse_events`, `usage_rows`, `record_items`, `session_files`, `agent_transcript_path`, `transcript_agent_id`), context tuning (`COMPACT_SETTINGS_FILE`, `COMPACT_MARGIN`, `held_compact_window`, `apply_master_window`), quota (`quota_live`, `quota_native`, `quota_error`, `QUOTA_CACHE`, `QUOTA_HINT`), helper backend (`HELPER_CLI`, `HELPER_PRIORITY`, `helper_models`, `helper_chat`, `helper_embed`), installer (`SKILL_PATH`, `HOOK_TEMPLATE_HOSTS`), dashboard (`CHART_LABEL`, `DEFAULT_RULE`, `MODEL_LIST_NOTES`) and other names users write for the host (`ALIASES`). The docstring and comment of each member in `providers/base.py` say what it means. Shared helpers are reached through `self.P` (a live view of registry helpers including `self.P.write_atomic` and `self.P.PC` for `platform_compat`), never by importing kit modules. No public module-level names besides `PROVIDER`; helpers are `_private` methods.
 2. Add `"<id>"` to `PROVIDERS` in `smk/providers/registry.py`; the position is the detection and display order, and the first id is `DEFAULT_PROVIDER`.
 3. Optional: `templates/hooks.<host>.example.json` for a host named in `HOOK_TEMPLATE_HOSTS`.
 
@@ -1869,20 +1811,20 @@ The dashboard retains up to 250 pack results and 250 imported jobs. Setting `CI`
 the timestamp, executable or tool name, and the check that declined it. The history excludes command arguments and raw hook
 payloads. When the host supplies no attributable agent ID, the event appears under **Session without an agent ID**.
 
-Run the launcher from a kit checkout with Python 3.8 or newer. The shell and batch files call the same standard-library runner in `tests/run-packs.py`.
+Run the standard-library runner `tests/run-packs.py` from a kit checkout with Python 3.12 or newer (`python3 -I -X utf8 tests/run-packs.py`; on Windows `python`).
 
-| Linux and macOS | Windows | Packs in order |
-| --- | --- | --- |
-| `./tests.sh` | `tests.bat` | smoke, default |
-| `./tests.sh --smoke` | `tests.bat --smoke` | smoke |
-| `./tests.sh --integration` | `tests.bat --integration` | smoke, default, integration |
+| Arguments | Packs in order |
+| --- | --- |
+| (none) | smoke, default |
+| `--smoke` | smoke |
+| `--integration` | smoke, default, integration |
 
 A failure gives exit 1 after the selected packs finish. Invalid or combined arguments print usage and exit 2 before any tests start. Each pack prints its output and elapsed time. Totals count smoke cases, default shell checks and Python files, and integration scenarios. A skipped case includes its reason in the output.
 
 - `tests/smoke/` contains Python-only `unittest` checks in `test_*.py`. They compile the sources, check platform-specific imports, install into a temporary project, verify the installed version and check Windows locks on Windows. The smoke install skips the full self-test so it can run without process-table utilities. The `installed_commands` integration check also runs `q-list` and `t-list`. GitHub Actions runs only smoke on Ubuntu and Windows. The separate macOS smoke workflow does not gate releases.
 - `tests/default/` contains deterministic checks. Add a standalone `test*.py` that accepts no arguments. `tests/run-parallel.py` discovers files and runs each with isolated Python, a checkout copy, private home, state and temporary folders, and a 600-second timeout. The runner uses up to six workers and removes each sandbox after use. Windows lists exclusions from `NOT_PORTABLE` and skips the Bash checks. Keep shared fixtures in `tests/`.
 - Keep child processes inside the test home. Set any test-specific state paths after importing `tests/kit.py`. After a killed run, the next default or integration run reclaims abandoned sandboxes belonging to the same checkout. It leaves other checkouts and live runs alone.
-- `tests/integration/` contains long, timing-sensitive and external checks, including cross-process Windows locks. Before a release run `./tests.sh --integration` or `tests.bat --integration`. To check the 85% line coverage minimum for each of `smk/session`, `smk/ledger` and `smk/hooks` in the same pass, use `bash tests/coverage.sh --min 85 -- ./tests.sh --integration`. Coverage measurement requires Coverage.py. The wrapper reports when that optional tool is missing.
+- `tests/integration/` contains long, timing-sensitive and external checks, including cross-process Windows locks. Before a release run `tests/run-packs.py --integration`. To check the 85% line coverage minimum for each of `smk/session`, `smk/ledger` and `smk/hooks` in the same pass, use `bash tests/coverage.sh --min 85`. Coverage measurement requires Coverage.py. The wrapper reports when that optional tool is missing.
 
 The launcher allows two hours each for default and integration. Each integration check has its own deadline. A timeout fails the check and stops its process group before the next check starts. To compare local runs, repeat the same `--only` selection with `--json` and compare each check's status and elapsed seconds.
 
@@ -1961,7 +1903,7 @@ CPU time covers the script in its own interpreter. Timings are observations with
 - **macOS:** all features. Working folders of other processes come from `lsof` (needs it on PATH; it ships with macOS).
 - **Linux:** all features; process data from `/proc` (no `ps` needed). Keep-awake needs `systemd-inhibit` on PATH (not in slim containers: then it is a no-op). A zombie counts as ended.
 - **Windows:** all features; no PowerShell needed. The process table comes from the Win32 API (a few milliseconds, cached 1 s); a process of another user is listed with its program name instead of its command line. A process's working folder cannot be read cheaply: session election then matches the project path in the host's command line and finds nothing if the path is not there (election fails open; use `claim NAME` explicitly, or set `CLAUDE_SESSION_PID`). `session-procs.py` matches detached processes by command line only. Queued commands run through `cmd.exe` unless `MASTER_SHELL` points to a bash (a `bash` on PATH is not used by default: it may be the WSL stub). Keep-awake starts a Python child that holds `ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED` for the period; `os.kill(pid, SIGTERM)` ends it. JSON writes create a missing state folder. Registries written on another OS are not shared: the start-time token of a registered PID differs per OS, so a copied `procs.json` shows its entries ended.
-- **Python:** 3.8 or newer. Text files, stdin and stdout are UTF-8 on every OS. The guard file is opened `a+` so Windows byte-range locking never truncates it.
+- **Python:** 3.12 or newer ([Python version](#python-version)). Text files, stdin and stdout are UTF-8 on every OS. The guard file is opened `a+` so Windows byte-range locking never truncates it.
 - Rules are followed by the models. The hook enforces only protected files (by Edit/Write path or a write-looking Bash command mentioning them) and master-only commands. An unusual write command can slip through.
 - Archiving a session does not end its process; the user closes tabs.
 - Hooks in `.claude/settings.json` may only take effect in sessions started after the change.

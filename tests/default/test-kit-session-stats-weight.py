@@ -58,7 +58,6 @@ class SessionStatsWeight(unittest.TestCase):
 			"python3 -I tools/doc-search.py q 'how to build'": "reading docs",
 			"python3 -I session-master-kit/master.py procs": "task tracking",
 			"CACHE=/cache nice -n 20 python3 -I /kit/session-master-kit/session-stats.py show": "task tracking",
-			"bash ./tasks-list.sh": "task tracking",
 			"git -C 'my repo' --no-pager diff -- tests/unit.py": "git",
 			"git show HEAD:README.md": "git",
 			"git branch --show-current": "git",

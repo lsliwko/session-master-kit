@@ -123,15 +123,35 @@ def kind_category(kind):
 	if not kind or kind == "?":
 		return None
 	k = str(kind).lower()
-	exact = host.up("CONFIG").get("kind_categories") or {}
+	config = host.up("CONFIG")
+	exact = config.get("kind_categories") or {}
 	if k in exact:
 		return exact[k]
+	extra = config.get("kind_aliases") or {}
+	try:
+		key = (k, tuple(extra.items()))
+		hit = _KIND_MEMO.get(key, _KIND_MEMO)
+	except TypeError:	# unhashable config values: no memo
+		return _kind_match(k, extra)
+	if hit is _KIND_MEMO:
+		if len(_KIND_MEMO) >= 4096:
+			_KIND_MEMO.clear()
+		hit = _KIND_MEMO[key] = _kind_match(k, extra)
+	return hit
+
+
+# The dashboard asks for the same few kinds 100k+ times per page; each miss runs ~30 regex searches.
+_KIND_MEMO = {}
+
+
+def _kind_match(k, extra):
+	"""Return the category whose name or alias (built in, or from EXTRA) starts a word of the kind text K, or None."""
 	# "ui" is not in "build", "test" not in "latest"; a name of up to 3 letters must be the whole word ("gui" is not in "guide")
 	starts = lambda w: re.search(r"(?<![^\W_])" + re.escape(str(w).lower()) + (r"s?(?![^\W_])" if len(str(w)) <= 3 else ""), k)
 	for c in T_CATEGORIES:
 		if starts(c):
 			return c
-	for a, c in sorted(dict(KIND_ALIASES, **(host.up("CONFIG").get("kind_aliases") or {})).items(), key=lambda kv: -len(kv[0])):
+	for a, c in sorted(dict(KIND_ALIASES, **extra).items(), key=lambda kv: -len(kv[0])):
 		if starts(a):
 			return c
 	return None

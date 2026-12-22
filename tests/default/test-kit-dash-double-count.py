@@ -57,6 +57,7 @@ def _rows(ledger, stats):
 def _runs(rows):
 	"""Begin a fresh project ledger for each reporting scenario."""
 	tkit.write(M.ledger_path(), "")
+	tkit.drop_ledger_database(state=M.STATE_DIR)	# accept the emptied file
 	lf.add_runs(M.ledger_path(), rows)
 
 
@@ -67,6 +68,8 @@ def _write(path, rows):
 		return
 	with open(path, "w", encoding="utf-8") as f:
 		f.writelines(json.dumps(row) + "\n" for row in rows)
+	if path == M.ledger_path():
+		tkit.drop_ledger_database(state=M.STATE_DIR)	# accept the emptied file
 
 
 def _stats(kind, fresh, model="claude-opus-5-5"):

@@ -144,7 +144,7 @@ def test_edit_and_reply_pictures():
 def test_author_chat_reply_pictures():
 	"""A master reply in an author-started chat takes --picture: the picture is new in that round."""
 	a = _pic("r10-a.png")
-	_, out = F.cli("q-ask", "Please show me a picture", check=True)
+	_, out = F.ask("Please show me a picture")
 	n = int(re.search(r"Q(\d+) saved", out).group(1))
 	F.cli("q-reply", n, "--project", "fixproj", "--picture", a, "Here it is", check=True)
 	ev = _events(n)[-1]
@@ -166,7 +166,7 @@ def test_legacy_events_fall_back_to_file_time():
 				turn.pop("snap", None)
 				if turn.get("turn") == "reopen":
 					turn.pop("pictures", None)
-	Path(LEDGER).write_text("".join(json.dumps(r) + "\n" for r in rows))
+	F.write_jsonl(LEDGER, rows)	# also drops the ledger database: the rewritten file is accepted as it is
 	(Path(F.PROJ) / "r8-gone.gif").unlink()
 	_pic("r8-note.png", _PNG + b"later")
 	F.cli("q-note", n, "--picture", "r8-note.png", check=True)

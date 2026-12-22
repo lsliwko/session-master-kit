@@ -201,7 +201,12 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 	"""Append a post from SENDER (optionally addressed TO a session) to the inbox and print the follow-up hint; return its number.
 
 	The hint names the master to message, or says the poster is the master (nothing to forward). QUIET suppresses the hint.
-	ANSWER_ID makes answer delivery idempotent. Return None if REPORT lost its claim before delivery."""
+	ANSWER_ID makes answer delivery idempotent. Return None if REPORT lost its claim before delivery, or 0 when the post joins
+	the one message of an author answer (smk.ledger.host.one_post)."""
+	if to is None and owner is None and report is None:
+		from smk.ledger import host as ledger_host
+		if ledger_host.collect_post(sender, text, quiet, project_id, answer_id):
+			return 0
 	os.makedirs(os.path.dirname(master_lock.INBOX), exist_ok=True)
 	entry = {"ts": timefmt.format_local(), "from": sender, "pid": processes.session_pid(), "text": text}
 	entry["project_id"] = project_id or ((home.PROJECTS.selected or running.agent_project(sender) or home.PROJECTS.current()) if home.PROJECTS else "home")
@@ -297,6 +302,32 @@ def inbox(recipient=None, full=False):
 		print("-> Review the unfiltered inbox (master.py inbox) before acknowledging posts.")
 	else:
 		print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
+
+
+def wait_for_posts(pid, provider=None, hours=2.0, other_after=600.0, every=5.0):
+	"""inbox-wait: wait until unread posts are there while the session PID is idle (a busy session sees them through its hooks);
+	dashboard posts count at once, others after OTHER_AFTER seconds. A host without activity data counts as idle.
+	Return 0 (posts printed), 3 (nothing within HOURS) or 4 (the session ended)."""
+	import time
+	end, seen = time.monotonic() + hours * 3600, {}
+	while time.monotonic() < end:
+		if not processes.alive(pid):
+			print(f"session {pid} ended")
+			return 4
+		if P.session_activity(pid, provider) != "busy":
+			posts, cur = read_inbox()
+			lock, now = master_lock.read_lock(), time.monotonic()
+			unread = [(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled") and not _inbox_own(p, lock, pid)]
+			for i, _p in unread:
+				seen.setdefault(i, now)
+			if any(p.get("from") == "dashboard" or now - seen[i] >= other_after for i, p in unread) and P.session_activity(pid, provider) != "busy":
+				print(f"{len(unread)} unread post(s), session {pid} was idle:")
+				for line in inbox_collapse(unread, full=True, lock=lock)[1]:
+					print(line[:300])
+				return 0
+		time.sleep(every)
+	print("nothing new; start inbox-wait again")
+	return 3
 
 
 def _advance_handled(posts, cur):

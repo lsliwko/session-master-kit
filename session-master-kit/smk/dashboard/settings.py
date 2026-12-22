@@ -121,7 +121,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
 			quota_warnings.append(f"No local models installed for {lbl}" if model_discovery == "empty" else f"Model probe unavailable for {lbl}")
 		prule = merged_rules.get(pid) or {}
-		_limit_rows = provider_limits._model_limit_rows(pid, raw)
+		_limit_rows = provider_limits._role_limit_rows(pid, raw)
 		catalog.append({
 			"id": pid,
 			"label": provider_limits._PROVIDER_LABELS.get(pid, pid),
@@ -154,8 +154,10 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"low_instructions": str(prule.get("low_instructions") or ""),
 			**(shared.PQ.low_view(pid, q, shared.M.CONFIG, {"provider_rules": merged_rules}) if shared.PQ is not None and hasattr(shared.PQ, "low_view") else {"low_below_pct": None, "low_now": ""}),
 			**shared.P.context_limits(pid, shared.M.CONFIG, raw),
-			"model_limits": _limit_rows,
-			"new_limits": [{"model": r["model"], "hard": r["recommended"], "soft": r["recommended_soft"]} for r in _limit_rows if r.get("new")],
+			**{r["role"] + "_context": r["limit"] for r in _limit_rows},	# for the provider's top / deep model: its window caps the limit
+			"limits": _limit_rows,
+			"moves_compact_window": prov.MOVES_COMPACT_WINDOW,	# a saved master limit also moves the host's compaction window
+			"new_limits": [{"role": r["role"], "label": r["label"], "recommended": r["recommended"]} for r in _limit_rows if r["new"]],
 			"quality_summary": quality_by_provider.get(pid) if shared.MQ else None,
 		})
 	# Order: enabled first, then detected, then remaining — within each group prefer remaining quota and deprioritize low/exhausted
@@ -346,6 +348,8 @@ def _save_general_settings_locked(
 			prev_rule = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
 			try:
 				ctx = provider_limits._context_rule(dict(prev_rule, **v))
+				if "research_context" in v and shared.CT is not None:
+					shared.CT.check_role_limit(shared.P, shared.M.STATE, shared.M.CONFIG, pid, "research", v["research_context"])
 			except ValueError as ex:
 				return False, {"error": str(ex)}
 			if "instructions" in v:
@@ -383,8 +387,7 @@ def _save_general_settings_locked(
 			cur_rules[pid].update(low)
 			if complexity is None:
 				cur_rules[pid].pop("complexity")
-			if "master_soft" in v and v["master_soft"] is None:
-				cur_rules[pid].pop("master_soft", None)
+			cur_rules[pid].pop("master_soft", None)	# a leftover of older kits
 		doc["provider_rules"] = cur_rules
 
 	if apply_default_rules:

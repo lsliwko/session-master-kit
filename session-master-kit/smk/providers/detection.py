@@ -154,6 +154,14 @@ def session_title(pid, provider=None):
 	return prov.session_title(pid)
 
 
+def session_activity(pid, provider=None):
+	"""Return "busy" or "idle" for the session with process PID (PROVIDER, default DEFAULT_PROVIDER), or None when its host tells nothing."""
+	prov = _provider_obj(provider or DEFAULT_PROVIDER)
+	if prov is None or not pid:
+		return None
+	return prov.session_activity(pid)
+
+
 def env_session_ids(pid, provider=None):
 	"""Return session metadata dict (provider, session_id, socket) from environment."""
 	out = {}

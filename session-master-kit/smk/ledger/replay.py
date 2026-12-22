@@ -403,7 +403,7 @@ def _open_numbers(events, blocks, state, waits, opened=None):
 	A number without events counts as closed when it was archived (watermark), else as open."""
 	if opened is None:
 		opened = ledger_replay("q", events)[0]
-	questions = {"Q%d" % q_num(b) for b in opened}
+	questions = {"Q%d" % q_num(b) for b in opened} | {"Q%d" % q for q in continuous_questions(events)}	# Q681 4: settled = not continuous
 	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in events if ev.get("event") in ("add", "ask")}
 	marks = {str(ev.get("kind")).upper(): int(format._num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
 	version = _release_version(host.up("kit_version")()) if any(ref.startswith("version ") for refs, _, _ in waits.values() for ref in refs) else None

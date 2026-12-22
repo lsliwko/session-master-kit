@@ -3,26 +3,22 @@
 
 On by default when a backend is available (an installed AI CLI, or a configured Ollama model). The helper only does work whose result no agent step depends on: every call has a deadline and a no-helper fallback
 (the server may sleep, be busy or load a model for a minute), and only one request runs at a time per state folder. Hooks never call
-it. First use: reranking the keyword results of `doc-search.py q` and `code-search.py q`; when the helper is off, unreachable, busy
-or too slow, the plain keyword order is printed unchanged.
+it. Uses: `helper ask` answers and the embedding cache (`helper index`).
 
 Configuration ("helper_llm" in session-master-config.json; `"helper_llm": true` is short for {"enabled": true}):
   enabled         auto      master switch: unset = on when at least one backend is available (an installed AI CLI the Providers
                             settings do not switch off, or ollama with "model"/"embed_model"); false = off; env
                             SESSION_MASTER_HELPER_LLM=0|off forces it off, 1|on forces it on
   host            null      server URL; default: the "ollama_host" setting (SESSION_MASTER_OLLAMA_HOST, OLLAMA_HOST, local default)
-  model           ""        chat/generate model for `helper ask` and for reranking when no embed_model is set
-  embed_model     ""        embedding model (e.g. nomic-embed-text); preferred for reranking (fast, cached per text)
+  model           ""        chat/generate model for `helper ask`
+  embed_model     ""        embedding model (e.g. nomic-embed-text) for `helper index` (cached per text)
   timeout         120       seconds for `helper ask`
-  search          true      rerank doc-search/code-search `q` results while the helper is enabled
-  search_timeout  8         seconds for one whole rerank (all requests); past it the keyword order is used
-  rerank_top_n    12        keyword results handed to the helper (the best -k of them are printed)
   connect_timeout 1.5       seconds for the TCP reachability check before each request
   down_ttl        60        seconds an unreachable or failing server is skipped without a new attempt
   options         {"temperature": 0}   Ollama "options" for chat/generate requests (e.g. num_ctx, num_predict)
   keep_alive      null      Ollama keep_alive value sent with requests (e.g. "30m"); null = the server's default
   think           null      Ollama "think" value for reasoning models (false, true, "low"); null = not sent
-  backends        auto      cached quota order or ordered backend names for `helper ask` (and chat-mode reranking): "ollama", "claude", "gemini", "gpt"
+  backends        auto      cached quota order or ordered backend names for `helper ask`: "ollama", "claude", "gemini", "gpt"
                             (codex), "opencode", "aider", "copilot". Listing a name enables it. Empty = default order (ollama, opencode,
                             claude, gemini, gpt, copilot, aider) with ollama always tried and every installed CLI, unless the Providers
                             settings hold an explicit list (general-settings.json "enabled_providers", follow_master_only false):
@@ -43,7 +39,6 @@ a timeout or non-zero exit goes on to the next, and with none left the caller ke
   copilot   copilot -p PROMPT -s --no-ask-user --no-custom-instructions --deny-tool=shell --deny-tool=write [--model M]
 Providers without a headless mode (cursor, windsurf, cline, kiro) are only detected. `helper status` lists every provider with its
 binary, headless capability, enabled flag, model and last latency (detection = shutil.which, no network, cached per process).
-Only the ollama backend and explicitly listed "backends" rerank search results; the other CLIs are too slow for the search budget.
 
 Endpoints: POST /api/chat (falls back to /api/generate when the server has no chat endpoint), POST /api/embed (falls back to the
 older /api/embeddings), GET /api/tags for `helper status`. Files in the state folder: helper-llm.jsonl (timing and counts only,
@@ -88,9 +83,6 @@ DEFAULTS = {
 	"model": "",
 	"embed_model": "",
 	"timeout": 120.0,
-	"search": True,
-	"search_timeout": 8.0,
-	"rerank_top_n": 12,
 	"connect_timeout": 1.5,
 	"down_ttl": 60.0,
 	"options": {"temperature": 0},
@@ -100,7 +92,7 @@ DEFAULTS = {
 	"backends": [],
 	"backend_models": {},
 }
-_NUMBERS = ("timeout", "search_timeout", "connect_timeout", "down_ttl")
+_NUMBERS = ("timeout", "connect_timeout", "down_ttl")
 _STRINGS = ("model", "embed_model")
 _PROVIDERS = []
 
@@ -140,7 +132,7 @@ def helper_config(config, state=None, project=None):
 		for k, v in raw.items():
 			if k not in DEFAULTS:
 				continue
-			if k in ("enabled", "search", "ipv4_only"):
+			if k in ("enabled", "ipv4_only"):
 				if isinstance(v, bool):
 					cfg[k] = v
 					if k == "enabled":
@@ -148,9 +140,6 @@ def helper_config(config, state=None, project=None):
 			elif k in _NUMBERS:
 				if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
 					cfg[k] = float(v)
-			elif k == "rerank_top_n":
-				if isinstance(v, int) and not isinstance(v, bool) and v >= 2:
-					cfg[k] = min(v, 100)
 			elif k in _STRINGS:
 				if isinstance(v, str):
 					cfg[k] = v.strip()
@@ -757,17 +746,7 @@ def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, d
 	return [out[k] for k in keys]
 
 
-def _cosine(a, b):
-	"""Return the cosine similarity of two vectors (0.0 when either is all zeros or the sizes differ)."""
-	if len(a) != len(b):
-		return 0.0
-	dot = sum(x * y for x, y in zip(a, b))
-	na = math.sqrt(sum(x * x for x in a))
-	nb = math.sqrt(sum(y * y for y in b))
-	return dot / (na * nb) if na and nb else 0.0
-
-
-# ---- reranking -----------------------------------------------------------------------------------------------------
+# ---- embedded texts -------------------------------------------------------------------------------------------------
 
 def doc_chunk_text(heading, text):
 	"""Return the text of one doc-search section as the helper sees it (heading path, then the start of the section)."""
@@ -778,100 +757,6 @@ def code_symbol_text(kind, owner, name, sig, doc):
 	"""Return the text of one code-search symbol as the helper sees it (kind, qualified name, signature, doc comment)."""
 	q = ((owner + ".") if owner else "") + (name or "")
 	return ("%s %s\n%s\n%s" % (kind or "", q, sig or "", doc or "")).strip()[:SNIPPET_CHARS]
-
-
-def search_mode(cfg):
-	"""Return how results are reranked: "embed" (embed_model set), "chat" (only model set) or None (off or no model)."""
-	if not cfg.get("enabled") or not cfg.get("search"):
-		return None
-	if cfg.get("embed_model"):
-		return "embed"
-	if cfg.get("model") or cfg.get("backends"):
-		return "chat"
-	return None
-
-
-RERANK_SYSTEM = "You rank search results for a question. Answer only with passage numbers separated by commas, best first."
-
-
-def _rerank_prompt(query, docs):
-	"""Return the chat prompt that asks for the passage numbers of DOCS ordered by relevance to QUERY."""
-	parts = ["Question: " + query, "", "Passages:"]
-	for i, d in enumerate(docs, 1):
-		parts.append("[%d] %s" % (i, " ".join(d.split())[:400]))
-	parts += ["", "List the numbers of the passages that best answer the question, most relevant first. Numbers only."]
-	return "\n".join(parts)
-
-
-def parse_order(answer, n):
-	"""Return the 0-based order of N passages from a model ANSWER such as "3, 1, 2"; unnamed passages follow in their old order.
-
-	Returns None when the answer names no valid passage number (the caller then keeps the keyword order).
-	"""
-	seen = []
-	for m in re.findall(r"\d+", answer or ""):
-		i = int(m) - 1
-		if 0 <= i < n and i not in seen:
-			seen.append(i)
-	if not seen:
-		return None
-	return seen + [i for i in range(n) if i not in seen]
-
-
-def rerank(cfg, state, query, docs, tool="search"):
-	"""Return (order, note): ORDER is the new 0-based order of DOCS, or None to keep the keyword order; NOTE is a short reason line.
-
-	Never raises and never waits for another request: off, no model, marked down, busy (another request runs), unreachable,
-	errors and the search_timeout budget all return None with the reason. Successful and failed attempts are timed in the log.
-	"""
-	mode = search_mode(cfg)
-	if mode is None or len(docs) < 2:
-		return None, None
-	explicit = mode == "chat" and bool(cfg.get("backends"))	# backends listed: each backend does its own reachability and skip marker
-	reason = None if explicit else down_reason(state, cfg)
-	if reason:
-		return None, "helper skipped (%s; retry after %s)" % (reason, PC.format_seconds(cfg["down_ttl"]))
-	lock = try_lock(state, float(cfg["search_timeout"]) + 5.0)
-	if not lock:
-		log_event(state, "rerank", 0, False, mode=mode, tool=tool, n=len(docs), reason="busy")
-		return None, "helper busy (another request is running)"
-	t0 = time.monotonic()
-	deadline = t0 + float(cfg["search_timeout"])
-	try:
-		used = None
-		if not explicit:
-			check_reachable(cfg, min(float(cfg["connect_timeout"]), float(cfg["search_timeout"])))
-		if mode == "embed":
-			vecs = cached_embeddings(cfg, state, [query] + list(docs), deadline)
-			q = vecs[0]
-			scores = [_cosine(q, v) for v in vecs[1:]]
-			order = sorted(range(len(docs)), key=lambda i: (-scores[i], i))
-		else:
-			left = deadline - time.monotonic()
-			if left <= 0.2:
-				raise HelperError("timeout")
-			if explicit:
-				answer, used, _m = run_chat(cfg, state, None, _rerank_prompt(query, docs), system=RERANK_SYSTEM, timeout=left, respect_down=True)
-			else:
-				answer = chat(cfg, _rerank_prompt(query, docs), system=RERANK_SYSTEM, timeout=left)
-			order = parse_order(answer, len(docs))
-			if order is None:
-				raise HelperError("answer named no passage")
-		ms = (time.monotonic() - t0) * 1000.0
-		clear_down(state)
-		log_event(state, "rerank", ms, True, mode=mode, tool=tool, n=len(docs))
-		model = cfg["embed_model"] if mode == "embed" else (used or cfg["model"])
-		return order, "reranked by helper %s (%s, %d results, %.0f ms)" % (model, mode, len(docs), ms)
-	except Exception as ex:
-		ms = (time.monotonic() - t0) * 1000.0
-		why = str(ex) if isinstance(ex, HelperError) else "error (%s)" % type(ex).__name__
-		# A timeout of an embedding batch keeps the vectors finished so far in the cache: the next try is faster, so the helper stays up.
-		if why != "answer named no passage" and not explicit and not (mode == "embed" and why.startswith("timeout")):
-			mark_down(state, cfg, why)
-		log_event(state, "rerank", ms, False, mode=mode, tool=tool, n=len(docs), reason=why[:80])
-		return None, "helper not used (%s); keyword order" % why
-	finally:
-		unlock(lock)
 
 
 # ---- CLI (master.py helper ...) ------------------------------------------------------------------------------------
@@ -954,7 +839,7 @@ def backend_status(cfg, state, config=None):
 def status(cfg, state, probe=True, config=None):
 	"""Return the helper status: configuration, skip marker, lock, server answer (installed models), latencies and every backend."""
 	d = {"enabled": cfg["enabled"], "enabled_source": cfg.get("enabled_source", "default"), "url": base_url(cfg), "model": cfg["model"], "embed_model": cfg["embed_model"],
-	     "search": cfg["search"], "search_mode": search_mode(cfg), "timeout": cfg["timeout"], "search_timeout": cfg["search_timeout"],
+	     "timeout": cfg["timeout"],
 	     "down": down_reason(state, cfg), "latency": latency_summary(state), "backends": backend_status(cfg, state, config)}
 	lock = os.path.join(state, LOCK_FILE)
 	d["busy"] = os.path.exists(lock) and not _lock_expired(lock)
@@ -983,7 +868,6 @@ def _print_status(d):
 	for key, label in (("model", "chat model"), ("embed_model", "embedding model")):
 		inst = d.get(key + "_installed")
 		print("  %-16s %s%s" % (label, d[key] or "-", "" if inst is None else ("  installed" if inst else "  NOT INSTALLED")))
-	print("  search rerank    %s (budget %s)" % (d["search_mode"] or "off", PC.format_seconds(d["search_timeout"])))
 	if "reachable" in d:
 		print("  server           %s" % (("reachable, %d model(s), /api/tags %.0f ms" % (len(d["models"]), d["tags_ms"]))
 		                              if d["reachable"] else "NOT reachable: " + d.get("error", "")))

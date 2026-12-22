@@ -11,6 +11,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+import kit as tkit
+import ledger_fixture as lf
 sys.path.insert(0, str(ROOT / "session-master-kit"))
 import dashboard as D
 M = D.M
@@ -19,9 +22,6 @@ from smk.dashboard import shared, api_panels, snapshot_live
 from smk.hooks import agent as hook
 from smk.session import observations, leases
 from smk.upkeep import agent_completion
-sys.path.insert(0, str(ROOT / "tests"))
-import ledger_fixture as lf
-import kit as tkit
 
 tp = tkit.load_path("report_progress", ROOT / "examples/plugins/task_progress.py")
 NOW = 1800000000

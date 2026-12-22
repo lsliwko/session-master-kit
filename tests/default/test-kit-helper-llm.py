@@ -124,7 +124,7 @@ class HelperTest(unittest.TestCase):
 
 	def cfg(self, **kw):
 		"""Return helper settings for the fake server: enabled, with the given overrides."""
-		raw = {"enabled": True, "host": self.url, "search_timeout": 5}
+		raw = {"enabled": True, "host": self.url}
 		raw.update(kw)
 		return H.helper_config({"helper_llm": raw})
 
@@ -151,17 +151,14 @@ class HelperTest(unittest.TestCase):
 	# ---- configuration ----
 
 	def test_defaults_off(self):
-		"""Without configuration the helper is off and search reranking is disabled."""
-		c = H.helper_config({})
-		self.assertFalse(c["enabled"])
-		self.assertIsNone(H.search_mode(c))
-		self.assertEqual(c["rerank_top_n"], 12)
+		"""Without configuration the helper is off."""
+		self.assertFalse(H.helper_config({})["enabled"])
 
 	def test_config_values(self):
 		"""A bare true enables it; values of the wrong type keep their defaults; the env switch wins."""
 		self.assertTrue(H.helper_config({"helper_llm": True})["enabled"])
-		c = H.helper_config({"helper_llm": {"enabled": "yes", "timeout": "x", "search_timeout": -1, "rerank_top_n": 1, "model": 5}})
-		self.assertEqual((c["enabled"], c["timeout"], c["search_timeout"], c["rerank_top_n"], c["model"]), (False, 120.0, 8.0, 12, ""))
+		c = H.helper_config({"helper_llm": {"enabled": "yes", "timeout": "x", "connect_timeout": -1, "model": 5}})
+		self.assertEqual((c["enabled"], c["timeout"], c["connect_timeout"], c["model"]), (False, 120.0, 1.5, ""))
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "off"
 		self.assertFalse(H.helper_config({"helper_llm": {"enabled": True}})["enabled"])
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "1"
@@ -179,42 +176,20 @@ class HelperTest(unittest.TestCase):
 				self.assertTrue(os.path.isfile(expected))
 		self.assertFalse(os.path.exists(os.path.join(self.state, "helper-embed.sqlite")))
 
-	def test_search_mode(self):
-		"""Embedding model -> embed, only a chat model -> chat, search false or no model -> None."""
-		self.assertEqual(H.search_mode(self.cfg(model="m", embed_model="e")), "embed")
-		self.assertEqual(H.search_mode(self.cfg(model="m")), "chat")
-		self.assertIsNone(H.search_mode(self.cfg()))
-		self.assertIsNone(H.search_mode(self.cfg(model="m", search=False)))
-
 	def test_host_default_from_ollama_setting(self):
 		"""Without helper_llm.host the kit's Ollama host setting is used."""
 		os.environ["SESSION_MASTER_OLLAMA_HOST"] = "http://gpu-box.example:1234"
 		self.assertEqual(H.base_url(H.helper_config({"helper_llm": True})), "http://gpu-box.example:1234")
 		self.assertEqual(H.base_url(self.cfg()), self.url)
 
-	def test_parse_order(self):
-		"""Valid numbers first (deduplicated), the rest in the old order; no valid number -> None."""
-		self.assertEqual(H.parse_order("3, 1, 3, 9", 4), [2, 0, 1, 3])
-		self.assertEqual(H.parse_order("[2] then [1]", 2), [1, 0])
-		self.assertIsNone(H.parse_order("none of them", 3))
-		self.assertIsNone(H.parse_order("0, 7", 3))
-
 	# ---- requests ----
 
-	def test_off_sends_nothing(self):
-		"""Helper off: rerank returns no order and no note, and the server gets no request."""
-		order, note = H.rerank(H.helper_config({}), self.state, "q", ["a", "b"])
-		self.assertEqual((order, note), (None, None))
-		self.assertEqual(_Fake.hits, [])
-
 	def test_busy_lock_skips(self):
-		"""While another request holds the lock, rerank returns at once without a request."""
+		"""While another request holds the lock, a second request gets none and the server gets no request."""
 		lock = H.try_lock(self.state, 3600)	# a long `helper index` run
 		self.assertTrue(lock)
 		self.assertIsNone(H.try_lock(self.state, 1))
-		order, note = H.rerank(self.cfg(model="tiny-chat:1b", search_timeout=0.5), self.state, "q", ["a", "b"])
-		self.assertEqual((order, _Fake.hits), (None, []))
-		self.assertIn("busy", note)
+		self.assertEqual(_Fake.hits, [])
 		H.unlock(lock)
 		crashed = H.try_lock(self.state, -1)	# expired at once: a crashed request's lock is taken over
 		newer = H.try_lock(self.state, 60)

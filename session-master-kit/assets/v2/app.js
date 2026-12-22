@@ -8,12 +8,37 @@ const VERSION_CHECK_MS = 60000;
 const LIBS = { Alpine: 'Alpine.js', bootstrap: 'Tabler', echarts: 'ECharts', Sortable: 'SortableJS' };
 const CDN_HOST = 'cdn.jsdelivr.net';
 const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpine's reactive state)
+const drawn = new Map();	// panel id -> what its charts last showed: an unchanged refresh skips the redraw
 const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
 const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
 let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
 let opener = null;	// element that had the focus before the dialog opened; gets it back when the dialog closes
 if (!window.bootstrap && window.tabler) window.bootstrap = window.tabler.bootstrap;	// Tabler's bundle exports Bootstrap as tabler.bootstrap
+
+// New panel data keeps every object of the old data that has the same content, so Alpine re-runs only the rows that changed.
+// List items with an id are matched by id (a new task at the top does not shift the others); the new data is changed in place.
+function share(old, data) {
+  if (old === data || !old || !data || typeof old !== 'object' || typeof data !== 'object' || Array.isArray(old) !== Array.isArray(data)) return old === data ? old : data;
+  let same = true;
+  if (Array.isArray(data)) {
+    const byId = old.length && old[0] && old[0].id != null ? new Map(old.map(function (x) { return [x && x.id, x]; })) : null;
+    if (old.length !== data.length) same = false;
+    for (let i = 0; i < data.length; i++) {
+      const before = byId && data[i] && data[i].id != null ? byId.get(data[i].id) : old[i];
+      data[i] = share(before, data[i]);
+      if (data[i] !== old[i]) same = false;
+    }
+  } else {
+    const keys = Object.keys(data);
+    if (keys.length !== Object.keys(old).length) same = false;
+    for (const k of keys) {
+      data[k] = share(old[k], data[k]);
+      if (data[k] !== old[k]) same = false;
+    }
+  }
+  return same ? old : data;
+}
 
 // Libraries are checked after the page loaded; a missing one shows the notice and nothing else starts.
 window.addEventListener('load', function () {
@@ -31,6 +56,20 @@ function fmtK(n) {
   if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1) + 'M';
   if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + 'k';
   return String(Math.round(n));
+}
+// Axis labels: round steps without a trailing ".0" ("500k", "1M", "1.5M").
+function fmtAxisK(n) { return fmtK(n).replace(/\.0(?=[kMB]$)/, ''); }
+// "claude / claude-opus-5-5" -> "claude-opus-5-5": the provider is left out when the model name starts with it already.
+function modelName(provider, model) {
+  provider = String(provider == null ? '' : provider);
+  model = String(model == null ? '' : model);
+  return !provider || model.toLowerCase().startsWith(provider.toLowerCase()) ? model : provider + ' / ' + model;
+}
+// Short provider name for tight places: "OpenAI / Codex (GPT)" -> "GPT", "Gemini / Antigravity" -> "Gemini", "Claude Code" stays.
+function shortProvider(label) {
+  label = String(label == null ? '' : label);
+  const m = /\(([^)]+)\)\s*$/.exec(label);
+  return m ? m[1] : label.split(' / ')[0];
 }
 function fmtSeconds(s, unit = true) {
   return s == null || !isFinite(s) ? '—' : Number(s).toFixed(2) + (unit ? ' s' : '');
@@ -149,6 +188,15 @@ function fmtStart(s) {
   const p = function (n) { return (n < 10 ? '0' : '') + n; };
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
+// The page's one date format, YYYY-MM-DD HH:MM in local time, for epoch seconds, times with a zone (converted) and local-state
+// times without one (already local, only cut to minutes); anything else stays as it is.
+function fmtWhen(v) {
+  if (v == null || v === '') return '';
+  if (typeof v === 'number') return isFinite(v) ? fmtStart(new Date(v * 1000).toISOString()) : '';
+  const raw = String(v).trim();
+  if (/(Z|[+-]\d\d:?\d\d)$/i.test(raw)) return fmtStart(raw);
+  return /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d/.test(raw) ? raw.slice(0, 16).replace('T', ' ') : raw;
+}
 // The last compaction tooltip uses the known details only.
 function compactionTitle(last) {
   if (!last) return null;
@@ -262,6 +310,8 @@ function taskGroup(t) {
   if (t.blocked_by?.length) return 'blocked';
   return (TASK_GROUPS.find(function (g) { return g.states && g.states.indexOf(t.state) >= 0; }) || TASK_GROUPS[0]).id;
 }
+// "review" is no filter button: the "N in review" counter opens the tasks in review, the same count as the server's in_review.
+function inTaskGroup(t, group) { return group === 'all' || (group === 'review' ? t.state === 'review' : taskGroup(t) === group); }
 
 // Per-panel sort choices (panel options): id -> default and {choice: [field, 'asc'|'desc']}; labels for the options dialog.
 const LIMITED = ['task-groups', 'agents', 'activities', 'tasks', 'questions', 'processes', 'locks'];	// panels that honour "Rows shown"
@@ -476,6 +526,7 @@ document.addEventListener('alpine:init', function () {
     let request = 0, lastContext = 0, lastMeta = 0;
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', questionQuery: '', showClosed: false,	// quick filter texts of the Tasks and Questions panels, not stored
+      tasksReview: false,	// "N in review" of the overview strip: a passing filter over the saved task group, not stored (the view settings keep only real groups)
       questionSearch: null, showSearchResults: false,
       taskError: '', tasksRefreshing: false, snapshotPending: false,
       PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
@@ -615,6 +666,7 @@ document.addEventListener('alpine:init', function () {
       },
       opt(id, key, dflt) { const value = this.layout.opts?.[id]?.[key]; return value === undefined ? dflt : value; },
       setOpt(id, key, value) {
+        if (id === 'tasks' && key === 'group') this.tasksReview = false;
         if (this.opt(id, key) === value) return;
         if (!isViewObject(this.layout.opts)) this.layout.opts = {};
         const opts = this.layout.opts[id];
@@ -839,7 +891,11 @@ document.addEventListener('alpine:init', function () {
               if (order < lastContext) return;	// live and statistics both carry context
               lastContext = order;
             }
-            if (!failed.includes(s) && !p.unchanged) { this.panels[s + query] = p; this.receivedAt[s + query] = Date.now(); }
+            if (!failed.includes(s) && !p.unchanged) {
+              const old = this.panels[s + query];
+              if (old) p.data = share(Alpine.raw(old).data, p.data);
+              this.panels[s + query] = p; this.receivedAt[s + query] = Date.now();
+            }
           });
           if (!failed.includes('questions') && got.questions && (!got.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
           this.restoreViewFilters().catch(function () {});
@@ -935,8 +991,9 @@ document.addEventListener('alpine:init', function () {
       },
       goToTasks(group) {
         this.taskQuery = '';
-        this.setOpt('tasks', 'group', group);
-        if (this.d('tasks') && this.tasksShown().length < this.d('tasks').open.filter(function (t) { return taskGroup(t) === group; }).length) {
+        if (group === 'review') this.tasksReview = true;
+        else this.setOpt('tasks', 'group', group);
+        if (this.d('tasks') && this.tasksShown().length < this.d('tasks').open.filter(function (t) { return inTaskGroup(t, group); }).length) {
           this.setOpt('tasks', 'project', '');
           this.setOpt('tasks', 'onlyProvider', '');
         }
@@ -949,6 +1006,11 @@ document.addEventListener('alpine:init', function () {
           const data = this.d(p.id);
           const heat = document.getElementById('heat-' + p.id);
           if (!data || !heat) return;
+          const bar = document.getElementById('chart-' + p.id), entry = this.panels[this.panelKey(p)];
+          const seen = [Alpine.raw(data), entry.version, this.opt(p.id, 'mode', 'fresh'), document.documentElement.dataset.bsTheme, bar, heat, bar && bar.clientWidth, heat.clientWidth, bar && bar.clientHeight];
+          const last = drawn.get(p.id);
+          if (last && charts.get('chart-' + p.id) && charts.get('heat-' + p.id) && last.every(function (v, i) { return v === seen[i]; })) return;
+          drawn.set(p.id, seen);
           // Set the heatmap height before ECharts measures the bar's remaining space in the flex column.
           heat.style.height = (30 + 22 * data.heatmap.rows.length) + 'px';
           const all = this.opt(p.id, 'mode', 'fresh') === 'all';
@@ -959,21 +1021,24 @@ document.addEventListener('alpine:init', function () {
             tooltip: { trigger: 'axis', valueFormatter: fmtK }, legend: { type: 'scroll', top: 0, itemWidth: 14, itemGap: 8 },
             grid: { left: 50, right: 10, top: 30, bottom: 30 },
             xAxis: { type: 'category', data: data.series.map(function (b) { return b.label; }) },
-            yAxis: { type: 'value', minInterval: 1, axisLabel: { formatter: fmtK } },
+            yAxis: { type: 'value', minInterval: 1, axisLabel: { formatter: fmtAxisK } },
             series: keys.map(function (k) { return { name: names[k], type: 'bar', stack: 'tokens', itemStyle: { color: colors[k] }, data: data.series.map(function (b) { return b[k]; }) }; }),
           });
           // Colour by the square root of the hour's tokens (dimension 4) so one busy hour does not flatten the rest; tooltip and labels keep the true tokens.
           const dark = document.documentElement.dataset.bsTheme === 'dark';
           const top = Math.sqrt(Math.max(1, ...data.heatmap.cells.map(function (c) { return all ? c[3] : c[2]; })));
+          // Last 24 h: the hour strip starts at the bars' first full hour, so both read in the same time order; day rows keep 00-23.
+          const first = data.bucket !== '1d' && /^(\d\d):(\d\d)/.exec(String((data.series[0] || {}).label || ''));
+          const start = first ? (Number(first[1]) + (Number(first[2]) > 0 ? 1 : 0)) % 24 : 0;
           const cells = data.heatmap.cells.map(function (c) {
             const tokens = all ? c[3] : c[2], share = Math.sqrt(tokens) / top;
-            return { value: [c[0], c[1], tokens, c[4], Math.sqrt(tokens)], label: { color: dark ? (share < 0.6 ? '#ffffff' : '#0b1b2e') : (share < 0.5 ? '#1b2a4a' : '#ffffff') } };
+            return { value: [(c[0] - start + 24) % 24, c[1], tokens, c[4], Math.sqrt(tokens), c[0]], label: { color: dark ? (share < 0.6 ? '#ffffff' : '#0b1b2e') : (share < 0.5 ? '#1b2a4a' : '#ffffff') } };
           });
           const roomy = function () { return heat.clientWidth >= 800; };	// 24 numbers do not fit a narrow chart
           this.chart('heat-' + p.id, {
-            tooltip: { formatter: function (x) { return data.heatmap.rows[x.value[1]] + ' ' + String(x.value[0]).padStart(2, '0') + ':00 — ' + fmtK(x.value[2]) + ' tokens, ' + x.value[3] + ' requests'; } },
+            tooltip: { formatter: function (x) { return data.heatmap.rows[x.value[1]] + ' ' + String(x.value[5]).padStart(2, '0') + ':00 — ' + fmtK(x.value[2]) + ' tokens, ' + x.value[3] + ' requests'; } },
             grid: { left: 70, right: 10, top: 5, bottom: 25 },
-            xAxis: { type: 'category', data: Array.from({ length: 24 }, function (_, h) { return String(h).padStart(2, '0'); }) },
+            xAxis: { type: 'category', data: Array.from({ length: 24 }, function (_, i) { return String((start + i) % 24).padStart(2, '0'); }) },
             yAxis: { type: 'category', data: data.heatmap.rows, inverse: true },
             visualMap: { show: false, dimension: 4, min: 0, max: top, inRange: { color: dark ? ['#1b3a5c', '#3b82c4', '#9fd3ff'] : ['#e8f0fe', '#6b8fe8', '#1e3a8a'] } },
             series: [{ type: 'heatmap', data: cells, label: { show: data.heatmap.rows.length <= 7, formatter: function (x) { return roomy() ? fmtK(x.value[2]) : ''; }, fontSize: 9 } }],
@@ -1195,24 +1260,25 @@ document.addEventListener('alpine:init', function () {
       },
       // A browser that stored "Hide paused" switched off keeps seeing every task.
       taskFilter() {
+        if (this.tasksReview) return 'review';
         const group = this.opt('tasks', 'group', this.opt('tasks', 'hidePaused') === false ? 'all' : 'active');
         return group === 'question' ? 'blocked' : group;
       },
       tasksShown() {
         const group = this.taskFilter();
-        return this.tasksMatching().filter(function (t) { return group === 'all' || taskGroup(t) === group; });
+        return this.tasksMatching().filter(function (t) { return inTaskGroup(t, group); });
       },
       taskCounts() {
         const rows = this.tasksMatching(), counts = {};
-        TASK_GROUPS.forEach(function (g) { counts[g.id] = g.id === 'all' ? rows.length : rows.filter(function (t) { return taskGroup(t) === g.id; }).length; });
+        TASK_GROUPS.concat([{ id: 'review' }]).forEach(function (g) { counts[g.id] = rows.filter(function (t) { return inTaskGroup(t, g.id); }).length; });
         return counts;
       },
       // "41 of 48 tasks hidden: 3 waiting, 30 paused, 8 pre-release" ("" when the list shows every open task).
       tasksHiddenText() {
         const all = this.d('tasks') ? this.d('tasks').open.length : 0, counts = this.taskCounts(), group = this.taskFilter(), hidden = all - counts[group];
-        const bits = group === 'all' ? [] : TASK_GROUPS.filter(function (g) { return g.id !== 'all' && g.id !== group && counts[g.id]; }).map(function (g) { return counts[g.id] + ' ' + g.label.toLowerCase(); });
+        const bits = group === 'all' || group === 'review' ? [] : TASK_GROUPS.filter(function (g) { return g.id !== 'all' && g.id !== group && counts[g.id]; }).map(function (g) { return counts[g.id] + ' ' + g.label.toLowerCase(); });
         if (all > counts.all) bits.push(all - counts.all + ' by the quick filter or the filters above');
-        return hidden ? hidden + ' of ' + all + ' tasks hidden: ' + bits.join(', ') : '';
+        return hidden ? hidden + ' of ' + all + ' tasks hidden' + (bits.length ? ': ' + bits.join(', ') : '') : '';
       },
       showAllTasks() {
         this.taskQuery = '';
@@ -1312,7 +1378,6 @@ document.addEventListener('alpine:init', function () {
       can(t, action) { return (t.actions || []).indexOf(action) >= 0 && !(action === 'prioritize' && t.importance === 'critical'); },
       isResumable(t) { return this.can(t, 'resume'); },
       taskAction(id, action) { return this.act('POST', '/tasks/' + id + '/' + action, {}).then((ok) => { if (ok && this.modal.kind === 'task') this.closeModal(); }); },
-      workerAction(w) { return this.act('POST', '/workers/' + w.id + '/' + w.action, {}); },
       async openTaskBlock(t) {
         try {
           const { open } = await api('GET', '/questions');
@@ -1457,6 +1522,8 @@ document.addEventListener('alpine:init', function () {
       taskQuestionRef(q) {
         return this.questionRef(q.id) + (q.state === 'open' ? ' (Open)' : ' (Answered or closed)');
       },
+      // Task rows: the number only (the project is on the row already); the full reference is the link's tooltip.
+      taskQuestionShort(q) { return 'Q' + q.id + (q.state === 'open' ? ' (open)' : ''); },
       questionHasReply(q) {
         return q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval);
       },
@@ -1739,50 +1806,46 @@ document.addEventListener('alpine:init', function () {
       },
       openRules(pc) {
         const dflt = (this.d('providers').settings.default_provider_rules || {})[pc.id] || {};
-        const rule = { instructions: pc.instructions || '', complexity: pc.complexity || '', master_context: pc.master_context,
-          master_soft: pc.master_soft, agent_context: pc.agent_context, task_loop_enabled: !!pc.task_loop_enabled,
+        const rule = { instructions: pc.instructions || '', complexity: pc.complexity || '', task_loop_enabled: !!pc.task_loop_enabled,
           low_below_pct: pc.low_below_pct == null ? '' : pc.low_below_pct, low_instructions: pc.low_instructions || '' };
-        const limits = (pc.model_limits || []).map(function (r) { return Object.assign({}, r, { orig_hard: r.hard, orig_soft: r.soft, is_new: !!r.new }); });
+        const limits = (pc.limits || []).map(function (r) { return Object.assign({}, r, { value: String(r.value), orig: String(r.value) }); });
         this.openModal('rules', { pc: pc, dflt: dflt, rule: rule, orig: Object.assign({}, rule), limits: limits, note: '' });
         // Opening the dialog counts as seeing the recommendations: the badge on the provider row goes away.
         if ((pc.new_limits || []).length) api('POST', '/providers/' + pc.id + '/context-limits-seen', {}).then(() => this.refresh()).catch(function () {});
       },
       newLimitsTitle(pc) {
-        const k = function (n) { return Math.round(n / 1000) + 'k'; };
-        return 'New limit recommendations (open Limits to see them): ' + (pc.new_limits || []).map(function (x) { return x.model + ' ' + k(x.hard) + ' hard / ' + k(x.soft) + ' soft'; }).join('; ');
+        return 'New limit recommendations (open Limits to see them): ' + (pc.new_limits || []).map(function (x) { return x.label + ' ' + fmtK(x.recommended); }).join('; ');
       },
-      // Saves only what the user changed: provider-wide fields (PATCH /settings) and typed per-model limits (POST .../context-limits).
+      // Saves only what the user changed: typed context limits (POST .../context-limits, checked first) and the other fields (PATCH /settings).
       async submitRules(clear) {
-        const m = this.modal, r = {};
+        const m = this.modal, r = {}, typed = {};
         Object.keys(m.rule).forEach(function (k) {
           let v = m.rule[k];
-          if (k === 'master_context' || k === 'master_soft' || k === 'agent_context') v = (v === '' || v == null) ? null : Number(v);
           if (k === 'low_below_pct') v = (v === '' || v == null) ? null : Number(v);
           if (v !== (k === 'low_below_pct' && m.orig[k] === '' ? null : m.orig[k])) r[k] = v;
         });
         if (clear) { r.instructions = ''; r.complexity = ''; r.low_below_pct = null; r.low_instructions = ''; }
-        const changed = m.limits.filter(function (x) { return Number(x.hard) !== x.orig_hard || Number(x.soft) !== x.orig_soft; });
-        if (!Object.keys(r).length && !changed.length) { this.closeModal(); return; }
+        m.limits.forEach(function (x) {
+          const v = x.value.trim().toLowerCase().replace(/[, ]/g, '');
+          if (v !== x.orig) typed[x.role] = v === '' ? null : /^\d+$/.test(v) ? Number(v) : v;
+        });
+        if (!Object.keys(r).length && !Object.keys(typed).length) { this.closeModal(); return; }
         this.busy = true;
         try {
-          if (Object.keys(r).length) await api('PATCH', '/settings', { provider_rules: { [m.pc.id]: r } });
           let text = 'Saved';
-          if (changed.length) {
-            const models = {};
-            changed.forEach(function (x) { models[x.model] = { hard: Number(x.hard), soft: Number(x.soft) }; });
-            text = (await api('POST', '/providers/' + m.pc.id + '/context-limits', { models: models })).message || text;
-          }
+          if (Object.keys(typed).length) text = (await api('POST', '/providers/' + m.pc.id + '/context-limits', { limits: typed })).message || text;
+          if (Object.keys(r).length) await api('PATCH', '/settings', { provider_rules: { [m.pc.id]: r } });
           this.toast(text); this.refresh(); this.closeModal();
         } catch (e) { m.error = e.message; } finally { this.busy = false; }
       },
-      // The Apply button of one model: saves its recommended hard and soft limit at once; the dialog stays open with the new values.
+      // The Apply button of one role: saves its recommended limit at once; the dialog stays open with the new values.
       async applyLimits(r) {
         const m = this.modal, clean = !this.isDirty();
         this.busy = true;
         try {
-          const res = await api('POST', '/providers/' + m.pc.id + '/context-limits', { models: { [r.model]: { recommended: true } } });
-          const row = (res.models || []).find(function (x) { return x.model === r.model; });
-          if (row) Object.assign(r, row, { orig_hard: row.hard, orig_soft: row.soft });
+          const res = await api('POST', '/providers/' + m.pc.id + '/context-limits', { limits: { [r.role]: 'recommended' } });
+          const row = (res.limits || []).find(function (x) { return x.role === r.role; });
+          if (row) Object.assign(r, row, { value: String(row.value), orig: String(row.value) });
           m.note = res.message; m.error = '';
           this.refresh();
           if (clean) this.$nextTick(() => { this.pristine = this.inputsState(); });
@@ -1822,7 +1885,7 @@ document.addEventListener('alpine:init', function () {
       },
       activeText(a) { return fmtDur(a.active_s) + ({ partial: ' (so far)', estimate: ' (est.)' }[a.active_basis] || ''); },
       // Current context size of the agent's session (last request) against its limit; tokens used in total (left out when unknown).
-      contextText(a) { return 'Context ' + fmtK(a.last_tokens) + ' / ' + fmtK(a.cap) + (a.peak_tokens > a.last_tokens ? ' (peak ' + fmtK(a.peak_tokens) + ')' : ''); },
+      contextText(a) { return 'Context ' + fmtK(a.last_tokens) + ' / ' + fmtK(a.cap) + (a.cap_note ? ' (' + a.cap_note + ')' : '') + (a.peak_tokens > a.last_tokens ? ' (peak ' + fmtK(a.peak_tokens) + ')' : ''); },
       // Fast copies label of the Context window panel: copy-on-write clones for agent copies.
       fastCopiesText(f) { return 'Fast copies: ' + ((f && f.state) || 'unknown'); },
       fastCopiesTitle(f) {
@@ -1859,7 +1922,7 @@ document.addEventListener('alpine:init', function () {
           tooltip: { trigger: 'axis', valueFormatter: function (v) { return v == null ? 'unknown' : fmtK(v); } }, legend: { top: 0, itemWidth: 14, itemGap: 8 },
           grid: { left: 50, right: 10, top: 30, bottom: 30 },
           xAxis: { type: 'category', data: entries.map(function (e, i) { return e.timestamp ? fmtStart(e.timestamp).slice(5) : '#' + (i + 1); }), axisLabel: { hideOverlap: true } },
-          yAxis: { type: 'value', axisLabel: { formatter: fmtK } },
+          yAxis: { type: 'value', axisLabel: { formatter: fmtAxisK } },
           series: [{ name: 'Before', type: 'bar', itemStyle: { color: '#4299e1' }, data: entries.map(function (e) { return e.pre_tokens; }) },
                    { name: 'After', type: 'bar', itemStyle: { color: '#0ca678' }, data: entries.map(function (e) { return e.post_tokens; }) }],
         });

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Question task links and unlabelled entries (any OS, Python 3.8+, stdlib only): q-add --task N[,N] stored and shown as `- Tasks:`
 (q-list, q-show, view, t-show open questions, report counts, dashboard chips), old single-task events, --unassigned for t-list / q-list /
-t-pause / t-resume, t-project / q-project (listed numbers and bulk). Usage: python3 test-kit-question-task-links-and-unassigned-items.py KIT_PROJECT_ROOT"""
+t-pause / t-resume, t-project (listed numbers and bulk). Usage: python3 test-kit-question-task-links-and-unassigned-items.py KIT_PROJECT_ROOT"""
 import atexit
 import os
 import shutil
@@ -130,10 +130,8 @@ ok(rc == 0 and "T2" in out and "T1" not in out, "t-project --unassigned NAME lab
 ok(text(TV).count("- Project: Gamma") == 1, "tasks view shows the new label")
 rc, out, _ = run("t-list", "--unassigned")
 ok("no open tasks" in out, "nothing unassigned is left")
-rc, out, _ = run("q-project", "--unassigned", "Gamma")
-ok(rc == 0 and "Q1" in out and "- Project: Gamma" in text(QV).split("### Q1")[1].split("###")[0], "q-project --unassigned labels the old question")
-rc, out, _ = run("q-list", "--unassigned")
-ok("no open questions" in out, "no unassigned questions left")
+rc, out, _ = run("t-project", "Q1", "Gamma")
+ok(rc != 0, "t-project refuses question numbers")
 rc, out, _ = run("t-project", "1")
 ok(rc != 0, "t-project without NAME prints usage")
 rc, out, _ = run("t-project", "99", "Beta")

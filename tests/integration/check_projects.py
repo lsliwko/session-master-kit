@@ -49,18 +49,10 @@ def check_projects():
 			assert "[extra]" in run(tool, op, query, cwd=code)
 			out = run(tool, op, query, "--project", "all")
 			assert "[home]" in out and "[extra]" in out, out
-			result = json.loads(run("dashboard_index", kind, op, options={"q": query, "limit": None, "project": "all"}))
-			assert [p["project_id"] for p in result["projects"]] == ["home", "extra"], result
-			assert all(p["count"] for p in result["projects"]), result
-			if kind == "docs":
-				assert "First" not in result["projects"][1]["text"] and "Second" not in result["projects"][0]["text"]
-				both = json.loads(run("dashboard_index", kind, "tool", options={"q": "Catalog", "limit": None, "project": "all"}))
-				first, second = (r["text"] for r in both["projects"])
-				assert "First" in first and "Second" not in first and "Second" in second and "First" not in second, both
 		assert sorted(str(p.relative_to(code).as_posix()) for p in code.rglob("*")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
 		run("master", "t-add", "--title", "Home task", "details")
 		run("master", "q-add", "--title", "Home question", "details")
-		run("kit_cli", "tasks-add", "--dir", str(home), "--title", "Script task")
+		run("master", "t-add", "--title", "Script task", "details")
 		env["MASTER_TASK_PROJECT"] = "Explicit label"
 		run("master", "t-add", "--title", "Override task", "details")
 		run("master", "q-add", "--title", "Override question", "details")

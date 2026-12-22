@@ -1,12 +1,16 @@
 """Socket-free checks for author read receipts, including an intervening ledger write."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashfix as F
@@ -53,84 +57,76 @@ class QuestionRead(unittest.TestCase):
 			lock.release.assert_not_called()
 			run.assert_not_called()
 
-	def test_cached_question_answer(self):
-		"""A real child can reuse the dashboard's facts, without exposing them on the command line."""
+	def test_answer_reads_ledger_database(self):
+		"""The dashboard and its answer writer read the ledger database; no private cache travels on stdin or the command line."""
 		api = self.client.api
-		module = self.ledger.api.fact_cache
-		cache = module.Cache()
-		self.addCleanup(cache.close)
-		handle, run = api.handle, subprocess.run
-		n = self.ledger.q_add("Proceed?", title="Cache")
+		run = subprocess.run
+		n = self.ledger.q_add("Proceed?", title="Database")
 		path = f"/questions/{n}"
 
-		def request(handler, method, ctx):
-			"""Provide the cache normally owned by the HTTP server."""
-			return handle(handler, method, dict(ctx, fact_cache=cache))
-
 		def writer(args, **kwargs):
-			"""Fail the subprocess if it rebuilds the initial facts instead of reading them."""
-			self.assertEqual(json.loads(kwargs["input"])[-1]["fact_cache"], list(cache.descriptor()))
-			self.assertNotIn(cache.descriptor()[1], str(args))
+			"""Fail the subprocess if it replays the ledger file instead of reading the database."""
+			self.assertNotIn("fact_cache", kwargs["input"])
 			args = list(args)
 			probe = """
-    from smk.ledger import records
-    original = records.active
-    def project(state, *args, **kw):
-        assert state.n > %d
-        return original(state, *args, **kw)
-    records.active = project
-""" % self.ledger.api.fact_cache.revisions.load(F.ENV["MASTER_LEDGER_FILE"]).n
+    from smk.ledger import revisions
+    def replay(*args, **kw):
+        raise AssertionError("the answer writer replayed the ledger file")
+    revisions._restore = replay
+"""
 			args[3] = args[3].replace("    if action == 'answer':", probe + "    if action == 'answer':")
-			return run(args, **kwargs)
+			proc = run(args, **kwargs)
+			self.assertNotIn("replayed the ledger file", proc.stderr)
+			return proc
 
-		with patch.object(api, "handle", request), patch.object(module, "_ram_directory", return_value=None):
-			self.assertTrue(self.request(path)["open"])
-			self.assertIsNotNone(cache.descriptor())
-			with patch.object(subprocess, "run", side_effect=writer) as child:
-				self.request(path + "/answer", {"answer": "Yes", "revision": 1}, method="POST")
-				child.assert_called_once()
-			self.assertFalse(self.request(path)["open"])
+		self.assertTrue(self.request(path)["open"])
+		with patch.object(subprocess, "run", side_effect=writer) as child:
+			self.request(path + "/answer", {"answer": "Yes", "revision": 1}, method="POST")
+			child.assert_called_once()
+		self.assertFalse(self.request(path)["open"])
+		last = json.loads(Path(F.ENV["MASTER_LEDGER_FILE"]).read_text(encoding="utf-8").splitlines()[-1])["n"]
+		store, = Path(F.STATE, "ledger-store").glob("*.sqlite")
+		with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+			self.assertEqual(db.execute("SELECT max(n) FROM events").fetchone()[0], last)
 
-	def test_shared_object_cache_panel(self):
-		"""Inspect only this dashboard's live, temporary cache, including its first write and shutdown."""
-		api = self.client.api
-		module = self.ledger.api.fact_cache
-		cache = module.Cache()
-		self.addCleanup(cache.close)
-		handle = api.handle
-		name = "shared_objects_cache.sqlite"
-		detail = "/sqlite/databases/" + name
-		n = self.ledger.q_add("Private cache payload?", title="Cache")
+	def test_sqlite_panel_lists_ledger_database(self):
+		"""The SQLite panel shows the ledger database with counts only; the retired temporary cache is gone."""
+		self.ledger.q_add("Private ledger payload?", title="Panel")
+		store, = Path(F.STATE, "ledger-store").glob("*.sqlite")
+		name = "ledger-store/" + store.name
+		panel = self.request("/panels/sqlite")
+		names = [db["name"] for db in panel["dbs"]]
+		self.assertIn(name, names)
+		self.assertNotIn("shared_objects_cache.sqlite", names)
+		row, = [db for db in panel["dbs"] if db["name"] == name]
+		self.assertGreater(row["total_rows"], 0)
+		summary = self.request("/panels?ids=sqlite&project=home")["panels"]["sqlite"]["data"]
+		self.assertEqual(summary["total_rows"], sum(db["total_rows"] for db in summary["dbs"]))
+		self.assertIn(name, [db["name"] for db in summary["dbs"]])
+		info = self.request("/sqlite/databases/" + name)
+		self.assertIn("events", [t["name"] for t in info["tables"]])
+		self.assertNotIn("private", str((panel, summary, info)).lower())
+		self.request("/sqlite/databases/shared_objects_cache.sqlite", status=404)
 
-		def request(handler, method, ctx):
-			"""Provide the cache normally owned by the HTTP server."""
-			return handle(handler, method, dict(ctx, fact_cache=cache))
-
-		with patch.object(api, "handle", request), patch.object(module, "_ram_directory", return_value=None):
-			panel = self.request("/panels/sqlite")
-			path, secret = cache.descriptor()
-			self.assertEqual(Path(path).name, name)
-			row, = [db for db in panel["dbs"] if db["name"] == name]
-			self.assertTrue(row["shared"])
-			self.assertEqual(row["total_rows"], 0)
-			self.assertEqual(row["size_bytes"], Path(path).stat().st_size)
-			self.assertNotIn("tables", row)
-			Path(path).with_name("unrelated.sqlite").touch()
-			self.request(f"/questions/{n}")
-			summary = self.request("/panels?ids=sqlite&project=other")["panels"]["sqlite"]["data"]
-			self.assertEqual(summary["db_count"], len(summary["dbs"]))
-			self.assertEqual(summary["total_rows"], sum(db["total_rows"] for db in summary["dbs"]))
-			row, = [db for db in summary["dbs"] if db["name"] == name]
-			self.assertEqual(row["total_rows"], 1)
-			info = self.request(detail + "?project=home")
-			self.assertEqual(info["tables"], [{"name": "facts", "rows": 1}])
-			self.assertIn("ledger", info["description"])
-			self.assertNotIn(secret, str((summary, info)))
-			self.assertNotIn("Private cache payload", str((summary, info)))
-			self.request("/sqlite/databases/unrelated.sqlite", status=404)
-			cache.close()
-			self.assertFalse(Path(path).exists())
-			self.request(detail, status=404)
+	def test_ledger_error_text(self):
+		"""A ledger that lost a saved event answers with the KitError text (event and fix), without paths outside the project or a trace."""
+		n = self.ledger.q_add("Lost?", title="Lost")
+		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
+		original = ledger.read_bytes()
+		ledger.write_bytes(b"".join(original.splitlines(keepends=True)[:-1]))
+		try:
+			code, _, raw = self.client.request("GET", f"/api/v2/questions/{n}", {}, b"")
+		finally:
+			ledger.write_bytes(original)
+		self.assertEqual(code, 500, raw)
+		error = json.loads(raw)["error"]
+		self.assertEqual(error["code"], "ledger_error", error)
+		self.assertIn("lacks saved event", error["message"])
+		self.assertIn("<state>/ledger-store/", error["message"])
+		for outside in {F.TMP, os.path.realpath(F.TMP), F.STATE, os.path.realpath(F.STATE), str(Path.home())}:
+			self.assertNotIn(outside, error["message"])
+		self.assertNotIn("Traceback", raw.decode())
+		self.assertTrue(self.request(f"/questions/{n}")["open"])
 
 	def test_busy_writer(self):
 		"""Expire the guard wait in the real writer without a timed race or a real delay."""

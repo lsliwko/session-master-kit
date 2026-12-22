@@ -3,7 +3,7 @@
 tolerant JSONL reading (ledger, token ledger), damaged ledger lines kept by archive-state, question/answer marker lines, view hash
 next to the ledger, thread lock, non-numeric ids, merge-copies after a reverted target and quoted markers, dashboard --stop on a
 foreign pid, feedback ledger merge on save and verify without a shell, write gate on Windows paths / cd / mentioned install
-command, installer replacing the kit's own changed hook only, context tuning with one model under two providers, hook env values,
+command, installer replacing the kit's own changed hook only, hook env values,
 unread inbox notice with a bad byte, process list script names, UTF-8 stdout of the small scripts, unused export entry and help.
 Run via integration/run.py --only live-dashboard-stop-and-mcp-process-filter"""
 import atexit

@@ -195,7 +195,8 @@ ok(a.wait(lambda d: d.marker() == "m1", 90), "changed kit file: the same port an
 sid1 = a.server_id()
 ok(sid1 not in (None, sid0), "the answering server is a new process (new server id)")
 pid1 = a.pid()
-ok(pid1 is not None and pid_alive(pid1) and (pid1 == a.proc.pid or a.proc.poll() is not None),
+# the old process may still be exiting when its replacement answers first (measured: up to ~0.2 s at load 16)
+ok(pid1 is not None and pid_alive(pid1) and (pid1 == a.proc.pid or a.wait(lambda d: d.proc.poll() is not None, 10)),
    "pid file names the live new server; the old process is gone (pid %s -> %s)" % (pid0, pid1))
 time.sleep(14)
 ok(a.server_id() == sid1, "after the restart the kit is unchanged: no second restart")

@@ -76,7 +76,7 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 			if action == "set":
 				notice = f"Q{n} project changed to {ev['project']} in the dashboard."
 				if ev["project"] == entries.PROJECT_UNDECIDED:
-					notice += f" Choose a project with master.py q-project {n} NAME."
+					notice += f" Choose a project with master.py q-reply {n} --project NAME."
 			else:
 				turn = replay.question_threads(store.ledger_events(False))[n]
 				notice = reply_hint(n, turn) + f" (project: {turn['project']})"

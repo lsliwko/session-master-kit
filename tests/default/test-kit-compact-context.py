@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """providers.last_context_tokens after a compact boundary returns the boundary's postTokens, not the dropped context. Run: python3 -I tests/default/test-kit-compact-context.py [KIT_ROOT]"""
 import json, os, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 root = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(root, "session-master-kit"))

@@ -8,6 +8,89 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.0.0 - 2026-12-22
+
+This release needs Python 3.12 or newer. It runs every write through one SMK server process per project, always keeps the ledger in a SQLite index next to the text file, and removes the root scripts, the search MCP server, the test workers and twelve commands that the dashboard replaces.
+
+### Added
+
+- **SMK server**: the dashboard process also serves `/api/v3`. `master.py` write commands, and plugin commands marked `writes=True`, are forwarded to it and run one at a time as child processes with the caller's identity; a request id makes a retry idempotent. When the server is down the client starts it and retries once, else it queues the write in `server-waiting/` (exit 75); queued writes run before any new request, and failures are reported in one inbox post. `SESSION_MASTER_SERVER=off` runs everything in-process. See [SMK server](INSTRUCTIONS.md#smk-server).
+- `kit_cli.py server [--dir PROJECT] [--port N] [--stop | --status]` and the root `smk-server.sh|.bat`: start, stop, or (`--status`) only report the server (exit 0 running, 1 not). Every start writes a start log in `server-start/` (last 20) whose first line is `RESULT ok|failed: WHAT -- TODO`; dashboard `/meta` gains `last_failed_start`. The server stops by itself when its kit folder lost `master.py`.
+- Hook launchers `session-master-kit/hook.sh` and `hook.cmd`, one of each for every hook: the hook settings of every host run `sh <kit>/hook.sh NAME` with a host timeout of 8 s. The launcher sends the hook input to the SMK server (`POST /api/v3/hook`) with curl, up to 3 tries with the same request id within about 5 s. The key is read from `<state>/server.curl` (mode 0600), never from the command line.
+- `hook_client.py`, the fallback when curl, the server or an answer is missing. It starts the server and tries again; without a server a guard (`hook`, `write-gate`, `agent-brief`) checks the call locally and can still deny it, a record-keeping hook waits in `<state>/server-waiting/` without secret-named variables, and every other hook answers nothing.
+- The server runs hooks in a preloaded process that forks one child per call with the caller's environment, folder and parent pid (Windows: one child process per call). A repeat of the same call within 300 s is answered from memory.
+- `<state>/hook-errors.log` records every hook that did not go through the server (rotating, 256 KB).
+- `q-write N TEXT` replies, reopens or edits the open message, as the question's turn allows. `q-show` prints the last 3 messages (`--full`: all). `inbox-wait [--hours H]` waits for inbox posts while the session is idle.
+- `shared-queue.py hold|run|release|status`: one heavy job at a time on a shared machine, locally or over `--host HOST` (ssh, python3), with a visible waiting list, dead-owner cleanup and an optional `--legacy DIR` folder lock. `status-all` prints one line per queue in `shared_queues`.
+- Search in a working copy: `SESSION_MASTER_SEARCH_COPY=DIR [SESSION_MASTER_SEARCH_PREFIX=P]` makes `code-search.py` and `doc-search.py` index DIR, reusing the rows of unchanged files from the project's index. `brief JOB --copy` names the search command for the copy.
+- `stats daily [--days N] [--peak T]`: fresh tokens per UTC day by job kind and provider, the Opus share and the agents over the peak context. Session-statistics rows of registered agents carry `job` and `job_kind`; `stats backfill` adds them to older rows.
+- `STATUS: WAITING <what>` in an agent's status file shows the agent as waiting; it is never reported as stalled. A new status line or estimate note restarts the stall timer.
+- `tests/coverage.sh --collect DIR -- COMMAND` keeps the coverage data of one pack run; `--report DIR[,DIR...]` combines them and checks the thresholds without running tests.
+- Context limits per role: `provider_rules.<provider>.master_context`, `agent_context` and `research_context` (default `max` = model window - 34000) set one hard limit for the master, sub-agents and deep research, the same for every model. The provider Limits dialog has one row per role with the limit in use, the recommendation, the change in cost per request and an Apply button; `PATCH /settings` accepts `research_context`.
+- `context-tune` measures master and sub-agent sessions of each provider separately and recommends one limit for each; it applies nothing by itself. `--apply PROVIDER:master|agent` sets a recommendation, `--apply-host` writes the top-level Claude `autoCompactWindow`, `--history --provider P` filters the history. A role with fewer than 3 sessions gets no recommendation; sessions of unknown role count for neither. Session statistics record the session id of every row.
+- `--context-limit N|research|max` for `brief`, `brief-launch` and `agent-add`; required for top and deep models. A value outside the range from the host minimum to the model window is refused with the allowed range. Follow-ups inherit the limit, and `agent-run` passes it to the host (`claude --autocompact`, `codex -c model_auto_compact_token_limit`).
+- Dashboard: "N in review" in the needs strip opens the tasks in review as a passing filter, and "N unread in inbox" opens the inbox.
+
+### Changed
+
+- Python 3.12 or newer is required. A kit script started on an older Python runs again with a 3.12+ interpreter (`SESSION_MASTER_PYTHON`, the one recorded by the last install, `py -0p`, `python3.N` on `PATH`); if none is found the command prints one line and exits 1, a hook prints `hook skipped`. `install` and `platform-check` print `python:` lines. CI runs on Python 3.12 and 3.15.
+- The project ledger always has a SQLite index in the state folder (`ledger-store/<hash>.sqlite`). The text ledger stays the truth: a write appends and flushes its line, then updates the database. The database can be deleted at any time; the next command rebuilds it. After a crash a cut-off last line is moved to `<database>.cut-TIME`. A file that lost or changed a saved event stops every command and names the event. Read commands and dry runs write nothing.
+- Code search refuses (exit 2) to rebuild an index written by another tool; `--force-root` replaces it.
+- A full rescan of a filled code index reads and hashes files in a process pool (up to 4 workers, serial below 500 files); definition, outline and section lookups use indexes instead of full scans.
+- Faster dashboard and reports on large ledgers: dashboard JSON -42 %, `report` -57 %, `tokens` -21 %; the process table is read once per status sync (macOS); JSONL rows are read line by line.
+- Less CPU per command: known-project folders are resolved once per 10 s, `ps` starts without a fork on macOS, commands run the cycle collector less often, and `dashboard.py --json` prints one line without indentation. CPU time, each part measured on its own: path lookups -16 % on the dashboard JSON; `ps` start -15 % on the prompt hook; the other two together about -3 to -4 % on both.
+- Calls to the server that end in a connection error, a timeout or a 5xx answer are tried up to 3 times within 5 s with the same request id; a 4xx answer is never repeated.
+- `install` refreshes kit hook entries to the launcher form. A timeout that is still an old kit default (10, 5, 10000) becomes 8 s; a timeout you chose stays.
+- Hook lines name the real compaction point (window minus the compaction margin) and warn when the last automatic compaction came more than 10k tokens from it. The dashboard compaction advice shows the exact `key = value` lines to change.
+- Claude agents run with `--output-format json --verbose`, and their tokens are summed over every result of a session that was woken again.
+- The local model probe of the prompt hook waits 2 s; a server that did not answer gives `LOCAL MODELS UNKNOWN`, an empty list `LOCAL MODELS UNAVAILABLE`.
+- Every default test file imports `tests/kit.py` first, so a direct run uses folders of its own; tests run with `SESSION_MASTER_SERVER=off` by default.
+- The main-context hook reminds once, at the hard limit; the precompact guard counts from the hard limit. A limit above the model window is lowered to the window minus 34000, and `context-tune` says so.
+- `POST /providers/{id}/context-limits` takes `{"limits": {"master" | "agent" | "research": tokens | "recommended" | "max" | null}}` and returns `message`, `limits` and `window`; `context-limits-seen` returns `roles`; provider rows hold `limits`. `context-limits.json` and `context-limits-seen.json` have a new format; files of an older kit are ignored until the next computation.
+- Dashboard layout: joined filter buttons, one-row panel headers at 1280 px, right-aligned number columns, dates as `YYYY-MM-DD HH:MM` in local time, star bookmarks, one "Settings" menu per provider, wrapped task rows on phones, compact execution-check pills and chart axis labels without ".0".
+- Prompt hook: the scan for leftover programs, which runs on the first prompt after a pause, skips the path pattern when the path text does not occur (45-51 s -> under 1 s CPU on a project with a large process and command history).
+- The dashboard page redraws only what changed: charts skip an unchanged refresh and lists keep unchanged rows. Main-thread CPU of an unchanged refresh -36 % at 1280 px and -58 % at 390 px; of a refresh with new data -36 % and -31 %.
+- A request id is looked up in a table of the ledger database instead of by reading the ledger (26.7 -> 0.3 ms at 18,800 events).
+- File claims (`lock-files`) are rows of the ledger database instead of `file-locks.json`; the first write moves the old file. Deleting the database by hand drops the claims.
+- Shorter lock holds: views and the ledger are read before the lock, and the statistics archive no longer holds the master lock.
+
+### Fixed
+
+- Windows device-name checks no longer call `PurePath.is_reserved`, which Python 3.15 removed.
+- One missed `ps` row no longer makes the master's own command report another master; an unreadable row gives `UNKNOWN`.
+- Claim, verify and `health` no longer start the index watcher because of a record written by another tool's watcher.
+- A process with an open stdin exits normally under Python 3.12 (daemon threads read raw file descriptors).
+- Test servers no longer outlive their test folders.
+- A ledger file that lost or changed a saved event no longer gives an opaque dashboard error: the API answers `ledger_error` with the event and the fix, without paths outside the project.
+- **Create Snapshot** and the next seal finish a seal that stopped before its snapshot was written.
+- A damaged ledger index and a cut-off ledger line are kept aside under a new name each time, also within the same second.
+- The server's key, record and result files are replaced with a retry on Windows, where a reader can hold them open.
+- Several `server --start` calls at once: the ones that lost the race report the running server (exit 0) instead of an error.
+- Two projects on one computer: `server --start` always starts the project's own server, also while the dashboard of another project runs; a write whose server cannot start is queued at once instead of after 33 s.
+- The self-test after an install runs every kit hook that the settings start through `hook.sh` or `hook.cmd`; a failing hook puts the old files back.
+- Windows: checking a queue owner's process no longer sends Ctrl+C to the console.
+- The note about the compaction window in the Limits dialog shows only for a provider whose settings file holds one (provider field `moves_compact_window`).
+- A write whose server was killed is no longer saved twice when it is tried again: the ledger write checks the request id under the ledger lock.
+- `context-tune --apply-host --dry-run` writes nothing.
+- An unreadable or wrong-typed `context-limits.json` no longer breaks the providers panel.
+
+### Removed
+
+- The root scripts `dashboard`, `tasks-add`, `tasks-list`, `tests` and `update` (`.sh` and `.bat`) and `session-master-kit/session-procs.sh`. Use `python3 -I session-master-kit/kit_cli.py dashboard|server|update` and `python3 -I tests/run-packs.py`. The installer deletes unchanged installed copies.
+- The commands `q-ask`, `q-topic`, `q-project`, `q-review`, `q-export`, `q-cost`, `q-rule`, `t-redo`, `t-size`, `t-wait`, `t-check`, `handover-age` and `command-audit`. Use the dashboard or its REST API; `q-reply N --project NAME` still sets the project of an undecided question.
+- The search MCP server (`search-mcp.py`, `setup --mcp`), the test workers (`worker`, sweep hooks, dashboard rows and route), the docs benchmark panel, the helper-model re-sorting of search results (`--helper`, `--no-helper`, `helper_llm.search*`, `rerank_top_n`), the `decision` search and the `decisions`/`ledger` search sources.
+- `shared_objects_cache.sqlite` and the example plugins that no install uses.
+- The fallbacks for Python 3.8 to 3.11.
+- Soft context limits and limits per model, in the settings, the tuning, the provider rows and the dialog, and the keys `context_tuning.min_hard_limit`, `context_tuning.max_hard_limit`, `context_tuning.compact_buffer` and `main_context.auto_compact.native_margin`. `context-tune` names leftover keys.
+- The lease file of the file claims.
+
+### Upgrade notes
+
+- Install Python 3.12 or newer first (macOS `/usr/bin/python3` is 3.9), then run the upgrade with it so that the install records it: `/path/to/python3.12 -I <kit checkout>/session-master-kit/master.py install <project>`. Hook settings need no change.
+- Ledgers written by earlier kits keep working; events of the removed commands stay readable. Scripts that called a removed command or root script should use the dashboard, its REST API or the entry points above.
+- The first command after the upgrade builds the ledger index; to accept a hand-edited ledger as it is, delete `ledger-store/<hash>.sqlite`.
+- Replace soft and per-model context limits by the role limits above; without a setting a role uses 150,000. Run `master.py stats backfill` once so that `context-tune` can assign older sessions to a role.
+
 ## 14.2.0 - 2026-12-21
 
 This release runs Claude Code agents as separate processes by default, keeps the rules, docs and tools of each registered project apart, gives the master session ownership of its services, adds continuous questions, question renaming and ledger snapshots, and shortens master lock holds and ledger reads. Context also recommends the Concise output style and switching off unneeded built-in MCP servers for Claude Code, and warns when MCP servers load many tokens into every request; the search MCP server is off by default, and a daily preset tracks the size of the files every session loads. Claude Code agents start lean, hook notices repeat less often, and the dashboard search routes are removed in favour of the search commands.
@@ -120,7 +203,7 @@ This release lets each project choose how agents start, shows native agents in t
 ### Breaking changes
 
 - Save local edits to `session-master-kit/plugins/task_progress.py` before upgrading. The installer replaces the enabled plugin at its standard path, warns before and after the replacement, and keeps no backup after success. Reapply customizations to the new copy.
-- [Plugin API 11](PLUGINS.md#55-periodic-plugin-work) requires a positive integer `interval_seconds` on every `loop_tick` registration. Declare `requires = ">=11.0"` and use `api.on("loop_tick", callback, interval_seconds=1)` to run on every ordinary round. Check migrated plugins with `master.py plugins --check`.
+- [Plugin API 11](PLUGINS.md#53-periodic-plugin-work) requires a positive integer `interval_seconds` on every `loop_tick` registration. Declare `requires = ">=11.0"` and use `api.on("loop_tick", callback, interval_seconds=1)` to run on every ordinary round. Check migrated plugins with `master.py plugins --check`.
 
 ### Added
 
@@ -363,7 +446,7 @@ This release lets each project choose how agents start, shows native agents in t
 - `agent-run` launches and resumes Codex and Gemini jobs with configurable model tiers by kind, automatic registration, quota checks, working-copy validation and process-group timeouts. Run history includes elapsed seconds and token totals across bounded Gemini continuations.
 - Find tools by purpose, read usage examples and search dated decisions or ledger answers with the opt-in [project catalog](INSTRUCTIONS.md#project-catalog). Both indexes support named queries over project-supplied JSONL records.
 - Find Java assignments with `code-search.py writers NAME`. Use `--no-init` to exclude declaration initializers. MCP and the dashboard expose these searches and document headings (`toc`) through the existing index endpoints.
-- Optional [command audit](INSTRUCTIONS.md#command-audit) pairs shell calls and groups permission requests, reported denials and kit blocks by cause and command shape. The local log excludes command text and tool output. Provider settings and permission decisions stay unchanged.
+- Optional command audit pairs shell calls and groups permission requests, reported denials and kit blocks by cause and command shape. The local log excludes command text and tool output. Provider settings and permission decisions stay unchanged.
 - Compare recorded usage and context by job kind with `report --baseline FROM..TO --current FROM..TO`.
 - Run resumable test packs, verify installed files and collect changelog drafts with `tests/preflight.py`. Inspect saved or hosted workflow runs with `tests/ci_summary.py`.
 - Compare search, hook and dashboard performance on seeded projects with `benchmark/compare.py`. Manual browser checks cover unsent answers, filters and agent output.

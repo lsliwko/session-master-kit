@@ -4,6 +4,8 @@ import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F
@@ -157,13 +159,17 @@ class ReviewOutstandingPage(unittest.TestCase):
 		return [line for line in self.page.splitlines() if "taskAction(" in line and "'approve-close')\"" in line and "Approve &amp; Close" in line]
 
 	def test_every_approve_button_is_preceded_by_its_reasons(self):
-		"""Both the task row and the task modal put the reasons on the line right before the button, gated like the button."""
+		"""Both the task row and the task modal open the button group with the reasons, gated like the button;
+		only buttons stand between the reasons and Approve & Close."""
 		lines = self.page.splitlines()
 		buttons = self.buttons()
 		found = [i for i, line in enumerate(lines) if line in buttons]
 		self.assertEqual(len(found), 2)
 		for i, subject in zip(found, ("t", "modal.task")):
-			reasons = lines[i - 1]
+			start = next(j for j in range(i - 1, -1, -1) if "data-outstanding=" in lines[j] or "btn-list" in lines[j])
+			self.assertIn("btn-list", lines[start - 1])
+			self.assertTrue(all(line.lstrip().startswith("<button") for line in lines[start + 1:i]), lines[start + 1:i])
+			reasons = lines[start]
 			self.assertIn("data-outstanding=", reasons)
 			self.assertIn("can(%s,'approve-close')" % subject, reasons)
 			self.assertIn("x-text=\"'Outstanding: ' + (%s.outstanding || []).join('; ')\"" % subject, reasons)

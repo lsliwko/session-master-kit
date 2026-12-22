@@ -45,6 +45,9 @@ def _write(rec):
 
 
 def _alive(pid):
+	if os.name == "nt":	# signal 0 is Ctrl+C there
+		from smk.base import platform_compat as PC
+		return PC.pid_alive(pid) is not False
 	try:
 		os.kill(pid, 0)
 	except OSError:
@@ -154,6 +157,12 @@ class Services(unittest.TestCase):
 	def kill(self, pid):
 		"""Kill PID from a helper process and wait (at most 10 s) until it is gone: the fixture's programs are detached
 		grandchildren, which the test runner's signal guard does not let this process signal."""
+		if os.name == "nt":	# signal 0 is Ctrl+C for the whole console there
+			subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=30)
+			subprocess.run([sys.executable, "-I", "-c", "import sys, time\nsys.path.insert(0, sys.argv[2])\nfrom smk.base import platform_compat as PC\n"
+			                "end = time.time() + 10\nwhile PC.pid_alive(int(sys.argv[1])) is not False and time.time() < end:\n\ttime.sleep(0.02)",
+			                str(pid), self.K], timeout=30)
+			return
 		subprocess.run([sys.executable, "-I", "-c", "import os, sys, time\npid = int(sys.argv[1])\ntry:\n\tos.kill(pid, int(sys.argv[2]))\n"
 		                "except OSError:\n\tpass\nend = time.time() + 10\nwhile time.time() < end:\n\ttry:\n\t\tos.kill(pid, 0)\n"
 		                "\texcept OSError:\n\t\tbreak\n\ttime.sleep(0.02)",
@@ -203,6 +212,13 @@ class Services(unittest.TestCase):
 
 	def alive(self, pid):
 		"""True while PID runs (zombies count as ended)."""
+		if os.name == "nt":	# never os.kill(pid, 0) there
+			sys.path.insert(0, self.K)
+			try:
+				from smk.base import platform_compat as PC
+				return PC.pid_alive(pid) is not False
+			finally:
+				sys.path.pop(0)
 		try:
 			os.kill(pid, 0)
 		except OSError:
@@ -396,7 +412,7 @@ class Environment(unittest.TestCase):
 			os.environ.clear()
 			os.environ.update(old)
 		self.assertIsNone(reg.selected)
-		self.assertEqual(reg.own_file("beta", "hard_rules"), os.path.join(registry.canonical(beta), "docs", "beta-rules.md"))
+		self.assertEqual(os.path.normpath(reg.own_file("beta", "hard_rules")), os.path.join(registry.canonical(beta), "docs", "beta-rules.md"))
 
 	def test_owner_helpers(self):
 		"""owner_of needs a verified lock; same_session ignores the fence."""

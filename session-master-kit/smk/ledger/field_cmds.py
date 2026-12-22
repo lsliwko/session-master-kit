@@ -1,4 +1,4 @@
-"""Optional ledger fields (t-set, t-spend, q-cost, ...), token entries, project labels, reopen."""
+"""Optional ledger fields (t-set, t-spend, t-link), token entries, project labels, reopen."""
 import json
 import os
 import re
@@ -18,7 +18,6 @@ from smk.ledger import views
 from smk.ledger import archive
 from smk.ledger import append
 from smk.ledger import chat
-from smk.ledger import history
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
@@ -146,7 +145,6 @@ _INT = lambda v: int(format.parse_count(v))
 _USD = lambda v: round(format._num(str(v).lstrip("$"), None) if format._num(str(v).lstrip("$"), None) is not None else _bad_value(v), 4)
 
 
-_YN = lambda v: v if v in ("yes", "no") else _bad_value(v)
 
 
 _QIDS = lambda v: [int(x.lstrip("Qq")) for x in re.split(r"[,\s]+", v.strip()) if x.lstrip("Qq").isdigit()] or _bad_value(v)
@@ -207,24 +205,14 @@ LEDGER_FIELD_CMDS = {
 	          "title": str, "text": str, "only-provider": _only_provider_arg, "after": str,
 	          "importance": str, "est": str, "pref-provider": str, "pref-model": str}, (),
 	          "[--category C] [--project NAME] [--title TITLE] [--text TASK] [--only-provider PROVIDER|none] [--after DEPENDENCIES|none]"),
-	"t-redo": ("t", "rework", None, {"reason": lambda v: format.check_choice(v, token_sums.REWORK_REASONS, "--reason"), "note": str}, ("reason",),
-	           "--reason markup|taste|bug|misread|other [--note TEXT]"),
 	"t-spend": ("t", "spend", None, {"usd": _USD, "provider": str, "requests": _INT, "redos": _INT, "note": str}, ("usd",),
 	            "--usd X [--provider P] [--requests R] [--redos K] [--note TEXT]"),
-	"t-wait": ("t", "wait", ("start", "end"), {"reason": lambda v: format.check_choice(v, token_sums.WAIT_REASONS, "--reason"), "note": str}, (),
-	           "start|end [--reason question|demo|review|other] [--note TEXT]"),
 	"t-link": ("t", "link", None, {"q": _QIDS, "demo": str, "review": str}, (), "[--q N[,N]] [--demo ID] [--review PATH]"),
-	"t-size": ("t", "size", None, {"files": _INT, "plus": _INT, "minus": _INT, "assets": _INT}, (),
-	           "[--files F] [--plus P] [--minus M] [--assets A]"),
-	"t-check": ("t", "check", None, {"run": _INT, "passed": _INT, "failed": _INT, "recheck": _YN}, (),
-	            "[--run R] [--passed P] [--failed F] [--recheck yes|no]"),
-	"q-cost": ("q", "cost", None, {"tokens": _INT, "usd": _USD}, (), "[--tokens T] [--usd X]"),
-	"q-rule": ("q", "rule", None, {"doc": str}, ("doc",), "--doc PATH"),
 }
 
 
 def ledger_field_cmd(cmd, args):
-	"""10.2.0: t-set / t-redo / t-spend / t-wait / t-link / t-size / t-check / q-cost / q-rule N ...: one event of item N."""
+	"""t-set / t-spend / t-link N ...: one event of task N."""
 	kind, event, pos, flags, req, tail = LEDGER_FIELD_CMDS[cmd]
 	usage = f"usage: master.py {cmd} N {tail}"
 	args = list(args)
@@ -278,21 +266,17 @@ def ledger_field_cmd(cmd, args):
 
 
 def project_cmd(cmd, args):
-	"""t-project / q-project (10.10.0): `N[,N...] NAME` labels the listed tasks/questions, `--unassigned NAME` labels every open
-	entry that has no project label (ledger events "set" with the project)."""
-	kind = cmd[0]
+	"""t-project: `N[,N...] NAME` labels the listed tasks, `--unassigned NAME` labels every open task that has no project label
+	(ledger events "set" with the project)."""
+	kind = "t"
 	usage = f"usage: master.py {cmd} N[,N...] NAME | {cmd} --unassigned NAME"
 	args = list(args)
 	if args[:1] == ["--unassigned"] and len(args) == 2:
-		head, opn, other = views.t_load() if kind == "t" else views.q_load()
-		num = entries.t_num if kind == "t" else replay.q_num
-		if kind == "q":
-			threads, author = history.conversations()
-			opn.extend(block for n, block in author.items() if threads[n]["turn"] != "closed")
-		ids = [num(e) for e in sorted(opn, key=num) if is_unassigned(e)]
+		head, opn, other = views.t_load()
+		ids = [entries.t_num(e) for e in sorted(opn, key=entries.t_num) if is_unassigned(e)]
 		name = chat._project_arg(args[1])
-	elif len(args) == 2 and re.match(r"^[TtQq]?\d+([,\s]+[TtQq]?\d+)*$", args[0]):
-		ids = [int(x.lstrip("TtQq")) for x in re.split(r"[,\s]+", args[0]) if x]
+	elif len(args) == 2 and re.match(r"^[Tt]?\d+([,\s]+[Tt]?\d+)*$", args[0]):
+		ids = [int(x.lstrip("Tt")) for x in re.split(r"[,\s]+", args[0]) if x]
 		name = chat._project_arg(args[1])
 	else:
 		raise KitError(usage)
@@ -300,7 +284,7 @@ def project_cmd(cmd, args):
 	if ids:
 		if not places.ledger_mode():
 			raise KitError("Project assignment needs the ledger: run master.py ledger-import first")
-		known = {ev["id"] for ev in store.ledger_events(False) if ev["kind"] == kind and ev["event"] in ("add", "ask")}
+		known = {ev["id"] for ev in store.ledger_events(False) if ev["kind"] == kind and ev["event"] == "add"}
 		for n in ids:
 			if n not in known:
 				raise KitError(f"No such item: {kind.upper()}{n}")
@@ -309,7 +293,7 @@ def project_cmd(cmd, args):
 		append.ledger_append(events)
 		for ev in events:
 			chat._item_event_saved(ev)
-	print(f"{len(ids)} {'task' if kind == 't' else 'question'}(s) labelled {name}" + (": " + ", ".join(f"{kind.upper()}{n}" for n in ids) if ids else ""))
+	print(f"{len(ids)} task(s) labelled {name}" + (": " + ", ".join(f"T{n}" for n in ids) if ids else ""))
 	return ids
 
 
@@ -323,7 +307,7 @@ def item_reopen(kind, n, reason=None, note=None, text=None, default=None, pictur
 	thread = replay.question_threads(evs).get(n) if kind == "q" else None
 	author_chat = thread and thread["starter"] == "author" and thread["turn"] in ("answered", "closed")
 	if not author_chat and not any(b.startswith(pat) for b in closed):
-		raise KitError(f"{kind.upper()}{n} is not closed (nothing to reopen)")
+		raise KitError(f"{kind.upper()}{n} is not closed (nothing to reopen)" + (f"; master.py q-write {n} \"TEXT\" picks the action the question allows" if kind == "q" else ""))
 	ev = {"kind": kind, "id": n, "event": "reopen", "date": timefmt.format_local(fmt="%Y-%m-%d")}
 	if author_chat:
 		ev["_revision"] = thread["revision"]

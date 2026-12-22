@@ -87,12 +87,11 @@ def _fuse(keyword, semantic, k):
 def _scores(rows, query, deadline):
 	"""Compute cosine similarity for compatible, finite vectors in stable index order."""
 	query = helper_llm.unit_vector(query)
-	sumprod = getattr(math, "sumprod", None)
 	for i, (row, vector, _) in enumerate(rows):
 		if i % 100 == 0 and time.monotonic() >= deadline:
 			raise TimeoutError()
 		if len(vector) == len(query):
-			score = sumprod(query, vector) if sumprod else sum(map(operator.mul, query, vector))
+			score = math.sumprod(query, vector)
 			if math.isfinite(score):
 				yield (*row, score)
 

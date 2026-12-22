@@ -67,17 +67,15 @@ class TestSessionOptimizations(unittest.TestCase):
 
 	def test_config_layers_and_partial_settings(self):
 		"""User and project configs combine; profiles and partial settings are read correctly."""
-		for legacy in (False, True):
-			with self.subTest(legacy=legacy), mock.patch.dict(sys.modules, {"tomllib": None} if legacy else {}):
-				(self.home / "config.toml").write_text(POLICY + "[agents]\nmax_threads = 4\n", encoding="utf-8")
-				self.config.write_text("[profiles.example]\n" + POLICY, encoding="utf-8")
-				self.assertNotIn("approval_policy", self.advice()["warning"])
-				self.config.write_text(WORKERS, encoding="utf-8")
-				self.assertIsNone(self.advice())
-				self.config.write_text("approval_policy='on-request'\n[agents]\nmax_threads = 8 # legacy\n", encoding="utf-8")
-				warning = self.advice()["warning"]
-				self.assertIn("approval_policy", warning)
-				self.assertNotIn("worker", warning)
+		(self.home / "config.toml").write_text(POLICY + "[agents]\nmax_threads = 4\n", encoding="utf-8")
+		self.config.write_text("[profiles.example]\n" + POLICY, encoding="utf-8")
+		self.assertNotIn("approval_policy", self.advice()["warning"])
+		self.config.write_text(WORKERS, encoding="utf-8")
+		self.assertIsNone(self.advice())
+		self.config.write_text("approval_policy='on-request'\n[agents]\nmax_threads = 8 # legacy\n", encoding="utf-8")
+		warning = self.advice()["warning"]
+		self.assertIn("approval_policy", warning)
+		self.assertNotIn("worker", warning)
 
 	def test_turn_context_takes_precedence_only_for_master(self):
 		"""A turn context overrides the config only for the master's own thread and project."""
@@ -96,9 +94,7 @@ class TestSessionOptimizations(unittest.TestCase):
 	def test_unknown_values_and_linked_config(self):
 		"""Unparseable values and linked config files are reported as unknown."""
 		self.config.write_text("approval_policy = never\n" + WORKERS, encoding="utf-8")
-		for legacy in (False, True):
-			with self.subTest(legacy=legacy), mock.patch.dict(sys.modules, {"tomllib": None} if legacy else {}):
-				self.assertIn("unknown", self.advice()["warning"])
+		self.assertIn("unknown", self.advice()["warning"])
 		self.config.write_text(POLICY + WORKERS, encoding="utf-8")
 		with mock.patch("os.path.islink", return_value=True), mock.patch("builtins.open", side_effect=AssertionError):
 			self.assertIn("unknown", self.advice()["warning"])

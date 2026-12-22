@@ -162,81 +162,30 @@ class IndexUse(unittest.TestCase):
         self.assertFalse(hook("rg term docs", "three"))
 
     def test_installer_offer(self):
-        """The installer offers project search and forwards the report command from the project."""
+        """The installer forwards the report command from the project and offers no search server."""
         target = self.base / "new"
         target.mkdir()
-        self.assertIn("--mcp", self.call("--help", script="installer.py"))
-        self.assertIn("--mcp", self.call("install", str(target), "--dry-run", script="installer.py"))
-        self.assertIn(".mcp.json", self.call("setup", str(target), "--provider", "claude", "--mcp",
-                                             "--dry-run", script="installer.py"))
-        self.assertFalse((target / ".mcp.json").exists())
+        self.assertNotIn("--mcp", self.call("--help", script="installer.py"))
+        self.assertNotIn("--mcp", self.call("install", str(target), "--dry-run", script="installer.py"))
         self.assertEqual(json.loads(self.call("index-use", "--json", script="installer.py")), [])
 
-    def test_search_mcp_switch(self):
-        """The search server stays out of host settings and briefs until the project sets search_mcp."""
-        mcp = self.project / ".mcp.json"
-        out = self.call("setup", "--yes", "--provider", "claude", script="installer.py")
-        self.assertIn("off by default", out)
-        self.assertFalse(mcp.exists())
-        brief = self.call("brief", "offjob", "--no-register", "--out", str(self.base / "off.md"))
-        self.assertIn("off.md", brief)
-        text = (self.base / "off.md").read_text(encoding="utf-8")
-        self.assertIn("doc-search.py", text)
-        self.assertNotIn("search_docs", text)
-        (self.kit / "session-master-config.json").write_text('{"search_mcp": true}')
-        self.assertNotIn("off by default", self.call("setup", "--yes", "--provider", "claude", script="installer.py"))
-        self.assertIn("session-master-search", json.loads(mcp.read_text())["mcpServers"])
-        self.call("brief", "onjob", "--no-register", "--out", str(self.base / "on.md"))
-        text = (self.base / "on.md").read_text(encoding="utf-8")
-        self.assertLess(text.index("doc-search.py"), text.index("search_docs"))
-        self.assertIn("search_code", text)
-
     def test_setup(self):
-        """Merge multiple project configurations once, keeping hooks, custom entries, and global files intact."""
-        args = ["setup", "--mcp", "--yes"]
-        for host in ("claude", "codex", "gemini-cli", "opencode", "kiro", "cursor", "roo", "copilot", "windsurf", "cline", "antigravity"):
-            args.extend(("--provider", host))
-        codex = self.project / ".codex/config.toml"
-        codex.parent.mkdir()
-        codex.write_bytes(b'[mcp_servers.other]\r\ncommand = "existing"\r\n')
+        """Merge hooks for several hosts once, keeping custom entries and leaving MCP settings alone."""
+        args = ["setup", "--yes", "--provider", "claude", "--provider", "gemini-cli"]
         gemini = self.project / ".gemini/settings.json"
         gemini.parent.mkdir()
         gemini.write_text('{"mcpServers":{"other":{}}}')
-        self.assertIn("manual only", self.call(*args, "--dry-run", script="installer.py"))
-        self.assertFalse((self.project / ".mcp.json").exists())
         for _ in range(2):
-            out = self.call(*args, script="installer.py")
-            self.assertIn("~/.copilot/mcp-config.json", out)
-        self.assertFalse((self.home / ".copilot/mcp-config.json").exists())
-        self.assertIn("existing", codex.read_text())
-        self.assertEqual(codex.read_text().count("[mcp_servers.session-master-search]"), 1)
+            self.call(*args, script="installer.py")
         self.assertIn("hooks", json.loads(gemini.read_text()))
-        self.assertIn("other", json.loads(gemini.read_text())["mcpServers"])
-        for path in (".mcp.json", ".cursor/mcp.json", ".kiro/settings/mcp.json", ".roo/mcp.json", ".gemini/settings.json"):
-            self.assertIn("session-master-search", json.loads((self.project / path).read_text())["mcpServers"])
-        opencode = json.loads((self.project / "opencode.json").read_text())
-        self.assertEqual(opencode["mcp"]["session-master-search"]["command"][0], "python3")
+        self.assertEqual(json.loads(gemini.read_text())["mcpServers"], {"other": {}})
         self.assertEqual(len(list(gemini.parent.glob("settings.json.bak*"))), 1)
+        self.assertFalse((self.project / ".mcp.json").exists())
 
-    def test_detection_and_existing_servers(self):
-        """Detect a configured host, preserve custom entries, and refuse malformed or user-global targets."""
+    def test_detection(self):
+        """Detect a configured host without an explicit provider."""
         (self.home / ".claude").mkdir()
-        self.assertIn(".mcp.json", self.call("setup", "--mcp", "--dry-run", script="installer.py"))
-        path = self.project / ".mcp.json"
-        args = ("setup", "--yes", "--mcp", "--provider", "claude")
-        path.write_text('{"mcpServers":[]}')
-        self.call(*args, script="installer.py", code=2)
-        self.assertFalse((self.project / ".claude/settings.json").exists())
-        original = '{"mcpServers":{"session-master-search":{"command":"custom"}}}'
-        path.write_text(original)
-        self.call(*args, script="installer.py")
-        self.assertEqual(path.read_text(), original)
-        opencode = self.project / "opencode.jsonc"
-        opencode.write_text('{ // local\n "mcp": {"other": {}},\n}')
-        self.call("setup", "--yes", "--mcp", "--provider", "opencode", script="installer.py")
-        self.assertEqual(set(json.loads(opencode.read_text())["mcp"]), {"other", "session-master-search"})
-        self.env.update(HOME=str(self.project), USERPROFILE=str(self.project))
-        self.call(*args, script="installer.py", code=2)
+        self.assertIn("Hook hosts: claude", self.call("setup", "--dry-run", script="installer.py"))
 
     def test_read_only(self):
         """Force a writable open failure on real indexes, including a path requiring URI escaping."""

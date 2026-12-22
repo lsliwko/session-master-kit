@@ -228,7 +228,8 @@ def check_watcher(dry):
 	conf = M._plugin_conf().get("rag_index")
 	conf = conf if isinstance(conf, dict) else {}
 	plugin = conf.get("enabled") is not False and any(r["name"] == "rag_index" for r in M._loaded_plugins())
-	used = plugin or rec.get("stopped") is False or (rec.get("pid") and "mono" in rec)	# no "mono": the watcher of another tool
+	kit = rec.get("role") == "index-watch" or "mono" in rec	# neither: the watcher of another tool
+	used = plugin or (rec.get("stopped") is False and kit) or (rec.get("pid") and "mono" in rec)
 	if rec.get("stopped") or not used or not os.path.isfile(script):
 		return [], []
 	every = 10

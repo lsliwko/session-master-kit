@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
-SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
+SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 KIT = SRC / "session-master-kit"
 T = Path(tempfile.mkdtemp(prefix="kitinstroll-")).resolve()
 atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run

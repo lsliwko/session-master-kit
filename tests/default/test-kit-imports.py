@@ -17,7 +17,7 @@ ok = tkit.ok
 
 # Imports must stay in the same package or point to a lower layer.
 LEVELS = {"base": 0, "project": 1, "providers": 2, "readers": 2, "ledger": 3, "session": 4, "agents": 5, "copies": 5, "usage": 5, "search": 5,
-          "workers": 5, "upkeep": 6, "pluginhost": 6, "hooks": 7, "dashboard": 7, "install": 7, "cli": 7}
+          "upkeep": 6, "pluginhost": 6, "hooks": 7, "dashboard": 7, "install": 7, "cli": 7}
 
 
 def modules():
@@ -134,6 +134,7 @@ COMPUTED_LOADS = {
 	("smk.base.entry", "import_module", "target"),
 	("smk.dashboard.forward", "import_module", "'smk.dashboard.' + name"),
 	("smk.dashboard.shared", "_load_file", "name"),
+	("smk.hooks.served", "import_module", "'smk.hooks.' + mod"),
 	("smk.install.install_check", "import_module", "'.'.join(parts[:-1] if parts[-1] == '__init__' else parts)"),
 	("smk.ledger.host", "__import__", "'smk.ledger.' + self._name"),
 	("smk.pluginhost.facade", "import_module", "name"),

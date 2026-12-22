@@ -86,7 +86,7 @@ class Proj:
 		self.env = {k: v for k, v in os.environ.items() if not any(t in k for t in ("MASTER", "PROJECT_DIR", "SESSION_ID", "SESSION_PID", "CODEX",
 		                                                                         "GEMINI", "ANTIGRAVITY", "WRITE_GATE", "CONTEXT_CAP", "REREAD", "SMK_"))}
 		self.env.update(CLAUDE_MASTER_DIR=self.state, SESSION_MASTER_DIR=self.state, CLAUDE_PROJECT_DIR=self.root,
-		                SESSION_MASTER_PROJECT_DIR=self.root, MASTER_NO_STATS="1", MASTER_NO_CAFFEINE="1", MASTER_NO_BUILD_CHECK="1",
+		                SESSION_MASTER_PROJECT_DIR=self.root, MASTER_NO_STATS="1", SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_BUILD_CHECK="1",
 		                MASTER_NO_PLUGINS="1", SMK_QUOTA_CACHE_ONLY="1", SESSION_MASTER_NO_TASK_LOOP="1", SESSION_MASTER_HELPER_LLM="0",
 		                SESSION_MASTER_PID=str(self.session.pid), SESSION_MASTER_SESSION_ID="sess-A", CLAUDE_CODE_SESSION_ID="sess-A",
 		                PYTHONIOENCODING="utf-8", HOME=os.path.join(TMP, "home"), AFTER_DEMO_POLL="0.2")
@@ -331,7 +331,7 @@ class AgentEnd(unittest.TestCase):
 
 	def claims(self):
 		"""The claimed paths."""
-		return sorted(json.loads(read(self.P.s("file-locks.json")) or "{}"))
+		return sorted(line.split("  owner=")[0] for line in self.P.run("file-locks").stdout.splitlines() if "  owner=" in line)
 
 	def rows(self):
 		"""The token ledger rows."""

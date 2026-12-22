@@ -23,6 +23,7 @@ from smk.session import master_lock
 from smk.session import processes
 from smk.session import running
 from smk.session import services
+from smk.session import shared_queue
 from smk.base import signals
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -194,6 +195,8 @@ def status_all(full=False):
 		except Exception:
 			pass
 	for line in services.status_lines():
+		print(PC.terminal_text(line))
+	for line in shared_queue.status_lines(home.CONFIG.get("shared_queues")):
 		print(PC.terminal_text(line))
 	signals.show("status")
 	if not full:
@@ -398,12 +401,12 @@ def agent_live_signs(e, window):
 	return signs
 
 
-def _watchdog_snoozes():
-	"""Read task deadlines once per watchdog check."""
+def _watchdog_tasks():
+	"""Read once per watchdog check: {task: (snooze deadline, time of the last progress update)} of the running tasks (0 = none)."""
 	_submod("ledger")
 	from smk.ledger import progress
-	return {r["task_id"]: r["snooze_until"] for r in progress.rows()
-	        if r["state"] == "in_progress" and isinstance(r.get("snooze_until"), (int, float))}
+	number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+	return {r["task_id"]: (number(r.get("snooze_until")), number(r.get("updated_at"))) for r in progress.rows() if r["state"] == "in_progress"}
 
 
 def active_child(e, rows, registered):
@@ -441,13 +444,15 @@ def agents_stalled(minutes=None):
 	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
 	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
 	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
+	A process tree older than 45 minutes is reported when the agent reported nothing for 45 minutes either. A new status line or a progress
+	note on one of its tasks restarts both timers; a WAITING agent (`STATUS: WAITING <what>`, or a lock wait of the launcher) is never reported.
 	The key changes when the status file changes or a task snooze expires."""
 	if minutes is None:
 		minutes = home.TOOLING.get("watchdog_minutes") or (home.CONFIG.get("task_loop") or {}).get("stall_seconds", 1200) / 60.0
 	minutes = float(minutes)
 	live_limit = max(float(home.TOOLING.get("watchdog_live_minutes", 60)), minutes)
 	now = time.time()
-	snoozes = None
+	tasks = None
 	out = []
 	registered = running.read_procs()
 	rows = None
@@ -455,21 +460,28 @@ def agents_stalled(minutes=None):
 		if e.get("kind") != "agent" or e.get("archived"):
 			continue
 		st = registry.agent_state(e)
-		if st not in registry.execution.RESERVED:
+		if st not in registry.execution.RESERVED or st == "WAITING":
 			continue
 		since = timefmt.parse_local(e.get("added"), "%Y-%m-%d %H:%M:%S")
 		if since is None:
 			continue
 		sp = status_files.status_abspath(e.get("status"))
 		mt = os.path.getmtime(sp) if sp and os.path.exists(sp) else None
+		last = mt if mt is not None else since	# the last report: status line (else registration) or (below) progress note
+		until = 0
 		child, age = None, 0
-		if now - since > 45 * 60 or now - (mt if mt is not None else since) >= minutes * 60:
+		if now - since > 45 * 60 or now - last >= minutes * 60:
+			linked = [t for t in e["tasks"] if isinstance(t, int)] if isinstance(e.get("tasks"), list) else []
+			if linked and tasks is None:
+				tasks = _watchdog_tasks()
+			until = max((tasks.get(t, (0, 0))[0] for t in linked), default=0)
+			last = max([last] + [tasks.get(t, (0, 0))[1] for t in linked])
 			if rows is None:
 				rows = PC.list_processes()
 			child, age = active_child(e, rows, registered)
 		detail = ("; deepest active child pid %s (%d min): %s" %
 		          (child["pid"], child["age"] // 60, " ".join(child["cmd"].split())[:240])) if child else ""
-		if age > 45 * 60:
+		if age > 45 * 60 and now - last > 45 * 60:
 			out.append((e["agent"], "WARNING: active process tree running >45m (%d min)%s" % (age // 60, detail),
 			            "%s@overrun@%s" % (e["agent"], e.get("run_id") or since)))
 			continue
@@ -483,21 +495,16 @@ def agents_stalled(minutes=None):
 				if isinstance(current, str) and current.strip() not in ("", "0") and not processes.same_start(start, current):
 					continue
 		if mt is not None:
-			if now - mt >= minutes * 60:
-				until = 0
-				if isinstance(e.get("tasks"), list) and e["tasks"]:
-					if snoozes is None:
-						snoozes = _watchdog_snoozes()
-					until = max((snoozes.get(t, 0) for t in e["tasks"] if isinstance(t, int)), default=0)
-					if until > now:
-						continue
-				live = agent_live_signs(e, minutes * 60)
-				if live and now - mt < live_limit * 60:
+			if now - last >= minutes * 60:
+				if until > now:
 					continue
-				why = "status file has no new line for %d min" % ((now - mt) // 60)
-				key = "%s@%d" % (e["agent"], mt)
+				live = agent_live_signs(e, minutes * 60)
+				if live and now - last < live_limit * 60:
+					continue
+				why = "status file has no new line for %d min" % ((now - last) // 60)
+				key = "%s@%d" % (e["agent"], last)
 				out.append((e["agent"], why + detail, f"{key}@{until}" if until else key))
-		elif now - since >= minutes * 60:
+		elif now - last >= minutes * 60:
 			out.append((e["agent"], "no status file %d min after start%s" % ((now - since) // 60, detail), "%s@none" % e["agent"]))
 	return out
 

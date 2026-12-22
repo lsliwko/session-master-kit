@@ -1,4 +1,4 @@
-"""Incremental tool, decision and project-defined records in the owning search database."""
+"""Incremental tool and project-defined records in the owning search database."""
 import hashlib
 import json
 import os
@@ -13,10 +13,7 @@ from smk.search import data_index, queries
 DEFAULTS = {
     "tools": ["tools/**/*." + ext for ext in ("py", "sh", "mjs", "js", "ps1")],
     "usage": ["docs/tools.md"],
-    "decisions": ["docs/decisions/**/*.md", "docs/decisions.md"],
-    "ledger": [],
 }
-DECISION = re.compile(r"(?i)^\s*[-*#> ]*(?:decision\s*:?\s*)?(\d{4}-\d\d-\d\d)\s*[:|–—-]\s*(.+)")
 EXAMPLE = re.compile(r"(?<![\w./-])(?:\./)?((?:[\w.-]+/)*[\w.-]+\.\w+)\b")
 DATED = re.compile(r"(?<!\d)20\d\d[-_]?\d\d[-_]?\d\d(?!\d)")
 
@@ -73,35 +70,22 @@ def records(role, path, source, project):
     if role == "tools":
         yield path, header(source[:32768]), 1, ""
         return
-    titles = {}
     for number, line in enumerate(source.splitlines(), 1):
         if role == "usage":
             for name in dict.fromkeys(EXAMPLE.findall(line[:4000])):
                 yield name, line.strip()[:1000], number, ""
-        elif role == "decisions":
-            match = DECISION.match(line[:4000])
-            if match:
-                yield "", match[2].strip(), number, match[1]
         else:
             try:
                 row = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(row, dict) or row.get("project_id", project if role != "ledger" else "home") != project:
+            if not isinstance(row, dict) or row.get("project_id", project) != project:
                 continue
             text = row.get("text")
             if not isinstance(text, str) or not text.strip():
                 continue
             text = " ".join(text.split())[:4000]
-            if role == "ledger":
-                if row.get("kind") != "q" or not str(row.get("id", "")).isdigit():
-                    continue
-                key = "Q" + str(row["id"])
-                if row.get("event") in ("add", "ask"):
-                    titles[key] = " ".join((str(row.get("title", "")) + " " + text).split())[:180]
-                if row.get("event") == "answer":
-                    yield (key + " " + titles.get(key, "")).strip(), text, number, str(row.get("date") or row.get("ts", ""))[:10]
-            elif isinstance(row.get("name"), str) and row["name"].strip():
+            if isinstance(row.get("name"), str) and row["name"].strip():
                 yield " ".join(row["name"].split())[:512], text, number, ""
 
 
@@ -125,6 +109,13 @@ def ensure_file_stamps(db):
 def file_stamp(stat, data):
     """Include the indexed content so restoring a file's timestamp cannot hide edits."""
     return f"{stat.st_mtime_ns}:{stat.st_size}:{hashlib.sha256(data).hexdigest()}"
+
+
+def same_content(old, new, any_time=False):
+    """True when two file stamps match; with ANY_TIME only size and content must (the files of a working copy have new timestamps)."""
+    if not old:
+        return False
+    return old.split(":", 1)[-1] == new.split(":", 1)[-1] if any_time else old == new
 
 
 def signature(root, project, sources):
@@ -239,10 +230,6 @@ def matches(db, args):
         sql += "role in ('tools','usage') and exists(select 1 from catalog_files f where f.role='tools' and f.path=catalog.name)"
         _ensure_dated_tool(db)
         order = "dated_tool(name), bm25(catalog, 5, 1)"
-    elif args.cmd == "decision":
-        sql += "role in ('decisions','ledger') and day>=?"
-        params.append(args.since or "")
-        order = "bm25(catalog), day desc"
     else:
         sql += "role=?"
         params.append("local:" + args.adapter)
@@ -262,7 +249,7 @@ def search(args, db, root, project, sources):
         return 0
     seen = set()
     for name, body, kind, path, line, day in matches(db, args):
-        key = name if args.cmd == "tool" else body.casefold() if kind == "decisions" else (path, line, name)
+        key = name if args.cmd == "tool" else (path, line, name)
         if key in seen:
             continue
         seen.add(key)

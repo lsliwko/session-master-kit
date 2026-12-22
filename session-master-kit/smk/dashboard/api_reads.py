@@ -22,7 +22,7 @@ from smk.dashboard import snapshot_live
 from smk.dashboard import task_tokens
 from smk.dashboard import tasks
 from smk.ledger import records, revisions
-from smk.ledger.fact_cache import DATABASE_NAME as FACT_CACHE_NAME
+from smk.session import server_client
 
 
 def get_meta(ctx, _query):
@@ -46,6 +46,7 @@ def get_meta(ctx, _query):
 		"quota_windows": list(api_core.QUOTA_WINDOWS),
 		"complexity_levels": [{"id": key, "label": label} for key, label in provider_limits._COMPLEXITY_LEVELS],
 		"has_task_progress": shared.TP is not None,
+		"last_failed_start": server_client.last_failed_start(shared.M.STATE),
 	}
 
 
@@ -79,7 +80,7 @@ def _panel_snapshot(query, ids, ctx):
 			if source is not None:
 				ctx["sqlite_probes"] = (source, probes)
 		if project not in probes:
-			probes.setdefault(project, metrics_sqlite._collect_sqlite_stats(project_id=project, fact_cache=ctx.get("fact_cache")))
+			probes.setdefault(project, metrics_sqlite._collect_sqlite_stats(project_id=project))
 		sqlite = probes[project]
 		if "general_settings" not in snap:
 			snap = dict(snap, general_settings=settings._read_general_settings(search_only=True))
@@ -259,11 +260,8 @@ def get_question(_ctx, query, qid):
 		if not options and not q["default"]:
 			options = ["OK"]
 	cli = ""
-	if is_open:
-		command = f'q-review {q["id"]} approve A' if q["approval"] else f'q-answer {q["id"]} "answer text"'
-		if q.get("all_pictures"):
-			command = f'q-review {q["id"]} approve'
-		cli = "python3 -I session-master-kit/master.py " + command
+	if is_open and not q["approval"]:	# picture approvals are answered in the dashboard
+		cli = f'python3 -I session-master-kit/master.py q-answer {q["id"]} "answer text"'
 	can_bookmark = ledger.ledger_mode()
 	return dict(q, open=is_open, can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
 	            can_edit_title=can_bookmark and not thread.get("archived"),
@@ -431,8 +429,6 @@ DB_KINDS = (	# (tables that must all exist, one-line description of what the dat
 def _db_description(db):
 	"""One plain line saying what a database keeps, from the tables it really has; "" for an unknown database."""
 	have = {t.get("name") for t in db.get("tables") or []}
-	if db.get("name") == FACT_CACHE_NAME and "facts" in have:
-		return "Temporary cache of verified ledger objects shared by the dashboard and question writers."
 	return next((text for needed, text in DB_KINDS if all(n in have for n in needed)), "")
 
 
@@ -472,7 +468,7 @@ def get_database(_ctx, _query, name):
 	"""One SQLite database with tables, indexes, recent queries and a one-line description of its content."""
 	name = urllib.parse.unquote(name)
 	project = _scope({}, _query, {"sqlite"}).get("_project_id")
-	for db in metrics_sqlite._collect_sqlite_stats(project_id=project, fact_cache=_ctx.get("fact_cache"))["dbs"]:
+	for db in metrics_sqlite._collect_sqlite_stats(project_id=project)["dbs"]:
 		if db.get("name") == name:
 			return dict(db, description=_db_description(db))
 	raise api_core.ApiError(404, "not_found", "unknown database " + name)

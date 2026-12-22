@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "session-master-kit"))
@@ -35,7 +37,9 @@ class Commands(unittest.TestCase):
 
 	def setUp(self):
 		"""Reset the ledger and mock valid master ownership for each case."""
+		from smk.ledger import store
 		self.path.write_bytes(b"")
+		Path(store._database_for(self.path)).unlink(missing_ok=True)	# accept the emptied file
 		output = redirect_stdout(StringIO())
 		output.__enter__()
 		self.addCleanup(output.__exit__, None, None, None)

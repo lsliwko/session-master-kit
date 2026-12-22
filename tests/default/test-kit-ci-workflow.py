@@ -24,24 +24,26 @@ class Workflow(unittest.TestCase):
 		cls.text = WF.read_text(encoding="utf-8") if WF.is_file() else ""
 
 	def test_jobs_and_platforms(self):
-		"""Linux (ubuntu-latest + the oldest Python) and a real Windows job exist; both run on push and pull_request."""
+		"""Linux (the oldest supported and the newest stable Python) and a real Windows job exist; both run on push and pull_request."""
 		self.assertTrue(self.text, "no workflow file")
 		self.assertRegex(self.text, r"(?m)^  unix:")
 		self.assertRegex(self.text, r"(?m)^  windows:")
 		self.assertIn("ubuntu-latest", self.text)
-		self.assertRegex(self.text, r'python: "3\.8"')
+		self.assertRegex(self.text, r'python: "3\.12" \}   # oldest supported')
+		self.assertRegex(self.text, r'python: "3\.15" \}   # newest stable')
+		self.assertNotRegex(self.text, r'python(-version)?: "3\.([89]|1[01])"')
 		self.assertIn("windows-latest", self.text)
 		self.assertIn("needs: [unix, windows]", self.text)
 		self.assertRegex(self.text, r"(?m)^  push:")
 		self.assertRegex(self.text, r"(?m)^  pull_request:")
 		required = self.text.split("\n  release:")[0]
 		self.assertEqual(required.count('PYTHONDONTWRITEBYTECODE: "1"'), 2)
-		self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", required), ["./tests.sh --smoke", "tests.bat --smoke"])
+		self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", required), ["python -I -X utf8 tests/run-packs.py --smoke", "python -I -X utf8 tests/run-packs.py --smoke"])
 		self.assertNotIn("macos-latest", required)
 		optional = (WF.parent / "macos-smoke.yml").read_text(encoding="utf-8")
 		self.assertIn("macos-latest", optional)
 		self.assertRegex(optional, r"timeout-minutes:\s*\d+")
-		self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", optional), ["./tests.sh --smoke"])
+		self.assertEqual(re.findall(r"(?m)^ +run: (.*)$", optional), ["python -I -X utf8 tests/run-packs.py --smoke"])
 
 	def test_manual_scenarios_stay_out_of_ci(self):
 		"""No integration entry point, real sleeper or listening fixture in the unit suite."""
@@ -59,12 +61,6 @@ class Workflow(unittest.TestCase):
 					name == "bind" and node.args and isinstance(node.args[0], ast.Tuple)
 				):
 					self.fail("%s:%d move real timing or socket checks to tests/integration/" % (path.name, node.lineno))
-
-	def test_launchers(self):
-		"""Both scripts forward the argument list to the shared Python entry point."""
-		for filename, args in (("tests.sh", '"$@"'), ("tests.bat", "%*")):
-			text = (ROOT / filename).read_text(encoding="utf-8").replace("\\", "/")
-			self.assertIn('tests/run-packs.py" ' + args, text)
 
 	def test_selection(self):
 		"""Check defaults, both flags, failure propagation and removed arguments without starting nested test runs."""
@@ -130,10 +126,11 @@ class Workflow(unittest.TestCase):
 			self.assertRegex(block, r"timeout-minutes:\s*\d+", job)
 
 	def test_linux_docker_script_matrix(self):
-		"""test-kit-linux.sh covers python 3.12 without ps, with ps, and 3.8."""
+		"""test-kit-linux.sh covers python 3.12 without ps, with ps, and the newest stable Python."""
 		s = (ROOT / "tests" / "test-kit-linux.sh").read_text(encoding="utf-8")
 		self.assertIn("python:3.12-slim", s)
-		self.assertIn("python:3.8-slim", s)
+		self.assertIn("python:3.15-slim", s)
+		self.assertNotIn("python:3.8-slim", s)
 		self.assertIn("no procps", s)
 		self.assertIn("with procps", s)
 
@@ -151,6 +148,11 @@ class Workflow(unittest.TestCase):
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--bogus"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		                   timeout=60)
 		self.assertEqual(r.returncode, 2)
+		# --collect stands in for a test pack, so a missing coverage is an error there, and --report runs no tests.
+		for args in (["--collect", d, "--", "true"], ["--report", d, "--", "true"], ["--collect", d, "--report", d]):
+			r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh")] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+			                   text=True, timeout=60)
+			self.assertEqual(r.returncode, 2, args)
 
 
 	def test_local_windows_mirror_matches_workflow(self):
@@ -158,7 +160,7 @@ class Workflow(unittest.TestCase):
 		mod = tkit.load_path("ci_local_windows", ROOT / "tests" / "ci-local-windows.py")
 		steps = mod.windows_steps(self.text)
 		cmds = [c for _, cs, _ in steps for c in cs]
-		self.assertEqual(cmds, ["tests.bat --smoke"])
+		self.assertEqual(cmds, ["python -I -X utf8 tests/run-packs.py --smoke"])
 		bat = mod.build_bat(steps, "X", "L")
 		pos = -1
 		for c in cmds:

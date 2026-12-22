@@ -6,7 +6,7 @@ from smk.ledger.field_cmds import ledger_category, only_provider_conflict
 from smk.ledger.format import T_CATEGORIES, _epoch as epoch, _num as num
 from smk.ledger.history import q_picture_entries
 from smk.ledger.host import progress_plugin
-from smk.ledger import fact_cache, progress
+from smk.ledger import progress
 from smk.ledger.item_facts import task_facts
 from smk.ledger.places import ledger_mode, ledger_path, q_path, t_path
 from smk.ledger.question_cmds import q_answer, q_picture_split, q_review, set_question_continuous

@@ -308,10 +308,18 @@ BRIEF_COPY_LINE = re.compile(r"(?m)^[ \t]*(?:[-*] )?COPY(?: \([^\n)]*\))?:[ \t]*
 
 
 def _brief_copy_text(job, path, source=None):
-	"""Give the agent the edit path and the master the merge command."""
+	"""Give the agent the edit path, the search command for the copy and the master the merge command."""
+	try:	# the project folder the copy was made from, "." for the whole project or a source outside it
+		folder = os.path.relpath(os.path.realpath(source), os.path.realpath(home.REPO)).replace(os.sep, "/") if source else "."
+	except ValueError:	# another drive
+		folder = "."
+	folder = "." if folder.startswith("..") else folder
+	import shlex
+	search = f"SESSION_MASTER_SEARCH_COPY={shlex.quote(str(path))}" + (f" SESSION_MASTER_SEARCH_PREFIX={shlex.quote(folder)}" if folder != "." else "")
 	return (f"   COPY: {path}\n"
 	        + (f"   COPY SOURCE: {source}\n" if source else "")
 	        + "   Make all project edits in the copy. Git is read-only for agents.\n"
+	        + f"   SEARCH THE COPY: {search} python3 -I {home.KIT_REL}/code-search.py q \"...\" (same for doc-search.py), run from {home.REPO}.\n"
 	        + f"   Resolve relative status paths from the copy and the rules and brief from {home.REPO}. The master merges there with `master.py merge-copies {job}`.")
 
 
@@ -558,6 +566,7 @@ def _brief_decide(a):
 	requested_model = model
 	a.reservation, a.reasons = {}, []
 	model, display, effort = _brief_model(job, model, provider, reason, tasks, register, effort, reasons=None if make_copy else a.reasons)
+	a.context.require(provider, model, a.manual)	# top/deep jobs name their limit; before any state is written
 	wdir, copy_paths = None, None
 
 	def prepare_copy(name, locked=False):
@@ -607,8 +616,6 @@ def _brief_fill(a):
 	board, compact, context, continues, copy_paths, display, effort, job, key, kind, kinds, label, ledger, manual, model, provider, repo, tasks, template, wdir = a.board, a.compact, a.context, a.continues, a.copy_paths, a.display, a.effort, a.job, a.key, a.kind, a.kinds, a.label, a.ledger, a.manual, a.model, a.provider, a.repo, a.tasks, a.template, a.wdir
 	rules = _submod("hard_rules").rules_name(key) if key != "home" else _submod("hard_rules").rules_file()
 	b = template.replace("docs/hard-rules.md", rules)
-	if home.CONFIG.get("search_mcp") is True:	# the search MCP server is named only where the project switched it on
-		b = b.replace("`uses`, `hier`).", "`uses`, `hier`). MCP `search_docs` and `search_code` run the same searches.", 1)
 	if compact:
 		b = b.replace("<work directory>", wdir or "none")
 		if not repo:
@@ -830,6 +837,10 @@ def brief_launch(job, path=None, provider=None):
 	hint = BRIEF_EFFORT_LINE.match(text, line.end() + 1)
 	model, _, effort = _brief_model(job, requested, provider, reason, tasks, False, hint[1] if hint else None)
 	text, limit = _brief_run_context(text, provider, model, entry.get("context_limit"))
+	if not limit and P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0) <= 0:
+		need, need_tier, _ = P.requires_context_limit(provider, model, P.saved_settings(home.STATE, home.CONFIG), home.CONFIG)
+		if need:
+			raise KitError("brief-launch: " + P.context_limit_missing(provider, model, need_tier) + " (write the brief again with it)")
 	tiers = P.model_tiers(home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))
 	tier = _submod("context_tuning").model_tier(model, provider, tiers)
 	description = " ".join([*(f"T{n}" for n in tasks), job])

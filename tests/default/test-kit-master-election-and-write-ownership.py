@@ -50,6 +50,35 @@ class OwnerTest(unittest.TestCase):
 			self.elect.assert_not_called()
 			self.assertEqual(M.read_lock(), self.lock)
 
+	def test_unreadable_process_table_is_not_another_master(self):
+		"""A ps read that fails at one hop of the parent walk is retried; a table that stays unreadable is not reported as another master."""
+		M.write_lock(dict(self.lock, pid=100, provider="claude", session_id=None, thread_id=None))
+		rows = {300: (200, "python3 -I runner.py"), 200: (100, "bash"), 100: (1, "claude")}
+		failures = [1]
+
+		def ps(pid):
+			"""Table row of PID; the row of the middle hop is missing while FAILURES lasts (a slow or failed ps)."""
+			if pid == 200 and failures[0]:
+				failures[0] -= 1
+				return None
+			return rows.get(pid)
+		os.environ["SESSION_MASTER_PID"] = "300"
+		with patch.object(M, "ps", side_effect=ps), patch.object(M.PC, "pid_alive", return_value=True), patch("time.sleep"):
+			self.assertEqual(M.session_pid_and_provider(300), (100, "claude"))
+			self.assertIsNone(M.master_blocks(M.session_pid(300)))
+			failures[0] = 99
+			me = M.session_pid(300)
+			self.assertEqual(me, 300)
+			self.assertIn("process list unreadable", M.master_blocks(me))
+			failures[0] = 99
+			with patch.object(M, "session_pid", return_value=me), self.assertRaisesRegex(M.KitError, "process list unreadable"):
+				M._submod("ledger").ledger_append([{"kind": "t", "id": 1, "event": "done"}])
+		with patch.object(M, "ps", side_effect=lambda pid: None if pid == 200 else rows.get(pid)), \
+		     patch.object(M.PC, "pid_alive", return_value=False), patch("time.sleep") as sleep:
+			self.assertEqual(M.session_pid(300), 300)
+			sleep.assert_not_called()
+			self.assertEqual(M.master_blocks(300), "original")
+
 	def test_windows_missing_inventory_never_signals_process(self):
 		"""Check: windows missing inventory never signals process."""
 		self.row.return_value = None

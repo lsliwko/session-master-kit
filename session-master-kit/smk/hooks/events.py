@@ -48,9 +48,6 @@ def event_hook():
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
 	name = str(data.get("hook_event_name", ""))
-	audit = {"PermissionRequest": "prompt", "PermissionDenied": "denied", "PostToolUseFailure": "finish"}.get(name)
-	if audit:
-		common.audit_command(data, audit)
 	ev = loader.HOOK_EVENT_NAMES.get(name)
 	if ev:
 		loader.plugin_hook_event(ev, data)

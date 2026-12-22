@@ -123,11 +123,21 @@ ok("edited by hand" not in err, "no warning after the regeneration")
 # ---- corrupt / partial last line
 with open(LN, "ab") as f:
 	f.write(b'{"ts": "2026-01-09T10:00:00", "kind": "q", "id": 9, "ev')
+damaged = open(LN, "rb").read()
 rc, out, err = run(PN, EN, "q-list")
-ok(rc != 0 and "Unreadable ledger revision" in err and "Q3 [" not in out, "partial last line prevents incomplete reads")
+ok(rc == 0 and err.count("is left out") == 1 and "Q3 [" in out, "a cut-off last line is left out of reads with one notice: " + err[-200:])
+ok(open(LN, "rb").read() == damaged, "a read leaves the cut-off line in place")
+rc, out, err = run(PN, EN, "q-add", "--title", "After", "Next question")
+data = open(LN, "rb").read()
+ok(rc == 0 and "never saved; kept as" in err and data.startswith(damaged[:damaged.rindex(b"\n") + 1]) and b'"ev\n' not in data
+   and data.endswith(b"\n"), "the next write moves the cut-off line aside and appends after the last whole line")
+with open(LN, "ab") as f:
+	f.write(b'{"ts": "2026-01-09T10:00:00", "kind": "q", "id": 9, "ev\n')
+rc, out, err = run(PN, EN, "q-list")
+ok(rc != 0 and "Unreadable ledger revision" in err, "a damaged line that ends with a line end still fails closed")
 damaged = open(LN, "rb").read()
 rc, out, err = run(PN, EN, "q-add", "--title", "After", "Next question")
-ok(rc != 0 and "Unreadable ledger revision" in err, "a partial revision blocks the append")
+ok(rc != 0 and "Unreadable ledger revision" in err, "a damaged revision blocks the append")
 ok(open(LN, "rb").read() == damaged, "a refused write preserves every byte")
 # ---- concurrent appends get unique ids
 PC, EC, QC, TC, LC = project("conc", md=False)

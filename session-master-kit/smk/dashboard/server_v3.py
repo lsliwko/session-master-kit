@@ -1,0 +1,250 @@
+"""API v3 of the SMK server: the one writer of master.py commands (`POST /api/v3/run`), `GET /api/v3/ping`, the key check,
+the server record and the waiting folder (smk/session/server_client.py is the client side)."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+from smk.dashboard import shared
+from smk.session import server_client
+
+RUN_TIMEOUT = 600	# seconds one forwarded command may take
+_OUT_CAP = 4 << 20	# bytes of stdout/stderr kept per command
+_WRITER = threading.Lock()	# one forwarded command at a time: two masters never write at once
+_READY = threading.Event()	# set once the waiting folder is taken in: new requests run after the waiting ones
+_STATE = {"port": None, "started": None, "waiting_done": 0, "waiting_failed": 0}
+
+
+def _read_fd(fd, sink):
+	"""Read the raw descriptor FD to EOF into SINK (a daemon thread never blocks in a buffered reader at interpreter exit)."""
+	try:
+		while len(sink) <= _OUT_CAP:
+			chunk = os.read(fd, 65536)
+			if not chunk:
+				break
+			sink.extend(chunk)
+	except OSError:
+		pass
+
+
+def _run_child(argv, cwd, env, timeout=RUN_TIMEOUT):
+	"""Run master.py ARGV in CWD with ENV; return (exit code, stdout text, stderr text)."""
+	master = os.path.join(shared.KIT_DIR, "master.py")
+	p = subprocess.Popen([sys.executable, "-I", master, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+	                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	out, err = bytearray(), bytearray()
+	readers = [threading.Thread(target=_read_fd, args=(pipe.fileno(), sink), daemon=True) for pipe, sink in ((p.stdout, out), (p.stderr, err))]
+	for t in readers:
+		t.start()
+	try:
+		rc = p.wait(timeout=timeout)
+	except subprocess.TimeoutExpired:
+		shared.PC.kill_tree(p)
+		rc = p.wait(timeout=10)
+		err.extend(b"\nSMK server: the command ran longer than %d s and was stopped\n" % timeout)
+	for t in readers:
+		t.join(5)
+	for pipe in (p.stdout, p.stderr):
+		pipe.close()
+	return rc, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def _child_env(client_env):
+	"""The environment of a forwarded command: the client's own (identity included), marked as the server's child."""
+	env = {str(k): str(v) for k, v in (client_env or {}).items() if isinstance(k, str) and isinstance(v, str)}
+	env.update({"SESSION_MASTER_PROJECT_DIR": shared.M.PROJECT, "SESSION_MASTER_DIR": shared.M.STATE, server_client.CHILD_ENV: "1",
+	            "MASTER_NO_CAFFEINE": env.get("MASTER_NO_CAFFEINE", "1"), "PYTHONIOENCODING": "utf-8"})
+	return env
+
+
+def saved_in_ledger(rid):
+	"""True when an event of request RID is in the active ledger file (written first) or in the ledger database."""
+	from smk.ledger import append
+	return append.request_saved(rid)
+
+
+def run_request(req, waiting=False):
+	"""Run one request {id, argv, cwd, env} under the writer lock; a request whose id is already saved is not run again.
+	New requests (WAITING false) wait until the waiting folder is taken in."""
+	if not waiting and not _READY.wait(RUN_TIMEOUT):
+		return 503, {"ok": False, "error": "the server is still taking in the waiting folder"}
+	rid, argv = req.get("id"), req.get("argv")
+	if not (isinstance(rid, str) and server_client.REQUEST_ID.fullmatch(rid) and isinstance(argv, list) and argv
+	        and all(isinstance(a, str) for a in argv)):
+		return 400, {"ok": False, "error": "bad request: id and argv are required"}
+	cwd = req.get("cwd") if isinstance(req.get("cwd"), str) and os.path.isdir(req["cwd"]) else shared.M.PROJECT
+	with _WRITER:
+		done = server_client.read_result(shared.M.STATE, rid)
+		if done:
+			return 200, dict(done, ok=True, repeated=True)
+		if saved_in_ledger(rid):
+			res = {"rc": 0, "out": "", "err": "SMK server: request %s was saved earlier; not run again\n" % rid}
+			return 200, dict(res, ok=True, repeated=True)
+		env = _child_env(req.get("env"))
+		env[server_client.REQUEST_ENV] = rid
+		t0 = time.monotonic()
+		rc, out, err = _run_child(argv, cwd, env)
+		res = {"rc": rc, "out": out, "err": err, "ms": int((time.monotonic() - t0) * 1000)}
+		server_client.write_result(shared.M.STATE, rid, res)
+	return 200, dict(res, ok=True)
+
+
+def drain_waiting():
+	"""Run the requests of the waiting folder in name order (written while the server was down); called before the writer
+	takes new requests. Each result goes to waiting/done/NAME.json; the waiting file is removed after that."""
+	folder = server_client.waiting_dir(shared.M.STATE)
+	try:
+		names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+	except OSError:
+		names = []
+	try:
+		_take_in(folder, names)
+	finally:
+		_READY.set()
+	return len(names)
+
+
+def _take_in(folder, names):
+	"""Run the waiting requests NAMES of FOLDER; the failed ones are reported in one inbox post."""
+	failed = []
+	for name in names:
+		path = os.path.join(folder, name)
+		try:
+			with open(path, encoding="utf-8") as f:
+				req = json.load(f)
+		except (OSError, ValueError) as ex:
+			req, res = None, {"rc": 2, "out": "", "err": "unreadable waiting request: %s\n" % ex}
+		if req is not None and req.get("hook"):	# a hook call of hook_client.py while the server was down
+			from smk.dashboard import hook_api
+			code, res = hook_api.run_waiting(req)
+			req = dict(req, env=None, stdin=None)	# no environment or tool input in the done folder
+		elif req is not None:
+			code, res = run_request(req, waiting=True)
+			if code != 200:
+				res = {"rc": 2, "out": "", "err": res.get("error", "") + "\n"}
+		shared.PC.state_files().write_file(os.path.join(folder, "done", name), json.dumps(dict(res, request=req)) + "\n")
+		_STATE["waiting_done" if not res.get("rc") else "waiting_failed"] += 1
+		if res.get("rc"):
+			argv = " ".join((req or {}).get("argv") or []) if isinstance((req or {}).get("argv"), list) else ""
+			argv = argv or ("hook %s" % req["hook"] if (req or {}).get("hook") else "")
+			last = (str(res.get("err") or "").strip().splitlines() or [""])[-1]
+			failed.append("master.py %s -> exit %s: %s" % (argv[:200] or "(unreadable)", res.get("rc"), last[:200]))
+		try:
+			os.remove(path)
+		except OSError:
+			pass
+	if failed:
+		_post_failures(folder, failed)
+
+
+def _post_failures(folder, failed):
+	"""One inbox post for the waiting writes in FAILED that did not succeed at the server start."""
+	text = "SMK server: %d waiting write%s failed when the server started:\n%s%s\nResults: %s" % (
+		len(failed), "" if len(failed) == 1 else "s", "\n".join("- " + f for f in failed[:10]),
+		"\n- ... %d more" % (len(failed) - 10) if len(failed) > 10 else "", os.path.join(folder, "done"))
+	try:
+		shared.M.post("smk-server", text, quiet=True)
+	except Exception as ex:	# the results stay in the done folder; the post is a notice only
+		print("SMK server: inbox post of the failed waiting writes failed: %s" % ex, file=sys.stderr)
+
+
+def started(port, server_id):
+	"""Publish the server record and key once the server listens on PORT, then take in the waiting folder."""
+	_STATE.update(port=port, started=time.time())
+	server_client.ensure_key(shared.M.STATE)
+	server_client.write_record(shared.M.STATE, {"pid": os.getpid(), "port": port, "server_id": server_id, "project": shared.M.PROJECT,
+	                                            "kit_version": shared.M.kit_version(), "started": int(time.time())})
+	from smk.dashboard import hook_api
+	hook_api.publish(port)
+	threading.Thread(target=drain_waiting, name="smk-waiting", daemon=True).start()
+
+
+def stopped(server_id):
+	"""Remove the server record when it is still ours; stop the hook process."""
+	from smk.dashboard import hook_api
+	if _STATE["port"]:
+		hook_api.unpublish(_STATE["port"])
+	hook_api.stop()
+	server_client.clear_record(shared.M.STATE, server_id)
+
+
+def owns(path):
+	"""True for the paths of API v3."""
+	return path.split("?", 1)[0].startswith("/api/v3/")
+
+
+def handle(handler, method):
+	"""Answer one API v3 request: key check, then ping or run."""
+	path = handler.path.split("?", 1)[0]
+	if not server_client.key_ok(shared.M.STATE, handler.headers.get(server_client.KEY_HEADER)):
+		handler._send_json(403, {"ok": False, "error": "missing or wrong key"})
+		return
+	if path == "/api/v3/hook":
+		from smk.dashboard import hook_api
+		hook_api.handle(handler, method, path)
+		return
+	if method == "GET" and path == "/api/v3/ping":
+		handler._send_json(200, {"ok": True, "pid": os.getpid(), "port": _STATE["port"], "project": shared.M.PROJECT,
+		                         "kit_version": shared.M.kit_version(), "waiting_done": _STATE["waiting_done"],
+		                         "waiting_failed": _STATE["waiting_failed"], "last_failed_start": server_client.last_failed_start(shared.M.STATE)})
+		return
+	if method == "POST" and path == "/api/v3/run":
+		try:
+			size = int(handler.headers.get("Content-Length") or 0)
+			req = json.loads(handler.rfile.read(size).decode("utf-8")) if 0 < size <= (8 << 20) else None
+		except (ValueError, UnicodeDecodeError):
+			req = None
+		if not isinstance(req, dict):
+			handler._send_json(400, {"ok": False, "error": "bad request body"})
+			return
+		code, payload = run_request(req)
+		handler._send_json(code, payload)
+		return
+	handler._send_json(404, {"ok": False, "error": "not found"})
+
+
+def startup_report():
+	"""Folders, versions and the ledger check for the start log (no key, no environment values)."""
+	import shutil
+	import sqlite3
+	state = shared.M.STATE
+	rep = {"state": state, "project": shared.M.PROJECT, "kit_version": shared.M.kit_version(), "python": sys.version.split()[0],
+	       "executable": sys.executable, "state_writable": os.access(state, os.W_OK)}
+	try:
+		rep["free_mb"] = shutil.disk_usage(state).free >> 20
+	except OSError as ex:
+		rep["free_mb"] = "unknown: %s" % ex
+	from smk.ledger import places, store
+	path = places.ledger_path()
+	rep["ledger"] = path
+	try:
+		with open(path, "rb") as f:
+			for i, line in enumerate(f, 1):
+				if line.strip():
+					try:
+						json.loads(line)
+					except ValueError:
+						rep["ledger_bad_line"] = "%d: %s" % (i, line[:120].decode("utf-8", "replace"))
+						break
+	except FileNotFoundError:
+		rep["ledger_bad_line"] = None
+	except OSError as ex:
+		rep["ledger_error"] = str(ex)
+	db = store._database_for(path)
+	rep["database"] = db
+	if db and os.path.exists(db):
+		try:
+			con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+			try:
+				rep["database_schema"] = (con.execute("SELECT v FROM meta WHERE k='schema'").fetchone() or [None])[0]
+				rep["database_check"] = con.execute("PRAGMA quick_check").fetchone()[0]
+			finally:
+				con.close()
+		except sqlite3.Error as ex:
+			rep["database_check"] = "error: %s" % ex
+	lock = shared.M.read_lock()
+	if isinstance(lock, dict):
+		rep["master"] = {k: lock.get(k) for k in ("name", "pid", "fence_token", "provider")}
+	return rep

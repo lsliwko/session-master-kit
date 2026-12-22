@@ -56,7 +56,7 @@ def test_prerelease_marks_row_done_and_resume_reopens():
 
 
 def test_sqlite_totals_skip_agent_copies_and_unlisted():
-	"""agents/ working copies are not listed; totals use only the timings of listed databases."""
+	"""agents/ working copies are not listed (the ledger index is); totals use only the timings of listed databases."""
 	state = M.STATE
 	for rel in ("live.sqlite", os.path.join("agents", "job", "copy.sqlite")):
 		path = os.path.join(state, rel)
@@ -70,7 +70,9 @@ def test_sqlite_totals_skip_agent_copies_and_unlisted():
 		f.write('{"db": "live.sqlite", "ms": 10, "ts": %s}\n{"db": "live.sqlite", "ms": 20, "ts": %s}\n{"db": "gone.sqlite", "ms": 9000, "ts": %s}\n' % (now, now, now))
 	stats = DM._collect_sqlite_stats()
 	names = [d["name"] for d in stats["dbs"]]
-	assert names == ["live.sqlite"], names
+	store = os.path.join(state, "ledger-store")
+	ledger = sorted("ledger-store/" + n for n in os.listdir(store) if n.endswith(".sqlite")) if os.path.isdir(store) else []
+	assert len(ledger) <= 1 and names == ledger + ["live.sqlite"], names
 	assert stats["max_query_ms"] == 20, stats["max_query_ms"]
 	assert stats["total_queries"] == 2 and stats["avg_query_ms"] == 15, stats
 

@@ -116,7 +116,7 @@ class LedgerParity(unittest.TestCase):
 		"""Verify answered questions retain project reassignment when reopened."""
 		self.ledger.q_add("Include totals?", title="Report", project="home")
 		self.ledger.q_answer(1, "Yes")
-		self.ledger.project_cmd("q-project", ["1", "extra"])
+		self.ledger.chat_write("set", 1, project="extra")	# the dashboard project change
 		self.assertEqual(self.rows(3)[-1]["put"]["Q1"]["project_id"], "extra")
 		thread = self.ledger.question_snapshot()[3][1]
 		self.ledger.item_reopen("q", 1, text="Include tax?")

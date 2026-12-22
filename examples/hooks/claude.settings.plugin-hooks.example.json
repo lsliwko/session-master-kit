@@ -2,43 +2,43 @@
   "hooks": {
     "UserPromptSubmit": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" prompt-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" prompt-hook", "timeout": 8 }
         ] }
     ],
     "PostToolUse": [
       { "matcher": "Edit|Write|MultiEdit|Bash",
         "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" post-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" post-hook", "timeout": 8 }
         ] }
     ],
     "SessionStart": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" session-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" session-hook", "timeout": 8 }
         ] }
     ],
     "SubagentStop": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" event-hook", "timeout": 8 }
         ] }
     ],
     "PreCompact": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" event-hook", "timeout": 8 }
         ] }
     ],
     "PostCompact": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" event-hook", "timeout": 8 }
         ] }
     ],
     "Notification": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" event-hook", "timeout": 8 }
         ] }
     ],
     "SessionEnd": [
       { "hooks": [
-          { "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/session-master-kit/master.py\" event-hook", "timeout": 10 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" event-hook", "timeout": 8 }
         ] }
     ]
   }

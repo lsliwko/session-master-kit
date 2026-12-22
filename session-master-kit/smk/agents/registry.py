@@ -94,12 +94,13 @@ def infer_tasks(name, what=""):
 	return (nums, src) if nums else ([], None)
 
 
-def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None, reservation=None, reasons=None):
+def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None, reservation=None, reasons=None, require_limit=False):
 	"""tasks (10.2.0): task numbers the agent works on; kept from an earlier entry of the same agent when not given, else read from the
 	job name or the description (infer_tasks; entry field tasks_from). job_kind: the brief's kind (agent-done default kind).
 	work_dir: absolute path of the agent's work folder (`archive` removes it); kept from an earlier entry when not given.
 	brief_path: the original brief's custom path, kept when the agent hook merges into the entry.
 	context_limit: an assigned token cap and reason. An empty mapping clears a prior assignment.
+	require_limit (`agent-add`): refuse a top or deep MODEL without a limit of its own or of an earlier entry; nothing is written.
 	Re-registering a finished job starts a new run and supersedes any final status from its previous run.
 	A new reservation also supersedes terminal status left behind after removal of its registry entry.
 	fresh: a new agent continues the job; the agent id and the start time of the earlier entry are not kept.
@@ -252,6 +253,10 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			entry["continues"] = prior
 		if context_limit is None:
 			context_limit = P.brief_context_limit(prompt) or (prev[0].get("context_limit") if prev and not fresh else None)
+		if require_limit and not context_limit and model:
+			need, need_tier, _ = P.requires_context_limit(provider or "claude", model, P.saved_settings(home.STATE, home.CONFIG), home.CONFIG)
+			if need:
+				raise KitError("agent-add: " + P.context_limit_missing(provider or "claude", model, need_tier))
 		if context_limit:
 			entry["context_limit"] = context_limit
 		source = _submod("agent_metadata").Sources()

@@ -28,6 +28,18 @@ ENV.pop("MASTER_NO_PLUGINS", None)
 HEADER = "import importlib.util,sys,os,json,time\nspec=importlib.util.spec_from_file_location('m',%r)\nM=importlib.util.module_from_spec(spec);sys.modules['m']=M;spec.loader.exec_module(M)\n" % MASTER
 # the writer dies at os.replace: the temp file is complete, the target not yet replaced (a power cut / SIGKILL at the worst moment)
 DIE = "_r=os.replace\ndef _die(a,b):\n    os._exit(137)\nos.replace=_die\n"
+# the project ledger is appended in place (smk.ledger.database: open O_APPEND, write, flush, close, then the database commit), not
+# replaced: the writer dies when it opens the ledger to append (no byte written), or when it closes it (the line is in the file and
+# flushed, the database commit not done: the worst moment of that design)
+APPEND = "died at the ledger append"
+_APPEND_HOOK = ("os.replace=_r\n_o,_c,_fds=os.open,os.close,set()\n"
+                "def _is_append(p,f):\n    return bool(f & os.O_APPEND) and os.path.abspath(p) == os.path.abspath(os.environ['MASTER_LEDGER_FILE'])\n"
+                "def _die_now():\n    print(%r, file=sys.stderr, flush=True)\n    os._exit(137)\n" % APPEND)
+DIE_AT_APPEND = _APPEND_HOOK + ("def _open(p,f,*a,**k):\n    _die_now() if _is_append(p,f) else None\n    return _o(p,f,*a,**k)\n"
+                                "os.open=_open\n")
+DIE_AFTER_APPEND = _APPEND_HOOK + ("def _open(p,f,*a,**k):\n    fd=_o(p,f,*a,**k)\n    _fds.add(fd) if _is_append(p,f) else None\n    return fd\n"
+                                   "def _close(fd):\n    _c(fd)\n    _die_now() if fd in _fds else None\n"
+                                   "os.open,os.close=_open,_close\n")
 
 
 def cli(*args, env=None, stdin=None):
@@ -42,6 +54,7 @@ def crash(code):
 	r = subprocess.run([sys.executable, "-I", "-c", HEADER + DIE + code], env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 	                   timeout=120)
 	assert r.returncode == 137, "the writer did not reach os.replace: %s %s" % (r.returncode, r.stderr[-400:])
+	assert APPEND in r.stderr or APPEND not in code, "the writer died before the ledger append: " + r.stderr[-400:]
 	return r.returncode
 
 
@@ -79,28 +92,34 @@ class CrashSafety(unittest.TestCase):
 		os.makedirs(STATE)
 
 	def test_ledger_crash_before_rename(self):
-		"""A q-add killed before the rename leaves the ledger byte-identical; the next q-add gets the next id and nothing is lost."""
+		"""A q-add killed before its line reaches the file leaves the ledger byte-identical and the next q-add gets the next id; one
+		killed after the line is in the file but before the database commit has saved it, and the next q-add imports it."""
 		for i in range(3):
 			self.assertEqual(cli("q-add", "--title", "c%d" % i, "question %d" % i)[0], 0)
 		before = rb(LEDGER)
-		crash("M.q_add('lost question', title='lost')\n")
-		self.assertEqual(rb(LEDGER), before, "ledger changed by a writer that never renamed")
+		crash(DIE_AT_APPEND + "M.q_add('lost question', title='lost')\n")
+		self.assertEqual(rb(LEDGER), before, "ledger changed by a writer killed before its append")
 		rc, out, err = cli("q-add", "--title", "next", "after the crash")
 		self.assertEqual(rc, 0, err)
 		self.assertNotIn("Traceback", err)
-		self.assertEqual(ledger_ids()[:3], [1, 2, 3])
-		self.assertEqual(max(ledger_ids()), 4)
+		self.assertEqual(ledger_ids(), [1, 2, 3, 4])
+		before = rb(LEDGER)
+		crash(DIE_AFTER_APPEND + "M.q_add('saved question', title='saved')\n")
+		lines = rb(LEDGER).splitlines(keepends=True)
+		self.assertEqual(b"".join(lines[:-1]), before, "an earlier entry changed")
+		self.assertEqual(json.loads(lines[-1])["n"], len(lines), "the appended line is not the next whole revision")
+		rc, out, err = cli("q-add", "--title", "after", "after the second crash")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertEqual(ledger_ids(), [1, 2, 3, 4, 5, 6])
+		rc, out, err = cli("q-list")
+		self.assertEqual(rc, 0, err)
+		self.assertIn("saved question", out + rb(os.path.join(PROJ, "q.md")).decode("utf-8"), "the saved line was not imported")
 
 	def test_question_waits_survive_first_rename(self):
-		"""Interrupt q-add immediately after its first ledger commit. All task waits must already be present."""
+		"""Interrupt q-add immediately after its first ledger write. All task waits must already be present."""
 		lf.append(LEDGER, *(dict(kind="t", id=n, event="add", title=f"Task {n}") for n in (7, 8)))
-		crash("""def commit(a, b):
-    _r(a, b)
-    if os.path.samefile(b, os.environ["MASTER_LEDGER_FILE"]):
-        os._exit(137)
-os.replace = commit
-M.q_add("Choose", title="Decision", prov={"blocks": [7, 8]})
-""")
+		crash(DIE_AFTER_APPEND + 'M.q_add("Choose", title="Decision", prov={"blocks": [7, 8]})\n')
 		self.assertEqual(len(rb(LEDGER).splitlines()), 3)
 		rows = lf.facts(LEDGER)
 		question = next(e for e in rows if e["kind"] == "q" and e["event"] == "add")
@@ -108,25 +127,38 @@ M.q_add("Choose", title="Decision", prov={"blocks": [7, 8]})
 		                 [(n, question["id"], "start", "question") for n in (7, 8)])
 
 	def test_ledger_truncated_last_line(self):
-		"""A cut revision blocks publication until restored, preserving every earlier entry."""
+		"""A saved last revision cut short on disk is completed from the database; a cut-off line that was never saved is left out by
+		readers (one notice) and moved aside by the next writer. Every earlier entry stays and the next entry is not swallowed."""
 		for i in range(3):
-			cli("q-add", "--title", "c%d" % i, "question %d" % i)
+			self.assertEqual(cli("q-add", "--title", "c%d" % i, "question %d" % i)[0], 0)
 		data = rb(LEDGER)
 		cut = data[:-25]	# last event cut inside its JSON, no trailing newline
 		self.assertFalse(cut.endswith(b"\n"))
 		wb(LEDGER, cut)
 		rc, out, err = cli("q-add", "--title", "after", "after the cut")
-		self.assertNotEqual(rc, 0)
-		self.assertNotIn("Traceback", err)
-		self.assertIn("ledger revision", err)
-		self.assertEqual(rb(LEDGER), cut)
-		wb(LEDGER, data)
-		rc, out, err = cli("q-add", "--title", "after", "after the cut")
 		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertIn("cut short; completed it from the database", err)
+		self.assertTrue(rb(LEDGER).startswith(data), "the saved event was not completed")
 		self.assertEqual(ledger_ids(), [1, 2, 3, 4])
 		rc, out, err = cli("q-list")
 		self.assertEqual(rc, 0, err)
 		self.assertIn("after the cut", out + rb(os.path.join(PROJ, "q.md")).decode("utf-8"), "the entry after the cut was swallowed")
+		whole = rb(LEDGER)
+		torn = b'{"v":2,"n":%d,"by":"master","pro' % (len(whole.splitlines()) + 1)	# a write cut off before its line end: never saved
+		wb(LEDGER, whole + torn)
+		rc, out, err = cli("q-list")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertEqual(err.count("has no line end and is no whole revision"), 1, err)
+		self.assertEqual(rb(LEDGER), whole + torn, "a read command changed the ledger")
+		rc, out, err = cli("q-add", "--title", "later", "after the torn write")
+		self.assertEqual(rc, 0, err)
+		self.assertNotIn("Traceback", err)
+		self.assertTrue(rb(LEDGER).startswith(whole), "an earlier entry changed")
+		moved = glob.glob(os.path.join(STATE, "ledger-store", "*.sqlite.cut-*"))
+		self.assertEqual([rb(p) for p in moved], [torn], "the torn line was not kept aside")
+		self.assertEqual(ledger_ids(), [1, 2, 3, 4, 5])
 
 	def test_process_registry_crash_and_garbage(self):
 		"""procs.json: a writer killed before the rename keeps the old registry; a garbage registry is backed up once and the next write works."""

@@ -31,6 +31,11 @@ def _kit_signature():
 	return sorted(sig)
 
 
+def _kit_gone():
+	"""True when the kit folder of this process lost master.py (a deleted install or test copy): its server would only linger."""
+	return not os.path.isfile(os.path.join(shared.KIT_DIR, "master.py"))
+
+
 def _restart_error(ctx, target, reason):
 	"""Show a failed automatic restart in the log and on the dashboard."""
 	ctx["restart_error"] = "Dashboard restart for %s failed: %s" % (target, reason)
@@ -85,6 +90,11 @@ def _watch_kit_files(srv, ctx, attempted):
 			pending = pending_version = None
 		if now >= next_files:
 			next_files = now + _AUTO_RESTART_SECONDS
+			if not installing and _kit_gone():
+				print("Dashboard stops: its kit folder %s is gone (no command can run, no restart)" % shared.KIT_DIR, file=sys.stderr, flush=True)
+				shutting_down.set()
+				srv.shutdown()
+				return
 			cur = _kit_signature()
 		else:
 			cur = None

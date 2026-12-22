@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.12" }
-          - { os: ubuntu-22.04, python: "3.8" }   # oldest supported Python
+          - { os: ubuntu-latest, python: "3.12" }   # oldest supported Python
+          - { os: ubuntu-latest, python: "3.15" }   # newest stable Python
           # macOS runs in the optional macos-smoke.yml workflow (see the reason there), not in this required matrix.
     steps:
       - uses: actions/checkout@v7
@@ -28,7 +28,7 @@ jobs:
       - name: Smoke tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: ./tests.sh --smoke
+        run: python -I -X utf8 tests/run-packs.py --smoke
 
   windows:
     name: windows-latest / Python 3.12 (real Windows code paths)
@@ -43,7 +43,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         shell: cmd
-        run: tests.bat --smoke
+        run: python -I -X utf8 tests/run-packs.py --smoke
 
   release:
     # After all tests pass on a push to main: if tag v<VERSION> does not exist yet, create it and a GitHub

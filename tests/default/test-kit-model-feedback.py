@@ -111,7 +111,7 @@ class Feedback(unittest.TestCase):
 		"""Higher quota cannot demote a design job or bypass task restrictions."""
 		self.settings["provider_rules"] = {"gpt": {"complexity": "low"}}
 		(self.state / "general-settings.json").write_text(json.dumps(self.settings))
-		args = ("--no-register", "--kind", "design", "--model-reason", "Design a new storage interface")
+		args = ("--no-register", "--kind", "design", "--model-reason", "Design a new storage interface", "--context-limit", "150000")
 		self.assertIn("recommend claude / opus", self.cmd("brief", "design", *args))
 		self.assertIn("require a top", self.cmd("brief", "small", *args, "--model", "light", fails=True))
 		self.assertIn("no eligible", self.cmd("brief", "low", *args, "--provider", "gpt", fails=True))

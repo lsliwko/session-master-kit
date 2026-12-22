@@ -6,13 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/master.py hook",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh hook",
+            "timeout": 8
           },
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/write-gate-hook.py",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh write-gate",
+            "timeout": 8
           }
         ]
       },
@@ -21,8 +21,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/master.py hook",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh hook",
+            "timeout": 8
           }
         ]
       },
@@ -31,8 +31,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/agent-brief-hook.py",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh agent-brief",
+            "timeout": 8
           }
         ]
       }
@@ -43,8 +43,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/master.py agent-hook",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh agent-hook",
+            "timeout": 8
           }
         ]
       },
@@ -53,8 +53,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/reread-guard-hook.py",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh reread-guard",
+            "timeout": 8
           }
         ]
       },
@@ -63,8 +63,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I ../session-master-kit/master.py post-hook",
-            "timeout": 10
+            "command": "sh ../session-master-kit/hook.sh post-hook",
+            "timeout": 8
           }
         ]
       }
@@ -72,13 +72,13 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 -I ../session-master-kit/master.py prompt-hook",
-        "timeout": 10
+        "command": "sh ../session-master-kit/hook.sh prompt-hook",
+        "timeout": 8
       },
       {
         "type": "command",
-        "command": "python3 -I ../session-master-kit/main-context-hook.py",
-        "timeout": 10
+        "command": "sh ../session-master-kit/hook.sh main-context",
+        "timeout": 8
       }
     ]
   }

@@ -9,6 +9,8 @@ _project_gone # project registry moved to the package smk.project
 _project_registry_module # project registry moved to the package smk.project
 _running_owner # project registry moved to the package smk.project
 _same_project # project registry moved to the package smk.project
+_applied_limits # per-model limits were removed: one limit per provider and role
+_tuned_limits # per-model limits were removed: one limit per provider and role
 [new]
 _LAZY # standard modules read on demand
 _OwnPackage # finder of the modules smk.providers.* of this folder
@@ -16,10 +18,22 @@ _attach # module class of the registry
 attach_facade # called by kit_loader.load
 _default_host # project registry in smk.project
 _project_config # project registry in smk.project
-main_defaults # provider default soft and hard limits of the main session
 _project_folders # project registry in smk.project
 _project_record # project registry in smk.project
+session_activity # busy or idle state of a session process
 service_env # environment of a long-lived program without per-session variables
+HOST_MARGIN # distance of the host compaction window above the hard limit
+MIN_CONTEXT_LIMIT # smallest per-task limit
+ROLES # roles with a context limit: master, agent, research
+ROLE_DEFAULT # hard limit of a role where nothing is set
+agent_host_args # start arguments with the sub-agent's compaction point
+context_limit_missing # refusal line of a top or deep job without --context-limit
+host_window # host compaction window of a hard limit
+leftover_limit_keys # names the removed soft and per-model keys that are still set
+min_context_limit # smallest per-task limit of a provider
+parse_context_limit # value of --context-limit
+requires_context_limit # top and deep jobs name their context limit
+role_limit # one hard context limit per provider and role
 [signature]
 probe_ollama_models # report_timeout=True distinguishes a local timeout during embedding setup
 project_registry # new parameter home=None

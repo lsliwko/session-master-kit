@@ -1,18 +1,24 @@
-"""Advisory locks on files for parallel agents."""
+"""Advisory locks on files for parallel agents. The claims are rows of the ledger database (smk.ledger.database)."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
+import sqlite3
+import time
 
 from smk.base.errors import KitError
 from smk.base import timefmt
+from smk.ledger import database
 from smk.session import home
-from smk.session import leases
 from smk.session import locking
 from smk.session import processes
 from smk.session.home import P
 from smk.base import platform_compat as PC
+from smk.base.flat import submod as _submod
 
 
-FILE_LOCKS = os.path.join(home.STATE, "file-locks.json")
+FILE_LOCKS = os.path.join(home.STATE, "file-locks.json")	# claims of kits before 15.0.0: the next write moves them into the database
+_FILE_LOCKS_HELD = ContextVar("file_locks_held", default=None)	# the connection of the open transaction
 
 
 def norm_lock_path(p):
@@ -27,9 +33,15 @@ def norm_lock_path(p):
 	return PC.posix_path(ap)
 
 
+def _stored(con=None):
+	"""The claims on the open transaction CON or in the database, with those of an older kit's file (the database wins)."""
+	old = locking._read_state_json(FILE_LOCKS, dict) if os.path.exists(FILE_LOCKS) else {}
+	return {**old, **(database.read_claims(con) if con else _submod("ledger").file_claims())}
+
+
 def read_file_locks(prune=True):
-	"""10.5.0: advisory file claim leases {rel_path: {owner, pid, since}}. Prunes dead PIDs."""
-	locks = locking._read_state_json(FILE_LOCKS, dict)	# 10.8.1: corrupt -> backup + warning; failed read -> writes refused
+	"""Advisory file claims {rel_path: {owner, pid, since}} without those of ended processes (PRUNE: also removed from the database)."""
+	locks = _stored(_FILE_LOCKS_HELD.get())
 	if home.PROJECTS:
 		for v in locks.values():
 			v.setdefault("project_id", "home")
@@ -38,7 +50,7 @@ def read_file_locks(prune=True):
 		live = {k: v for k, v in locks.items() if v.get("pid") not in gone}
 		if len(live) != len(locks):
 			def _prune():
-				"""Drop the dead entries from the file-lock registry (runs under the lease)."""
+				"""Drop the dead entries (runs in the claim transaction)."""
 				cur = read_file_locks(prune=False)
 				write_file_locks({k: v for k, v in cur.items() if k in live or v != locks.get(k)})
 			try:
@@ -50,8 +62,8 @@ def read_file_locks(prune=True):
 
 
 def write_file_locks(locks):
-	"""Atomically write the file-lock table."""
-	locking._write_state_json(FILE_LOCKS, locks)	# 10.8.1: fsync + replace_retry; refused after a failed read
+	"""Replace the file claims in one transaction."""
+	_with_file_locks_lease(lambda: database.write_claims(_FILE_LOCKS_HELD.get(), locks))
 
 
 def lock_files(owner, paths, session_id=None):
@@ -61,15 +73,16 @@ def lock_files(owner, paths, session_id=None):
 		raise KitError("lock-files: cannot find this session's agent process (no supported agent ancestor); set SESSION_MASTER_PID to the "
 		         "long-lived session process and retry")
 	sid = session_id or P.env_session_ids(me, provider=processes.session_provider()).get("session_id") or ""
+	read_file_locks()	# drop the claims of ended processes before the transaction: it must not wait for process lookups
 	return _with_file_locks_lease(_lock_files_locked, owner, paths, me, sid)
 
 
 def _lock_files_locked(owner, paths, me, sid):
-	"""Record advisory file claims for OWNER on PATHS (session process ME, session id SID or ""); the caller holds the file-lock lease.
+	"""Record advisory file claims for OWNER on PATHS (session process ME, session id SID or ""); runs in the claim transaction.
 
 	Exits when another live holder already claims one of the paths.
 	"""
-	locks = read_file_locks(prune=True)
+	locks = read_file_locks(prune=False)
 	conflicts = []
 	for raw_p in paths:
 		rp = norm_lock_path(raw_p)
@@ -95,8 +108,8 @@ def _lock_files_locked(owner, paths, me, sid):
 
 
 def _unlock_files_locked(owner, paths=None, quiet=False):
-	"""Remove the file locks of OWNER (all, or the given PATHS); runs under the file-lock lease."""
-	locks = read_file_locks(prune=True)
+	"""Remove the file locks of OWNER (all, or the given PATHS); runs in the claim transaction."""
+	locks = read_file_locks(prune=False)
 	if not locks:
 		if not quiet:
 			print("no file locks")
@@ -109,24 +122,32 @@ def _unlock_files_locked(owner, paths=None, quiet=False):
 		if locks[rp].get("owner") == owner and (targets is None or rp in targets):
 			locks.pop(rp, None)
 			removed += 1
-	write_file_locks(locks)
+	if removed:
+		write_file_locks(locks)
 	if not quiet:
 		print(f"unlocked {removed} file(s) for {owner}")
 
 
-_FILE_LOCKS_HELD = [0]
-
-
 def _with_file_locks_lease(fn, *a, **k):
-	"""10.8.0: the file-claim registry is read-modify-write: serialize it across processes with a heartbeat lease (re-entrant in-process)."""
-	if _FILE_LOCKS_HELD[0] > 0:
+	"""Run FN in one write transaction of the claims, so no other process changes them between its read and its write (re-entrant).
+	A file of an older kit is moved into the database first. TimeoutError when the database stays busy."""
+	if _FILE_LOCKS_HELD.get():
 		return fn(*a, **k)
-	with leases.lease(FILE_LOCKS + ".lease", 15, "file-locks", timeout=60 if locking.LOCK_WAIT is None else locking.LOCK_WAIT):
-		_FILE_LOCKS_HELD[0] += 1
-		try:
-			return fn(*a, **k)
-		finally:
-			_FILE_LOCKS_HELD[0] -= 1
+	began, old = time.monotonic(), os.path.exists(FILE_LOCKS)
+	try:
+		with _submod("ledger").claims_transaction(60 if locking.LOCK_WAIT is None else locking.LOCK_WAIT) as con:
+			token = _FILE_LOCKS_HELD.set(con)
+			try:
+				if old:
+					database.write_claims(con, _stored(con))
+				result = fn(*a, **k)
+			finally:
+				_FILE_LOCKS_HELD.reset(token)
+	except sqlite3.OperationalError as ex:
+		raise PC.state_files().lock_timeout("the file claims (%s)" % ex, began) from ex
+	if old and FILE_LOCKS not in locking._STATE_UNREADABLE:
+		locking._unlink_retry(FILE_LOCKS)
+	return result
 
 
 def unlock_files(owner, paths=None, quiet=False):

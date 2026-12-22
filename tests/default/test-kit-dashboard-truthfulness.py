@@ -4,6 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import sys
 import unittest
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(__file__).resolve().parents[2]
 KIT = ROOT / "session-master-kit"
@@ -149,7 +152,8 @@ class PageSource(unittest.TestCase):
 		self.assertLess(batch.index("if (seq !== this.seq) return false;"), batch.index("const failed = specs.filter("))	# a stale answer is dropped first
 		self.assertIn("p.error || p.version === 'error'", batch)
 		self.assertIn("p.unchanged ? !this.panels[s + query] : p.data == null", batch)	# null data never overwrites the stored entry
-		self.assertIn("if (!failed.includes(s) && !p.unchanged) { this.panels[s + query] = p;", batch)
+		self.assertRegex(batch, r"if \(!failed\.includes\(s\) && !p\.unchanged\) \{[^}]*this\.panels\[s \+ query\] = p; this\.receivedAt\[s \+ query\] = Date\.now\(\);\s*\}")
+		self.assertEqual(batch.count("this.panels[s + query] = p;"), 1)
 		self.assertNotIn("Object.keys(res.panels)", batch)	# only requested specs are read
 		self.assertIn("if (!failed.includes('questions') && got.questions", batch)
 		self.assertIn("' unavailable' + (failed.every((s) => this.panels[s + query]) ? ' (showing last data)' : '')", batch)	# "last data" only when there is some

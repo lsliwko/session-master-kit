@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "session-master-kit"))
@@ -243,7 +245,7 @@ class HelperClis(unittest.TestCase):
 		self.assertIn("no backend", err)
 
 	def test_providers_list_switches_clis_off(self):
-		"""Untouched settings (empty list, master-only) keep every CLI; a ticked list leaves out the rest; Providers CLIs do not rerank."""
+		"""Untouched settings (empty list, master-only) keep every CLI; a ticked list leaves out the rest."""
 		os.makedirs(self.state, exist_ok=True)
 		with open(os.path.join(self.state, "general-settings.json"), "w") as f:
 			json.dump({"follow_master_only": True, "enabled_providers": []}, f)
@@ -254,7 +256,6 @@ class HelperClis(unittest.TestCase):
 		self.assertEqual(H.backend_list(self.cfg(), self.state), ["ollama"])
 		c = H.helper_config({"helper_llm": {"backend_models": {"opencode": "opencode/x-free"}}}, self.state)
 		self.assertEqual(H.backend_list(c, self.state), ["ollama", "opencode"])
-		self.assertIsNone(H.search_mode(c))	# CLIs found by detection never rerank search results
 
 	def test_config_backends(self):
 		"""backends/backend_models are validated: aliases, unknown names dropped, duplicates removed, wrong types ignored."""
@@ -264,22 +265,6 @@ class HelperClis(unittest.TestCase):
 		self.assertEqual(c["backend_models"], {"gpt": "m"})
 		self.assertEqual(H.helper_config({"helper_llm": {"backends": "claude"}})["backends"], [])
 		self.assertEqual(H.helper_config({})["backends"], [])
-
-	def test_rerank_with_cli_backend(self):
-		"""Chat-mode reranking with a listed CLI backend orders the passages; a failing CLI keeps the keyword order."""
-		cfg = self.cfg(backends=["claude"])
-		self.assertEqual(H.search_mode(cfg), "chat")
-		self.assertIsNone(H.search_mode(self.cfg()))
-		with open(os.path.join(self.bin, "claude"), "w") as f:
-			f.write("#!%s\nimport sys\nsys.stdin.read()\nprint('2, 1')\n" % sys.executable)
-		order, note = H.rerank(cfg, self.state, "q", ["a", "b"])
-		self.assertEqual(order, [1, 0])
-		self.assertIn("claude", note)
-		os.environ["FAKE_MODE_CODEX"] = "fail"
-		order, note = H.rerank(self.cfg(backends=["gpt"]), self.state, "q", ["a", "b"])
-		self.assertIsNone(order)
-		self.assertIn("keyword order", note)
-
 
 if __name__ == "__main__":
 	unittest.main(argv=[sys.argv[0]], verbosity=1)

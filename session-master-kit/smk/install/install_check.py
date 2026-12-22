@@ -22,7 +22,7 @@ COMMANDS = (["version"], ["status"], ["t-list"], ["platform-check"])	# master.py
 _KEEP_ENV = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
              "PSMODULEPATH", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERNAME", "USER", "LOGNAME", "LANG", "LC_ALL",
              "LC_CTYPE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
-_HOOK_COMMAND = re.compile(r"session-master-kit/([\w.-]+\.py)(?:\\\")?([^\"\\]*)")
+_HOOK_COMMAND = re.compile(r"session-master-kit/hook\.(?:sh|cmd)(?:\\\")?\s+([\w-]+)")	# the launcher and the hook NAME
 _BLOCKED = re.compile(r":\s*\"(?:deny|block)\"")	# the decision field of any host
 
 
@@ -114,14 +114,17 @@ def load_package(kit):
 
 
 def hook_commands(kit, rels):
-	"""[(script, [arguments])] of every kit hook command in the hook templates among the files RELS of the folder KIT, each once."""
+	"""[(script, [arguments])] of every hook NAME started in the hook templates among the files RELS of the folder KIT, each once. A name
+	that hook_calls.HOOKS does not know stays its own script, so its check fails."""
+	from smk.session.hook_calls import HOOKS
 	out = []
 	for rel in rels:
 		if re.match(r"templates[\\/]hooks\..*\.json$", rel):
 			with open(os.path.join(kit, rel), encoding="utf-8") as f:
-				for script, args in _HOOK_COMMAND.findall(f.read()):
-					if (script, args.split()) not in out:
-						out.append((script, args.split()))
+				for name in _HOOK_COMMAND.findall(f.read()):
+					script, args = HOOKS.get(name, (name, ()))
+					if (script, list(args)) not in out:
+						out.append((script, list(args)))
 	return out
 
 
@@ -150,7 +153,7 @@ def _environment(tmp, project):
 	for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
 		env[name] = "http://127.0.0.1:9"
 	env.update(PYTHONIOENCODING="utf-8", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_SELF_TEST="1", SMK_QUOTA_CACHE_ONLY="1",
-	           SESSION_MASTER_HELPER_LLM="0")
+	           SESSION_MASTER_HELPER_LLM="0", SESSION_MASTER_SERVER="off")
 	return M.P.child_env(project, os.path.join(tmp, "state"), os.getpid(), base=env)
 
 

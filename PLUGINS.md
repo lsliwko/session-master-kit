@@ -6,7 +6,7 @@ A plugin is a Python file that adds a project's own features beside an unmodifie
 
 Contents: 1 Purpose and trust model, 2 Quick start, 3 Folder layout, 4 Developing a plugin, 5 Worked examples, 6 Testing a plugin, 7 Adopting plugins in an existing project, 8 Installing a newer kit with plugins, 9 Troubleshooting, 10 Best practices, 11 Hook entries, 12 Actions and storage, 13 Data in events, 14 Master notes and sub-agent question requests, 15 Host telemetry, 16 Search index keeper. The kit manual is [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
-To write a first plugin, start with section 2. Before installing a newer kit, read section 8. Plugin API 11 plugins that use `loop_tick` also need [periodic plugin work](#55-periodic-plugin-work).
+To write a first plugin, start with section 2. Before installing a newer kit, read section 8. Plugin API 11 plugins that use `loop_tick` also need [periodic plugin work](#53-periodic-plugin-work).
 
 All commands below run from the project root as `python3 -I session-master-kit/master.py ...` (written `master.py ...` in the text).
 
@@ -18,10 +18,10 @@ All commands below run from the project root as `python3 -I session-master-kit/m
 
 ## 2. Quick start
 
-1. Create the plugins folder and copy an example into it:
+1. Create the plugins folder and copy the sample deploy gate of the kit tests into it:
    ```
    mkdir -p session-master-kit/plugins
-   cp <kit>/examples/plugins/deploy_gate.py session-master-kit/plugins/
+   cp <kit>/tests/data/plugins/deploy_gate.py session-master-kit/plugins/
    ```
 2. Enable and configure it in `session-master-kit/session-master-config.json` (all keys optional; without `"enabled"` every plugin in the folder loads):
    ```json
@@ -59,8 +59,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ~/.cache/claude-master/<project folder name>/     # state dir (override with SESSION_MASTER_DIR, legacy alias CLAUDE_MASTER_DIR)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
-  deploy_gate.py, keep_awake.py, activity_log.py, task_progress.py, disk_space_guard.py, cloud_guard.py, master_notes.py,
-  fast_handover.py, host_telemetry.py, provider_quota_plugin.py, rag_index.py
+  task_progress.py, master_notes.py, rag_index.py
 ```
 
 Config keys in `session-master-kit/session-master-config.json`, object `"plugins"`:
@@ -119,8 +118,8 @@ Module-level metadata (all optional):
 | `api.on_session_start(func)` | `func(source, data)` | `master.py session-hook` (SessionStart; `source` = `startup`, `resume`, `clear`, `compact`) | same as `on_prompt`, added as SessionStart context |
 | `api.on_post_tool(func)` | `func(tool_name, tool_input, data)` | `master.py post-hook` (PostToolUse) for the tools of that entry's matcher; `data["tool_response"]` holds the result | return value ignored (observe only) |
 | `api.on(event, func)` | `func(payload)` | after the action of `event` succeeds | For events other than `loop_tick`. The host ignores the return value. An unknown event raises `ValueError`. A non-callable `func` raises `TypeError`. See section 4.3 for built-in and custom events. |
-| `api.on("loop_tick", func, interval_seconds=N)` | `func(payload)` | on the first eligible task-loop tick, then when the interval has elapsed | Required positive whole seconds. See [periodic plugin work](#55-periodic-plugin-work). |
-| `api.service(name, check, start=None, stop=None, used=None, managed=True)` | `check()`, `start(env)`, `stop()`, `used()` | `claim`, `handover-start`, SessionStart after a compaction or resume, every task-loop minute, `procs` and `status-all` | Adds a [service of the master](INSTRUCTIONS.md#services-of-the-master). `check` returns `{"state": "alive" \| "dead" \| "unknown" \| "stopped" \| "foreign", "pid": N, "owner": {...}, "detail": "..."}`; `stopped` = stopped on purpose, `foreign` = served by another project's master. `start(env)` must start the program detached with `env` (per-session variables removed, `SESSION_MASTER_SERVICE_OWNER` added; store the owner in the program's record and return it from `check`) and raise on failure; `stop()` stops it for a restart; `used()` says whether the project uses it (default True). `managed=False` only shows and verifies it. Returns the service, or None when refused (warning): invalid name (lower-case letters, digits, `-`), a kit service name (`dashboard`, `index-watch`) or a `check` that is not callable. A `start`, `stop` or `used` that is not callable raises `TypeError`. |
+| `api.on("loop_tick", func, interval_seconds=N)` | `func(payload)` | on the first eligible task-loop tick, then when the interval has elapsed | Required positive whole seconds. See [periodic plugin work](#53-periodic-plugin-work). |
+| `api.service(name, check, start=None, stop=None, used=None, managed=True)` | `check()`, `start(env)`, `stop()`, `used()` | `claim`, SessionStart after a compaction or resume, every task-loop minute, `procs` and `status-all` | Adds a [service of the master](INSTRUCTIONS.md#services-of-the-master). `check` returns `{"state": "alive" \| "dead" \| "unknown" \| "stopped" \| "foreign", "pid": N, "owner": {...}, "detail": "..."}`; `stopped` = stopped on purpose, `foreign` = served by another project's master. `start(env)` must start the program detached with `env` (per-session variables removed, `SESSION_MASTER_SERVICE_OWNER` added; store the owner in the program's record and return it from `check`) and raise on failure; `stop()` stops it for a restart; `used()` says whether the project uses it (default True). `managed=False` only shows and verifies it. Returns the service, or None when refused (warning): invalid name (lower-case letters, digits, `-`), a kit service name (`dashboard`, `index-watch`) or a `check` that is not callable. A `start`, `stop` or `used` that is not callable raises `TypeError`. |
 | `api.emit(event, payload=None, **fields)` | - | any time after `register` | fires the custom event `plugin.<this plugin>.<event>` (event: lower-case letters, digits, `_`; else `ValueError`) to every `api.on` subscriber, payload rules of section 13; returns the number of callbacks called. Nested emits deeper than 5 are dropped |
 | `api.post(text)` | - | any time | post to the master inbox as `plugin:<name>`; post number or None (section 12) |
 | `api.ask(title, text, options=None, default=None)` | - | any time | numbered question (`q-add`), options rendered `(a) ... (b) ...`; Q number, or None when refused (non-master session; use the optional master_notes q-request command for reviewable sub-agent requests) |
@@ -158,8 +157,8 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `t_status` | `t-status` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | start/pause task timers (`task_progress`) |
 | `t_done` | `t-done` | `id`, `title`, `date`, `text`, `tasks_path`, `ledger_path` | observe | release-note line |
 | `t_tokens` | `agent-done` of an agent linked to tasks, `t-tokens` (one event per task) | `id`, `title`, `tokens`, `seconds` (this share, None when unknown), `total`, `total_seconds` (task totals so far), `agents` (distinct agents on the task), `split` (tasks sharing the count), `agent`, `model`, `model_id`, `kind`, `note`, `tasks_path`, `ledger_path` | observe | budget warning when a task passes a limit |
-| `ledger_event` | `t-set`, `t-redo`, `t-spend`, `t-wait`, `t-link`, `t-size`, `t-check`, `q-cost`, `q-rule`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | spend alarm, mirror checks to CI |
-| `handover_check` | `claim`, `procs`, `handover-age` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | warn when the handover is stale |
+| `ledger_event` | `t-set`, `t-spend`, `t-link`, the size flags of `agent-done` | `kind` (`t`/`q`), `id`, `type` (ledger event name: `set`, `rework`, `spend`, `wait`, `link`, `size`, `check`, `cost`, `rule`), `fields` (JSON of the event fields), `tasks_path` or `questions_path`, `ledger_path` | observe | spend alarm, mirror checks to CI |
+| `handover_check` | `claim`, `procs` | `file`, `handover_path`, `minutes`, `tracked`, `untracked`, `stale` | observe | warn when the handover is stale |
 | `master_claim` | `claim` (after the lock is written) | `name`, `pid`, `previous_master`, `older_sessions` (names), `lock_path`, `inbox_path` | observe | log master changes, notify |
 | `loop_tick` | The first eligible round that reaches maintenance and each round when the callback is due | `now` (epoch seconds) | observe | check a work queue |
 | `inbox_post` | `post`, `api.post` | `n`, `sender`, `text`, `master`, `inbox_path` | observe | desktop notification for a new post |
@@ -245,7 +244,7 @@ The plugin API version is `api.version` (currently `11.0.0`). Declare `requires 
 
 ## 5. Worked examples
 
-These examples from `examples/plugins/` cover the main hooks. Read the files; the key parts follow.
+These examples cover the main hooks: the deploy gate is `tests/data/plugins/deploy_gate.py`, the task loop is `examples/plugins/task_progress.py`. Read the files; the key parts follow.
 
 ### 5.1 deploy_gate: hook_check + command + claim/status line + pitfall
 
@@ -274,53 +273,7 @@ def register(api):
 
 Points: the state is one flag file under `api.state_path`, so every `master.py` process sees the same gate; `under()` compares `realpath` values so symlinked temp folders compare equal; the deny reason tells the agent exactly which command opens the gate; `claim_line` returns None while the gate is closed (nothing printed).
 
-### 5.2 keep_awake: command + on(event) + status line + external process
-
-Config: `"plugins": {"keep_awake": {"minutes": 60, "on_events": ["agent_add", "proc_add"]}}`.
-
-```python
-def register(api):
-	cfg = api.config()
-	default_minutes = float(cfg.get("minutes", 60))
-	path = api.state_path("keep-awake.json")      # {"pid", "until"}
-	...
-	def on_event(payload):
-		start(default_minutes)
-
-	api.command("keep-awake", command, help="keep the machine awake for MINUTES (default from config), stop, status",
-	            args="[MINUTES|stop|status]")
-	api.on_claim(status_line)
-	api.on_status(status_line)
-	for ev in cfg.get("on_events", ["agent_add", "proc_add"]):
-		api.on(ev, on_event)
-```
-
-Points: the event list comes from config, so `"on_events": []` turns the automatic extension off; the helper process is started detached and its pid is stored in the state file; on a system without a keep-awake tool the command prints `unsupported` and does nothing.
-
-### 5.3 activity_log: many events, one handler, state file with a size cap
-
-Config: `"plugins": {"activity_log": {"max_lines": 2000, "events": ["agent_add", "agent_done"]}}` (`events` omitted = all events).
-
-```python
-def register(api):
-	cfg = api.config()
-	wanted = [e for e in (cfg.get("events") or EVENTS) if e in EVENTS]
-	path = api.state_path("events.jsonl")
-
-	def record(payload):
-		with open(path, "a", encoding="utf-8") as f:
-			f.write(json.dumps(dict(payload), ensure_ascii=False, default=str) + "\n")
-		... # keep the newest max_lines lines
-	for ev in wanted:
-		api.on(ev, record)
-	api.command("activity", command, help="newest lifecycle events (default 20)", args="[N]")
-	api.on_claim(on_claim)      # "N event(s) since the previous claim"
-	api.on_status(on_status)
-```
-
-Points: `dict(payload)` copies the read-only mapping before JSON encoding; unknown event names from the config are filtered out before `api.on` (an unknown name would fail the plugin); `on_claim` stores a mark file with `api.state_path` to count events since the previous claim.
-
-### 5.4 task_progress: the task loop (`on_prompt`, `on_stop`, `task-loop run`)
+### 5.2 task_progress: the task loop (`on_prompt`, `on_stop`, `task-loop run`)
 
 `examples/plugins/task_progress.py` pushes the master when runnable work waits. Prompts, stops and the background loop build start and wait hints from the task ledger, the progress database, file claims and the agent registry (`procs.json`). The start hint lists ready tasks in priority order. Start them in independent copies or on disjoint claimed files. A positive project or machine cap reduces available slots. Wait hints name each task and its blocker, and do not block the Stop hook. A finished agent (status file ends with `STATUS: DONE|FAILED|PARTIAL`) whose linked task is still open and idle is reported once. An open task (not done, paused or pre-release) with at least one linked agent (registry `tasks`, the progress writer `t-est --by`, or the job name in the ledger status or note) and no running or orphaned linked agent gets `T<n>: all agents done (...): t-done, t-prerelease or start the next step.` in every prompt and, once per stop gap, in the stop hook; the background loop posts it with the usual repeat backoff. It is never reported as stalled, and `t-est N --state blocked|review` silences it for a task kept open on purpose. Unread master-inbox posts (the master's own excluded) add one line, `inbox: N unread post(s) #a-#b from ...`, to the stop text (the main context hook shows it at the prompt), so posts from the background loop, the watchdog or the dashboard reach the master without a manual `master.py inbox`. Invalid `task_loop` settings fall back to the defaults below.
 
@@ -334,7 +287,7 @@ Points: `dict(payload)` copies the read-only mapping before JSON encoding; unkno
 | `unhandled_answer_seconds` | 600 | age at which an unhandled answer gets an inbox reminder. An unread original post suppresses reminders. A reminder can repeat after six hours |
 | `require_quota` | true | the loop pushes only with a fresh local quota snapshot (provider cache file, or `provider-quotas.json` under 300 s old) above `block_below_pct`. `false`: a provider without a snapshot (Claude Code keeps no local quota percentage) runs unless its local transcripts show an active rate limit; a fresh snapshot still decides |
 
-### 5.5 Periodic plugin work
+### 5.3 Periodic plugin work
 
 Plugin API 11 gives every `loop_tick` callback its own interval. Each registration must pass `interval_seconds`, and a registration without it fails to load. To check a queue every five minutes, save this example as `session-master-kit/plugins/queue_monitor.py` and run `python3 -I session-master-kit/master.py plugins --check`.
 
@@ -442,7 +395,7 @@ Notes for the move:
 - Preview with `python3 -I <new kit>/session-master-kit/master.py install <project> --dry-run`. The plugin report skips exact matches and identifies missing configured plugins, missing optional examples, project-only files, outdated copies and local edits. Use the printed `--diff` command to review readable files.
 - `claim` compares project files with the SHA-256 hashes saved in `plugin-examples.json` in the target state folder. An outdated copy still matches an earlier shipped example. An unknown baseline calls for manual comparison. Only a successful install from a checkout with examples refreshes the hashes. The drift report is read-only for plugin files.
 - **Save local edits before upgrading.** If enabled, a differing `session-master-kit/plugins/task_progress.py` at the standard path is replaced with the shipped copy even when the ledger is current. This includes local edits. The installer warns before and after replacement and retains no backup after success. It preserves other project plugins, `briefs/` and the project configuration.
-- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. Reapply needed customizations. For plugin API 11, migrate every `loop_tick` subscription to [explicit interval registration](#55-periodic-plugin-work).
+- Run `python3 -I <new kit>/session-master-kit/master.py install <project>`. Reapply needed customizations. For plugin API 11, migrate every `loop_tick` subscription to [explicit interval registration](#53-periodic-plugin-work).
 - The [compatibility layer](ARCHITECTURE.md#compatibility) also forwards legacy `master.py` attributes for reads, assignments and patching. `plugins` and `plugins --check` report `M.name`, `master.name` and `main.name` references to forwarded or unknown names. These `NOTE` lines leave the exit code unchanged. Use `api.*` for new plugins.
 - Run `master.py plugins --check` after every install. A plugin whose `requires` does not match the new `api.version` is `SKIPPED` with a message; the other plugins keep working.
 - A new built-in command with the same name as a plugin command takes precedence; the plugin command is refused with a warning (`plugins --check` exits 1) and needs a new name.
@@ -604,12 +557,6 @@ Only the verified master writes improvement events; sub-agents can still submit 
 
 Record fixes as bug notes with evidence and the linked task; related defects can be grouped. When the master is idle, `master.py improvements queue` creates numbered tasks for actionable unlinked notes, oldest first. Each task includes details, recommendations and existing comments. Repeating the command skips linked notes; blocked notes wait until reopened. Pick up the resulting tasks with `master.py t-list` and record the outcome. The queue never executes comment text as a shell command.
 
-## 15. Host telemetry
-
-Copy `examples/plugins/host_telemetry.py` into `session-master-kit/plugins/` and run `python3 -I session-master-kit/master.py plugins --check`. Use `master.py host-telemetry record` for a manual sample or `master.py host-telemetry --json --limit 20` for a timeline. Claims record the fence. Start, resume, end and post-tool observations depend on host hooks. Silence cannot establish a crash or authorize takeover.
-
-The plugin hashes exposed identities. It stores no prompts, code or process arguments. On each write it trims the project SQLite history to 30 days and 1,000 events. Post-tool events are limited to one per minute per identity. On Linux and macOS, opt in with `SESSION_MASTER_HEALTH_SAMPLES=1` for lifetime CPU percentage and resident bytes when the host supplies a process ID.
-
-## 16. Search index keeper
+## 15. Search index keeper
 
 Copy `examples/plugins/rag_index.py` into `session-master-kit/plugins/` and enable it in the configuration: `"plugins": {"rag_index": {"enabled": true, "every": 10}}`. The plugin runs `index-watch.py start --every N` on `claim`, at session start and on every prompt (a no-op while the watcher runs; errors are swallowed) so the code and docs search indexes are refreshed in the background every N seconds. It adds no context text. Stop for good: `"enabled": false`, then `python3 -I session-master-kit/index-watch.py stop`. Status: `index-watch.py status`.

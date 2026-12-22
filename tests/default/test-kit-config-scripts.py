@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""10.9.0 tests: JSON5 configuration (parser, file names and precedence, install keeps the user's file, shipped example) and the
-root-folder scripts tasks-add, tasks-list, dashboard and update (.sh on POSIX, .bat on Windows). Everything runs in temp folders with an isolated
+"""JSON5 configuration (parser, file names and precedence, install keeps the user's file, shipped example) and the commands
+dashboard and update of kit_cli.py. Everything runs in temp folders with an isolated
 state directory. Usage: python3 test-kit-config-scripts.py [KIT_PROJECT_ROOT] [-v]"""
 import json
 import os
@@ -31,7 +31,7 @@ def scrubbed_env(**extra):
 	"""Return the environment without kit, session and provider variables, plus the quiet test settings and `extra` overrides."""
 	env = {k: v for k, v in os.environ.items()
 	       if not any(t in k for t in ("MASTER", "PROJECT_DIR", "SESSION_ID", "SESSION_PID", "CODEX", "GEMINI", "ANTIGRAVITY", "LEDGER_OK"))}
-	env.update(MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8", AGY_BIN="none")
+	env.update(SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", PYTHONIOENCODING="utf-8", AGY_BIN="none")
 	env.update({k: str(v) for k, v in extra.items()})
 	return env
 
@@ -224,74 +224,24 @@ class ConfigFiles(Project):
 			self.assertIn("BLOCKED (master lock)", proc.stdout + proc.stderr)
 
 
-@unittest.skipIf(WINDOWS, "POSIX shell scripts")
-class ShellScripts(Project):
-	"""tasks-add.sh, tasks-list.sh, dashboard.sh and update.sh against a temp project."""
+class KitCli(Project):
+	"""kit_cli.py dashboard and update against a temp project."""
 
-	def script(self, name, *args, cwd=None, env=None, root=None):
-		"""Run the root script `name` (from `root`, default the kit checkout under test) with `args`; return the CompletedProcess."""
-		return subprocess.run(["bash", os.path.join(root or ROOT, name)] + list(args), cwd=cwd or self.tmp, env=env or self.env,
-		                      capture_output=True, text=True, timeout=120)
+	def cli(self, name, *args, cwd=None, env=None, root=None):
+		"""Run `kit_cli.py NAME ARGS` (from `root`, default the kit checkout under test); return the CompletedProcess."""
+		return subprocess.run([sys.executable, "-I", os.path.join(root or ROOT, "session-master-kit", "kit_cli.py"), name] + list(args),
+		                      cwd=cwd or self.tmp, env=env or self.env, capture_output=True, text=True, timeout=120)
 
-	def test_scripts_exist_and_are_executable(self):
-		"""The .sh files are executable and print usage on -h."""
-		for n in ("tasks-add", "tasks-list", "dashboard", "update"):
-			p = os.path.join(ROOT, n + ".sh")
-			self.assertTrue(os.access(p, os.X_OK), p)
-			r = self.script(n + ".sh", "-h")
+	def test_commands_print_usage(self):
+		"""Each command prints its usage on -h."""
+		for n in ("dashboard", "update"):
+			r = self.cli(n, "-h")
 			self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 			self.assertIn("--dir", r.stdout)
 
-	def test_add_task_creates_a_ledger_entry(self):
-		"""tasks-add.sh runs t-add in the given project: the ledger gets the task, with the --project label."""
-		rc, out = self.master("claim", "cfgtest")
-		self.assertEqual(rc, 0, out)
-		r = self.script("tasks-add.sh", "--dir", self.proj, "--project", "Some Label", "--title", "Wire it", "Do", "the", "thing")
-		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertIn("added T1", r.stdout)
-		events = lf.facts(os.path.join(self.proj, "docs", "ledger.jsonl"))
-		added = [e for e in events if e.get("event") == "t-add" or e.get("title") == "Wire it"]
-		self.assertTrue(added, events)
-		self.assertIn("Some Label", json.dumps(added))
-		self.assertIn("Do the thing", json.dumps(added))
-
-	def test_add_task_without_a_project_asks_the_master(self):
-		"""Without --project the task is stored as "(master decides)", a post asks for the project, and t-project ends the open state."""
-		self.write(os.path.join(self.kit, "session-master-config.json"), '{"project_name": null}')
-		self.assertEqual(self.master("claim", "cfgtest")[0], 0)
-		env = {k: v for k, v in os.environ.items() if k != "MASTER_TASK_PROJECT"}
-		with mock.patch.dict(os.environ, env, clear=True):
-			r = self.script("tasks-add.sh", "--dir", self.proj, "--title", "Label me")
-		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertIn("(master decides)", self.master("t-show", "1")[1])
-		self.assertIn("New task without a project: Label me", self.master("inbox")[1])
-		self.assertIn("Label me", self.master("t-list", "--unassigned")[1])
-		self.assertEqual(self.master("t-project", "1", "Real Name")[0], 0)
-		self.assertNotIn("Label me", self.master("t-list", "--unassigned")[1])
-
-	def test_tasks_list_prints_the_current_tasks(self):
-		"""tasks-list.sh prints the open tasks; a closed one only with --all; an unknown argument is refused."""
-		self.assertEqual(self.master("claim", "cfgtest")[0], 0)
-		for title in ("First job", "Second job"):
-			r = self.script("tasks-add.sh", "--dir", self.proj, "--project", title[:5], "--title", title)
-			self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertEqual(self.master("t-done", "1", "finished")[0], 0)
-		r = self.script("tasks-list.sh", "--dir", self.proj)
-		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertIn("Second job", r.stdout)
-		self.assertNotIn("First job", r.stdout)
-		r = self.script("tasks-list.sh", "--dir", self.proj, "--all")
-		self.assertIn("First job", r.stdout)
-		r = self.script("tasks-list.sh", "--dir", self.proj, "--all", "--project", "First")
-		self.assertNotIn("Second job", r.stdout)
-		self.assertIn("usage: tasks-list", self.script("tasks-list.sh", "--dir", self.proj, "extra").stderr)
-
-	def test_add_task_requires_title_and_installed_kit(self):
-		"""Without --title, or in a folder without the kit, tasks-add.sh fails with a message."""
-		r = self.script("tasks-add.sh", "--dir", self.proj)
-		self.assertNotEqual(r.returncode, 0)
-		self.assertIn("usage", r.stdout + r.stderr)
-		r = self.script("tasks-add.sh", "--dir", self.tmp, "--title", "x")
+	def test_without_an_installed_kit(self):
+		"""In a folder without the kit, dashboard fails with a message."""
+		r = self.cli("dashboard", "--dir", self.tmp, "--stop")
 		self.assertNotEqual(r.returncode, 0)
 		self.assertIn("no kit installed", r.stdout + r.stderr)
 
@@ -306,7 +256,7 @@ class ShellScripts(Project):
 		self.write(os.path.join(self.kit, "session-master-config.json"), mine)
 		env = dict(self.env, SESSION_MASTER_UPDATE_URL="file://" + zpath)
 		env.pop("SESSION_MASTER_PID", None)
-		r = self.script("update.sh", "--dir", self.proj, "--dry-run", env=env)
+		r = self.cli("update", "--dir", self.proj, "--dry-run", env=env)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("downloaded", r.stdout)
 		self.assertIn("installer skipped", r.stdout)
@@ -315,43 +265,10 @@ class ShellScripts(Project):
 			self.assertEqual(f.read(), mine)
 
 	def test_update_refuses_the_checkout_itself_and_diverged_pull(self):
-		"""update.sh does not install into the checkout, and stops (installing nothing) when the pull cannot fast-forward."""
-		r = self.script("update.sh", "--dir", ROOT, "--no-pull")
+		"""update does not install into the checkout, and stops (installing nothing) when the pull cannot fast-forward."""
+		r = self.cli("update", "--dir", ROOT, "--no-pull")
 		self.assertNotEqual(r.returncode, 0)
 		self.assertIn("kit checkout itself", r.stdout + r.stderr)
-
-
-@unittest.skipUnless(WINDOWS, "Windows batch files")
-class BatchScripts(Project):
-	"""The .bat wrappers run under cmd.exe."""
-
-	def test_add_task_bat(self):
-		"""tasks-add.bat adds a task in the temp project."""
-		rc, out = self.master("claim", "cfgtest")
-		self.assertEqual(rc, 0, out)
-		r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "tasks-add.bat"), "--dir", self.proj, "--title", "Bat task", "text"], cwd=self.tmp, env=self.env,
-		                   capture_output=True, text=True, timeout=120)
-		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertIn("added T1", r.stdout)
-		r = subprocess.run(["cmd", "/c", os.path.join(ROOT, "tasks-list.bat"), "--dir", self.proj], cwd=self.tmp, env=self.env,
-		                   capture_output=True, text=True, timeout=120)
-		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-		self.assertIn("Bat task", r.stdout)
-
-
-class BatchFileSyntax(unittest.TestCase):
-	"""Static checks of the .bat files, on every OS."""
-
-	def test_crlf_and_no_parenthesized_blocks(self):
-		"""Each .bat uses CRLF only, `@echo off`, and names the same kit_cli sub-command as its .sh."""
-		for n in ("tasks-add", "tasks-list", "dashboard", "update"):
-			with open(os.path.join(ROOT, n + ".bat"), "rb") as f:
-				data = f.read()
-			self.assertNotIn(b"\n", data.replace(b"\r\n", b""), n)
-			self.assertTrue(data.startswith(b"@echo off\r\n"), n)
-			self.assertIn(('kit_cli.py" %s %%*' % n).encode(), data)
-			with open(os.path.join(ROOT, n + ".sh"), encoding="utf-8") as f:
-				self.assertIn('kit_cli.py" %s ' % n, f.read())
 
 
 if __name__ == "__main__":

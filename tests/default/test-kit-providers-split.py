@@ -117,7 +117,7 @@ def test_no_second_loader_in_scripts():
 	for base, dirs, files in os.walk(KIT):
 		dirs[:] = [d for d in dirs if d not in ("tests", "providers", "__pycache__", ".state", "smk")]
 		for name in files:
-			if name.endswith(".py") and name not in ("kit_loader.py", "dashboard_index.py", "dashboard_metrics.py"):	# the dashboard modules follow in their own step
+			if name.endswith(".py") and name not in ("kit_loader.py", "dashboard_metrics.py"):	# the dashboard modules follow in their own step
 				with open(os.path.join(base, name), encoding="utf-8") as f:
 					text = f.read()
 				if '"providers", "__init__.py"' in text:

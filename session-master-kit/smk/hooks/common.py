@@ -21,19 +21,8 @@ from smk.base.flat import submod as _submod
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
-def audit_command(data, event, gate=None):
-	"""Observe the normalized payload without affecting the host response or any gate."""
-	if home.CONFIG.get("command_audit") is True:
-		try:
-			from smk.usage import command_audit
-			command_audit.record(home.STATE, data, event, gate)
-		except Exception:
-			pass
-
-
 def _record_refusal(data, gate):
 	"""Keep the original deny response even if the history module cannot load."""
-	audit_command(data, "blocked", gate)
 	try:
 		_submod("run_history").record_refusal(P, home.STATE, data, gate)
 	except Exception:
@@ -289,14 +278,14 @@ def compaction_reinject_text(data):
 
 
 def guard_reasons(data):
-	"""10.10.0: why the master's handover/memory is stale while the context is over the soft limit (list, [] = fine, fails open)."""
+	"""10.10.0: why the master's handover/memory is stale while the context is over the hard limit (list, [] = fine, fails open)."""
 	try:
 		G = _submod("precompact_guard")
 		tp = os.path.expanduser(str(data.get("transcript_path") or ""))
 		if not tp or not os.path.isfile(tp):
 			return []
-		lim = P.context_limits(P.provider_of_transcript(tp), home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), model=P.last_model(tp) or None, state=home.STATE)
-		return G.stale_reasons(home.PROJECT, home.STATE, home.CONFIG, handover.HANDOVER, data, lim["master_soft"],
+		hard = P.role_limit(P.provider_of_transcript(tp), "master", home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), model=P.last_model(tp) or None)["tokens"]
+		return G.stale_reasons(home.PROJECT, home.STATE, home.CONFIG, handover.HANDOVER, data, hard,
 		                       lambda path: P.last_context_tokens(path, main_only=True), since_of=P.context_over_since)
 	except Exception:
 		return []

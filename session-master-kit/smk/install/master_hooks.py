@@ -35,8 +35,13 @@ def _definitions(root, kit, host, provider):
 					script, args = installer._kit_hook_id(command) or ("", "")
 					locations = ("session-master-kit/%s", "../session-master-kit/%s", '"$CLAUDE_PROJECT_DIR/session-master-kit/%s"',
 					             '"$GEMINI_PROJECT_DIR/session-master-kit/%s"', '"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/%s"')
+					forms = {("%s -I %s %s" % (python, loc % script, args)).rstrip() for loc in locations}
+					if python == "sh":	# 15.0.0 launcher form of the template: a standalone kit keeps its Python launcher
+						name = command.rsplit(" ", 1)[-1]
+						forms = {"sh %s %s" % (loc % "hook.sh", name) for loc in locations}
+						python = "python" if installer.PC.is_windows() else "python3"
 					if (not script or python not in ("python", "python3") or (args and not re.fullmatch(r"[\w-]+", args))
-					    or command not in {("%s -I %s %s" % (python, loc % script, args)).rstrip() for loc in locations}):
+					    or command not in forms):
 						raise ValueError("unsupported external hook command")
 					hook[field] = installer._external_hook_command(python, str(kit), str(root), script, args)
 					if installer._kit_hook_id(hook[field]) != (script, args):
@@ -137,28 +142,6 @@ def _timestamp(value, now):
 	return 0
 
 
-def _shell_activity(state, now):
-	"""Return shell guard times by protocol. Both post-hook and event-hook can emit a finish record."""
-	from smk.usage import command_audit
-	latest = {}
-	try:
-		raw = _read_local(state / command_audit.LOG)
-	except (OSError, ValueError, RuntimeError):
-		return latest
-	for line in raw.splitlines():
-		try:
-			row = json.loads(line, object_pairs_hook=installer._unique_object)
-		except (ValueError, RecursionError):
-			continue
-		if not isinstance(row, dict) or not isinstance(row.get("protocol"), str) or row.get("shape") not in command_audit.SHAPES:
-			continue
-		if row.get("event") not in ("start", "blocked") or row["shape"] in ("file-tool", "other-tool"):
-			continue
-		key = row["protocol"]
-		latest[key] = max(latest.get(key, 0), _timestamp(row.get("ts"), now))
-	return latest
-
-
 def _entries(settings, key):
 	"""Yield hook identities from grouped, flat and standalone provider settings."""
 	events = settings.get(key, {}) if key else settings
@@ -179,13 +162,12 @@ def _covers(current, expected):
 	return current == expected or installer._broader_matcher(current, expected)
 
 
-def _hook_rows(host, path, template, settings, records, activity, now):
-	"""Compare each template command independently. Only shell handlers can claim command audit evidence."""
+def _hook_rows(host, path, template, settings, records, now):
+	"""Compare each template command independently."""
 	if "version" in template and settings.get("version") != template["version"]:
 		raise ValueError("incompatible hooks version")
 	key = next((k for k in ("hooks", "session-master") if k in template), None)
 	current = list(_entries(settings, key))
-	protocol = "devin-local" if host == "devin-desktop" else host
 	rows = []
 	for event, matcher, command in _entries(template, key):
 		script, args = installer._kit_hook_id(command)
@@ -197,10 +179,6 @@ def _hook_rows(host, path, template, settings, records, activity, now):
 			seen = _timestamp(report.get("lastObservedAt"), now)
 			if seen:
 				source = "host-report"
-			if (script == "master.py" and args == "hook" and activity.get(protocol, 0) > seen
-			    and (event in ("pre_run_command", "beforeShellExecution", "preToolUse")
-			         or re.search(r"\b(Bash|run_command|run_shell_command|exec)\b", matcher))):
-				seen, source = activity[protocol], "command-audit"
 		trust = report.get("trustStatus")
 		enabled = report.get("enabled")
 		rows.append(dict(event=event, matcher=matcher, hook=(script + " " + args).strip(), configured="yes" if matches else "no",
@@ -212,9 +190,8 @@ def _hook_rows(host, path, template, settings, records, activity, now):
 
 
 def hook_status(root, kit, state, host=None, host_report=None, now=None):
-	"""Inspect project settings, a host snapshot and retained audit events without invoking hooks or hosts."""
+	"""Inspect project settings and a host snapshot without invoking hooks or hosts."""
 	now = time.time() if now is None else now
-	activity = _shell_activity(state, now)
 	records, hosts, warnings = {}, [], []
 	invalid = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError)
 	if host_report:
@@ -237,7 +214,7 @@ def hook_status(root, kit, state, host=None, host_report=None, now=None):
 			else:
 				definitions = _definitions(root, kit, name, provider)
 				settings = json.loads(_read_local(path), object_pairs_hook=installer._unique_object)
-				rows = _hook_rows(name, path, definitions, settings, records, activity, now)
+				rows = _hook_rows(name, path, definitions, settings, records, now)
 				count = sum(row["configured"] == "yes" for row in rows)
 				result.update(hooks=rows, configured="no" if not count else "yes" if count == len(rows) else "partial")
 		except invalid:
@@ -259,7 +236,7 @@ def cmd_hook_status(name, args):
 	if options.json:
 		print(json.dumps(report))
 		return
-	print("Project hooks (trust and enablement from --host-report, observations from host or local audit within 24h)")
+	print("Project hooks (trust, enablement and observations within 24h from --host-report)")
 	for warning in report["warnings"]:
 		print(warning)
 	if not report["hosts"]:

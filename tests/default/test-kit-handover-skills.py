@@ -51,10 +51,10 @@ class TestProviderHandoverSkills(unittest.TestCase):
 		self.assertEqual(installer.PROVIDER_HANDOVER_SKILLS["kimi"], (".kimi-code/skills/handover-session-master/SKILL.md", "Kimi Code"))
 
 	def test_takeover_paths(self):
-		"""Both notes variants retain the optional shortcut, individual reads and ownership checks."""
+		"""Both notes variants retain the claim, individual reads and ownership checks."""
 		for notes in (False, True):
 			text = installer._provider_handover_skill("gpt", "OpenAI Codex", notes=notes)
-			for fragment in ("fast_handover", "handover-start <session-name> --with-stats", "master.py claim <session-name>",
+			for fragment in ("master.py claim <session-name>",
 			                 "UNKNOWN", "proc-wait", "`inbox`", "`status-all`", "`t-list`", "`t-progress`", "`q-list`",
 			                 "`q-list --master`", "ack N", "file-locks", "q-show N", "q-handled N"):
 				self.assertIn(fragment, text)
@@ -68,7 +68,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 		skill = (templates / "skill-template.md").read_text(encoding="utf-8")
 		checklist = (templates / "master-handoff.md").read_text(encoding="utf-8").split("## Claim checklist")[1].split("## Work cycle")[0]
 		self.assertIn("Claim checklist", skill)
-		for command in ("todo-open.py", "q-list --master", "handover-start"):
+		for command in ("todo-open.py", "q-list --master"):
 			self.assertNotIn(command, skill)
 			self.assertIn(command, checklist)
 		master, worker = (templates / "brief-template.md").read_text(encoding="utf-8").split("```\n")[:2]

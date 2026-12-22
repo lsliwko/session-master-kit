@@ -67,9 +67,15 @@ def _ledger(agent, tokens, **extra):
 	return dict({"time": TS, "agent": agent, "tokens": tokens, "model": "opus", "kind": "?"}, **extra)
 
 
+def _reset_ledger():
+	"""Empty the ledger file and drop its database, so the next write accepts the emptied file."""
+	tkit.write(M.ledger_path(), "")
+	tkit.drop_ledger_database(state=M.STATE_DIR)
+
+
 def _totals(ledger, stats, **kw):
 	"""Write the fixture and return the shared function's result for the week."""
-	tkit.write(M.ledger_path(), "")
+	_reset_ledger()
 	lf.add_runs(M.ledger_path(), ledger)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), stats)
 	return DM.token_totals(stats, ledger, lo=NOW - 7 * 86400, hi=NOW + 60, **kw)
@@ -128,7 +134,7 @@ def test_dashboard_and_command_line_agree():
 	"""The dashboard windows and the report lines come from the same numbers for the same filters."""
 	led = [_ledger("t7-job-20261214", 1000, from_stats=True, agent_id="a1", transcript="agent-a1"), _ledger("lone", 100, model="haiku")]
 	st = [_stats("agent:T7 do the job:opus", 1100, file="x/subagents/agent-a1.jsonl")]
-	tkit.write(M.ledger_path(), "")
+	_reset_ledger()
 	lf.add_runs(M.ledger_path(), led)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), st)
 	weekly = DM._collect_window_breakdowns(st, None, led, now=NOW)["token_totals"]["weekly"]
@@ -143,7 +149,7 @@ def test_tokens_and_report_commands_print_the_totals():
 	import contextlib
 	import io
 	led = [_ledger("t7-job-20261214", 1000, from_stats=True, agent_id="a1", transcript="agent-a1")]
-	tkit.write(M.ledger_path(), "")
+	_reset_ledger()
 	lf.add_runs(M.ledger_path(), led)
 	_write(os.path.join(M.STATE_DIR, "session-stats.jsonl"), [_stats("agent:T7 do the job:opus", 1100, file="x/subagents/agent-a1.jsonl")])
 	for call in (lambda: REPORTING.tokens_report(7), lambda: REPORTING.report(days=7)):

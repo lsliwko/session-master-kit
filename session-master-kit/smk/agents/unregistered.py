@@ -27,9 +27,10 @@ def sync_status_done(decorated=True):
 		if e.get("kind") == "agent" and e.get("done"):
 			for n in {e.get("agent"), e.get("agent_id")} & owners:
 				results._agent_done_unlock_files(n, [e])
-	cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
-	        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)
-	        and registry.agent_state(e) not in registry.execution.RESERVED]
+	with processes.ps_snapshot():	# one process-table read for all launcher checks instead of one `ps -p` each
+		cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
+		        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)
+		        and registry.agent_state(e) not in registry.execution.RESERVED]
 	if not cand:
 		return []
 	newly = []
@@ -49,11 +50,11 @@ def forward_done_reports(hours=6, decorated=False):
 	Return the number of posts."""
 	now = time.time()
 	cand = []
-	for e in running.read_procs():
-		if (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
-		    registry.foreground_launcher_alive(e) or not status_files.status_final(e.get("status"), decorated)
-		    or registry.agent_state(e) in registry.execution.RESERVED):
-			continue
+	with processes.ps_snapshot():	# one process-table read for all launcher checks
+		live = [e for e in running.read_procs() if not (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
+		        registry.foreground_launcher_alive(e) or not status_files.status_final(e.get("status"), decorated)
+		        or registry.agent_state(e) in registry.execution.RESERVED)]
+	for e in live:
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it
 		if e.get("done") and e.get("done_by") != "status file":

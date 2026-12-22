@@ -40,16 +40,6 @@ def _fast_copies():
 	return st["answer"] or {"state": "unknown", "reason": "checking."}
 
 
-def _context_tuning_summary():
-	"""Return the active tuned master limits per model and the last recompute time (context_tuning.active_summary), or None."""
-	if shared.CT is None:
-		return None
-	try:
-		return shared.CT.active_summary(shared.M.STATE, shared.M.CONFIG)
-	except Exception:
-		return None
-
-
 def _provider_self_test(general_settings, stats_rows, force=False):
 	"""Run the provider self-test (at most every 10 minutes unless FORCE); never raises. See provider_self_test.py."""
 	if shared.PST is None or os.environ.get("MASTER_NO_SELF_TEST") == "1":
@@ -220,7 +210,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 
 	limits_settings = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)
 	limits = shared.P.context_limits(lock.get("provider") or latest_prov or shared.P.DEFAULT_PROVIDER, shared.M.CONFIG, limits_settings,
-	                          model=latest_model or None, state=shared.M.STATE)	# the tuned limit of the master's model, as the hook uses it
+	                          model=latest_model or None, state=shared.M.STATE)	# the limit for the master's model, as the hook uses it
 	log_path = os.path.join(shared.M.STATE, shared.CT.COMPACTIONS_FILE) if shared.CT else None
 
 	sources = {}
@@ -267,7 +257,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		requested = re.search(r"registered by master\.py brief, model ([^()]+)\)", reg.get("what") or "")
 		model = r.get("model") or reg.get("observed_model") or ""
 		cap_model = model or reg.get("requested_model") or reg.get("brief_model")
-		cap = shared.P.agent_limits(shared.M.CONFIG, prov, cap_model, limits_settings, (reg.get("context_limit") or {}).get("tokens"))[0]
+		own_limit = reg.get("context_limit") or {}
+		cap = shared.P.agent_limits(shared.M.CONFIG, prov, cap_model, limits_settings, own_limit.get("tokens"))[0]
+		limit_reason = str(own_limit.get("reason") or "") if own_limit.get("tokens") else ""
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
 		agent_sources[name] = {"transcript": r.get("file") or "", "status": shared.M.status_abspath(reg.get("status")) or ""}
@@ -286,8 +278,8 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			"last_tokens": last_c,
 			**_compactions(prov, r.get("agent_id") or reg.get("agent_id"), r.get("file"), "agent:" + name),
 			"peak_tokens": peak_c,
-			"soft": int(cap * 0.75),
 			"cap": cap,
+			"cap_note": "" if limit_reason.startswith("estimate") or not limit_reason else "task override",
 			"pct": min(100, int(last_c * 100 / max(cap, 1))),
 			"requests": int(r.get("requests") or 0),
 			"tokens_total": int(r.get("total_in") or 0) + int(r.get("output") or 0) or None,
@@ -304,12 +296,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		**_compactions(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,
 		               owner_id or master_row.get("session"), master_row.get("file"), "master"),
 		**latest_timing,
-		"soft": int(limits["master_soft"]),
 		"hard": int(limits["master_context"]),
 		"model": latest_model,
 		"provider": latest_prov,
-		"tuned": bool(limits.get("tuned")),
-		"tuning": _context_tuning_summary(),
 		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
 		"mcp_load": _mcp_load(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,
 		                      owner_id or master_row.get("session"), master_row.get("file")),

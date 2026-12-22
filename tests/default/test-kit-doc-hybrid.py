@@ -11,6 +11,8 @@ import sqlite3
 import sys
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 fixture = runpy.run_path(str(Path(__file__).with_name("test-kit-question-embeddings.py")))
 
@@ -83,17 +85,14 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.api.sent, [self.query])
 
 	def test_score_parity(self):
-		"""Both dot products preserve cosine scores, ties and fused keyword order."""
+		"""The dot product preserves cosine scores, ties and fused keyword order."""
 		self.api.answer = lambda _: [-3.0, 4.0]
 		prepared = self.hybrid.prepare(self.db, **self.options)
-		with patch.object(math, "sumprod", None, create=True):
-			fallback = self.rank(prepared=prepared)
-		self.assertEqual([(row[3], row[5]) for row in fallback[0]],
+		with patch.object(math, "sumprod", wraps=math.sumprod) as dot:
+			ranked = self.rank(prepared=prepared)
+			self.assertEqual(dot.call_count, 3)
+		self.assertEqual([(row[3], row[5]) for row in ranked[0]],
 		                 [("Parking", 0.8), ("Repairs", 0.8), ("Transport", -0.6)])
-		if hasattr(math, "sumprod"):
-			with patch.object(math, "sumprod", wraps=math.sumprod) as dot:
-				self.assertEqual(self.rank(prepared=prepared), fallback)
-				self.assertEqual(dot.call_count, 3)
 
 	def test_invalid_cached_vectors(self):
 		"""Truncated and zero vectors are skipped without losing healthy matches."""
@@ -148,25 +147,23 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.api.sent, [])
 
 	def test_cmd_q(self):
-		"""Ordinary queries blend both rankings. Both keyword-only spellings skip model calls."""
-		for flags in (["--no-helper"], ["--no-hybrid"], [], ["--hybrid"]):
+		"""Ordinary queries blend both rankings. The keyword-only flag skips model calls."""
+		for flags in (["--no-hybrid"], [], ["--hybrid"]):
 			args = self.cli.parse_args(["q", self.query] + flags)
 			with redirect_stdout(io.StringIO()) as output:
 				args.f(args, c=self.db)
 			self.assertEqual("Transport" in output.getvalue(), not flags or "--hybrid" in flags)
 		self.assertEqual(self.api.sent, [self.query, self.query])
-		for other in ("--helper", "--no-helper", "--no-hybrid"):
-			with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-				self.cli.parse_args(["q", self.query, "--hybrid", other])
+		with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+			self.cli.parse_args(["q", self.query, "--hybrid", "--no-hybrid"])
 
 	def test_semantic_switch(self):
 		"""A docs opt-out wins over explicit hybrid requests, independently of Questions."""
 		self.api.save(semantic_docs=False, semantic_questions=True)
-		for flags in ([], ["--hybrid"], ["--helper"]):
+		for flags in ([], ["--hybrid"]):
 			args = self.cli.parse_args(["q", self.query] + flags)
-			with redirect_stdout(io.StringIO()) as output, patch.object(self.cli, "_helper_module") as helper:
+			with redirect_stdout(io.StringIO()) as output:
 				self.assertEqual(args.f(args, c=self.db), len(self.keyword))
-				helper.assert_not_called()
 			self.assertIn("Repairs", output.getvalue())
 			self.assertNotIn("Transport", output.getvalue())
 		self.api.transport.assert_not_called()
@@ -186,21 +183,6 @@ class HybridDocs(unittest.TestCase):
 		self.addCleanup(self.db.rollback)
 		self.assertNotIn("Transport", [row[3] for row in self.rank()[1]])
 		self.assertEqual(self.api.sent, [self.query, self.query])
-
-	def test_shared_query(self):
-		"""The MCP worker uses a guarded row factory and the same CLI entry point."""
-		from smk.dashboard import index
-		self.addCleanup(setattr, self.db, "row_factory", self.db.row_factory)
-		for option in (None, False, True):
-			params = {"query": self.query}
-			if option is not None:
-				params["hybrid"] = option
-			op, options = index.query_options("docs", params)
-			result = index._query(self.cli, self.db, "docs", op, lambda path: path.startswith("docs/"), **options)
-			self.assertEqual("Transport" in result["text"], option is not False)
-			self.assertEqual("doc-search.py useful " in result["text"], option is not False)
-			self.assertEqual(result["count"], 3 if option is not False else 2)
-		self.assertEqual(self.api.sent, [self.query] * 2)
 
 	def test_report(self):
 		"""Use the printed command once. Unanswered, failed and keyword-only searches cannot create a rating."""
@@ -249,8 +231,7 @@ class HybridDocs(unittest.TestCase):
 			self.assertNotIn(text, saved)
 
 	def test_six_results(self):
-		"""A keyword hit at hybrid rank five can be reported from either the CLI or MCP worker."""
-		from smk.dashboard import index
+		"""A keyword hit at hybrid rank five can be reported from the CLI output."""
 		from smk.search import doc_feedback
 		state = Path(self.cli.STATE, "docs-usefulness.json")
 		state.unlink(missing_ok=True)
@@ -264,13 +245,10 @@ class HybridDocs(unittest.TestCase):
 		args = self.cli.parse_args(["q", "garage", "-k", "6"])
 		with redirect_stdout(io.StringIO()) as output:
 			self.assertEqual(args.f(args, c=self.db), 6)
-		op, options = index.query_options("docs", {"query": "garage", "limit": 6})
-		mcp = index._query(self.cli, self.db, "docs", op, lambda path: path.startswith("docs/"), **options)
-		self.assertEqual(mcp["count"], 6)
-		for text in (output.getvalue(), mcp["text"]):
-			self.assertIn(third, text.split("## ")[5])
-			doc_feedback.report(self.cli.STATE, "home", text.split()[-2], 5)
-		self.assertEqual(doc_feedback.summary(self.cli.STATE)["losses"], 2)
+		text = output.getvalue()
+		self.assertIn(third, text.split("## ")[5])
+		doc_feedback.report(self.cli.STATE, "home", text.split()[-2], 5)
+		self.assertEqual(doc_feedback.summary(self.cli.STATE)["losses"], 1)
 
 	def test_paired_documents(self):
 		"""Handle duplicate sections, both kinds of tie, loss, reordered reports and expiration."""
@@ -287,17 +265,6 @@ class HybridDocs(unittest.TestCase):
 			for i, result in [(3, 1), (4, 4), (2, 5), (1, 6)]:
 				feedback.report(state, "other", tokens[i], result)
 		self.assertEqual(feedback.summary(state, "all"), dict(eligible=5, reports=4, coverage_pct=80, wins=1, ties=2, losses=1))
-
-	def test_transport_validation(self):
-		"""Accept only a boolean for docs q and advertise it only on search_docs."""
-		from smk.dashboard import index
-		from smk.search import search_mcp
-		self.assertEqual(search_mcp.schema("docs")["properties"]["hybrid"]["type"], "boolean")
-		self.assertGreaterEqual(search_mcp.schema("docs")["properties"]["limit"]["maximum"], 6)
-		self.assertNotIn("hybrid", search_mcp.schema("code")["properties"])
-		for kind, op, value in (("docs", "q", "true"), ("docs", "q", 1), ("docs", "toc", True), ("code", "q", True)):
-			with self.assertRaises(ValueError):
-				index.query_options(kind, {"op": op, "query": self.query, "hybrid": value})
 
 	def test_disabled(self):
 		"""No model, missing cache and disabled providers result in ordinary keyword output."""

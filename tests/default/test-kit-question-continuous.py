@@ -1,11 +1,14 @@
 """Continuous questions stay open until the user clears the flag in the dashboard; every closing write is refused meanwhile."""
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dashfix as F
 from dash_request import Client
@@ -196,7 +199,7 @@ class QuestionContinuous(unittest.TestCase):
 		self.ledger.api.create_snapshot()
 		folder = os.path.dirname(self.ledger.ledger_path())
 		self.assertTrue([name for _, _, files in os.walk(folder) for name in files if name.endswith(".past")], "no .past file written")
-		shown = F.cli("q-show", n, check=True)[1]
+		shown = F.cli("q-show", n, "--full", check=True)[1]
 		self.assertIn("Continuous: yes", shown)
 		for text in ("Status thread for the nightly run?", "Any news 0?", "Nightly update 0", "Nightly update 3"):
 			self.assertIn(text, shown)
@@ -225,6 +228,34 @@ class QuestionContinuous(unittest.TestCase):
 		self.send("PATCH", n, "/title", dict(body, title="Stale title", revision=renamed), 409)
 		self.assertEqual((self.get(n)["title"], self.get(n)["continuous"]), ("Release notes, weekly", False))
 		self.assertIn("Release notes, weekly", F.cli("q-show", n, check=True)[1])
+
+	def blocked_question(self, title):
+		"""A new task and a master question that blocks it: (task number, question number)."""
+		tid = int(re.search(r"added T(\d+)", F.cli("t-add", "--title", title, "Waits for " + title, check=True)[1]).group(1))
+		out = F.cli("q-add", "--title", title, "--blocks", tid, "Which way? (a) left (b) right", check=True)[1]
+		n = int(re.search(r"added Q(\d+)", out).group(1))
+		self.assertIn("waiting: question", F.cli("t-show", tid, check=True)[1])
+		return tid, n
+
+	def test_partial_answer_keeps_tasks_waiting(self):
+		"""Q681 4: an answer to a continuous question leaves its tasks waiting; the same answer to a plain question frees them."""
+		held, n = self.blocked_question("Held")
+		self.flag(n, True)
+		self.send("POST", n, "/answer", {"answer": "a", "revision": self.get(n)["revision"]})
+		self.assertIn("waiting: question", F.cli("t-show", held, check=True)[1])
+		freed, m = self.blocked_question("Freed")
+		self.send("POST", m, "/answer", {"answer": "a", "revision": self.get(m)["revision"]})
+		self.assertNotIn("waiting: question", F.cli("t-show", freed, check=True)[1])
+
+	def test_one_inbox_post_per_answer(self):
+		"""Q681 3: an answer that also frees a task makes one inbox post, which names the answer."""
+		tid, n = self.blocked_question("Posts")
+		before = len(self.ledger.M.read_inbox()[0])
+		self.send("POST", n, "/answer", {"answer": "b", "revision": self.get(n)["revision"]})
+		self.assertNotIn("waiting: question", F.cli("t-show", tid, check=True)[1])
+		posts = self.ledger.M.read_inbox()[0][before:]
+		self.assertEqual(len(posts), 1, posts)
+		self.assertIn(f"Answer for Q{n}", json.dumps(posts[0]))
 
 	def test_ledger_without_the_event(self):
 		"""Questions of an older ledger have no flag and keep their usual turns."""

@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Command-line helper behind the root-folder scripts tasks-add, tasks-list, dashboard and update (.sh and .bat; Python 3.8+, standard library only).
+"""Command-line helper of the kit checkout: dashboard and update (Python 3.12+, standard library only).
 
-  python3 -I session-master-kit/kit_cli.py tasks-add  [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [TEXT ...]
-  python3 -I session-master-kit/kit_cli.py tasks-list [--dir PROJECT] [--project LABEL] [--all] [--full | --flat] [--paused] [--only-provider PROVIDER]
   python3 -I session-master-kit/kit_cli.py dashboard  [--dir PROJECT] [--port N] [--stop] [--foreground]
   python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]
 
-PROJECT is the project the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory). tasks-add, tasks-list and
-dashboard run the kit installed in PROJECT/session-master-kit/. update works from the kit checkout that contains this file: it
+PROJECT is the project the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory). dashboard runs the kit installed in PROJECT/session-master-kit/. update works from the kit checkout that contains this file: it
 downloads the newest kit archive (https://github.com/lsliwko/session-master-kit/archive/refs/heads/main.zip, or the URL in
 $SESSION_MASTER_UPDATE_URL; no git needed), unpacks it into a temporary folder and runs its `master.py install PROJECT`, which keeps
 the project's own configuration, plugins and briefs. --no-pull installs from this checkout as it is, without downloading.
@@ -60,7 +57,7 @@ def installed_master(project):
 	"""Return the path of PROJECT/session-master-kit/master.py; exit with a hint when the kit is not installed there."""
 	p = os.path.join(project, "session-master-kit", "master.py")
 	if not os.path.isfile(p):
-		sys.exit("no kit installed in %s (expected session-master-kit/master.py); run update.sh/update.bat --dir %s first" % (project, project))
+		sys.exit("no kit installed in %s (expected session-master-kit/master.py); run `kit_cli.py update --dir %s` first" % (project, project))
 	return p
 
 
@@ -81,47 +78,6 @@ def split_opts(args, names, flags=()):
 			rest.append(a)
 			i += 1
 	return opts, rest
-
-
-def cmd_tasks_add(args):
-	"""Add a task to the project's task ledger with `master.py t-add`; --project sets the task's project label. Without a label the
-	task is stored as "(master decides)" and a post asks the master session to set the project. Return the exit code."""
-	opts, rest = split_opts(args, ("--dir", "--project", "--title", "--source", "--after"))
-	if not opts.get("--title"):
-		sys.exit("usage: tasks-add [--dir PROJECT] [--project LABEL] --title TITLE [--source S] [--after DEPENDENCIES] [TEXT ...]")
-	master = installed_master(project_dir(opts.get("--dir")))
-	argv = [sys.executable, "-I", master, "t-add", "--title", opts["--title"]]
-	if opts.get("--source"):
-		argv += ["--source", opts["--source"]]
-	if "--after" in opts:
-		argv += ["--after", opts["--after"]]
-	argv.append(" ".join(rest) if rest else opts["--title"])
-	env = dict(os.environ)
-	if opts.get("--project"):
-		env["MASTER_TASK_PROJECT"] = opts["--project"]
-	if env.get("MASTER_TASK_PROJECT"):
-		return subprocess.call(argv, env=env)
-	kit = os.path.dirname(master)
-	providers = _KL.providers(KIT_DIR)
-	if providers.configured_project_name(providers.load_config(os.path.dirname(kit), kit)):
-		return subprocess.call(argv, env=env)
-	env["MASTER_TASK_PROJECT"] = "(master decides)"	# ledger.PROJECT_UNDECIDED
-	code = subprocess.call(argv, env=env)
-	if code == 0:
-		subprocess.call([sys.executable, "-I", master, "post", "--from", "tasks-add", f"New task without a project: {opts['--title']}. "
-		                 "Set it now: find it with `master.py t-list --unassigned`, then `master.py t-project N NAME`"], env=env)
-	return code
-
-
-def cmd_tasks_list(args):
-	"""Print the current (open) tasks of the project with `master.py t-list`; --all adds the closed ones. Return the exit code."""
-	opts, rest = split_opts(args, ("--dir", "--project", "--only-provider"), ("--all", "--full", "--flat", "--paused"))
-	if rest:
-		sys.exit("usage: tasks-list [--dir PROJECT] [--project LABEL] [--all] [--full | --flat] [--paused] [--only-provider PROVIDER]")
-	argv = [sys.executable, "-I", installed_master(project_dir(opts.pop("--dir", None))), "t-list"]
-	for name, value in opts.items():
-		argv += [name] if value is True else [name, value]
-	return subprocess.call(argv)
 
 
 def _port_open(port):
@@ -196,7 +152,7 @@ def stopped_marker(state):
 
 def cmd_dashboard(args):
 	"""Start the dashboard detached (or stop it with --stop, or run it in this terminal with --foreground) and print its URL."""
-	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--foreground", "--takeover"))
+	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--foreground", "--takeover", "--own"))
 	if rest:
 		sys.exit("usage: dashboard [--dir PROJECT] [--port N] [--stop] [--foreground]")
 	project = project_dir(opts.get("--dir"))
@@ -225,7 +181,7 @@ def cmd_dashboard(args):
 					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
 				return code
 			running = ownership.find(state, project, port, starting=True)
-			if not running and port is None:
+			if not running and port is None and not opts.get("--own"):	# --own: the project's server, the one writer of its ledger
 				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
 			if running:
 				print("dashboard already running (pid %d): http://127.0.0.1:%d/v2/dashboard" % (running[1], running[0]))
@@ -246,6 +202,197 @@ def cmd_dashboard(args):
 	except (OSError, subprocess.TimeoutExpired) as ex:
 		print("dashboard: %s" % ex)
 		return 1
+
+
+START_LOGS, START_LOG_CAP = 20, 256 << 10
+
+
+def _port_holder_text(port):
+	"""Who listens on 127.0.0.1:PORT (pid and name), from the system's own tools; '' when free or unknown."""
+	if not port or not _port_open(port):
+		return ""
+	argv = (["netstat", "-ano", "-p", "tcp"] if PC.is_windows() else ["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN"])
+	try:
+		out = subprocess.run(argv, capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+	except (OSError, subprocess.TimeoutExpired):
+		return "in use (holder unknown)"
+	rows = [ln for ln in out.splitlines() if (":%d " % port) in ln or (":%d\t" % port) in ln or ln.endswith(":%d" % port)] if PC.is_windows() else out.splitlines()[1:]
+	return "in use by " + ("; ".join(" ".join(r.split()[-2:]) if PC.is_windows() else " ".join(r.split()[:2]) for r in rows[:3]) or "unknown")
+
+
+class _StartLog:
+	"""One start attempt of the SMK server: steps with durations, written to <state>/server-start/ (last START_LOGS kept)."""
+
+	def __init__(self, project, reason):
+		"""Start the log with the time, the kit, the Python version and the reason."""
+		self.t0, self.lines, self.result = time.monotonic(), [], None
+		self.project, self.state = project, None
+		self.add("time %s, kit %s, python %s (%s)" % (time.strftime("%Y-%m-%d %H:%M:%S %z"), _kit_version_text(), sys.version.split()[0], sys.executable))
+		self.add("project %s; command %s; reason %s" % (project, " ".join(sys.argv), reason or "by hand"))
+
+	def add(self, text):
+		"""Append TEXT with the milliseconds since the start."""
+		self.lines.append("[%6.0f ms] %s" % ((time.monotonic() - self.t0) * 1000, text))
+
+	def finish(self, ok, what, todo=""):
+		"""Write the log file with its RESULT line first; return the path."""
+		self.result = "RESULT %s: %s%s" % ("ok" if ok else "failed", what, (" -- " + todo) if todo else "")
+		folder = os.path.join(self.state or os.environ.get("SESSION_MASTER_DIR") or os.path.join(os.path.expanduser("~"), ".cache",
+		                      "claude-master", os.path.basename(self.project.rstrip(os.sep))), "server-start")
+		path = os.path.join(folder, "%s-%d.log" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+		text = (self.result + "\n" + "\n".join(self.lines) + "\n")[:START_LOG_CAP]
+		try:
+			os.makedirs(folder, exist_ok=True)
+			with open(path, "w", encoding="utf-8") as f:
+				f.write(text)
+			for old in sorted(n for n in os.listdir(folder) if n.endswith(".log"))[:-START_LOGS]:
+				os.remove(os.path.join(folder, old))
+		except OSError as ex:
+			path = "(not written: %s)" % ex
+		return path
+
+
+def cmd_server(args):
+	"""Start the SMK server of a project (dashboard + API) or say that it runs; --stop stops it; --status only reports (exit 0 running,
+	1 not running) and never starts one; every start attempt writes a start log."""
+	opts, rest = split_opts(args, ("--dir", "--port", "--reason"), ("--stop", "--start", "--quiet", "--status"))
+	if rest or (opts.get("--status") and (opts.get("--stop") or opts.get("--start"))):
+		sys.exit("usage: server [--dir PROJECT] [--port N] [--stop | --status]")
+	project = project_dir(opts.get("--dir"))
+	if opts.get("--status"):
+		try:
+			kit = os.path.dirname(installed_master(project))
+		except SystemExit as ex:
+			print("SMK server not running: no installed kit in %s (%s)" % (project, ex))
+			return 1
+		port = opts.get("--port")
+		running = ownership.find(os.path.join(kit, ".state"), project, *([int(port)] if port and port.isdigit() else []))
+		if running and PC.pid_alive(running[1]):
+			print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
+			return 0
+		print("SMK server not running for %s" % project)
+		return 1
+	if opts.get("--stop"):
+		return cmd_dashboard(["--dir", project, "--stop"] + (["--port", opts["--port"]] if opts.get("--port") else []))
+	log, quiet = _StartLog(project, opts.get("--reason")), bool(opts.get("--quiet"))
+
+	def fail(what, todo):
+		"""Finish the log as failed and print the reason and the next step."""
+		path = log.finish(False, what, todo)
+		print("SMK server did not start: %s. %s. Start log: %s" % (what, todo, path), file=sys.stderr)
+		if not quiet:
+			print("\n".join(log.lines), file=sys.stderr)
+		return 1
+
+	if sys.version_info < (3, 12):
+		log.add("python %s is older than 3.12" % sys.version.split()[0])
+		return fail("Python %s is too old" % sys.version.split()[0], "install Python 3.12 or newer and run the kit with it")
+	try:
+		master = installed_master(project)
+	except SystemExit as ex:
+		log.add("no kit in the project: %s" % ex)
+		return fail("no installed kit in %s" % project, "install the kit into the project")
+	kit = os.path.dirname(master)
+	env = _child_env(kit, project)
+	t = time.monotonic()
+	try:
+		r = subprocess.run([sys.executable, "-I", os.path.join(kit, "dashboard.py"), "--startup-check", "--report"], env=env, cwd=project,
+		                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		log.add("startup check could not run: %s" % ex)
+		return fail("the startup check did not run", "see the start log")
+	log.add("startup check: exit %d in %.0f ms" % (r.returncode, (time.monotonic() - t) * 1000))
+	report = None
+	for line in reversed(r.stdout.splitlines()):
+		try:
+			report = json.loads(line)
+			break
+		except ValueError:
+			continue
+	if isinstance(report, dict):
+		log.state = report.get("state")
+		for k in ("state", "state_writable", "free_mb", "ledger", "ledger_bad_line", "ledger_error", "database", "database_schema",
+		          "database_check", "master"):
+			if k in report:
+				log.add("%s: %s" % (k, report[k]))
+	if r.returncode or not isinstance(report, dict):
+		log.add("output of the startup check:\n" + (r.stdout[-4000:] + r.stderr[-8000:]).rstrip())
+		last = (r.stderr.strip().splitlines() or ["exit %d" % r.returncode])[-1]
+		return fail("startup check failed (%s)" % last[:200], "fix the reported error (configuration, kit files or Python), then start again")
+	if not report.get("state_writable"):
+		return fail("the state folder %s is not writable" % report.get("state"), "give this user write access to it")
+	if isinstance(report.get("free_mb"), int) and report["free_mb"] < 50:
+		return fail("only %d MB free in the state folder" % report["free_mb"], "free disk space")
+	if report.get("ledger_bad_line"):
+		return fail("damaged ledger line %s" % report["ledger_bad_line"].split(":", 1)[0], "restore the ledger file from git or fix that line")
+	if str(report.get("database_check", "ok")) not in ("ok",):
+		log.add("damaged database: moved aside on the next write and rebuilt from the ledger")
+	state_kit = os.path.join(kit, ".state")
+	running = ownership.find(state_kit, project)
+	if running:
+		log.add("already running: pid %d port %d" % (running[1], running[0]))
+		log.finish(True, "already running at http://127.0.0.1:%d (pid %d)" % (running[0], running[1]))
+		print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
+		return 0
+	port = opts.get("--port")
+	if not port:
+		try:
+			with open(os.path.join(report["state"], "dashboard-port"), encoding="utf-8") as f:
+				port = f.read().strip()
+		except OSError:
+			port = None
+	holder = _port_holder_text(int(port)) if port and port.isdigit() else ""
+	log.add("port %s%s" % (port or "auto (from 8765)", (": " + holder) if holder else ": free"))
+	if holder and not opts.get("--port"):
+		port = None	# the remembered port is taken: the server picks the next free one
+	import contextlib, io
+	buf = io.StringIO()
+	t = time.monotonic()
+	with contextlib.redirect_stdout(buf):
+		code = cmd_dashboard(["--dir", project, "--own"] + (["--port", port] if port else []))
+	log.add("start: exit %d in %.0f ms: %s" % (code, (time.monotonic() - t) * 1000, buf.getvalue().strip()))
+
+	def may_run():
+		"""False when no server of the project lives and no other start is under way: waiting cannot help."""
+		try:
+			with PC.state_files().locked(os.path.join(state_kit, "dashboard"), wait=0):
+				return any(ownership.state_of(ownership.read(path), number, project, os.path.join(kit, "dashboard.py")) != "dead"
+				           for number, path in ownership.records(state_kit))
+		except OSError:	# another start holds the lock
+			return True
+
+	def wait_running(seconds):
+		"""The running server of the project within SECONDS (its ownership probe can miss a busy, just started server); else None."""
+		until = time.monotonic() + seconds
+		while True:
+			found = ownership.find(state_kit, project)
+			if found and PC.pid_alive(found[1]):
+				return found
+			if time.monotonic() >= until or not may_run():
+				return None
+			time.sleep(0.2)
+
+	if code:	# starts at the same time: one server wins, the others report it
+		running = wait_running(10.0)
+		if running:
+			log.add("another start won: pid %d port %d" % (running[1], running[0]))
+			log.finish(True, "already running at http://127.0.0.1:%d (pid %d)" % (running[0], running[1]))
+			print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
+			return 0
+	if code:
+		tail = ""
+		for name in sorted((n for n in os.listdir(state_kit) if n.startswith("dashboard-") and n.endswith(".log")), key=lambda n: os.path.getmtime(os.path.join(state_kit, n)))[-1:]:
+			with open(os.path.join(state_kit, name), encoding="utf-8", errors="replace") as f:
+				tail = f.read()[-6000:]
+		log.add("last output of the server:\n" + tail.rstrip())
+		return fail(buf.getvalue().strip() or "the server exited at start", "see the last output in the start log")
+	time.sleep(0.2)
+	running = wait_running(10.0)
+	if not running:
+		return fail("the server died right after the start", "see the last output in the start log")
+	log.finish(True, "started at http://127.0.0.1:%d (pid %d)" % (running[0], running[1]))
+	print("SMK server started at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
+	return 0
 
 
 UPDATE_URL = "https://github.com/lsliwko/session-master-kit/archive/refs/heads/main.zip"
@@ -403,7 +550,7 @@ def _kit_version_text():
 def main(argv=None):
 	"""Dispatch the sub-command named by the first argument and return its exit code."""
 	a = list(sys.argv[1:] if argv is None else argv)
-	cmds = {"tasks-add": cmd_tasks_add, "tasks-list": cmd_tasks_list, "dashboard": cmd_dashboard, "update": cmd_update}
+	cmds = {"dashboard": cmd_dashboard, "server": cmd_server, "update": cmd_update}
 	if not a or a[0] in ("-h", "--help") or a[0] not in cmds:
 		print("Session Master Kit " + _kit_version_text())
 		print(__doc__)

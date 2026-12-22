@@ -397,7 +397,7 @@ def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuse
 	"""Run the archiving routines (master-only + fencing-token enforced).
 
 	Each target is first previewed read-only without GUARD. A target with nothing due keeps its preview as the result. Otherwise
-	the target runs again under its own GUARD hold, after the master check, and plans from the files as they are then. A preview
+	the target runs again under its own GUARD hold (statistics: under their own lock), after the master check, and plans from the files as they are then. A preview
 	that fails also falls back to the guarded run, which reports the error or recovers as before."""
 	sel = tuple(targets) if targets else ALL_TARGETS
 	for t in sel:
@@ -437,6 +437,9 @@ def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuse
 		with locking.master_guard(M.GUARD, dry_run):
 			if not dry_run:
 				_check_master()
+			if name != "stats":
+				results[name] = step(dry_run)
+		if name == "stats":	# every writer of the statistics takes their own lock: the long rewrite needs no GUARD
 			results[name] = step(dry_run)
 	return results
 

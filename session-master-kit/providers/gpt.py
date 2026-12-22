@@ -62,7 +62,8 @@ class GptProvider(Provider):
 	SKILL_LABEL = "OpenAI Codex"
 	COMPACT_COMMAND = "/compact"
 	MODEL_SWITCH_COMMAND = "/model"
-	COMPACT_SETTING = "model_auto_compact_token_limit = <hard> in the Codex config.toml"
+	COMPACT_SETTING = "model_auto_compact_token_limit = <hard + 34000> in the Codex config.toml (sub-agents: `codex -c` per run)"
+	AGENT_COMPACT_FLAG = ("-c", "model_auto_compact_token_limit={window}")
 	MODEL_WINDOWS = {"gpt-6": 272000, "gpt-6.2-sol": 500000, "gpt-6.1-sol": 500000, "gpt-6.1-terra": 500000,
 	                 "gpt-5": 400000, "codex": 400000, "o3": 200000}
 	HELPER_CLI = {"bins": ("codex", "codex-cli"), "model": "", "model_flag": ["-m"],
@@ -645,26 +646,8 @@ class GptProvider(Provider):
 			if len(data) > 262144:
 				return unknown
 			text = data.decode("utf-8-sig")
-			try:
-				import tomllib
-			except ImportError:  # Python 3.8-3.10: accept only simple scalar settings.
-				if '"""' in text or "'''" in text:
-					return unknown
-				config = {"agents": {}}
-				section = ""
-				for line in text.splitlines():
-					key, _, value = line.partition("#")[0].strip().partition("=")
-					if key.startswith("["):
-						section = key.strip()
-					elif not section and key.strip() == "approval_policy":
-						match = re.fullmatch(r"""(['"])([\w-]+)\1""", value.strip())
-						config["approval_policy"] = match[2] if match else None
-					elif section == "[agents]" or (not section and key.startswith("agents.")):
-						name = key.strip().partition(".")[2] if not section else key.strip()
-						if name in ("max_concurrent_threads_per_session", "max_threads"):
-							config["agents"][name] = int(value)
-			else:
-				config = tomllib.loads(text)
+			import tomllib
+			config = tomllib.loads(text)
 			result = {}
 			if "approval_policy" in config:
 				result["policy"] = config["approval_policy"]

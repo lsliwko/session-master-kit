@@ -20,6 +20,8 @@ import urllib.error
 
 import fixture_cli
 
+os.environ.setdefault("SESSION_MASTER_SERVER", "off")	# writes run in-process; the server checks turn it on for their own copy
+
 SRC = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="kitdashdata-")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)  # also after a failed run
@@ -65,9 +67,22 @@ def cli(*args, check=False):
 		scope = changed_files({path: json.dumps(entries)})
 	with scope:
 		r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
-	out = (r.stdout + r.stderr).decode("utf-8", "replace")
+	out = (r.stdout + r.stderr).decode("utf-8", "replace").replace("\r\n", "\n")	# Windows consoles end lines with CR LF
 	if check and r.returncode:
 		raise RuntimeError("master.py %s failed: %s" % (" ".join(map(str, args)), out))
+	return r.returncode, out
+
+
+_ASK = ("import sys; sys.path.insert(0, sys.argv[1]); import master; "
+        "print('Q%s saved' % master._submod('ledger').chat_write('ask', None, sys.argv[2], sys.argv[3] or None, topic=sys.argv[4] or None))")
+
+
+def ask(text, project="", topic=""):
+	"""Start an author question in a separate process, as the dashboard does; return (exit code, output)."""
+	r = fixture_cli.run([sys.executable, "-I", "-c", _ASK, KIT, text, project, topic], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+	out = (r.stdout + r.stderr).decode("utf-8", "replace")
+	if r.returncode:
+		raise RuntimeError("author question failed: " + out)
 	return r.returncode, out
 
 
@@ -76,6 +91,9 @@ def write_jsonl(path, rows):
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	with open(path, "w", encoding="utf-8") as f:
 		f.write("".join(json.dumps(r) + "\n" for r in rows))
+	if os.path.abspath(path) == os.path.abspath(ENV["MASTER_LEDGER_FILE"]):
+		import kit as tkit
+		tkit.drop_ledger_database(state=STATE)	# a rewritten ledger file is accepted as it is: the next command rebuilds the database
 
 
 def session_row(session, kind, model, start_off, fresh, total_in=None, provider="claude", **extra):
@@ -251,6 +269,7 @@ class changed_files:
 				os.makedirs(os.path.dirname(path), exist_ok=True)
 				with open(path, "w", encoding="utf-8") as f:
 					f.write(text)
+		self._accept_ledger()
 		return self
 
 	def __exit__(self, *exc):
@@ -262,7 +281,14 @@ class changed_files:
 			else:
 				with open(path, "w", encoding="utf-8") as f:
 					f.write(text)
+		self._accept_ledger()
 		return False
+
+	def _accept_ledger(self):
+		"""A rewritten ledger file is accepted as it is, as in write_jsonl: the next command rebuilds the database from it."""
+		if any(os.path.abspath(path) == os.path.abspath(ENV["MASTER_LEDGER_FILE"]) for path in self.files):
+			import kit as tkit
+			tkit.drop_ledger_database(state=STATE)
 
 
 def jsonl_text(rows):

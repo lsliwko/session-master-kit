@@ -13,6 +13,7 @@ from smk.session import home
 from smk.session import inbox
 from smk.session import keepawake
 from smk.session import locking
+from smk.session import server_client
 
 
 def usage_text():
@@ -151,6 +152,10 @@ def main():
 		home.PROJECTS.selected = key
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
+	if c is not None and not c.hook and server_client.enabled(cmd, args[1:]):	# a write: the server runs it (one writer)
+		sys.exit(server_client.forward(home, args))
+	if c is None and cmd in loader.PLUGIN_CMDS and loader.PLUGIN_CMDS[cmd].get("writes") and server_client.enabled(cmd, args[1:], True):
+		sys.exit(server_client.forward(home, args))
 	if cmd != "hook-status" and "--dry-run" not in args:
 		inbox.recover_archive()
 	if c is None:

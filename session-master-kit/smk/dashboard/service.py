@@ -49,18 +49,18 @@ def _last_port():
 		return None
 
 
-def _kit_cli(env, *args):
-	"""Run kit_cli.py dashboard ARGS for this project with ENV; raise OSError on failure."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(home.KIT_DIR, "kit_cli.py"), "dashboard", *args, "--dir", home.PROJECT], env=env,
+def _kit_cli(env, *args, command="dashboard", extra=()):
+	"""Run kit_cli.py COMMAND ARGS for this project with ENV; raise OSError on failure."""
+	r = subprocess.run([sys.executable, "-I", os.path.join(home.KIT_DIR, "kit_cli.py"), command, *args, *extra, "--dir", home.PROJECT], env=env,
 	                   stdin=subprocess.DEVNULL, capture_output=True, timeout=services.START_TIMEOUT, **PC.text_kwargs())
 	if r.returncode:
 		raise OSError(" ".join((r.stdout + r.stderr).split()) or "exit %d" % r.returncode)
 
 
 def start(env):
-	"""Start the dashboard detached on its last port, with ENV."""
+	"""Start the SMK server (dashboard + API) detached on its last port, with ENV; the attempt writes a start log."""
 	port = _PORT.get("port") or _last_port()
-	_kit_cli(env, *(["--port", str(port)] if port else []))
+	_kit_cli(env, *(["--port", str(port)] if port else []), command="server", extra=("--start", "--quiet", "--reason", "master service"))
 
 
 def stop():

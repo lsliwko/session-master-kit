@@ -143,23 +143,16 @@ class SmallScripts(unittest.TestCase):
 		self.assertTrue(os.path.exists(os.path.join(PROJ, "cfgstate", "claude-statusline.json")))
 
 	def test_kit_cli(self):
-		"""Usage text, option errors, tasks-add without a kit, dashboard stop/port errors, update guards."""
+		"""Usage text, option errors, dashboard without a kit, dashboard stop/port errors, update guards."""
 		rc, o, _ = run("kit_cli.py", [])
 		self.assertEqual(rc, 0)
-		self.assertIn("tasks-add", o)
+		self.assertIn("dashboard", o)
 		self.assertEqual(run("kit_cli.py", ["nonsense"])[0], 2)
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--help"])
 		self.assertEqual(rc, 0)
-		rc, o, e = run("kit_cli.py", ["tasks-add"])
-		self.assertNotEqual(rc, 0)
-		self.assertIn("usage: tasks-add", e)
 		empty = os.path.join(TMP, "emptyproj")
 		os.makedirs(empty)
-		rc, o, e = run("kit_cli.py", ["tasks-add", "--dir", empty, "--title", "t"])
-		self.assertIn("no kit installed", e)
-		self.assertNotEqual(run("kit_cli.py", ["tasks-add", "--title"])[0], 0)
-		self.assertIn("usage: tasks-list", run("kit_cli.py", ["tasks-list", "extra"])[2])
-		self.assertIn("no kit installed", run("kit_cli.py", ["tasks-list", "--dir", empty])[2])
+		self.assertIn("no kit installed", run("kit_cli.py", ["dashboard", "--dir", empty, "--stop"])[2])
 		self.assertIn("usage: dashboard", run("kit_cli.py", ["dashboard", "extra"])[2])
 		self.assertIn("--port needs a number", run("kit_cli.py", ["dashboard", "--port", "x"])[2])
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--stop", "--port", "58123"])

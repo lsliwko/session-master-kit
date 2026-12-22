@@ -1,6 +1,5 @@
-"""Provider rules and per-model limits of the general settings."""
+"""Provider rules and the context limits per role of the general settings."""
 import os
-import re
 
 from smk.dashboard import shared
 
@@ -31,15 +30,11 @@ _MAX_INSTRUCTIONS_LEN = 2000
 def _context_rule(rule):
 	"""Retain only explicitly set per-provider limits, leaving project defaults dynamic."""
 	out = {}
-	for key in ("master_context", "master_soft", "agent_context"):
+	for key in ("master_context", "agent_context", "research_context"):
 		if key in rule:
-			if key == "master_soft" and rule[key] is None:
-				continue	# no provider-wide soft limit
-			if type(rule[key]) is not int or rule[key] <= 0:
+			if (type(rule[key]) is not int or rule[key] <= 0) and not (key == "research_context" and rule[key] == "max"):
 				raise ValueError("Context limits must be positive whole token counts")
 			out[key] = rule[key]
-	if "master_soft" in out and out["master_soft"] > out.get("master_context", out["master_soft"]):
-		raise ValueError("The soft limit must not be above the hard limit")
 	if "task_loop_enabled" in rule:
 		if not isinstance(rule["task_loop_enabled"], bool):
 			raise ValueError("Task loop must be enabled or disabled")
@@ -98,103 +93,93 @@ def _ktok(n):
 	return "%dk" % round(int(n) / 1000.0)
 
 
-def _model_limit_rows(pid, settings):
-	"""Return the per-model context limits of provider PID for the rules dialog, one row per model with a tuning entry.
+def _limit_text(view):
+	"""Return the sentence that explains the role VIEW (context_tuning.role_view) in the rules dialog."""
+	if view["role"] == "research":
+		text = "The model maximum: %s tokens (%s)" % (format(view["limit"], ","), view["model"] or "model unknown") if view["source"].startswith("max") else ""
+	elif view["recommended"]:
+		pct = view["cost_change_pct"]
+		text = "Matches the recommendation" if view["matches"] else "Recommended: %s%s" % (
+			format(view["recommended"], ","), "" if pct is None else " \u00b7 cost per request %+d %%" % pct)
+		text += " \u00b7 " + view["reason"]
+	else:
+		text = "No recommendation: " + view["reason"]
+	if view.get("research"):
+		text += "; %d deep-research session(s) left out" % view["research"]
+	return ". ".join(t for t in (view["note"][:1].upper() + view["note"][1:], text) if t)
 
-	A row holds the effective `hard` / `soft` (what the hooks use), its `source` (applied | provider | tuned | configured), the
-	model's `window`, the recommendation (`recommended`, `recommended_soft`, `matches`, `cost_change_pct` against the effective hard
-	limit) or the `reason` there is none, and the sentence `recommendation`. Nothing changes by itself: see _save_model_limits.
+
+def _role_limit_rows(pid, settings):
+	"""Return the context limits of provider PID for the rules dialog: one row per role (master, agent, research).
+
+	A row is the role view of context_tuning (the limit in use, its source, the recommendation or the reason there is none) with `label`,
+	`value` (what the input shows: the set value, "max" for the model maximum), `new` (a recommendation not shown before) and the sentence
+	`recommendation`. Nothing changes by itself: see _save_role_limits.
 	"""
 	if shared.CT is None:
 		return []
 	try:
 		doc = shared.CT.load_tuned(shared.M.STATE)
-		tune = shared.CT.tune_config(shared.M.CONFIG)
 		seen = shared.CT.load_seen(shared.M.STATE)
+		threshold = shared.CT.tune_config(shared.M.CONFIG)["change_threshold"]
+		rows = []
+		for role in shared.P.ROLES:
+			view = shared.CT.role_view(shared.P, shared.M.STATE, shared.M.CONFIG, settings, pid, role, doc)
+			view.update(label=shared.CT.ROLE_LABELS[role], value="max" if view["source"].startswith("max") else view["set"],
+			            new=shared.CT.is_new_recommendation(view, seen.get("%s/%s" % (pid, role)), threshold), recommendation=_limit_text(view))
+			rows.append(view)
+		return rows
 	except Exception:
 		return []
-	rules = settings.get("provider_rules") if isinstance(settings, dict) else None
-	rule = rules.get(pid) if isinstance(rules, dict) and isinstance(rules.get(pid), dict) else {}
-	rows = []
-	for model, e in sorted((doc.get("models") or {}).items()):
-		if not isinstance(e, dict) or e.get("provider") != pid:
-			continue
-		eff = shared.P.context_limits(pid, shared.M.CONFIG, settings, model=model, state=shared.M.STATE)
-		hard, soft = eff["master_context"], eff["master_soft"]
-		source = "applied" if eff.get("applied") else ("provider" if type(rule.get("master_context")) is int else ("tuned" if eff.get("tuned") else "configured"))
-		row = {"model": model, "hard": hard, "soft": soft, "source": source, "window": shared.CT.model_window(model, tune["model_windows"])}
-		rec, rec_soft = e.get("recommended"), e.get("recommended_soft")
-		if type(rec) is int and type(rec_soft) is int:
-			now_cost, rec_cost = shared.CT.cost_at(e, hard), shared.CT.cost_at(e, rec)
-			pct = round(100.0 * (rec_cost - now_cost) / now_cost) if now_cost and rec_cost is not None else None
-			row.update({"recommended": rec, "recommended_soft": rec_soft, "matches": hard == rec and soft == rec_soft, "cost_change_pct": pct,
-			            "new": shared.CT.is_new_recommendation(rec, hard, seen.get(model), tune["change_threshold"])})
-			row["recommendation"] = "Matches the recommendation" if row["matches"] else "Recommended: %s hard / %s soft%s" % (
-				_ktok(rec), _ktok(rec_soft), "" if pct is None else " \u00b7 cost per request %+d %%" % pct)
-		else:
-			row["reason"] = str(e.get("skipped") or "no recommendation yet")
-			row["recommendation"] = row["reason"][:1].upper() + row["reason"][1:]
-		rows.append(row)
-	return rows
 
 
 def _mark_limits_seen(provider):
-	"""Record the recommendations of every model of PROVIDER as shown (the rules dialog was opened). Returns (ok, {models: [...]}).
+	"""Record the recommendations of PROVIDER as shown (the rules dialog was opened). Returns (ok, {roles: [...]}).
 
 	Limits are not touched. Nothing is written when the provider has no recommendation."""
 	if shared.CT is None:
 		return False, {"error": "context_tuning module not available"}
 	if provider not in shared.P.PROVIDERS:
 		return False, {"error": f"unknown provider: {provider}"}
-	doc = shared.CT.load_tuned(shared.M.STATE)
-	recs = {m: (e["recommended"], e["recommended_soft"]) for m, e in (doc.get("models") or {}).items()
-	        if isinstance(e, dict) and e.get("provider") == provider and type(e.get("recommended")) is int and type(e.get("recommended_soft")) is int}
+	entry = (shared.CT.load_tuned(shared.M.STATE).get("providers") or {}).get(provider) or {}
+	recs = {role: entry[role]["recommended"] for role in shared.CT.TUNED_ROLES if type((entry.get(role) or {}).get("recommended")) is int}
 	if not recs:
-		return True, {"models": []}
+		return True, {"roles": []}
 	try:
-		return True, {"models": shared.CT.mark_seen(shared.M.STATE, provider, recs, shared.P.write_atomic)}
+		return True, {"roles": shared.CT.mark_seen(shared.M.STATE, provider, recs, shared.P.write_atomic)}
 	except OSError as ex:
 		return False, {"error": f"could not record the shown recommendations: {ex}"}
 
 
-def _save_model_limits(provider, models):
-	"""Make per-model context limits of PROVIDER active: MODELS = {model: {"hard": N, "soft": N} | {"recommended": true}}.
+def _save_role_limits(provider, limits):
+	"""Set context limits of PROVIDER: LIMITS = {master | agent | research: tokens | "recommended" | "max" (research) | None (the default)}.
 
-	All entries are validated first (context_tuning.check_limits, a recommendation must exist), then written (apply_limits); a Claude
-	model whose settings file already holds a native compaction window gets the new window. Returns (ok, payload) with the message,
-	the new `models` rows and the `windows` that were moved.
+	All values are validated first, then written together (context_tuning.apply_role_limits); a master limit also moves the host's
+	compaction window when its settings file already holds one. Returns (ok, payload) with the message, the new `limits` rows and the
+	moved `window` or None.
 	"""
 	if shared.CT is None:
 		return False, {"error": "context_tuning module not available"}
 	if provider not in shared.P.PROVIDERS:
 		return False, {"error": f"unknown provider: {provider}"}
-	if not isinstance(models, dict) or not models:
-		return False, {"error": "models must be an object {model: {hard, soft} | {recommended: true}}"}
-	doc = shared.CT.load_tuned(shared.M.STATE)
-	plan = []
-	for model, spec in models.items():
-		name = str(model or "").strip()
-		if not re.fullmatch(r"[\w./:@+_-]{1,120}", name) or not isinstance(spec, dict):
-			return False, {"error": f"Invalid model limits for {name or 'model'}"}
-		if spec.get("recommended") is True:
-			e = (doc.get("models") or {}).get(name) or {}
-			if type(e.get("recommended")) is not int or type(e.get("recommended_soft")) is not int:
-				return False, {"error": f"{name}: no recommendation ({e.get('skipped') or 'no statistics yet'})"}
-			hard, soft = e["recommended"], e["recommended_soft"]
-		else:
-			hard, soft = spec.get("hard"), spec.get("soft")
-		try:
-			shared.CT.check_limits(shared.M.CONFIG, name, hard, soft)
-		except ValueError as ex:
-			return False, {"error": f"{name}: {ex}"}
-		plan.append((name, hard, soft))
-	windows = []
-	for name, hard, soft in plan:
-		shared.CT.apply_limits(shared.M.STATE, shared.M.CONFIG, name, hard, soft, shared.P.write_atomic, provider=provider)
-		win = shared.CT.native_window_update(shared.M.PROJECT, shared.M.CONFIG, provider, name, hard, shared.P)
-		if win:
-			windows.append(win)
-	msg = "; ".join(f"{n}: {_ktok(h)} hard / {_ktok(s)} soft" for n, h, s in plan)
-	if windows:
-		msg += f" · {_PROVIDER_LABELS.get(provider, provider)} native window set to " + ", ".join(f"{_ktok(w['new'])} ({w['model']})" for w in windows) + "; open sessions may need a restart"
-	return True, dict(message="Limits applied: " + msg, models=_model_limit_rows(provider, shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)), windows=windows)
+	if not isinstance(limits, dict) or not limits:
+		return False, {"error": "limits must be an object {master | agent | research: tokens | \"recommended\" | \"max\" | null}"}
+	entry = (shared.CT.load_tuned(shared.M.STATE).get("providers") or {}).get(provider) or {}
+	plan = {}
+	for role, value in limits.items():
+		if value == "recommended":
+			own = entry.get(role) if role in shared.CT.TUNED_ROLES else None
+			value = (own or {}).get("recommended")
+			if type(value) is not int:
+				return False, {"error": f"{shared.CT.ROLE_LABELS.get(role, role)}: no recommendation ({(own or {}).get('skipped') or 'no statistics yet'})"}
+		plan[role] = value
+	try:
+		window = shared.CT.apply_role_limits(shared.M.STATE, shared.M.PROJECT, shared.M.CONFIG, provider, plan, shared.P)
+	except ValueError as ex:
+		return False, {"error": str(ex)}
+	except OSError as ex:
+		return False, {"error": f"limits not saved: {ex}"}
+	msg = "Limits saved: " + ", ".join("%s %s" % (shared.CT.ROLE_LABELS[r], "default" if v is None else v if v == "max" else format(v, ",")) for r, v in plan.items())
+	if window:
+		msg += " \u00b7 %s compaction window set to %s; open sessions need a restart" % (_PROVIDER_LABELS.get(provider, provider), format(window["new"], ","))
+	return True, dict(message=msg, limits=_role_limit_rows(provider, shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)), window=window)

@@ -60,24 +60,17 @@ from smk.install.master_hooks import hook_status
 
 
 def check():
-	"""Inspect the saved snapshot and audit at a fixed UTC instant."""
+	"""Inspect the saved snapshot at a fixed UTC instant."""
 	return hook_status(root, kit, state, "codex", evidence, now=1704067200)["hosts"][0]["hooks"]
 
 
-audit = state / "command-audit.jsonl"
-start = dict(protocol="codex", event="start", shape="simple", ts="2023-12-31T23:00:00Z")
-events = [start, dict(start, ts="2023-12-31T21:00:00Z"), dict(start, ts="2025-01-01T00:00:00Z"),
-          dict(start, event="prompt", ts="2024-01-01T00:00:00Z"), dict(start, protocol="claude", ts="2024-01-01T00:00:00Z")]
-audit.write_bytes(b"invalid\n" + b"\n".join(json.dumps(row).encode() for row in events))
 rows = check()
-ok(rows[0]["last_observed"] == start["ts"] and rows[0]["observed"] == "yes" and rows[0]["trusted"] == "no" and rows[0]["source"] == "command-audit"
-   and all(r["observed"] == "unknown" for r in rows[1:]), "only the matching shell handler has audit evidence")
-audit.write_bytes(json.dumps(dict(start, event="finish")).encode())
-evidence.write_text(json.dumps({"hooks": [None, dict(gate, lastObservedAt=start["ts"])]}), encoding="utf-8")
+ok(rows[0]["trusted"] == "no" and all(r["observed"] == "unknown" and r["source"] == "unknown" for r in rows),
+   "no observation without a host timestamp")
+evidence.write_text(json.dumps({"hooks": [None, dict(gate, lastObservedAt="2023-12-31T23:00:00Z")]}), encoding="utf-8")
 rows = check()
 ok(rows[0]["observed"] == "unknown" and rows[1]["source"] == "host-report" and rows[1]["observed"] == "yes",
-   "host observations are independent of ambiguous shell completions")
-audit.write_bytes(b"")
+   "host observations are per command")
 old = dict(gate, lastObservedAt="2023-12-01T00:00:00Z")
 for changed in (dict(sourcePath=str(root / "elsewhere")), dict(matcher="other"), dict(eventName="Stop"),
                 dict(command="other"), {}):

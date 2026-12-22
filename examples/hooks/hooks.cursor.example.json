@@ -2,14 +2,14 @@
   "version": 1,
   "hooks": {
     "beforeShellExecution": [
-      { "command": "python3 -I session-master-kit/master.py hook" }
+      { "command": "sh session-master-kit/hook.sh hook" }
     ],
     "afterFileEdit": [
-      { "command": "python3 -I session-master-kit/master.py post-hook" }
+      { "command": "sh session-master-kit/hook.sh post-hook" }
     ],
     "beforeSubmitPrompt": [
-      { "command": "python3 -I session-master-kit/main-context-hook.py" },
-      { "command": "python3 -I session-master-kit/master.py prompt-hook" }
+      { "command": "sh session-master-kit/hook.sh main-context" },
+      { "command": "sh session-master-kit/hook.sh prompt-hook" }
     ]
   }
 }

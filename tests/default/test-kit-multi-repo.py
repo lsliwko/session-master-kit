@@ -82,7 +82,7 @@ class MultiRepo(unittest.TestCase):
 		cls.env = {k: v for k, v in os.environ.items() if not any(
 			part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SESSION_ID", "SMK_", "CLAUDE"))}
 		cls.env.update(HOME=str(cls.user), USERPROFILE=str(cls.user), SESSION_MASTER_DIR=str(cls.state),
-		               SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
+		               SESSION_MASTER_PID=str(os.getpid()), SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1",
 		               MASTER_NO_BUILD_CHECK="1")
 		patch = mock.patch.dict(os.environ, cls.env, clear=True)
 		patch.start()
@@ -277,7 +277,7 @@ class OneRepo(unittest.TestCase):
 			env = {k: v for k, v in os.environ.items() if not any(
 				part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SESSION_ID", "SMK_", "CLAUDE"))}
 			env.update(HOME=str(user), USERPROFILE=str(user), SESSION_MASTER_DIR=str(state), SESSION_MASTER_PID=str(os.getpid()),
-			           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1")
+			           SESSION_MASTER_SERVER="off", MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1")
 
 			def run(*args):
 				"""Run master.py in the single home."""

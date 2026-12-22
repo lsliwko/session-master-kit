@@ -105,42 +105,6 @@ class Edge(base.Edge):
 		with self.assertRaises(H.HelperError) as cm:
 			H.cached_embeddings(c, self.state, ["a", "new text"], time.monotonic() - 1)
 		self.assertEqual(str(cm.exception), "timeout")
-		self.assertEqual(H._cosine([0, 0], [1, 0]), 0.0)
-		self.assertEqual(H._cosine([1], [1, 0]), 0.0)
-
-	def test_rerank_modes_and_failures(self):
-		"""rerank in embed and chat mode; busy, down, no-passage answer, errors mark the server down; note texts."""
-		docs = ["first migration text", "second", "third"]
-		order, note = H.rerank(self.cfg(), self.state, "q", docs)
-		self.assertEqual(order, [0, 1, 2], note)
-		self.assertIn("reranked by helper e1 (embed", note)
-		order, note = H.rerank(self.cfg(embed_model=""), self.state, "q", docs)
-		self.assertEqual(order[:2], [1, 0])
-		self.assertIn("(chat", note)
-		self.assertEqual(H.rerank(self.cfg(enabled=False), self.state, "q", docs), (None, None))
-		self.assertEqual(H.rerank(self.cfg(), self.state, "q", docs[:1]), (None, None))
-		_Fake.answer = "none of them"
-		order, note = H.rerank(self.cfg(embed_model=""), self.state, "q", docs)
-		self.assertIsNone(order)
-		self.assertIn("named no passage", note)
-		self.assertIsNone(H.down_reason(self.state, self.cfg()))
-		lock = H.try_lock(self.state, 30)
-		order, note = H.rerank(self.cfg(), self.state, "q", docs)
-		self.assertIn("busy", note)
-		H.unlock(lock)
-		_Fake.mode = "err500"
-		order, note = H.rerank(self.cfg(embed_model=""), self.state, "q", docs)
-		self.assertIsNone(order)
-		self.assertIn("keyword order", note)
-		order, note = H.rerank(self.cfg(), self.state, "q", docs)
-		self.assertIn("helper skipped", note)
-		H.clear_down(self.state)
-		dead = self.cfg(host="http://127.0.0.1:%d" % free_port())
-		self.assertIsNone(H.rerank(dead, self.state, "q", docs)[0])
-		H.clear_down(self.state)
-		self.assertIn("timeout", H.rerank(self.cfg(embed_model="", search_timeout=0.1), self.state, "q", docs)[1])
-		self.assertEqual(H.parse_order(None, 3), None)
-		self.assertEqual(H.parse_order("3 3 9", 3), [2, 0, 1])
 
 	def test_status_and_log_summary(self):
 		"""status() reports models, installed flags, down marker, busy and latency; _print_status prints them."""
@@ -162,12 +126,12 @@ class Edge(base.Edge):
 		self.assertFalse(d["reachable"])
 		_, out, _ = cap(H._print_status, dict(d, down=None, busy=False, latency={}))
 		self.assertIn("NOT reachable", out)
-		self.assertIn("off", cap(H._print_status, dict(d, enabled=False, model="", search_mode=None, down=None, busy=False, latency={}))[1])
+		self.assertIn("off", cap(H._print_status, dict(d, enabled=False, model="", down=None, busy=False, latency={}))[1])
 		self.assertEqual(H._median([3, 1, 2, 4]), 2.5)
 
 	def test_cli(self):
 		"""`helper status|ask|index`: usage errors, off, busy, success, failure, index sources and limits."""
-		raw = {"helper_llm": {"enabled": True, "host": self.url, "model": "m1", "embed_model": "e1", "search_timeout": 5}}
+		raw = {"helper_llm": {"enabled": True, "host": self.url, "model": "m1", "embed_model": "e1"}}
 		proj = os.path.join(self.tmp, "proj")
 		os.makedirs(proj)
 		self.assertEqual(cap(H.cli, ["bogus"], raw, self.state, proj)[0], 2)

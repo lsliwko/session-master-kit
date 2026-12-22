@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Idle-and-ready compaction: `master.py compact-ready` (READY and each deferral reason on fixtures), the pure readiness function,
-the configuration defaults, the hard-limit hook (deferred line, READY line, require_idle off, failed check) and the Claude Code
-auto-compact window staying above the hard limit. Usage: python3 test-kit-compact-idle.py [KIT_PROJECT_ROOT] [-v]"""
+the configuration defaults, the hard-limit hook (deferred line, READY line, require_idle off, failed check). Usage: python3 test-kit-compact-idle.py [KIT_PROJECT_ROOT] [-v]"""
 import json
 import os
 import subprocess
@@ -23,12 +22,12 @@ class ReadinessFunction(unittest.TestCase):
 	"""context_tuning.compact_readiness and compact_config on plain dictionaries."""
 
 	def test_defaults(self):
-		"""auto_compact defaults: require_idle and check_handover on, 30 s idle, native margin and timeout set; overrides are typed."""
+		"""auto_compact defaults: require_idle and check_handover on, 30 s idle, timeout set; overrides are typed."""
 		c = T.compact_config({"auto_compact": {"enabled": True}})
 		self.assertEqual((c["mode"], c["require_idle"], c["check_handover"], c["idle_seconds"]), ("compact", True, True, 30))
-		self.assertEqual((c["native_margin"], c["ready_timeout"]), (15000, 6))
-		c = T.compact_config({"auto_compact": {"enabled": True, "require_idle": False, "idle_seconds": 90, "native_margin": "x"}})
-		self.assertEqual((c["require_idle"], c["idle_seconds"], c["native_margin"]), (False, 90, 15000))
+		self.assertEqual(c["ready_timeout"], 6)
+		c = T.compact_config({"auto_compact": {"enabled": True, "require_idle": False, "idle_seconds": 90, "ready_timeout": "x"}})
+		self.assertEqual((c["require_idle"], c["idle_seconds"], c["ready_timeout"]), (False, 90, 6))
 		self.assertEqual(T.compact_config({"auto_compact": True})["require_idle"], True)
 		self.assertEqual(T.compact_config(None)["mode"], "new_session")
 
@@ -46,26 +45,6 @@ class ReadinessFunction(unittest.TestCase):
 		self.assertTrue(T.compact_readiness({"agents": ["a"], "inbox": 3}, dict(CFG_ON, require_idle=False))["ready"])
 		self.assertEqual(len(T.compact_readiness({"agents": ["a"], "inbox": 3, "git_op": "rebase"}, CFG_ON)["reasons"]), 3)
 		self.assertTrue(T.compact_readiness({"handover": {"stale": True}}, dict(CFG_ON, check_handover=False))["ready"])
-
-
-class NativeWindow(unittest.TestCase):
-	"""The Claude Code autoCompactWindow stays above the kit's hard limit with the idle-ready compaction."""
-
-	def test_window_margin(self):
-		"""claude_window keeps hard + 35000 + native_margin; without a margin it is unchanged."""
-		self.assertEqual(T.claude_window(300000, 150000), 300000)
-		self.assertEqual(T.claude_window(300000, 150000, 15000), 300000 + T._providers().get_provider("claude").COMPACT_MARGIN + 15000)
-		self.assertEqual(T.claude_window(120000, 150000, 0), 150000 + T._providers().get_provider("claude").COMPACT_MARGIN)
-
-	def test_windows_follow_config(self):
-		"""claude_windows adds the margin only for auto_compact with require_idle."""
-		doc = {"models": {"claude-opus-5-5": {"provider": "claude", "hard": 300000, "soft": 200000, "applied": True, "ceiling": 300000}}}
-		P = BASE.P
-		plain = T.claude_windows(doc, {}, {}, P)["claude-opus-5-5"]
-		on = T.claude_windows(doc, {"main_context": {"auto_compact": {"enabled": True}}}, {}, P)["claude-opus-5-5"]
-		off = T.claude_windows(doc, {"main_context": {"auto_compact": {"enabled": True, "require_idle": False}}}, {}, P)["claude-opus-5-5"]
-		self.assertEqual(plain, off)
-		self.assertEqual(on, plain + T._providers().get_provider("claude").COMPACT_MARGIN + 15000)
 
 
 class CompactReadyCommand(BASE.Project):

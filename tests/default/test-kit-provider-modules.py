@@ -209,6 +209,7 @@ _OS_MODULES = ("ctypes", "fcntl", "msvcrt", "platform", "pwd", "grp", "resource"
 _OS_CALLS = {"sys.platform", "sys.getwindowsversion", "os.name", "os.uname", "os.kill", "os.killpg", "os.setsid", "os.getpgid", "os.nice",
              "os.link", "os.replace", "os.startfile", "os.getloadavg", "os.sysconf", "os.O_BINARY"}
 _OS_KEYWORDS = ("creationflags", "start_new_session", "preexec_fn", "startupinfo")
+_OS_ALLOWED = {("kit_loader.py", "os.name")}	# the Python version gate runs before any kit module can be loaded, platform_compat.py included
 
 
 MASTER_RELS = {os.path.relpath(p, KIT).replace(os.sep, "/") for p in tkit.master_files(folder=KIT)}	# the files of the module `master`
@@ -246,7 +247,7 @@ def test_provider_formats_stay_in_provider_files():
 def test_os_calls_stay_in_platform_compat():
 	"""No file but platform_compat.py and its companion platform_optimise.py asks for the OS, imports an OS-only module or uses a call that differs between systems."""
 	hits = []
-	for rel, tree in _kit_sources(("smk/base/platform_compat.py", "platform_optimise.py")):
+	for rel, tree in _kit_sources(("smk/base/platform_compat.py", "platform_optimise.py", "smk/session/shared_queue.py")):	# shared_queue.py runs alone on a remote machine
 		for node in ast.walk(tree):
 			found = []
 			if isinstance(node, ast.Import):
@@ -257,7 +258,7 @@ def test_os_calls_stay_in_platform_compat():
 				found = [n for n in ("%s.%s" % (node.value.id, node.attr),) if n in _OS_CALLS]
 			elif isinstance(node, ast.keyword):
 				found = [node.arg] if node.arg in _OS_KEYWORDS else []
-			hits += ["%s:%d %s" % (rel, getattr(node, "lineno", 0) or getattr(getattr(node, "value", None), "lineno", 0), n) for n in found]
+			hits += ["%s:%d %s" % (rel, getattr(node, "lineno", 0) or getattr(getattr(node, "value", None), "lineno", 0), n) for n in found if (rel, n) not in _OS_ALLOWED]
 	assert not hits, "%d OS call(s) outside platform_compat.py and platform_optimise.py: %s" % (len(hits), "; ".join(hits))
 
 

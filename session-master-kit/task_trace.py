@@ -78,7 +78,7 @@ def _deciding(events, q):
 
 
 def _check_text(e):
-	"""One line for a check event: counts of a manual `t-check`, or scope, outcome and batch of a merge attempt."""
+	"""One line for a check event: counts of a manual check entry, or scope, outcome and batch of a merge attempt."""
 	if e.get("batch") is None:
 		return _rest(e)
 	jobs = e.get("jobs") or []

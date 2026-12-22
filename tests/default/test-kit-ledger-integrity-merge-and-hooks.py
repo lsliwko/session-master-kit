@@ -3,7 +3,7 @@
 strict ledger replay, damaged ledger lines kept by archive-state, question/answer marker lines, view hash
 next to the ledger, thread lock, non-numeric ids, merge-copies after a reverted target and quoted markers, dashboard --stop on a
 foreign pid, feedback ledger merge on save and verify without a shell, write gate on Windows paths / cd / mentioned install
-command, installer replacing the kit's own changed hook only, context tuning with one model under two providers, hook env values,
+command, installer replacing the kit's own changed hook only, hook env values,
 unread inbox notice with a bad byte, process list script names, UTF-8 stdout of the small scripts, unused export entry and help.
 Usage: python3 -I test-kit-ledger-integrity-merge-and-hooks.py KIT_PROJECT_ROOT"""
 import atexit
@@ -55,7 +55,7 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=PR, CLAUDE_MASTER_DIR=STATE, SESSION_M
            MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_QUESTIONS_FILE=os.path.join(D, "q.md"),
            MASTER_TASKS_FILE=os.path.join(D, "t.md"), MASTER_LEDGER_FILE=LEDGER, SESSION_MASTER_KIT_LEDGER_OK="1",
            PYTHONIOENCODING="utf-8", SESSION_MASTER_PROVIDER="claude")
-for k in ("MASTER_TASK_PROJECT", "FEEDBACK_DIR", "MAIN_CONTEXT_SOFT", "MAIN_CONTEXT_HARD"):
+for k in ("MASTER_TASK_PROJECT", "FEEDBACK_DIR", "MAIN_CONTEXT_HARD"):
 	ENV.pop(k, None)
 
 
@@ -138,6 +138,7 @@ ok(rc == 0 and "Traceback" not in err and "1,234" in out, "M15: tokens ignores a
 
 for n in os.listdir(D):	# a fresh ledger for the checks below, so that damage above cannot hide or cause their result
 	shutil.rmtree(os.path.join(D, n)) if os.path.isdir(os.path.join(D, n)) else os.remove(os.path.join(D, n))
+tkit.drop_ledger_database(state=STATE)
 run("t-add", "--title", "Fresh", "fresh task")
 
 # ---- M16: marker lines inside a question or an answer do not replace the real fields
@@ -274,17 +275,13 @@ tmpl = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command
 cmds = [h["command"] for g in inst._merge_hooks(settings, tmpl)["hooks"]["PreToolUse"] for h in g["hooks"]]
 ok(cmds == ['python3 -I "$CLAUDE_PROJECT_DIR/session-master-kit/master.py" hook', "echo mine"], "M14: the kit's old hook is replaced (not doubled), the user hook stays: %s" % cmds)
 
-# ---- L8: one model under two providers keeps both entries
-CT = load("t253_ctx", tkit.kit_path("context_tuning", folder=KIT))
-check("L8: previous entry lookup by provider/model", lambda: CT._prev_entry({"models": {"m": {"hard": 1}, "p2/m": {"hard": 2}}}, "m", "p2") == {"hard": 2})
-
 # ---- L9, L10: main context hook
 MCH = tkit.kit_path("main-context-hook", folder=KIT)
 tr = os.path.join(T, "transcript.jsonl")
 write(tr, json.dumps({"type": "assistant", "message": {"model": "claude-x", "usage": {"input_tokens": 1000, "cache_read_input_tokens": 0,
                                                                                        "cache_creation_input_tokens": 0, "output_tokens": 5}}}) + "\n")
-rc, out, err = run_script(MCH, "--check", tr, env=dict(ENV, MAIN_CONTEXT_SOFT="abc"))
-ok("Traceback" not in err and "soft" in out, "L9: a non-numeric MAIN_CONTEXT_SOFT falls back to the default: " + (out + err)[-160:])
+rc, out, err = run_script(MCH, "--check", tr, env=dict(ENV, MAIN_CONTEXT_HARD="abc"))
+ok("Traceback" not in err and "hard 150k" in out, "L9: a non-numeric MAIN_CONTEXT_HARD falls back to the default: " + (out + err)[-160:])
 write(os.path.join(STATE, "master-inbox.jsonl"), b'{"from": "a", "text": "hello"}\n\xff\xfe\n{"from": "b", "text": "again"}\n')
 rc, out, err = run_script(MCH, stdin=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "x"}))
 ok("MASTER INBOX" in out, "L10: the unread-posts notice survives a bad byte in the inbox: " + (out + err)[:300])
