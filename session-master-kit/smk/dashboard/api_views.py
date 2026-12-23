@@ -5,7 +5,9 @@ import re
 
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
+from smk.dashboard import projects_panel
 from smk.dashboard import shared
+from smk.upkeep import facts
 
 
 PANELS = (
@@ -27,11 +29,12 @@ PANELS = (
 	("refusals", "Safety refusals by agent", api_panels._panel_refusals),
 	("test-timings", "Test and CI durations", api_panels._panel_test_timings),
 	("ledger", "Ledger", lambda snap, args: {"files": snap.get("ledger_metrics") or []}),
+	("projects", "Projects", projects_panel.panel),
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
-LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings", "ledger")
-_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history"}
-_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes", "ledger"}
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings", "ledger", "projects")
+_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history", "task-loop"}
+_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes", "ledger", "task-loop", "projects"}
 _VIEW_OPTIONS = {
 	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
 	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",
@@ -159,6 +162,7 @@ def patch_view_settings(_ctx, body):
 		raise api_core.ApiError(400, "bad_request", "invalid dashboard view settings", dropped=dropped)
 	settings = shared.PC.state_files().update_json(_view_path(), lambda old: {**_clean_view(old)[0], **clean},
 	                                            tag="damaged", separators=(",", ":"))
+	facts.note_setting(shared.M.STATE, "dashboard-view-settings.json", "dashboard")
 	return 200, {**settings, "dropped": dropped}
 
 

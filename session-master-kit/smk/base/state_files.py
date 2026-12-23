@@ -260,9 +260,22 @@ def write_file(path, data, fsync=True, replace=None, mode=0o666):
 
 # ---- JSON files ----
 
+_PARSED = {}	# path -> (stamp, kind) of the content this process parsed last without an error
+
+
+def _stamp(path):
+	"""Identity of the content and the permissions of PATH (writers replace the file: a new content has a new inode); None without a file."""
+	try:
+		st = os.stat(path)
+	except OSError:
+		return None
+	return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def load_json(path, kind=None):
 	"""Read the JSON file PATH and return (status, data, why): status "ok", "missing", "damaged" (not JSON, or not of type KIND) or
 	"unreadable" (any other OS error); data is None and WHY names the reason unless the status is "ok"."""
+	stamp = _stamp(path)	# before the read: a file replaced during it is parsed again
 	try:
 		data = json.loads(_read_bytes(path).decode("utf-8"))
 	except FileNotFoundError:
@@ -273,6 +286,7 @@ def load_json(path, kind=None):
 		return "damaged", None, str(ex)
 	if kind is not None and not isinstance(data, kind):
 		return "damaged", None, "not a JSON " + kind.__name__
+	_PARSED[path] = stamp, kind
 	return "ok", data, ""
 
 
@@ -317,14 +331,24 @@ def _guard_old(path, status, why, tag):
 def protect(path, kind=None, tag="corrupt"):
 	"""Call this before PATH is replaced by other code: a damaged file (not JSON, or not of type KIND) is backed up; raises OSError when
 	the file cannot be read or backed up."""
+	if path in _PARSED and _PARSED[path] == (_stamp(path), kind):
+		return	# parsed by this process and unchanged since
 	status, _, why = load_json(path, kind)
 	_guard_old(path, status, why, tag)
+
+
+def _dumps(data, dumps):
+	"""json.dumps(); before 3.13 an indented list gets one row per line, each made by the C encoder (indent uses the Python one there)."""
+	if sys.version_info >= (3, 13) or dumps.get("indent") is None or type(data) is not list or not data:
+		return json.dumps(data, **dumps)
+	one = json.JSONEncoder(**dict(dumps, indent=None)).encode
+	return "[\n" + ",\n".join([one(x) for x in data]) + "\n]"
 
 
 def write_json(path, data, fsync=True, tag="corrupt", **dumps):
 	"""Replace the JSON file PATH with DATA; a damaged old file is backed up first and an unreadable one is not overwritten (OSError).
 	DUMPS = options of json.dumps."""
-	text = json.dumps(data, **dumps)
+	text = _dumps(data, dumps)
 	protect(path, type(data), tag)
 	write_file(path, text, fsync)
 

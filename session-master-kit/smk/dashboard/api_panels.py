@@ -70,7 +70,8 @@ def _quota_view(q):
 		metadata.append(q["extra_detail"])
 	show_details = bool(units or q.get("store_usage") or q.get("extra_detail"))
 	if rem is None:
-		details = ["24h: %s ($%s)" % (fmt_k(u24), format(usd24, ",.2f")), "7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f"))]
+		details = ["24h: %s (%s)" % (fmt_k(u24), shared.P.usd_text(usd24, q.get("used_24h_unpriced"))),
+		           "7d: %s (%s)" % (fmt_k(u7), shared.P.usd_text(usd7, q.get("used_7d_unpriced")))]
 		if "used_7d_tokens" in q and q["used_7d_tokens"] is None:	# usage unreadable: unknown, not zero
 			details = ["Local usage unknown"]
 		if not q.get("unknown_label") and q.get("source") in (None, "", "none", "local-stats"):
@@ -96,7 +97,7 @@ def _quota_view(q):
 		details.append("Window: " + str(q["window"]))
 	details.extend(metadata)
 	if u7 > 0:
-		details.append("7d: %s ($%s)" % (fmt_k(u7), format(usd7, ",.2f")))
+		details.append("7d: %s (%s)" % (fmt_k(u7), shared.P.usd_text(usd7, q.get("used_7d_unpriced"))))
 	if q.get("source"):
 		details.append(str(q["source"]))
 	color = "danger" if status == "exhausted" else ("warning" if status == "low" else "success")
@@ -267,7 +268,7 @@ def _task_view(t, *, estimate_hint=True):
 	total = int(t.get("tokens_total") or 0)
 	if total > 0:
 		src, usd = str(t.get("tokens_source") or "none"), float(t.get("tokens_est_usd") or 0.0)
-		label = ("~" if src in ("session", "session-share") else "") + fmt_k(total) + (" fresh tok" if src == "run" else " tok") + (" (~$%.2f)" % usd if usd >= 0.005 else "")
+		label = ("~" if src in ("session", "session-share") else "") + fmt_k(total) + (" fresh tok" if src == "run" else " tok") + (" (~%s)" % shared.P.usd_text(usd, t.get("tokens_unpriced")) if usd >= 0.005 or t.get("tokens_unpriced") else "")
 		if src == "session-share":
 			label += " (1/%d sess)" % int(t.get("tokens_session_tasks") or 0)
 		elif src == "session":

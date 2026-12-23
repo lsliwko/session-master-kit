@@ -7,7 +7,6 @@ in `system(...)` of awk, perl, ruby and node, and in a shell or Python script th
 Setting `end_by_name_check: false` switches the check off. A command name that a program builds itself is not seen."""
 import os
 import re
-import shlex
 import stat
 
 from smk.hooks import common
@@ -24,7 +23,6 @@ _PROGRAM = r"['\"](?:/[\w./]*/)?(?:%s)['\"]" % "|".join(BY_NAME)
 # Two patterns for Python texts, compiled when one is checked.
 _IN_PYTHON = (r"[\[(]\s*%s\s*,\s*[rf]?['\"]-|\b(?:run|call|check_call|check_output|Popen|exec\w+|spawn\w+)\(\s*[\[(]?\s*%s|"
                         r"['\"]taskkill(?:\.exe)?['\"][^\])]*['\"]/(?:im|fi)['\"]" % (_PROGRAM, _PROGRAM))
-_STARTS = r"system|popen|run|call|check_call|check_output|getoutput|getstatusoutput|Popen|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?|create_subprocess_\w+"
 _SHELL_CALL = (r"\b(?:system|popen|Popen|run|call|check_call|check_output|getoutput|getstatusoutput)\(\s*[rfbu]*"
                          r"(\"\"\"|'''|\"|')((?:\\.|(?!\1).)*)\1")
 
@@ -65,45 +63,10 @@ def _in_python(text):
 	if "kill" not in text.lower() and "stop-process" not in text.lower():
 		return False
 	try:
-		started = _started(text)
+		started = shell_commands.started_from_python(text)
 	except (SyntaxError, ValueError, RecursionError, MemoryError):	# a part of a program, or no Python: only texts that stand in the call
 		started = [re.sub(r"\\(.)", r"\1", m[2]) for m in re.finditer(_SHELL_CALL, text, re.S)]
 	return bool(re.search(_IN_PYTHON, text, re.I)) or any(in_commands(shell_commands.read(t, None)) for t in started)
-
-
-def _started(text):
-	"""The shell texts of the commands that the Python TEXT starts: of a call with its words, with a text, or with a name that has such a
-	value."""
-	import ast
-	import textwrap
-	import warnings
-	with warnings.catch_warnings():
-		warnings.simplefilter("ignore")
-		nodes = list(ast.walk(ast.parse(textwrap.dedent(text))))
-	values = {}
-	for node in nodes:
-		for target in node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) else ():
-			if isinstance(target, ast.Name) and node.value:
-				values.setdefault(target.id, []).append(node.value)
-
-	def words(node):
-		"""The shell text of an argument; `x` stands for what is not known."""
-		if isinstance(node, (ast.List, ast.Tuple)):
-			return " ".join(shlex.quote(words(e)) for e in node.elts)
-		if isinstance(node, ast.JoinedStr):
-			return "".join(words(v) for v in node.values)
-		if isinstance(node, ast.BinOp):
-			return words(node.left) + (" " if isinstance(node.left, (ast.List, ast.Tuple)) else "") + words(node.right) if isinstance(node.op, ast.Add) else words(node.left)
-		return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else "x"
-
-	out = []
-	for node in nodes:
-		if not isinstance(node, ast.Call) or not re.fullmatch(_STARTS, getattr(node.func, "attr", getattr(node.func, "id", ""))):
-			continue
-		given = node.args + [k.value for k in node.keywords if k.arg in ("args", "cmd", "command")]
-		given += [v for a in given if isinstance(a, ast.Name) for v in values.get(a.id, ())]
-		out += [words(a) for a in given] + [words(ast.Tuple(given, ast.Load()))]	# also the words of os.execlp() one by one
-	return out
 
 
 def _in_script(command, programs):

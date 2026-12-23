@@ -76,7 +76,7 @@ class ChildEnv(unittest.TestCase):
 		self.assertEqual(env, {"X": "1", "SESSION_MASTER_PROJECT_DIR": "/p", "CLAUDE_PROJECT_DIR": "/p", "SESSION_MASTER_DIR": "/s",
 		                       "CLAUDE_MASTER_DIR": "/s", "SESSION_MASTER_PID": "42", "CLAUDE_SESSION_PID": "42"})
 		self.assertEqual(P.child_env(project="/p", base={}), {"SESSION_MASTER_PROJECT_DIR": "/p", "CLAUDE_PROJECT_DIR": "/p"})
-		self.assertIn("PATH", P.child_env(project="/p"))	# default base = os.environ
+		self.assertIn("PATH", sorted(P.child_env(project="/p")))	# default base = os.environ
 
 	def test_env_rag_dir(self):
 		"""SESSION_MASTER_RAG_DIR wins over the CLAUDE_RAG_DIR alias; none set -> None."""

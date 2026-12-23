@@ -30,6 +30,7 @@ master = load("session_master_under_test", tkit.kit_path("master", folder=KIT))
 class TestProviderHandoverSkills(unittest.TestCase):
 	"""Generated provider takeover skills and Codex session detection."""
 	def setUp(self):
+		"""Point the home folder at a temporary one."""
 		home = tempfile.TemporaryDirectory(prefix="smk-home-")
 		self.addCleanup(home.cleanup)
 		self.home = Path(home.name)
@@ -100,7 +101,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			buf = io.StringIO()
 			with contextlib.redirect_stdout(buf):
 				installer.install_provider_handover_skills(root, dry=True)
-			self.assertEqual(buf.getvalue().count("would create "), 8)
+			self.assertEqual(buf.getvalue().count("would create "), 11)	# 8 skills, the Claude mod and two self-compaction shims
 			self.assertEqual(os.listdir(root), [])
 
 			manual_rel = installer.PROVIDER_HANDOVER_SKILLS["claude"][0]
@@ -164,7 +165,9 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			self.assertEqual({r for r in rel.values() if os.path.exists(os.path.join(root, r))}, {rel["claude"], rel["gpt"]})
 
 	def test_upgrade_project_and_home_skills(self):
+		"""An upgrade replaces the old generated handover skills and keeps other files."""
 		def run(dry=False):
+			"""Install the skills into the project; return the output."""
 			buf = io.StringIO()
 			with contextlib.redirect_stdout(buf):
 				installer.install_provider_handover_skills(str(project), dry=dry)
@@ -185,7 +188,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			extra.write_text("keep")
 			self.assertEqual(run(True).count("would remove "), len(old))
 			self.assertTrue(all(path.exists() for path in old))
-			self.assertEqual(run().count("create "), 16)
+			self.assertEqual(run().count("create "), 19)	# 16 skills, the Claude mod and two self-compaction shims
 			self.assertFalse(any(path.exists() for path in old))
 			self.assertEqual(extra.read_text(), "keep")
 			for base in (project, self.home):
@@ -199,6 +202,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			self.assertEqual(run(), "")
 
 	def test_legacy_selection_and_unmarked_files(self):
+		"""Old generated skills are removed and an unmarked personal file is kept."""
 		with tempfile.TemporaryDirectory(prefix="smk-handover-") as root, contextlib.redirect_stdout(io.StringIO()):
 			project = Path(root)
 			old = project / ".agents/skills/session-master-handover-cursor/SKILL.md"

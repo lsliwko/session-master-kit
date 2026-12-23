@@ -153,7 +153,7 @@ os.remove(STATE_FILE)
 run("q-add", "--title", "Old one", "Is this still wanted?")
 INBOX = os.path.join(ST, "master-inbox.jsonl")
 nudges = lambda: sum("Question review:" in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
-reviews = lambda: sum("go through active tasks and close released ones" in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
+reviews = lambda: sum("Review active tasks, close released ones." in l for l in open(INBOX)) if os.path.exists(INBOX) else 0
 json.dump(pause, open(os.path.join(PLUG, "task-loop-pause.json"), "w"))
 loop_pass()
 ok(nudges() == 0 and not os.path.exists(STATE_FILE), "question review, paused: nothing posted, no state file")

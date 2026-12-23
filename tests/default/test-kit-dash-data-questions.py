@@ -166,24 +166,19 @@ def test_zzz_detect_existing_text_paths():
 	         (project / "absolute.png").as_posix())
 	qid = _question("Text references", older)
 	pictures = F.api("/questions/%d" % qid)["pictures"]
-	assert [p["name"] for p in pictures] == ["absolute.png", "home.png", "with spaces.png", "folder.png"], pictures
+	assert [p["name"] for p in pictures] == ["absolute.png", "home.png", "with spaces.png"], pictures
 	assert all(_picture(qid, p["index"])[2] == _PNG for p in pictures)
 
 
-def test_zzz_directory_pictures_are_sorted_bounded_and_stable():
-	"""Read up to twelve matching files; a deleted index cannot address its neighbour."""
+def test_zzz_folder_names_attach_nothing():
+	"""A question that names folders gets no picture from them, on the page or in its recorded state."""
 	folder = Path(F.PROJ) / "image set"
 	folder.mkdir()
-	for i in range(14):
-		(folder / ("%02d.png" % i)).write_bytes(_PNG)
-	(folder / "00.gif").write_text("not a picture", encoding="utf-8")
-	qid = _question("Folder references", "Review the folder `image set`.")
-	pictures = F.api("/questions/%d" % qid)["pictures"]
-	assert [p["name"] for p in pictures] == ["%02d.png" % i for i in range(12)], pictures
-	(folder / "00.png").unlink()
-	assert _picture(qid, pictures[0]["index"])[0] == 404
-	assert _picture(qid, pictures[1]["index"])[2] == _PNG
-	assert F.api("/questions/%d" % qid)["pictures"][0] == pictures[1]
+	(folder / "00.png").write_bytes(_PNG)
+	qid = _question("Folder references", "Review the folder `image set` and 'image set/'.")
+	assert F.api("/questions/%d" % qid)["pictures"] == []
+	added = Path(F.ENV["MASTER_LEDGER_FILE"]).read_text(encoding="utf-8").splitlines()[-1]
+	assert '"snap":[]' in added, added
 
 
 def test_zzz_late_attachment_survives_answer():

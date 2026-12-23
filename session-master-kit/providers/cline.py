@@ -13,6 +13,7 @@ class ClineProvider(Provider):
 	"""The Cline / Roo Code provider."""
 
 	NAME = "cline"
+	SELF_COMPACT_REASON = "not possible: no call found, /compact works only when typed"
 	LABEL = "Cline / Roo Code"
 	HOOKS_FILE = ".clinerules / VS Code"
 	BINS = ("cline", "roo")

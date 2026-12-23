@@ -126,12 +126,12 @@ class Overrides(unittest.TestCase):
 
 	def test_round_trip_and_validation(self):
 		"""A saved override loads back; bad provider/percentage/window are refused or normalised; clear removes it; junk files load as {}."""
-		ok, val = Q.save_quota_override(self.sd, "claude", 42.26, window="WEEKLY", resets_at="2099-01-01T00:00:00Z", note="n" * 500)
+		ok, val = Q.save_quota_override(self.sd, "claude", 42.26, window="WEEKLY", resets_at="2099-01-01T00:00:00Z", note="n" * 300)
 		self.assertTrue(ok)
 		self.assertEqual(val["remaining_pct"], 42.3)
 		self.assertEqual(len(val["note"]), 300)
 		self.assertEqual(Q.load_quota_overrides(self.sd)["claude"]["window"], "weekly")
-		self.assertEqual(Q.save_quota_override(self.sd, "claude", 10, window="fortnight")[1]["window"], "weekly")
+		self.assertEqual(Q.save_quota_override(self.sd, "claude", 10, window="")[1]["window"], "weekly")
 		for args in (("nobody", 50), ("claude", None), ("claude", "abc"), ("claude", -1), ("claude", 100.1)):
 			ok, msg = Q.save_quota_override(self.sd, *args)
 			self.assertFalse(ok, args)

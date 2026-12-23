@@ -24,6 +24,7 @@ import tempfile
 import time
 from smk.base import signals, timefmt
 from smk.base.errors import KitError
+from smk.project import folders
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -253,10 +254,12 @@ def part_archive(conf, dry, now):
 # ---- part: health ----
 
 def databases():
-	"""Return the paths of the kit's SQLite databases: state folder, plugin folders, index folder (agent copies are not searched)."""
-	rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
-	folders = [glob.escape(M.STATE), os.path.join(glob.escape(os.path.join(M.STATE, "plugins")), "*"), glob.escape(rag)]
-	found = [p for d in folders for ext in ("db", "sqlite", "sqlite3") for p in glob.glob(os.path.join(d, "*." + ext))]
+	"""Return the paths of the kit's SQLite databases: state folder, plugin folders, index folder of every project (agent copies are not
+	searched)."""
+	projects = getattr(M, "PROJECTS", None)
+	indexes = [projects.index(k) for k in projects.rows] if projects else [folders.index_folder(M.PROJECT, M.STATE)]
+	places = [glob.escape(M.STATE), os.path.join(glob.escape(os.path.join(M.STATE, "plugins")), "*"), *map(glob.escape, indexes)]
+	found = [p for d in places for ext in ("db", "sqlite", "sqlite3") for p in glob.glob(os.path.join(d, "*." + ext))]
 	return sorted({os.path.realpath(p) for p in found if os.path.isfile(p)})
 
 
@@ -392,6 +395,24 @@ def _num(val):
 	return val if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
 
 
+_LOOP_SEEN = []	# set once this process has noted its task loop start
+
+
+def _facts_step(now):
+	"""The task loop's part of the ledger facts: note the start of this loop, then collect (smk.upkeep.facts)."""
+	try:
+		from smk.upkeep import facts
+		lock = M.read_lock() or {}
+		if not _LOOP_SEEN:
+			_LOOP_SEEN.append(True)
+			facts.note(M.STATE, facts.RESTARTS, {"what": "task-loop", "pid": os.getpid(), "fence": lock.get("fence_token"),
+			                                     "kit": M.kit_version()})
+		M._submod("ledger")
+		facts.loop_step(M.STATE, lock, now)
+	except (Exception, SystemExit) as ex:	# never stops the round
+		print("facts: not collected (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
+
+
 def loop_step(now=None):
 	"""One round of the master's task loop: run the enabled parts when the interval is over or the master fence is new.
 
@@ -406,6 +427,7 @@ def loop_step(now=None):
 		services.loop_step(now)	# restart a dead service of the master (back-off, inbox post)
 	except Exception:
 		pass
+	_facts_step(now)
 	conf = settings()
 	if not conf["enabled"]:
 		return None
@@ -449,9 +471,13 @@ def cli(args, out=print):
 		if owner:
 			out("BLOCKED (master lock): maintenance is master-only. Master is %s." % owner)
 			return 1
-	for name, actions, warnings in run_parts(names, conf, dry, time.time()):
-		for line in actions + ["WARNING: " + w for w in warnings] or ["nothing to do"]:
-			out("%-8s %s" % (name, line))
+	made, folders.MAKE = folders.MAKE, not dry	# a dry run makes no .smk folder in any project
+	try:
+		for name, actions, warnings in run_parts(names, conf, dry, time.time()):
+			for line in actions + ["WARNING: " + w for w in warnings] or ["nothing to do"]:
+				out("%-8s %s" % (name, line))
+	finally:
+		folders.MAKE = made
 	if dry:
 		out("dry run: nothing changed")
 	return 0

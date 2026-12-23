@@ -150,7 +150,9 @@ def q_picture_entries(e, dimensions=False):
 	root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") else host.up("PROJECT")
 	history = e.partition("\n- Conversation:\n")[2]
 	options = {path: letter for letter, path in append.approval_options(e).items()}
-	for row, path in host.submod("question_pictures").entries(root, history or entries._question_text(e), replay.q_attached_pictures(e), dimensions):
+	pictures = host.submod("question_pictures")
+	kept = pictures.recorded(root, append._question_events(store.shared_facts()[2], replay.q_num(e)))	# archived events included
+	for row, path in pictures.entries(root, history or entries._question_text(e), replay.q_attached_pictures(e), dimensions, kept):
 		if path in options:
 			row["option"] = options[path]
 		yield row, path

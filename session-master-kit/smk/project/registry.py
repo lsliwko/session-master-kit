@@ -1,5 +1,6 @@
 """Registry of further project folders: route work to registered folders while retaining one local coordination home."""
 import configparser
+import contextlib
 import html
 import json
 import os
@@ -37,6 +38,20 @@ def inside(path, root):
 def holder(path, folders):
 	"""Key of the nearest folder in FOLDERS (key -> canonical path) that PATH is or lies in, else None, however the path is spelled (see Places)."""
 	return Places(folders).holder(path)
+
+
+def respelled(path, root):
+	"""The absolute PATH written with ROOT as given when a folder above it is ROOT on the disk (a link, another letter case), else PATH."""
+	head, tail = path, []
+	while True:
+		with contextlib.suppress(OSError):
+			if os.path.samefile(head, root):
+				return os.path.join(root, *tail[::-1])
+		parent = os.path.dirname(head)
+		if parent == head:
+			return path
+		tail.append(os.path.basename(head))
+		head = parent
 
 
 def moved(folders):
@@ -202,6 +217,7 @@ class Registry:
 		self.config = config
 		self.state = state
 		self.rag = canonical(rag or os.path.join(state, "rag"))
+		self.explicit_rag = bool(rag)	# named by the environment: it holds every index
 		self.rows = {"home": {"folder": canonical(home), "name": configured_project_name(config) or os.path.basename(home)}}
 		self.configured = {home: self.rows["home"]["folder"]}	# for moved(): the folders are resolved here only
 		folders.check_places(home, config.get("folders"), "folders")
@@ -214,15 +230,14 @@ class Registry:
 				raise ValueError("project needs a folder: " + key)
 			path = os.path.join(home, os.path.expanduser(entry["folder"]))
 			root = self.configured[path] = canonical(path)
-			if any(inside(root, r["folder"]) or inside(r["folder"], root) for r in self.rows.values()):
+			if holder(root, {k: r["folder"] for k, r in self.rows.items()}) or any(holder(r["folder"], {key: root}) for r in self.rows.values()):
 				raise ValueError("overlapping project folders: " + key)
 			if any(inside(p, root) for p in (canonical(state), self.rag)):
 				raise ValueError("shared state and indexes must stay outside project " + key)
 			for field in ("name", "handover", "hard_rules", "brief_template", "docs", "tools"):
 				if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
 					raise ValueError("expected nonempty text for " + field)
-			if entry.get("git", "read-only") not in ("read-only", "deny"):
-				raise ValueError("expected read-only or deny for git: " + key)
+			settings.checked("git", entry.get("git"), "projects.%s." % key)	# names a wrong value
 			for field in ("rules", "allowed_commands", "write_folders"):
 				values = entry.get(field, [])
 				if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
@@ -276,13 +291,15 @@ class Registry:
 		return self.rows[self.require(key)]["folder"]
 
 	def index(self, key):
-		"""Keep the original home databases and give each other key a separate directory."""
-		if self.require(key) == "home":
-			return self.rag
-		path = os.path.join(self.rag, "projects", key)
-		if canonical(path) != os.path.normcase(path):
-			raise ValueError("project index directory cannot be a link")
-		return path
+		"""Give each key the database folder of its own project. The shared index folder (home: itself, else projects/KEY) is used when
+		the environment names it or the project's folder cannot be used."""
+		path = self.rag
+		if self.require(key) != "home":
+			path = os.path.join(self.rag, "projects", key)
+			if canonical(path) != os.path.normcase(path):
+				raise ValueError("project index directory cannot be a link")
+		decide = folders.shared_database_folder if key == "home" else folders.database_folder	# an added project keeps its own
+		return path if self.explicit_rag else decide(self.rows[key]["folder"], path)
 
 	def search_config(self, key):
 		"""Configuration for the search tools in project KEY: `code_search` and `doc_search` of an added project come from its own entry
@@ -314,7 +331,7 @@ class Registry:
 		        (key, root, os.path.join(self.folder("home"), "session-master-kit"))
 		        + "".join("Read %s before starting.\n" % p for p in files)
 		        + "Docs: %s. Tools: %s. Use these, never the docs, tools or files of another project.\n" % (docs, tools)
-		        + "Git policy: %s.\n" % row.get("git", "read-only"))
+		        + "Git policy: %s.\n" % ("deny" if row.get("git") == "deny" else "read-only"))	# "commit" is for the master
 
 	def search_cli(self, script, argv):
 		"""Select before loading tool defaults. Fan out in isolated processes for all."""

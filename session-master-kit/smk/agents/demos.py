@@ -7,6 +7,7 @@ import sys
 import time
 
 from smk.base.errors import KitError
+from smk.project import agent_env
 from smk.base import timefmt
 from smk.agents import registry
 from smk.agents import workdirs
@@ -280,7 +281,8 @@ def _watch_queue(wfd, stop, poll, timeout):
 		try:
 			stop()
 			with open(AFTER_LOG, "a") as lf:
-				rc = processes.run_shell(e["cmd"], cwd, lf, timeout=timeout, stop=stop, env=_environment(key))
+				rc = processes.run_shell(e["cmd"], cwd, lf, timeout=timeout, stop=stop,
+				                         env=agent_env.clean(_environment(key) or os.environ, agent_env.allowed(home.CONFIG, home.PROJECTS, key))[0])
 		except subprocess.TimeoutExpired:
 			rc, reason = 124, "command timeout"
 		except PC.StopRequested as exc:

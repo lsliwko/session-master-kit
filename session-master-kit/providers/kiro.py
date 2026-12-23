@@ -12,6 +12,7 @@ class KiroProvider(Provider):
 	"""The Kiro / Amazon Q provider."""
 
 	NAME = "kiro"
+	SELF_COMPACT_REASON = "not possible yet: a compact command of its ACP server is undocumented and unproven"
 	LABEL = "Kiro / Amazon Q"
 	HOOKS_FILE = ".kiro/hooks/"
 	BINS = ("kiro", "kiro-cli")	# no bare "q": any executable of that name would mark Kiro available (detect_cmd checks `q chat|agent|translate`)

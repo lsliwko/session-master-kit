@@ -118,7 +118,7 @@ def records(role, path, source, project):
     if role == "tools":
         yield path, header(source[:32768]), 1, ""
         return
-    for number, line in enumerate(source.splitlines(), 1):
+    for number, line in enumerate(data_index.READERS.base.split_lines(source), 1):
         if role == "usage":
             for name in dict.fromkeys(EXAMPLE.findall(line[:4000])):
                 yield name, line.strip()[:1000], number, ""

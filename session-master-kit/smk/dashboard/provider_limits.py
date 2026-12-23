@@ -2,6 +2,7 @@
 import os
 
 from smk.dashboard import shared
+from smk.upkeep import facts
 
 
 REFRESH_SECONDS = 5	# default refresh interval of the page
@@ -34,6 +35,9 @@ def _context_rule(rule):
 		if key in rule:
 			if (type(rule[key]) is not int or rule[key] <= 0) and not (key == "research_context" and rule[key] == "max"):
 				raise ValueError("Context limits must be positive whole token counts")
+			out[key] = rule[key]
+	for key in ("master_cache_ttl", "agent_cache_ttl"):
+		if rule.get(key) in ("5m", "1h"):
 			out[key] = rule[key]
 	if "task_loop_enabled" in rule:
 		if not isinstance(rule["task_loop_enabled"], bool):
@@ -127,6 +131,9 @@ def _role_limit_rows(pid, settings):
 			view = shared.CT.role_view(shared.P, shared.M.STATE, shared.M.CONFIG, settings, pid, role, doc)
 			view.update(label=shared.CT.ROLE_LABELS[role], value="max" if view["source"].startswith("max") else view["set"],
 			            new=shared.CT.is_new_recommendation(view, seen.get("%s/%s" % (pid, role)), threshold), recommendation=_limit_text(view))
+			if role in shared.CT.cache_ttl.ROLES:
+				view["cache"] = shared.CT.cache_ttl.view(shared.P, shared.M.STATE, shared.M.CONFIG, shared.M.PROJECT, pid, role, doc,
+				                                         shared.CT.compact_config)
 			rows.append(view)
 		return rows
 	except Exception:
@@ -152,7 +159,8 @@ def _mark_limits_seen(provider):
 
 
 def _save_role_limits(provider, limits):
-	"""Set context limits of PROVIDER: LIMITS = {master | agent | research: tokens | "recommended" | "max" (research) | None (the default)}.
+	"""Set context limits of PROVIDER: LIMITS = {master | agent | research: tokens | "recommended" | "max" (research) | None (the default)},
+	and cache lifetimes: {master_cache | agent_cache: "5m" | "1h" | None (no choice)}.
 
 	All values are validated first, then written together (context_tuning.apply_role_limits); a master limit also moves the host's
 	compaction window when its settings file already holds one. Returns (ok, payload) with the message, the new `limits` rows and the
@@ -166,6 +174,8 @@ def _save_role_limits(provider, limits):
 		return False, {"error": "limits must be an object {master | agent | research: tokens | \"recommended\" | \"max\" | null}"}
 	entry = (shared.CT.load_tuned(shared.M.STATE).get("providers") or {}).get(provider) or {}
 	plan = {}
+	ttl = {k[:-len("_cache")]: v for k, v in limits.items() if k.endswith("_cache")}
+	limits = {k: v for k, v in limits.items() if not k.endswith("_cache")}
 	for role, value in limits.items():
 		if value == "recommended":
 			own = entry.get(role) if role in shared.CT.TUNED_ROLES else None
@@ -174,12 +184,20 @@ def _save_role_limits(provider, limits):
 				return False, {"error": f"{shared.CT.ROLE_LABELS.get(role, role)}: no recommendation ({(own or {}).get('skipped') or 'no statistics yet'})"}
 		plan[role] = value
 	try:
+		shared.CT.cache_ttl.check(shared.P, shared.M.CONFIG, shared.M.PROJECT, provider, ttl, shared.CT.compact_config)	# before anything is written
 		window = shared.CT.apply_role_limits(shared.M.STATE, shared.M.PROJECT, shared.M.CONFIG, provider, plan, shared.P)
+		if ttl:
+			shared.CT.cache_ttl.apply(shared.P, shared.M.STATE, shared.M.CONFIG, shared.M.PROJECT, provider, ttl, shared.CT.compact_config)
+		facts.note_setting(shared.M.STATE, "general-settings.json", "dashboard")
 	except ValueError as ex:
 		return False, {"error": str(ex)}
 	except OSError as ex:
 		return False, {"error": f"limits not saved: {ex}"}
-	msg = "Limits saved: " + ", ".join("%s %s" % (shared.CT.ROLE_LABELS[r], "default" if v is None else v if v == "max" else format(v, ",")) for r, v in plan.items())
-	if window:
+	msg = "Limits saved: " + ", ".join(["%s %s" % (shared.CT.ROLE_LABELS[r], "default" if v is None else v if v == "max" else format(v, ",")) for r, v in plan.items()]
+	                                  + ["%s cache lifetime %s; open sessions need a restart" % (shared.CT.ROLE_LABELS[r], v or "no choice") for r, v in ttl.items()])
+	if window and "error" in window:
+		msg += " \u00b7 compaction window NOT written (%s): change the line there to \"autoCompactWindow\": %s" % (window["error"], window["new"])
+		window = None
+	elif window:
 		msg += " \u00b7 %s compaction window set to %s; open sessions need a restart" % (_PROVIDER_LABELS.get(provider, provider), format(window["new"], ","))
 	return True, dict(message=msg, limits=_role_limit_rows(provider, shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)), window=window)

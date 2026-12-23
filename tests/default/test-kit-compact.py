@@ -795,6 +795,21 @@ class ApplyCommandAndHook(Project):
 				doc["autoCompactWindow"] = self.rule()["master_context"] + P.HOST_MARGIN
 			self.assertEqual(jload(path), doc)
 
+	def test_apply_names_a_read_only_window(self):
+		"""--apply claude:master with a read-only settings file saves the limit and names the window it could not write."""
+		self.ledger()
+		path = os.path.join(self.proj, ".claude", "settings.local.json")
+		os.makedirs(os.path.dirname(path))
+		P.write_atomic(path, json.dumps({"autoCompactWindow": 300000}))
+		os.chmod(path, 0o444)
+		self.addCleanup(os.chmod, path, 0o644)
+		rc, out, err = self.run_k("master.py", "context-tune", "--apply", "claude:master")
+		self.assertEqual(rc, 0, err)
+		self.assertIn('is read-only; not written): change the line there to "autoCompactWindow": %d' % (self.rule()["master_context"] + P.HOST_MARGIN), out)
+		self.assertIn("apply: host window NOT written (", out)
+		self.assertNotIn("apply: host window 300,000 ->", out)
+		self.assertEqual(jload(path), {"autoCompactWindow": 300000})
+
 	def test_stale_cache_recompute_keeps_the_limit(self):
 		"""A stale cache is recomputed by the prompt hook; the applied limit stays."""
 		self.ledger()

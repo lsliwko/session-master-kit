@@ -52,13 +52,12 @@ def forward_done_reports(hours=6, decorated=False):
 	cand = []
 	with processes.ps_snapshot():	# one process-table read for all launcher checks
 		live = [e for e in running.read_procs() if not (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
+		        (e.get("done") and e.get("done_by") != "status file") or	# closed by agent-done: the owner has handled the report
 		        registry.foreground_launcher_alive(e) or not status_files.status_final(e, decorated)
 		        or registry.agent_state(e) in registry.execution.RESERVED)]
 	for e in live:
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it
-		if e.get("done") and e.get("done_by") != "status file":
-			continue	# closed by agent-done: the owner has handled the report
 		sp = status_files.status_abspath(e)
 		try:
 			if now - os.path.getmtime(sp) > hours * 3600:

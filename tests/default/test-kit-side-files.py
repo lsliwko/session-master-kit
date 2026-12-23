@@ -256,6 +256,27 @@ class SideFiles(unittest.TestCase):
 		self.assertEqual(len(set(names)), 3)
 		self.assertEqual({tkit.read(n) for n in names}, {"one", "two", "three"})
 
+	def test_temporary_files_of_the_project(self):
+		"""The project clean-up removes from .smk/tmp what an ended process left there, not the files of a living one."""
+		project = os.path.join(self.tmp, "proj")
+		now = int(time.time() * 1e6)
+		old = tkit.write(os.path.join(project, ".smk", "tmp", "a.tmp.%d.%d.1" % (99999999, now - int(1e9))), "x")
+		live = tkit.write(os.path.join(project, ".smk", "tmp", "a.tmp.%d.%d.2" % (os.getpid(), now)), "x")
+		side_cleanup.clean(project, os.path.join(project, "session-master-kit"), self.file, self.file + "-quality", (), ())
+		self.assertEqual((os.path.exists(old), os.path.exists(live)), (False, True))
+
+	def test_temporary_files_of_the_running_services(self):
+		"""The clean-up removes leftovers from the state folder, also one with [ in its name, its plugin folders and the kit's
+		running files."""
+		project = os.path.join(self.tmp, "proj")
+		kit, state = os.path.join(project, "session-master-kit"), os.path.join(self.tmp, "state[1]")
+		name = "a.tmp.%d.%d.1" % (99999999, int(time.time() * 1e6 - 1e9))
+		folders = (state, os.path.join(state, "plugins", "x"), kit_loader.kit_state(kit), os.path.join(state, "server-requests"),
+		           os.path.join(state, "server-waiting"), os.path.join(state, "server-waiting", "done"))
+		old = [tkit.write(os.path.join(f, name), "x") for f in folders]
+		side_cleanup.clean(project, kit, self.file, self.file + "-quality", (), (), state)
+		self.assertEqual([os.path.exists(p) for p in old], [False] * len(old))
+
 	@unittest.skipUnless(POSIX, "access rights of POSIX")
 	def test_private_copies(self):
 		"""A copy never has more access rights than its source, also while it is written."""
@@ -521,6 +542,7 @@ class Project(unittest.TestCase):
 		cls.env = dict(cls.proj.env, SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_PLUGINS="1")
 		cls.kit = os.path.join(cls.root, "session-master-kit")
 		cls.install()
+		os.remove(os.path.join(cls.kit, "session-master-config.json"))	# the tests are about a project without the list places of a new one
 
 	@classmethod
 	def install(cls):

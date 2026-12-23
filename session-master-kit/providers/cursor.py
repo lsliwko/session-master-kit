@@ -14,6 +14,7 @@ class CursorProvider(Provider):
 	"""The Cursor Agent provider."""
 
 	NAME = "cursor"
+	SELF_COMPACT_REASON = "not possible: its hooks cannot start a compaction"
 	LABEL = "Cursor Agent"
 	HOOKS_FILE = ".cursor/hooks.json"
 	BINS = ("cursor-agent", "cursor")
@@ -75,6 +76,14 @@ class CursorProvider(Provider):
 		if data.get("prompt"):
 			norm.setdefault("prompt", data.get("prompt"))
 		return norm
+
+	def emit_context(self, protocol, event_name, text):
+		"""A sessionStart answer is read from `additional_context`; other events use the default format. Returns 0."""
+		if event_name != "SessionStart":
+			return super().emit_context(protocol, event_name, text)
+		if text:
+			print(json.dumps({"additional_context": text}))
+		return 0
 
 	def emit_pre_tool(self, protocol, denied_reason=None, allow_reason=None, default_decision="allow"):
 		"""Answer a PreToolUse hook in the Cursor format; returns the exit code (0)."""

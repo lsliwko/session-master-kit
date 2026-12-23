@@ -9,7 +9,9 @@ N=$1
 case "$0" in */*) K=${0%/*} ;; *) K=. ;; esac	# no subshells or extra programs: every process start costs time
 umask 077
 set -C	# the temp files are new files of this user: an existing name (another user's link) is never written through
-T="${TMPDIR:-/tmp}/smk-hook.$$"
+D="$K/../.smk"	# the project's temporary folder, when the kit has made it; builtins only
+if [ -d "$D/tmp" ] && [ -w "$D/tmp" ] && [ -s "$D/.gitignore" ] && [ ! -L "$D" ] && [ ! -L "$D/tmp" ]; then D="$D/tmp"; else D=${TMPDIR:-/tmp}; fi
+T="$D/smk-hook.$$"
 trap '[ "$T" = - ] || rm -f "$T" "$T.h" "$T.o"' EXIT
 trap 'exit 1' HUP INT TERM
 if ! cat > "$T" 2>/dev/null; then

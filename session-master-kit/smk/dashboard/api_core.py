@@ -8,6 +8,7 @@ import threading
 import time
 import weakref
 
+from smk.base import bounds
 from smk.dashboard import provider_limits
 from smk.dashboard import shared
 from smk.dashboard import snapshot
@@ -25,6 +26,8 @@ _PAGE_FILES = {name: os.path.join(ASSET_DIR, name) for name in ("index.html", *A
 _PAGE_CACHE_LOCK = threading.Lock()
 _PAGE_CACHE = (None, "", {})
 MAX_BODY = 16384
+# The reminder list is saved whole: its limit is what REMINDER_ROWS_MAX full rows can take (6 bytes per escaped character).
+ROUTE_MAX_BODY = {("PATCH", "/task-loop/nudges"): bounds.REMINDER_ROWS_MAX * (6 * bounds.REMINDER_MAX + 1024)}
 MAX_JSON = 16 * 1024 * 1024
 SNAPSHOT_MAX_AGE_S = 2.0	# requests of one refresh round (aggregate read + chart reads) share one snapshot computation
 USAGE_RANGES = (("24h", "24 hours", 1), ("7d", "7 days", 7), ("14d", "14 days", 14), ("30d", "30 days", 30))
@@ -45,7 +48,7 @@ TASK_DEFAULT_ACTIONS = ("start", "pause", "prioritize", "close")	# idle, blocked
 TASK_LIST_OMIT = ("history", "fields", "task", "extra_instructions")	# long fields: served by GET /tasks/{id} only
 SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", "model_tiers", "provider_rules",
                  "delegation_instructions", "apply_default_rules", "ollama_embed_model", "semantic_docs", "semantic_questions",
-                 "suggest_doc_consolidations", "agent_launch_modes")
+                 "suggest_doc_consolidations", "agent_launch_modes", "self_compaction")
 _MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None,
          "live_done": weakref.WeakKeyDictionary()}	# reader lock -> (live part, time) its last leader collected
 

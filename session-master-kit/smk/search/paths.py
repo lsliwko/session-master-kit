@@ -1,6 +1,8 @@
 """SQLite file selection shared by search, maintenance, hooks and reporting."""
 import os
 
+from smk.project import folders
+
 
 def _configured(project, value, default):
 	"""Resolve a configured file from the project root without touching the filesystem."""
@@ -28,7 +30,7 @@ def embedding(project, config, state):
 	"""Return the shared embedding cache, independent of the active search project."""
 	section = config.get("helper_llm") if isinstance(config, dict) else None
 	value = section.get("embed_db") if isinstance(section, dict) else None
-	return _configured(project, value, os.path.join(state, "helper-embed.sqlite"))
+	return _configured(project, value, None) or os.path.join(folders.shared_database_folder(project, state), "helper-embed.sqlite")
 
 
 def metric_name(path, state, kind, rag=None):

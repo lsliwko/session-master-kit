@@ -26,7 +26,7 @@ By default `q` uses keywords only (BM25), for speed: 0.10 s per search instead o
 embed docs in the background and add the matches to every search; --no-hybrid then gives BM25 alone.
 To compare the top three hybrid and keyword results, request six with --hybrid -k 6. If a section helped, you can run the
 printed command once with its result number, e.g. useful TOKEN 5 for the fifth section.
-DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
+DB: .smk/db/docs.sqlite of the project, else <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
 name> (the kit's state dir).
 Run with `python3 -I`.
 """
@@ -104,7 +104,7 @@ def _load_kit_config(project, kit_dir):
 
 _CONF = PROJECTS.search_config(PROJECTS.current()) if PROJECTS else _load_kit_config(PROJECT, os.path.join(PROJECT, "session-master-kit"))	# the kit folder's file wins over the older .claude/ location
 STATE = PROJECTS.state if PROJECTS else _registry().state_dir(PROJECT, _CONF)
-RAG_DIR = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_rag_dir() or os.path.join(STATE, "rag")	# 9.4.0: ONE index shared by the master and every agent
+RAG_DIR = PROJECTS.index(PROJECTS.current()) if PROJECTS else folders.index_folder(PROJECT, STATE)	# 9.4.0: ONE index shared by the master and every agent
 CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}
 DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + list(DOCUMENT.GLOBS))
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise

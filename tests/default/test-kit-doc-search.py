@@ -591,13 +591,16 @@ class StateDir(Base):
         self.assertIn("guide.md", self.q("q", "quokka"))
 
     def test_state_dir_rag_default(self):
-        """Without CLAUDE_RAG_DIR the index lives in <state dir>/rag."""
+        """Without CLAUDE_RAG_DIR the index lives in .smk/db of the project, not in the state folder."""
         env = {k: v for k, v in self.env.items() if k != "CLAUDE_RAG_DIR"}
         self.run_ds("index", env=env)
-        self.assertTrue(os.path.exists(os.path.join(self.state, "rag", "docs.sqlite")))
+        self.assertTrue(os.path.exists(os.path.join(self.proj, ".smk", "db", "docs.sqlite")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "rag", "docs.sqlite")))
 
     def test_config_state_dir(self):
-        """The configuration key `state_dir` (relative to the project) is used when no state env var is set."""
+        """The configuration key `state_dir` (relative to the project) holds the index when .smk/db cannot be used."""
+        with open(os.path.join(self.proj, ".smk"), "w") as f:
+            f.write("a file, not a folder")
         with open(os.path.join(self.proj, ".claude", "session-master-config.json"), "w") as f:
             json.dump({"state_dir": "mystate"}, f)
         env = {k: v for k, v in self.env.items() if k not in ("CLAUDE_RAG_DIR", "CLAUDE_MASTER_DIR")}

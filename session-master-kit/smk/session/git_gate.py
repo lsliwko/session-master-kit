@@ -5,13 +5,15 @@ from contextlib import contextmanager
 
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
+from smk.project import settings
 from smk.session import home, locking, master_lock, processes
 
 
 def enabled():
 	"""Home is opt-in, even when other folders have a Git policy."""
 	guard = home.CONFIG.get("git_guard")
-	return guard is True or guard in ("read-only", "deny") or home.CONFIG.get("git") in ("read-only", "deny")
+	settings.checked("git", home.CONFIG.get("git"))	# names a wrong value
+	return guard is True or guard in ("read-only", "deny") or home.CONFIG.get("git") in ("read-only", "deny", "commit")
 
 
 AGENT_ENV = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SESSION_MASTER_PROJECT_ID")	# set in the processes of a started agent

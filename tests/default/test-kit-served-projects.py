@@ -59,6 +59,12 @@ class Served(unittest.TestCase):
 		cls.master = dash.M
 		from smk.dashboard import hook_api
 		cls.api, cls.env, cls.calls = hook_api, env, 0
+		# The tests ask who may write, not how fast: a call that starts a hook process took 3.3 s on two idle cores and more than the server's
+		# 4.5 s on loaded ones, where the real client runs the hook itself. Tests of the limits set their own.
+		cls.shipped_limit = hook_api.CALL_TIMEOUT
+		limit = mock.patch.object(hook_api, "CALL_TIMEOUT", 60)
+		limit.start()
+		cls.addClassCleanup(limit.stop)
 		cls.addClassCleanup(hook_api.stop)
 
 	@classmethod
@@ -69,17 +75,24 @@ class Served(unittest.TestCase):
 			link.unlink()
 		link.symlink_to(folder, target_is_directory=True)
 
+	def test_shipped_time_limit(self):
+		"""The limit that the kit ships: long enough for a hook, and over before the client's 5 s are."""
+		self.assertTrue(4 <= self.shipped_limit < 5, self.shipped_limit)
+
 	def spellings(self, folder):
 		"""FOLDER and its other names that exist on this system: the second mount point of the macOS data volume, and capital letters."""
 		names = [str(folder), "/System/Volumes/Data" + str(folder), str(folder).upper(), "/System/Volumes/Data" + str(folder).upper()]
 		return [name for name in names if os.path.exists(name)]
 
-	def direct(self, project, path, **env):
-		"""(exit code, stderr) of the same call as hook() without the server."""
+	def direct(self, project, path, lead=False, **env):
+		"""(exit code, stderr) of the same call as hook() without the server; LEAD: the master's call, which names no sub-agent."""
 		env = dict(self.env, **env, **({"SESSION_MASTER_PROJECT_ID": project} if project else {}))
 		folder = str(self.folders[project or "home"])
 		master = self.home / "session-master-kit" / "master.py"
-		rc, _, err = tkit.run_script(master, "hook", env=env, cwd=folder, stdin=self.tool_call(path, folder).decode())
+		call = self.tool_call(path, folder).decode()
+		if lead:
+			call = call.replace(', "agent_id": "a"', "")
+		rc, _, err = tkit.run_script(master, "hook", env=env, cwd=folder, stdin=call)
 		return rc, err
 
 	def hook(self, project, path, folder=None, **env):
@@ -273,6 +286,9 @@ class Served(unittest.TestCase):
 			self.assertIsNotNone(self.shell(command), command)
 		for command in ("echo a > docs/other.txt 2>&1", "sudo cp docs/own.txt a", 'python3 -c "%s"' % script.replace("own.txt", "other.txt")):
 			self.assertIsNone(self.shell(command), command)
+		# Writes that only the words show: cp behind a program the reader does not know (mytool), and a path that no plain argument of the call names.
+		for command in ("mytool cp a docs/own.txt", "python3 - <<E\nopen(*['%s'], 'w')\nE" % (self.folders["two"] / "docs" / "own.txt")):
+			self.assertIsNotNone(self.shell(command), command)
 
 	def test_words_that_are_no_paths(self):
 		"""A word that the disk refuses (a name that is too long, a path below a file) or with thousands of slashes does not end the check
@@ -338,7 +354,8 @@ class Served(unittest.TestCase):
 					served, direct = self.hook(project, path), self.direct(project, path)
 					self.assertEqual((served[0], served), (2, direct), (field, pattern))
 					self.assertRegex(served[1], "^BLOCKED: .* .the configured projects cannot be used.\n$")
-				self.assertNotEqual(self.direct(None, path)[0], 2)
+				self.assertNotEqual(self.direct(None, path, lead=True)[0], 2)
+				self.assertEqual(self.direct(None, path)[0], 2)	# a native sub-agent
 		for text, reason in (('{"projects": {', "configuration file cannot be read: "), ("", "configuration file cannot be read: "), (None, "unknown project: one"),
 		                     ("{}", "unknown project: one"), ('{"projects": {}}', "unknown project: one"), ('{"projects": null}', "unknown project: one"),
 		                     ("[]", "unknown project: one")):
@@ -347,8 +364,11 @@ class Served(unittest.TestCase):
 			self.assertEqual((served[0], direct[0]), (2, 2), text)
 			self.assertTrue(served[1].startswith("BLOCKED: " + reason), served)
 			self.assertEqual(direct[1].splitlines()[-1:], served[1].splitlines(), text)	# the direct hook also names the error in the file
+			self.assertTrue(self.direct("one", path, lead=True)[1].splitlines()[-1].startswith("BLOCKED: " + reason), text)
 			for project in (None, "home"):
-				self.assertEqual((self.hook(project, path)[0], self.direct(project, path)[0]), (0, 0), (project, text))
+				held = 2 if reason.startswith("configuration") else 0	# a sub-agent waits while the file cannot be read
+				self.assertEqual((self.hook(project, path)[0], self.direct(project, path)[0]), (held, held), (project, text))
+				self.assertEqual(self.direct(project, path, lead=True)[0], 0, (project, text))
 
 	def test_folder_below_the_home_folder(self):
 		"""A project folder written with `~`: its own agent may write there, another one may not."""
@@ -493,8 +513,8 @@ class Served(unittest.TestCase):
 			self.assertEqual(served[0], 2, served)
 			self.assertIn("BLOCKED: overlapping project folders: linked", served[1])
 			self.assertEqual(served, direct)
-		self.assertNotEqual(self.direct(None, self.home / "x.py")[0], 2)	# the master must be able to correct it
-		self.allowed(None, "home")
+		self.assertNotEqual(self.direct(None, self.home / "x.py", lead=True)[0], 2)	# the master must be able to correct it
+		self.assertEqual(self.hook(None, self.home / "x.py")[0], 2)	# a native sub-agent
 		self.lead(self.releases[0])
 		self.refused("one", "two")
 		self.allowed("one", "one")
@@ -665,14 +685,16 @@ class Served(unittest.TestCase):
 		"""(result of one hook call, hook processes asked) when the children of the hook process send MESSAGES (None: the child is gone).
 		No real child, because the system can drop the socket of one."""
 		req = {"name": "hook", "stdin": "", "env": {"X": "1"}, "cwd": None}
-		process = {"ctrl": None, "names": set()}
+		process = {"ctrl": None, "names": set(), "proc": None}
 		with mock.patch.object(self.api, "_zygote", return_value=process) as asked, mock.patch.object(self.api, "_NAMES", set()), \
+		     mock.patch.object(self.api, "_hand_over") as over, \
 		     mock.patch.object(self.api.socket, "send_fds"), mock.patch.object(self.api.hook_calls, "send_msg"), \
 		     mock.patch.object(self.api.hook_calls, "recv_msg", side_effect=messages):
 			try:
 				result = self.api._forked(req)
 			except OSError as ex:
 				result = type(ex).__name__, str(ex)
+		self.assertEqual(len({call.args[3] for call in over.call_args_list}), 1)	# one end of the time, for every new try
 		return result, asked.call_count
 
 	@FORK
@@ -757,7 +779,7 @@ class Served(unittest.TestCase):
 		with mock.patch.object(self.api, "run", return_value=answer) as run:
 			code, res = self.api.run_waiting({"hook": "stop-hook", "stdin": '{"a": "\xe9"}', "env": env, "id": "request-waiting", "cwd": "/x", "caller": 7})
 		self.assertEqual((code, res["rc"]), (200, 0))
-		run.assert_called_once_with("stop-hook", b'{"a": "\xe9"}', env, "/x", 7, "request-waiting")
+		run.assert_called_once_with("stop-hook", b'{"a": "\xe9"}', env, "/x", 7, self.api._call_id("request-waiting", b'{"a": "\xe9"}'))
 
 	def test_environment_arrives_unchanged(self):
 		"""No value becomes another variable, and the last one has no added line end."""

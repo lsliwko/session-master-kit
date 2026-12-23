@@ -225,6 +225,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		count, last = summary if summary is not None else (None, None)
 		if summary is not None:
 			sources[key] = (prov_name, session_id, path, log_path)
+			# the transcript may be removed later: keep each entry and its kind in the log (the events are cached, no second read)
+			for row in prov.compactions_to_save(log_path, session_id, prov.compaction_events(shared.M.PROJECT, session_id, path, log_path)):
+				shared.CT.log_compaction(shared.M.STATE, row)
 		return {"compaction_count": count, "last_compaction": last, "compaction_key": key if summary is not None else None}
 
 	# Native observations have no verified output source or context gauge. Never resolve their IDs as CLI logs.
@@ -300,12 +303,21 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		"hard": int(limits["master_context"]),
 		"model": latest_model,
 		"provider": latest_prov,
+		"self_compaction": _self_compaction(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER),
 		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
 		"mcp_load": _mcp_load(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,
 		                      owner_id or master_row.get("session"), master_row.get("file")),
 		"subagents": subagent_contexts[:50] + native_contexts,
 	}
 	return context, limits, agent_sources, sources
+
+
+def _self_compaction(prov_name):
+	"""The saved switch "self_compaction" and whether the master's provider can do it (else why not)."""
+	prov = shared.P.get_provider(shared.P.canonical_provider(prov_name)) or shared.P.get_provider(shared.P.DEFAULT_PROVIDER)
+	problem = prov.self_compaction_problem()
+	return {"enabled": shared.P.self_compaction_on(shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)),
+	        "supported": not problem, "reason": problem}
 
 
 MCP_WARN_TOKENS = 3000	# default of main_context.mcp_warn_tokens
@@ -353,7 +365,7 @@ def _usage_totals(stats_rows, by_provider, pricing):
 	cache_read += sum(r["cache_read"] for r in by_provider.values())
 	total_fresh += sum(r["fresh"] for r in by_provider.values())
 	est_usd += sum(r["est_usd"] for r in by_provider.values())
-	return {
+	totals = {
 		"transcripts": native_sessions + sum(1 for r in stats_rows if r.get("kind") != "archive_rollup"),
 		"total_in": total_in,
 		"cache_read": cache_read,
@@ -364,3 +376,8 @@ def _usage_totals(stats_rows, by_provider, pricing):
 		"cold_cache_spikes": cold_spikes,
 		"cold_cache_tokens": cold_tokens,
 	}
+	for r in stats_rows:
+		shared.P.mark_unpriced(totals, shared.P.unpriced(r, pricing))
+	for r in by_provider.values():
+		shared.P.mark_unpriced(totals, r.get("unpriced"))
+	return totals

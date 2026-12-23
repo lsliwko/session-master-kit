@@ -11,6 +11,7 @@ from smk.session import running
 from smk.agents import results
 from smk.agents import status_files
 from smk.agents import workdirs
+from smk.agents import workflows
 from smk.base.flat import submod as _submod
 from smk.cli import checks
 from smk.cli import options
@@ -165,6 +166,23 @@ def status_all(full=False):
 	if processes.owner_state(lock) == "alive":
 		_submod("maintenance").master_model_warning_line(lock)
 	overview.status_all(full=full)
+
+
+def cmd_workflow(name, args):
+	"""workflow [RUN N]: list the workflow runs of the master's session, or name the task of one (master only)."""
+	if not args:
+		print("\n".join(workflows.lines(show_all=True)) or "no workflow runs")
+		return
+	tasks = _submod("ledger").parse_tasks(args[1]) if len(args) == 2 else ()
+	if len(tasks) != 1 or registry.unknown_tasks(tasks):
+		sys.exit("usage: master.py workflow [RUN N]  (N: an existing task)")
+	if args[0] not in [r["run"] for r in workflows.scan(usage=False)]:
+		sys.exit("workflow: no run %s of the master's session" % args[0])
+	owner = master_lock.master_blocks(processes.session_pid())
+	if owner:
+		sys.exit("workflow: only the master session names the task of a run (%s)" % owner)
+	workflows.assign(args[0], tasks[0])
+	print("%s -> T%d" % (args[0], tasks[0]))
 
 
 def cmd_status_all(name, args):

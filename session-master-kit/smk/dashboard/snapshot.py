@@ -123,6 +123,7 @@ def _collect_snapshot(live=None):
 		bp["fresh"] += int(r.get("fresh") or 0)
 		bp["total_in"] += int(r.get("total_in") or 0)
 		bp["est_usd"] += shared.P.estimate_usd(r, pricing)
+		shared.P.mark_unpriced(bp, shared.P.unpriced(r, pricing))
 		for act, av in (r.get("activities") or {}).items():
 			by_activity[act] = by_activity.get(act, 0) + int(av.get("cost_weight") or 0)
 
@@ -276,6 +277,7 @@ def compaction_history(key, limit=100):
 	           "avg_pre_tokens": round(sum(e["pre_tokens"] for e in pairs) / len(pairs)) if pairs else None,
 	           "avg_post_tokens": round(sum(e["post_tokens"] for e in pairs) / len(pairs)) if pairs else None,
 	           "total_reduction_tokens": sum(e["reduction_tokens"] for e in pairs) if pairs else None,
-	           "approximate": any(e["approximate"] for e in pairs)}
+	           "approximate": any(e["approximate"] for e in pairs),
+	           "kinds": {kind: sum(e["kind"] == kind for e in entries) for kind in ("auto", "self", "manual", "unknown")}}
 	entries.reverse()
 	return {"session": key, "provider": src[0], "summary": summary, "entries": entries[:limit], "truncated": len(entries) > limit}

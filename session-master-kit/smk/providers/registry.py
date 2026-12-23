@@ -187,6 +187,7 @@ DEFAULT_MODEL_TIERS = {p.NAME: dict(p.TIERS) for p in providers() if p.TIERS}
 
 # Approximate USD per 1M tokens (input, cache_read, cache_creation, output). Override via config "pricing".
 DEFAULT_PRICING = {k: v for p in providers() for k, v in p.PRICING.items()}
+DEFAULT_PRICING_1H_WRITE = {k: v for p in providers() for k, v in p.PRICING_1H_WRITE.items()}
 
 # Canonical tool-name mapping across providers -> Claude-style canonical names used by hooks & activity rules
 _TOOL_ALIASES = {k: v for p in providers() for k, v in p.TOOL_ALIASES.items()}

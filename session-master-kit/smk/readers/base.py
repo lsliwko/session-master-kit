@@ -65,11 +65,33 @@ class Options(NamedTuple):
     signature_limit: int = 170
 
 
-class Source(NamedTuple):
-    """Project-relative path, decoded text and optional original input bytes."""
+def lines_to_lf(text: str) -> str:
+    """TEXT with CR and CRLF line ends turned into LF, the line ends of symbols and editors."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def split_lines(text: str) -> list:
+    """The lines of TEXT ended by LF, CR or CRLF only; a form feed, U+2028 and the like are text."""
+    lines = lines_to_lf(text).split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+class _Source(NamedTuple):
+    """The fields of a source file, before its text is normalized."""
     path: str
     text: str
     raw: bytes = b""
+
+
+class Source(_Source):
+    """Project-relative path, decoded text and optional original input bytes. CR and CRLF in the text become LF; the bytes stay."""
+    __slots__ = ()
+
+    def __new__(cls, path: str, text: str, raw: bytes = b""):
+        """Create the source with the line ends of its text turned into LF."""
+        return super().__new__(cls, path, lines_to_lf(text), raw)
 
 
 class Pattern(NamedTuple):

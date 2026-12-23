@@ -776,9 +776,23 @@ def _handoff_lines(agents, titles, project_dir, master=None):
 		if file_key(e, e.get("status")) not in taken:
 			steps.append("brief %s --continue" % job)
 		if steps:
-			note = "; %s open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
-			lines.append("agent %s handed off%s: %s." % (job, note, ", then ".join(steps)))
+			note = ", %s open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
+			lines.append(_Line("%s handed off%s: %s." % (job, note, ", then ".join(steps)), job=job))
 	return lines
+
+
+class _Line(str):
+	"""A nudge as shown. `key`: all its facts, for the repeat receipts. `job`: set for a nudge about one agent (pushed once)."""
+	def __new__(cls, text, key=None, job=None):
+		"""Create the line from its text and keep the key and job on it."""
+		line = super().__new__(cls, text)
+		line.key, line.job = key or text, job
+		return line
+
+
+def _key(line):
+	"""The text that decides whether LINE was pushed before."""
+	return getattr(line, "key", line)
 
 
 def _agent_running(entry, project_dir):
@@ -794,8 +808,8 @@ def _orphan_lines(agents, running, titles):
 		job = e.get("agent") or e.get("agent_id")
 		open_ids = [t for t in _tasks_of(e) if (titles.get(t) or {}).get("open") and t not in busy]
 		if (e.get("orphaned") or isinstance(e, _Observed) and e.facts["state"] == "ORPHANED") and not e.get("archived") and job and open_ids:
-			lines.append("agent %s orphaned (no final STATUS); %s open: read its status file, agent-done it, then restart or t-done."
-			             % (job, ", ".join("T%d" % t for t in open_ids)))
+			lines.append(_Line("%s orphaned, %s open: read its status file, agent-done, restart or t-done."
+			                   % (job, ", ".join("T%d" % t for t in open_ids)), job=job))
 	return lines
 
 
@@ -939,7 +953,7 @@ def _completion_nudges(agents, project_dir, master, now, quiet):
 		if not ended and facts["state"] == "UNKNOWN" and e.get("worker_pid"):
 			continue
 		if ended or _completion_text(e, project_dir, ends_with_report):
-			nudges[job] = f"agent {job} may be done: read its output, then agent-done {job}."
+			nudges[job] = _Line(f"{job} may be done: read its output, agent-done.", job=job)
 	return nudges
 
 
@@ -1015,7 +1029,7 @@ def _repair(row, agents, project_dir, meta):
 	"""Plan a change only for a generated pause or a uniquely identified, finished run."""
 	if meta.get("open") is False and meta.get("closed_revision") and row["state"] != "done":
 		return "ledger-closed", "done", "master", "Closed in ledger"
-	if not meta.get("open") or meta.get("ledger_status", "").lower().startswith(HELD_STATUS):
+	if not meta.get("open") or meta.get("workflow") or meta.get("ledger_status", "").lower().startswith(HELD_STATUS):
 		return
 	if (row.get("origin") == "pause" and meta.get("resumed_at") and row["state"] in ("idle", "blocked")
 	        and int(row.get("updated_at") or 0) <= meta["resumed_at"]):
@@ -1141,6 +1155,12 @@ def _load_ledger_titles(project_dir, master=None, activity=None):
 					if line.startswith(("- Task: Files: ", "  Files: ")):
 						meta.setdefault("files", []).extend(p.strip() for p in line.split("Files: ", 1)[1].split(",") if p.strip())
 				out[tid] = meta
+		try:
+			from smk.agents import workflows
+			for tid in workflows.live_tasks():
+				out.get(tid, {})["workflow"] = True
+		except Exception:
+			pass
 		if events:
 			for revision, event in enumerate(events, 1):
 				if event.get("kind") == "t" and event.get("id") in out:
@@ -1167,6 +1187,7 @@ def _with_ledger_snapshot(project_dir, master, action):
 		return action(_load_ledger_titles(project_dir, master))
 	ledger = master._submod("ledger")
 	def checked():
+		"""Refuse the write if the ledger has damaged lines, else run the action on the loaded titles."""
 		if ledger.ledger_damaged_lines():
 			raise ValueError("task ledger has damaged lines; progress write refused")
 		return action(_load_ledger_titles(project_dir, master))
@@ -1484,7 +1505,7 @@ def _dependency_messages(activity, ledger, seen=()):
 		wait = activity.get("waits", {}).get(tid, {})
 		project = meta.get("project_id", "home")
 		if not wait.get("on"):
-			if (state not in ("blocked", "in_progress") or meta.get("after")
+			if (state not in ("blocked", "in_progress") or meta.get("after") or meta.get("workflow")
 			        or meta["ledger_status"].lower().startswith(("paused", "done", "closed"))
 			        or _linked_agents(tid, row, meta, activity.get("verified_agents", activity["agents"]))):
 				continue
@@ -1496,8 +1517,7 @@ def _dependency_messages(activity, ledger, seen=()):
 				# Keep any previous receipt until the next verification sample.
 				yield f"hourly:{tid}", None, project, None
 				continue
-			note = " ".join((row.get("note") or meta["ledger_status"]).split())
-			yield f"hourly:{tid}", f"T{tid} {meta['title']} ({state}) has no owner: {note} -> update it or t-block", project, None
+			yield f"hourly:{tid}", f"T{tid} {meta['title'][:40].rstrip()} ({state}): no owner, update or t-block.", project, None
 			continue
 
 		prefix = f"T{tid}:{revisions.get(tid, 0)}:"
@@ -1516,13 +1536,11 @@ def _dependency_messages(activity, ledger, seen=()):
 				continue
 			if index is not None or ack < 0 or prefix + ref not in seen:
 				unacknowledged = True
-			result = " ".join((ev.get("text") or ev.get("reason") or "").split())[:160]
-			detail = f" ({result})" if result else ""
-			yield prefix + ref, f"T{tid}: dependency {ref} closed{detail} -> update T{tid} (t-resume / t-est / t-done)", project, cycle
+			yield prefix + ref, f"T{tid}: {ref} closed, t-resume, t-est or t-done.", project, cycle
 		if not wait["remaining"]:
-			ready = (unacknowledged and not wait["paused"] and tid not in activity["busy"] and state == "idle"
+			ready = (unacknowledged and not wait["paused"] and tid not in activity["busy"] and not meta.get("workflow") and state == "idle"
 			         and meta.get("only_provider") not in activity["unusable"])
-			yield prefix + "ready", f"T{tid} ready -> start it" if ready else "", project, 0
+			yield prefix + "ready", f"{START_PREFIX}T{tid}: dependencies closed." if ready else "", project, 0
 
 
 def _nudge_dependencies(path, activity, ledger, now, post, rules=None):
@@ -1552,7 +1570,7 @@ def _nudge_dependencies(path, activity, ledger, now, post, rules=None):
 		_write_json(path, current)
 
 
-def _nudge_task_review(path, activity, now, seconds, post, text="go through active tasks and close released ones"):
+def _nudge_task_review(path, activity, now, seconds, post, text="Review active tasks, close released ones."):
 	"""Deliver a scheduled reminder, requiring actionable work only for the built-in task review."""
 	saved = _read_json(path)
 	last = _num(saved.get("last")) if isinstance(saved, dict) else None
@@ -1607,8 +1625,8 @@ def _finished_lines(finished, running, titles, rows):
 		                 or progress.get(t, {}).get("origin") == "loop" and progress[t]["state"] in ("review", "blocked")
 		                 and not str(progress[t].get("note") or "").startswith(REVIEW_PREFIX))]
 		if job and open_ids:
-			lines.append("agent %s finished; %s open: review its report, t-done or follow up." % (
-				job, ", ".join("T%d" % t for t in open_ids)))
+			lines.append(_Line("%s finished, %s open: review, t-done or follow up." % (
+				job, ", ".join("T%d" % t for t in open_ids)), job=job))
 	return lines
 
 
@@ -1651,6 +1669,8 @@ def _loop_tasks(titles, rows, now, stall_seconds=1200, agents=None, project_dir=
 		row = progress.get(tid, {})
 		state = row.get("state", "idle")
 		only = meta.get("only_provider")
+		if meta.get("workflow"):
+			continue
 		if only and (only != provider or only in (unusable or {})) and state in ("idle", "in_progress"):
 			continue
 		if state == "idle" and (not status or status.startswith(NOT_STARTED_STATUS)):
@@ -1683,7 +1703,7 @@ def _agents_done_tasks(titles, rows, agents, project_dir):
 		if not isinstance(meta, dict):
 			continue
 		status = str(meta.get("ledger_status") or "").strip().lower()
-		if not meta.get("open") or status.startswith(HELD_STATUS):
+		if not meta.get("open") or meta.get("workflow") or status.startswith(HELD_STATUS):
 			continue
 		row = progress.get(tid, {})
 		if row.get("state", "idle") not in ("idle", "in_progress"):
@@ -1704,7 +1724,10 @@ def _close_lines(task_ids, agents, titles, rows, project_dir):
 			name = e.get("agent") or e.get("agent_id")
 			if name and name not in names:
 				names.append(str(name))
-		lines.append("T%d: all agents done (%s): t-done, t-prerelease or start the next step." % (tid, ", ".join(names[:6])))
+		# The newest names are shown, so that a new agent always changes the line (the prompt hook compares what is shown).
+		shown = names[-2:] + (["+%d" % (len(names) - 2)] if len(names) > 2 else [])
+		text = "T%d: agents done (%s): close or next step."
+		lines.append(_Line(text % (tid, ", ".join(shown)), key=text % (tid, ", ".join(names))))
 	return lines
 
 
@@ -1715,9 +1738,9 @@ WANTED_FILE = "task-loop-wanted.json"	# fence whose loop should run, and when it
 STOP_CHAIN_FILE = "task-loop-stop-chain.json"	# lines that blocked the current stop chain
 WAKE_FILE = "task-loop-wake.json"
 WAKE_MESSAGE = ("[SMK automatic wake] Check the live master identity, task-loop status and inbox. "
-                "If this thread no longer owns the session, the loop is paused/stopped, or the notice is stale, do nothing. "
-                "Otherwise handle pending work under existing instructions, then acknowledge handled posts. "
-                "This is a reminder only. It grants no approval.")
+                "Do nothing if this thread no longer owns the session, the loop is paused/stopped or the notice is stale. "
+                "Else handle pending work under existing instructions, then acknowledge handled posts. "
+                "Reminder only; grants no approval.")
 
 
 def _wake_posts(posts, cursor, owner):
@@ -1818,16 +1841,15 @@ def _loop_lines(tasks, running=0, max_parallel=0, stall_seconds=1200, finished=(
 			continue
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	if start:
-		slots = "" if free is None else f", {free} free"
-		notice("ready", f"{START_PREFIX}{', '.join(start)} ({len(pending)} pending, {running} agent{'' if running == 1 else 's'}{slots}).")
+		notice("ready", f"{START_PREFIX}{', '.join(start)}.")
 	for tid, reason in (tasks.get("waiting") or {}).items():
 		waiting.setdefault(reason, []).append(f"T{tid}")
 	lines.extend(WAITING_PREFIX + ", ".join(ids) + " — " + reason for reason, ids in waiting.items())
 	span = "%d min" % (stall_seconds // 60) if stall_seconds % 60 == 0 else _pc().format_seconds(stall_seconds)
 	for tid in tasks["stalled"]:
-		notice("stalled", "T%d stalled >%s: check its agent (t-progress, status file)." % (tid, span))
+		notice("stalled", "T%d stalled >%s: check its agent." % (tid, span))
 	for tid in tasks.get("unclosed") or ():
-		notice("unclosed", "T%d done or failed in t-progress but open: t-done it, or t-est --state idle to retry." % tid)
+		notice("unclosed", "T%d done/failed but open: t-done, or t-est --state idle." % tid)
 	return lines + list(finished)
 
 
@@ -1850,8 +1872,9 @@ def _inbox_line(M, owner):
 	if not unread:
 		return None
 	senders = sorted({str(e.get("from") or "?") for _, e in unread})
-	return "inbox: %d unread post(s) #%d-#%d from %s: read them (master.py inbox), act, then master.py ack %d" % (
-		len(unread), unread[0][0], unread[-1][0], ", ".join(senders[:4]) + (", ..." if len(senders) > 4 else ""), unread[-1][0])
+	ids = "#%d" % unread[0][0] if len(unread) == 1 else "#%d..#%d" % (unread[0][0], unread[-1][0])
+	return "inbox: %d unread (%s, %s): master.py inbox, act, then master.py ack %d." % (
+		len(unread), ids, ", ".join(senders[:4]) + (", ..." if len(senders) > 4 else ""), unread[-1][0])
 
 
 WARNING_PREFIX = "task loop warning: "
@@ -1912,8 +1935,8 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 		from smk.base import task_waits
 	paused = _pause_state(api.state_path("task-loop-pause.json"), owner)
 	if paused is None:
-		warnings.append(WARNING_PREFIX + "unreadable pause file task-loop-pause.json ignored (loop kept on): master.py task-loop "
-		                "start repairs it, task-loop stop rewrites it")
+		warnings.append(WARNING_PREFIX + "unreadable pause file task-loop-pause.json ignored, loop on: master.py task-loop "
+		                "start repairs, stop rewrites")
 	elif paused:
 		return "paused", []
 	try:
@@ -1956,7 +1979,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 	for row in rows:
 		tid = row.get("task_id")
 		if row.get("state") == "blocked" and not str(row.get("note") or "").strip() and titles.get(tid, {}).get("open") and "note" in row:
-			warnings.append(WARNING_PREFIX + f"T{tid} blocked without a reason. Record one with t-est {tid} --note REASON")
+			warnings.append(WARNING_PREFIX + f"T{tid} blocked, no reason: t-est {tid} --note REASON")
 	if phase:
 		phase("quota")
 	quota = dict(kind="quota", reason="quota low or unconfirmed", retry_when="the quota check confirms capacity") if blockers is not None else None
@@ -2073,7 +2096,7 @@ def _loop_snapshot(api, master, owner, now=None, watchdog=True, activity=None, r
 			hint = ", ".join(order)	# names only: a moving percentage would make the line new on every tick
 			if hint:
 				seconds = repeats.pop(lines[0], None)
-				lines[0] = lines[0][:-2] + "; order " + hint + ")."
+				lines[0] = lines[0][:-1] + " (order " + hint + ")."
 				if seconds is not None:
 					repeats[lines[0]] = seconds
 			else:
@@ -2254,8 +2277,8 @@ def register(api):
 		last = _num(_notify_seen().get(text))
 		return last is None or not 0 <= time.time() - last < gap
 
-	def _notify_mark(texts):
-		"""Keep receipts for at least 25 hours and through the longest configured notification interval."""
+	def _notify_mark(texts, at=None):
+		"""Keep receipts, stamped AT (default now), for at least 25 hours and through the longest configured notification interval."""
 		texts = list(texts)
 		if not texts:
 			return
@@ -2269,7 +2292,7 @@ def register(api):
 			with sf.locked(path, sf.HOOK_WAIT):
 				seen = {k: v for k, v in _notify_seen().items() if _num(v) is not None and 0 <= now - _num(v) < retain}
 				for text in texts:
-					seen[text] = now
+					seen[text] = now if at is None else at
 				_write_json(path, seen)
 		except Exception:
 			pass
@@ -2281,12 +2304,26 @@ def register(api):
 		_notify_mark([text])
 		return True
 
-	def _post_master(text, expected_fence=None, project_id=None):
-		"""Append to the master inbox without election. Return false if EXPECTED_FENCE no longer owns the lock."""
+	stamps = {}	# record file of a reminder -> its modification time at the first post of this round
+
+	def _post_master(text, expected_fence=None, project_id=None, record=None):
+		"""Append to the master inbox without election. Return false if EXPECTED_FENCE no longer owns the lock. RECORD is the file
+		that the caller writes after the post: a post of TEXT that the inbox holds for the file as it was before this round's writes
+		was made by a loop that was killed before it wrote, and is not made again."""
 		M = _main()
 		entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "task-loop", "pid": os.getpid(), "text": text}
 		if project_id:
 			entry["project_id"] = project_id
+		if record:
+			try:
+				stamp = os.stat(record).st_mtime_ns
+			except OSError:
+				stamp = 0
+			name = os.path.basename(record)
+			entry["record"] = "%s:%s" % (name, stamp)
+			held = (entry["record"], "%s:%s" % (name, stamps.setdefault(record, stamp)))
+			if hasattr(M, "read_inbox") and any(p.get("record") in held and p.get("text") == text for p in M.read_inbox()[0]):
+				return True
 		try:
 			fence = M.current_fence_token()
 		except Exception:
@@ -2305,11 +2342,11 @@ def register(api):
 
 	def _finished_due(line):
 		"""False for a finished/orphaned-agent nudge ("agent JOB ...") that was already pushed once (kept for 24 h)."""
-		return not line.startswith("agent ") or _notify_due("finished:" + line, 86400)
+		return not getattr(line, "job", None) or _notify_due("finished:" + line, 86400)
 
 	def _finished_keys(lines):
 		"""The "pushed once" keys of the agent nudges among LINES."""
-		return ["finished:" + l for l in lines if l.startswith("agent ")]
+		return ["finished:" + l for l in lines if getattr(l, "job", None)]
 
 	def _once_finished(lines):
 		"""Drop the agent nudges that were already pushed once; the others are recorded as pushed now."""
@@ -2528,7 +2565,7 @@ def register(api):
 			if seen.get(job) != run:
 				args = [e.get("owner") or "NAME", job, e.get("what") or "WHAT", e.get("status") or "FILE"]
 				command = "master.py agent-add --from %s %s %s --status %s --task N" % tuple(_pc().quote_arg(str(a)) for a in args)
-				if not _post_master(f"agent {job} has no task: link it with {command}", fence):
+				if not _post_master(f"{job} has no task: {command}", fence, record=path):
 					return
 				seen[job] = run
 				_write_json(path, seen)
@@ -2541,6 +2578,7 @@ def register(api):
 		error lines repeat at most every WARN_GAP_SECONDS. Inbox posts are recorded as pushed only after success.
 		-> (skip reason, lines, error or None, the new SINCE map)."""
 		phase("snapshot")
+		stamps.clear()
 		_reload_config(M)
 		stamp_path = api.state_path("reconcile.json")
 		last = _read_json(stamp_path) or {}
@@ -2620,8 +2658,9 @@ def register(api):
 				if "verified_agents" not in activity:
 					from smk.agents import native
 					activity["pending_native"] = [e for e in activity["registry"] if native.eligible(e, e.facts)]
-				_nudge_dependencies(api.state_path("task-loop-dependencies.json"), activity, M._submod("ledger"), now,
-				                    lambda text, project: _post_master(text, lock["fence_token"], project), rules)
+				waits = api.state_path("task-loop-dependencies.json")
+				_nudge_dependencies(waits, activity, M._submod("ledger"), now,
+				                    lambda text, project: _post_master(text, lock["fence_token"], project, waits), rules)
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "dependency check failed (%s)" % _short_error(ex))
 		if rules and rules["completion"]["enabled"]:
@@ -2631,35 +2670,43 @@ def register(api):
 				           and row.get("origin") == "loop" and str(row.get("note") or "").startswith(REVIEW_PREFIX)}
 				agents = [e for e in agents if not _tasks_of(e) or not reviews.issuperset(_tasks_of(e)) or _clean_worker_report(e, project_dir) is None]
 				nudges = _completion_nudges(agents, project_dir, M, now, rules["completion"]["seconds"])
-				lines = [line for line in lines if not any(line.startswith(f"agent {job} ") for job in nudges)]
+				lines = [line for line in lines if getattr(line, "job", None) not in nudges]
 				lines.extend(nudges.values())
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "agent completion check failed (%s)" % _short_error(ex))
 		phase("inbox")
+		first = since is None
 		since = {l: (since.get(l, now) if since is not None else float("-inf")) for l in lines}
 		seen = _notify_seen()
+		# A loop killed between a post and its record leaves the post in the inbox: the first round takes the record from there.
+		posted = {p.get("text"): _epoch_of(p.get("ts")) for p in M.read_inbox()[0] if p.get("from") == "task-loop"} if first and hasattr(M, "read_inbox") else {}
 		error = None
 		for line in lines:
 			if line.startswith((WAITING_PREFIX, REVIEW_PREFIX)) or not _finished_due(line):
 				continue
-			last = _num(seen.get(line))
+			last = _num(seen.get(_key(line)))
 			repeat = activity.get("repeats", {}).get(line, cfg["repeat_seconds"])
 			gap = repeat if last is not None and last >= since[line] else cfg["inbox_gap_seconds"]
 			diagnostic = line.startswith((WARNING_PREFIX, ERROR_PREFIX))
 			if diagnostic:
 				gap = max(gap, WARN_GAP_SECONDS)
-			if not _notify_due(line, gap):
+			if not _notify_due(_key(line), gap):
 				continue
+			at = None
 			if diagnostic:
 				api.log(line)
 			else:
-				try:
-					if not _post_master(line, lock["fence_token"]):
+				at = posted.get(line)
+				# An agent nudge is pushed once per 24 h; a post from the future (clock set back) does not count.
+				if at is None or not 0 <= now - at < (86400 if getattr(line, "job", None) else repeat):
+					at = None
+					try:
+						if not _post_master(line, lock["fence_token"]):
+							continue
+					except Exception as ex:
+						error = "inbox post failed (%s)" % _short_error(ex)
 						continue
-				except Exception as ex:
-					error = "inbox post failed (%s)" % _short_error(ex)
-					continue
-			_notify_mark([line] + _finished_keys([line]))
+			_notify_mark([_key(line)] + _finished_keys([line]), at)
 		phase("work sweep")
 		try:
 			sweep = M._submod("work_sweep").loop_step()
@@ -2699,7 +2746,7 @@ def register(api):
 					review = key == "task_review"
 					path = api.state_path("task-loop-review.json" if review else f"task-loop-{key}.json")
 					_nudge_task_review(path, activity if review else None, now, row["seconds"],
-					                   lambda text: _post_master(text, lock["fence_token"]), row["text"])
+					                   lambda text: _post_master(text, lock["fence_token"], record=path), row["text"])
 				except Exception as ex:
 					error = error or "%s reminder failed (%s)" % (key, _short_error(ex))
 			phase("model check")
@@ -3026,14 +3073,14 @@ def register(api):
 		chain_path = api.state_path(STOP_CHAIN_FILE)
 		saved = _read_json(chain_path) if active else None
 		shown = [l for l in saved.get("lines") or [] if isinstance(l, str)] if isinstance(saved, dict) else []
-		out = [l for l in cands if l not in shown and _notify_due("stop:" + l, gap)]
+		out = [l for l in cands if _key(l) not in shown and _notify_due("stop:" + _key(l), gap)]
 		try:
 			if out or not active:
-				_write_json(chain_path, {"lines": shown + out, "ts": time.time()})
+				_write_json(chain_path, {"lines": shown + [_key(l) for l in out], "ts": time.time()})
 		except Exception:
 			if active:
 				return None	# the chain cannot be recorded: never risk an endless block
-		_notify_mark(["stop:" + l for l in out] + _finished_keys(out))
+		_notify_mark(["stop:" + _key(l) for l in out] + _finished_keys(out))
 		return out or None
 
 	def on_master_claim(payload):
@@ -3074,6 +3121,7 @@ def register(api):
 
 	def cmd_t_reg(raw_args):
 		"""Run `t-reg`: create a task with an estimate and register its progress."""
+		from smk.base import bounds
 		usage = (
 			'usage: master.py t-reg --title "short title" --est <duration> '
 			'[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review] '
@@ -3109,7 +3157,9 @@ def register(api):
 			return 2
 
 		try:
-			est_sec = parse_duration(est_raw)
+			est_sec = bounds.estimate(parse_duration, est_raw)
+			bounds.check_length("title", title, bounds.TITLE_MAX)
+			bounds.check_length("task text", " ".join(args), bounds.TEXT_MAX)
 			norm_imp = normalize_importance(imp_raw)
 			norm_state = normalize_state(state_raw)
 			pct_val = int(pct_raw) if pct_raw is not None else None
@@ -3134,6 +3184,7 @@ def register(api):
 
 	def cmd_t_est(raw_args):
 		"""Run `t-est`: update the estimate, progress, importance or state of a task."""
+		from smk.base import bounds
 		usage = (
 			"usage: master.py t-est N[,N] [--est <dur> | --remaining <dur>] [--pct 0..100] "
 			"[--importance critical|high|medium|low] [--state idle|in_progress|blocked|review|done|failed] "
@@ -3162,7 +3213,7 @@ def register(api):
 				note = " ".join(args[1:])
 			if est_raw is not None and rem_raw is not None:
 				raise ValueError("pass either --est (total) or --remaining, not both")
-			est_sec = parse_duration(est_raw) if est_raw is not None else None
+			est_sec = bounds.estimate(parse_duration, est_raw) if est_raw is not None else None
 			rem_sec = parse_duration(rem_raw) if rem_raw is not None else None
 			pct_val = int(pct_raw) if pct_raw is not None else None
 			norm_imp = normalize_importance(imp_raw) if imp_raw is not None else None

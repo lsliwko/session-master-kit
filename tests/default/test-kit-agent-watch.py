@@ -119,6 +119,10 @@ class TestWatchdogLiveSigns(Fx):
 				row["age"] = 3000
 				self.assertEqual(overview.registry.agent_state(entry), "FINISHING")
 				self.assertIn(">45m", overview.agents_stalled(20)[0][1])
+				row["cmd"] = "x" * 100
+				self.assertTrue(overview.agents_stalled(20)[0][1].endswith(": " + "x" * 60))
+				self.assertNotIn("x" * 61, overview.agents_stalled(20)[0][1])
+				row["cmd"] = "other"
 				entry.update(done=False, outcome=None)
 				row["age"] = 1800
 				self.assertEqual(overview.registry.agent_state(entry), "RUNNING")
@@ -198,6 +202,109 @@ class TestWatchdogLiveSigns(Fx):
 		self.assertEqual(rc, 0, out)
 		self.assertEqual(self.overrun_lines(rows, "RUNNING"), [])
 
+	def test_overrun_is_silent_while_the_log_is_written(self):
+		"""An agent whose registered log was written in the last 45 minutes is not overrunning; an older or missing log changes nothing."""
+		rows = self.overrun_fixture("logger")
+		self.status("logger", ["working"], age=2900)
+		log = os.path.join(self.T, "claude.log")
+		put(log, "x\n")
+		reg = os.path.join(self.state, "procs.json")
+		with open(reg) as f:
+			entries = json.load(f)
+		entries[0]["log"] = log
+		put_json(reg, entries)
+		for age, count in ((2600, 0), (2800, 1)):
+			os.utime(log, (time.time() - age, time.time() - age))
+			lines = self.overrun_lines(rows, "RUNNING")
+			self.assertEqual(sum(">45m" in line for line in lines), count, (age, lines))
+		os.remove(log)
+		self.assertIn(">45m", self.overrun_lines(rows, "RUNNING")[0])
+		entries[0]["log"] = None
+		put_json(reg, entries)
+		self.assertIn(">45m", self.overrun_lines(rows, "RUNNING")[0])
+
+	def leftovers(self, rows, entries):
+		"""Keys and texts of leftover_programs() for the registry ENTRIES and the process table ROWS."""
+		out = {}
+		os.makedirs(self.state, exist_ok=True)
+		scanned = os.path.join(self.state, "watchdog-leftovers.json")
+		if os.path.exists(scanned):
+			os.remove(scanned)	# every call scans
+
+		def check():
+			"""Load the real watchdog in the fixture, then substitute the registry, the states and the process table."""
+			tkit.load_path("watchdog_master", self.M, register=True)
+			from smk.agents import overview
+			with mock.patch.object(overview.running, "read_procs", return_value=entries), \
+			     mock.patch.object(overview.processes, "command_rows", return_value=rows), \
+			     mock.patch.object(overview.registry, "agent_state", side_effect=lambda e: e["state"]):
+				out["found"] = overview.leftover_programs()
+		result = fixture_cli.run([sys.executable, "-I", self.M], cwd=self.P, env=self.env, entry=check, capture_output=True, text=True)
+		self.assertEqual(result.returncode, 0, result.stderr)
+		return out["found"]
+
+	def leftover_fixture(self):
+		"""A finished agent `old`, a live successor in its own folder, and processes that name the folder of `old`."""
+		old, new = os.path.join(self.T, "agents", "old"), os.path.join(self.T, "agents", "new")
+		done = dict(kind="agent", agent="old", work_dir=old, state="DONE", launcher_pid=20000, launcher_lstart="gone")
+		live = dict(kind="agent", agent="new", work_dir=new, state="RUNNING", launcher_pid=20001, launcher_lstart="L",
+		            worker_pid=20002, worker_lstart="W")
+		row = lambda pid, ppid, start, cmd: dict(pid=pid, ppid=ppid, start=start, age=10, cmd=cmd)
+		rows = [row(20001, 1, "L", "launcher %s/follow.md" % old), row(20002, 20001, "W", "worker"),
+		        row(20003, 20002, "a", "bash %s/run.sh" % old), row(20004, 20003, "b", "python3 %s/test.py" % old),
+		        row(20009, 1, "c", "python3 %s/loop.py" % old)]
+		return done, live, rows
+
+	def found_pids(self, rows, entries):
+		"""The process ids named by the leftover posts."""
+		return [int(why.split("but pid ")[1].split()[0]) for _agent, why, _key in self.leftovers(rows, entries)]
+
+	def test_processes_below_a_live_agent_are_no_leftovers(self):
+		"""Launcher, worker and every descendant of a live agent are left alone in a finished agent's folder; an orphan is posted."""
+		done, live, rows = self.leftover_fixture()
+		self.assertEqual(self.found_pids(rows, [done, live]), [20009])
+		self.assertEqual(self.found_pids(rows, [done, dict(live, work_dir=None)]), [20009])	# an agent without a work folder
+		no_worker = dict(live, worker_pid=None, worker_lstart=None)
+		self.assertEqual(self.found_pids(rows, [done, no_worker]), [20009])	# the launcher alone
+		no_launcher = dict(live, launcher_pid=None, launcher_lstart=None)
+		self.assertEqual(self.found_pids(rows, [done, no_launcher]), [20001, 20009])	# the worker alone
+
+	def test_only_a_proven_live_agent_hides_processes(self):
+		"""A finished or archived agent, a reused pid or a pid without a start time protects nothing."""
+		done, live, rows = self.leftover_fixture()
+		everything = [20001, 20003, 20004, 20009]
+		for other in (dict(live, state="DONE"), dict(live, archived="2026-01-01"),
+		              dict(live, launcher_lstart="X", worker_lstart="Y"), dict(live, launcher_lstart=None, worker_lstart=None)):
+			self.assertEqual(self.found_pids(rows, [done, other]), everything, other)
+		self.assertEqual(self.found_pids(rows, [dict(done, launcher_pid=20001, launcher_lstart="L")]), everything)
+
+	def test_every_unfinished_state_keeps_its_processes(self):
+		"""A waiting, finishing or registered (launcher only) agent hides its process tree like a running one."""
+		done, live, rows = self.leftover_fixture()
+		for state in ("WAITING", "FINISHING"):
+			self.assertEqual(self.found_pids(rows, [done, dict(live, state=state)]), [20009], state)
+		registered = dict(live, state="REGISTERED", worker_pid=None, worker_lstart=None)
+		self.assertEqual(self.found_pids(rows, [done, registered]), [20009])
+
+	def test_the_owner_session_of_a_live_agent_hides_nothing(self):
+		"""The `pid` of a registry entry is the master session: a leftover below that session is still posted."""
+		done, live, rows = self.leftover_fixture()
+		session = dict(pid=30000, ppid=1, start="S", age=10, cmd="master session")
+		rows = [session] + rows[:-1] + [dict(rows[-1], ppid=30000)]
+		self.assertEqual(self.found_pids(rows, [done, dict(live, pid=30000, lstart="S")]), [20009])
+
+	def test_leftover_key_changes_with_a_reused_pid(self):
+		"""The same process keeps its key from round to round; another process with that pid gets a new one."""
+		done, _live, rows = self.leftover_fixture()
+		first = self.leftovers(rows[-1:], [done])[0][2]
+		self.assertEqual(self.leftovers(rows[-1:], [done])[0][2], first)
+		self.assertNotEqual(self.leftovers([dict(rows[-1], start="later")], [done])[0][2], first)
+
+	def test_unreadable_process_table_is_silent(self):
+		"""No process list, no post."""
+		done, live, _rows = self.leftover_fixture()
+		self.assertEqual(self.leftovers([], [done, live]), [])
+
 	def test_waiting_agent_is_never_stalled(self):
 		"""An agent that waits (a shared device, a lock) raises neither the overrun nor the quiet-status alarm."""
 		rows = self.overrun_fixture("waiter")
@@ -235,10 +342,10 @@ class TestWatchdogLiveSigns(Fx):
 		rc, out = self.run_k("t-snooze", "1", "3600")
 		self.assertEqual(rc, 0, out)
 		out = self.run_k("prompt-hook", stdin=PAYLOAD)[1]
-		self.assertIn("WATCHDOG: agent other", out)
-		self.assertNotIn("WATCHDOG: agent slow", out)
+		self.assertIn("WATCHDOG other", out)
+		self.assertNotIn("WATCHDOG slow", out)
 		self.run_k("t-est", "1", "--state", "review")
-		self.assertIn("WATCHDOG: agent slow", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
+		self.assertIn("WATCHDOG slow", self.run_k("prompt-hook", stdin=PAYLOAD)[1])
 
 	def test_recent_work_file_suppresses_the_nag(self):
 		"""Check: recent work file suppresses the nag."""

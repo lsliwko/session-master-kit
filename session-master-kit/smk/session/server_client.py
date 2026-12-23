@@ -8,8 +8,6 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 
 CHILD_ENV = "SMK_SERVER_CHILD"	# set in the commands the server runs: they write directly
 REQUEST_ENV = "SMK_REQUEST_ID"	# the request id a server child stamps into its ledger events
@@ -89,13 +87,7 @@ def key_ok(state, given):
 def _write(path, text):
 	"""Atomic write of TEXT to PATH (folders made as needed)."""
 	from smk.base import platform_compat
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	tmp = "%s.%d.tmp" % (path, os.getpid())
-	with open(tmp, "w", encoding="utf-8") as f:
-		f.write(text)
-		f.flush()
-		os.fsync(f.fileno())
-	platform_compat.replace_atomic(tmp, path)
+	platform_compat.state_files().write_file(path, text)	# its temp name is one that the maintenance removes
 
 
 def write_record(state, rec):
@@ -207,6 +199,8 @@ def _call_once(state, method, path, payload, timeout):
 	if not rec or not key:
 		return None, False
 	data = None if payload is None else json.dumps(payload).encode("utf-8")
+	import urllib.error	# here: no other command pays for the network modules
+	import urllib.request
 	req = urllib.request.Request("http://127.0.0.1:%d%s" % (rec["port"], path), data=data, method=method,
 	                             headers={KEY_HEADER: key, "Content-Type": "application/json"})
 	opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

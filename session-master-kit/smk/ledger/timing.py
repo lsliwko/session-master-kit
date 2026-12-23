@@ -2,6 +2,7 @@
 import os
 import re
 import time
+from smk.base import facts_cache
 from smk.base import timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
@@ -125,13 +126,17 @@ def status_activity(agent, lookup=status_index):
 			key = (s.st_ino, s.st_size, s.st_mtime_ns)
 			hit = _ACTIVITY.get(path)
 			if hit is None or hit[0] != key:
-				with open(path) as f:
-					times = [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
-				hit = _ACTIVITY[path] = (key, times)
+				hit = _ACTIVITY[path] = (key, facts_cache.fact("milestones", path, s, lambda: _milestones(path), list))
 			return list(hit[1])
 		except Exception:
 			continue
 	return []
+
+
+def _milestones(path):
+	"""Epoch times of the milestone lines of the status file PATH."""
+	with open(path) as f:
+		return [t for t in (format._epoch(m.group(1)) for m in re.finditer(r"^- (\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?)", f.read(), re.M)) if t]
 
 
 _ACTIVITY = {}	# status file path -> ((inode, size, mtime_ns), milestone epochs)

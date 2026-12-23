@@ -230,7 +230,7 @@ def read_source(root, path, max_bytes):
 
 def store_source_lines(db, path, source):
     """Add the non-blank lines of SOURCE to the full-text table and record the row span of PATH."""
-    lines = [(line, text) for line, text in enumerate(source.splitlines(), 1) if text.strip()]
+    lines = [(line, text) for line, text in enumerate(READERS.base.split_lines(source), 1) if text.strip()]
     if not lines:
         return
     first = (db.execute("select last from source_span order by last desc limit 1").fetchone() or (0,))[0] + 1
@@ -266,7 +266,7 @@ def show_source(root, hit, limit, max_bytes):
     if source is None:
         print("source unavailable")
         return 0
-    lines = source.splitlines()
+    lines = READERS.base.split_lines(source)
     if not 1 <= start <= len(lines):
         print("indexed line is unavailable; run index")
         return 0
@@ -310,7 +310,7 @@ def find_source_refs(root, paths, name, positions, max_bytes, extra=None):
         if extra:
             for key, group in extra(path, source, name).items():
                 marks.setdefault(key, set()).add(group)
-        for number, line in enumerate(source.splitlines(), 1):
+        for number, line in enumerate(READERS.base.split_lines(source), 1):
             location = path, number
             markers = marks.get(number, set())
             for occurrence in literal.finditer(line):

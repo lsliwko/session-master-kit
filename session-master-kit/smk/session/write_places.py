@@ -9,6 +9,7 @@ hours, kept in the state folder). Paths outside every project are not checked. A
 import collections
 import contextlib
 import fnmatch
+import fnmatch
 import functools
 import glob
 import itertools
@@ -171,6 +172,8 @@ def _bare(words):
 def _targets(words, cwd):
 	"""The paths that one command (its WORDS without redirects) writes."""
 	name = os.path.basename(words[0]).lower() if words else ""
+	if name in _OUTPUT:
+		return _outputs(name, words[1:])
 	if name not in _ALL and name not in _LAST:
 		return []
 	operands, folder, folders_only, plain, rest = [], None, False, False, iter(words[1:])
@@ -369,16 +372,36 @@ def _simple_commands(text):
 	return out
 
 
-def _only_text(command):
-	"""True when it is sure that the shell COMMAND runs nothing that it holds as text: its commands only print, search or write text."""
+_ADDRESS = r"(?:\d+|\$|/(?:\\.|[^/\\\n])*/)"
+_PRINT_LINES = re.compile(r"%s(?:,(?:\+\d+|%s))?p" % (_ADDRESS, _ADDRESS))
+
+
+def _reads_file(words):
+	"""True for a command that only reads the files that it names: diff, sed that prints lines, the kit's search tools, a compile check."""
+	if words[:2] == ["nice", "-n"] and len(words) > 3:
+		words = words[3:]
+	name, rest = words[0], words[1:]
+	if name == "diff":
+		return True
+	if name == "sed":
+		return rest[:1] == ["-n"] and len(rest) > 1 and bool(_PRINT_LINES.fullmatch(rest[1])) and not any(w.startswith("-") for w in rest[2:])
+	while rest[:1] in (["-I"], ["-B"]):
+		rest = rest[1:]
+	return name in ("python", "python3") and (rest[:2] == ["-m", "py_compile"]
+		or rest[:1] != [] and rest[0].endswith(("session-master-kit/code-search.py", "session-master-kit/doc-search.py")))
+
+
+def _only_text(command, reads=None):
+	"""True when it is sure that the shell COMMAND runs nothing that it holds as text: its commands only print, search or write text, or
+	only read files as READS tells (a function of a command's words)."""
 	try:
 		commands = _simple_commands(_CAT_TEXT.sub("TEXT", command) + "\n")
 	except ValueError:
 		return False
-	if commands is None or any(words and words[0] not in _TEXT_ONLY for words, _, _ in commands):
+	if commands is None or any(words and words[0] not in _TEXT_ONLY and not (reads and reads(words)) for words, _, _ in commands):
 		return False
 	programs = {words[0] for words, _, _ in commands if words}
-	if programs & {"git", "rg"} and any(assigned for _, _, assigned in commands):	# a variable can name a program that they run
+	if (programs & {"git", "rg"} or programs - set(_TEXT_ONLY)) and any(assigned for _, _, assigned in commands):	# a variable can name a program that they run
 		return False
 	for words, targets, _ in commands:
 		name, rest = words[0] if words else "", words[1:]
@@ -396,17 +419,116 @@ def _only_text(command):
 	return True
 
 
-def permits_itself(command):
-	"""True when the shell COMMAND runs `master.py write-allow`, however the words are quoted or spread over lines, or when it cannot be told
+def _started_texts(command):
+	"""The texts for a shell that COMMAND starts in other ways than as its own commands: from Python, as a here-string of a shell, from a variable
+	of git, or with rg --pre."""
+	for one in shell_commands.read(command, os.sep):
+		if one.code:
+			with contextlib.suppress(SyntaxError, ValueError, RecursionError, MemoryError):
+				yield from shell_commands.started_from_python(one.code)
+		if one.name in _SHELLS:
+			yield one.text
+		if one.name == "rg":
+			yield from _values([shell_commands.plain(w) for w in one.words[1:]], "", "pre", "")
+		yield from one.external
+
+
+_PATH_WORD = re.compile(r"[^\s'\"`;&|<>()=,{}]+")
+_PLAIN_READS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "jq", "wc", "ls", "stat", "diff", "cd", "pushd", "popd", "pwd")
+_FIND_ACTS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+
+
+def _matches(path, file):
+	"""True when PATH, whose parts may be patterns, names FILE."""
+	parts, wanted = path.split(os.sep), file.split(os.sep)
+	return len(parts) == len(wanted) and all(fnmatch.fnmatchcase(w, p) for p, w in zip(parts, wanted))
+
+
+def names_file(command, commands, cwd, files, root):
+	"""True when the shell COMMAND (COMMANDS = as read, started in CWD) names one of FILES: by a path or pattern that matches it from a folder of the command,
+	by its bare name in a folder below ROOT or an unknown one, by a pattern of that name when a word also names the file's folder or (not for a lone `*`) a
+	folder is unknown, or as what a `find -name` below a folder that holds it looks for. Accepted limits: a folder change that the text does not show (a
+	sourced script, code built at run time) is not seen, and in a command that names the file's folder any lone `*` counts, also in arithmetic of inline code."""
+	folders = {shell_commands.plain(c.cwd) if c.cwd else None for c in commands if c.name not in ("cd", "pushd")} or {cwd}
+	text = os.path.expandvars(_QUOTING.sub("", command))
+	text = re.sub(r"(?<!\S)-i?name\s+\S+", "", text)	# what find looks for is judged with its folders below
+	words = set(_PATH_WORD.findall(text))
+	ends = {os.path.basename(os.path.normpath(w)) for w in words}	# the last parts, to see a folder that is named
+	for word in words:
+		word = os.path.expanduser(word)
+		if word.startswith(os.sep) and word.count(os.sep) == 1:	# the rest of a path that code joins: Path(folder)/"name"
+			word = word[1:]
+		for file in files:
+			place, name = os.path.split(file)
+			if word == name:
+				if any(f is None or (os.path.realpath(f) + os.sep).startswith(os.path.realpath(root) + os.sep) for f in folders):
+					return True
+			elif fnmatch.fnmatchcase(name, word) and (os.path.basename(place) in ends or word.strip("*") and None in folders):
+				return True
+			if any(_matches(os.path.realpath(os.path.join(f, word)), file) for f in folders if f):
+				return True
+	for one in commands:
+		if one.name == "find":
+			starts, only = shell_commands.roots(one)
+			start = [os.path.realpath(os.path.join(shell_commands.plain(one.cwd or cwd), shell_commands.plain(w))) + os.sep for w in starts]
+			if any(file.startswith(s) and fnmatch.fnmatchcase(os.path.basename(file), p) for file in files for s in start for p in only or ()):
+				return True
+	return False
+
+
+def _plain_read(words):
+	"""True for a program of the short list of plain reads, one that _reads_file() knows, `find` without an action, a `git` command that
+	only reads, or one of the kit's own commands."""
+	if words[:2] == ["nice", "-n"] and len(words) > 3:
+		words = words[3:]
+	name, rest = words[0], words[1:]
+	if name in _PLAIN_READS:
+		return not (name == "rg" and any(w.startswith("--pre") for w in rest))
+	if name == "find":
+		return not set(rest) & set(_FIND_ACTS)
+	if name == "git":
+		while rest[:1] in (["-C"], ["--no-pager"]):
+			rest = rest[2 if rest[0] == "-C" else 1:]
+		return (rest[:1] != [] and rest[0] in ("log", "show", "diff", "status", "grep", "blame")
+		        and not any(re.match(r"--(ou|op|ext|textc)", w) or rest[0] == "grep" and re.match(r"-[A-Za-z]*O", w) for w in rest))
+	if _reads_file(words):
+		return True
+	while rest[:1] in (["-I"], ["-B"]):
+		rest = rest[1:]
+	if name not in ("python", "python3"):
+		return False
+	if rest[:2] == ["-m", "json.tool"]:	# a second file name is written
+		return len([w for w in rest[2:] if not w.startswith("-")]) < 2
+	return rest[:1] != [] and rest[0].endswith("session-master-kit/master.py")
+
+
+def plain_reads(command):
+	"""True when it is sure that the shell COMMAND runs only plain reads."""
+	try:
+		commands = _simple_commands(command + "\n")
+	except ValueError:
+		return False
+	return commands is not None and all(words and _plain_read(words) and not assigned for words, _, assigned in commands)
+
+
+def permits_itself(command, name="write-allow"):
+	"""True when the shell COMMAND runs `master.py NAME` (a command of the master only), however the words are quoted or spread over lines, or when it cannot be told
 	that it does not; a text that is only printed, searched for or written into a file is allowed."""
 	joined = _QUOTING.sub("", command)
-	if "master.py" not in joined or "write-allow" not in joined:
+	if "master.py" not in joined or name not in joined:
 		return False
 	if _only_text(command):
 		return False
-	return bool(re.search(r"(?:^|[\s;&|(])\w+=write-allow\b", joined)) or any(
-		re.search(r"(?:^|[^\w-])write-allow$", word) or re.search(r"\bmaster\.py\b.*\bwrite-allow\b", word, re.S)
+	if any(permits_itself(text, name) for text in _started_texts(command)):
+		return True
+	return bool(re.search(r"(?:^|[\s;&|(])\w+=%s\b" % name, joined)) or any(
+		re.search(r"(?:^|[^\w-])%s$" % name, word) or re.search(r"\bmaster\.py\b.*\b%s\b" % name, word, re.S)
 		for words, _, _ in _commands(command, None, True) if words and os.path.basename(words[0]).lower() not in _SEARCHES for word in words[1:])
+
+
+def names_code(command, name):
+	"""True when the shell COMMAND holds NAME (a module that only a command of the master uses) and may run what it holds."""
+	return name in _QUOTING.sub("", command) and not _only_text(command, _reads_file)
 
 
 Write = collections.namedtuple("Write", "path whole source only packed", defaults=(False, "", (), None))
@@ -428,6 +550,8 @@ _IN_CODE = (	# calls that write the file of this name; compiled when a Python te
 # command that writes into a folder -> (option that names the folder, short options with a value, options with which it writes nothing)
 _INTO = {"patch": ("d", "dipoFrBDYzgV", {"dry-run", "v", "version", "help"}), "tar": ("C", "CfTXK", {"list"}), "unzip": ("d", "dxP", set("ltpZvh"))}
 _LONG_VALUE = ("target-directory", "directory", "file", "input", "output", "exclude", "include", "filter", "exclude-from", "include-from", "files-from", "rsh")
+# programs whose options name a file that they write -> (short options with a value, long option that names the folder of these files)
+_OUTPUT = {"sort": ("kotST", ""), "curl": ("AbcCdDeEFhHKmoPQrtTuUwxXyYz", "output-dir")}
 _IN_PLACE = {"sed": re.compile(r"-[aEnrsuz]*i|--in-place"), "perl": re.compile(r"-[0acFlnpsStTuUwWX]*i")}
 
 
@@ -554,6 +678,29 @@ def _unpacked(command, full):
 	return [Write(folder, packed=members)] + [Write(os.path.join(folder, w)) for w in operands[:1] if folder and name == "patch"]
 
 
+def _values(words, letter, long, values):
+	"""Every value of the option -LETTER or --LONG in WORDS; VALUES: the short options with a value."""
+	out, words = [], iter(words)
+	for word in words:
+		if word.startswith("--"):
+			name, given, value = word[2:].partition("=")
+			if name == long:
+				out.append(value if given else next(words, ""))
+		elif word.startswith("-"):
+			at = next((i for i, c in enumerate(word) if i and c in values), 0)
+			if at:
+				value = word[at + 1:] or next(words, "")
+				out += [value] if word[at] == letter else []
+	return out
+
+
+def _outputs(name, words):
+	"""The files that the options of the program NAME (of _OUTPUT) with the arguments WORDS name for its output."""
+	values, option = _OUTPUT[name]
+	folder = (_values(words, "", option, values) or [""])[-1] if option else ""
+	return [os.path.join(folder, w) if folder else w for w in _values(words, "o", "output", values) if w != "-"]
+
+
 def _command_writes(command, full):
 	"""The writes of one simple COMMAND; FULL makes a word an absolute path (None when that is not possible)."""
 	name, words, given = command.name, command.words[1:], _found(command.given, full)
@@ -582,6 +729,8 @@ def _command_writes(command, full):
 		return [Write(full(w), True, only=only) for w in roots + [w for w, _ in _printed(roots)]]
 	if name in _INTO:
 		return _unpacked(command, full)
+	if name in _OUTPUT:
+		return [Write(full(w)) for w in _outputs(name, words)]
 	return [Write(full(m["name"])) for pattern in _IN_CODE for m in re.finditer(pattern, command.code, re.X)]
 
 

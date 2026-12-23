@@ -135,9 +135,9 @@ class DashboardObserved(unittest.TestCase):
 	def test_page_shows_the_observation(self):
 		"""The tasks panel renders the observed state, the heartbeat age and the late-not-stalled note."""
 		page = (ROOT / "session-master-kit" / "assets" / "v2" / "index.html").read_text(encoding="utf-8")
-		self.assertIn("process alive, heartbeat stale", page)
-		self.assertIn("heartbeat late", page)
-		self.assertIn("stop requested", page)
+		self.assertIn("""x-text="obs().state === 'stale' ? 'Heartbeat stale' : obs().late ? 'Heartbeat late' : cap(obs().state)\"""", page)
+		self.assertIn("""x-text="obs().beat_text ? 'Last heartbeat: ' + obs().beat_text + ' ago' : 'No heartbeat time'\"""", page)
+		self.assertIn("""x-show="obs().stop_requested && obs().state !== 'stopped'">Stop requested<""", page)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import time
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.ledger import database
+from smk.project import registry
 from smk.session import home
 from smk.session import locking
 from smk.session import processes
@@ -26,6 +27,8 @@ def norm_lock_path(p):
 	p = PC.posix_path(p)
 	if home.PROJECTS:
 		p = os.path.realpath(os.path.join(home.PROJECTS.folder(home.PROJECTS.current()), p))
+		if key := home.PROJECTS.on_disk(p):	# one claim per file, however its project folder is spelled
+			p = PC.posix_path(registry.respelled(p, home.REPO if key == "home" else home.PROJECTS.folder(key)))
 	ap = p if os.path.isabs(p) or re.match(r"^[A-Za-z]:/", p) else os.path.join(home.REPO, p)
 	ap = os.path.normpath(ap)
 	if home.under(ap, home.REPO):

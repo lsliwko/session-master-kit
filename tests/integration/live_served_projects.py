@@ -23,6 +23,8 @@ HOME, STATE = os.path.join(TMP, "local"), os.path.join(TMP, "state")
 FOLDERS = {None: HOME, "home": HOME, "one": os.path.join(TMP, "code one"), "two": os.path.join(TMP, "code two")}
 for folder in (HOME, STATE, FOLDERS["one"], FOLDERS["two"]):
 	os.mkdir(folder)
+for folder in set(FOLDERS.values()):
+	open(os.path.join(folder, "x.py"), "w").close()	# agents write no new entry into the root of a project
 KIT = os.path.join(HOME, "session-master-kit")
 tkit.copy_kit(KIT, tkit.kit_dir(root=ROOT))
 tkit.write(os.path.join(KIT, "session-master-config.json"), json.dumps({"projects": {k: {"folder": FOLDERS[k]} for k in ("one", "two")}}))

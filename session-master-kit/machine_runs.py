@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 from smk.base import timefmt
+from smk.project import agent_env
 from smk.session import observations
 from smk.base.errors import KitError
 
@@ -339,7 +340,9 @@ def _change_slot(ident, fields=None):
 def _execute(command, ident=None):
 	"""Run COMMAND (a list), record its process in the slot IDENT and return its exit code. When this process is interrupted, the command
 	is stopped too and the exception goes on."""
-	env = dict(os.environ, **({RUN_ENV: ident} if ident else {}))
+	projects = M.PROJECTS
+	env = agent_env.clean(os.environ, agent_env.allowed(M.CONFIG, projects, projects.current() if projects else None))[0]
+	env.update({RUN_ENV: ident} if ident else {})
 	try:
 		proc = subprocess.Popen(env=env, **M.PC.command_args(command))
 	except OSError as ex:

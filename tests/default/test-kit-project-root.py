@@ -39,7 +39,7 @@ class ProjectRootTests(unittest.TestCase):
                     if not key.startswith(("SESSION_MASTER_", "CLAUDE_", "CODEX_", "GEMINI_", "MASTER_"))}
         self.env.pop("CODE_SEARCH_DB", None)
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), SESSION_MASTER_DIR=str(self.state),
-                        SMK_SEARCH_NO_METRICS="1")
+                        SMK_SEARCH_NO_METRICS="1", SESSION_MASTER_RAG_DIR=str(self.state / "rag"))	# one index for all roots
 
     def run_python(self, *args, cwd=None, **overrides):
         """Run a kit entry point with the test's temporary HOME, USERPROFILE, and state."""

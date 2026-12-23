@@ -2,6 +2,7 @@
 import os
 import sys
 
+from smk.base import facts_cache
 from smk.base import timefmt
 from smk import project as _project
 from smk.base import flat as _flat
@@ -64,6 +65,7 @@ def load_config():
 PROJECT_RECORD = _project.build(KIT_DIR)
 PROJECT, KIT_REL, CONFIG, STATE, PROJECTS = PROJECT_RECORD.path, PROJECT_RECORD.kit_rel, PROJECT_RECORD.config, PROJECT_RECORD.state, PROJECT_RECORD.registry
 STATE_DIR = STATE
+facts_cache.use(STATE)
 PC.TEMP_PLACE = _folders.temp_place([r["folder"] for r in PROJECTS.rows.values()] if PROJECTS else [PROJECT], STATE)
 TOOLING = {
 	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]

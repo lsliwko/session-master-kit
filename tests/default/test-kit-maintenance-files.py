@@ -127,7 +127,7 @@ OWN = "smk-%s-sweep-" % m.P.project_id(P)	# first part of the temp folder names 
 OTHER_PROJECT = os.path.join(T, "clients", "proj")	# a second project with the same folder name
 OTHER = "smk-%s-sweep-" % m.P.project_id(OTHER_PROJECT)
 made = m.P.temp_folder(P, "sweep")
-ok(os.path.dirname(made) == TMP and re.match(re.escape(OWN) + "[A-Za-z0-9_]{8}$", os.path.basename(made)), "temp_folder names the project in the folder name", made)
+ok(os.path.dirname(made) == os.path.join(os.path.realpath(P), ".smk", "tmp") and re.match(re.escape(OWN) + "[A-Za-z0-9_]{8}$", os.path.basename(made)), "temp_folder names the project in the folder name", made)
 os.rmdir(made)
 bare = []
 for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
@@ -139,7 +139,7 @@ for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
 restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:'
 case_call = 'platform_compat.py: \t\t\tfolder = tempfile.mkdtemp(prefix=CASE_PREFIX, dir=place and place(src) or root)'
 ok(bare.count(restart_call) == bare.count(case_call) == 1 and
-   sorted(x.split(":")[0] for x in bare if x not in (restart_call, case_call)) == ["folders.py", "helper_llm.py"],
+   sorted(x.split(":")[0] for x in bare if x not in (restart_call, case_call)) == ["folders.py", "folders.py", "helper_llm.py"],
    "only the standalone helper, restart handoff and case rename use local temporary folders", bare)
 
 # ---- temp: what goes and what stays ----

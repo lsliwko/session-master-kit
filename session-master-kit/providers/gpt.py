@@ -4,18 +4,129 @@
 Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
 so test patches on providers/__init__.py still apply.
 """
+import base64
 import glob
 import json
 import os
 import queue
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
 
 from provider_base import Provider
+
+
+_IDLE_SECONDS = 60	# self-compaction: how long the call waits for the answer's turn to end
+_COMPACT_SECONDS = 600	# ... and for the compaction itself
+
+
+def _overtaken(event, thread):
+	"""True when the app server's EVENT of THREAD cancels a waiting compaction request."""
+	params = event.get("params") or {}
+	if params.get("threadId") != thread:
+		return False
+	return ((params.get("turn") or {}).get("status") == "interrupted" or event.get("method") == "thread/compacted"
+	        or (params.get("item") or {}).get("type") == "contextCompaction")
+
+
+def _connect(address, timeout):
+	"""Return a socket to the app server at ADDRESS: ws://HOST:PORT or the path of its socket."""
+	if address.startswith("ws://"):
+		host, _, port = address[5:].rstrip("/").rpartition(":")
+		return socket.create_connection((host, int(port)), timeout=timeout)
+	sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	try:
+		sock.settimeout(timeout)
+		sock.connect(address)
+	except OSError:
+		sock.close()
+		raise
+	return sock
+
+
+class _AppServer:
+	"""JSON-RPC over a websocket to a running Codex app server: ADDRESS is ws://HOST:PORT or the path of its socket."""
+
+	def __init__(self, address, timeout):
+		"""Connect to the app server, upgrade to a WebSocket and initialize the protocol within the time limit."""
+		self.sock = _connect(address, timeout)
+		self.deadline, self.count, self.events = time.time() + timeout, 0, []
+		self.stream = self.sock.makefile("rb")
+		key = base64.b64encode(os.urandom(16)).decode()
+		self.sock.sendall(("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key).encode())
+		if b" 101 " not in self.stream.readline():
+			raise RuntimeError("the app server refused the connection")
+		while self.stream.readline() not in (b"\r\n", b""):
+			pass
+		self.call("initialize", {"clientInfo": {"name": "smk-self-compact", "version": "1"}})
+		self._send({"method": "initialized"})
+
+	def close(self):
+		"""Close the stream and the socket."""
+		self.stream.close()
+		self.sock.close()
+
+	def _frame(self, op, data):
+		"""Send one masked WebSocket frame."""
+		size = len(data)	# what this client sends stays far below 64 KiB
+		head = bytes([0x80 | op, 0x80 | size]) if size < 126 else bytes([0x80 | op, 0x80 | 126]) + struct.pack(">H", size)
+		mask = os.urandom(4)
+		self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+	def _send(self, message):
+		"""Send a message as a JSON text frame."""
+		self._frame(1, json.dumps(message).encode())
+
+	def _read(self, size):
+		"""Read exactly this many bytes, or fail if the server closed the connection."""
+		data = self.stream.read(size)
+		if len(data) != size:
+			raise RuntimeError("the app server closed the connection")
+		return data
+
+	def _receive(self):
+		"""Return the next message; pings are answered."""
+		while True:
+			if time.time() > self.deadline:
+				raise RuntimeError("the app server did not answer in time")
+			first, second = self._read(2)
+			size = second & 127
+			if size > 125:
+				size = int.from_bytes(self._read(2 if size == 126 else 8), "big")
+			data = self._read(size)
+			if first & 15 == 9:
+				self._frame(10, data)
+				continue
+			if first & 15 == 8:
+				raise RuntimeError("the app server closed the connection")
+			return json.loads(data)
+
+	def call(self, method, params):
+		"""Send a request and return its result; notifications that arrive before it are kept for wait()."""
+		self.count += 1
+		self._send({"id": self.count, "method": method, "params": params})
+		while True:
+			message = self._receive()
+			if "method" in message:
+				self.events.append(message)
+			elif message.get("id") == self.count:
+				if "error" in message:
+					raise RuntimeError("%s: %s" % (method, message["error"].get("message")))
+				return message.get("result") or {}
+
+	def wait(self, method, thread):
+		"""Return the parameters of the next notification METHOD of THREAD."""
+		while True:
+			message = self.events.pop(0) if self.events else self._receive()
+			params = message.get("params") or {}
+			if message.get("method") == method and params.get("threadId") == thread:
+				return params
 
 
 class GptProvider(Provider):
@@ -28,6 +139,7 @@ class GptProvider(Provider):
 	LOGIN_COMMAND = "codex login"
 	DIRS = ("~/.codex",)
 	ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "OPENAI_API_KEY")
+	SIGN_IN_ENVS = ("OPENAI_API_KEY",)
 	SESSION_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID", "CODEX_SESSION_PID")
 	SESSION_ID_ENVS = ("CODEX_SESSION_ID", "OPENAI_SESSION_ID")
 	THREAD_ID_ENV = "CODEX_THREAD_ID"
@@ -61,7 +173,10 @@ class GptProvider(Provider):
 	INSTRUCTION_FILES = ("AGENTS.md",)
 	SKILL_LABEL = "OpenAI Codex"
 	COMPACT_COMMAND = "/compact"
+	SELF_COMPACT = "hook"
+	SELF_COMPACT_REASON = ""
 	MODEL_SWITCH_COMMAND = "/model"
+	CACHE_TTL_NOTE = "no setting: Codex asks for no lifetime, the server keeps the cache at least 30 minutes"
 	COMPACT_SETTING = "model_auto_compact_token_limit = <hard + 34000> in the Codex config.toml (sub-agents: `codex -c` per run)"
 	AGENT_COMPACT_FLAG = ("-c", "model_auto_compact_token_limit={window}")
 	MODEL_WINDOWS = {"gpt-6": 272000, "gpt-6.2-sol": 500000, "gpt-6.1-sol": 500000, "gpt-6.1-terra": 500000,
@@ -126,6 +241,48 @@ class GptProvider(Provider):
 		if self.agent_sandbox(config, False) == "off":
 			return ["--sandbox", "danger-full-access"]
 		return ["--sandbox", "workspace-write", "--add-dir", work, "--add-dir", index]
+
+	def _app_server_address(self):
+		"""Return $CODEX_APP_SERVER (ws://HOST:PORT, the server of `codex --remote`), else the socket of the shared daemon."""
+		home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+		return os.environ.get("CODEX_APP_SERVER") or os.path.join(home, "app-server-control", "app-server-control.sock")
+
+	def self_compaction_problem(self):
+		"""Only a session of a running app server can be reached: the shared daemon, or the one named in CODEX_APP_SERVER."""
+		try:
+			_connect(self._app_server_address(), 1).close()
+			return ""
+		except (OSError, ValueError, AttributeError):	# AttributeError: no unix sockets on this system
+			pass
+		return ("not possible: Codex does not run through its shared daemon (`codex app-server daemon start` before the session, "
+		        "or CODEX_APP_SERVER=ws://HOST:PORT for `codex --remote`)")
+
+	def self_compact(self, session_id, nudge, min_tokens, still_wanted, done, ours):
+		"""thread/compact/start on the app server that holds the thread SESSION_ID, then one turn with NUDGE."""
+		server = _AppServer(self._app_server_address(), _COMPACT_SECONDS)
+		try:
+			thread = {"threadId": session_id}
+			if session_id not in server.call("thread/loaded/list", {}).get("data", []):
+				raise RuntimeError("the session is not loaded in this app server: it was not started through it")
+			server.call("thread/resume", thread)	# subscribes this connection to the thread's events
+			deadline = time.time() + _IDLE_SECONDS
+			while server.call("thread/read", thread)["thread"]["status"]["type"] != "idle":
+				if time.time() > deadline:
+					raise RuntimeError("the session stayed busy")
+				time.sleep(0.5)
+			# while the call waited: a turn the user stopped, or a compaction this request did not start
+			if not still_wanted() or any(_overtaken(e, session_id) for e in server.events):
+				return False
+			server.events.clear()	# the answer's own "turn/completed" must not pass for the compaction's
+			server.call("thread/compact/start", thread)
+			turn = server.wait("turn/completed", session_id)["turn"]
+			if turn.get("status") != "completed":
+				raise RuntimeError("the compaction ended %s" % turn.get("status"))
+			done(turn.get("id"))
+			server.call("turn/start", dict(thread, input=[{"type": "text", "text": nudge}]))
+			return True
+		finally:
+			server.close()
 
 	def effort_args(self, model, effort):
 		"""Format the Codex configuration override as a single TOML argument."""
@@ -886,6 +1043,10 @@ class GptProvider(Provider):
 
 	# ---- hook wire format ----
 
+	def sent_stop(self, protocol, data):
+		"""A Codex Stop payload names no provider and is read as the default protocol: its turn_id tells it apart."""
+		return protocol in self.PROTOCOLS or "turn_id" in data
+
 	def detect_protocol(self, data):
 		"""Return "codex" when the hook payload DATA has the Codex shape, else None."""
 		if "codex_session_id" in data or data.get("provider") == "gpt" or (
@@ -964,8 +1125,13 @@ class GptProvider(Provider):
 						waiting.append(events[link or idx])
 					elif detail["timestamp"]:
 						events[link or idx]["timestamp"] = detail["timestamp"]
-				return [dict(e, approximate=e["pre_tokens"] is not None or e["post_tokens"] is not None) for e in events.values()]
+				found = [dict(e, approximate=e["pre_tokens"] is not None or e["post_tokens"] is not None) for e in events.values()]
+				return self.mark_self_compactions(found, log_path, session_id)
 		return super().compaction_events(project_dir, session_id, log_path=log_path)
+
+	def compaction_transcript(self, project_dirs, session_id):
+		"""Find the Codex rollout of the session among those of the project folders."""
+		return self._session_transcript(session_id, tuple(project_dirs))
 
 	def _session_transcript(self, session_id, roots):
 		"""Find an exact Codex rollout in one of the allowed working folders."""

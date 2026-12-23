@@ -264,8 +264,10 @@ async function main() {
   p.app.meta.projects = { Alpha: {}, Beta: {} };
   p.app.setOpt('tasks', 'project', 'Beta');
   p.app.modal.task = marked(1);
-  await poll([task(5, { project: 'Beta' })], [], p.app.projectParam('tasks'));
-  check('poll for one project: the star of a task elsewhere stays', [p.app.projectParam('tasks') !== '', p.all(OPEN_STAR).length, p.one(DIALOG_STAR).text], [true, 1, '★']);
+  await poll([marked(1), task(5, { project: 'Beta' })], [], p.app.projectParam('tasks'));
+  check('a project choice: the lists hold all projects, the task elsewhere keeps its star', [p.app.projectParam('tasks'), p.all(OPEN_STAR).length, p.one(DIALOG_STAR).text], ['', 1, '★']);
+  await poll([task(1), task(5, { project: 'Beta' })], [], p.app.projectParam('tasks'));
+  check('a project choice: a star removed elsewhere goes', p.one(DIALOG_STAR).text, '☆');
   p = fresh();
   check('poll without a dialog', await poll([task(1)], []), true);
 

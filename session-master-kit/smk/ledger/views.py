@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+from smk.base import once
 from smk.base import platform_compat as PC
 from smk.base import side_files
 from smk.ledger import host
@@ -434,8 +435,16 @@ HEADS["t"].append(T_HEAD)
 def t_load(active_waits=None, dependencies=None, *, _read=None):
 	"""Return (head, open entries, done entries), optionally including wait data from the same ledger replay."""
 	view_check("t")
-	events = _read.events() if _read else store.ledger_events()
-	opn, done = replay.ledger_replay("t", events, active_waits=active_waits, dependencies=dependencies)
+	def tasks():
+		"""Replay the tasks with both kinds of wait data."""
+		active, waits = {}, {}
+		events = _read.events() if _read else store.ledger_events()
+		return *replay.ledger_replay("t", events, active_waits=active, dependencies=waits), active, waits
+	# The state is loaded before the events: a write in between makes the next call replay again.
+	opn, done, active, waits = tasks() if _read or not once.reading() else once.once(("tasks", places.ledger_path()), revisions.load(places.ledger_path()), tasks)
+	for given, found in ((active_waits, active), (dependencies, waits)):
+		if given is not None:
+			given.update(found)
 	return _view_head(places.t_path(), T_HEAD), opn, done
 
 

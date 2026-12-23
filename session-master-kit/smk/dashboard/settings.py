@@ -4,7 +4,9 @@ import math
 import os
 import re
 
+from smk.base import bounds
 from smk.base import timefmt
+from smk.upkeep import facts
 from smk.dashboard import embedding_queue, provider_limits, question_search
 from smk.dashboard import shared
 from smk.providers.models import AGENT_LAUNCH_MODES, agent_launch_mode
@@ -153,6 +155,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			"complexity": shared.P.rule_complexity(pid, prule),
 			"low_instructions": str(prule.get("low_instructions") or ""),
 			**(shared.PQ.low_view(pid, q, shared.M.CONFIG, {"provider_rules": merged_rules}) if shared.PQ is not None and hasattr(shared.PQ, "low_view") else {"low_below_pct": None, "low_now": ""}),
+			"low_below_saved": prule.get("low_below_pct"),	# also a saved value that has no effect, so that it can be cleared
 			**shared.P.context_limits(pid, shared.M.CONFIG, raw),
 			**{r["role"] + "_context": r["limit"] for r in _limit_rows},	# for the provider's top / deep model: its window caps the limit
 			"limits": _limit_rows,
@@ -181,6 +184,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"enabled_providers": effective,
 		"ollama_embed_model": embed_model,
 		"suggest_doc_consolidations": consolidate,
+		"self_compaction": shared.P.self_compaction_on(raw),
 		**switches,
 		"cross_provider_allowed": cross_provider_allowed,
 		"provider_rules": merged_rules,
@@ -193,10 +197,15 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		"complexity_levels": [{"id": key, "label": label} for key, label in provider_limits._COMPLEXITY_LEVELS],
 		"delegation_instructions": delegation_instructions,
 		"quota_thresholds": thresholds,
+		"value_limits": bounds.VALUE_LIMITS,
 		"quota_warnings": quota_warnings,
 		"updated_at": str(raw.get("updated_at") or ""),
 		"providers_catalog": catalog,
 	}
+
+
+_RULE_KEYS = ("instructions", "complexity", "master_context", "agent_context", "research_context", "task_loop_enabled",
+              "low_below_pct", "low_instructions", "master_soft")
 
 
 def _save_general_settings(*args, **kwargs):
@@ -222,6 +231,8 @@ def _save_general_settings_locked(
 	suggest_doc_consolidations=_UNSET,
 	nudge_rows=_UNSET,
 	agent_launch_modes=_UNSET,
+	self_compaction=_UNSET,
+	nudge_changes=None,
 ):
 	"""Persist allowed session providers, per-provider task rules, free-text instructions & quota thresholds."""
 	lock = shared.M.read_lock() or {}
@@ -265,9 +276,16 @@ def _save_general_settings_locked(
 		combined = dict(cfg_gs) if isinstance(cfg_gs, dict) else {}
 		combined.update(existing)
 		try:
+			if nudge_changes is not None:	# applied here, under the settings lock
+				nudge_rows = nudges.patched(shared.M.CONFIG, combined, nudge_changes.get("changes", []), nudge_changes.get("deleted", []), intervals)
 			doc.update(nudges.update(shared.M.CONFIG, combined, nudge_rows, intervals))
 		except ValueError as ex:
 			return False, {"error": str(ex)}
+	if follow_master_only is not None and not isinstance(follow_master_only, bool):
+		return False, {"error": "follow_master_only must be true or false"}
+	if apply_default_rules is not None and not isinstance(apply_default_rules, bool) and not (isinstance(apply_default_rules, list)
+	        and all(isinstance(p, str) and p.strip().lower() in shared.P.PROVIDERS for p in apply_default_rules)):
+		return False, {"error": "apply_default_rules must be true, false or a list of provider ids (%s)" % ", ".join(shared.P.PROVIDERS)}
 	if follow_master_only is True:
 		doc["follow_master_only"] = True
 		doc["enabled_providers"] = []
@@ -291,14 +309,14 @@ def _save_general_settings_locked(
 		doc["enabled_providers"] = []
 
 	for name, value in (("semantic_docs", semantic_docs), ("semantic_questions", semantic_questions),
-	                    ("suggest_doc_consolidations", suggest_doc_consolidations)):
+	                    ("suggest_doc_consolidations", suggest_doc_consolidations), ("self_compaction", self_compaction)):
 		if value is not _UNSET:
 			if not isinstance(value, bool):
 				return False, {"error": f"{name} must be a boolean"}
 			doc[name] = value
 	if ollama_embed_model is not None:
 		if not isinstance(ollama_embed_model, str) or not re.fullmatch(r"[\w./:@+_-]{0,120}", ollama_embed_model.strip()):
-			return False, {"error": "Enter an Ollama model ID or leave it blank"}
+			return False, {"error": "Ollama model ID: at most 120 letters, digits or . / : @ + _ - (or leave it blank)"}
 		doc["ollama_embed_model"] = ollama_embed_model.strip()
 
 	# Merge only the submitted tiers so other providers and partial overrides survive.
@@ -315,7 +333,7 @@ def _save_general_settings_locked(
 			for tier, value in changes.items():
 				model, effort = shared.P.parse_model_tier(value) if isinstance(value, str) else ("", "")
 				if tier not in defaults.get(pid, {}) or not re.fullmatch(r"[\w./:@+_-]{1,120}", model):
-					return False, {"error": f"Invalid model ID for {pid} {tier}"}
+					return False, {"error": f"Invalid model ID for {pid} {tier}: use 1 to 120 letters, digits or . / : @ + _ - (tiers: {', '.join(defaults.get(pid, {}))})"}
 				try:
 					effort = shared.P.validate_effort(pid, model, effort)
 				except ValueError as exc:
@@ -345,11 +363,22 @@ def _save_general_settings_locked(
 				continue
 			if not isinstance(v, dict):
 				return False, {"error": f"provider_rules.{pid} must be an object"}
-			prev_rule = cur_rules[pid] if isinstance(cur_rules.get(pid), dict) else {}
+			v = dict(v)
+			v.pop("activities", None)	# a retired field that older callers send
+			prev_rule = dict(cur_rules[pid]) if isinstance(cur_rules.get(pid), dict) else {}
+			unknown = sorted(set(v) - set(_RULE_KEYS))
+			if unknown:
+				return False, {"error": f"provider_rules.{pid} has unknown fields: {', '.join(unknown)} (allowed: {', '.join(_RULE_KEYS)})"}
+			for role in shared.P.ROLES:
+				if role + "_context" in v and v[role + "_context"] is None:	# null = back to the default
+					del v[role + "_context"]
+					prev_rule.pop(role + "_context", None)
 			try:
+				if shared.CT is not None:
+					for role in shared.P.ROLES:
+						if role + "_context" in v:
+							shared.CT.check_role_limit(shared.P, shared.M.STATE, shared.M.CONFIG, pid, role, v[role + "_context"])
 				ctx = provider_limits._context_rule(dict(prev_rule, **v))
-				if "research_context" in v and shared.CT is not None:
-					shared.CT.check_role_limit(shared.P, shared.M.STATE, shared.M.CONFIG, pid, "research", v["research_context"])
 			except ValueError as ex:
 				return False, {"error": str(ex)}
 			if "instructions" in v:
@@ -378,9 +407,16 @@ def _save_general_settings_locked(
 			else:
 				complexity = prev_rule.get("complexity")
 			try:
+				provider_limits._low_rule({"low_below_pct": prev_rule.get("low_below_pct")})
+			except ValueError:	# a saved value outside the range counts as not saved
+				prev_rule = {k: x for k, x in prev_rule.items() if k != "low_below_pct"}
+			try:
 				low = provider_limits._low_rule(dict(prev_rule, **v))
 			except ValueError as ex:
 				return False, {"error": str(ex)}
+			if ({"low_below_pct", "low_instructions"} & set(v) and "low_below_pct" in low and shared.PQ is not None
+			        and pid not in shared.PQ.reserve_rules(shared.M.CONFIG, {"provider_rules": {pid: low}})):
+				return False, {"error": "Low below has no effect without low-reserve instructions: write the instructions, or clear Low below"}
 			cur_rules[pid] = dict(prev_rule, instructions=instr, complexity=complexity, **ctx)
 			for field in ("low_below_pct", "low_instructions"):
 				cur_rules[pid].pop(field, None)
@@ -416,21 +452,19 @@ def _save_general_settings_locked(
 		if not isinstance(quota_thresholds, dict):
 			return False, {"error": "quota_thresholds must be an object"}
 		cur_th = dict(doc.get("quota_thresholds") or {})
+		unknown = sorted(set(quota_thresholds) - set(shared.PQ.DEFAULT_THRESHOLDS))
+		if unknown:
+			return False, {"error": f"quota_thresholds has unknown fields: {', '.join(unknown)} (allowed: {', '.join(shared.PQ.DEFAULT_THRESHOLDS)})"}
 		try:
-			if "warn_below_pct" in quota_thresholds:
-				w = float(quota_thresholds["warn_below_pct"])
-				if not math.isfinite(w) or w < 0 or w > 100:
-					return False, {"error": "warn_below_pct must be 0..100"}
-				cur_th["warn_below_pct"] = round(w, 1)
-			if "block_below_pct" in quota_thresholds:
-				b = float(quota_thresholds["block_below_pct"])
-				if not math.isfinite(b) or b < 0 or b > 100:
-					return False, {"error": "block_below_pct must be 0..100"}
-				cur_th["block_below_pct"] = round(b, 1)
-			if "skip_exhausted" in quota_thresholds:
-				cur_th["skip_exhausted"] = bool(quota_thresholds["skip_exhausted"])
-		except (TypeError, ValueError):
-			return False, {"error": "quota threshold values must be numbers"}
+			for key, value in quota_thresholds.items():
+				cur_th[key] = shared.PQ.threshold_value(key, value)
+		except ValueError as ex:
+			return False, {"error": str(ex)}
+		now = shared.PQ.resolve_thresholds(shared.M.CONFIG, {"quota_thresholds": cur_th}, clamp=False)	# the values in use
+		if {"warn_below_pct", "block_below_pct"} & set(quota_thresholds):
+			block, warn = now["block_below_pct"], now["warn_below_pct"]
+			if block > warn:
+				return False, {"error": f"Skip below ({block:g} %) must not be above Warn below ({warn:g} %)"}
 		doc["quota_thresholds"] = cur_th
 
 	doc["updated_at"] = timefmt.format_local()
@@ -447,11 +481,13 @@ def _save_general_settings_locked(
 		return False, {"error": f"failed to write general settings: {ex}"}
 
 	if nudge_rows is not _UNSET:
+		facts.note_setting(shared.M.STATE, "general-settings.json", "dashboard")
 		combined.update(doc)
 		return True, {"rows": nudges.editor_rows(shared.M.CONFIG, combined, intervals)}
 	if check_target and previous != question_search.embedding_plan():
 		embedding_queue.settings_changed()
 	gs = _read_general_settings(master_provider=mp)
+	facts.note_setting(shared.M.STATE, "general-settings.json", "dashboard")
 	if damaged:
 		return True, {"ok": True, "general_settings": gs, "warning": "the old settings file was unreadable and is kept as " + os.path.basename(damaged)}
 	return True, {"ok": True, "general_settings": gs}

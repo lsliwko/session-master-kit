@@ -4,6 +4,12 @@
 # Usage: tests/default/test-kit.sh [--summary] [--jobs N] [KIT_FOLDER|ZIP]   (default: the folder above tests/)   (touches nothing outside its temp folder; Linux: also runs in Docker)
 #   --summary: print only FAIL lines (with every failed check and the last 20 lines of the output above), per-test-file totals and one final count line.
 #   --jobs N: run the Python files in N isolated sandboxes (default: device budget). One worker runs after the shell checks.
+# The shell checks and all they start run without variables that look like secrets (a failing check may print its environment): the
+# script starts once more with the cleaned environment. A rule that cannot be loaded stops the run.
+if [ "${1:-}" != --cleaned-env ]; then
+	exec python3 -I -c 'import os, runpy, sys; os.execvpe(sys.argv[2], sys.argv[2:], runpy.run_path(sys.argv[1])["clean"](os.environ)[0])' "$(dirname "$0")/../../session-master-kit/smk/project/agent_env.py" bash "$0" --cleaned-env "$@"
+fi
+shift
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ARGS=()
 SUMMARY=0
@@ -176,11 +182,11 @@ printf 'class Shared { void hello() {} }\n' > "$T/main/src/Shared.java"; printf 
 printf '# Guide\n## Shared rule\nalways share\n' > "$T/main/docs/guide.md"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" index >/dev/null 2>&1)
 (cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: a worktree agent finds symbols in the main checkout's shared index (9.4.0)"
-[ -f "$T/home/.cache/claude-master/main/rag/code.sqlite" ] && [ ! -e "$T/home/.cache/claude-master/wt1" ]; ok $? "code-search: worktree uses the main project's index folder, no second index (9.4.0)"
-(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_RAG_DIR="$T/home/.cache/claude-master/main/rag" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "code-search: indexing another root into the shared index is refused (9.4.0)"
+[ -f "$T/main/.smk/db/code.sqlite" ] && [ ! -e "$T/wt1/.smk/db" ] && [ ! -e "$T/home/.cache/claude-master/wt1" ]; ok $? "code-search: worktree uses the main project's index folder, no second index (9.4.0)"
+(cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_RAG_DIR="$T/main/.smk/db" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "code-search: indexing another root into the shared index is refused (9.4.0)"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$CS" def Shared 2>&1) | grep -q "Shared"; ok $? "code-search: shared index intact after the refused run (9.4.0)"
 (cd "$T/wt1" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index >/dev/null 2>&1)
-[ -f "$T/home/.cache/claude-master/main/rag/docs.sqlite" ]; ok $? "doc-search: worktree indexes into the main project's shared index (9.4.0)"
+[ -f "$T/main/.smk/db/docs.sqlite" ] && [ ! -e "$T/wt1/.smk/db" ]; ok $? "doc-search: worktree indexes into the main project's shared index (9.4.0)"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= HOME="$T/home" python3 -I "$DS" index --root "$T/other" >/dev/null 2>&1); [ $? = 2 ]; ok $? "doc-search: indexing another root into the shared index is refused (9.4.0)"
 (cd "$T/main" && env -u CLAUDE_PROJECT_DIR -u SESSION_MASTER_PROJECT_DIR -u SESSION_MASTER_DIR CLAUDE_MASTER_DIR= CLAUDE_RAG_DIR="$T/rag2" HOME="$T/home" python3 -I "$CS" index --root "$T/other" >/dev/null 2>&1) && [ -f "$T/rag2/code.sqlite" ]; ok $? "CLAUDE_RAG_DIR gives a separate index (9.4.0)"
 has "^## Helper LLM" "$P/INSTRUCTIONS.md" && has "helper_llm" "$P/session-master-config.json" && has "master.py helper" "$P/README.md"; ok $? "INSTRUCTIONS/README/config example document the helper LLM"

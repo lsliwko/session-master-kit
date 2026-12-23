@@ -3,7 +3,9 @@ import json
 import os
 import re
 import sys
+from smk.base import bounds
 from smk.base.errors import KitError
+from smk.base import facts_cache
 from smk.base import timefmt
 from smk.base import task_waits
 from smk.base import platform_compat as PC
@@ -41,6 +43,7 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 	MASTER_TASK_PROJECT, then the configured home name for home tasks. only_provider: the provider that may run the task (ledger mode).
 	AFTER is a dependency list stored atomically with the new task.
 	With reuse_brief, return the existing open task for the brief label when present. BEFORE_ADD runs under the allocation lock."""
+	bounds.check_estimate(host.progress_plugin() if est else None, est)
 	if recurring_owner is not None and not source.startswith("recurring:"):
 		raise ValueError("A recurring owner fence can only add a recurring task")
 	owner = entries._named_home_owner(project)
@@ -124,6 +127,7 @@ def list_task_waits():
 			print(f"T{n} [blocked: {notes[n]}] {entries.q_title(e)} | retry when {task_waits.manual(notes[n])['retry_when']}")
 
 
+@facts_cache.on()
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 

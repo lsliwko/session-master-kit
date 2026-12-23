@@ -42,7 +42,7 @@ PID_MIN_AGE_S = 600	# a pid record without a lock of its own is judged only when
 ORPHAN_S = 86400	# agents without a live owner are reported after this time
 RUN_KEEP = 100	# run-*.stdout.txt / run-*.stderr.txt files kept per plugin, newest first
 RUN_MIN_AGE_S = 3600	# a newer one is always kept: the plugin may still read it
-PROJECT_TEMP_S = 7 * 86400	# files in the temporary folder of a project go after this time
+PROJECT_TEMP_S = 14 * 86400	# files in the temporary folder of a project go after this time
 KIT_PROC_AGE_S = 3600	# kit processes without an owner are reported from this age on
 
 _LOCK_SUFFIXES = (".lock", ".flock", ".guard")
@@ -630,6 +630,8 @@ def _project_temps(dry, now, deadline):
 				continue
 			if guard is None:
 				guard, (active, closed) = _Guard(), _jobs(now)
+				active.update({folders.short_job_name(j): at for j, at in list(active.items())})	# a long job's folder has its short name
+				closed |= {folders.short_job_name(j) for j in closed}
 			owners = {name, *(name[:i] for i, c in enumerate(name) if c == ".")}
 			if owners & set(active):
 				continue

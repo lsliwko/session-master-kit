@@ -24,6 +24,8 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"hook": """  python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions""",
 	"git-gate": """  python3 -I session-master-kit/master.py git-gate open [--for commit|push|both] [--minutes N]
                                                # claimed master only, one home Git command (default commit, 5 minutes). Both permits either once.""",
+	"git-commit": """  python3 -I session-master-kit/master.py git-commit --task N [--project KEY] [--message TEXT] [--dry-run] [--with-earlier] -- PATH...
+                                               # claimed master only, project with "git": "commit": commit exactly PATH... and push. --dry-run shows what would happen.""",
 	"write-allow": """  python3 -I session-master-kit/master.py write-allow [PATH "REASON" [--hours 24] | PATH --remove] [--project KEY]
                                                # claimed master only: agents may write PATH, outside docs, tools and the code folders, because the user asked for it; no arguments = list""",
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
@@ -68,6 +70,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-write": """python3 -I session-master-kit/master.py q-write N [--newlines] [--ask] [--default a|TEXT] [--picture PATH ...] [--project NAME] [--] "TEXT"  # one command to write into a question: reply when the author wrote last, reopen when answered or closed, edit while it waits for the author; prints the action it took""",
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
 	"q-show": """python3 -I session-master-kit/master.py q-show N [--full] | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
+	"state-rebuild": """python3 -I session-master-kit/master.py state-rebuild --to FOLDER   # write the state folder files back from the facts in the ledger (session totals, compactions, restarts, settings, daily refusals and savings) into FOLDER, which is new or empty and not the live state folder; messages are not recorded, so the inbox starts empty; lock and process list start empty. Before recording, keys, tokens, passwords and e-mail addresses were masked by pattern, and the values of the collecting process's variables with secret names exactly""",
 	"ledger-copies": """python3 -I session-master-kit/master.py ledger-copies [--check | --restore OUT [--only KEY]]   # master-only: compare the ledger copy in every project folder with the ledger and add what is missing, then write the task and question lists of every project (setting tooling.project_history)
                                                # --check writes nothing and proves the copies; --restore writes a new ledger file OUT from all copies, or from the one of KEY""",
 	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--on DEPENDENCIES | --after DEPENDENCIES] "TASK\"""",
@@ -104,6 +107,7 @@ python3 -I session-master-kit/master.py report --baseline FROM..TO --current FRO
 	"close-status-2": """python3 -I session-master-kit/master.py close-status JOB "REASON" | close-status --list   # append a dated line + STATUS: DONE (claim/status-all --full show candidates)""",
 	"q-note": """python3 -I session-master-kit/master.py q-note N[,N] | q-note N --picture PATH [--picture PATH ...]   # print demo turn-log text or attach pictures to one open question""",
 	"code-agents": """python3 -I session-master-kit/master.py code-agents [FILE ...]   # 9.6.0: RUNNING agents whose status/brief names FILE (build-stale.py prints WAIT for them)""",
+	"workflow": """python3 -I session-master-kit/master.py workflow [RUN N]   # list the workflow runs of the master's session, or name the task of one (master only)""",
 	"status-all": """python3 -I session-master-kit/master.py status-all [--full]   # agents that need attention, blocked tasks, unhandled answers and counts of finished and unregistered reports
                                                # --full shows individual unregistered reports, handoffs and manual close suggestions""",
 	"archive": """python3 -I session-master-kit/master.py archive AGENT... [--keep-dir]
@@ -136,10 +140,13 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
 	"context-tune": """python3 -I session-master-kit/master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply PROVIDER:master|agent] [--apply-host | --apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]   # 10.9.0: recommended
                                                # context limit of the master and of the sub-agents, per provider, from the session statistics incl. the restart cost
                                                # (formula: context_tuning.py); nothing is applied on its own: --apply claude:agent makes one recommendation the limit;
-                                               # --apply-host writes Claude Code's autoCompactWindow (master limit + 34000); --apply-claude also the output style and the
+                                               # --apply-host writes Claude Code's autoCompactWindow (master limit + 34000) and the chosen cache lifetimes; --apply-claude also the output style and the
                                                # built-in MCP server switches (--only windows,output-style,builtin-mcp picks items); --apply-gemini writes Gemini CLI's
-                                               # compressionThreshold; `--history [N] [--provider P]` prints the trend""",
-	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
+                                               # compressionThreshold; `--history [N] [--provider P]` prints the compactions per kind and the trend""",
+	"self-compact": """python3 -I session-master-kit/master.py self-compact --provider NAME --session ID [--tokens N | --done | --failed TEXT]
+                                               # used by the Stop hook (Codex), the OpenCode plugin and the Copilot extension""",
+	"self-compaction": """python3 -I session-master-kit/master.py self-compaction   # "on" or "off": the dashboard's "Self-compaction" switch (Context window panel)""",
+	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--self] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction""",
 	"copy": """python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies [--overlap]   # 10.10.0: own local copy per agent (any
                                                # folder, no git; registry <state>/copies.json; config "copies": source, dir, test, ignore,
@@ -229,7 +236,7 @@ Registration methods on `api`:
   api.on_claim(func) / api.on_status(func)                  # 1-line summary printed on claim / status / status-all
   api.brief_pitfalls(func)                                  # func(job, model, board) -> str | list[str] added to brief
   api.config(default=None)                                  # plugin config block from session-master-config.json -> plugins.<name>
-  api.state_dir / api.sqlite(filename="state.db")         # isolated state folder / sqlite3 connection
+  api.state_dir / api.sqlite(filename="state.sqlite")         # isolated state folder / sqlite3 connection
   api.project_dir / api.kit_dir / api.state_root            # paths
 
 Kit events (PLUGIN_EVENTS):

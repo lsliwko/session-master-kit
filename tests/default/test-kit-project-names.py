@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Stored project names: one list (project_name, project_aliases, `projects` entries) normalized for writers and readers, unknown names
 refused, old ledger lines read with the listed name and never rewritten, `projects add`, dashboard data. Usage: python3 test-kit-project-names.py"""
+import contextlib
+import hashlib
 import json
 import os
+import pathlib
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -483,6 +488,76 @@ class Commands(Base):
 		out = self.python("from smk.ledger import append as a\nprint(a.scope_label('### T1 | t\\n- Source: x\\n'))")
 		self.assertEqual(out.strip(), "Alpha App")
 
+	def rebuild_database(self):
+		"""Delete the ledger database and let the next write build it again, from the ledger file as it is now."""
+		folder = os.path.join(self.proj, ".smk", "db")
+		db = os.path.join(folder, hashlib.sha256(os.fsencode(self.ledger)).hexdigest()[:16] + ".sqlite")
+		self.assertTrue(os.path.isfile(db), db)
+		self.assertFalse(os.path.exists(os.path.join(self.tmp, "state", "ledger-store")))	# no older database to copy
+		shutil.rmtree(folder)
+		self.ok("t-add", "--title", "rebuild", "--project", "home", "x")
+		with contextlib.closing(sqlite3.connect(db)) as con:
+			stored = b"".join(bytes(r[0]) for r in con.execute("SELECT raw FROM events ORDER BY n"))
+		self.assertEqual(stored, pathlib.Path(self.ledger).read_bytes())
+
+	def test_a_question_takes_pictures_of_its_own_project_only(self):
+		"""A named file is looked up in the question's project; a folder name takes nothing from any project."""
+		self.configure(LIST)
+		for place, name in ((self.proj, "own.png"), (os.path.join(self.tmp, "beta"), "other.png")):
+			os.makedirs(os.path.join(place, "shots"))
+			for path in (name, os.path.join("shots", "in-folder.png")):
+				with open(os.path.join(place, path), "wb") as f:
+					f.write(b"\x89PNG\r\n\x1a\n0000")
+		self.ok("q-add", "--title", "home", "--project", "Alpha App", "See shots/ own.png and other.png")
+		self.ok("q-add", "--title", "beta", "--project", "Beta-Site", "See shots/ own.png and other.png")
+		snaps = {e["id"]: [r["p"] for r in e["snap"]] for e in map(json.loads, tkit.read(self.ledger).splitlines()) if e.get("snap") is not None}
+		shown = [re.findall("Pictures: (.*)", self.ok("q-show", n)) for n in ("1", "2")]
+		self.assertEqual(shown, [["own.png"], ["other.png"]])
+
+	def test_a_picture_recorded_from_a_folder_stays_with_its_question(self):
+		"""The recorded state of an existing question keeps its folder picture through later writes and archiving; the folder adds nothing."""
+		os.makedirs(os.path.join(self.proj, "shots"))
+		for name in ("old.png", "new.png"):
+			with open(os.path.join(self.proj, "shots", name), "wb") as f:
+				f.write(b"\x89PNG\r\n\x1a\n0000")
+		self.ok("q-add", "--title", "old", "Review the folder shots/")
+		text = tkit.read(self.ledger)
+		self.assertIn('"snap":[]', text)
+		with open(self.ledger, "w", encoding="utf-8", newline="") as f:	# the state an earlier version recorded
+			f.write(text.replace('"snap":[]', '"snap":[{"p":"shots/old.png","s":12,"h":"0"}]'))
+		self.rebuild_database()
+
+		def shown():
+			"""Return the picture lines of the first question."""
+			return re.findall("Pictures: (.*)", self.ok("q-show", "1"))
+		self.assertEqual(shown(), ["old.png"])
+		self.ok("q-edit", "1", "--text", "Look at shots/ again")
+		self.assertEqual(shown(), ["old.png"])
+		self.ok("q-answer", "1", "yes")
+		self.ok("q-handled", "1")
+		self.ok("archive-state", "--older-than", "0", "--only", "ledger")
+		self.assertIn("archive/Q1", tkit.read(self.ledger))
+		self.assertEqual(shown(), ["old.png"])
+
+	def test_a_question_lists_only_its_own_recorded_pictures(self):
+		"""Two questions of two projects, each with a recorded folder picture, list only their own, although both files exist in both."""
+		self.configure(LIST)
+		for place in (self.proj, os.path.join(self.tmp, "beta")):
+			os.makedirs(os.path.join(place, "shots"))
+			for name in ("old.png", "other.png"):
+				with open(os.path.join(place, "shots", name), "wb") as f:
+					f.write(b"\x89PNG\r\n\x1a\n0000")
+		self.ok("q-add", "--title", "home", "--project", "Alpha App", "Review the folder shots/")
+		self.ok("q-add", "--title", "beta", "--project", "Beta-Site", "Review the folder shots/")
+		parts = tkit.read(self.ledger).split('"snap":[]')
+		self.assertEqual(len(parts), 3)
+		snap = '"snap":[{"p":"shots/%s","s":12,"h":"0"}]'
+		with open(self.ledger, "w", encoding="utf-8", newline="") as f:	# the state an earlier version recorded
+			f.write(parts[0] + snap % "old.png" + parts[1] + snap % "other.png" + parts[2])
+		self.rebuild_database()
+		shown = [re.findall("Pictures: (.*)", self.ok("q-show", n)) for n in ("1", "2")]
+		self.assertEqual(shown, [["old.png"], ["other.png"]])
+
 	def test_check_keeps_the_label_of_earlier_facts_and_recurring_keeps_typos(self):
 		"""`projects check` still sees the label after later events; only a preset's own label may fall back to the home project."""
 		self.ok("t-add", "--title", "one", "--project", "Elsewhere", "x")
@@ -626,6 +701,7 @@ const p = page(META, {tasks: {project: 'Tool Box'}, agents: {project: 'Tool Box'
 print({
   choice: ['tasks', 'agents', 'questions', 'locks'].map(id => p.projectChoice(id)),
   param: ['tasks', 'agents', 'questions', 'locks'].map(id => p.projectParam(id)),
+  server: ['tasks', 'agents', 'questions', 'locks'].map(id => p.projectParam(id, false, true)),
   options: [p.projectOptions('tasks').map(x => x.id), p.projectOptions('agents').map(x => x.id), p.projectOptions().length],
   keys: [p.folderKey('Beta-Site'), p.folderKey('Tool Box'), p.folderKey('nothing')],
   display: [p.displayProject('home'), p.displayProject('beta'), p.displayProject('other')],
@@ -638,7 +714,8 @@ print({
 });
 """)
 		self.assertEqual(out["choice"], ["Tool Box", "", "Beta-Site", "Beta-Site"])
-		self.assertEqual(out["param"], ["&project=Tool%20Box", "", "&project=Beta-Site", "&project=beta"])
+		self.assertEqual(out["param"], ["", "", "", "&project=beta"])	# the lists are read for all projects
+		self.assertEqual(out["server"], ["&project=Tool%20Box", "", "&project=Beta-Site", "&project=beta"])
 		self.assertEqual(out["options"], [["Alpha App", "Tool Box", "Beta-Site"], ["Alpha App", "Beta-Site"], 3])
 		self.assertEqual(out["keys"], ["beta", "home", "home"])
 		self.assertEqual(out["display"], ["Alpha App", "Beta-Site", "other"])

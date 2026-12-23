@@ -470,7 +470,8 @@ def _picture_snapshot(d, old):
 		if host.up("PROJECTS") and key not in host.up("PROJECTS").rows:
 			return None
 		root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") else host.up("PROJECT")
-		return host.submod("question_pictures").snapshot(root, text, attached)
+		pictures = host.submod("question_pictures")
+		return pictures.snapshot(root, text, attached, pictures.recorded(root, events))
 	except Exception:
 		return None
 

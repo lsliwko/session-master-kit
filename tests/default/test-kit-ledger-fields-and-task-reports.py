@@ -300,7 +300,7 @@ ok("overview: 2 transcripts" in out and "base context avg" in out, "report: over
 rc, out, err = run(P, E, "report", "--by", "activity", "--metric", "time")
 ok(rc == 0 and "## activities (tool calls) by time" in out and "overview" not in out, "report --by activity --metric time")
 rc, out, err = run(P, E, "report", "--by", "task", "--metric", "usd")
-ok(rc == 0 and re.search(r"T1 Build\s+\$[\d.]+\s+\d+%\s*\n\s*T4 Paint\s+\$1\.50\s+\d+%", out), "report --metric usd ranks spend (t-spend + estimated token cost)")
+ok(rc == 0 and re.search(r"T1 Build\s+\$[\d.]+ \+ no price: top\s+\d+%\s*\n\s*T4 Paint\s+\$1\.50\s+\d+%", out), "report --metric usd ranks spend (t-spend + estimated token cost)")
 rc, out, err = run(P, E, "report", "--by", "task", "--metric", "time")
 ok(rc == 0 and re.search(r"T3 Docs\s+2h1\dm", out), "report --metric time ranks agent time")
 rc, out, err = run(P, E, "report", "--days", "1", "--by", "kind")

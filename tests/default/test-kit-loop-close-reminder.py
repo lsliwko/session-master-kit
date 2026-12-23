@@ -3,6 +3,7 @@ prompt hook, the stop hook and the snapshot; running agents, held and terminal t
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -13,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 base = tkit.load_path("loop_check_base", HERE / "test-task-loop-check.py")
 base.setUpModule()
 tp = base.tp
-MARK = "all agents done"
+MARK = "agents done"
 
 
 def agent(name, tasks, final=None, **extra):
@@ -57,7 +58,7 @@ class CloseReminder(unittest.TestCase):
 	def test_all_done_gives_line_naming_agents(self):
 		"""All linked agents finished -> one line with the task, the agents and the commands."""
 		(line,) = self.reminders()
-		self.assertEqual(line, "T11: all agents done (jobA, jobB): t-done, t-prerelease or start the next step.")
+		self.assertEqual(line, "T11: agents done (jobA, jobB): close or next step.")
 		self.assertTrue(tp._loop_blocking(line))
 
 	def test_running_held_review_and_prerelease_get_none(self):
@@ -82,6 +83,39 @@ class CloseReminder(unittest.TestCase):
 		posts = [p["text"] for p in self.inbox() if MARK in p["text"]]
 		self.assertEqual(len(posts), 1, posts)
 
+	def lost_record(self, mark, age):
+		"""Post the reminder with MARK, lose its record, start the loop again with the inbox post AGE seconds old.
+		-> (posted again, age of the new record)."""
+		self.master.CONFIG["task_loop"]["nudges"] = {"ready": {"seconds": 120}}	# differs from repeat_seconds
+		now = 200000
+		record, inbox = self.root / tp.NOTIFIED_FILE, self.root / "inbox.jsonl"
+		for path in (record, inbox):
+			if path.exists():
+				path.unlink()
+		self.posts = []
+		self.run_clock(["run"], until=1010, interval=20)
+		post = next(p for p in self.inbox() if mark in p["text"])
+		record.unlink()
+		inbox.unlink()
+		self.posts = [dict(post, ts=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - age)))]
+		self.run_clock(["run"], start=now, until=now + 10, interval=20)
+		seen = json.loads(record.read_text())
+		return any(p["text"] == post["text"] for p in self.inbox()), now - seen[post["text"]]
+
+	def test_restart_takes_the_time_of_the_post(self):
+		"""A post within the line's own repeat period is not sent again and is recorded with its own time; an older one or one
+		from the future is sent again."""
+		for age, again in ((100, False), (130, True), (-172800, True)):
+			with self.subTest(age=age):
+				self.assertEqual(self.lost_record("Start T", age), (again, 0 if again else age))
+
+	def test_restart_keeps_an_agent_nudge_for_a_day(self):
+		"""A finished-agent nudge found in the inbox is not sent again for 24 h from its post."""
+		self.set_agents([agent("mixed", [12], "STATUS: DONE", done=True)])
+		for age, again in ((2000, False), (86401, True)):
+			with self.subTest(age=age):
+				self.assertEqual(self.lost_record("mixed finished", age), (again, 0 if again else age))
+
 	def test_finished_nudge_skips_prerelease(self):
 		"""Finished-agent reminders name only actionable tasks, even with missing or ledger-origin progress."""
 		self.book.seed([(17, "in_progress", 990, "high")])
@@ -89,13 +123,13 @@ class CloseReminder(unittest.TestCase):
 		base.lf.append(self.book.path, dict(kind="t", event="prerelease", id=17))
 		self.set_agents([agent("closed", [15, 17, 8], "STATUS: DONE", done=True),
 		                 agent("mixed", [15, 17, 8, 12], "STATUS: DONE", done=True)])
-		expected = ["agent mixed finished; T12 open: review its report, t-done or follow up."]
+		expected = ["mixed finished, T12 open: review, t-done or follow up."]
 		with self.subTest(delivery="snapshot"):
 			(_, lines), _ = self.run_in(tp._loop_snapshot, self.api, self.master, self.owner)
-			self.assertEqual([line for line in lines if " finished; " in line], expected)
+			self.assertEqual([line for line in lines if " finished, " in line], expected)
 		with self.subTest(delivery="inbox"):
 			self.run_clock(["run"], until=1040, interval=20)
-			self.assertEqual([p["text"] for p in self.inbox() if " finished; " in p["text"]], expected)
+			self.assertEqual([p["text"] for p in self.inbox() if " finished, " in p["text"]], expected)
 
 	def test_completion_nudges_respect_activity_and_processes(self):
 		"""The periodic loop nudges once per quiet agent and leaves the registry untouched."""
@@ -119,7 +153,7 @@ class CloseReminder(unittest.TestCase):
 			self.master.owner_state.side_effect = lambda record: "dead" if record["pid"] == 78 else check(record)
 
 		self.run_clock(["run"], until=1100, interval=20, events={1005: background_ended})
-		posts = [p["text"].split()[1] for p in self.inbox() if "may be done" in p["text"]]
+		posts = [p["text"].split()[0] for p in self.inbox() if "may be done" in p["text"]]
 		self.assertCountEqual(posts, ["report", "final", "native", "background"])
 		self.assertEqual(json.loads((self.root / "procs.json").read_text()), entries)
 
@@ -186,7 +220,7 @@ class CloseReminder(unittest.TestCase):
 			with self.subTest(run=run, successor=successor):
 				self.set_agents([dict(first, run_id=run), successor])
 				(_, lines), _ = self.run_in(tp._loop_snapshot, self.api, self.master, self.owner)
-				notes = [line for line in lines if line.startswith("agent jobA handed off")]
+				notes = [line for line in lines if line.startswith("jobA handed off")]
 				self.assertEqual(len(notes), int(tokens or follow))
 				if notes:
 					self.assertIn("T16 open", notes[0])
@@ -208,7 +242,7 @@ class CloseReminder(unittest.TestCase):
 		"""An agent linked only by `t-est --by` (updated_by) counts as the task's agent."""
 		self.book.update(16, actor="jobZ")
 		self.set_agents([agent("jobZ", [], "STATUS: DONE")])
-		self.assertTrue(any("T16: all agents done (jobZ)" in l for l in self.reminders()))
+		self.assertTrue(any("T16: agents done (jobZ)" in l for l in self.reminders()))
 
 
 if __name__ == "__main__":

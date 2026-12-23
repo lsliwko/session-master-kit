@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
@@ -126,6 +127,17 @@ def resolve_model_id(agent=None, model=None):
 	return None
 
 
+def _saved_text(kind, n, field):
+	"""Return the saved title or text of task N, open or done, else ""."""
+	block = next((e for es in views.t_load()[1:] for e in es if entries.t_num(e) == n), None) if kind == "t" else None
+	if block is None:
+		return ""
+	if field == "title":
+		return entries.q_title(block)
+	found = re.search(r"(?ms)^- Task: (.*?)(?=^- |\Z)", block)
+	return found.group(1).rstrip().replace("\n  ", "\n") if found else ""
+
+
 def item_event(kind, n, event, fields, must_exist=True, require_question=None):
 	"""Append one event of an existing item (master-only like every ledger write), regenerate the view. Exits when the item is unknown."""
 	if not places.ledger_mode():
@@ -236,8 +248,9 @@ def ledger_field_cmd(cmd, args):
 		if cmd == "t-set" and f in ("title", "text"):
 			# Keep task content inside its Markdown field.
 			value = " ".join(fields[f].split()) if f == "title" else fields[f].strip()
-			if not value or len(value) > (200 if f == "title" else 4000):
-				raise KitError("Invalid task title or description")
+			limit = bounds.TITLE_MAX if f == "title" else bounds.TEXT_MAX
+			if not value or len(value) > limit and len(value) > len(_saved_text(kind, n, f)):
+				raise KitError("The task %s must be 1 to %d characters (an existing longer one may be kept or shortened)" % (f, limit))
 			fields[f] = value
 	miss = [f for f in req if f not in fields]
 	if miss or not fields:
@@ -254,7 +267,7 @@ def ledger_field_cmd(cmd, args):
 			if not callable(getattr(plugin, "ledger_changes", None)):
 				raise KitError("Estimate requires ledger progress support")
 			try:
-				fields["_progress"] = dict(est_seconds=plugin.parse_duration(fields.pop("est")))
+				fields["_progress"] = dict(est_seconds=bounds.estimate(plugin.parse_duration, fields.pop("est")))
 			except ValueError as exc:
 				raise KitError(str(exc)) from exc
 	if "only-provider" in fields:

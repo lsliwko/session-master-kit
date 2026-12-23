@@ -124,7 +124,7 @@ def test_sqlite_recorded_timings():
 
 def test_sqlite_probe_only_database():
 	"""A database without recorded queries is shown with the read probe and no query figures."""
-	other = os.path.join(F.STATE, "plain.db")
+	other = os.path.join(F.STATE, "plain.sqlite")
 	import sqlite3
 	con = sqlite3.connect(other)
 	con.execute("create table t(x)")
@@ -135,9 +135,9 @@ def test_sqlite_probe_only_database():
 		api_dbs = {x["name"]: x for x in F.api("/panels/sqlite", fresh=True)["dbs"]}
 	finally:
 		os.remove(other)
-	d = next(x for x in s["sqlite"]["dbs"] if x["name"] == "plain.db")
+	d = next(x for x in s["sqlite"]["dbs"] if x["name"] == "plain.sqlite")
 	assert (d["query_count"], d["avg_query_ms"], d["query_source"], d["total_rows"]) == (0, None, "probe", 0), d
-	assert s["sqlite"]["db_count"] == 2 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
+	assert s["sqlite"]["db_count"] == 2 and api_dbs["plain.sqlite"]["query_source"] == "probe" and api_dbs["plain.sqlite"]["query_count"] == 0
 
 
 def test_rag_reads():

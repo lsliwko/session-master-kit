@@ -43,8 +43,16 @@ def task_facts(events, now=None):
 	redos]}, waits (closed seconds per reason), waiting (open reasons), links (Q ids, demos, reviews), size [files, plus, minus, assets],
 	checks [run, passed, failed, recheck, count], questions (Q ids with task/blocks = N), kit, batch."""
 	out = {}
-	get = lambda n: out.setdefault(n, {"rework": [], "spend": {}, "waits": {}, "open_waits": {}, "q": [], "demos": [], "reviews": [],
-	                                   "size": [0, 0, 0, 0], "sized": False, "checks": None, "nchecks": 0})
+	projects = host.up("PROJECTS")	# once: the lookup through the host is too slow for every event
+
+	def get(n):
+		"""The fields of task N, made at its first event."""
+		f = out.get(n)
+		if f is None:
+			f = out[n] = {"rework": [], "spend": {}, "waits": {}, "open_waits": {}, "q": [], "demos": [], "reviews": [],
+			              "size": [0, 0, 0, 0], "sized": False, "checks": None, "nchecks": 0}
+		return f
+
 	for ev in events:
 		try:
 			n, e = int(ev["id"]), ev["event"]
@@ -62,7 +70,7 @@ def task_facts(events, now=None):
 		if ev.get("kind") != "t":
 			continue
 		f = get(n)
-		if host.up("PROJECTS"):
+		if projects:
 			f["project_id"] = ev.get("project_id", "home")
 		if e in ("add", "set"):
 			keys = ("category", "project", "kit", "batch") if e == "add" else ("category", "project")

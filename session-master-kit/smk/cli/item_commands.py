@@ -2,6 +2,7 @@
 import re
 import sys
 
+from smk.base import bounds
 from smk.base.flat import submod as _submod
 from smk.cli import checks
 from smk.cli import options
@@ -15,6 +16,15 @@ def _message_text(args, literal=()):
 		args.remove("--newlines")
 	text = " ".join([*args, *literal])
 	return text.replace(r"\n", "\n") if expand else text
+
+
+def _check_lengths(*checks):
+	"""Exit with the allowed length when one of CHECKS = (name, text, limit) is too long."""
+	try:
+		for what, value, limit in checks:
+			bounds.check_length(what, value, limit)
+	except ValueError as ex:
+		sys.exit(str(ex))
 
 
 def cmd_q_add(name, args):
@@ -47,6 +57,7 @@ def cmd_q_add(name, args):
 	        "model": pv["model"], "source": pv["source"], "category": pv["category"],
 	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 	kw["pictures"] = pictures
+	_check_lengths(("question title", kw["title"], bounds.QUESTION_TITLE_MAX), ("question text", question, bounds.TEXT_MAX))
 	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
 
 
@@ -252,6 +263,18 @@ def cmd_ledger_copies(name, args):
 	sys.exit(_submod("ledger").ledger_copies(out=args[1], only=args[3] if args[3:] else None))
 
 
+def cmd_state_rebuild(name, args):
+	"""state-rebuild --to FOLDER: write the state folder files back from the facts in the ledger into a new or empty folder."""
+	if len(args) != 2 or args[0] != "--to" or not args[1]:
+		return table.NO_MATCH
+	_submod("ledger")
+	from smk.upkeep import facts
+	from smk.session import home
+	names = facts.rebuild(home.STATE, args[1])
+	print("state-rebuild: %s" % ("wrote %s into %s" % (", ".join(names), args[1]) if names else "the ledger holds no facts; nothing written"))
+	print("state-rebuild: the ledger holds no messages; the inbox is not rebuilt and starts empty in that folder")
+
+
 def cmd_ledger_import(name, args):
 	"""ledger-import: read the older question and task files into the ledger."""
 	_submod("ledger").ledger_import()
@@ -304,6 +327,7 @@ def cmd_t_add(name, args):
 			sys.exit(options.missing_args_text(usage, title, args, "task text"))
 	elif not args or not title or args[0].startswith("-"):
 		sys.exit(options.missing_args_text(usage, title, args, "task text"))
+	_check_lengths(("title", title, bounds.TITLE_MAX), ("task text", " ".join(args), bounds.TEXT_MAX))
 	with progress.command(**settings):
 		_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
 

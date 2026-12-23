@@ -11,6 +11,7 @@ from smk import project as _project  # noqa: E402
 from smk.base.errors import KitError
 from smk.project import names
 from smk.providers.protocol import audit_ids
+from smk.session import disk_guard
 from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, CONFIG = _REC.path, _REC.config
@@ -206,6 +207,8 @@ def main():
 	inp = data.get("tool_input") or {}
 	if not isinstance(inp.get("prompt"), str):
 		inp = dict(inp, prompt=str(inp.get("prompt") or ""))
+	if full := disk_guard.agent_start(_REC, data.get("cwd") or os.getcwd()):
+		return P.emit_pre_tool_result(proto, denied_reason=full)
 	if str(inp.get("subagent_type")) in EXEMPT:
 		return P.emit_pre_tool_result(proto)
 	if names_rules(str(inp.get("prompt") or "")):

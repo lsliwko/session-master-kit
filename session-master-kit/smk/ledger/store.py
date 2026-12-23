@@ -1,7 +1,9 @@
 """Ledger projection, project write lock, atomic publication and ownership checks."""
+from contextlib import closing
 import hashlib
 import math
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -11,28 +13,84 @@ from smk.base import platform_compat as PC
 from smk.base import side_files
 from smk.ledger import host
 from smk.ledger import places, records, revisions
+from smk.project import folders
 
 
 _LEDGER_WARNED = set()
-STORE_DIR = "ledger-store"	# folder of the ledger databases in the state folder
+STORE_DIR = "ledger-store"	# folder of the ledger databases in the state folder, when .smk/db of the project cannot be used
 project_history = host.lazy("project_history")	# loaded only with the setting `project_history`
 
 
 def _database_for(path):
-	"""The project ledger PATH has a SQLite index in the state dir (never in the project): `ledger-store/<hash of the ledger
-	path>.sqlite` (smk.ledger.database). Other files, and the package used without ledger.py (no host), use the text file only."""
+	"""The project ledger PATH has a SQLite index `<hash of the ledger path>.sqlite` in .smk/db of the project, or in
+	`ledger-store` of the state folder when that cannot be used (smk.ledger.database). Other files, and the package used without ledger.py (no host), use the text file only."""
 	try:
 		path = os.path.abspath(path)
 		if path != os.path.abspath(places.ledger_path()):
 			return None
 		if sys.version_info < (3, 12):
 			raise KitError("the ledger database needs Python 3.12 or newer")
-		return os.path.join(host.up("STATE"), STORE_DIR, hashlib.sha256(os.fsencode(path)).hexdigest()[:16] + ".sqlite")
+		folder = earlier = os.path.join(host.up("STATE"), STORE_DIR)
+		if path == os.path.abspath(places.configured_ledger(host.up("REPO"), host.up("TOOLING"))):
+			folder = folders.database_folder(host.up("REPO"), folder)	# a ledger that the environment names keeps to the state folder
+		name = hashlib.sha256(os.fsencode(path)).hexdigest()[:16] + ".sqlite"
+		return _carried_over(os.path.join(earlier, name), os.path.join(folder, name))
 	except RuntimeError:
 		return None
 
 
 revisions.database_for = _database_for
+
+
+def _carried_over(old, new):
+	"""Return the database to use. NEW absent and OLD, in the state folder, present: NEW is made once as a copy of OLD (SQLite's backup;
+	OLD stays as it is, a marker beside it records the copy), so the file claims are kept. OLD while NEW cannot be made, or in a dry run.
+	An OLD that cannot be read gives an empty NEW and one line."""
+	if os.path.exists(new):	# the marker may be missing: it could not be written, or the process that made NEW was ended before
+		if new != old and folders.MAKE and not os.path.exists(old + ".carried") and os.path.isfile(old):
+			_mark_carried(old)
+		return new
+	if not os.path.isfile(old) or os.path.exists(old + ".carried"):
+		return new
+	if not folders.MAKE:
+		return old
+	import sqlite3
+	part = "%s.new-%d-%d" % (new, os.getpid(), threading.get_ident())
+	try:
+		open(part, "wb").close()
+	except OSError:
+		return old
+	try:
+		with closing(sqlite3.connect(Path(old).absolute().as_uri() + "?mode=ro", uri=True)) as source, closing(sqlite3.connect(part)) as copy:
+			source.backup(copy)
+			if copy.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+				raise sqlite3.DatabaseError("damaged")
+		try:
+			PC.hard_link(part, new)	# unlike a rename it never replaces the database that another process has made meanwhile
+		except FileExistsError:
+			pass
+		except OSError:	# a file system without hard links
+			if not os.path.exists(new):
+				os.rename(part, new)
+		_mark_carried(old)
+	except sqlite3.Error as ex:
+		if old not in _LEDGER_WARNED:
+			_LEDGER_WARNED.add(old)
+			print("Ledger database: %s cannot be read (%s); starting without its file claims." % (old, ex), file=sys.stderr)
+	except OSError:
+		return old
+	finally:
+		if os.path.exists(part):
+			os.unlink(part)
+	return new
+
+
+def _mark_carried(old):
+	"""Record beside OLD that its copy exists. No error when that cannot be written: a later use writes it."""
+	try:
+		open(old + ".carried", "wb").close()
+	except OSError:
+		pass
 
 
 def _copies_on(path):
@@ -128,15 +186,39 @@ def shared_facts():
 	return hit
 
 
+_INFO = {}	# path -> (its files, last event number, file figures): the full restore of the dashboard, reused while the files are unchanged
+
+
+def _ledger_files(path):
+	"""(name, size, mtime_ns, inode) of the ledger file and of everything in its history folder."""
+	try:
+		found = [entry.path for entry in os.scandir(path + ".history")]
+	except FileNotFoundError:
+		found = []
+	files = []
+	for name in [path, *sorted(found)]:
+		try:
+			st = os.stat(name)
+		except FileNotFoundError:
+			continue
+		files.append((name, st.st_size, st.st_mtime_ns, st.st_ino))
+	return files
+
+
 def ledger_events(warn=True, *, metrics=None):
 	"""Read the current facts from the single revision store. Invalid history fails closed.
 	The facts of one restore are projected once per process; each caller gets its own list and must not change the rows."""
 	if metrics is None:
 		return list(shared_facts()[1])
-	info = {}
-	state = revisions.load(places.ledger_path(), metrics=info)
-	metrics.update(_ledger_metrics(state.n, info))
-	return records.active(state)
+	path = places.ledger_path()
+	# Taken before the read: a write in between makes the next call read again.
+	files = _ledger_files(path)
+	hit = _INFO.get(path)
+	if hit is None or hit[0] != files:
+		info = {}
+		hit = _INFO[path] = (files, revisions.load(path, metrics=info).n, info)
+	metrics.update(_ledger_metrics(hit[1], hit[2]))
+	return ledger_events(False)
 
 
 def project_ids(events):

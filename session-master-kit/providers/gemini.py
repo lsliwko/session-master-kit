@@ -32,6 +32,7 @@ class GeminiProvider(Provider):
 	BINS = ("agy", "gemini", "antigravity")
 	DIRS = ("~/.gemini",)
 	ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_API_KEY")
+	SIGN_IN_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 	SESSION_ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "GEMINI_SESSION_PID")
 	SESSION_ID_ENVS = ("ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID")
 	PID_ENVS = ("GEMINI_SESSION_PID",)
@@ -60,6 +61,8 @@ class GeminiProvider(Provider):
 	SKILL_LABEL = "Gemini CLI / Antigravity"
 	COMPACT_COMMAND = "/compress"
 	COMPACT_COMMANDS = {"antigravity": "/compact", "gemini-cli": "/compress"}
+	SELF_COMPACT_REASON = "not possible: neither Gemini CLI nor Antigravity lets a program start a compaction"
+	CACHE_TTL_NOTE = "no setting: implicit caching has no lifetime choice"
 	COMPACT_SETTING = "model.compressionThreshold = <(hard + 34000) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed; no per-run setting)"
 	COMPACT_SETTINGS_FILE = os.path.join(".gemini", "settings.json")
 	MODEL_WINDOWS = {"gemini": 1000000}
@@ -273,7 +276,7 @@ class GeminiProvider(Provider):
 		message = "Read the instructions in %s and carry them out. The job status file is %s." % (prompt, status)
 		if not pc.path_under(pc.path_key(status), pc.path_key(str(root))) and os.path.isdir(os.path.dirname(status)):
 			args += ["--add-dir", os.path.dirname(status)]
-		with log.open("wb") as output:
+		with log.open("ab") as output:
 			for attempt in range(4):
 				stop()
 				if attempt:

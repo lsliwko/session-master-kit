@@ -135,6 +135,8 @@ ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "hook.sh\" even
    "Gemini sync adds the PreCompress hook alongside the custom hook")
 ok(sorted(p.name for p in gemini.parent.iterdir()) == ["settings.json"], "Gemini sync leaves no lock or backup beside the settings")
 ok("hook.sh\" main-context" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
+ok("hook.sh\" session-hook" in merged["hooks"].get("SessionStart", [{"hooks": [{"command": ""}]}])[0]["hooks"][0]["command"],
+   "Gemini sync adds the SessionStart hook")
 installed = gemini.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
 ok(gemini.read_bytes() == installed and [b.read_bytes() for b in backups(gemini)] == [raw],
@@ -159,6 +161,8 @@ inst._sync_gemini_compaction_hooks(str(root))
 merged = json.loads(ag.read_bytes())
 ok(merged["session-master"]["PreInvocation"] == original["session-master"]["PreInvocation"] + [fresh[1]] and merged["other"] == 1,
    "Antigravity sync adds the context hook alongside the prompt and custom hooks")
+ok([inst._kit_hook_id(h["command"]) for h in merged["session-master"].get("SessionStart", [])] == [("master.py", "session-hook")],
+   "Antigravity sync adds the SessionStart hook")
 installed = ag.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
 ok(ag.read_bytes() == installed and [b.read_bytes() for b in backups(ag)] == [raw],

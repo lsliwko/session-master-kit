@@ -11,8 +11,10 @@ import sys
 import tempfile
 import time
 from smk.base import signals, timefmt
+from smk.project import agent_env
 from smk.session import identity, observations, processes, running
 from smk.agents import launch, registry, results, status_files, workdirs
+from smk.project import folders
 
 
 def _ground_rules(outputs, override):
@@ -43,7 +45,10 @@ def _environment(root, work, index):
 	M.P.write_atomic(str(guard / "git.cmd"), b'@"%SESSION_MASTER_GUARD_PYTHON%" -I "%~dp0git" %*\r\n')
 	env = M.P.child_env(root, M.STATE)
 	env["SESSION_MASTER_GUARD_PYTHON"] = sys.executable
-	env["SESSION_MASTER_RAG_DIR"] = str(index)
+	if not M.PROJECTS:
+		env["SESSION_MASTER_RAG_DIR"] = str(index)
+	elif M.P.env_rag_dir():	# else each project's own folder: the agent's kit finds it like the master's
+		env["SESSION_MASTER_RAG_DIR"] = M.PROJECTS.rag
 	env["SMK_AGENT_WORK"] = str(work)
 	env["SMK_AGENT_RUN_TOKEN"] = os.urandom(16).hex()
 	env["PATH"] = str(guard) + os.pathsep + env.get("PATH", "")
@@ -310,7 +315,7 @@ def _run(opts, queued=()):
 		raise ValueError(f"no working directory: {root}")
 	brief = ("\n\n".join(row["text"] for row in queued).encode("utf-8") if queued else
 	         opts.brief.expanduser().read_bytes())
-	index = Path(previous["index"]) if previous else Path(M.P.env_rag_dir() or Path(M.STATE) / "rag").expanduser().absolute()
+	index = Path(folders.index_folder(str(M.REPO), str(M.STATE))).expanduser().absolute()
 	if M.PROJECTS:
 		index = Path(M.PROJECTS.index(key))
 		if M.PROJECTS.of(str(work)) not in (None, "home"):
@@ -419,9 +424,16 @@ def _run(opts, queued=()):
 	# Never overwrite an earlier report if its results could not be saved.
 	M._submod("job_results").keep_run(opts.job, work)
 	env = provider.agent_environment(_environment(root, work, index), M.CONFIG)
+	env, left = agent_env.clean(env, provider.SIGN_IN_ENVS + agent_env.allowed(M.CONFIG, M.PROJECTS, key))
 	if M.PROJECTS:
 		env["SESSION_MASTER_PROJECT_ID"] = key
-		env["SESSION_MASTER_RAG_DIR"] = M.PROJECTS.rag
+	try:
+		place = folders.project_temp(str(M.PROJECTS.folder(key) if M.PROJECTS else M.REPO))
+		temp = os.path.join(place, folders.job_temp_name(place, opts.job))
+		os.makedirs(temp, exist_ok=True)
+		env.update(TMPDIR=temp, TMP=temp, TEMP=temp)
+	except OSError:
+		pass	# the system temp folder, as inherited
 	pid = M.session_pid()
 	owner = entry.get("owner") or (M.session_owner_name(pid) if pid else "master")
 	if not entry:
@@ -460,7 +472,7 @@ def _run(opts, queued=()):
 			report.replace(work / ("report-" + os.urandom(6).hex() + ".md"))
 	else:
 		M.P.write_atomic(str(report), b"")
-	M.P.write_atomic(str(log), b"")
+	M.P.write_atomic(str(log), agent_env.note(left).encode() if left else b"")	# the workers append
 	env.update(SMK_AGENT_JOB=opts.job, SMK_AGENT_RUN=run)
 	M.PC.lower_priority()
 	deadline = started + runtime
@@ -491,7 +503,7 @@ def _run(opts, queued=()):
 	else:
 		observed = {}
 		startup = min(deadline, started + opts.startup_timeout)
-		with prompt.open("rb") as src, log.open("wb") as out, log.open("rb") as tail:
+		with prompt.open("rb") as src, log.open("ab") as out, log.open("rb") as tail:
 			try:
 				with M.PC.owned_process(command, cwd=root, env=env, stdin=src, stdout=out, stderr=subprocess.STDOUT) as proc:
 					record(worker_pid=proc.pid)

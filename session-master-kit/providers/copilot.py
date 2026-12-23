@@ -26,6 +26,7 @@ class CopilotProvider(Provider):
 	LOGIN_COMMAND = "gh auth login"
 	DIRS = ("~/.copilot", "~/.config/gh-copilot")
 	ENVS = ("COPILOT_SESSION_ID", "GITHUB_COPILOT_SESSION_ID")
+	SIGN_IN_ENVS = ("COPILOT_GITHUB_TOKEN",)
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ENVS
 	SUBAGENT_CLI = "copilot -p"
@@ -35,6 +36,10 @@ class CopilotProvider(Provider):
 	SKILL_PATH = ".github/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "GitHub Copilot CLI"
 	COMPACT_COMMAND = "/compact"
+	SELF_COMPACT = "extension"
+	SELF_COMPACT_REASON = ""
+	SELF_COMPACT_FILES = (("templates/smk-self-compact/copilot", ".github/extensions/smk-self-compact", ("extension.mjs",)),)
+	CACHE_TTL_NOTE = "no setting documented"
 	COMPACT_SETTING = "no setting: Copilot CLI compacts at about 80-95 % of the window"
 	HELPER_CLI = {"bins": ("copilot",), "model": "", "model_flag": ["--model"],
 	              "argv": ["-p", "{prompt}", "-s", "--no-ask-user", "--no-custom-instructions", "--deny-tool=shell", "--deny-tool=write"]}
@@ -47,6 +52,17 @@ class CopilotProvider(Provider):
 	COMMAND_TOOLS = ("bash",)	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("edit", "create", "view")	# tool names whose arguments hold a file path
 	QUOTA_CACHE = ("copilot-quota-cache.json", "copilot", 300)
+
+	def self_compaction_problem(self):
+		"""Extensions run only with the experimental features of the user's Copilot settings."""
+		folder = os.environ.get("COPILOT_HOME") or os.path.expanduser("~/.copilot")
+		try:
+			with open(os.path.join(folder, "settings.json"), encoding="utf-8") as f:
+				if json.load(f).get("experimental") is True:
+					return ""
+		except (OSError, ValueError, AttributeError):
+			pass
+		return "not possible: Copilot's experimental features are off (`/settings experimental on`), so the extension does not run"
 
 	def _usage_db_path(self):
 		"""Return the CLI's local session store."""
@@ -231,6 +247,14 @@ class CopilotProvider(Provider):
 			norm["tool_response"] = data.get("toolResult")
 		if data.get("initialPrompt") and not data.get("prompt"):
 			norm["prompt"] = data.get("initialPrompt")
+
+	def emit_context(self, protocol, event_name, text):
+		"""A sessionStart answer is read from the top-level `additionalContext` only; other events use the default format. Returns 0."""
+		if event_name != "SessionStart":
+			return super().emit_context(protocol, event_name, text)
+		if text:
+			print(json.dumps({"additionalContext": text}))
+		return 0
 
 	def emit_pre_tool(self, protocol, denied_reason=None, allow_reason=None, default_decision="allow"):
 		"""Answer a PreToolUse hook in the Copilot format; returns the exit code (0)."""

@@ -178,6 +178,38 @@ class CrashSafety(unittest.TestCase):
 		self.assertIn("fresh", out.stdout)
 		self.assertTrue(glob.glob(procs + ".corrupt-*"), "garbage registry not backed up")
 
+	def test_server_record_crash(self):
+		"""A writer of the server record killed before the rename keeps the old record, and its temp file has the name that the
+		maintenance removes."""
+		record = os.path.join(STATE, "server.json")
+		code = "from smk.session import server_client as S\nS.write_record(%r, {'port': %d})\n"
+		subprocess.run([sys.executable, "-I", "-c", HEADER + code % (STATE, 1)], env=ENV, check=True)
+		before = rb(record)
+		crash(code % (STATE, 2))
+		self.assertEqual(rb(record), before)
+		left = glob.glob(record + ".tmp.*")
+		self.assertEqual(len(left), 1, os.listdir(STATE))
+		from_maintenance = "from smk.base import side_files\nprint(side_files.clean_temps(%r, time.time() + 61))\n" % STATE
+		subprocess.run([sys.executable, "-I", "-c", HEADER + from_maintenance], env=ENV, check=True, stdout=subprocess.DEVNULL)
+		self.assertEqual(glob.glob(record + ".*tmp*"), [])
+
+	def test_hook_conf_crash(self):
+		"""A server killed while it writes the hook launchers' config, which holds the key, leaves a temp file that the
+		maintenance removes."""
+		conf = os.path.join(STATE, "server.curl")
+		code = "from smk.dashboard import hook_api, shared\nshared.M = M\nhook_api.publish(%d)\n"
+		subprocess.run([sys.executable, "-I", "-c", HEADER + code % 1], env=ENV, cwd=PROJ, check=True)
+		before = rb(conf)
+		crash(code % 2)
+		self.assertEqual(rb(conf), before)
+		left = glob.glob(conf + ".*tmp*")
+		self.assertEqual(len(left), 1, os.listdir(STATE))
+		if os.name == "posix":
+			self.assertEqual(os.stat(left[0]).st_mode & 0o777, 0o600)
+		from_maintenance = "from smk.base import side_files\nprint(side_files.clean_temps(%r, time.time() + 61))\n" % STATE
+		subprocess.run([sys.executable, "-I", "-c", HEADER + from_maintenance], env=ENV, check=True, stdout=subprocess.DEVNULL)
+		self.assertEqual(glob.glob(conf + ".*tmp*"), [])
+
 	def test_inbox_truncated_last_line(self):
 		"""An inbox whose last post is cut (no newline): earlier posts stay, a placeholder + one warning appear, and the next post is not merged into the cut line."""
 		for i in range(3):

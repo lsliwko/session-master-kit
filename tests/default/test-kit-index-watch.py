@@ -233,7 +233,8 @@ class Projects(unittest.TestCase):
 		for name in ("home", "one", "two"):
 			self.project(name)
 		self.register("one", "two")
-		env = patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.home), SESSION_MASTER_DIR=str(self.state))
+		env = patch.dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.home), SESSION_MASTER_DIR=str(self.state),
+		                 SESSION_MASTER_RAG_DIR=str(self.state / "rag"))	# an index that outlives its project folder
 		env.start()
 		self.addCleanup(env.stop)
 		self.w = tkit.load_path("watch_projects", tkit.kit_path("index-watch", root=source))
@@ -270,6 +271,8 @@ class Projects(unittest.TestCase):
 
 	def test_each_project_in_its_own_index(self):
 		"""Home and every project are indexed apart; added and removed projects count from the next round."""
+		os.environ.pop("SESSION_MASTER_RAG_DIR")	# each project's own database folder
+		self.rag = lambda key: self.tmp / key / ".smk" / "db"
 		self.assertEqual(self.round(), ("", {"home": "", "one": "", "two": ""}))
 		for key in ("home", "one", "two"):
 			self.assertEqual(self.paths(key, "code.sqlite"), {key + ".py"})

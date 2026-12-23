@@ -3,6 +3,7 @@
 The names that hosts give to environment variables and project folders belong to the providers; they register them once (register_hosts)
 and the functions here read the registered tuples, so this package imports no provider."""
 import errno
+import glob
 import hashlib
 import json
 import os
@@ -110,10 +111,17 @@ def project_id(project):
 
 
 def temp_folder(project, purpose, dir=None):
-	"""Create a project temp folder in DIR or the system temp folder."""
-	return tempfile.mkdtemp(prefix="smk-%s-%s-" % (project_id(project), purpose), dir=dir)
+	"""Create a temp folder of PROJECT in DIR, default project_temp(), or in the system temp folder when that one cannot be used."""
+	prefix = "smk-%s-%s-" % (project_id(project), purpose)
+	if dir is None:
+		try:
+			return tempfile.mkdtemp(prefix=prefix, dir=project_temp(project))
+		except OSError:
+			pass
+	return tempfile.mkdtemp(prefix=prefix, dir=dir)
 
 
+MAKE = True	# False during a dry run: the folders below are used as they are, none is made
 TEMP = ".smk"	# in a project's top folder, the only place inside its repo for files that are no part of it: hidden from git
 TEMP_FILES, DATABASES = "tmp", "db"	# in TEMP: temporary files (those of an agent in <job>/), and databases, which nothing here cleans
 
@@ -128,15 +136,66 @@ def project_temp(project):
 	"""Return the folder for temporary files of the project folder PROJECT, TEMP/TEMP_FILES. Missing folders are made, TEMP with a .gitignore
 	of its own that hides all of it from git. OSError when they cannot be made or used; a link or a file of that name is refused, a missing
 	PROJECT is not created."""
+	return _project_folder(project, TEMP_FILES)
+
+
+def project_db(project):
+	"""Return the folder of the databases of the project folder PROJECT, TEMP/DATABASES; made and refused like project_temp()."""
+	return _project_folder(project, DATABASES)
+
+
+def database_folder(project, fallback):
+	"""Return project_db(PROJECT), or FALLBACK when that folder cannot be made, or cannot be written and holds no database. A folder that
+	holds one is used by every process, also one that may only read it: they all see the same entries and file claims."""
+	try:
+		place = project_db(project)
+	except OSError:
+		return fallback
+	return place if os.access(place, os.W_OK) or glob.glob(os.path.join(glob.escape(place), "*.sqlite")) else fallback
+
+
+def shared_database_folder(project, fallback):
+	"""Return database_folder() of PROJECT, of its main checkout for a git worktree: all worktrees share the indexes and caches."""
+	return database_folder(main_checkout(project) or project, fallback)
+
+
+def index_folder(project, state):
+	"""Return the search index folder of PROJECT without a project registry: the folder that the environment names, else the database
+	folder of the project (of its main checkout for a git worktree), else "rag" in the STATE folder."""
+	return env_rag_dir() or shared_database_folder(project, os.path.join(state, "rag"))
+
+
+SOCKET_ROOM = 32	# what Python's multiprocessing adds to TMPDIR for a Unix socket: /pymp-XXXXXXXX/listener-XXXXXXXX
+
+
+def short_job_name(job):
+	"""The stable name of at most 8 characters that stands for JOB in a path that would be too long with its name."""
+	return hashlib.sha256(job.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+
+
+def job_temp_name(place, job):
+	"""Return the name of the temporary folder of JOB in the folder PLACE: the job name when a Unix socket below it keeps to the system's
+	limit (104 bytes with the closing zero, 108 on Linux), else the shorter short_job_name(), also when even that does not fit."""
+	limit = PC.socket_path_limit()
+	if not limit or len(os.fsencode(os.path.join(place, job))) < limit - SOCKET_ROOM:
+		return job
+	return min(job, short_job_name(job), key=len)
+
+
+def _project_folder(project, name):
+	"""Make and return the folder TEMP/NAME of PROJECT."""
 	top = os.path.join(project, TEMP)
-	place = os.path.join(top, TEMP_FILES)
+	place = os.path.join(top, name)
 	for folder in (top, place):
-		try:
-			os.mkdir(folder)
-		except FileExistsError:
-			if not os.path.isdir(folder) or os.path.islink(folder) or os.path.isjunction(folder):
-				raise NotADirectoryError(errno.ENOTDIR, "not a folder of its own", folder) from None
-	if not temp_hidden(top):
+		if MAKE:
+			try:
+				os.mkdir(folder)
+				continue
+			except FileExistsError:
+				pass
+		if not os.path.isdir(folder) or os.path.islink(folder) or os.path.isjunction(folder):
+			raise NotADirectoryError(errno.ENOTDIR, "not a folder of its own", folder)
+	if MAKE and not temp_hidden(top):
 		with open(os.path.join(top, ".gitignore"), "a", encoding="utf-8") as f:
 			f.write("*\n")
 	return place

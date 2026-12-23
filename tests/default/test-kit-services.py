@@ -6,6 +6,7 @@ A fixture plugin adds the service `fake` backed by a JSON file: its program is a
 Usage: python3 test-kit-services.py [KIT_PROJECT_ROOT]"""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -241,8 +242,8 @@ class Services(unittest.TestCase):
 		self.assertEqual(rec["owner"]["name"], "M1")
 		for name in ("CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID",
 		             "CODEX_SESSION_ID", "CLAUDE_SESSION_PID"):
-			self.assertNotIn(name, rec["env"])
-		self.assertIn("CLAUDE_PROJECT_DIR", rec["env"])
+			self.assertNotIn(name, sorted(rec["env"]))
+		self.assertIn("CLAUDE_PROJECT_DIR", sorted(rec["env"]))
 		pid = rec["pid"]
 		line = self.claim("M1")
 		self.assertIn("owned by this session", line)
@@ -392,7 +393,7 @@ class Environment(unittest.TestCase):
 		env = self.P.service_env(base)
 		self.assertEqual(sorted(env), sorted(["CLAUDE_PROJECT_DIR", "SESSION_MASTER_PROJECT_DIR", "ANTHROPIC_API_KEY", "PATH", self.identity.OWNER_ENV]))
 		self.assertEqual(self.identity.env_owner(env)["fence"], 3)
-		self.assertNotIn("SESSION_MASTER_PROJECT_ID", env)
+		self.assertNotIn("SESSION_MASTER_PROJECT_ID", sorted(env))
 
 	def test_service_scope_with_projects(self):
 		"""A service started from an agent of an added project serves the whole registry: home scope, each project's own hard rules."""
@@ -474,8 +475,8 @@ class Leftovers(unittest.TestCase):
 			                os.path.join(state, "watchdog-leftovers.json")], check=True)
 		if not tkit.kit_loader(os.path.join(KIT, "kit_loader.py")).providers(KIT).PC.cwd_known():
 			self.skipTest("no process table on this system")
-		self.assertIn("agent job-a: finished, but pid %d still runs from its work folder" % sleeper.pid, lines[0])
-		self.assertIn("nothing was stopped", lines[0])
+		self.assertIn("WATCHDOG job-a: finished, but pid %d still runs from its work folder" % sleeper.pid, lines[0])
+		self.assertEqual(len(re.search(r"from its work folder \((.*)\)$", lines[0].strip())[1]), 60)	# the command line is cut
 		self.assertNotIn("job-a", lines[1])
 		self.assertIsNone(sleeper.poll())
 

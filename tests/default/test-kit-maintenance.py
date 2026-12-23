@@ -214,7 +214,7 @@ ok("archived" not in out, "a task loop of an older fence cannot archive", out)
 out = step(T1 + 20 * DAY, LOOP % FENCE)
 ok("archived 1 statistics row(s)" in out and "archived 1 registry entries" in out and "inbox" not in out, "the task loop of the live master archives", out)
 ok("1 closed ledger item(s)" in out and "archive-state --older-than 30 --only ledger,files" in out, "due ledger items are named", out)
-ok(open(LEDGER, "rb").read() == ledger, "the ledger is not changed")
+ok(b"".join(l for l in open(LEDGER, "rb").read().splitlines(True) if b'"op":"fact"' not in l) == ledger, "the ledger is not changed, recorded facts aside")
 ok([e["agent"] for e in json.load(open(os.path.join(ST, "procs.json")))] == ["kept"], "the entry of an agent whose folder exists stays")
 with open(os.path.join(ST, "master-inbox.cursor"), "w") as f:
 	f.write("2")
@@ -325,6 +325,7 @@ with open(LEDGER, "ab") as f:
 	f.write(b"{broken\n")
 rc, out = run("maintenance", "--part", "health")
 ok(LEDGER in out and "1 damaged line(s)" in out, "a damaged ledger line is counted", out)
+ledger = open(LEDGER, "rb").read().replace(b"{broken\n", b"")	# the task loop rounds above recorded facts in it
 with open(LEDGER, "wb") as f:
 	f.write(b"\xff\n" + ledger + b"{}\n")
 before = snapshot()
@@ -385,7 +386,7 @@ with open(CONF) as f:
 	settings = json.load(f)
 with open(CONF, "w") as f:
 	json.dump(dict(settings, code_search={"roots": ["sample"]}), f)
-RAG = os.path.join(ST, "rag")
+RAG = os.path.join(P, ".smk", "db")
 CODE, DOCS = (os.path.join(RAG, n) for n in ("code.sqlite", "docs.sqlite"))
 
 

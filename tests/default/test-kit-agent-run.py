@@ -297,12 +297,13 @@ class AgentRun(unittest.TestCase):
 		self.check_job(first, "danger-full-access", self.state, "requested-model")
 		self.assertEqual(self.registry()[0]["requested_model"], "requested-model")
 		self.brief.write_bytes(b"Continue the job.\r\n")
-		self.env.update(RC="17", SESSION_MASTER_RAG_DIR=str(self.root / "new index"))
+		self.env.update(RC="17", SESSION_MASTER_RAG_DIR=str(self.root / "new index"), ZZ_CI_TOKEN="hidden")
 		second = self.run_job("--follow-up", "job", self.brief, config={"agent_sandbox": {"gpt": "workspace"}})
 		self.assertEqual(second.returncode, 17, second.stderr)
 		self.assertIn("final answer", second.stdout)
 		log = (self.work / "codex.log").read_text(encoding="utf-8")
 		self.assertIn("blocked for agents", log)
+		self.assertRegex(log.splitlines()[0], "^session-master: variables left out .*ZZ_CI_TOKEN")
 		args = json.loads(next(line for line in log.splitlines() if line.startswith("[")))
 		self.assertEqual(args, ["exec", "-c", "model_auto_compact_token_limit=184000", "-c", "allow_login_shell=false", "-C", str(self.state), "--skip-git-repo-check",
 		                       "--sandbox", "danger-full-access", "-m", "actual-model", "--color", "never",
@@ -324,6 +325,7 @@ class AgentRun(unittest.TestCase):
 	def test_kimi_run_and_resume(self):
 		"""Launch and follow up through the CLI with Kimi's actual JSON-lines protocol."""
 		self.env["KIMI_CODE_BASE_URL"] = "https://example.invalid/coding/v1"
+		self.env["ZZ_CI_TOKEN"] = "hidden"
 		self.fake("kimi", r'''
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -351,6 +353,7 @@ print("diagnostic output", file=sys.stderr)
 		                     "--provider-arg=--skills-dir", "--provider-arg=skills")
 		self.assertEqual(first.returncode, 0, first.stderr)
 		self.assertIn("initial report", first.stdout)
+		self.assertRegex((self.work / "kimi.log").read_text(encoding="utf-8").splitlines()[0], "^session-master: variables left out .*ZZ_CI_TOKEN")
 		self.assertEqual(self.registry()[0]["agent_id"], SESSION)
 		self.assertEqual((self.work / "kimi.stderr.log").read_text().strip(), "diagnostic output")
 		self.brief.write_bytes(b"Follow up.\r\n")

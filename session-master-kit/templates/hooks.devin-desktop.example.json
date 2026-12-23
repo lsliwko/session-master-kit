@@ -1,4 +1,11 @@
 {
+  "SessionStart": [
+    {
+      "hooks": [
+        { "type": "command", "command": "sh session-master-kit/hook.sh session-hook" }
+      ]
+    }
+  ],
   "PreToolUse": [
     {
       "matcher": "^exec$",

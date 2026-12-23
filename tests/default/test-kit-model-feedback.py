@@ -252,12 +252,12 @@ class Feedback(unittest.TestCase):
 				def hint():
 					"""Read the first start line for one free slot."""
 					return tp._loop_snapshot(api, m, {"provider": "claude"})[1][0]
-				self.assertIn("; order gpt, claude).", hint())
+				self.assertIn("(order gpt, claude).", hint())
 				self.assertNotIn("%", hint(), "names only: a moving percentage never makes the line new")
 				self.quota(80, 0)
 				self.assertNotIn("gpt", hint())
 				self.quota(80, None)
-				self.assertIn("; order claude, gpt).", hint(), "a provider with an unknown quota stays in the order, after the known one")
+				self.assertIn("(order claude, gpt).", hint(), "a provider with an unknown quota stays in the order, after the known one")
 				probe.assert_not_called()
 				self.assertFalse(pq.CACHE_ONLY[0])
 				self.quota(0, 0)

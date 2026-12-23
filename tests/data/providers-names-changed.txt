@@ -15,6 +15,14 @@ _tuned_limits # per-model limits were removed: one limit per provider and role
 _LAZY # standard modules read on demand
 _OwnPackage # finder of the modules smk.providers.* of this folder
 _attach # module class of the registry
+mark_unpriced # names of models without a price beside a USD sum
+unpriced # the model of a usage row that has no price
+usd_text # USD text with the models that have no price
+add_price_extra # sum of the price extras of requests
+price_extra_usd # USD of a price extra
+write_1h_extra # extra price of a 1-hour cache write
+unlisted # id of requests the price list cannot price
+write_1h_known # False for a config price row without a 1-hour factor
 attach_facade # called by kit_loader.load
 _default_host # project registry in smk.project
 _project_config # project registry in smk.project
@@ -22,6 +30,8 @@ _project_folders # project registry in smk.project
 _project_record # project registry in smk.project
 session_activity # busy or idle state of a session process
 service_env # environment of a long-lived program without per-session variables
+context_bounds # lowest and highest master and sub-agent limit
+ignored_limits # saved limits outside the bounds
 HOST_MARGIN # distance of the host compaction window above the hard limit
 MIN_CONTEXT_LIMIT # smallest per-task limit
 ROLES # roles with a context limit: master, agent, research
@@ -34,6 +44,7 @@ min_context_limit # smallest per-task limit of a provider
 parse_context_limit # value of --context-limit
 requires_context_limit # top and deep jobs name their context limit
 role_limit # one hard context limit per provider and role
+self_compaction_on # the one reading of the saved switch "self_compaction"
 [signature]
 probe_ollama_models # report_timeout=True distinguishes a local timeout during embedding setup
 project_registry # new parameter home=None

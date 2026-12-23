@@ -1,6 +1,7 @@
 """Project reminder defaults and the validated overrides shared by dashboard and task loop."""
 import re
 
+from smk.base import bounds
 from smk.upkeep import recurring_nudges
 
 _CUSTOM = re.compile(r"custom_[a-zA-Z0-9_-]{1,73}")
@@ -29,14 +30,29 @@ def _mapping(data):
 
 
 def _seconds(value, fallback):
-	"""Keep positive legacy delays, including fractions, and ignore invalid settings."""
-	return value if type(value) in (int, float) and 0 < value < float("inf") else fallback
+	"""Take a delay of the project config within the limits of the dashboard, else FALLBACK."""
+	return value if bounds.whole_seconds(value) else fallback
+
+
+def ignored_seconds(config, settings):
+	"""Return one line per configured or saved reminder interval that is outside the limits and therefore not used."""
+	loop = _mapping(config.get("task_loop"))
+	found = [("task_loop." + key, key, loop[key]) for key in ["task_review_seconds"] + [s[2] for s in _SPECIAL if s[2]] if key in loop]
+	for where, edits in (("task_loop.nudges", loop.get("nudges")), ("task_loop_nudges", settings.get("task_loop_nudges"))):
+		found += [("%s.%s.seconds" % (where, key), key, edit["seconds"]) for key, edit in _mapping(edits).items() if "seconds" in _mapping(edit)
+		          and edit["seconds"] is not None]
+	out = {}
+	for where, key, value in found:
+		if not _valid_delay(key, value):
+			out[where] = "%s %s is not used: it must be a whole number of seconds from %d to %d" % (
+				where, str(value)[:40], _lowest(key), bounds.SECONDS_MAX)
+	return list(out.values())
 
 
 def _defaults(config, settings):
 	"""Yield the original schedules, including legacy settings and resolved recurring presets."""
 	loop = _mapping(config.get("task_loop"))
-	yield dict(id="task_review", kind="reminder", source="plugin: task_progress", text="go through active tasks and close released ones",
+	yield dict(id="task_review", kind="reminder", source="plugin: task_progress", text="Review active tasks, close released ones.",
 	           enabled=loop.get("task_review_nudges") is not False, seconds=_seconds(loop.get("task_review_seconds"), 3600), timing="Every")
 	for key, text, old, seconds, timing in _SPECIAL:
 		enabled = True
@@ -90,9 +106,14 @@ def rows(config, settings):
 	return [row for row in defaults.values() if row["text"]]
 
 
+def _lowest(key):
+	"""The shortest interval of reminder KEY in seconds."""
+	return recurring_nudges.MIN_SECONDS if key.startswith("task:") else 1
+
+
 def _valid_delay(key, seconds):
 	"""New intervals use whole seconds that the browser can represent exactly."""
-	return type(seconds) is int and (recurring_nudges.MIN_SECONDS if key.startswith("task:") else 1) <= seconds <= 2 ** 53 - 1
+	return bounds.whole_seconds(seconds, _lowest(key))
 
 
 def editor_rows(config, settings, intervals):
@@ -114,6 +135,8 @@ def update(config, settings, proposed, intervals):
 	if not isinstance(proposed, list):
 		raise ValueError("rows must be a list")
 	current = {r["id"]: r for r in editor_rows(config, settings, intervals)}
+	if len(proposed) > max(bounds.REMINDER_ROWS_MAX, len(current)):
+		raise ValueError("At most %d reminders can be saved in the list" % bounds.REMINDER_ROWS_MAX)
 	overrides = dict(_mapping(settings.get("task_loop_nudges")))
 	changes = {"task_loop_nudges": overrides}
 	seen = set()
@@ -132,12 +155,15 @@ def update(config, settings, proposed, intervals):
 		if not isinstance(row.get("enabled"), bool) or "seconds" not in row:
 			raise ValueError("Each reminder needs an enabled switch and seconds")
 		text, seconds = row.get("text"), row["seconds"]
-		if not isinstance(text, str) or not text.strip() or len(text) > 3500:
-			raise ValueError("Use 1 to 3500 characters for each reminder")
+		if not isinstance(text, str) or not text.strip() or len(text) > bounds.REMINDER_MAX:
+			raise ValueError("Use 1 to %d characters for each reminder" % bounds.REMINDER_MAX)
 		if old["kind"] == "special" and text != old["text"]:
 			raise ValueError("Cannot edit a special condition message")
 		if type(seconds) is bool or (seconds != old["seconds"] and (old["seconds"] is None or not _valid_delay(key, seconds))):
-			raise ValueError("Invalid interval or fixed trigger")
+			name = old.get("title") or key
+			if old["seconds"] is None:
+				raise ValueError("Reminder %s has a fixed trigger: it takes no interval" % name)
+			raise ValueError("Reminder %s: the interval must be a whole number of seconds from %d to %d" % (name, _lowest(key), bounds.SECONDS_MAX))
 		if key == "doc_consolidation":
 			if row["enabled"] != old["enabled"]:
 				changes["suggest_doc_consolidations"] = row["enabled"]
@@ -153,6 +179,23 @@ def update(config, settings, proposed, intervals):
 		else:
 			overrides[key] = {"deleted": True}
 	return changes
+
+
+def patched(config, settings, changes, deleted, intervals):
+	"""Return the complete list: the saved rows with the sent fields of single rows, whole new rows and the deletions applied."""
+	if not isinstance(changes, list) or not isinstance(deleted, list) or not all(isinstance(key, str) for key in deleted):
+		raise ValueError("changes must be a list of rows and deleted a list of ids")
+	result = {r["id"]: r for r in editor_rows(config, settings, intervals)}
+	for change in changes:
+		if not isinstance(change, dict) or not isinstance(change.get("id"), str):
+			raise ValueError("Each reminder needs a valid, unique id")
+		key = change["id"]
+		if key not in result and "kind" not in change:
+			raise ValueError("Reminder %s no longer exists: cancel the changes to read the list again" % key)
+		result[key] = {**result.get(key, {}), **change}
+	for key in deleted:
+		result.pop(key, None)
+	return list(result.values())
 
 
 def effective_config(config, settings):

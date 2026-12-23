@@ -1,7 +1,7 @@
 """Properties entries."""
 import re
 from typing import Match, Optional, Sequence
-from .base import Options, Result, Source
+from .base import Options, Result, Source, lines_to_lf
 from .data import DataReader, entry
 
 PROPERTIES_KEY = re.compile(r"\s*((?:\\.|[^=:\s\\])+)\s*(?:[=:\s])")
@@ -35,7 +35,7 @@ class PropertiesReader(DataReader):
     def parse(self, source: Source, options: Options = Options()) -> Result:
         """One entry per key of a .properties file (decoded as ISO-8859-1, `\\uXXXX` escapes and continuation lines handled)."""
         rel, limit = source.path, options.signature_limit
-        text = source.raw.decode("latin-1") if source.raw else source.text
+        text = lines_to_lf(source.raw.decode("latin-1")) if source.raw else source.text
 
         stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         lines = text.split("\n")

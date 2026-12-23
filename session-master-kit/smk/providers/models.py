@@ -26,6 +26,11 @@ def saved_settings(state, config, *, path=None):
 	return settings
 
 
+def self_compaction_on(settings):
+	"""True only for the saved boolean true of "self_compaction": any other value counts as off."""
+	return settings.get("self_compaction") is True
+
+
 AGENT_LAUNCH_MODES = ("auto", "native_fresh", "native_inherited", "process")
 
 

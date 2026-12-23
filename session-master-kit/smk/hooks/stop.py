@@ -7,7 +7,7 @@ import time
 
 from smk.hooks import common
 from smk.pluginhost import loader
-from smk.session import home
+from smk.session import home, self_compact
 from smk.session.home import P
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -45,6 +45,8 @@ def stop_hook():
 		if reasons:
 			P.emit_stop_reminder(proto, _submod("precompact_guard").critical_text(reasons, "stop"), block=True)
 			return
+	if self_compact.on_stop(proto, data):
+		return	# no reminder: a new turn would keep the session busy
 	if data.get("stop_hook_active"):
 		# A stop right after a blocked stop: block again only for plugin lines that were not part of the previous block (new
 		# inbox posts, new work); repeats end the chain, so the stop can never loop.

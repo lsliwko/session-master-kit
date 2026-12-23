@@ -9,6 +9,7 @@ from smk.base import timefmt
 from smk.base.platform_compat import RAG_READ_WINDOW
 from smk.dashboard import shared
 from smk.ledger import store
+from smk.project import folders
 from smk.search import paths
 
 
@@ -131,7 +132,7 @@ def _configured_sqlite_files():
 	"""Map exact index and cache paths to panel names and owners, including files outside state."""
 	m = shared.M
 	projects = getattr(m, "PROJECTS", None)
-	rag = _registry().env_rag_dir() or os.path.join(m.STATE, "rag")
+	rag = folders.index_folder(m.PROJECT, m.STATE)
 	files = {}
 	for key in projects.rows if projects else ("home",):
 		folder = projects.index(key) if projects else rag
@@ -187,14 +188,25 @@ def _discover_sqlite_dbs():
 	known.update((path, name) for name, path in _walk_sqlite_dbs(shallow=True))
 	# Never walk a configured file's parent. It can hold unrelated databases.
 	files = _configured_sqlite_files()
-	found = _DatabaseFiles((name, path) for path, name in known.items() if os.path.normcase(os.path.realpath(path)) not in files)
+	named = {name for name, _, _ in files.values()}	# a file left in an older place does not appear under the same name
+	found = _DatabaseFiles((name, path) for path, name in known.items()
+	                       if name not in named and os.path.normcase(os.path.realpath(path)) not in files)
 	found.pending = pending
 	found.extend((name, path) for name, path, _ in files.values() if os.path.isfile(path))
 	return found
 
 
+def _is_database(path):
+	"""True when the file PATH starts with the header of an SQLite database."""
+	try:
+		with open(path, "rb") as f:
+			return f.read(16) == b"SQLite format 3\0"
+	except OSError:
+		return False
+
+
 def _walk_sqlite_dbs(shallow=False):
-	"""Walk M.STATE (and the external search index folder) for SQLite database files."""
+	"""Walk M.STATE (and the external search index folder) for SQLite database files: ending `.sqlite` and the SQLite header."""
 	found = []
 	seen = set()
 	roots = [shared.M.STATE]
@@ -205,15 +217,12 @@ def _walk_sqlite_dbs(shallow=False):
 		if not root or not os.path.isdir(root):
 			continue
 		for dirpath, dirnames, filenames in os.walk(root):
-			dirnames[:] = [] if shallow else sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d in ("agents", store.STORE_DIR)))	# agent working copies and ledger indexes are not listed
+			dirnames[:] = [] if shallow else sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d in ("agents", "copies", store.STORE_DIR)))	# agent working copies and ledger indexes are not listed
 			for fn in sorted(filenames):
-				low = fn.lower()
-				if low.endswith(("-wal", "-shm", "-journal")):
-					continue
-				if not low.endswith((".sqlite", ".sqlite3", ".db")):
+				if not fn.lower().endswith(".sqlite"):
 					continue
 				full = os.path.abspath(os.path.join(dirpath, fn))
-				if full in seen:
+				if full in seen or not _is_database(full):
 					continue
 				seen.add(full)
 				try:
@@ -423,6 +432,12 @@ def _sqlite_status(db):
 	return ("warn" if reasons else "ok"), reasons
 
 
+def _missing_projects(project_id=None):
+	"""Keys of the registered projects whose folder does not exist, of PROJECT_ID only when it is given."""
+	projects = getattr(shared.M, "PROJECTS", None)
+	return [k for k, row in projects.rows.items() if project_id in (None, k) and not os.path.isdir(row["folder"])] if projects else []
+
+
 def _collect_sqlite_stats(project_id=None):
 	"""Collect size, storage/PRAGMA, row counts, and query timing metrics for all SQLite DBs."""
 	metrics_by_db, all_ms, total_errors, rag_read_metrics, metric_rows = _read_sqlite_metrics(project_id) if project_id else _read_sqlite_metrics()
@@ -505,6 +520,7 @@ def _collect_sqlite_stats(project_id=None):
 	probe_vals = [d["probe_avg_ms"] for d in dbs if d.get("probe_avg_ms") is not None]
 	return {
 		"sqlite_version": sqlite3.sqlite_version,
+		"missing_projects": _missing_projects(project_id),
 		"discovery_pending": getattr(files, "pending", False),
 		"db_count": len(dbs),
 		"total_bytes": total_bytes,

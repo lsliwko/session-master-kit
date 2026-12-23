@@ -681,6 +681,7 @@ class Projects(unittest.TestCase):
 					self.assertEqual({k: v["token"] for k, v in topics._load().items()}, {now: first["token"], old: second["token"]})
 					topics._save({now: {**second, "warning": "Could not write"}, older: first})
 					self.assertEqual(self.export_state(ledger, n)["warning"], "Could not write")
+					self.assertTrue(topics.show(n).endswith("Could not write"), topics.show(n))
 			# Settings under "home" belong to the home project's topic, archived or not, unless their file is in the other project.
 			home = json.dumps(["home", "Follow"])
 			for archived in (False, True):
@@ -703,6 +704,124 @@ class Projects(unittest.TestCase):
 				self.assertEqual([bool(self.export_state(ledger, asked)["warning"]) for asked in (at_home, n)], [False, True])
 				topics.set_auto(at_home, True)
 				self.assertTrue(topics._load()[old]["enabled"])
+
+	def test_stored_exports_archived_and_written(self):
+		"""Archived conversations count in the panel, the active copy wins, and of several files the last written one decides."""
+		m = self.m
+		with self.export_fixture() as (ledger, topics), mock.patch.dict(m.CONFIG, {"project_name": "Alpha"}):
+			at_home = ledger.q_add("Prompt", title="Home", project="home", topic="Plans")
+			topics._save({json.dumps(["home", "Plans"]): self.saved_export(n=at_home)})
+			self.archive(ledger, at_home)
+			n = ledger.q_add("Prompt", title="Game", project="extra", topic="Plans")
+			self.assertEqual(self.export_state(ledger, n)["warning"], "")
+			# The same question active under another topic than in the archive.
+			thread = ledger.question_threads(ledger.archived_question_events())[at_home]
+			shutil.rmtree(self.home / "docs/decisions")	# no file left that would prove the project
+			topics._save({json.dumps(["home", "Renamed"]): self.saved_export(n=at_home)})
+			self.assertTrue(topics.statuses({at_home: {**thread, "topic": "Renamed"}})[at_home]["enabled"])
+		# Without a list of projects the archive is still read for the lowest number of a topic without settings.
+		with self.export_fixture() as (ledger, topics), mock.patch.object(m, "PROJECTS", None), mock.patch.object(topics.names, "of", return_value=None):
+			low = ledger.q_add("Prompt", title="Low", project="home", topic="Numbers")
+			self.archive(ledger, low)
+			n = ledger.q_add("Prompt", title="High", project="home", topic="Numbers")
+			set_up = ledger.q_add("Prompt", title="Set", project="home", topic="Set up")
+			topics._save({json.dumps(["home", "Set up"]): self.saved_export(n=set_up)})
+			self.assertEqual(self.export_state(ledger, n)["path"], f"docs/decisions/decisions-Q{low}.md")
+		# Files of each record as (at the root, change time): the first record is the one that must be used.
+		base = 10 ** 18
+		cases = {"one has no file": ([(False, base)], []), "root is newer": ([(False, base), (True, base + 4 * 10 ** 9)], [(False, base + 2 * 10 ** 9)]),
+		         "folder is newer": ([(False, base + 4 * 10 ** 9), (True, base)], [(False, base + 2 * 10 ** 9)]),
+		         "within one second": ([(False, base + 200)], [(False, base + 100)])}	# NTFS keeps 100 ns
+		old, older = (json.dumps([label, "Follow"]) for label in ("Old Game", "Older Game"))
+		with mock.patch.dict(m.CONFIG["projects"]["extra"], name="Extra Game", aliases=["Old Game", "Older Game"]):
+			for case, files in cases.items():
+				for used, other in ((old, older), (older, old)):	# the key order must not decide
+					with self.subTest(case, used=used), self.export_fixture() as (ledger, topics):
+						n = ledger.q_add("Prompt", title="Follow", project="extra", topic="Follow")
+						records = {used: self.saved_export("1"), other: self.saved_export("2", path="decisions-Q1-2.md")}
+						for record, written in zip(records.values(), files):
+							for at_root, stamp in written:
+								folder = self.code if at_root else self.code / "docs/decisions"
+								os.utime(self.exported_file(topics, folder, record), ns=(stamp, stamp))
+						topics._save(records)
+						self.assertTrue(self.export_state(ledger, n)["path"].endswith(records[used]["path"]))
+		# A project that is no longer listed has no folder to look into: the home folder's file proves nothing for it.
+		with self.export_fixture() as (ledger, topics):
+			gone = {"gone": {"folder": str(self.code.parent / "gone"), "name": "gone"}}
+			with mock.patch.dict(m.CONFIG["projects"], gone), mock.patch.dict(m.PROJECTS.rows, gone):
+				ledger.q_add("Prompt", title="Gone", project="gone", topic="Left")
+			n = ledger.q_add("Prompt", title="Here", project="extra", topic="Left")
+			for root in (self.home, self.code):
+				self.exported_file(topics, root / "docs/decisions", self.saved_export())
+			topics._save({json.dumps(["Forgotten", "Left"]): self.saved_export()})
+			self.assertTrue(self.export_state(ledger, n)["enabled"])
+
+	def test_stored_exports_found_in_one_write(self):
+		"""One write brings every export that is found again up to date, with what each topic held before it."""
+		m = self.m
+		with mock.patch.dict(m.CONFIG["projects"]["extra"], name="Extra Game", aliases=["Old Game"]):
+			with self.export_fixture() as (ledger, topics):
+				topics_now = ("Alpha", "Beta", "Gamma")
+				asked = {t: ledger.q_add("Prompt", title=t, project="extra", topic=t) for t in topics_now}
+				for t, n in asked.items():
+					ledger.q_answer(n, "Decided in " + t, track=False)
+				files = {t: self.exported_file(topics, self.code / "docs/decisions", self.saved_export(str(i), i)) for i, t in enumerate(topics_now, 1)}
+				topics._save({json.dumps(["Old Game", t]): self.saved_export(str(i), i) for i, t in enumerate(topics_now, 1)})
+				ledger.chat_write("set", asked["Beta"], topic="Elsewhere")	# the last question of the second topic leaves
+				self.assertIn("> Decided in Beta", files["Beta"].read_text(encoding="utf-8"))
+				self.assertEqual(sorted(json.loads(i)[0] for i in topics._load()), ["extra"] * 3)
+		# The home project's question of the topic is in the archive: the name-only project's export is not moved to the shared folder.
+		config = {"project_name": "Alpha", "projects": {"extra": {"folder": str(self.code)}, "tools": {"name": "Kit Tools", "aliases": ["Tool Box"]}}}
+		with self.export_fixture() as (ledger, topics), mock.patch.dict(m.CONFIG, config):
+			self.archive(ledger, ledger.q_add("Prompt", title="Home", project="Alpha", topic="Shared"))
+			n = ledger.q_add("Prompt", title="Tools", project="Kit Tools", topic="Shared")
+			record = self.saved_export()
+			self.exported_file(topics, self.home / "docs/decisions", record)
+			topics._save({json.dumps(["Tool Box", "Shared"]): record})
+			self.assertFalse(self.export_state(ledger, n)["enabled"])
+			ledger.q_answer(n, "Answer", track=False)
+			self.assertEqual(topics._load(), {json.dumps(["Tool Box", "Shared"]): record})
+		# A root copy with a suffix is found again under its own name; a copy made by hand at the next name stays.
+		with self.export_fixture() as (ledger, topics):
+			n = ledger.q_add("Prompt", title="Suffix", project="extra", topic="Suffix")
+			record = self.saved_export(path="decisions-Q1-2.md")
+			root = self.exported_file(topics, self.code, record)
+			topics._save({json.dumps(["extra", "Suffix"]): record})
+			ledger.q_answer(n, "Answer", track=False)
+			self.assertTrue((self.code / "docs/decisions/decisions-Q1-2.md").is_file())
+			self.assertFalse(root.exists())
+		with self.export_fixture() as (ledger, topics):
+			n = ledger.q_add("Prompt", title="Copy", project="extra", topic="Copy")
+			record = self.saved_export(moved=True)
+			folder = self.code / "docs/decisions"
+			copy = self.exported_file(topics, folder, record, "decisions-Q1-2.md")
+			self.exported_file(topics, folder, record).write_bytes(b"Independent notes")
+			before = copy.read_bytes()
+			topics._save({json.dumps(["extra", "Copy"]): record})
+			ledger.q_answer(n, "Answer", track=False)
+			self.assertEqual(copy.read_bytes(), before)
+			self.assertIn("> Answer", (folder / "decisions-Q1-3.md").read_text(encoding="utf-8"))
+			(folder / "decisions-Q1-3.md").unlink()
+
+	def test_stored_exports_key_is_other_alias(self):
+		"""The key of a project without a folder that is another project's alias is in doubt: the export is not turned on for the home project."""
+		config = {"project_name": "Alpha", "projects": {"extra": {"folder": str(self.code), "aliases": ["tools"]}, "tools": {}}}
+		with self.export_fixture() as (ledger, topics), mock.patch.dict(self.m.CONFIG, config):
+			n = ledger.q_add("Prompt", title="Home", project="home", topic="Shared")
+			topics._save({json.dumps(["tools", "Shared"]): self.saved_export()})
+			info = self.export_state(ledger, n)
+			self.assertFalse(info["enabled"])
+			self.assertIn('stays with "tools"', info["warning"])
+
+	def test_stored_exports_two_topics_in_one_write(self):
+		"""One write that touches questions of two topics writes the exports of both."""
+		with self.export_fixture() as (ledger, topics):
+			asked = [ledger.q_add("Prompt", title=t, project="extra", topic=t) for t in ("First", "Second")]
+			files = [self.code / topics.set_auto(n, True)["path"] for n in asked]
+			for file in files:
+				file.unlink()
+			topics.refresh(ledger.ledger_events(False), archived=asked)
+			self.assertEqual([file.is_file() for file in files], [True, True])
 
 	def test_stored_exports_after_others(self):
 		"""Settings that stay, wherever they are stored, stop neither the ones after them nor their note."""
@@ -952,7 +1071,8 @@ class Projects(unittest.TestCase):
 			outside = self.exported_file(topics, self.home, record, "notes.md")
 			inside = self.code / "docs/decisions" / record["path"]
 			before = inside.read_bytes()
-			for name in (f"../{self.home.name}/notes.md", f"../../other/{record['path']}", "decisions-Q99.md"):
+			for name in (f"../{self.home.name}/notes.md", f"../../other/{record['path']}", "decisions-Q99.md",
+			             f"decisions-Q{n}-notes.md", f"decisions-Q{n}.md.bak"):
 				with self.subTest(name):
 					rows = {index: {**record, "old": name}}
 					topics._save(rows)
@@ -1029,7 +1149,12 @@ class Projects(unittest.TestCase):
 			record = self.saved_export(old="decisions-Q1.md", path="decisions-Q1-2.md")
 			root = self.exported_file(topics, self.code, record, "decisions-Q1.md")
 			topics._save({index: record})
+			foreign = self.exported_file(topics, self.code / "docs/decisions", record)
+			foreign.write_bytes(b"Independent notes")	# the root copy is still the only one of the export
 			self.assertEqual(self.export_state(ledger, n)["path"], root.name)
+			foreign.unlink()
+			with mock.patch.object(topics, "_ours", return_value=True):	# a file removed by a writer between the check and the time
+				self.assertEqual(topics._written("extra", self.saved_export(n=99)), [])
 			self.assertIn("on · " + root.name, topics.show(n))
 			moved = self.saved_export(moved=True)	# its file was deleted; the copy at the root is someone's own
 			topics._save({index: moved})
@@ -1193,7 +1318,8 @@ class Projects(unittest.TestCase):
 	def test_project_databases(self):
 		"""Private indexes retain their own query timings and each project sees the shared database."""
 		d, m = self.d, self.m
-		with tempfile.TemporaryDirectory() as folder, mock.patch.object(m.PROJECTS, "rag", str(Path(folder).resolve() / "rag")):
+		with tempfile.TemporaryDirectory() as folder, mock.patch.object(m.PROJECTS, "rag", str(Path(folder).resolve() / "rag")), \
+				mock.patch.object(m.PROJECTS, "explicit_rag", True):
 			folder = Path(folder).resolve()
 			files = [("shared.db", str(Path(folder) / "shared.db"))]
 			for key in m.PROJECTS.rows:

@@ -122,7 +122,7 @@ def _maybe_auto_reindex(tool, tool_input):
 	key = "doc" if is_doc else "code"
 	scope = []
 	if home.PROJECTS:
-		target = home.PROJECTS.of(fp)
+		target = home.PROJECTS.on_disk(fp)
 		if not target:
 			return
 		key += ":" + target

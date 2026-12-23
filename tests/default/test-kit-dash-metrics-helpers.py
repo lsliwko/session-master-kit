@@ -51,7 +51,7 @@ class Helpers(unittest.TestCase):
 		self.write(line("m1") + "not json with \"usage\"\n" + line("m2", typ="user") + '{"x": 1, "usage": 2}\n' + line("m1", inp=99))
 		rows = DM._claude_usage_rows(self.path)
 		self.assertEqual(len(rows), 1)
-		self.assertEqual(rows[0][1:], (1, 2, 3, 4, None))
+		self.assertEqual(rows[0][1:], (1, 2, 3, 4, None, 0, None))
 		self.write(line("m3")[:40], "a")	# partial line
 		self.assertEqual(len(DM._claude_usage_rows(self.path)), 1)
 		self.write(line("m3")[40:], "a")	# completed

@@ -49,9 +49,9 @@ def test_catalog_providers_and_flags():
 
 
 def test_claude_models_and_tiers():
-	"""Claude lists its four known models (flagged as not live-verified) and the tier map opus/sonnet/haiku/fable."""
+	"""Claude lists its six known models (flagged as not live-verified) and the tier map opus/sonnet/haiku/fable."""
 	r = _row(F.snapshot())
-	assert r["models"] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], r["models"]
+	assert r["models"] == ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], r["models"]
 	assert r["model_discovery"] == "known" and [d["name"] for d in r["models_detail"]] == r["models"]
 	assert r["model_tiers"] == {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}, r["model_tiers"]
 

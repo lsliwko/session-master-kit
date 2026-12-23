@@ -7,7 +7,6 @@ import re
 
 PC = M.PC
 MAX_BYTES = 64 * 1024 * 1024
-FOLDER_LIMIT = 12
 _TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
           ".gif": "image/gif", ".webp": "image/webp"}
 _REFERENCES = re.compile(r"""(?:^|[\s(\[=>,;])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`'"<>()\[\]{},;]+))""")
@@ -124,19 +123,35 @@ def validate(project, paths):
 
 
 def _mentioned(project, text):
-	"""Extract literal path tokens, allowing quoted spaces and Markdown code spans or links."""
+	"""Extract literal picture file paths, allowing quoted spaces and Markdown code spans or links. A folder name yields nothing."""
 	for match in _REFERENCES.finditer(text):
 		code, double, single, bare = match.groups()
 		raw = code or double or single or bare.rstrip(".!?:")
-		is_file = Path(raw).suffix.lower() in _TYPES
-		start, end = match.span(4)
-		folder_name = bare and (re.search(r"\b(?:folder|directory)\s+$", text[max(0, start - 32):start], re.I)
-		                       or re.match(r"\s+(?:folder|directory)\b", text[end:end + 32], re.I))
-		if is_file or code or double or single or "/" in raw or "\\" in raw or folder_name:
+		if Path(raw).suffix.lower() in _TYPES:
 			try:
-				yield _scoped_path(project, raw), is_file
+				yield _scoped_path(project, raw)
 			except ValueError:
 				continue
+
+
+def _resolved(project, references):
+	"""The paths of REFERENCES that may be opened for PROJECT; the others are left out."""
+	for raw in references:
+		try:
+			yield _scoped_path(project, raw)
+		except ValueError:
+			continue
+
+
+def recorded(project, events):
+	"""Paths that the recorded states of a question's EVENTS hold and that no event names or attaches. Earlier versions took
+	such pictures from a named folder; they stay with their question."""
+	named, found = set(), []
+	for ev in events:
+		named.update(_mentioned(project, ev.get("text") or ""))
+		named.update(_resolved(project, ev.get("pictures") or ()))
+		found += _resolved(project, (row["p"] for row in ev.get("snap") or ()))
+	return [path for path in dict.fromkeys(found) if path not in named]
 
 
 def _picture_info(path, index, dimensions):
@@ -153,49 +168,20 @@ def _picture_info(path, index, dimensions):
 	return row
 
 
-def entries(project, text, attached, dimensions=False):
+def entries(project, text, attached, dimensions=False, recorded=()):
 	"""Yield (metadata, path) in display order with stable indices if one picture disappears."""
-	paths = {}
-	folders = {}
-	for path, is_file in _mentioned(project, text):
-		if is_file:
-			paths[path] = False
-		else:
-			folders[path] = None
+	paths = dict.fromkeys(_mentioned(project, text), False)
 	for raw in attached:
 		try:
 			paths[_scoped_path(project, raw)] = True
 		except ValueError:
 			continue
+	for path in recorded:
+		paths.setdefault(path, False)
 	for index, (path, explicit) in enumerate(paths.items()):
 		row = _picture_info(path, index, dimensions)
 		if row is not None or explicit:
 			yield row or {"index": index, "name": os.path.basename(path), "available": False}, path
-	used = set(paths)
-	indices = set()
-	for folder in folders:
-		try:
-			with PC.picture_path(folder, directory=True) as names:
-				names = sorted(names)
-		except (OSError, ValueError):
-			continue
-		count = 0
-		for name in names:
-			path = os.path.join(folder, name)
-			if path in used or Path(name).suffix.lower() not in _TYPES:
-				continue
-			# Separate directory indices from direct references and keep them stable across directory edits.
-			index = (1 << 48) + int.from_bytes(hashlib.sha256(os.fsencode(path)).digest()[:6], "big")
-			if index in indices:
-				continue
-			row = _picture_info(path, index, dimensions)
-			if row is not None:
-				used.add(path)
-				indices.add(index)
-				yield row, path
-				count += 1
-				if count == FOLDER_LIMIT:
-					break
 
 
 def read(path):
@@ -244,10 +230,10 @@ def _relative(project, path):
 	return path
 
 
-def snapshot(project, text, attached):
+def snapshot(project, text, attached, kept=()):
 	"""Record the available pictures of a question at this moment: relative path, size and content hash."""
 	rows = []
-	for row, path in entries(project, text, attached):
+	for row, path in entries(project, text, attached, recorded=kept):
 		ident = _content_id(path) if row.get("available") else None
 		if ident:
 			rows.append({"p": _relative(project, path), "s": ident[0], "h": ident[1]})

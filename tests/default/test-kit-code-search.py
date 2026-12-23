@@ -194,6 +194,50 @@ class Base(unittest.TestCase):
             return [json.loads(l) for l in f if l.strip()]
 
 
+class MixedLineEnds(Base):
+    """A file with mixed line ends and a syntax error."""
+
+    def test_def_and_show(self):
+        """`def` names the line of the LF file and `show` prints that declaration."""
+        self.write("lib/mixed.py", "# one\r# two\nclass Mixed:\r    def method_one(self):\r\n        return 1\rdef broken(:\n")
+        self.index()
+        out = self.run_cs("def", "method_one")[0]
+        self.assertIn("lib/mixed.py:4 ", out)
+        out = self.run_cs("show", "method_one")[0]
+        self.assertIn("def method_one(self):", out)
+        self.assertIn("return 1", out)
+        self.assertNotIn("class Mixed", out)
+
+
+class CharactersThatEndNoLine(Base):
+    """Form feed, vertical tab, U+0085, U+2028 and U+2029 are text: stored lines and excerpts keep the line numbers of the symbols."""
+
+    TEXT = "x=1\n# a\x0c\x0b\x85\u2028\u2029b\n\nf() {\n    needle=1\n}\n"
+
+    def test_stored_lines_show_and_refs(self):
+        """Symbol line and stored text line agree; `show` and `refs` print that line."""
+        self.write("lib/feed.sh", self.TEXT)
+        self.index()
+        db = sqlite3.connect(os.path.join(self.tmp, "rag", "code.sqlite"))
+        try:
+            symbol = db.execute("select line from sym where name='f'").fetchone()[0]
+            stored = db.execute("select line from source_fts where path='lib/feed.sh' and text='f() {'").fetchone()[0]
+        finally:
+            db.close()
+        self.assertEqual((symbol, stored), (4, 4))
+        out = self.run_cs("show", "f")[0]
+        self.assertIn("    4 | f() {", out)
+        self.assertIn("    5 |     needle=1", out)
+        self.assertIn("lib/feed.sh:5 ", self.run_cs("refs", "needle")[0])
+
+    def test_writers_excerpt(self):
+        """The excerpt of a write is the line of the write."""
+        self.write("src/com/x/Feed.java", "class Feed {\n    // a\x0cb\u2028c\n    void f() {\n        this.needle = 1;\n    }\n}\n")
+        self.index()
+        out = self.run_cs("writers", "needle")[0]
+        self.assertRegex(out, r"Feed\.java:4 .*this\.needle = 1;")
+
+
 class IndexLifecycle(Base):
     """index: full, incremental, delete, mtime-only touch, configuration and root changes."""
 
@@ -734,10 +778,11 @@ class ConfigKeys(Base):
         self.assertTrue(os.path.exists(os.path.join(self.proj, "idx", "code.sqlite")))
 
     def test_state_dir_without_rag_env(self):
-        """Without CLAUDE_RAG_DIR the index lives in <state dir>/rag."""
+        """Without CLAUDE_RAG_DIR the index lives in .smk/db of the project, not in the state folder."""
         env = {k: v for k, v in self.env.items() if k != "CLAUDE_RAG_DIR"}
         self.run_cs("index", env=env)
-        self.assertTrue(os.path.exists(os.path.join(self.state, "rag", "code.sqlite")))
+        self.assertTrue(os.path.exists(os.path.join(self.proj, ".smk", "db", "code.sqlite")))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "rag", "code.sqlite")))
 
     def test_root_option_and_find_project(self):
         """Without env the project is the nearest folder with .claude/.git above the cwd; --root overrides."""

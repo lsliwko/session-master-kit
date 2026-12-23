@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 
+from smk.base import facts_cache
 from smk.base import timefmt
 from smk.base import task_waits
 from smk.agents import closing
@@ -15,6 +16,7 @@ from smk.agents import results
 from smk.agents import status_files
 from smk.agents import unregistered
 from smk.agents import workdirs
+from smk.agents import workflows
 from smk.providers import registry as providers
 from smk.session import handover
 from smk.session import home
@@ -115,14 +117,18 @@ def procs_list(show_all=False):
 			print(f"    log| {l}")
 		if e.get("status"):
 			print(f"    status file: {e['status']}")
+	for line in workflows.lines(show_all):
+		print(line)
 	for line in services.status_lines():
 		print(line)
 	handover.handover_stale_line()
 
 
+@facts_cache.on()
 def status_all(full=False):
 	"""Print agents that need attention, or the detailed agent and status-file list."""
 	unregistered.sync_status_done(decorated=True)
+	workflows.book()
 	procs = running.read_procs()
 	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
 	closed = {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}
@@ -160,7 +166,8 @@ def status_all(full=False):
 	reports = [r for r in status_files.unregistered_status_files(procs=procs, include_old_registered=True, helpers=helpers) if r[0] not in active_paths]
 	if full:
 		unregistered.unreg_lines(rows=reports)
-	if not rows and not reports:
+	runs = workflows.lines(full)
+	if not rows and not reports and not runs:
 		print("no running agents")
 	cache = {}
 	for e, st, line, hint in rows:
@@ -177,6 +184,8 @@ def status_all(full=False):
 			path = sp if full else e.get("status")
 			row = f"{e['agent']} {st}{tags} ({e['owner']}), no status file{' ' + path if path else ''}{' | ' + line[:140] if line else ''}{hint}"
 			print(PC.terminal_text(row))
+	for line in runs:
+		print(line)
 	free = [e for e, st, _, _ in rows if st in registry.execution.RESERVED + ("QUIET",) and not e.get("tasks")]
 	if free:
 		print(f"unassigned: {len(free)} of {sum(st in registry.execution.RESERVED + ('QUIET',) for _, st, _, _ in rows)} reserved agent(s) have no task (agent-add --from NAME AGENT WHAT --status FILE --task N)")
@@ -376,7 +385,7 @@ def agent_live_signs(e, window):
 		for row in processes.command_rows():
 			line = row["cmd"]
 			if any(n in line for n in needles) and not any(w in line for w in ("master.py", "ps -axo")):
-				folders = folders or workdirs.own_folders([os.path.expanduser(e[k]) for k in ("work_dir", "workdir", "cache") if isinstance(e.get(k), str) and e[k]])
+				folders = folders or PC.folder_forms(workdirs.own_folders([os.path.expanduser(e[k]) for k in ("work_dir", "workdir", "cache") if isinstance(e.get(k), str) and e[k]]))
 				if PC.row_in_folders(row, folders) is False:
 					continue
 				signs.append("running command: %s" % line.strip()[:80])
@@ -423,15 +432,17 @@ def active_child(e, rows, registered):
 		if p.get("kind") != "agent" and not p.get("ended") and row and processes.same_start(p.get("lstart"), row.get("start")):
 			if any(job in str(p.get(k) or "") for k in ("what", "log", "status")):
 				roots.add(row["pid"])
-	folders = workdirs.own_folders([e.get("work_dir")])
+	folders = None
 	for row in rows:
 		cmd = row["cmd"]
 		if any(PC.names_path(cmd, path) for path in ("agents/" + job, "tools/" + job, e.get("status") or "")):
+			folders = folders or PC.folder_forms(workdirs.own_folders([e.get("work_dir")]))
 			if "master.py" not in cmd and PC.row_in_folders(row, folders) is not False:
 				roots.add(row["pid"])
 	if not roots and e.get("work_dir"):
+		work_dir = PC.folder_forms([e["work_dir"]])
 		for row in rows:
-			if "master.py" not in row["cmd"] and PC.row_in_folders(row, [e["work_dir"]]) is True:
+			if "master.py" not in row["cmd"] and PC.row_in_folders(row, work_dir) is True:
 				roots.add(row["pid"])
 	tree = PC.descendant_rows(rows, roots)
 	if not tree:
@@ -440,12 +451,20 @@ def active_child(e, rows, registered):
 	return deepest, max(row["age"] for _depth, row in tree)
 
 
+def _log_written(e, since):
+	"""True when the log registered for agent E was written after SINCE."""
+	try:
+		return os.path.getmtime(e["log"]) > since
+	except (KeyError, TypeError, OSError):
+		return False
+
+
 def agents_stalled(minutes=None):
 	"""Watchdog: [(agent, why, key)] for RUNNING agents with no status file for MINUTES (default TOOLING["watchdog_minutes"], else task_loop stall_seconds, 1200 s) since
 	registration, or whose status file has no new line for MINUTES. A quiet status file is NOT reported while the agent shows live signs
 	(agent_live_signs: running processes, recently changed work files) until TOOLING["watchdog_live_minutes"] (default 60) have passed.
-	A process tree older than 45 minutes is reported when the agent reported nothing for 45 minutes either. A new status line or a progress
-	note on one of its tasks restarts both timers; a WAITING agent (`STATUS: WAITING <what>`, or a lock wait of the launcher) is never reported.
+	A process tree older than 45 minutes is reported when the agent reported nothing for 45 minutes either and its registered log was not
+	written in that time. A new status line or a progress note on one of its tasks restarts both timers; a WAITING agent (`STATUS: WAITING <what>`, or a lock wait of the launcher) is never reported.
 	The key changes when the status file changes or a task snooze expires."""
 	if minutes is None:
 		minutes = home.TOOLING.get("watchdog_minutes") or (home.CONFIG.get("task_loop") or {}).get("stall_seconds", 1200) / 60.0
@@ -480,8 +499,8 @@ def agents_stalled(minutes=None):
 				rows = PC.list_processes()
 			child, age = active_child(e, rows, registered)
 		detail = ("; deepest active child pid %s (%d min): %s" %
-		          (child["pid"], child["age"] // 60, " ".join(child["cmd"].split())[:240])) if child else ""
-		if age > 45 * 60 and now - last > 45 * 60:
+		          (child["pid"], child["age"] // 60, " ".join(child["cmd"].split())[:60])) if child else ""
+		if age > 45 * 60 and now - last > 45 * 60 and not _log_written(e, now - 45 * 60):
 			out.append((e["agent"], "WARNING: active process tree running >45m (%d min)%s" % (age // 60, detail),
 			            "%s@overrun@%s" % (e["agent"], e.get("run_id") or since)))
 			continue
@@ -515,7 +534,7 @@ LEFTOVER_SCAN_SECONDS = 300	# the process table is scanned for leftovers of fini
 def leftover_programs(now=None):
 	"""Watchdog: [(agent, why, key)] for programs that still run from the work folder of an agent that finished (its command line names
 	that folder): report only, nothing is stopped. The process table is read at most every LEFTOVER_SCAN_SECONDS; a folder an active
-	agent uses again is skipped. Systems without a readable process table (Windows) report nothing."""
+	agent uses again is skipped, and so is every process in the tree of a running launcher or worker of an agent that has not finished. Systems without a readable process table (Windows) report nothing."""
 	now = time.time() if now is None else now
 	sf = PC.state_files()
 	path = os.path.join(home.STATE, "watchdog-leftovers.json")
@@ -525,12 +544,17 @@ def leftover_programs(now=None):
 		sf.write_file(path, '{"time": %s}' % now)
 	except OSError:
 		pass
-	finished, active = [], set()
+	finished, active, live = [], set(), []
 	for e in running.read_procs():
 		wd = e.get("work_dir")
-		if e.get("kind") != "agent" or not isinstance(wd, str) or not os.path.isabs(wd):
+		if e.get("kind") != "agent":
 			continue
-		if e.get("archived") or registry.agent_state(e) == "DONE":
+		done = e.get("archived") or registry.agent_state(e) == "DONE"
+		if not done:
+			live += [(e.get(k + "_pid"), e.get(k + "_lstart")) for k in ("launcher", "worker")]
+		if not isinstance(wd, str) or not os.path.isabs(wd):
+			continue
+		if done:
 			finished.append((e["agent"], wd))
 		else:
 			active.add(PC.path_key(wd))
@@ -538,14 +562,18 @@ def leftover_programs(now=None):
 	if not finished:
 		return []
 	mine = {os.getpid(), os.getppid()}
+	rows = processes.command_rows()
+	by_pid = {r["pid"]: r for r in rows}
+	roots = {pid for pid, start in live if start and pid in by_pid and processes.same_start(start, by_pid[pid].get("start"))}
+	mine.update(r["pid"] for _depth, r in PC.descendant_rows(rows, roots))
 	out = []
-	for r in processes.command_rows():
+	for r in rows:
 		cmd = r.get("cmd") or ""
 		if r.get("pid") in mine:
 			continue
 		for agent, wd in finished:
 			if PC.names_path(cmd, wd):
-				out.append((agent, "finished, but pid %s still runs from its work folder (%s); nothing was stopped" % (r["pid"], " ".join(cmd.split())[:100]),
+				out.append((agent, "finished, but pid %s still runs from its work folder (%s)" % (r["pid"], " ".join(cmd.split())[:60]),
 				            "%s@leftover:%s:%s" % (agent, r["pid"], r.get("start"))))
 				break
 	return out
@@ -558,6 +586,8 @@ def watchdog_lines(minutes=None, mark=True):
 		unregistered.forward_done_reports()	# finished agents: report to the current master once
 	except Exception:
 		pass
+	if mark:
+		workflows.book()
 	rules = {r["id"]: r for r in signals.nudge_rows(home.CONFIG, home.P.saved_settings(home.STATE, home.CONFIG))}
 	if rules and not rules["watchdog"]["enabled"]:
 		return []
@@ -576,7 +606,7 @@ def watchdog_lines(minutes=None, mark=True):
 		for agent, why, key in stalled:
 			if key not in seen:
 				fresh[key] = time.time()
-				lines.append("WATCHDOG: agent %s: %s -> check it (master.py status-all)" % (agent, why))
+				lines.append("WATCHDOG %s: %s" % (agent, why))
 		if fresh and mark:
 			seen.update(fresh)
 			return dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:])

@@ -9,6 +9,7 @@ from smk.session import home
 from smk.session import processes
 from smk.session import running
 from smk.session.home import P
+from smk.project import agent_env
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
 open = PC.text_open  # text files are UTF-8 on every OS
@@ -102,6 +103,7 @@ def _build_hint(key):
 		root, env = home.REPO, None
 		if home.PROJECTS:
 			root, env = home.PROJECTS.folder(key), dict(os.environ, SESSION_MASTER_PROJECT_ID=key)
+		env = agent_env.clean(env or os.environ, agent_env.allowed(home.CONFIG, home.PROJECTS, key))[0]
 		r = subprocess.run(list(cmd), cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
 	except Exception as ex:
 		print(tag + "build: check failed to run (%s)" % PC.subprocess_error(ex))

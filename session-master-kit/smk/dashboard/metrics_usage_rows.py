@@ -12,10 +12,10 @@ from smk.dashboard import shared
 
 
 _HOURLY_CACHE = {}
-_USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read, model)}}
+_USAGE_ROWS_CACHE = {}	# transcript path -> {"ino", "offset", "rows": {message id: (epoch, in, cache_creation, out, cache_read, model, cache_creation_1h, price_extra)}}
 _USAGE_ROWS_LOCK = threading.Lock()
 _USAGE_DISK = {"path": None, "saved_at": 0.0, "dirty": False}	# the copy of _USAGE_ROWS_CACHE in the state folder: loaded once per process
-_USAGE_DISK_VERSION = 2
+_USAGE_DISK_VERSION = 4
 _USAGE_SAVE_S = 300.0	# at most one write per this time after the first; a restart reads the bytes appended since from the transcripts
 
 
@@ -46,7 +46,7 @@ def _load_usage_rows():
 				return
 			loaded = {p: {"ino": int(ino), "offset": int(offset), "rows": {mid: tuple(row) for mid, row in rows.items()}}
 			          for p, (ino, offset, rows) in data["files"].items()}
-			if any(len(row) != 6 for ent in loaded.values() for row in ent["rows"].values()):
+			if any(len(row) != 8 for ent in loaded.values() for row in ent["rows"].values()):
 				return
 		except (OSError, ValueError, KeyError, TypeError, AttributeError):
 			return
@@ -91,7 +91,7 @@ def _parsed_events(path, fmt, parser):
 		hit = _PARSED_EVENTS_CACHE.get(path)
 	if hit and hit[0] == key:
 		return hit[1]
-	events = parser(path)
+	events = list(parser(path))	# read more than once: a generator would be empty the second time
 	with _USAGE_ROWS_LOCK:
 		_PARSED_EVENTS_CACHE[path] = (key, events)
 	return events
@@ -125,9 +125,9 @@ def _claude_usage_rows_locked(path, fmt=None):
 			ent["offset"] += end + 1
 			_USAGE_DISK["dirty"] = True
 			rows = ent["rows"]
-			for mid, ts, inp, cc, out, cr, model in metrics_sqlite._registry().provider_of_format(fmt).usage_rows(fmt, data[:end + 1].splitlines()):
+			for mid, ts, inp, cc, out, cr, model, hour, extra in metrics_sqlite._registry().provider_of_format(fmt).usage_rows(fmt, data[:end + 1].splitlines()):
 				if mid not in rows:
-					rows[mid] = (_iso_to_utc_epoch(ts), inp, cc, out, cr, model)
+					rows[mid] = (_iso_to_utc_epoch(ts), inp, cc, out, cr, model, hour, extra)
 	return list(ent["rows"].values())
 
 
@@ -239,7 +239,9 @@ def _store_usage_totals(events, pricing, now=None):
 	windows = (("all", float("inf")), ("24h", 86400), ("7d", 7 * 86400))
 	totals = {key: {} for key, _ in windows}
 	for provider, (_mid, stamp, sid, _cwd, model, inp, cc, out, cr, usd) in events:
+		names = []
 		if usd is None:
+			names = metrics_sqlite._registry().unpriced(dict(model=model, provider=provider, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing)
 			usd = metrics_sqlite._registry().estimate_usd(dict(model=model, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing)
 		for key, length in windows:
 			if not 0 <= now - stamp <= length:
@@ -249,6 +251,7 @@ def _store_usage_totals(events, pricing, now=None):
 			row["total_in"] += inp + cc + cr
 			row["cache_read"] += cr
 			row["est_usd"] += usd
+			metrics_sqlite._registry().mark_unpriced(row, names)
 			row["sessions"].add(sid)
 	for by_provider in totals.values():
 		for row in by_provider.values():

@@ -42,6 +42,18 @@ def is_windows():
 	return PLATFORM.startswith("win")
 
 
+def socket_path_limit():
+	"""Bytes a Unix socket path may take with its closing zero: 108 on Linux, 104 on macOS and BSD; None on Windows, where programs use pipes."""
+	if is_windows():
+		return None
+	return 108 if platform_name().startswith("linux") else 104
+
+
+def system_temp():
+	"""The temporary folder that the system shares between programs, whatever TMPDIR says."""
+	return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Temp") if is_windows() else "/tmp"
+
+
 def walk_needs_junction_check():
 	"""True when a directory walk can descend into junctions even with followlinks disabled."""
 	return is_windows()
@@ -100,7 +112,9 @@ def latest_agent_status(path, decorated=False):
 	hit = _STATUS_MEMO.get(key)
 	if hit is not None and hit[0] == stamp:
 		return hit[1]
-	value = latest_agent_status_read(path, decorated)
+	cache = sys.modules.get("smk.base.facts_cache")	# missing when a script loaded this file directly
+	read = lambda: latest_agent_status_read(path, decorated)
+	value = cache.fact("status-lines", "%d %s" % (bool(decorated), path), st, read, str) if cache else read()
 	if time.time() - st.st_mtime > _STATUS_MEMO_SETTLE:	# a file written just now could be rewritten within the timestamp granularity
 		if len(_STATUS_MEMO) >= _STATUS_MEMO_MAX:
 			_STATUS_MEMO.clear()
@@ -631,10 +645,19 @@ def names_path(text, path):
 	return re.search(re.escape(key) + r"(?![^/\s\0\"':;,)\]])", text) is not None
 
 
+class FolderForms(tuple):
+	"""Result of folder_forms(): row_in_folders() uses these paths as they are."""
+
+
+def folder_forms(folders):
+	"""The absolute and the real path of each of FOLDERS. A loop over process rows makes them once and passes them to row_in_folders()."""
+	return FolderForms(f for folder in folders if folder for f in {os.path.abspath(folder), os.path.realpath(folder)})
+
+
 def row_in_folders(row, folders):
-	"""Does the process ROW (list_processes) belong to one of FOLDERS: True when its command line names one or its working folder lies in
-	one, False when neither does, None when its working folder cannot be read. Starts no program."""
-	both = [f for folder in folders if folder for f in {os.path.abspath(folder), os.path.realpath(folder)}]
+	"""Does the process ROW (list_processes) belong to one of FOLDERS (paths or folder_forms()): True when its command line names one or its
+	working folder lies in one, False when neither does, None when its working folder cannot be read. Starts no program."""
+	both = folders if isinstance(folders, FolderForms) else folder_forms(folders)
 	if any(names_path(row["cmd"], f) for f in both):
 		return True
 	cwds = process_cwds([row["pid"]])

@@ -75,7 +75,7 @@ class QuestionPreview(unittest.TestCase):
 		self.assertIn("max-height: calc(var(--question-preview-lines) * 1lh)", css)
 		self.assertIn('x-text="expanded ? (q.display_question ?? q.question) : (q.preview_question ?? q.display_question ?? q.question)"', panel)
 		self.assertIn('@click="openQuestion(q.id, o)"', panel)
-		self.assertIn('x-text="questionHasReply(q) ? \'Answered\' : q.turn === \'author\' ? \'Answer\' : questionState(q)"', panel)
+		self.assertIn('x-text="questionAction(q)"', panel)
 		self.assertIn('x-show="q.has_pictures" @click.prevent="openQuestion(q.id)"', panel)
 		conversation = page.split('aria-label="Conversation"', 1)[1].split('aria-label="Message"', 1)[0]
 		self.assertNotIn("question-preview", conversation)

@@ -8,6 +8,8 @@ import time
 from types import SimpleNamespace
 
 from smk.agents import native as native_jobs
+from smk.base import facts_cache
+from smk.base import once
 from smk.base import timefmt
 from smk.base import task_waits
 from smk.dashboard import actions_core
@@ -37,11 +39,12 @@ def live_snapshot():
 
 
 def _with_proc_table(build):
-	"""BUILD() with one process-table read for all its PID lookups."""
-	if hasattr(shared.M, "proc_table_snapshot"):
-		with shared.M.proc_table_snapshot():
-			return build()
-	return build()
+	"""BUILD() with one process-table read for all its PID lookups and one task replay per ledger state."""
+	with once.reads(), facts_cache.on():
+		if hasattr(shared.M, "proc_table_snapshot"):
+			with shared.M.proc_table_snapshot():
+				return build()
+		return build()
 
 
 def ledger_file(path):
@@ -167,8 +170,16 @@ def _collect_live():
 		inbox_posts, inbox_cur = [], None	# A busy inbox must not hold up the other live panels.
 	start_waits = {}
 	loop = _task_loop_status(lock, master_state, (inbox_posts, inbox_cur), start_waits=start_waits, agents=agents)
+	from smk.agents import workflows	# the session modules load only once the kit loader is set up
+	found = workflows.safe_scan()
+	runs = workflows.proc_rows(found)
+	projects = {t["id"]: t.get("project_id", "home") for t in tasks_detail + recent_done_tasks}
+	for row in runs:
+		if shared.M.PROJECTS:
+			row["project_id"] = projects.get(next(iter(row.get("tasks", ())), None), "home")
+	procs.extend([r for r in runs if r["state"] == "RUNNING"] + [r for r in runs if r["state"] != "RUNNING"][:task_tokens.FINISHED_PROCS_MAX])
 	for task in tasks_detail:
-		task["live_workers"] = by_task.get((task.get("project_id", "home"), task["id"]), [])
+		task["live_workers"] = workflows.live_workers(task["id"], by_task.get((task.get("project_id", "home"), task["id"]), []), found)
 		# A deferred start is advisory. Keep the task's state, actions and progress clock.
 		if task["state"] == "idle" and not task["live_workers"] and task["id"] in start_waits:
 			task["blockers"].append(start_waits[task["id"]])

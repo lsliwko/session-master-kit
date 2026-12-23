@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import threading
 
@@ -37,6 +38,7 @@ class Provider(object):
 	BIN_DIRS = ("$PATH",)	# where BINS are looked up, in order (platform_compat.find_program: "$PATH", "$PACKAGES" or a folder)
 	DIRS = ()	# home folders that show the host is installed
 	ENVS = ()	# environment variables that show the host is installed or configured
+	SIGN_IN_ENVS = ()	# secrets the CLI signs in with: its own agents and helper calls keep them
 	SESSION_ENVS = ()	# variables only a running session of this host sets
 	THREAD_ID_ENV = None	# variable holding the host thread id of a running session, when the host has one
 	SESSION_ID_ENVS = ()	# variables that hold the session id
@@ -54,7 +56,9 @@ class Provider(object):
 
 	# ---- models and prices ----
 	TIERS = {}	# tier name (top, mid, light, deep) -> model id
+	LOCAL_MODELS = False	# True: the models run on this machine and cost nothing, with or without a PRICING row
 	PRICING = {}	# model id substring -> USD per 1M tokens (input, cache_read, cache_creation, output)
+	PRICING_1H_WRITE = {}	# the same keys -> USD per 1M tokens of 1-hour cache writes, where they cost more than cache_creation
 	KNOWN_MODELS = ()	# model ids offered without a live listing
 	EFFORT_LEVELS = ()	# CLI levels when model-specific metadata is unavailable
 	EFFORT_FLAG = ""
@@ -67,8 +71,15 @@ class Provider(object):
 	MODEL_WINDOWS = {}	# model id substring -> context window in tokens
 	COMPACT_COMMAND = ""	# command the user types to compact the context ("" = none)
 	COMPACT_COMMANDS = {}	# optional protocol-specific overrides
+	SELF_COMPACT = ""	# how a session compacts itself without the user: "mod" = a mod inside the host, "hook" = started by the Stop hook,
+	# "plugin" / "extension" = a file the installer puts into the host; "" = not possible, see the reason
+	SELF_COMPACT_REASON = "not possible yet: the kit has no call that starts a compaction"
+	SELF_COMPACT_FILES = ()	# (folder of the kit, folder of the project, files) the installer copies for it
 	MODEL_SWITCH_COMMAND = ""	# command the user types to choose a model ("" = generic guidance)
 	COMPACT_SETTING = ""	# where the host's own auto-compaction threshold is set ("" = no setting known)
+	CACHE_TTL_KEYS = {}	# role (master, agent) -> settings key of the prompt cache lifetime the kit can write
+	CACHE_TTL_NOTE = "no setting known"	# how the cache lifetime is set, or why it cannot be
+	CACHE_TTL_RECOMMENDED = None	# a fixed recommendation where nothing is measured
 	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_master_window() writes by default ("" = the host has no such setting)
 	MOVES_COMPACT_WINDOW = False	# True: a saved master limit also moves the window its settings file holds (held_compact_window)
 	COMPACT_MARGIN = 0	# tokens below its configured window at which the host compacts on its own
@@ -286,6 +297,18 @@ class Provider(object):
 		"""Return the folder where the host keeps the transcripts of PROJECT_DIR, or None."""
 		return None
 
+	def workflow_dir(self, session_dir):
+		"""Return the folder of the workflow runs below the transcript folder SESSION_DIR, or None."""
+		return None
+
+	def workflow_usage(self, row):
+		"""Return (message id, model, effort, fresh tokens) of a transcript record of a workflow agent, or None."""
+		return None
+
+	def session_alive(self, session_id):
+		"""Return whether the process of SESSION_ID runs, or None when unknown."""
+		return None
+
 	def transcript_turn(self, path, thread, project):
 		"""Return a verified turn ID and completion state, or no evidence for unsupported providers."""
 		return None, False
@@ -327,10 +350,65 @@ class Provider(object):
 		"""
 		return None
 
+	def asks_compaction(self, answer):
+		"""True when the last line of ANSWER is exactly the marker [[compact now]], so quoting it in a text does nothing."""
+		return str(answer or "").rstrip().split("\n")[-1].strip() == "[[compact now]]"
+
+	def self_compaction_problem(self):
+		"""Return why a session of this host cannot compact itself here and now, "" when it can."""
+		return "" if self.SELF_COMPACT else self.SELF_COMPACT_REASON
+
+	def sent_stop(self, protocol, data):
+		"""True when the Stop payload DATA, detected as PROTOCOL, is one of this host."""
+		return protocol in self.PROTOCOLS
+
+	def failure_mark(self, state, session_id):
+		"""Return the file in STATE that says the last self-compaction of SESSION_ID failed."""
+		return os.path.join(state, "self-compact-%s.failed" % "".join(c for c in str(session_id) if c.isalnum() or c in "-_"))
+
+	def self_compact(self, session_id, nudge, min_tokens, still_wanted, done, ours):
+		"""Compact SESSION_ID through the host's own call, call DONE(id of the compaction) and send NUDGE once; True when done.
+
+		STILL_WANTED() is asked right before the call. OURS(folder) tells whether a session of that folder is this project's.
+		Return a text when it is not to be done. A failure raises; nothing is repeated."""
+		return False
+
+	def _self_compaction_row(self, record):
+		"""Read one row of a compaction the session asked for."""
+		if record.get("event") == "self" and record.get("provider") == self.NAME and isinstance(record.get("ts"), (int, float)):
+			return record.get("session_id"), record["ts"], record.get("end") or record["ts"]
+		return None
+
+	def mark_self_compactions(self, events, log_path, session_id):
+		"""Set kind "self" on the entries of EVENTS the session asked for (rows of LOG_PATH); one the host shows nowhere is added."""
+		rows = self._compaction_records(log_path, self._self_compaction_row) if log_path and session_id else None
+		claimed = set()	# one entry per request; a saved entry is already of kind "self"
+		for sid, start, end in rows or ():
+			if sid != session_id:
+				continue
+			found = next((e for e in events or () if id(e) not in claimed
+			              and start - 5 <= (self.P._iso_to_epoch(e["timestamp"]) or 0) <= end + 60), None)
+			if not found:
+				stamp = datetime.datetime.fromtimestamp(end, datetime.timezone.utc).isoformat()
+				found = self._compaction_detail(stamp, trigger="manual")
+				events = sorted(list(events or ()) + [found], key=lambda e: self.P._iso_to_epoch(e["timestamp"]) or 0)
+			found["kind"] = "self"
+			claimed.add(id(found))
+		return events
+
 	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
 		"""Return the compactions of a session, oldest first, as detail dicts (see _compaction_detail), or None without a source.
 
-		The base class reads the kit's own hook log; a provider with a transcript source overrides this and falls back to it."""
+		The base class reads the kit's own hook log: the entries saved from a transcript (compactions_to_save) and the hook pairs after
+		them; a provider with a transcript source overrides this and falls back to it."""
+		return self.logged_compactions(session_id, log_path)
+
+	def compaction_transcript(self, project_dirs, session_id):
+		"""Return the session's own transcript below one of PROJECT_DIRS that compaction_events() reads, or None."""
+		return None
+
+	def logged_compactions(self, session_id, log_path):
+		"""Return the compactions the kit's log holds for a session of this provider, or None."""
 		if not session_id or not log_path:
 			return None
 		events, before, trigger = [], None, None
@@ -342,7 +420,34 @@ class Provider(object):
 			else:
 				events.append(self._compaction_detail(ts, before, trigger=how or trigger))
 				before, trigger = None, None
-		return events or None
+		saved = self._saved_compactions(log_path, session_id)
+		if saved:
+			# the hook pair of a saved compaction ends shortly after its transcript time: not a second entry
+			newest = self.P._iso_to_epoch(max(saved))
+			events = [saved[t] for t in sorted(saved)] + [e for e in events if (self.P._iso_to_epoch(e["timestamp"]) or 0) > newest + 60]
+		return self.mark_self_compactions(events, log_path, session_id) or None
+
+	def _saved_compactions(self, log_path, session_id):
+		"""Return {timestamp: detail} of the history entries of a session saved in the kit's log; the newest row of a time wins."""
+		rows = self._compaction_records(log_path, self._compaction_saved_row) or ()
+		return {detail["timestamp"]: dict(detail) for sid, detail in rows if sid == session_id}
+
+	def _compaction_saved_row(self, record):
+		"""Read one saved history entry of the kit's log."""
+		if record.get("event") == "history" and record.get("provider") == self.NAME and record.get("session_id") and isinstance(record.get("timestamp"), str):
+			keys = self._compaction_detail(None)
+			return record["session_id"], {k: record.get(k) for k in keys}
+		return None
+
+	def compactions_to_save(self, log_path, session_id, events):
+		"""Return the log rows that keep EVENTS and their kind once the transcript is gone: entries not saved yet, or saved as unknown.
+
+		Nothing is returned for a session without any known kind (the provider records none)."""
+		if not log_path or not session_id or all(e["kind"] == "unknown" for e in events):
+			return []
+		saved = self._saved_compactions(log_path, session_id)
+		return [dict(e, event="history", provider=self.NAME, session_id=session_id) for e in events
+		        if e["timestamp"] and (e["timestamp"] not in saved or saved[e["timestamp"]]["kind"] == "unknown" != e["kind"])]
 
 	def _compaction_hook_row(self, record):
 		"""Read the fields needed to pair a kit pre hook with a completed post hook."""
@@ -357,7 +462,10 @@ class Provider(object):
 		return None
 
 	def _compaction_detail(self, timestamp, before=None, after=None, trigger=None, duration_ms=None, approximate=False):
-		"""Provide one compaction: time, known nonnegative token sizes, trigger and duration (unknown stays None)."""
+		"""Provide one compaction: time, known nonnegative token sizes, trigger and duration (unknown stays None).
+
+		"kind" is "auto", "self" (asked for by the session), "manual" (typed by the user) or "unknown". Only "auto" follows from the
+		trigger; a provider that can tell the other two apart sets them itself."""
 		def size(n):
 			"""Return N when it is a non-negative int, otherwise None."""
 			return n if type(n) is int and n >= 0 else None
@@ -365,6 +473,7 @@ class Provider(object):
 		return {"timestamp": timestamp if isinstance(timestamp, str) and timestamp else None,
 		        "pre_tokens": size(before), "post_tokens": size(after),
 		        "trigger": {"auto": "automatic", "manual": "manual"}.get(trigger),
+		        "kind": "auto" if trigger == "auto" else "unknown",
 		        "duration_ms": size(duration_ms), "approximate": bool(approximate)}
 
 	def _compaction_records(self, path, extract):
@@ -423,7 +532,8 @@ class Provider(object):
 		return []
 
 	def usage_rows(self, fmt, lines):
-		"""Yield (message id, ISO timestamp, input, cache creation, output, cache read tokens) of the model requests in LINES.
+		"""Yield (message id, ISO timestamp, input, cache creation, output, cache read tokens, model,
+		1-hour part of cache creation, price extra or None) of the model requests in LINES.
 
 		LINES are raw JSONL lines (bytes) of a USAGE_LINE_FORMATS format FMT; one message id can occur more than once.
 		"""
@@ -544,9 +654,21 @@ class Provider(object):
 		"""Return the window the host settings file SETTINGS_PATH already holds for MODEL, or None (no file, no entry, no such setting)."""
 		return None
 
+	def held_setting(self, settings_path, key):
+		"""Return the text value of the top-level KEY of the host settings file SETTINGS_PATH, or None."""
+		return None
+
+	def apply_setting(self, settings_path, key, value, write_atomic, dry_run=False):
+		"""Set the top-level KEY = VALUE of the host settings file SETTINGS_PATH; return the [(None, old, new)] changes."""
+		return []
+
 	def apply_compact_window(self, settings_path, window, write_atomic, dry_run=False):
 		"""Write the one compaction WINDOW of all models to the host settings file SETTINGS_PATH; return the [(None, old, new)] changes."""
 		return []
+
+	def read_only(self, settings_path):
+		"""True when the settings file SETTINGS_PATH exists and its owner may not write it: the kit does not replace it then."""
+		return os.path.exists(settings_path) and not os.stat(settings_path).st_mode & stat.S_IWUSR
 
 	def compact_leftovers(self, settings_path):
 		"""Return the per-model window keys still set in SETTINGS_PATH (the kit writes one window for all models)."""

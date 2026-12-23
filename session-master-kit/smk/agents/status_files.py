@@ -13,6 +13,7 @@ from smk.session import handover
 from smk.session import home
 from smk.session import running
 from smk.project import folders
+from smk.project.registry import respelled
 from smk.base import platform_compat as PC
 open = PC.text_open  # text files are UTF-8 on every OS
 
@@ -721,7 +722,7 @@ def validate_status_path(path, key="home"):
 		path = os.path.join(folder, os.path.basename(path))
 	full = os.path.normpath(os.path.join(root, path))
 	if added:
-		path = full
+		full = path = respelled(respelled(full, folder), root)
 	roots = [root] if home.under(folder, root) else [root, folder]
 	if os.path.isdir(full) or not any(home.under(full, base) and home.under(os.path.realpath(full), os.path.realpath(base)) for base in roots):
 		raise KitError("agent status must be a file inside the project or configured status directory" + (": expected in " + folder if added else ""))

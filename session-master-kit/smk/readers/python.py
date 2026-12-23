@@ -28,18 +28,32 @@ def _py_name(node):
 class _Visitor(ast.NodeVisitor):
     """Collect definitions and calls with lexical ownership in one walk."""
 
-    def __init__(self, source, limit, local=(), classes=()):
-        """Prepare the collected rows, references and bases for SOURCE; LOCAL and CLASSES are names known in the module, LIMIT caps the signature length."""
-        self.local = frozenset(local)
-        self.classes = frozenset(classes)
+    def __init__(self, source, limit):
+        """Prepare the collected rows, references and bases for SOURCE; LIMIT caps the signature length."""
+        self.local, self.classes = set(), set()  # names declared or imported anywhere in the module
+        self.builtin = set()  # positions in refs of bare builtin calls
         self.lines = source.text.split("\n")
         self.limit = limit
         self.rows, self.refs, self.bases = [], [], []
         self.parent = None
-        self.seen = set()
+
+    def references(self):
+        """The candidates to keep, decided once every name of the module is known."""
+        seen, kept = set(), []
+        for position, ref in enumerate(self.refs):
+            if ref.kind == "qual":
+                if ref.name.isupper() and ref.name not in self.classes:
+                    continue
+            elif (position in self.builtin and ref.name not in self.local) or (ref.caller, ref.name) in seen:
+                continue
+            else:
+                seen.add((ref.caller, ref.name))
+            kept.append(ref)
+        return kept
 
     def _declare(self, node, kind):
         """Record a definition row for NODE, visit its children with it as the owner and return the row index."""
+        self.local.add(node.name)
         owner = self.rows[self.parent].name if self.parent is not None else ""
         first = node.body[0]
         parts = []
@@ -64,6 +78,7 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         """Record simple base names in declaration order."""
+        self.classes.add(node.name)
         bases = [name for name in map(_py_name, node.bases) if name and name != "object"]
         self.bases.append(Hierarchy(len(self.rows), bases[0] if bases else "", tuple(bases[1:])))
         self._declare(node, "class")
@@ -74,6 +89,10 @@ class _Visitor(ast.NodeVisitor):
         self._declare(node, ("ctor" if node.name == "__init__" else "method") if member else "function")
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Remember the imported names."""
+        self.local.update(alias.asname or alias.name for alias in node.names)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         """Index simple module and class fields, including tuple unpacking."""
@@ -99,20 +118,19 @@ class _Visitor(ast.NodeVisitor):
             kind = "callx" if name in PY_COMMON_METHODS else "call"
         elif isinstance(func, ast.Name):
             name, line, kind = func.id, func.lineno, "call"
-            if name in PY_BUILTINS and name not in self.local:
-                name = ""
+            if name in PY_BUILTINS:
+                self.builtin.add(len(self.refs))
         else:
             name = ""
-        if name and (self.parent, name) not in self.seen:
+        if name:
             self.refs.append(Reference(line, kind, name, self.parent))
-            self.seen.add((self.parent, name))
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         """Record a class-like qualifier independently of the call."""
         if isinstance(node.value, ast.Name):
             name = node.value.id
-            if name[:1].isupper() and (not name.isupper() or name in self.classes):
+            if name[:1].isupper():
                 self.refs.append(Reference(node.lineno, "qual", name, self.parent))
         self.generic_visit(node)
 
@@ -166,14 +184,11 @@ class PythonReader(Reader):
         """Visit valid syntax or recover def and class lines from masked text."""
         try:
             tree = ast.parse(source.text, filename=source.path)
-            local = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-            local.update(alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names)
-            classes = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
-            visitor = _Visitor(source, options.signature_limit, local, classes)
+            visitor = _Visitor(source, options.signature_limit)
             visitor.visit(tree)
         except (SyntaxError, ValueError, RecursionError):
             return super().parse(source, options)._replace(recovered=True)
-        return Result(tuple(visitor.rows), tuple(visitor.refs), tuple(visitor.bases))
+        return Result(tuple(visitor.rows), tuple(visitor.references()), tuple(visitor.bases))
 
 
 READER = PythonReader()

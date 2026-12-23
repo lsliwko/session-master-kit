@@ -77,6 +77,7 @@ def _child(conn, kit):
 		t0 = time.perf_counter()
 		os.environ.clear()
 		os.environ.update(req["env"])
+		time.tzset()	# the caller's time zone, also in time.tzname and time.timezone
 		try:
 			os.chdir(req["cwd"])
 		except (OSError, TypeError):
@@ -122,6 +123,11 @@ def zygote(kit, fd):
 			return 0	# the server closed its end
 		conns = [socket.socket(fileno=fd) for fd in fds]
 		for i, conn in enumerate(conns):
+			if data[:1] == b"a":
+				try:
+					conn.send(b"+")	# the socket has arrived: the server drops its copy
+				except OSError:
+					pass	# the server gave up on this call
 			if os.fork() == 0:
 				ctrl.close()
 				for other in conns[:i] + conns[i + 1:]:

@@ -54,6 +54,20 @@ class Reader(unittest.TestCase):
 			("xargs -n1 -I X a X b", ["xargs -n1 -I X a X b", "a b"]), ("xargs -IX a X", ["xargs -IX a X", "a"]), ("exec > log", ["exec"]),
 			("find d -name '*.x' -exec a {} \\; -print", ["find d -name *.x -exec a {} ; -print", "a"]))
 
+	def test_more_wrappers(self):
+		"""The other programs, find actions and declarations that run or set what follows them."""
+		for wrapper in ("doas -u x", "ionice -c 3", "setsid", "caffeinate -t 5"):
+			self.assertEqual(seen(wrapper + " a 1")[-1], "a 1", wrapper)
+		for action in ("-execdir", "-ok", "-okdir"):
+			self.assertEqual(seen("find d %s a 1 \\;" % action)[-1], "a 1", action)
+		self.check(("readonly X=a; c $X", ["readonly X=a", "c a"]))
+		for name in ("mapfile", "readarray"):
+			self.assertEqual(seen("X=a; %s X; c $X" % name)[-1], "c ?", name)
+		self.assertIn("p", shell_commands.read("p |& xargs c", "/w")[-1].fed)
+		for action in ("-execdir", "-ok", "-okdir"):	# the words of the action are no part of the search
+			writes = write_places.shell_writes(shell_commands.read("find a -name x %s grep -o z {} \\; -delete" % action, "/w"))
+			self.assertEqual([w.only for w in writes], [("x",)], action)
+
 	def test_here_documents(self):
 		"""The text of a here-document is no command unless a shell gets it, and reading goes on behind it."""
 		self.check(
@@ -231,7 +245,7 @@ class Writes(unittest.TestCase):
 			("python3 -c \"open('x','w')\"", ["x"]), ("python3 -c \"open('x', mode='ab'); open('y', 'r+')\"", ["x", "y"]), ("python3 -c \"open('x', encoding='utf-8', mode='w'); open('y', newline='', mode='a')\"", ["x", "y"]), ("python3 -c \"open('x'); open('y','rb'); open('z', encoding='utf-8')\"", []),
 			("python3 <<E\nPath('x').write_text('')\nPath(\"y\") . unlink()\nPath('q').read_text()\nPath('z').open('w')\nPath('q').open('r')\nE", ["x", "y", "z"]),
 			("python3 -c \"import os; os.remove('x'); shutil.rmtree(r'y'); os.listdir('q')\"", ["x", "y"]), ("python3 -c \"shutil.copy('q', 'x'); os.link(q, 'y')\"", ["x", "y"]),
-			("python3 -c \"os.rename('x', 'y')\"", ["x", "y"]), ("cat <<E\nopen('x','w')\nE", []))
+			("python3 -c \"os.rename('x', 'y')\"", ["x", "y"]), ("python3 -c \"shutil.copy2(q, 'x'); shutil.copyfile(q, 'y'); shutil.copytree(q, 'z')\"", ["x", "y", "z"]), ("cat <<E\nopen('x','w')\nE", []))
 
 	def test_many_choices(self):
 		"""`{a,b}` in large numbers: nothing is lost where the count stops."""

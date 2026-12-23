@@ -176,6 +176,18 @@ def _state(con):
 	return state
 
 
+def _advance(con, hit, key):
+	"""The state for KEY made from the last one HIT = (its key, its state) and the events saved since; None when it does not lead
+	there: another build of the database, a seal, another last event, or events that were only in the file."""
+	old, state = hit or (None, None)
+	if not old or old[2] or old[4] != key[4] or old[0] >= key[0] or json.loads(old[1])["archives"] != json.loads(key[1])["archives"]:
+		return None
+	rows = con.execute("SELECT raw FROM events WHERE n >= ? ORDER BY n", (old[0],)).fetchall()
+	if rows[0][0] != old[5]:
+		return None
+	return R.advanced(state, [raw for raw, in rows[1:]], [k for k, in con.execute("SELECT key FROM vals WHERE pos >= ? ORDER BY pos", (PAST,))])
+
+
 def _apply(con, rows):
 	"""Add revisions [(row, raw)] to the open transaction: event, values, versions, IDs. Validated as revisions.State does."""
 	light = R.State()
@@ -439,7 +451,7 @@ def _fill(con, path):
 	con.executemany("INSERT INTO ids VALUES(?, ?)", list(state.next_ids.items()))
 	disk = _read_active(path)
 	_record(con, path, state.n, settled=disk == data and (not data or data.endswith(b"\n")))
-	_set_meta(con, schema=SCHEMA, ledger=os.path.abspath(path))
+	_set_meta(con, schema=SCHEMA, ledger=os.path.abspath(path), build=os.urandom(8).hex())
 
 
 def rebuild(path, db, claims=None):
@@ -567,11 +579,13 @@ def load(path, db, cache=_SHARED):
 			new, archives, _ = ([], None, None) if _same_file(path, mark) else _compare(con, path, db, mark)
 			if archives is not None and [p.name for p in archives] != mark["archives"]:
 				return None	# a seal the database has not seen: the file restore has the key order of its snapshot
-			key = (_top(con), json.dumps(mark), len(new), new and new[-1][1])
+			top = _top(con)
+			last = con.execute("SELECT raw FROM events WHERE n=?", (top,)).fetchone()
+			key = (top, json.dumps(mark), len(new), new and new[-1][1], meta.get("build"), last and last[0])
 			hit = cache.get(db) if cache is not None else None
 			if hit and hit[0] == key:
 				return hit[1]
-			state = _state(con)
+			state = _advance(con, hit, key) or _state(con)
 			con.execute("COMMIT")
 	except sqlite3.Error:
 		return None

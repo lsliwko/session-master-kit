@@ -15,7 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dash_lib as D  # noqa: E402
 
-os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")	# the tasks panel shows the task loop block (and the recurring rows) only with the plugin
+os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")	# the Task Loop panel shows the loop status (and the recurring rows) only with the plugin
 MARKER = "Refresh marker task"
 MASTER_SESSION = "browser-master"
 _RESULT = {}
@@ -89,7 +89,7 @@ async function checkView() {
     await send('Page.navigate', { url });
     for (let t = 0; t < 15000 && !loads; t += 100) await sleep(100);
     return js(`(async () => {
-      window.Alpine = { data: (_, factory) => { window.view = factory(); } };
+      window.Alpine = { data: (_, factory) => { window.view = factory(); }, raw: x => x };	// no proxies without Alpine: raw is the value itself
       document.dispatchEvent(new Event('alpine:init'));
       view.meta = (await (await fetch('/api/v2/meta')).json()).data;
       view.loadLayout();
@@ -188,12 +188,12 @@ async function checkView() {
     try {
       mode = 'first';
       await view.refresh();
-      const cached = view.d('tasks');
+      const cached = view.loaded('tasks');
       for (mode of ['headers', 'body', 'network', 'server', 'recovered']) {
         await view.refresh();
         if (mode === 'headers' || mode === 'body') {
           results[mode] = view.online && view.timedOut && view.error.includes('timed out') && view.generatedAt === 'first';
-          if (mode === 'headers') results.cache = !!cached && view.d('tasks') === cached && !view.tasksRefreshing;
+          if (mode === 'headers') results.cache = !!cached && view.loaded('tasks') === cached && !view.tasksRefreshing;
         } else if (mode === 'network') results.offline = !view.online && !view.timedOut;
         else if (mode === 'server') results.server = view.online && !view.timedOut && view.error === 'server busy';
         else results.recovered = view.online && !view.timedOut && !view.error && view.generatedAt === mode;
@@ -227,7 +227,7 @@ async function checkView() {
       const tick = view.poll();
       await new Promise(resolve => setTimeout(resolve, 0));
       results.progress = ['tasks','questions','sqlite'].every(k => view.d(k)?.n === 2);
-      results.scoped = requests.some(r => r.n === 2 && r.ids.includes('tasks') && r.project === 'home' && r.known.includes('tasks=v1'));
+      results.scoped = requests.some(r => r.n === 2 && r.ids.includes('tasks') && r.project === null && r.known.includes('tasks=v1'));
       results.single = requests.filter(r => r.stats).length === 1 && !requests.some(r => r.ids.includes('refusals'));
       results.time = view.generatedAt === before;
       release();
@@ -325,7 +325,7 @@ async function checkView() {
     view.panels[view.panelKey({id:'questions'})] = {data: {open: [{id: 1, project_id: 'home'}, {id: 2, project_id: 'other'}],
       other: [{id: 3, turn: 'closed', project_id: 'other', bookmarked: true}]}};
     const ids = rows => rows.map(r => r.id).join();
-    const paused = ids(view.tasksShown()) === '0,1' && view.taskCounts().paused === 2 && view.tasksHiddenText().startsWith('2 of 4');
+    const paused = ids(view.tasksShown()) === '0,1' && view.taskCounts().paused === 2 && view.tasksHiddenText().startsWith('1 of 3');
     const open = ids(view.questionsShown());
     view.layout.opts.questions.onlyBookmarks = true;
     const chips = !view.showCategory({project: 'Code', category: 'code'}) && view.showCategory({project: 'Code', category: 'test'});
@@ -455,9 +455,9 @@ async function checkPanels() {
   const defaultLayout = {
     order: await js(`Alpine.$data(document.body).PANELS.filter(p => !p.hidden).map(p => p.id)`),
     hidden: ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'].sort(),
-    heights: {questions: 'large', tasks: 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
-      efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium', ledger: 'medium'},
-    wide: ['sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
+    heights: {questions: 'large', tasks: 'large', 'task-loop': 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
+      efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium', ledger: 'medium', projects: 'medium'},
+    wide: ['task-loop', 'sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
     runningOnly: true, showAll: false, onlyBookmarks: false, refreshConfigured: true, filtersClear: true,
   };
   const fresh = await readLayout();
@@ -922,6 +922,20 @@ async function checkLimitsDialog(size, theme) {
     return {instr, low, text, ok: instr !== null && low !== null && text !== null && low > instr && text > instr};
   })()`);
   check(`${size} ${theme}: limits dialog shows both low-reserve fields below Instructions`, order.ok === true, JSON.stringify(order));
+  const cache = await js(`(async () => {
+    const d = ${limitsConst().d}, out = {rows: ['master', 'agent'].map(role => !!${m}.querySelector('#cache-' + role)?.checkVisibility()), button: []};
+    const i = d.modal.limits.findIndex(r => r.role === 'agent'), kept = d.modal.limits[i].cache;
+    for (const [offered, recommended, in_use] of [[true, null, null], [true, '1h', '1h'], [true, '1h', null], [false, '5m', null]]) {
+      d.modal.limits[i].cache = {offered, recommended, in_use, chosen: null, reason: '', note: ''};
+      await d.$nextTick();
+      await new Promise(r => setTimeout(r, 200));	// x-show shows an element a frame later
+      out.button.push(!!${m}.querySelector('[aria-label="Apply the recommended ' + d.modal.limits[i].label + ' cache lifetime"]')?.checkVisibility());
+    }
+    d.modal.limits[i].cache = kept;
+    return out;
+  })()`);
+  check(`${size} ${theme}: limits dialog shows the cache lifetime of master and sub-agents`, cache.rows.every(Boolean), JSON.stringify(cache));
+  check(`${size} ${theme}: limits cache lifetime has an Apply button only for another recommended value`, cache.button.join() === 'false,false,true,false', JSON.stringify(cache));
   await limitsType('Low below (%)', '10');
   const typed = await limitsType('Low-reserve instructions', limitsConst().text);
   check(`${size} ${theme}: limits dialog keeps typed special characters as text`, typed === limitsConst().text, typed);
@@ -971,10 +985,10 @@ async function checkLimitsDialog(size, theme) {
   check(`${size} ${theme}: limits dialog is clean again without values`, await js(`${limitsConst().provider}.low_below_pct == null && !${limitsConst().provider}.low_now && !!${limitsConst().d}.providerRows().length`), id);
 }
 
-// Recurring tasks row of the tasks panel (T549): shown when configured, inside the panel, nothing cut, readable in both themes.
+// Recurring tasks row of the Task Loop panel (T549): shown when configured, inside the panel, nothing cut, readable in both themes.
 async function checkRecurringRow(size, theme) {
   const row = await js(`(() => {
-    const panel = document.querySelector('[data-panel="tasks"]');
+    const panel = document.querySelector('[data-panel="task-loop"]');
     const el = panel && Array.from(panel.querySelectorAll('div')).find(e => e.children.length === 0 && /^Recurring kit-enhancements: /.test(e.textContent));
     if (!el) return null;
     const r = el.getBoundingClientRect(), c = panel.getBoundingClientRect();
@@ -983,7 +997,7 @@ async function checkRecurringRow(size, theme) {
   })()`);
   check(`${size} ${theme}: recurring row shows on/off and the next run`, !!row && row.visible && /: on( · T\d+ open)?( · next [\d-]+ [\d:]+| · next now)?$/.test(row.text), JSON.stringify(row));
   check(`${size} ${theme}: recurring row fits the panel (no overflow, no cut text)`, !!row && row.inside && !row.cut, JSON.stringify(row));
-  await js(`document.querySelector('[data-panel="tasks"]').scrollIntoView({block: 'start', behavior: 'instant'})`);
+  await js(`document.querySelector('[data-panel="task-loop"]').scrollIntoView({block: 'start', behavior: 'instant'})`);
   await sleep(300);
   await shoot(`t549-recurring-${size}-${theme}`);
 }
@@ -1121,6 +1135,25 @@ async function checkCompactions(size, theme) {
   check(name + ' opens with Enter: headline, chart, newest-first table that scrolls inside the dialog',
     shown && info.rows === 61 && /^61 compactions · average .* → .* tokens dropped in total/.test(info.head) && info.scrolls && info.fits && info.chart && /^Compactions/.test(info.named),
     JSON.stringify(info));
+  const groups = shown ? await js(`Array.from(document.querySelectorAll('#dlg.show section[data-kind]'), (s) => s.querySelector('h6').textContent + ' = ' + s.querySelectorAll('tbody tr').length)`) : [];
+  check(name + ' lists auto, self, manual and unknown apart, each with its count',
+    JSON.stringify(groups) === JSON.stringify(['Auto-compaction · 40 = 40', 'Self-compaction · 10 = 10', 'Manual · 10 = 10', 'Unknown · 1 = 1']), JSON.stringify(groups));
+  const cells = shown ? await js(`JSON.stringify(Array.from(document.querySelectorAll('#dlg.show section[data-kind]'), (s) => [s.dataset.kind,
+    s.querySelector('thead th:nth-child(6)').style.display !== 'none', s.querySelector('tbody tr td:nth-child(6)').style.display !== 'none',
+    s.querySelector('h6 + div').style.display !== 'none']))`) : '';
+  check(name + ' shows the trigger only for unknown entries and no empty-list text beside rows',
+    cells === JSON.stringify([['auto', false, false, false], ['self', false, false, false], ['manual', false, false, false], ['unknown', true, true, false]]), cells);
+  const made = shown ? await js(`(() => {
+    const groups = Alpine.$data(document.querySelector('#dlg.show section[data-kind]')).compactionGroups;
+    const run = (kinds, entries) => groups({ summary: { kinds: kinds }, entries: entries })
+      .map((g) => [g.title, g.empty, g.entries.map((e) => e.n)]);
+    return JSON.stringify([run({ auto: 5, self: 0, manual: 2, unknown: 0 }, [{ kind: 'auto', n: 1 }, { kind: 'auto', n: 2 }]),
+      run({ auto: 0, self: 0, manual: 0, unknown: 3 }, [{ kind: 'unknown', n: 3 }])]);
+  })()`) : '';
+  const older = 'Older than the entries listed.';
+  check(name + ' groups a truncated list with the counts of all entries, and unknown only when there is one',
+    made === JSON.stringify([[['Auto-compaction · 5', older, [1, 2]], ['Self-compaction · 0', 'None.', []], ['Manual · 2', older, []]],
+      [['Auto-compaction · 0', 'None.', []], ['Self-compaction · 0', 'None.', []], ['Manual · 0', 'None.', []], ['Unknown · 3', older, [3]]]]), made);
   if (process.env.SMK_COMPACTION_SHOTS && shown) {
     await js(`(() => { const d = document.getElementById('dlg'); d.style.transition = 'none'; d.style.opacity = '1';
       d.querySelector('.modal-dialog').style.transition = 'none'; d.querySelector('.modal-dialog').style.transform = 'none';
@@ -1139,9 +1172,9 @@ async function checkCompactions(size, theme) {
 async function checkTaskLoop(size) {
   const result = await js(`(async () => {
     const view = Alpine.$data(document.body), original = window.fetch;
-    const link = document.querySelector('#task-loop-settings'), dlg = document.querySelector('#dlg');
-    if (!link || !link.offsetWidth) return 'missing Task Loop control';
-    const get = selector => dlg.querySelector(selector);
+    const panel = document.querySelector('[data-panel="task-loop"]');
+    if (!panel || !panel.offsetWidth) return 'missing Task Loop panel';
+    const get = selector => panel.querySelector(selector);
     const changed = (selector, value) => {
       const el = get(selector);
       el.value = value;
@@ -1163,23 +1196,25 @@ async function checkTaskLoop(size) {
       if (url !== '/api/v2/task-loop/nudges') return original(url, init);
       if (init.method === 'PATCH') {
         if (!writes++) return new Response(JSON.stringify({ok:false,error:{message:'Try again'}}), {status:400});
-        rows = JSON.parse(init.body).rows;
+        const {changes, deleted} = JSON.parse(init.body), old = rows;
+        rows = old.filter(r => !deleted.includes(r.id)).map(r => ({...r, ...changes.find(c => c.id === r.id)})).concat(changes.filter(c => !old.some(r => r.id === c.id)));
       }
       return new Response(JSON.stringify({ok:true, data:{rows}}));
     };
     try {
-      const shown = new Promise(resolve => dlg.addEventListener('shown.bs.modal', resolve, {once:true}));
-      link.click();
-      await shown;
-      await Alpine.nextTick();
-      const body = get('.modal-body');
-      if (dlg.getAttribute('aria-label') !== 'Task Loop' || view.isDirty()) return 'dialog state';
+      view.loop.rows = view.loop.saved = null;
+      view.loop.edits = {};
+      await view.loadLoop();
+      // The page shows the sections after a timer, not with nextTick; a timed refresh may also supersede that read.
+      for (let t = 0; t < 200 && !rows.every(row => get('[data-nudge="' + row.id + '"] [data-nudge-source]')?.offsetWidth); t++) await new Promise(resolve => setTimeout(resolve, 25));
+      const body = get('.panel-body');
+      if (view.loopDirty() || !get('button[type=submit]').disabled) return 'panel state';
       for (const row of rows) {
         const label = get('[data-nudge="' + row.id + '"] [data-nudge-source]');
         if (!label?.offsetWidth || label.textContent !== row.source) return 'missing source ' + row.id;
       }
       if (body.scrollWidth > body.clientWidth || body.querySelector('b')) return 'overflow or rendered markup';
-      if (body.querySelectorAll('input[type=checkbox]').length !== 9 || get('[data-nudges=special] button') ||
+      if (body.querySelectorAll('[data-nudge] > input[type=checkbox]').length !== 9 || get('[data-nudges=special] button') ||
           get('[data-nudges=special] textarea') || get('[data-nudge=doc_consolidation] input[type=number]')) return 'controls';
       get('[data-nudge=task_review] button').click();
       get('[data-nudges=reminder] > button').click();
@@ -1204,7 +1239,7 @@ async function checkTaskLoop(size) {
         ['task:sync', null, '7', '7', ''], ['task:sync', 3600, null, '0.1167', ''], ['task:sync', 60, null, '7', ''],
         ['task:sync', 3600, '0.1667', '0.1667', ''], ['task:sync', 60, null, '10', ''],
         ['task:review', null, null, '60.0167', ''], ['task:review', null, '4', '4', short], ['task:review', null, '10', '10', ''],
-        ['ready', null, null, '30', ''], ['ready', null, '1.51', '1.51', ''], ['ready', null, '30', '30', ''], ['unhandled_answer', null, null, '90', ''],
+        ['ready', null, null, '30', ''], ['ready', null, '1.51', '1.51', ''], ['ready', null, '0', '0', 'Too short: use 1 second or more.'], ['ready', null, '30', '30', ''], ['unhandled_answer', null, null, '90', ''],
         ['task:odd', null, null, '60.0167', ''], ['task:odd', 3600, null, '1.0003', ''],
         ['stalled', null, null, '0.25', ''], ['stalled', 60, null, '0.0042', ''], ['stalled', 1, null, '0.25', ''],
         ['stalled', null, '1', '1', ''], ['stalled', null, '0.5', '0.5', 'Too short: use 1 second or more.'], ['stalled', null, '0.25', '0.25', ''],
@@ -1223,19 +1258,19 @@ async function checkTaskLoop(size) {
       }
       if (get('[data-nudge=doc_consolidation] [data-nudge-error]').offsetWidth) return 'explanation without a number';
       await Alpine.nextTick();
-      if (!view.isDirty() || !dlg.querySelector('form').checkValidity()) return 'edit state';
+      if (!view.loopDirty() || !get('form').checkValidity()) return 'edit state';
       get('button[type=submit]').click();
       while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
-      if (view.modal.error !== 'Try again' || !view.isDirty()) return 'lost edit';
-      const hidden = new Promise(resolve => dlg.addEventListener('hidden.bs.modal', resolve, {once:true}));
+      if (get('[data-loop-error]').textContent !== 'Reminders and notices not saved: Try again' || !view.loopDirty()) return 'lost edit';
       get('button[type=submit]').click();
-      await hidden;
+      while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
+      if (view.loopDirty()) return 'still unsaved';
       const added = rows.find(r => r.id.startsWith('custom_'));
       if (writes !== 2 || rows.length !== 9 || rows.some(r => 'amount' in r || 'unit' in r) || !added || added.seconds !== 2700 || added.text !== 'Follow up' ||
           !['task:sync 600', 'task:odd 3601', 'stalled 0.25', 'plugin:sample:remind 1', 'task:review 600', 'ready 1800', 'unhandled_answer 90'].every(want => rows.some(r => r.id + ' ' + r.seconds === want)) ||
           !rows.find(r => r.id === 'task:sync').enabled || rows.find(r => r.id === 'doc_consolidation').enabled) return JSON.stringify(rows);
       return '';
-    } finally { window.fetch = original; }
+    } finally { window.fetch = original; view.loop.rows = view.loop.saved = null; view.loadLoop(); }
   })()`);
   check(size + ': Task Loop panel protected rows, edits, schedules and retry', result === '', JSON.stringify(result));
 }
@@ -1278,27 +1313,21 @@ async function checkSemanticSearch(size) {
   const result = await js(`(async () => {
     const view = Alpine.$data(document.body), ask = view.askConfirm;
     const docs = document.querySelector('#semantic-docs'), questions = document.querySelector('#semantic-questions');
-    const suggest = document.querySelector('#suggest-doc-consolidations');
-    if (!docs || docs.checked || !questions?.checked || !suggest?.checked) return 'defaults';
-    if (!suggest.closest('label').title.includes('verified duplicates')) return 'tooltip';
-    let prompt, wantSuggestions = true;
+    if (!docs || docs.checked || !questions?.checked) return 'defaults';
+    let prompt;
     view.askConfirm = (title, body) => { prompt = body; };
     try {
       for (const [box, d, q, expected] of [
-        [suggest, false, true, 're-embed Questions in'],
         [docs, true, true, 're-embed Questions and docs in'],
         [questions, true, false, 're-embed docs in'],
         [docs, false, false, 'No re-embedding'],
-        [questions, false, true, 're-embed Questions in'],
-        [suggest, false, true, 're-embed Questions in']
+        [questions, false, true, 're-embed Questions in']
       ]) {
         box.click();
         while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
         await view.refresh();
         await Alpine.nextTick();
         const panel = view.d('sqlite');
-        if (box === suggest) wantSuggestions = !wantSuggestions;
-        if (panel.suggest_doc_consolidations !== wantSuggestions || suggest.checked !== wantSuggestions) return 'suggestions';
         if (panel.semantic_docs !== d || panel.semantic_questions !== q ||
             docs.checked !== d || questions.checked !== q) return box.id + ' refresh';
         if (!!document.querySelector('[data-question-search] button') !== (d || q)) return 'setup ' + d + q;
@@ -1377,7 +1406,11 @@ async function checkQuestionSearch(size) {
     const state = view.d('sqlite').question_search, button = () => document.querySelector('[data-question-search] button');
     const initial = state.needs_setup;
     let sent = 0;
+    const fold = document.querySelector('[data-sqlite-maintenance]');
     try {
+      await Alpine.nextTick();
+      if (initial && !fold.querySelector('summary').innerText.includes('setup needed')) return 'summary';
+      fold.open = true;
       if (button()?.innerText !== 'Ask Master for installation') return false;
       view.act = async (method, path, body) => {
         if (method === 'POST' && path === '/sqlite/ask-master' && body.server_id === view.meta.server_id) sent++;
@@ -1389,13 +1422,13 @@ async function checkQuestionSearch(size) {
       if (sent !== 1 || !button().disabled || button().innerText !== 'Request sent') return false;
       state.needs_setup = false;
       await Alpine.nextTick();
-      return !button();
-    } finally { view.act = original; state.needs_setup = initial; }
+      return !button() && !fold.querySelector('summary').innerText.includes('setup needed');
+    } finally { view.act = original; state.needs_setup = initial; fold.open = false; }
   })()`);
   check(name + ' offers setup only when needed and posts once', setup === true, JSON.stringify(setup));
   const panel = 'document.querySelector(\'[data-panel="questions"]\')';
   const searchButton = `[...(${panel}).querySelectorAll('button')].find(b => b.textContent.trim() === 'Search')`;
-  const toggle = `[...(${panel}).querySelectorAll('label')].find(l => l.textContent.includes('Show last search results')).querySelector('input')`;
+  const toggle = `[...(${panel}).querySelectorAll('label')].find(l => l.textContent.trim() === 'Last search').querySelector('input')`;
   const titleRows = root => `[...(${root}).querySelectorAll('.list-group-item a.fw-bold')].map(a => a.textContent.trim())`;
   const dialog = "document.querySelector('#dlg.show')";
   const normal = await js(titleRows(panel));
@@ -1484,7 +1517,7 @@ async function checkReadReceipt(width, size, theme) {
   const tab = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
   const started = await js(`(() => {
     const state = ${state};
-    if (!state?.classList.contains('btn-success') || !(${first})) return false;
+    if (!state?.classList.contains('btn-outline-primary') || state.innerText !== 'Read reply' || !(${first})) return false;
     ${panel}.scrollIntoView({block: 'start'});
     state.scrollIntoView({block: 'nearest'});
     state.focus();
@@ -1496,9 +1529,9 @@ async function checkReadReceipt(width, size, theme) {
   if (!nameOK) return;
   await key('Enter', 13);
   const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
-    (${state})?.classList.contains('btn-success') && (${first}) &&
+    (${state})?.classList.contains('btn-outline-secondary') && (${state})?.innerText === 'Answered' && (${first}) &&
     ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
-  check(name + ' Enter keeps Answered green in the first group and clears its counts', marked,
+  check(name + ' Enter keeps the read reply in the first group and clears its counts', marked,
     marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
       expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
   if (!marked) return;
@@ -1551,7 +1584,7 @@ async function checkReadReceipt(width, size, theme) {
       pending && looks.focused && looks.aria === 'true' && looks.opacity < 1 && writes === 1, JSON.stringify({pending, ...looks, writes}));
     await waitFor(`!Alpine.$data(document.body).busy`, 30000);	// a slow write on a loaded machine: the page's own end of the request
     const undone = await waitFor(`(${control})?.innerText === 'Mark as Read' && document.activeElement === (${control}) &&
-      (${state})?.classList.contains('btn-success') && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
+      (${state})?.classList.contains('btn-outline-primary') && (${state})?.innerText === 'Read reply' && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
     check(name + ' Space marks unread in the dialog and restores row and counts', undone,
       undone ? '' : await js(`JSON.stringify({atKey: ${JSON.stringify(keyState)}, text: (${control})?.innerText, focused: document.activeElement === (${control}),
         focus: document.activeElement?.id || document.activeElement?.innerText?.slice(0, 30) || document.activeElement?.tagName,
@@ -1584,8 +1617,10 @@ async function checkQuestionContinuous(width, size, theme) {
     }) && area.scrollWidth <= area.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
   })()`;
   const api = (n) => `fetch('/api/v2/questions/${n}').then(r => r.json()).then(r => [r.data.continuous, r.data.revision, r.data.turn])`;
+  // Ask master closes the dialog; a click while it still fades in would be lost, so wait until it is shown.
+  await js(`window.addShown = false; document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.addShown = true; }, {once: true})`);
   await js(`[...${panel}.querySelectorAll('button')].find(b => b.textContent.trim() === '+ Add question').click()`);
-  const form = await waitFor(`!!document.querySelector('#dlg.show #question-continuous')?.offsetWidth`, 4000);
+  const form = await waitFor(`window.addShown === true && !!document.querySelector('#dlg.show #question-continuous')?.offsetWidth`, 4000);
   check(name + ' new-question form offers Continuous', form);
   if (!form) return;
   await js(`(() => { const t = document.querySelector('#question-text'); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#question-continuous').click(); })()`);
@@ -1921,15 +1956,15 @@ async function checkReplyAsks(width, size, theme) {
   const tabBefore = await js(tabCount);
   const ready = await js(`(() => {
     const row = ${row};
-    const answer = row?.querySelector('.question-state button.btn-success');
-    if (answer?.innerText !== 'Answered' || !row.innerText.includes('Needs your choice')) return false;
+    const answer = row?.querySelector('.question-state button.btn-primary');
+    if (answer?.innerText !== 'Answer' || !row.innerText.includes('Needs your choice')) return false;
     if (!answer || !row.innerText.includes('Which format?\\n(a) Brief\\n(b) Detailed')) return false;
     window.replyDialogShown = false;
     document.querySelector('#dlg').addEventListener('shown.bs.modal', () => { window.replyDialogShown = true; }, {once: true});
     answer.click();
     return true;
   })()`);
-  check(name + ' shows green Answered alongside the active prompt', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
+  check(name + ' shows the Answer button alongside the active prompt', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
   if (!ready) return;
   const dialog = '#dlg.show';
   const shown = await waitFor(`window.replyDialogShown === true &&
@@ -1954,7 +1989,7 @@ async function checkReplyAsks(width, size, theme) {
   const unreadOpen = await js(`Alpine.$data(document.body).overview().unreadQuestions`);
   await js(`(${readButton})?.click()`);
   const quiet = await waitFor(`(${readButton})?.innerText === 'Mark as Unread' &&
-    (${row})?.querySelector('.question-state button.btn-success')?.innerText === 'Answered' && parseInt(${counter}.innerText, 10) === ${openCount} &&
+    (${row})?.querySelector('.question-state button.btn-primary')?.innerText === 'Answer' && parseInt(${counter}.innerText, 10) === ${openCount} &&
     ${tabCount} === ${tabBefore - 1} && Alpine.$data(document.body).overview().unreadQuestions === ${unreadOpen - 1}`, 6000);
   check(name + ' read receipt quiets the author turn and preserves the open count', quiet);
   await js(`(${readButton})?.click()`);
@@ -1963,7 +1998,7 @@ async function checkReplyAsks(width, size, theme) {
   await js(`[...document.querySelectorAll('${dialog} button')].find(b => b.innerText === 'Submit answer').click()`);
   const cleared = await waitFor(`parseInt(${counter}.innerText, 10) === ${openCount - 1} &&
     ${tabCount} === ${tabBefore - 1} &&
-    !!(${row})?.innerText.includes('Waiting for master') && !(${row})?.querySelector('.question-state button.btn-success') &&
+    !!(${row})?.innerText.includes('Waiting for master') && !(${row})?.querySelector('.question-state button.btn-primary, .question-state button.btn-outline-primary') &&
     !!document.querySelector('${dialog} textarea[aria-label="Message"]')?.offsetWidth &&
     [...document.querySelectorAll('${dialog} button')].some(b => b.offsetWidth && b.innerText === 'Send follow-up')`, 6000);
   check(name + ' clears the counters and keeps the conversation ready for a follow-up', cleared,
@@ -2022,12 +2057,14 @@ async function checkProjects() {
     chart(id) {
       const option = selector => echarts.getInstanceByDom(this.panel(id).querySelector(selector))?.getOption();
       const bars = option('.chart')?.series?.map(s => s.data);
-      const heat = option('.chart-heat')?.series?.[0].data.map(c => c.value.slice(0, 4));
+      const heat = option('.chart-heat')?.series?.[0].data.map(c => [c.value[5], ...c.value.slice(1, 4)]);	// [5] is the hour of the cell; [0] is its column, which starts at the first bar
       return bars && heat ? JSON.stringify([bars, heat]) : '';
     },
     ids: ${JSON.stringify(ids)}
   }`);
   const probe = expr => js(`(p => ${expr})(projectProbe)`);
+  // The meta data lists project names, so a selector's value is the name; the API takes the key.
+  const option = project => project === 'home' ? 'Fixture Home' : project;
   const wait = expr => waitFor(`(p => ${expr})(projectProbe)`, 3500);
   // Six panels start hidden: show them all (in memory) for the selector checks.
   await js(`(async () => { const v = Alpine.$data(document.body); v.layout.hidden = []; await v.refresh(); })()`);
@@ -2056,10 +2093,10 @@ async function checkProjects() {
     const [home, other] = fixtures[id] || [];
     const scoped = {};
     for (const [project, include, exclude] of [['other', other, home], ['home', home, other]]) {
-      await probe(`p.change(${key}, '${project}')`);
+      await probe(`p.change(${key}, '${option(project)}')`);
       const ready = fixtures[id] ? `${read}.includes(${JSON.stringify(include)}) && !${read}.includes(${JSON.stringify(exclude)})`
         : `${chart} === ${JSON.stringify(scopedCharts[project][id])} && ${read} !== ${JSON.stringify(initial[id])}`;
-      scoped[project] = await wait(`p.select(${key}).value === '${project}' && p.top.value === '__mixed__' &&
+      scoped[project] = await wait(`p.select(${key}).value === '${option(project)}' && p.top.value === '__mixed__' &&
         p.ids.filter(id => id !== ${key}).every(id => p.select(id).value === '') && !!(${ready})`);
       scoped[project + 'Text'] = await probe(read);
     }
@@ -2074,14 +2111,14 @@ async function checkProjects() {
         (scoped.other && scoped.home ? '' : ` | other: ${scoped.otherText.slice(0, 220)} | home: ${scoped.homeText.slice(0, 220)}`));
   }
   for (const project of ['other', 'home', '']) {
-    await probe(`p.change(null, '${project}')`);
+    await probe(`p.change(null, '${option(project)}')`);
     const expected = project ? Object.fromEntries(Object.entries(fixtures).filter(([, m]) => m)
       .map(([id, m]) => [id, project === 'home' ? m : [...m].reverse()])) : { ...fixtures, efficiency: ['8.0k · $0.08'] };
-    const expression = `((markers, charts) => p.ids.filter(id => p.select(id).value !== '${project}' ||
+    const expression = `((markers, charts) => p.ids.filter(id => p.select(id).value !== '${option(project)}' ||
       p.panel(id).classList.contains('panel-waiting') ||
       (markers[id] ? markers[id].some((marker, i) => p.text(id).includes(marker) !== (!'${project}' || i === 0)) :
         !charts[id] || p.chart(id) !== charts[id])))(${JSON.stringify(expected)}, ${JSON.stringify(scopedCharts[project])})`;
-    const ok = await wait(`p.top.value === '${project}' && ${expression}.length === 0`);
+    const ok = await wait(`p.top.value === '${option(project)}' && ${expression}.length === 0`);
     check('project selectors global ' + (project || 'All'), ok, (await probe(expression)).join(', '));
   }
   await js(`(() => { const v = Alpine.$data(document.body); v.layout.hidden = v.PANELS.filter(p => p.hidden).map(p => p.id); v.saveLayout(); })()`);
@@ -2090,7 +2127,7 @@ async function checkProjects() {
 async function checkHomeName() {
   const homepage = await js(`({
     title: document.title,
-    options: [...document.querySelectorAll('.project-select option[value="home"]')].map(e => e.textContent),
+    options: [...document.querySelectorAll('.project-select option[value="Fixture Home"]')].map(e => e.textContent),
     task: [...document.querySelectorAll('[data-panel="tasks"] .list-group-item')].find(e => e.innerText.includes('Alpha open task')).innerText,
     question: [...document.querySelectorAll('[data-panel="questions"] .list-group-item')].find(e => e.innerText.includes('Ship it')).innerText,
   })`);
@@ -2184,6 +2221,8 @@ def _project_files(f):
 		for key, value in revision["put"].items():
 			if key.split("/")[0] in ("T2", "Q2"):
 				value["project_id"] = "other"
+				if "project" in value:	# the page labels a row by its project name, not by the key
+					value["project"] = "other"
 			if key == "Q1":
 				value["topic"] = "Delivery"
 	procs_path = os.path.join(f.STATE, "procs.json")
@@ -2206,9 +2245,11 @@ def _project_files(f):
 		os.path.join(f.STATE, "dashboard-view-settings.json"): None,
 		lock_path: json.dumps(lock),
 		os.path.join(f.TMP, MASTER_SESSION + ".jsonl"): _master_model_request("claude-sonnet-5-5") + "".join(
-			json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-14T%02d:%02d:00Z" % (i // 60 + 8, i % 60),
+			json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "b%d" % i, "timestamp": "2026-12-14T%02d:%02d:00Z" % (i // 60 + 8, i % 60),
 			            "compactMetadata": {"trigger": "auto" if i % 3 else "manual", "preTokens": 150000 + i * 100, "postTokens": 20000 + i * 50,
-			                                "durationMs": 3000 + i}}) + "\n" for i in range(60)) + json.dumps(
+			                                "durationMs": 3000 + i}}) + "\n" + ("" if i % 3 else json.dumps(
+			{"type": "user", "isCompactSummary": True, "parentUuid": "b%d" % i,
+			 "origin": None if i % 6 else {"kind": "plugin", "name": "compact-on-request"}}) + "\n") for i in range(60)) + json.dumps(
 			{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-14T10:00:00Z"}) + "\n",
 		os.path.join(f.STATE, "guard-savings.jsonl"): f.jsonl_text([
 			dict(project_id=p, guard="tip", event_id=p, potential_tokens=n, potential_usd=n / 100000)
@@ -2242,8 +2283,10 @@ def _run_browser(view_only=False):
 	else:
 		f = D.fixture()
 		index = os.path.join(f.STATE, "rag", "projects", "other", "code.sqlite")
-		os.makedirs(os.path.dirname(index), exist_ok=True)
-		shutil.copyfile(os.path.join(f.STATE, "rag", "code.sqlite"), index)
+		home_index = os.path.join(f.PROJ, ".smk", "db", "code.sqlite")	# a project's own index; a copy left in the state folder is not listed
+		for copy in (index, home_index):
+			os.makedirs(os.path.dirname(copy), exist_ok=True)
+			shutil.copyfile(os.path.join(f.STATE, "rag", "code.sqlite"), copy)
 		D.stop_server()
 		try:
 			with f.changed_files(_project_files(f)), patch.dict(f.ENV, CLAUDE_TRANSCRIPTS_DIR=f.TMP, SESSION_MASTER_SESSION_ID=MASTER_SESSION, SMK_ACTOR="master"):
@@ -2280,6 +2323,7 @@ def _run_browser(view_only=False):
 					D.stop_server()
 		finally:
 			os.unlink(index)
+			os.unlink(home_index)
 	result.update(lines=rows, err=err)
 	return rows, err
 

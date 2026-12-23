@@ -22,7 +22,20 @@ def _load_task_progress_db(agents=None):
 	if callable(getattr(shared.TP, "current_progress", None)):
 		rows = shared.TP.current_progress(rows, shared.M, agents)
 	views = {r["task_id"]: shared.TP.compute_view(r, now=now) for r in rows}
-	return views, _progress_history(state.n)
+	return views, _recent_history(state)
+
+
+_HISTORY = (None, None)	# ledger state, its progress reports per task: valid while the ledger returns the same state
+
+
+def _recent_history(state):
+	"""The progress reports up to STATE; the sealed history is read again only for another state."""
+	global _HISTORY
+	seen, history = _HISTORY
+	if seen is not state:
+		history = _progress_history(state.n)
+		_HISTORY = state, history
+	return {n: [dict(entry) for entry in entries] for n, entries in history.items()}
 
 
 def _progress_history(through, tid=None):
@@ -120,6 +133,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 			agg["fresh"] += tfresh
 			agg["output"] += tout
 			agg["est_usd"] += tusd
+			shared.P.mark_unpriced(agg, shared.P.unpriced(r, pricing))
 			if kind == "session":
 				if rmodel:
 					agg["session_model"] = rmodel
@@ -275,6 +289,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 		tokens_fresh = None
 		tokens_output = None
 		tokens_est_usd = 0.0
+		usage_unpriced = {}
 		tokens_source = "none"
 		tokens_session_tasks = 0
 		tokens_models = dict(st["models"])
@@ -292,12 +307,16 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 				ev["_run_usd"] if "_run_usd" in ev else shared.P.estimate_usd(
 					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens")}, pricing)
 				for ev in st["charges"])), 4)
+			for ev in st["charges"]:
+				shared.P.mark_unpriced(usage_unpriced, ev.get("_run_unpriced") if "_run_usd" in ev else shared.P.unpriced(
+					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens")}, pricing), "tokens_unpriced")
 		elif not st["ledger_known"] and sess_info and (sess_info["total_in"] > 0 or sess_info["output"] > 0):	# an explicit ledger zero is not replaced by an estimate
 			k = max(1, done_per_session.get(done_sess, 1))
 			tokens_total = (sess_info["total_in"] + sess_info["output"]) // k
 			tokens_fresh = sess_info["fresh"] // k
 			tokens_output = sess_info["output"] // k
 			tokens_est_usd = round(sess_info["est_usd"] / k, 4)
+			shared.P.mark_unpriced(usage_unpriced, sess_info.get("unpriced"), "tokens_unpriced")
 			tokens_source = "session" if k == 1 else "session-share"
 			tokens_session_tasks = k
 			if not tokens_models and completed_model:
@@ -314,6 +333,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 			"tokens_fresh": tokens_fresh,
 			"tokens_output": tokens_output,
 			"tokens_est_usd": tokens_est_usd,
+			**usage_unpriced,
 			"tokens_source": tokens_source,
 			"tokens_session_tasks": tokens_session_tasks,
 			"tokens_known": tokens_source != "none" or st["ledger_known"],
@@ -346,6 +366,7 @@ def _apply_task_usage(item, usage):
 	item["tokens_fresh"] = u.get("tokens_fresh")
 	item["tokens_output"] = u.get("tokens_output")
 	item["tokens_est_usd"] = float(u.get("tokens_est_usd") or 0.0)
+	shared.P.mark_unpriced(item, u.get("tokens_unpriced"), "tokens_unpriced")
 	item["tokens_source"] = str(u.get("tokens_source") or "none")
 	item["tokens_session_tasks"] = int(u.get("tokens_session_tasks") or 0)
 	item["tokens_known"] = bool(u.get("tokens_known"))

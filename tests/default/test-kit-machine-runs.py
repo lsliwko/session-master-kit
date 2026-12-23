@@ -275,7 +275,7 @@ def test_inprocess():
 	loop._load_ledger_titles = lambda *a: {1: {"open": True, "title": "t", "ledger_status": ""}}
 	loop._loop_quota = lambda *a: True
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
-	ok(any(x.startswith("Start T1 (1 pending, 0 agents") and "free" not in x for x in lines), "the task loop starts agents without limits: %s" % lines)
+	ok(any(x.startswith(("Start T1.", "Start T1 (order ")) and "free" not in x for x in lines), "the task loop starts agents without limits: %s" % lines)
 	B.run("heavy", "start", "--quiet", "--what", "benchmark")
 	lines = loop._loop_snapshot(Api, M, {"provider": "claude", "pid": A.session.pid})[1]
 	ok(any("Waiting: T1 — quiet heavy run: benchmark (beta" in x for x in lines) and not any(x.startswith("Start ") for x in lines), "quiet run of another project: no new agents: %s" % lines)

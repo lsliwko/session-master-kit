@@ -204,9 +204,9 @@ class MandatoryCli(unittest.TestCase):
 
 	def test_context_tune_names_the_capped_value(self):
 		"""`context-tune` says when the model window lowered a set limit, and names the ignored soft key."""
-		(self.state / "general-settings.json").write_text(json.dumps({"provider_rules": {"gpt": {"master_context": 5000000, "master_soft": 1}}}), encoding="utf-8")
+		(self.state / "general-settings.json").write_text(json.dumps({"provider_rules": {"gpt": {"master_context": 500000, "master_soft": 1}}}), encoding="utf-8")
 		out = self.run_kit("context-tune", "--dry-run")
-		self.assertRegex(out, r"master +limit [\d,]+ \(set\); set to 5,000,000, the window of \S+ allows [\d,]+;")
+		self.assertRegex(out, r"master +limit [\d,]+ \(set\); set to 500,000, the window of \S+ allows [\d,]+;")
 		self.assertIn("provider_rules.gpt.master_soft is ignored", out)
 
 	def test_agent_add_refuses_top_without_limit(self):

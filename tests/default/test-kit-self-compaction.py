@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Self-compaction: provider fields, saved setting (CLI, dashboard), the hint of the master at 75 % and the installed Claude mod.
+Run: python3 -I tests/default/test-kit-self-compaction.py [KIT_ROOT]"""
+import contextlib
+import fnmatch
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import kit as tkit  # noqa: E402
+import dashfix as F  # noqa: E402  (reads the kit root from argv[1])
+from dash_request import Client  # noqa: E402
+sys.path.pop(0)
+
+sys.argv = sys.argv[:1] + [a for a in sys.argv[1:] if a.startswith("-")]
+ROOT = F.SRC
+SRC_KIT = os.path.join(ROOT, "session-master-kit")
+MOD = ".claude/skills/compact-on-request"
+FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.ts", "tests/register.test.ts", "README.md")
+HINT = "Context %dk of %dk: compact at the next clean point: save handover and notes, then end the answer with [[compact now]]"
+
+
+def text(*parts):
+	"""Text of the file PARTS."""
+	with open(os.path.join(*parts), encoding="utf-8") as f:
+		return f.read()
+
+
+def put(path, data):
+	"""Write DATA to PATH, creating its folder."""
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	with open(path, "w", encoding="utf-8") as f:
+		f.write(data)
+
+
+class Providers(unittest.TestCase):
+	"""The provider fields and the mod files of the package."""
+
+	def test_only_claude_can_and_every_other_one_says_why(self):
+		"""Claude compacts through its mod; every other provider keeps "" and a reason of its own."""
+		P = tkit.load_path("selfc_providers", tkit.kit_path("providers", folder=SRC_KIT))
+		default = None
+		for prov in P.iter_providers():
+			default = default or type(prov).__mro__[-2]
+			if prov.NAME == "claude":
+				self.assertEqual((prov.SELF_COMPACT, prov.SELF_COMPACT_REASON), ("mod", ""))
+				self.assertEqual(prov.SELF_COMPACT_FILES, (("templates/compact-on-request", MOD, FILES),))
+				continue
+			if prov.NAME in ("gpt", "opencode", "copilot"):
+				self.assertEqual(prov.SELF_COMPACT_REASON, "", prov.NAME)	# test-kit-self-compaction-hosts.py
+				continue
+			self.assertEqual((prov.SELF_COMPACT, prov.SELF_COMPACT_FILES), ("", ()), prov.NAME)
+			self.assertNotEqual(prov.SELF_COMPACT_REASON, default.SELF_COMPACT_REASON, prov.NAME)
+			self.assertRegex(prov.SELF_COMPACT_REASON, r"^(not possible|not needed|does not apply)", prov.NAME)
+		self.assertEqual(default.SELF_COMPACT, "")
+		self.assertRegex(default.SELF_COMPACT_REASON, "^not possible")
+
+	def test_package_data_holds_every_mod_file(self):
+		"""The wheel ships all files the installer copies."""
+		patterns = json.loads(re.search(r"(?m)^session_master_kit = (\[.*\])$", text(ROOT, "pyproject.toml"))[1])
+		shipped = {os.path.relpath(p, SRC_KIT).replace(os.sep, "/") for pat in patterns
+		           for p in glob.glob(os.path.join(glob.escape(SRC_KIT), pat), recursive=True)}
+		for rel in FILES:
+			self.assertIn("templates/compact-on-request/" + rel, shipped)
+
+
+class Hook(unittest.TestCase):
+	"""The hint of main-context-hook.py and `master.py self-compaction`."""
+
+	def setUp(self):
+		"""A temporary project with a copy of the kit, a state folder and a master claim of session s1."""
+		self.tmp = tempfile.mkdtemp(prefix="selfc-")
+		self.addCleanup(shutil.rmtree, self.tmp, True)
+		self.proj, self.state = os.path.join(self.tmp, "proj"), os.path.join(self.tmp, "state")
+		os.makedirs(os.path.join(self.proj, "docs"))
+		os.makedirs(self.state)
+		tkit.copy_kit(os.path.join(self.proj, "session-master-kit"), SRC_KIT)
+		self.env = {k: v for k, v in os.environ.items() if k not in ("CONTEXT_CAP_TOKENS", "MAIN_CONTEXT_OFF", "SESSION_MASTER_PROJECT_ID")}
+		self.env.update(HOME=self.tmp, USERPROFILE=self.tmp, CLAUDE_PROJECT_DIR=self.proj, SESSION_MASTER_PROJECT_DIR=self.proj,
+		                SESSION_MASTER_DIR=self.state, CLAUDE_MASTER_DIR=self.state, SESSION_MASTER_STATE_ROOT="", SESSION_MASTER_RAG_DIR="",
+		                SESSION_MASTER_SERVER="off", SMK_QUOTA_CACHE_ONLY="1", MAIN_CONTEXT_HARD="200000")
+		self.lock(name="boss", session_id="s1", fence_token=1)
+		self.setting(True)
+
+	def lock(self, **fields):
+		"""Write the master lock."""
+		put(os.path.join(self.state, "master.json"), json.dumps(fields))
+
+	def setting(self, on):
+		"""Save the dashboard setting."""
+		put(os.path.join(self.state, "general-settings.json"), json.dumps({"self_compaction": on}))
+
+	def run_kit(self, script, *args, payload=None):
+		"""Run a script of the project's kit; return its stdout."""
+		rc, out, err = tkit.run_script(os.path.join(self.proj, "session-master-kit", script), *args, env=self.env, cwd=self.proj,
+		                               stdin=json.dumps(payload) if payload is not None else "")
+		self.assertEqual(rc, 0, err)
+		return out
+
+	def hints(self, tokens, **more):
+		"""The hint lines the prompt hook adds for a transcript with TOKENS context."""
+		return [line for line in self.context(tokens, **more).splitlines() if "compact at the next clean point" in line]
+
+	def context(self, tokens, sid="s1", codex=False, **more):
+		"""The context the prompt hook adds for a transcript with TOKENS context."""
+		path = os.path.join(self.tmp, "t.jsonl")
+		if codex:
+			rows = [{"type": "session_meta", "payload": {"id": "c"}}, {"type": "turn_context", "payload": {"model": "gpt-5"}},
+			        {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": tokens, "cached_input_tokens": 0}}}}]
+		else:
+			rows = [{"type": "assistant", "message": {"id": "m", "model": "claude-opus-5-5", "usage": {"input_tokens": tokens,
+			         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 1}}}]
+		put(path, "".join(json.dumps(r) + "\n" for r in rows))
+		out = self.run_kit("main-context-hook.py", payload=dict({"session_id": sid, "transcript_path": path, "hook_event_name": "UserPromptSubmit"}, **more))
+		context = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
+		return context
+
+	def test_once_per_crossing_of_75_percent(self):
+		"""Nothing under 150k of 200k; one hint at it; none while above; a fall below arms it again."""
+		self.assertEqual(self.hints(149999), [])
+		self.assertEqual(self.hints(150000), [HINT % (150, 200)])
+		self.assertEqual(self.hints(170000), [])
+		self.assertEqual(self.hints(90000), [])
+		self.assertEqual(self.hints(160000), [HINT % (160, 200)])
+
+	def test_share_of_the_limit(self):
+		"""The threshold moves with the hard limit."""
+		self.env["MAIN_CONTEXT_HARD"] = "400000"
+		self.assertEqual(self.hints(299999), [])
+		self.assertEqual(self.hints(300000), [HINT % (300, 400)])
+
+	def test_armed_again_after_a_compaction(self):
+		"""The compaction hook of the host arms the hint again, although the context is still above the share."""
+		self.assertEqual(len(self.hints(160000)), 1)
+		self.run_kit("master.py", "event-hook", payload={"session_id": "s1", "hook_event_name": "PostCompact", "trigger": "manual"})
+		self.assertEqual(len(self.hints(160000)), 1)
+
+	def test_only_with_the_setting(self):
+		"""Off, or never saved: no hint; switched on later: the hint comes."""
+		os.remove(os.path.join(self.state, "general-settings.json"))
+		self.assertEqual(self.hints(160000), [])
+		self.setting(False)
+		self.assertEqual(self.hints(160000), [])
+		self.setting(True)
+		self.assertEqual(len(self.hints(160000)), 1)
+
+	def test_floor(self):
+		"""The hint is not due under 100k, although the share of a low limit is reached."""
+		self.env["MAIN_CONTEXT_HARD"] = "120000"
+		self.assertEqual(self.hints(99999), [])
+		self.assertEqual(self.hints(100000), [HINT % (100, 120)])
+
+	def test_only_the_boolean_true(self):
+		"""Any other saved value counts as off, for the hint and for the command."""
+		for value in ("false", "yes", 1, [1], {"on": True}, None):
+			self.setting(value)
+			self.assertEqual(self.hints(160000), [], value)
+			self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off", value)
+
+	def test_damaged_lock(self):
+		"""A master.json that is not a lock: the hook still runs, without a hint."""
+		for raw in ("{", "[]", '"boss"'):
+			put(os.path.join(self.state, "master.json"), raw)
+			got = self.context(205000)
+			self.assertIn("CONTEXT 205k", got, raw)
+			self.assertNotIn("[[compact now]]", got, raw)
+
+	def test_reminder_at_the_hard_limit(self):
+		"""A self-compacting master is told the marker and is asked for nothing, in both modes; everyone else reads the old line."""
+		config = os.path.join(self.proj, "session-master-kit", "session-master-config.json")
+		old = {"compact": "to type `/compact`", "new_session": "hand over now"}
+		cases = (("on", True, {}, True), ("off", False, {}, False), ("other session", True, {"sid": "s9"}, False),
+		         ("other provider", True, {"codex": True}, False))
+		for mode, asks in old.items():
+			put(config, json.dumps({"main_context": {"auto_compact": {"mode": mode, "require_idle": False}}}))
+			for name, on, more, own in cases:
+				with self.subTest(mode=mode, case=name):
+					self.setting(on)
+					got = self.context(205000, **more)
+					line = next(x for x in got.splitlines() if x.startswith("CONTEXT "))
+					self.assertEqual("[[compact now]]" in got, own, got)
+					if own:
+						self.assertIn("COMPACT NOW", line)
+						self.assertIn("end the answer with [[compact now]]", line)
+						for word in ("/compact", "ask the user", "hand over", "TIME TO COMPACT"):
+							self.assertNotIn(word, got)
+					elif "codex" not in more:
+						self.assertIn(asks, line)
+			# the reminder and the hint of one prompt are both shown
+			self.setting(True)
+			self.hints(90000)	# arms the hint again
+			both = self.context(205000)
+			self.assertIn("COMPACT NOW", both)
+			self.assertIn("compact at the next clean point", both)
+
+	def compact_setup(self, **more):
+		"""Compact mode with `require_idle` as by default."""
+		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"),
+		    json.dumps({"main_context": {"auto_compact": dict({"mode": "compact"}, **more)}}))
+
+	def reminder(self, tokens=205000):
+		"""(the whole hook context, its hard-limit line)."""
+		got = self.context(tokens)
+		return got, next(x for x in got.splitlines() if x.startswith("CONTEXT "))
+
+	def test_put_off_by_what_compaction_could_spoil(self):
+		"""A git operation or an unread post: the deferred note, no marker, no hint; afterwards both come."""
+		self.compact_setup()
+		merge = os.path.join(self.proj, ".git", "MERGE_HEAD")
+		put(merge, "x")
+		got, line = self.reminder()
+		self.assertIn("compaction deferred: merge in progress.", line)
+		self.assertNotIn("[[compact now]]", got)
+		os.remove(merge)
+		got, line = self.reminder()
+		self.assertIn("COMPACT NOW", line)
+		self.assertEqual(len([x for x in got.splitlines() if "next clean point" in x]), 1)
+		self.run_kit("master.py", "post", "--from", "other", "a result")
+		got, line = self.reminder()
+		self.assertIn("compaction deferred: 1 unread inbox post(s).", line)
+		self.assertNotIn("[[compact now]]", got)
+		put(merge, "x")
+		self.assertIn("compaction deferred: 1 unread inbox post(s); merge in progress.", self.reminder()[1])
+
+	def test_running_processes_do_not_put_it_off(self):
+		"""Running agents and processes and a just finished request defer a typed compaction, not the marker."""
+		self.compact_setup(idle_seconds=10000)
+		put(os.path.join(self.state, "procs.json"), json.dumps([{"kind": "agent", "agent": "job", "state": "RUNNING"}]))
+		self.setting(False)
+		self.assertIn("sub-agent(s) running", self.reminder()[1])
+		self.setting(True)
+		self.assertEqual(len(self.hints(160000)), 1)	# the hint comes although an agent runs
+		self.assertIn("COMPACT NOW", self.reminder()[1])
+		self.run_kit("master.py", "proc-add", "--from", "boss", str(os.getpid()), "a long run")
+		put(os.path.join(self.tmp, "idle.jsonl"), json.dumps({"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+		    "message": {"id": "m", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n")
+		args = ["master.py", "compact-ready", "--json", "--transcript", os.path.join(self.tmp, "idle.jsonl")]
+		for more, words in (([], ("sub-agent(s) running", "registered process(es) running", "last activity")), (["--self"], ())):
+			_, out, _ = tkit.run_script(os.path.join(self.proj, "session-master-kit", args[0]), *args[1:], *more, env=self.env, cwd=self.proj, stdin="")
+			reasons = json.loads(out)["reasons"]
+			self.assertEqual(json.loads(out)["facts"]["agents"], ["job"], more)	# every fact is reported, also with --self
+			self.assertEqual(len(reasons), len(words), reasons)
+			for word, reason in zip(words, reasons):
+				self.assertIn(word, reason)
+
+	def test_stale_handover_does_not_put_it_off(self):
+		"""An old handover defers a typed compaction, not the marker: the reminder asks to rewrite it first."""
+		self.compact_setup()
+		handover = os.path.join(self.proj, "docs", "handover.md")
+		put(handover, "old")
+		os.utime(handover, (time.time() - 30 * 86400,) * 2)
+		self.setting(False)
+		self.assertIn("handover stale", self.reminder()[1])
+		self.setting(True)
+		self.assertIn("COMPACT NOW", self.reminder()[1])
+
+	def test_no_marker_where_the_mod_does_not_act(self):
+		"""Under 100k the reminder of a low limit is the usual one; the hook and the mod use one number."""
+		self.env["MAIN_CONTEXT_HARD"] = "90000"
+		self.compact_setup(require_idle=False)
+		got, line = self.reminder(99999)
+		self.assertIn("to type `/compact`", line)
+		self.assertNotIn("[[compact now]]", got)
+		self.assertIn("end the answer with [[compact now]]", self.reminder(100000)[1])
+		mod = text(SRC_KIT, "templates", "compact-on-request", "hooks", "register.ts")
+		hook = text(SRC_KIT, "smk", "hooks", "main_context.py")
+		self.assertEqual(int(re.search(r"MIN_TOKENS = ([\d_]+)", mod)[1]), int(re.search(r"HINT_MIN = (\d+)", hook)[1]))
+
+	def test_only_the_holder_of_the_claim(self):
+		"""No claim, a claim without name or session, another session: nothing. A claim by thread id counts."""
+		for fields in ({}, {"session_id": "s1"}, {"name": "boss"}, {"name": "boss", "session_id": "s9"}):
+			self.lock(**fields)
+			self.assertEqual(self.hints(160000), [], fields)
+		os.remove(os.path.join(self.state, "master.json"))
+		self.assertEqual(self.hints(160000), [])
+		self.lock(name="boss", thread_id="s1")
+		self.assertEqual(len(self.hints(160000)), 1)
+
+	def test_never_a_sub_agent(self):
+		"""A call of a sub-agent of the master session gets no hint and does not use up the master's."""
+		self.assertEqual(self.hints(160000, agent_id="a1"), [])
+		self.assertEqual(len(self.hints(160000)), 1)
+
+	def test_provider_without_a_call(self):
+		"""A Codex master gets no hint; a Claude Code master at the same context does."""
+		self.assertEqual(self.hints(190000, codex=True), [])
+		self.assertEqual(len(self.hints(190000)), 1)
+
+	def test_command(self):
+		"""`self-compaction` prints the saved setting; the configuration's general settings are the default; help names it."""
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "on")
+		self.setting(False)
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
+		os.remove(os.path.join(self.state, "general-settings.json"))
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
+		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), '{"general_settings": {"self_compaction": true}}')
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "on")
+		self.assertIn('"on" or "off"', self.run_kit("master.py", "help", "self-compaction"))
+
+
+class Dashboard(unittest.TestCase):
+	"""PATCH /settings and the Context window panel."""
+
+	@classmethod
+	def setUpClass(cls):
+		"""One isolated dashboard."""
+		F.build()
+		os.environ.update(F.ENV)
+		cls.client = Client(F.KIT)
+		cls.client.api.SNAPSHOT_MAX_AGE_S = 0
+
+	def call(self, method, path, body=None):
+		"""Return (status, data or error)."""
+		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
+		status, _, raw = self.client.request(method, "/api/v2" + path, headers, json.dumps(body).encode() if body is not None else b"")
+		reply = json.loads(raw)
+		return status, reply.get("data", reply.get("error"))
+
+	def panel(self):
+		"""The setting of a freshly collected Context window panel."""
+		return F.api("/panels/context")["context"]["self_compaction"]
+
+	def test_save_and_show(self):
+		"""Off by default; saved as a boolean; a provider without a call is reported with its reason."""
+		codex = mock.patch.dict(os.environ, {"CODEX_HOME": os.path.join(F.STATE, "no-codex"), "CODEX_APP_SERVER": ""})
+		codex.start()	# no app server of the user
+		self.addCleanup(codex.stop)
+		self.assertEqual(self.panel(), {"enabled": False, "supported": True, "reason": ""})
+		status, data = self.call("PATCH", "/settings", {"self_compaction": True})
+		self.assertEqual((status, data["self_compaction"]), (200, True))
+		self.assertEqual(self.panel(), {"enabled": True, "supported": True, "reason": ""})
+		status, _ = self.call("PATCH", "/settings", {"self_compaction": "yes"})
+		self.assertGreaterEqual(status, 400)
+		self.assertTrue(self.panel()["enabled"])
+		lock = os.path.join(F.STATE, "master.json")
+		saved = text(lock)
+		self.addCleanup(put, lock, saved)
+		put(lock, json.dumps(dict(json.loads(saved), provider="gpt")))
+		got = self.panel()
+		self.assertEqual((got["supported"], got["enabled"]), (False, True))
+		self.assertIn("shared daemon", got["reason"])
+		status, data = self.call("PATCH", "/settings", {"self_compaction": False})
+		self.assertEqual((status, data["self_compaction"]), (200, False))
+
+	def file(self, path, data):
+		"""Replace PATH for this test; the old content (or no file) comes back after it."""
+		if os.path.exists(path):
+			self.addCleanup(put, path, text(path))
+		else:
+			self.addCleanup(os.remove, path)
+		put(path, data)
+
+	def test_only_the_boolean_true(self):
+		"""A saved value that is no boolean reads as off, in the settings and in the panel."""
+		saved = os.path.join(F.STATE, "general-settings.json")
+		for value in ("yes", 1, "false"):
+			self.file(saved, json.dumps({"self_compaction": value}))
+			self.assertFalse(self.panel()["enabled"], value)
+			_, data = self.call("PATCH", "/settings", {"suggest_doc_consolidations": True})
+			self.assertIs(data["self_compaction"], False, value)
+
+	def test_provider_of_the_master(self):
+		"""The lock's provider, else the one of the master's statistics row; aliases count; an unknown one gets the default."""
+		lock, stats = os.path.join(F.STATE, "master.json"), os.path.join(F.STATE, "session-stats.jsonl")
+		held = {k: v for k, v in json.loads(text(lock)).items() if k not in ("provider", "session_id", "thread_id")}
+		codex = mock.patch.dict(os.environ, {"CODEX_HOME": os.path.join(F.STATE, "no-codex"), "CODEX_APP_SERVER": ""})
+		codex.start()	# no app server of the user
+		self.addCleanup(codex.stop)
+		rows = text(stats)
+		row = dict(json.loads(rows.splitlines()[0]), provider="gpt", session="last-one")
+		for name, fields, extra, supported in (("alias", {"provider": "codex"}, "", False), ("unknown", {"provider": "nosuch"}, "", True),
+		                                       ("row", {}, json.dumps(row) + "\n", False), ("neither", {}, "", True)):
+			with self.subTest(name):
+				self.file(lock, json.dumps(dict(held, **fields)))
+				self.file(stats, rows + extra)
+				got = self.panel()
+				self.assertEqual(got["supported"], supported)
+				self.assertEqual("shared daemon" in got["reason"], not supported)
+
+	def test_checkbox_code(self):
+		"""setSelfCompaction saves what the box shows, updates the panel, and reverts the box when the save fails."""
+		node = shutil.which("node")
+		if not node:
+			self.skipTest("node is not installed")
+		code = text(SRC_KIT, "assets", "v2", "app.js")
+		method = code[code.index("async setSelfCompaction(box)"):code.index("async setSemanticSearch(")]
+		script = """
+const page = ({ %s });
+(async () => {
+  const out = [];
+  for (const [checked, ok, hasPanel] of [[true, true, true], [false, true, true], [true, false, true], [false, false, true], [true, true, false]]) {
+    const panel = { context: { self_compaction: { enabled: !checked } } }, box = { checked }, sent = [];
+    page.d = () => hasPanel ? panel : undefined;
+    page.settings = async (body) => { sent.push(body); return ok ? { ...body } : null; };
+    await page.setSelfCompaction(box);
+    out.push([sent, box.checked, panel.context.self_compaction.enabled]);
+  }
+  process.stdout.write(JSON.stringify(out));
+})();
+""" % method
+		run = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+		self.assertEqual(run.returncode, 0, run.stderr)
+		body = lambda on: [{"self_compaction": on}]
+		# [saved, box after it, panel state after it]; the panel started with the opposite of the click
+		self.assertEqual(json.loads(run.stdout), [[body(True), True, True], [body(False), False, False], [body(True), False, False],
+		                                          [body(False), True, True], [body(True), True, False]])
+
+	def test_page(self):
+		"""The panel has the checkbox, greyed out without a call, with the reason."""
+		page = text(SRC_KIT, "assets", "v2", "index.html")
+		block = page[page.index("data-self-compaction"):page.index("Settings differ from the recommended ones")]
+		for part in (':checked="c().self_compaction.supported && c().self_compaction.enabled"', ':disabled="busy || !c().self_compaction.supported"',
+		             '@change="setSelfCompaction($event.target)"', ">Self-compaction</span>",
+		             'x-show="!c().self_compaction.supported" x-text="c().self_compaction.reason"'):
+			self.assertIn(part, block)
+		self.assertIn('<template x-if="c().self_compaction">', page)
+
+
+class Installer(unittest.TestCase):
+	"""The mod next to the generated Claude skill."""
+
+	def setUp(self):
+		"""An empty project and home; the installer of this kit."""
+		tmp = tempfile.TemporaryDirectory(prefix="selfc-inst-")
+		self.addCleanup(tmp.cleanup)
+		self.target, self.home = os.path.join(tmp.name, "p"), os.path.join(tmp.name, "h")
+		os.makedirs(self.target)
+		os.makedirs(self.home)
+		env = mock.patch.dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+		env.start()
+		self.addCleanup(env.stop)
+		self.I = tkit.load_path("selfc_installer", tkit.kit_path("installer", folder=SRC_KIT))
+		tkit.load_path("selfc_master", tkit.kit_path("master", folder=SRC_KIT))
+
+	def install(self, dry=False):
+		"""Run the skill step; return its output."""
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			self.I.install_provider_handover_skills(self.target, dry=dry)
+		return out.getvalue()
+
+	def only(self, provider):
+		"""Limit the takeover skills to PROVIDER."""
+		put(os.path.join(self.target, "session-master-kit", "session-master-config.json"), json.dumps({"takeover_skills": [provider]}))
+
+	def mod(self, rel):
+		"""Path of the mod file REL in the project."""
+		return os.path.join(self.target, MOD, rel)
+
+	def same(self):
+		"""Every mod file equals the kit's."""
+		for rel in FILES:
+			self.assertEqual(text(self.mod(rel)), text(SRC_KIT, "templates", "compact-on-request", rel), rel)
+
+	def test_fresh_install_and_second_run(self):
+		"""A dry run writes nothing; the install creates one copy; the next run reports nothing."""
+		self.assertIn("would create " + MOD + "\n", self.install(dry=True))
+		self.assertFalse(os.path.exists(os.path.join(self.target, ".claude")))
+		self.assertIn("\ncreate " + MOD + "\n", "\n" + self.install())
+		self.same()
+		self.assertNotIn(MOD, self.install())
+		self.assertEqual(sorted(os.listdir(os.path.join(self.target, ".claude", "skills"))), ["compact-on-request", "handover-session-master"])
+		self.assertFalse(os.path.exists(os.path.join(self.home, MOD)))
+
+	def test_not_without_claude(self):
+		"""A project that uses another provider gets no mod; with Claude it does."""
+		self.only("gpt")
+		self.install()
+		self.assertFalse(os.path.exists(os.path.join(self.target, MOD)))
+		self.only("claude")
+		self.install()
+		self.same()
+
+	def test_older_copy_is_updated(self):
+		"""A copy already at the place is updated in place, also without a generated skill; other files stay."""
+		self.only("gpt")
+		put(self.mod(".claude-plugin/plugin.json"), '{ "name": "compact-on-request", "version": "0.2.0" }')
+		put(self.mod("notes.txt"), "mine")
+		self.assertIn("would update " + MOD, self.install(dry=True))
+		self.assertFalse(os.path.exists(self.mod("hooks/register.ts")))
+		self.assertIn("update " + MOD, self.install())
+		self.same()
+		self.assertEqual(text(self.mod("notes.txt")), "mine")
+
+	def test_foreign_folder_stays(self):
+		"""Another plugin at that place is left alone."""
+		put(self.mod(".claude-plugin/plugin.json"), '{ "name": "other" }')
+		self.assertIn("kept    %s (not the kit's compact-on-request" % MOD, self.install())
+		self.assertEqual(os.listdir(os.path.join(self.target, MOD)), [".claude-plugin"])
+		self.assertEqual(text(self.mod(".claude-plugin/plugin.json")), '{ "name": "other" }')
+
+	@unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+	def test_linked_file_stays(self):
+		"""A linked file of the copy is not written through."""
+		outside = os.path.join(self.home, "register.ts")
+		put(outside, "mine")
+		put(self.mod(".claude-plugin/plugin.json"), '{ "name": "compact-on-request" }')
+		os.makedirs(self.mod("hooks"))
+		os.symlink(outside, self.mod("hooks/register.ts"))
+		self.assertIn("kept    %s/hooks/register.ts (link)" % MOD, self.install())
+		self.assertEqual(text(outside), "mine")
+
+	def test_skill_already_there(self):
+		"""A project that got the skill from an earlier version gets the mod too."""
+		self.install()
+		shutil.rmtree(os.path.join(self.target, MOD))
+		self.assertIn("create " + MOD, self.install())
+		self.same()
+
+	@unittest.skipIf(os.name == "nt", "symbolic links need a privilege on Windows")
+	def test_broken_link_at_the_place(self):
+		"""A link that leads nowhere stays, is reported and nothing is written, also without a generated skill."""
+		self.only("gpt")
+		place = os.path.join(self.target, MOD)
+		os.makedirs(os.path.dirname(place))
+		os.symlink(os.path.join(self.home, "gone"), place)
+		self.assertIn("kept    " + MOD, self.install())
+		self.assertTrue(os.path.islink(place))
+		self.assertFalse(os.path.exists(place))
+
+	def test_no_mod_in_the_home_pass(self):
+		"""The migration of an old home skill brings no mod to the home folder."""
+		put(os.path.join(self.home, ".claude", "skills", "session-master-handover", "SKILL.md"),
+		    "---\n---\n%s 1.0.0; edits may be replaced on kit upgrade. -->\n" % self.I.PROVIDER_SKILL_MARK)
+		self.install()
+		self.assertTrue(os.path.isfile(os.path.join(self.home, ".claude", "skills", "handover-session-master", "SKILL.md")))
+		self.assertFalse(os.path.exists(os.path.join(self.home, MOD)))
+		self.same()
+
+
+if __name__ == "__main__":
+	unittest.main(verbosity=1)

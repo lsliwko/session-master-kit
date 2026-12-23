@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 
+from smk.base import bounds
 from smk.base.errors import KitError
 from smk.dashboard import actions_core
 from smk.dashboard import actions_add
@@ -93,8 +94,8 @@ def post_task_action(_ctx, body, tid, action):
 		if set(body) != {"title", "text"} or any(not isinstance(body[k], str) or not body[k].strip() for k in body):
 			raise api_core.ApiError(400, "bad_request", "provide question_id or a question title and text")
 		title, text = " ".join(body["title"].split()), body["text"].strip()
-		if len(title) > 200 or len(text) > 4000:
-			raise api_core.ApiError(400, "bad_request", "question title and text must be at most 200 and 4000 characters")
+		if len(title) > bounds.QUESTION_TITLE_MAX or len(text) > bounds.TEXT_MAX:
+			raise api_core.ApiError(400, "bad_request", "question title and text must be at most %d and %d characters" % (bounds.QUESTION_TITLE_MAX, bounds.TEXT_MAX))
 		return api_core._result(*actions_tasks._block_task_on_question(n, title=title, text=text))
 	if set(body) - {"outcome", "result"} or any(body.get(key) is not None and not isinstance(body[key], str) for key in ("outcome", "result")):
 		raise api_core.ApiError(400, "bad_request", "provide outcome and result as strings")
@@ -208,13 +209,15 @@ def post_question_action(_ctx, body, qid, action):
 
 
 def patch_nudges(_ctx, body):
-	"""Save one complete reminder list under the general settings lock."""
-	if set(body) != {"rows"}:
-		raise api_core.ApiError(400, "bad_request", "Expected rows only")
-	ok, payload = settings._save_general_settings(nudge_rows=body["rows"])
+	"""Save the reminder list, complete or as the changes of single rows, under the general settings lock."""
+	whole = {"rows"} <= set(body) <= {"rows", "max_seconds"}	# max_seconds: a reply of the GET sent back
+	if not whole and not (body and set(body) <= {"changes", "deleted"}):
+		raise api_core.ApiError(400, "bad_request", "Expected rows, or changes and deleted")
+	ok, payload = settings._save_general_settings(nudge_rows=body.get("rows"), nudge_changes=None if whole else body)
 	if not ok:
 		raise api_core.ApiError(422, "unprocessable", payload["error"])
-	return 200, payload
+	from smk.base import bounds
+	return 200, dict(payload, max_seconds=bounds.SECONDS_MAX)	# the same fields as the GET
 
 
 def patch_settings(_ctx, body):

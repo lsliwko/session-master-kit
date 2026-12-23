@@ -4,12 +4,16 @@
 Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
 so test patches on providers/__init__.py still apply.
 """
+import base64
 import json
 import math
+import os
 import pathlib
 import re
+import socket
 import sqlite3
 import time
+import urllib.parse
 
 from provider_base import Provider
 
@@ -34,6 +38,10 @@ class OpencodeProvider(Provider):
 	SKILL_PATH = ".opencode/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "OpenCode"
 	COMPACT_COMMAND = "/compact"
+	SELF_COMPACT = "plugin"
+	SELF_COMPACT_REASON = ""
+	SELF_COMPACT_FILES = (("templates/smk-self-compact/opencode", ".opencode/plugins/smk-self-compact", ("index.js",)),)
+	CACHE_TTL_NOTE = "not written by the kit: providers.<id>.settings.cache.ttl in opencode.jsonc sets one lifetime for master and sub-agents"
 	COMPACT_SETTING = "compaction.buffer in opencode.json (share of the window kept free)"
 	HELPER_CLI = {"bins": BINS, "dirs": BIN_DIRS, "model": "", "model_flag": ["-m"], "argv": ["run", "{prompt}"], "sub": 1, "free_only": True}
 	HELPER_PRIORITY = 1
@@ -50,6 +58,67 @@ class OpencodeProvider(Provider):
 	COMMAND_TOOLS = ("bash",)	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("edit", "write", "read")	# tool names whose arguments hold a file path
 	QUOTA_UNKNOWN_LABEL = "No published limit"
+
+	def _service_file(self):
+		"""Return the file in which the OpenCode background service names its address."""
+		state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+		return os.path.join(state, "opencode", "service.json")
+
+	def self_compaction_problem(self):
+		"""The call goes to the background service; a session of a stand-alone server cannot be reached."""
+		try:
+			with open(self._service_file(), encoding="utf-8") as f:
+				url = urllib.parse.urlsplit(json.load(f)["url"])
+			socket.create_connection((url.hostname, url.port), 1).close()
+			return ""
+		except (OSError, ValueError, KeyError, TypeError, AttributeError):
+			return "not possible: no OpenCode background service is running (service.json)"
+
+	def self_compact(self, session_id, nudge, min_tokens, still_wanted, done, ours):
+		"""Compact SESSION_ID on the background service when its newest answer ends with the marker, then prompt NUDGE once."""
+		import urllib.request	# here: no other command pays for the network modules
+
+		direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))	# the service is local: never through a proxy
+
+		def api(path, body=None, timeout=30):
+			"""GET PATH, or POST BODY to it; return the answer's "data"."""
+			request = urllib.request.Request(service["url"].rstrip("/") + path, None if body is None else json.dumps(body).encode(), head)
+			with direct.open(request, timeout=timeout) as response:
+				raw = response.read()
+			return json.loads(raw).get("data") if raw else None
+
+		base = "/api/session/" + urllib.parse.quote(str(session_id), safe="")
+		try:
+			with open(self._service_file(), encoding="utf-8") as f:
+				service = json.load(f)
+			head = {"Content-Type": "application/json"}
+			if service.get("password"):
+				head["Authorization"] = "Basic " + base64.b64encode(("opencode:%s" % service["password"]).encode()).decode()
+			session = api(base)
+			if session.get("parentID") or not ours(session["location"]["directory"]):
+				return False	# a sub-agent's session, or one of another project
+			newest = next((m for m in api(base + "/message?order=desc&limit=20") if m.get("type") in ("user", "assistant", "compaction")), {})
+			text = "".join(c.get("text", "") for c in newest.get("content") or () if c.get("type") == "text")
+			if newest.get("type") != "assistant" or not self.asks_compaction(text):
+				return False
+		except Exception:	# whether this answer asked is not known: no line for it
+			return False
+		used = newest.get("tokens") or {}
+		cache = used.get("cache") or {}
+		if sum(n or 0 for n in (used.get("input"), cache.get("read"), cache.get("write"))) < min_tokens:
+			return "the context is still small"
+		if not still_wanted():
+			return False
+		# an id of our own, ordered by time as the server's are, marks the compaction as asked for by the session
+		link = "msg_%012xsmkself%s" % ((int(time.time() * 1000) * 0x1000) & 0xffffffffffff, os.urandom(4).hex())
+		api(base + "/compact", {"id": link})
+		api("/api/experimental/session/%s/wait" % urllib.parse.quote(str(session_id), safe=""), {}, timeout=600)
+		status = api(base + "/message/" + link).get("status")
+		if status != "completed":
+			raise RuntimeError("the compaction ended %s" % status)
+		done(link)
+		api(base + "/prompt", {"text": nudge})
+		return True
 
 	def effort_args(self, model, effort):
 		"""Select reasoning effort as the model variant for this run."""

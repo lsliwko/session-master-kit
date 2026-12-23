@@ -9,7 +9,9 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from smk.upkeep import ignored_values
 from smk.base.errors import KitError
+from smk.upkeep import facts
 from smk.session import identity
 from smk.dashboard import embedding_queue
 from smk.dashboard import metrics_sqlite
@@ -348,8 +350,10 @@ def serve(port=None, args=()):
 				raise
 		srv.handle_error = lambda request, client_address: restart._handle_server_error(srv, request, client_address)
 		server_v3.started(port, server_id)
+		facts.note(shared.M.STATE, facts.RESTARTS, {"what": "server", "pid": os.getpid(), "port": port, "kit": kit_version})
 		try:
 			print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
+			ignored_values.show(shared.M.CONFIG, shared.M.STATE)
 			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
 				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
 			with embedding_queue.running():

@@ -703,6 +703,13 @@ class Projects(unittest.TestCase):
 		self.assertIn("STATUS: DONE", near.read_text(encoding="utf-8"), "a path from the working folder")
 
 	# ---- registration, briefs, launch ----
+	def test_add_without_a_status_file(self):
+		"""An entry that is added again without a status file keeps its project."""
+		from smk.agents import registry
+		self.procs(row("plain", "alpha", str(self.places["alpha"] / "plain.md")))
+		self.quietly(registry.agent_add, "fixture", "plain", "work", None, me=self.m.session_pid(), quiet=True)
+		self.assertEqual(self.registered("plain")["project_id"], "alpha")
+
 	def test_agent_add(self):
 		"""A job is registered with the file in the project of its task; a path in another project is refused."""
 		self.run_kit("agent-add", "--from", "fixture", "t2-add", "work", "--status", REL + "t2-add.md", "--task", 2)
@@ -1303,7 +1310,7 @@ class Projects(unittest.TestCase):
 				half, half_path = self.decoy("t3-half", "- half\nSTATUS: HANDOFF\n", tasks=[3])
 				ended, path = self.decoy("t3-end", report + "STATUS: DONE\n", tasks=[3], worker_exit=1, worker_rc=0)
 				half, ended = dict(half, project_id=project), dict(ended, project_id=project)
-				self.assertIn("agent t3-half handed off", str(lines(half)))
+				self.assertTrue(any(l.startswith("t3-half handed off") for l in lines(half)))
 				self.assertEqual((loop._agent_final(ended, str(self.home)), loop._completion_text(ended, str(self.home), self.sf._ends_with_report)), ("STATUS: DONE", True))
 				self.assertAlmostEqual(loop._agent_activity(dict(ended, added=None), str(self.home)), path.stat().st_mtime, delta=1)
 				self.assertIsNotNone(loop._clean_worker_report(ended, str(self.home)))
@@ -1665,6 +1672,19 @@ class Projects(unittest.TestCase):
 		env = fake_claude(self.root / "bin2", self.env["PATH"], seen, status)
 		_, err = self.run_kit("agent-run", agent, brief, "--provider", "claude", "--model", "haiku", "--task", task, *args, env=env, ok=ok)
 		return json.loads(seen.read_text(encoding="utf-8")) if seen.is_file() else [], err
+
+	def test_status_file_named_by_a_brief(self):
+		"""A brief that names a status file: one outside the job's status folder is refused; a relative name means the registered file."""
+		for task, other, message in ((1, "alpha", "brief status file is outside the configured status directory"), (3, "alpha", "agent status must be a file inside the project or configured status directory")):
+			with self.subTest(task=task):
+				self.procs()
+				args, err = self.launch("t%d-named" % task, "Status file: %s\n" % (self.places[other] / ("t%d-named.md" % task)).as_posix(), task=task, ok=False)
+				self.assertEqual(args, [])
+				self.assertIn(message, err)
+		mine = self.places["alpha"] / "t2-named.md"
+		self.procs(row("t2-named", "alpha", mine.as_posix(), tasks=[2]))
+		self.launch("t2-named", "Status file: docs/agent-status/t2-named.md\n", task=2, status=mine)
+		self.assertEqual(mine.read_text(encoding="utf-8"), "STATUS: DONE\n")
 
 	def test_working_copy(self):
 		"""A job of an added project may work in a copy inside its own work folder; no other folder outside the project is accepted."""

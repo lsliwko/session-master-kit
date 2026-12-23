@@ -9,7 +9,9 @@ const LIBS = { Alpine: 'Alpine.js', bootstrap: 'Tabler', echarts: 'ECharts', Sor
 const CDN_HOST = 'cdn.jsdelivr.net';
 const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpine's reactive state)
 const drawn = new Map();	// panel id -> what its charts last showed: an unchanged refresh skips the redraw
-const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger'];	// matches LIVE_PANELS of the API
+const narrowed = new WeakMap();	// loaded panel data -> project choice -> its rows of that project
+// Loaded rows are never added, moved to another project or given another state in place: a refresh makes a new data object.
+const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger', 'projects'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
 const LABEL_PANELS = ['tasks', 'questions'];	// their rows carry a project name
 const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
@@ -50,6 +52,12 @@ window.addEventListener('load', function () {
   el.textContent = 'Dashboard libraries could not load from ' + CDN_HOST + ' (' + missing.join(', ') + '); check the network.';
   el.hidden = false;
 });
+
+// The cache lifetime choice of a role row: "" = no choice.
+function cacheChoice(r) {
+  const v = (r.cache && r.cache.offered && r.cache.chosen) || '';
+  return { cacheValue: v, cacheOrig: v };
+}
 
 function fmtK(n) {
   n = Number(n || 0);
@@ -175,10 +183,13 @@ function hint(kind, value) {
   const key = String(value == null ? '' : value).toLowerCase();
   return (HINTS[kind] || {})[key] || cap(kind) + ': ' + cap(key);
 }
-function fmtUsd(n) {
+function fmtUsd(n, unpriced) {
   const value = Number(n);
   if (n == null || Number.isNaN(value)) return '—';
-  return '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const text = '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (!unpriced || !unpriced.length) return text;
+  const note = 'no price: ' + unpriced.join(', ');
+  return value >= 0.005 ? text + ' + ' + note : note;
 }
 function total(rows, key) { return (rows || []).reduce(function (sum, r) { return sum + Number(r[key] || 0); }, 0); }
 // Session start as stored (UTC, no zone) shown in the browser's local time as YYYY-MM-DD HH:MM; anything unparseable stays as it is.
@@ -214,6 +225,15 @@ function compactionRow(e) {
            drop: e.reduction_tokens == null ? '—' : (e.approximate ? '~' : '') + e.reduction_tokens.toLocaleString(),
            pct: e.reduction_pct == null ? '—' : e.reduction_pct + '%', trigger: e.trigger || '—',
            duration: e.duration_ms == null ? '—' : fmtDur(e.duration_ms / 1000) };
+}
+// The history per kind, each with its own list and count (of all entries); "unknown" only when there is one.
+function compactionGroups(d) {
+  const titles = { auto: 'Auto-compaction', self: 'Self-compaction', manual: 'Manual', unknown: 'Unknown' };
+  return Object.keys(titles).map(function (kind) {
+    const count = d.summary.kinds[kind];
+    return { kind: kind, count: count, title: titles[kind] + ' · ' + count, empty: count ? 'Older than the entries listed.' : 'None.',
+             entries: d.entries.filter(function (e) { return e.kind === kind; }) };
+  }).filter(function (g) { return g.kind !== 'unknown' || g.count; });
 }
 function compactionHeadline(d) {
   const s = d.summary, head = s.count + (s.count === 1 ? ' compaction' : ' compactions');
@@ -277,6 +297,7 @@ const HEIGHTS = ['small', 'medium', 'large', 'extra_large'];
 const PANELS = [
   { id: 'questions', title: 'Questions', height: 'large' },
   { id: 'tasks', title: 'Tasks', height: 'large' },
+  { id: 'task-loop', title: 'Task Loop', data: 'tasks', height: 'large', wide: true },
   { id: 'context', title: 'Context window', height: 'large' },
   { id: 'providers', title: 'Providers', height: 'large' },
   { id: 'usage-recent', title: 'Token Usage 1', data: 'usage', chart: true, range: '24h' },
@@ -293,9 +314,14 @@ const PANELS = [
   { id: 'processes', title: 'Processes', height: 'small', hidden: true },
   { id: 'locks', title: 'File locks', height: 'small', hidden: true },
   { id: 'ledger', title: 'Ledger' },
+  { id: 'projects', title: 'Projects' },
 ];
 
 const OVERVIEW = ['context', 'questions', 'tasks', 'providers'];	// panel data behind the strip at the top and the tab title; read also while such a panel is hidden
+
+const LOOP_SECTIONS = [{ kind: 'reminder', label: 'Inbox reminders' }, { kind: 'task', label: 'Scheduled tasks' }];
+// A configured delay in the largest unit that holds it exactly; under two minutes stays in seconds.
+function fmtGap(s) { return s % 60 || s < 180 ? s + ' s' : s / 60 + ' min'; }
 
 // State filter of the Tasks panel.
 const DEPENDENCY_BLOCK_LABEL = 'Blocked by';
@@ -393,6 +419,21 @@ function withoutDroppedLayout(layout, sent, dropped) {
     }).filter(([, child]) => child !== undefined));
   }
   return clean(layout, sent, '/layout');
+}
+
+// LATEST with the changes this page made between SEEN and MINE; what it did not change stays as it is.
+function mergeLayout(latest, seen, mine) {
+  const out = { ...latest };
+  for (const key of new Set([...Object.keys(seen), ...Object.keys(mine)])) {
+    if (JSON.stringify(seen[key]) === JSON.stringify(mine[key])) continue;
+    if (key === 'hidden' && Array.isArray(out[key]) && Array.isArray(mine[key])) {	// panels another page hid or showed stay so
+      const before = seen[key] || [];
+      out[key] = out[key].filter((id) => mine[key].includes(id) || !before.includes(id)).concat(mine[key].filter((id) => !before.includes(id) && !out[key].includes(id)));
+    } else if (mine[key] === undefined) delete out[key];
+    else if (isViewObject(mine[key])) out[key] = mergeLayout(isViewObject(out[key]) ? out[key] : {}, isViewObject(seen[key]) ? seen[key] : {}, mine[key]);
+    else out[key] = mine[key];
+  }
+  return out;
 }
 
 // ---- guided tour (the Tour button in the top bar) ----
@@ -530,12 +571,13 @@ document.addEventListener('alpine:init', function () {
       tasksReview: false,	// "N in review" of the overview strip: a passing filter over the saved task group, not stored (the view settings keep only real groups)
       questionSearch: null, showSearchResults: false,
       taskError: '', tasksRefreshing: false, snapshotPending: false,
-      PANELS: PANELS, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
+      PANELS: PANELS, LOOP_SECTIONS: LOOP_SECTIONS, fmtGap: fmtGap, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
       panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
+      loop: { rows: null, saved: null, config: null, edits: {}, errors: {}, request: 0 },	// Task Loop panel: rows as edited, as saved, provider switches not saved yet
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
       pending: false,	// a timed refresh came due while the tab was hidden; done when it becomes visible
@@ -588,6 +630,7 @@ document.addEventListener('alpine:init', function () {
       applyLayout(saved) {
         this.layout = { order: [], opts: {}, refresh: this.meta.refresh_seconds, ...saved };
         if (!Array.isArray(this.layout.hidden)) this.layout.hidden = PANELS.filter(p => p.hidden).map(p => p.id);	// no saved list: the default one; a saved list, even empty, wins
+        this.layoutSeen = JSON.parse(JSON.stringify(this.layout));
       },
       loadLayout() {
         let saved = viewSettings.layout;
@@ -646,6 +689,11 @@ document.addEventListener('alpine:init', function () {
         return write;
       },
       saveLayout() {
+        let latest = null;
+        try { latest = JSON.parse(localStorage.getItem(this.storageKey())); } catch (e) { /* this page's own layout */ }
+        const mine = JSON.parse(JSON.stringify(this.layout)), seen = this.layoutSeen;
+        if (isViewObject(latest) && JSON.stringify(latest) !== JSON.stringify(seen)) this.applyLayout(mergeLayout(latest, seen, mine));
+        else this.layoutSeen = mine;
         const layout = JSON.stringify(this.layout);
         this.storeLayout(layout);
         this.queueView('layout', layout);
@@ -674,7 +722,7 @@ document.addEventListener('alpine:init', function () {
         this.layout.opts[id] = { ...(isViewObject(opts) ? opts : {}), [key]: value };
         this.saveLayout();
         this.$nextTick(() => this.drawCharts());
-        if (key === 'range' || key === 'provider' || key === 'project') this.refresh();
+        if (key === 'range' || key === 'provider' || key === 'project' && !LABEL_PANELS.includes(id)) this.refresh();
       },
       toggleTheme() {
         this.theme = this.theme === 'dark' ? 'light' : 'dark';
@@ -741,6 +789,9 @@ document.addEventListener('alpine:init', function () {
         const defaults = PANELS.map(p => p.id);
         const saved = Array.isArray(this.layout.order) ? this.layout.order.filter(id => defaults.includes(id)) : [];
         const order = saved.length ? saved : [...defaults, ...panels.keys()];
+        defaults.forEach((id, i) => {	// a panel the saved order does not know follows its nearest default predecessor
+          if (!order.includes(id)) order.splice(order.indexOf(defaults.slice(0, i).reverse().find(p => order.includes(p))) + 1, 0, id);
+        });
         new Set(order).forEach(id => { if (panels.has(id)) grid.appendChild(panels.get(id)); });
         Sortable.create(grid, {
           handle: '.card-header', draggable: '[data-panel]', animation: 150, filter: 'select,input,button,a,label', preventOnFilter: false,
@@ -827,9 +878,10 @@ document.addEventListener('alpine:init', function () {
         const specs = PANELS.filter(p => !this.isHidden(p.id) || OVERVIEW.includes(p.id)).map(p => p.id);
         this.schedule();
         await Promise.all([
-          this.load(specs.filter(s => LIVE.includes(s)), 'live', READ_TIMEOUT_MS),
+          this.loadLoop(),
+          this.load(specs.filter(s => LIVE.includes(s) || s === 'task-loop'), 'live', READ_TIMEOUT_MS),
           this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS),
-          this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite')), 'stats', STATS_TIMEOUT_MS),
+          this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop')), 'stats', STATS_TIMEOUT_MS),
         ]);
       },
       // Equal chart ranges can have different owners. Cache versions and responses under the same scoped key.
@@ -900,7 +952,7 @@ document.addEventListener('alpine:init', function () {
               this.panels[s + query] = p; this.receivedAt[s + query] = Date.now();
             }
           });
-          if (!failed.includes('questions') && got.questions && (!got.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
+          if (!failed.includes('questions') && got.questions && !got.questions.unchanged) this.refreshQuestion();
           if (!failed.includes('tasks') && got.tasks) this.refreshTaskStar();
           this.restoreViewFilters().catch(function () {});
           if (!failed.length) result.at = res.generated_at;
@@ -945,10 +997,24 @@ document.addEventListener('alpine:init', function () {
         return true;
       },
       reloadPage() { location.reload(); },
-      d(id) {
+      loaded(id) {
         const p = PANELS.find(function (x) { return x.id === id; });
         const entry = this.panels[this.panelKey(p)];
         return entry ? entry.data : null;
+      },
+      // Tasks and questions are loaded for all projects; the panel's project filter is applied here.
+      d(id) {
+        const data = this.loaded(id);
+        if (!data || !LABEL_PANELS.includes(id) || !this.projectParam(id, false, true)) return data;
+        const choice = this.projectChoice(id), known = narrowed.get(data) || new Map();
+        if (!known.has(choice)) narrowed.set(data, known.set(choice, this.narrow(id, data)));
+        return known.get(choice);
+      },
+      narrow(id, data) {
+        const mine = rows => (rows || []).filter(x => this.inProject(x, id));
+        if (id === 'questions') return { ...data, open: mine(data.open), other: mine(data.other) };
+        const open = mine(data.open);
+        return { ...data, open, recent_done: mine(data.recent_done), in_review: open.filter(t => t.state === 'review').length };
       },
 
       extra(spec) { return this.panels[spec + this.projectParam('efficiency')]?.data || null; },	// data of an `also` panel
@@ -1077,6 +1143,16 @@ document.addEventListener('alpine:init', function () {
         document.getElementById('dlg').addEventListener('hidden.bs.modal', go, { once: true });
         this.closeModal();
       },
+      // The box shows the saved value: it changes only when the server has saved the new one.
+      setCommit(row, box) {
+        const on = box.checked;
+        box.checked = row.git === 'commit';
+        const send = async () => {
+          if (!await this.act('POST', '/git-setting', { server_id: this.meta.server_id, project: row.key, commit: on, stamp: row.stamp })) this.refresh();
+        };
+        if (on) this.askConfirm('Commit and push', 'SMK will commit and push in ' + row.name + ' (' + row.path + ').', 'Switch on', send);
+        else send();
+      },
       // Runs an API write, shows its message, refreshes the panels. Returns the data, or null on failure (message shown).
       async act(method, path, body, okText) {
         this.busy = true;
@@ -1127,7 +1203,6 @@ document.addEventListener('alpine:init', function () {
       // Typed input of the open dialog as one string; the panel-options dialog applies its choices at once and is never "unsaved".
       inputsState() {
         if (this.modal.kind === 'panel' || this.modal.kind === 'questionSearch') return '';
-        if (this.modal.kind === 'nudges') return JSON.stringify(this.modal.rows);
         if (this.modal.kind === 'question') {
           const m = this.modal;
           return JSON.stringify([m.answer, m.option, m.topic.trim() === m.question.topic ? null : m.topic, m.titleEdit && m.titleDraft.trim() !== m.question.title ? m.titleDraft : null]);
@@ -1146,6 +1221,7 @@ document.addEventListener('alpine:init', function () {
           else if (m.kind === 'question' || m.kind === 'addQuestion') {
             sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
               topic: m.topic, bookmarked: m.bookmarked, continuous: m.continuous, option: m.option, revision: m.question?.revision,
+              showEarlier: m.showEarlier,
               scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
           }
         } catch (e) { /* storage disabled: the unsaved-input warning still applies */ }
@@ -1156,8 +1232,15 @@ document.addEventListener('alpine:init', function () {
         if (!s) return;
         if (s.kind === 'task') await this.openTask(s.id);
         else if (s.kind === 'question' || s.kind === 'addQuestion') {
-          if (s.kind === 'question') await this.openQuestion(s.id);
-          else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '', bookmarked: false, continuous: false });
+          // The dialog can scroll only once it is shown.
+          document.getElementById('dlg').addEventListener('shown.bs.modal', () => {
+            if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
+            document.querySelector('#dlg .modal-body').scrollTop = s.scroll;
+          }, { once: true });
+          if (s.kind === 'question') {
+            await this.openQuestion(s.id);
+            if (s.showEarlier) this.modal.showEarlier = true;	// before the dialog shows: the position counts from the first message
+          } else this.openModal('addQuestion', { answer: '', project: s.project || this.defaultProjectChoice(), topic: '', bookmarked: false, continuous: false });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
             this.modal.answer = s.answer;
@@ -1165,8 +1248,6 @@ document.addEventListener('alpine:init', function () {
             if (s.option && s.revision === this.modal.question?.revision) this.modal.option = s.option;
             if (s.bookmarked === true && !s.id) this.modal.bookmarked = true;
             if (s.continuous === true && !s.id) this.modal.continuous = true;
-            const body = document.querySelector('#dlg .modal-body');
-            if (body) body.scrollTop = s.scroll;
           }, 100);	// after the snapshot: counts as typed
         }
       },
@@ -1218,8 +1299,9 @@ document.addEventListener('alpine:init', function () {
         else select.value = value;
       },
       UNDECIDED: '(master decides)',	// ledger.PROJECT_UNDECIDED
-      projectParam(id, first = false) {
-        let key = PROJECT_PANELS.includes(id) && this.projectChoice(id);
+      // The server is asked for one project only where the page cannot filter the rows itself (`server`: a search, too).
+      projectParam(id, first = false, server = false) {
+        let key = PROJECT_PANELS.includes(id) && (server || !LABEL_PANELS.includes(id)) && this.projectChoice(id);
         // With a list of names the label panels ask by name; the others only know folders and ask by key.
         const named = !!(key && this.meta.project_names);
         if (named && !LABEL_PANELS.includes(id)) key = this.folderKey(key);
@@ -1332,7 +1414,6 @@ document.addEventListener('alpine:init', function () {
         const opts = this.layout.opts.tasks;
         this.layout.opts.tasks = { ...(isViewObject(opts) ? opts : {}), group: 'all', project: '', onlyProvider: '' };
         this.saveLayout();
-        this.refresh();
       },
       recentShown() {
         const d = this.d('tasks');
@@ -1468,7 +1549,7 @@ document.addEventListener('alpine:init', function () {
           const pfx = t.tokens_source === 'session' || t.tokens_source === 'session-share' ? '~' : '', bits = [];
           if (t.tokens_fresh != null && t.tokens_source !== 'run') bits.push('fresh ' + fmtK(t.tokens_fresh));
           if (t.tokens_output != null) bits.push('out ' + fmtK(t.tokens_output));
-          if (t.tokens_est_usd >= 0.005) bits.push('est. $' + Number(t.tokens_est_usd).toFixed(2));
+          if (t.tokens_est_usd >= 0.005 || t.tokens_unpriced) bits.push('est. ' + fmtUsd(t.tokens_est_usd || 0, t.tokens_unpriced));
           const fresh = t.tokens_source === 'run';	// measured fresh usage of linked runs: no cache, not a ledger record
           if (fresh) bits.push('measured from linked runs, cache not included');
           else if (t.tokens_source === 'mixed') bits.push('ledger ' + fmtK(t.tokens_ledger || 0) + ' + measured fresh ' + fmtK(t.tokens_measured || 0));
@@ -1543,7 +1624,7 @@ document.addEventListener('alpine:init', function () {
         m.error = '';
         m.result = null;
         try {
-          const data = await api('GET', '/questions/search?q=' + encodeURIComponent(query) + this.projectParam('questions'));
+          const data = await api('GET', '/questions/search?q=' + encodeURIComponent(query) + this.projectParam('questions', false, true));
           if (this.modal !== m || project !== this.projectChoice('questions')) return;
           this.questionSearch = { query, project, items: data.items };
           m.result = data.items.filter(q => this.inProject(q, 'questions'));
@@ -1557,7 +1638,7 @@ document.addEventListener('alpine:init', function () {
       },
       /** Find the current panel summary for a conversation. */
       questionRow(n) {
-        const rows = this.d('questions');
+        const rows = this.loaded('questions');
         return rows?.open.find(q => q.id === n) || rows?.other?.find(q => q.id === n);
       },
       questionRef(n) {
@@ -1587,6 +1668,16 @@ document.addEventListener('alpine:init', function () {
         if (q.turn === 'author' && this.questionHasReply(q)) return 'Needs your choice';
         return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
       },
+      // Messages hidden above the latest exchange: it starts at the last author message, and holds two messages when that one is the newest.
+      earlierMessages() {
+        const all = this.modal.question.messages, last = all.map((m) => m.side).lastIndexOf('author');
+        if (this.modal.showEarlier) return 0;
+        return Math.max(0, last < 0 ? all.length - 1 : Math.min(last, all.length - 2));
+      },
+      // The row button: a decision of the author comes before a reply that only waits to be read.
+      questionUnreadReply(q) { return this.questionHasReply(q) && !q.read; },
+      questionAction(q) { return q.turn === 'author' ? 'Answer' : this.questionUnreadReply(q) ? 'Read reply' : this.questionState(q); },
+      questionActionClass(q) { return q.turn === 'author' ? 'btn-primary' : this.questionUnreadReply(q) ? 'btn-outline-primary' : 'btn-outline-secondary'; },
       questionReadLabel(q) { return q.read ? 'Mark as Unread' : 'Mark as Read'; },
       async toggleQuestionRead(q, button) {
         if (this.busy || q.read == null) return;
@@ -1617,13 +1708,13 @@ document.addEventListener('alpine:init', function () {
         }
       },
       taskRow(n) {
-        const d = this.d('tasks');
+        const d = this.loaded('tasks');
         return d?.open.find(t => t.id === n) || d?.recent_done.find(t => t.id === n);
       },
-      /** The star of the open dialog follows the lists. They hold every open and every bookmarked task, unless they are read for one project only. */
+      /** The star of the open dialog follows the lists. They hold every open and every bookmarked task. */
       refreshTaskStar() {
         const task = this.modal.task, row = task && this.taskRow(task.id);
-        if (row || (task && !this.projectParam('tasks'))) task.bookmarked = !!row?.bookmarked;
+        if (task) task.bookmarked = !!row?.bookmarked;
       },
       /** Share a saved task bookmark between the lists and the open dialog. */
       async toggleTaskBookmark(t) {
@@ -1655,7 +1746,7 @@ document.addEventListener('alpine:init', function () {
           q.decision_export = row.decision_export;
           return;
         }
-        if (!force && !row && !q.bookmarked && !this.projectParam('questions')) return;
+        if (!force && !row && !q.bookmarked) return;
         try {
           const next = await api('GET', '/questions/' + q.id);
           if (this.modal !== m || next.revision < m.question.revision) return;
@@ -1766,9 +1857,10 @@ document.addEventListener('alpine:init', function () {
       questionFileUrl(reference) {
         return API + '/questions/' + this.modal.question.id + '/file?reference=' + encodeURIComponent(reference);
       },
-      /** Open a saved path on the dashboard host without changing the question or its draft. */
+      /** A Markdown file keeps the link's own action: its text in a new browser tab.
+       *  Open a saved path on the dashboard host without changing the question or its draft. */
       async openQuestionPath(event, reference) {
-        if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        if (/\.md$/i.test(reference) || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
             !['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)) return;
         event.preventDefault();
         try {
@@ -1783,7 +1875,7 @@ document.addEventListener('alpine:init', function () {
       async openQuestion(id, answer = '') {
         try {
           const question = await api('GET', '/questions/' + id);
-          this.openModal('question', { question, answer: question.options.includes(answer) ? answer : '', topic: question.topic, option: '', titleEdit: false, titleDraft: '' });
+          this.openModal('question', { question, answer: question.options.includes(answer) ? answer : '', topic: question.topic, option: '', titleEdit: false, titleDraft: '', showEarlier: false });
         } catch (e) { this.toast(e.message, 'danger'); }
       },
 
@@ -1813,12 +1905,49 @@ document.addEventListener('alpine:init', function () {
         this.act('PATCH', '/settings', body);
       },
       settings(body, okText) { return this.act('PATCH', '/settings', body, okText); },
+      // A threshold field that was refused shows the saved value again; only the changed one is sent.
+      async saveThreshold(key, box) {
+        const settings = this.d('providers').settings, label = key === 'warn_below_pct' ? 'Warn below %' : 'Skip below %';
+        const { min, max, step } = settings.value_limits.threshold, text = box.value.trim(), value = Number(text);
+        try {
+          if (text === '' || !(value >= min && value <= max) || +value.toFixed(1) !== value) {
+            throw new Error(`enter a number from ${min} to ${max} in steps of ${step}.`);
+          }
+          const saved = await api('PATCH', '/settings', { quota_thresholds: { [key]: value } });
+          settings.quota_thresholds = saved.quota_thresholds;
+          this.toast('Saved');
+          this.refresh();
+        } catch (e) { this.toast(`${label} was not saved: ${e.message}`, 'danger'); }
+        delete box.dataset.typed;
+        box.value = this.d('providers').settings.quota_thresholds[key];
+      },
+      // Why a percentage field cannot be saved, in plain words; '' when it can. An optional field may stay empty.
+      percentError(id, label, name, optional) {
+        const box = document.getElementById(id), { min, max } = this.d('providers').settings.value_limits[name];
+        const text = box.value.trim();
+        if (!box.validity.badInput && (text === '' ? optional : Number(text) >= min && Number(text) <= max)) return '';
+        return `${label} must be a number from ${min} to ${max}.`;
+      },
+      submitQuota() {
+        const m = this.modal, at = document.getElementById('quota-resets');
+        m.error = this.percentError('quota-remaining', 'Remaining %', 'remaining', false)
+          || (at.validity.badInput ? 'Resets at: enter a full date and time, or leave it empty.' : '');
+        if (m.error) return;
+        return this.submitModal('PUT', '/providers/' + m.pc.id + '/quota', Object.assign({}, m.quota, { resets_at: this.isoWithOffset(m.quota.resets_at) }));
+      },
       async setAgentLaunchMode(id, select) {
         this.modal.error = '';
         const saved = await this.settings({ agent_launch_modes: { [id]: select.value } });
         const settings = this.d('providers').settings;
         if (saved) settings.agent_launch_modes = saved.agent_launch_modes;
         else select.value = settings.agent_launch_modes[id];
+      },
+      async setSelfCompaction(box) {
+        const on = box.checked;
+        const saved = await this.settings({ self_compaction: on });
+        if (!saved) { box.checked = !on; return; }
+        const panel = this.d('context');
+        if (panel && panel.context.self_compaction) panel.context.self_compaction.enabled = saved.self_compaction;
       },
       async setSemanticSearch(key, box) {
         const on = box.checked;
@@ -1880,9 +2009,9 @@ document.addEventListener('alpine:init', function () {
       },
       openRules(pc) {
         const dflt = (this.d('providers').settings.default_provider_rules || {})[pc.id] || {};
-        const rule = { instructions: pc.instructions || '', complexity: pc.complexity || '', task_loop_enabled: !!pc.task_loop_enabled,
-          low_below_pct: pc.low_below_pct == null ? '' : pc.low_below_pct, low_instructions: pc.low_instructions || '' };
-        const limits = (pc.limits || []).map(function (r) { return Object.assign({}, r, { value: String(r.value), orig: String(r.value) }); });
+        const rule = { instructions: pc.instructions || '', complexity: pc.complexity || '',
+          low_below_pct: pc.low_below_pct ?? pc.low_below_saved ?? '', low_instructions: pc.low_instructions || '' };
+        const limits = (pc.limits || []).map(function (r) { return Object.assign({}, r, { value: String(r.value), orig: String(r.value) }, cacheChoice(r)); });
         this.openModal('rules', { pc: pc, dflt: dflt, rule: rule, orig: Object.assign({}, rule), limits: limits, note: '' });
         // Opening the dialog counts as seeing the recommendations: the badge on the provider row goes away.
         if ((pc.new_limits || []).length) api('POST', '/providers/' + pc.id + '/context-limits-seen', {}).then(() => this.refresh()).catch(function () {});
@@ -1893,6 +2022,8 @@ document.addEventListener('alpine:init', function () {
       // Saves only what the user changed: typed context limits (POST .../context-limits, checked first) and the other fields (PATCH /settings).
       async submitRules(clear) {
         const m = this.modal, r = {}, typed = {};
+        m.error = clear ? '' : this.percentError('rule-low', 'Low below (%)', 'low_below', true);
+        if (m.error) return;
         Object.keys(m.rule).forEach(function (k) {
           let v = m.rule[k];
           if (k === 'low_below_pct') v = (v === '' || v == null) ? null : Number(v);
@@ -1902,6 +2033,7 @@ document.addEventListener('alpine:init', function () {
         m.limits.forEach(function (x) {
           const v = x.value.trim().toLowerCase().replace(/[, ]/g, '');
           if (v !== x.orig) typed[x.role] = v === '' ? null : /^\d+$/.test(v) ? Number(v) : v;
+          if (x.cacheValue !== x.cacheOrig) typed[x.role + '_cache'] = x.cacheValue || null;
         });
         if (!Object.keys(r).length && !Object.keys(typed).length) { this.closeModal(); return; }
         this.busy = true;
@@ -1919,7 +2051,24 @@ document.addEventListener('alpine:init', function () {
         try {
           const res = await api('POST', '/providers/' + m.pc.id + '/context-limits', { limits: { [r.role]: 'recommended' } });
           const row = (res.limits || []).find(function (x) { return x.role === r.role; });
-          if (row) Object.assign(r, row, { value: String(row.value), orig: String(row.value) });
+          if (row) Object.assign(r, row, { value: String(row.value), orig: String(row.value) });	// an unsaved cache choice stays
+          m.note = res.message; m.error = '';
+          this.refresh();
+          if (clean) this.$nextTick(() => { this.pristine = this.inputsState(); });
+        } catch (e) { m.error = e.message; } finally { this.busy = false; }
+      },
+      cacheText(c) {
+        if (!c.offered) return c.note + (c.recommended ? ' (recommended ' + c.recommended + ')' : '');
+        return 'In use: ' + (c.in_use || 'host default') + '. Recommended: ' + (c.recommended || 'none yet') + '. ' + c.reason;
+      },
+      // The Apply button of one cache lifetime: saves and writes the recommended value at once.
+      async applyCache(r) {
+        const m = this.modal, clean = !this.isDirty();
+        this.busy = true;
+        try {
+          const res = await api('POST', '/providers/' + m.pc.id + '/context-limits', { limits: { [r.role + '_cache']: r.cache.recommended } });
+          const row = (res.limits || []).find(function (x) { return x.role === r.role; });
+          if (row) Object.assign(r, { cache: row.cache }, cacheChoice(row));
           m.note = res.message; m.error = '';
           this.refresh();
           if (clean) this.$nextTick(() => { this.pristine = this.inputsState(); });
@@ -1943,7 +2092,7 @@ document.addEventListener('alpine:init', function () {
       },
       openQuota(pc) {
         const q = pc.quota || {};
-        this.openModal('quota', { pc: pc, quota: { remaining_pct: q.remaining_pct == null ? '' : q.remaining_pct, window: q.window || 'weekly', resets_at: this.localDateTime(q.resets_at) } });
+        this.openModal('quota', { pc: pc, quota: { remaining_pct: q.remaining_pct == null ? '' : q.remaining_pct, window: q.window || 'weekly', resets_at: new Date(this.localDateTime(q.resets_at)) > new Date() ? this.localDateTime(q.resets_at) : '' } });
       },
 
       // ---- agents, notes, sqlite ----
@@ -1974,6 +2123,7 @@ document.addEventListener('alpine:init', function () {
       compactionTitle,
       compactionRow,
       compactionHeadline,
+      compactionGroups,
       // Opens the compaction history of the master ("master") or of a sub-agent ("agent:NAME"); the list is fetched only now.
       async openCompactions(key, label) {
         this.openModal('compactions', { label: label, data: null, loading: true });
@@ -2051,23 +2201,50 @@ document.addEventListener('alpine:init', function () {
         const n = this.d('notes');
         this.submitModal('POST', '/notes/' + this.modal.note.note_id + '/comments', { text: this.modal.text, fence: n.fence, server_id: this.meta.server_id }, 'Comment saved');
       },
-      async openNudges() {
-        this.openModal('nudges', { rows: null });
-        const m = this.modal;
+      // ---- Task Loop panel ----
+      // The rows with a number and a unit beside the stored seconds.
+      nudgeRows(rows) {
+        return rows.map(row => {
+          if (row.seconds === null) return row;
+          const unit = row.seconds % 3600 === 0 ? 3600 : row.seconds % 60 === 0 || row.min_seconds ? 60 : 1;
+          return { ...row, unit, amount: this.nudgeAmount(row.seconds, unit) };
+        });
+      },
+      nudgeBody(rows) {
+        return rows.map(r => {
+          const { amount, unit, ...row } = r;
+          return row.seconds === null ? row : { ...row, seconds: this.nudgeSeconds(r) };
+        });
+      },
+      loopRowsDirty() { return !!this.loop.rows && JSON.stringify(this.loop.rows) !== this.loop.saved; },
+      loopDirty() { return this.loopRowsDirty() || Object.keys(this.loop.edits).length > 0; },
+      showLoopRows(rows) {
+        const next = this.nudgeRows(rows), text = JSON.stringify(next);
+        if (text === this.loop.saved && !this.loopRowsDirty()) return;
+        this.loop.saved = text;
+        this.loop.rows = next;
+      },
+      // Read with each refresh; unsaved rows are never replaced, and only the latest read counts.
+      async loadLoop() {
+        if (this.isHidden('task-loop') || this.loopRowsDirty()) return;
+        const request = ++this.loop.request;
         try {
-          const { rows } = await api('GET', '/task-loop/nudges');
-          if (this.modal !== m) return;
-          m.rows = rows.map(row => {
-            if (row.seconds === null) return row;
-            const unit = row.seconds % 3600 === 0 ? 3600 : row.seconds % 60 === 0 || row.min_seconds ? 60 : 1;
-            return { ...row, unit, amount: this.nudgeAmount(row.seconds, unit) };
-          });
-          this.pristine = this.inputsState();
-        } catch (e) { if (this.modal === m) m.error = e.message; }
+          const data = await api('GET', '/task-loop/nudges');
+          if (request !== this.loop.request || this.loopRowsDirty()) return;
+          this.loop.config = data.config || null;
+          this.loop.maxSeconds = data.max_seconds;
+          this.showLoopRows(data.rows);
+          delete this.loop.errors.rows;
+        } catch (e) { if (request === this.loop.request) this.loop.errors.rows = e.message; }
+      },
+      setLoopProvider(pc, on) {
+        if (on === !!pc.task_loop_enabled) delete this.loop.edits[pc.id];
+        else this.loop.edits[pc.id] = on;
+        if (!Object.keys(this.loop.edits).length) delete this.loop.errors.providers;
       },
       addNudge() {
         const id = 'custom_' + Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, '0')).join('');
-        this.modal.rows.push({ id, kind: 'reminder', source: 'user', enabled: true, text: '', seconds: 3600, unit: 3600, amount: 1 });
+        this.loop.rows.push({ id, kind: 'reminder', source: 'user', enabled: true, text: '', seconds: 3600, unit: 3600, amount: 1 });
         this.$nextTick(() => document.getElementById('nudge-' + id)?.focus());
       },
       // The number shown for S seconds. Four decimals are enough to get whole seconds back from minutes and hours.
@@ -2090,19 +2267,54 @@ document.addEventListener('alpine:init', function () {
         if (s === r.seconds) return '';
         if (r.min_seconds && s < r.min_seconds) return 'Too short: a scheduled task needs ' + r.min_seconds / 60 + ' minutes or more between runs.';
         if (s < 1) return 'Too short: use 1 second or more.';
+        if (s > this.loop.maxSeconds) return 'Too long: use at most ' + this.loop.maxSeconds + ' seconds.';
         return Number.isInteger(s) ? '' : 'Use whole seconds.';
       },
-      async saveNudges() {
-        const m = this.modal;
-        const rows = m.rows.map(r => {
-          const { amount, unit, ...row } = r;
-          return row.seconds === null ? row : { ...row, seconds: this.nudgeSeconds(r) };
-        });
-        const saved = await this.act('PATCH', '/task-loop/nudges', { rows }, 'Task loop settings saved');
-        if (!saved) return;
-        const docs = saved.rows.find(r => r.id === 'doc_consolidation');
-        if (docs && this.d('sqlite')) this.d('sqlite').suggest_doc_consolidations = docs.enabled;
-        if (this.modal === m) { this.pristine = null; this.closeModal(); }
+      intervalRange(r) { return 'From ' + (r.min_seconds || 1) + ' to ' + this.loop.maxSeconds + ' seconds'; },
+      // Only what this page changed: the changed fields of a row, the whole row when it is new or gone on the server, and the deleted ids.
+      nudgeChanges(server) {
+        const byId = rows => new Map(this.nudgeBody(rows).map(r => [r.id, r]));
+        const old = byId(JSON.parse(this.loop.saved)), mine = byId(this.loop.rows);
+        const changes = [];
+        for (const [id, row] of mine) {
+          const was = old.get(id), fields = was ? ['text', 'enabled', 'seconds'].filter(k => row[k] !== was[k]) : [];
+          if (was && !fields.length) continue;
+          const whole = !was || !server.some(r => r.id === id);
+          changes.push(whole ? row : { id, ...Object.fromEntries(fields.map(k => [k, row[k]])) });
+        }
+        return { changes, deleted: [...old.keys()].filter(id => !mine.has(id)) };
+      },
+      cancelLoop() {
+        if (this.loop.saved !== null) this.loop.rows = JSON.parse(this.loop.saved);
+        this.loop.edits = {};
+        this.loop.errors = {};
+        this.loadLoop();
+      },
+      // Each part is saved on its own, so one refusal leaves the other saved and says which one failed.
+      async saveLoop() {
+        this.busy = true;
+        this.loop.errors = {};
+        ++this.loop.request;	// a read still on its way is older than this save
+        const bad = this.loopRowsDirty() && this.loop.rows.find(r => this.nudgeError(r) || (r.kind !== 'special' && !r.text.trim()));
+        if (bad) this.loop.errors.rows = 'Reminders and notices not saved: ' + (bad.title || bad.text.trim() || 'New reminder') + ': ' + (this.nudgeError(bad) || 'Enter the text.');
+        else if (this.loopRowsDirty()) {
+          try {
+            const server = (await api('GET', '/task-loop/nudges')).rows;
+            const data = await api('PATCH', '/task-loop/nudges', this.nudgeChanges(server));
+            this.showLoopRows(data.rows);
+          } catch (e) { this.loop.errors.rows = 'Reminders and notices not saved: ' + e.message; }
+        }
+        const edits = Object.entries(this.loop.edits);
+        if (edits.length) {
+          try {
+            await api('PATCH', '/settings', { provider_rules: Object.fromEntries(edits.map(([id, on]) => [id, { task_loop_enabled: on }])) });
+            for (const pc of this.catalog()) if (pc.id in this.loop.edits) pc.task_loop_enabled = this.loop.edits[pc.id];
+            this.loop.edits = {};
+          } catch (e) { this.loop.errors.providers = 'Provider switches not saved: ' + e.message; }
+        }
+        this.busy = false;
+        if (!Object.keys(this.loop.errors).length) this.toast('Task loop settings saved');
+        this.refresh();
       },
       async openConsolidations() {
         this.openModal('consolidations', { entries: null });
@@ -2144,7 +2356,7 @@ document.addEventListener('alpine:init', function () {
         }
         return n ? (rows || []).slice(0, n) : rows || [];
       },
-      // Every green reply stays above the topic groups, newest reply first, outside the ordinary row limit: [pinned, others].
+      // Every master reply stays above the topic groups, newest reply first, outside the ordinary row limit: [pinned, others].
       questionOrder(rows) {
         const answered = [], others = [];
         for (const q of rows) (this.questionPinned(q) ? answered : others).push(q);

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 
+from smk.base import bounds
 from smk.dashboard import actions_core
 from smk.dashboard import shared
 from smk.dashboard import task_tokens
@@ -105,8 +106,13 @@ def _edit_task(tid, title, description, changes=None):
 	changes = changes or {}
 	if changes.get("version", task["edit_version"]) != task["edit_version"]:
 		return False, "Task changed while editing. Refresh and try again."
-	if not isinstance(title, str) or not isinstance(description, str) or not title.strip() or len(title) > 200 or len(description) > 4000:
-		return False, "Enter a title of up to 200 characters and a description of up to 4000 characters"
+	if not isinstance(title, str) or not isinstance(description, str) or not title.strip():
+		return False, "Enter a title and a description as text"
+	try:
+		bounds.check_length("title", title, bounds.TITLE_MAX, task.get("title"))
+		bounds.check_length("description", description, bounds.TEXT_MAX, task.get("task"))
+	except ValueError as ex:
+		return False, str(ex)
 	n = task["id"]
 	fields = ["--title", title, "--text", description.strip() or title]
 	if "after" in changes and changes["after"] != task.get("after", ""):
@@ -116,7 +122,7 @@ def _edit_task(tid, title, description, changes=None):
 		fields += ["--after", after.strip() or "none"]
 	if changes.get("category"):
 		if changes["category"] not in shared.ledger.T_CATEGORIES:
-			return False, "Invalid task category"
+			return False, "Invalid task category (allowed: %s)" % ", ".join(shared.ledger.T_CATEGORIES)
 		fields += ["--category", changes["category"]]
 	if "project" in changes:
 		try:
@@ -130,11 +136,8 @@ def _edit_task(tid, title, description, changes=None):
 		progress += ["--importance", changes["importance"]]
 	if "est" in changes:
 		est = str(changes["est"]).strip()
-		try:
-			if not callable(getattr(shared.TP, "parse_duration", None)) or len(est) > 30 or not est or shared.TP.parse_duration(est) > 2**63 - 1:
-				return False, "Enter an estimate such as 30m or 2h"
-		except (ValueError, OverflowError):
-			return False, "Invalid estimate"
+		if not callable(getattr(shared.TP, "parse_duration", None)) or len(est) > 30 or not est:
+			return False, "Enter an estimate such as 30m or 2h"
 		progress += ["--est", est]
 	override = None
 	provider = changes.get("provider", task["override_provider"])

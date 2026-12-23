@@ -34,6 +34,8 @@ def _with_request_windows(stats_rows, request_windows, now=None):
 				measured[window] = dict(
 					fresh=metrics_runs._stats_fresh(row) if present else 0, total_in=int(shared.ledger.num(row.get("total_in"))) if present else 0,
 					est_usd=metrics_sqlite._registry().estimate_usd(row, shared.M.CONFIG.get("pricing")) if present else 0.0, sessions=int(present))
+				if present:
+					shared.P.mark_unpriced(measured[window], shared.P.unpriced(row, shared.M.CONFIG.get("pricing")))
 			result.append(dict(row, _request_windows=measured))
 	result.extend(row for path, row in request_windows.items() if path not in claimed)
 	return result
@@ -61,13 +63,14 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 	transcripts = [r for r in stats_rows if not (r.get("_native") or r.get("_request_windows"))]
 	providers = {}
 
-	def provider_usage(provider, window, tokens, usd, sessions):
+	def provider_usage(provider, window, tokens, usd, sessions, unpriced=()):
 		"""Accumulate the same measured usage for the Providers panel and local budgets."""
 		if not provider or provider == "?":
 			return
 		values = providers.setdefault(provider, {})
 		for key, amount in (("tokens_" + window, tokens), ("usd_" + window, usd)):
 			values[key] = values.get(key, 0) + amount
+		shared.P.mark_unpriced(values, unpriced, "unpriced_" + window)
 		if window == "7d":
 			values["sessions_7d"] = values.get("sessions_7d", 0) + sessions
 
@@ -77,8 +80,9 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		sec, _, totals = shared.M.report_data(lo, hi, overlap=True, events=events, stats_rows=transcripts)
 		split = sec["provider"]
 		for provider, tokens in split["tokens"].items():
-			provider_usage(provider, window, tokens, split["usd"].get(provider, 0.0), split["count"].get(provider, 0))
-		master_tokens, master_usd = 0, 0.0
+			provider_usage(provider, window, tokens, split["usd"].get(provider, 0.0), split["count"].get(provider, 0),
+			               split.get("unpriced", {}).get(provider))
+		master_tokens, master_usd, master_unpriced = 0, 0.0, []
 		for row in stats_rows:
 			measured = row.get("_native") or row.get("_request_windows")
 			if measured:
@@ -88,7 +92,9 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 				kind = "reviews" if row.get("kind") == "review" else ("sessions" if row.get("kind") == "session" else "agents")
 				totals[kind] += part["sessions"]
 				tokens, usd = part["fresh"], part["est_usd"]
-				provider_usage(row.get("provider") or metrics_sqlite._registry().DEFAULT_PROVIDER, window, tokens, usd, part["sessions"])
+				names = part.get("unpriced", [])
+				shared.P.mark_unpriced(totals, names)
+				provider_usage(row.get("provider") or metrics_sqlite._registry().DEFAULT_PROVIDER, window, tokens, usd, part["sessions"], names)
 			else:
 				if row.get("kind") != "session":
 					continue
@@ -96,9 +102,12 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 				if start is None or start >= hi or end < lo:
 					continue
 				tokens, usd = metrics_runs._stats_fresh(row), metrics_sqlite._registry().estimate_usd(row, shared.M.CONFIG.get("pricing"))
+				names = shared.P.unpriced(row, shared.M.CONFIG.get("pricing"))
 			if id(row) in masters and id(row) not in stats_label:
 				master_tokens += tokens
 				master_usd += usd
+				master_unpriced += names
+		shared.P.mark_unpriced(sec["category"].setdefault("unpriced", {}), master_unpriced, "master")
 		return sec, totals, master_tokens, master_usd
 
 	sec_day, ov_day, day_master, day_cost = breakdown(day_lo, "24h")
@@ -114,6 +123,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		if provider in ("", "?"):
 			provider = metrics_sqlite._registry().infer_provider_from_model(model) or "unknown"
 		cost = metrics_sqlite._registry().estimate_usd({"model": model, "input": tokens}, shared.M.CONFIG.get("pricing"))
+		names = shared.P.unpriced({"model": model, "provider": provider, "input": tokens}, shared.M.CONFIG.get("pricing"))
 		if tokens and week_lo <= ts <= now:
 			ledger_fallback.append(dict(start=datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
 			                            model=model, provider=provider or "unknown", input=tokens, requests=0,
@@ -123,7 +133,8 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 				totals["fresh"] += tokens
 				totals["agents"] += 1
 				totals["est_usd"] += cost
-				provider_usage(provider, window, tokens, cost, 0)
+				shared.P.mark_unpriced(totals, names)
+				provider_usage(provider, window, tokens, cost, 0, names)
 
 	for section, totals, tokens, usd in ((sec_day, ov_day, day_master, day_cost), (sec_week, ov_week, week_master, week_cost)):
 		for field, amount, limit in (("tokens", tokens, totals["fresh"]), ("usd", usd, totals["est_usd"])):
@@ -176,11 +187,16 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 			"daily_usd": round(float(sec_day["category"]["usd"].get(g, 0.0)), 2),
 			"weekly_usd": round(float(sec_week["category"]["usd"].get(g, 0.0)), 2),
 		})
+		for prefix, section in (("daily", sec_day), ("weekly", sec_week)):
+			shared.P.mark_unpriced(by_task_group[-1], section["category"].get("unpriced", {}).get(g), prefix + "_unpriced")
 	by_task_group.sort(key=lambda r: (-r["weekly_tokens"], -r["daily_tokens"], -(r["open"] + r["done"]), r["group"]))
 	rest = {k: max(0, tot - sum(r[k] for r in by_task_group)) for k, tot in (
 		("daily_tokens", int(ov_day.get("fresh", 0))), ("weekly_tokens", int(ov_week.get("fresh", 0))))}
 	rest.update({k: round(max(0.0, tot - sum(r[k] for r in by_task_group)), 2) for k, tot in (
 		("daily_usd", float(ov_day.get("est_usd", 0.0))), ("weekly_usd", float(ov_week.get("est_usd", 0.0))))})
+	for prefix, totals in (("daily", ov_day), ("weekly", ov_week)):	# models no group row names
+		named = {n for r in by_task_group for n in r.get(prefix + "_unpriced", ())}
+		shared.P.mark_unpriced(rest, set(totals.get("unpriced", ())) - named, prefix + "_unpriced")
 	if any(rest.values()):	# usage not tied to a task: the rows add up to the window totals
 		by_task_group.append({"group": "unattributed", "open": 0, "done": 0, **rest})
 
@@ -292,7 +308,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 	if len(by_agent) < len(ranked):	# the cut rows stay visible so the table adds up to the window totals
 		by_agent.append({"agent": f"other ({len(ranked) - 50} more)", "model": "", **{k: sum(r[k] for r in ranked[50:]) for k in ("daily_tokens", "weekly_tokens", "daily_runs", "weekly_runs")}})
 
-	return {
+	result = {
 		"windows": {
 			"daily": {
 				"fresh": int(ov_day.get("fresh", 0)),
@@ -317,3 +333,6 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		"token_totals": {"daily": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, day_lo, hi, "24h", matching),
 		                 "weekly": metrics_runs.token_totals(stats_rows, ledger_rows, project_id, week_lo, hi, "7d", matching)},
 	}
+	for name, totals in (("daily", ov_day), ("weekly", ov_week)):
+		shared.P.mark_unpriced(result["windows"][name], totals.get("unpriced"))
+	return result

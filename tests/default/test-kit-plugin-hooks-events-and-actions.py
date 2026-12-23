@@ -204,7 +204,9 @@ e = events("inbox_post")
 ok(e and e[0]["sender"] == "master-hooks" and e[0]["n"] == 1, "hook receipt on claim")
 ok(e and e[-1]["sender"] == "w1" and e[-1]["text"] == "hello master" and e[-1]["n"] == 2 and e[-1]["inbox_path"].endswith("master-inbox.jsonl"),
    "inbox_post event with inbox_path")
-run("q-add", "--title", "long", "x" * 10000 + "?")
+# the command line refuses a text this long: write it through the ledger, as an older kit did
+subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; from smk.base.flat import submod; "
+                "submod('ledger').q_add('x' * 10000 + '?', title='long')", os.path.dirname(M)], env=ENV, cwd=P, check=True, stdout=subprocess.DEVNULL)
 e = events("q_add")
 ok(e and len(e[-1]["text"]) < 4300 and "truncated 59" in e[-1]["text"] and e[-1]["questions_path"] == os.path.join(T, "q.md"),
    "q_add: string field > 4 KB cut with a marker; questions_path given")

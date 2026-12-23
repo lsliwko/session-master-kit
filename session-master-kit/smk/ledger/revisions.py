@@ -2,6 +2,7 @@
 from collections.abc import MutableMapping
 from hashlib import sha256
 import json
+import marshal
 from pathlib import Path
 import re
 import sys
@@ -286,6 +287,65 @@ def _restore(archives, data, metrics=None, *, reader=None):
 	return replay(data.splitlines(), state, metrics=metrics)
 
 
+def advanced(state, lines, past):
+	"""STATE plus the later revisions LINES, as a new State with the PAST keys (old question turns) last; None when a revision
+	changes an old turn that STATE holds: a full restore numbers the order anew."""
+	new = State()
+	new.n, new.values, new.versions, new.next_ids = state.n, dict(state.values), dict(state.versions), dict(state.next_ids)
+	last = {k: new.values.pop(k) for k in past if k in new.values}
+	for line in lines:
+		row = json.loads(line)
+		if any(re.fullmatch(r"Q\d+/\d+", k) and k in state.values for k in row["put"]):
+			return None
+		new.apply(row)
+	new.values.update(last)
+	return new
+
+
+class _Own(MutableMapping):
+	"""The values of a shared state for one writer: each value is copied when it is first read, so changes stay private."""
+
+	def __init__(self, values):
+		"""Take over the keys and their order; the values stay shared until they are read."""
+		self.rows, self.shared = dict(values), set(values)
+
+	def __getitem__(self, key):
+		"""The writer's own copy of a value."""
+		if key in self.shared:
+			self.rows[key] = marshal.loads(marshal.dumps(self.rows[key]))	# plain JSON values: far cheaper than deepcopy
+			self.shared.discard(key)
+		return self.rows[key]
+
+	def __contains__(self, key):
+		"""Look up a key without copying its value."""
+		return key in self.rows
+
+	def __iter__(self):
+		"""Iterate over the keys in the order of the shared state."""
+		return iter(self.rows)
+
+	def __len__(self):
+		"""Count the values."""
+		return len(self.rows)
+
+	def __setitem__(self, key, value):
+		"""Store a value of the writer."""
+		self.shared.discard(key)
+		self.rows[key] = value
+
+	def __delitem__(self, key):
+		"""Drop a value from this state only."""
+		del self.rows[key]
+		self.shared.discard(key)
+
+
+def _private(state):
+	"""A state the caller may change, without reading the ledger again."""
+	own = State()
+	own.n, own.values, own.versions, own.next_ids = state.n, _Own(state.values), dict(state.versions), dict(state.next_ids)
+	return own
+
+
 _SHARED = {}	# path -> (inputs, state): the last shared restore of this process
 _INPUTS = weakref.WeakKeyDictionary()	# state -> (history names, active bytes) it was restored from
 
@@ -304,13 +364,15 @@ def load(path, *, metrics=None, fresh=False):
 	"""Load current values without reading sealed history during normal startup.
 
 	Readers in one process share a restore while the history names, the active bytes and the newest snapshot are unchanged, and
-	must not modify it. FRESH returns a private restore: writers under the ledger lock use it for the state they hand on."""
+	must not modify it. FRESH returns a private restore: writers under the ledger lock use it for the state they hand on. From a
+	database it is a copy of the shared restore when this process already holds one, else a restore of its own."""
 	db, where = _database(path) if metrics is None else (None, None)
 	if db:
-		state = db.load(path, where, cache=None if fresh else db._SHARED)
+		kept = not fresh or where in db._SHARED	# without a kept state a copy costs more than the restore
+		state = db.load(path, where, cache=db._SHARED if kept else None)
 		if state is not None:
 			cut_notice(path)
-			return state
+			return _private(state) if fresh and kept else state
 	archives, data = _parts(path, metrics=metrics)
 	cut_notice(path)
 	names = tuple(p.name for p in archives)

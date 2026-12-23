@@ -137,7 +137,9 @@ def _detail(current, n, history):
 		_, items = tasks._collect_tasks_detail(usage, dependencies, workers, progress, priorities, models,
 		                                      current=current, block=block, active_waits=waits)
 		item = items[0]
-		item["live_workers"] = [dict(agent=w["agent"], run_id=w.get("run_id"), state=w["execution"], wait=w["wait"]) for w in workers]
+		from smk.agents import workflows	# the session modules load only once the kit loader is set up
+		own = [dict(agent=w["agent"], run_id=w.get("run_id"), state=w["execution"], wait=w["wait"]) for w in workers]
+		item["live_workers"] = workflows.live_workers(n, own, workflows.safe_scan())
 		for worker in workers:
 			if worker["wait"]:
 				item["blockers"].append(task_waits.worker(worker["agent"], worker["wait"]))

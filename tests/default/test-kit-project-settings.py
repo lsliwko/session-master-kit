@@ -128,8 +128,10 @@ class Base(unittest.TestCase):
 			yield table
 
 	def open_pids(self, **kwargs):
-		"""Process ids that busy_matches() reports."""
-		return [pid for pid, _ in self.demos.busy_matches(**kwargs)]
+		"""Process ids that busy_matches() reports. The rows of table() have made-up ids: none counts as the test's own process, which in a
+		container has such a low id."""
+		with mock.patch.object(self.demos.os, "getpid", return_value=0):
+			return [pid for pid, _ in self.demos.busy_matches(**kwargs)]
 
 
 class Values(Base):
@@ -140,8 +142,8 @@ class Values(Base):
 		neutral = {"tooling.busy": (), "tooling.build_check": None, "tooling.build_cmd": None, "tooling.install_board_line": None, "tooling.code_exts": None,
 		           "tooling.skip_dirs": (), "tooling.brief_write": None, "private_marker": "", "messages.blocked_master_only": None,
 		           "messages.blocked_protected": None, "messages.brief_fill": None, "reread_guard.search_dir": None, "master_only_commands": None,
-		           "protected_files": None, "pitfalls": None, "code_search": None, "doc_search": None, "copies.test": None, "copies.ignore": None,
-		           "copies.keep_both": None, "copies.hardlink_readonly": None}
+		           "protected_files": None, "disk_stop_gb": None, "pitfalls": None, "code_search": None, "doc_search": None, "copies.test": None, "copies.ignore": None,
+		           "copies.keep_both": None, "copies.hardlink_readonly": None, "agent_env": None}
 		values, lines = self.warned(lambda: {name: self.h.own(name, "beta") for name in self.settings.SETTINGS})
 		self.assertEqual((values, lines), (neutral, []))
 		self.assertEqual(self.h.own("private_marker", "not-registered"), "")
@@ -424,6 +426,11 @@ class Demos(Base):
 		with self.table((6, "run %s/x %s/y %s" % (self.beta, self.alpha, TOKEN), self.state)):
 			self.assertEqual([self.open_pids(key=k) for k in ("alpha", "home")], [[6], []], "a program that names two projects belongs to both")
 
+	def test_row_with_the_pid_of_the_test(self):
+		"""A row of the table counts, whatever process id the test run has."""
+		with self.table((os.getpid(), RUN, self.home)):
+			self.assertEqual(self.open_pids(), [os.getpid()])
+
 	def test_working_copies(self):
 		"""A program in a working copy belongs to the project of the copy's source."""
 		copies = {"a": {"path": str(self.state / "copies" / "a"), "source": str(self.alpha)}, "b": {"path": str(self.state / "copies" / "b"), "source": str(self.beta)},
@@ -514,6 +521,17 @@ class Demos(Base):
 		self.assertEqual([polls.count(n) for n in range(4)], [2, 7, 7, 2], "polls before each command")
 		self.assertEqual(self.queue(), [])
 
+	def test_queued_command_runs_without_secrets(self):
+		"""A queued command gets no secrets but those its project lists."""
+		d, ran = self.demos, []
+		self.addCleanup(Path(d.AFTER_Q).unlink, missing_ok=True)
+		self.add("cmd", self.alpha)
+		with open(d.AFTER_WATCH_LOCK, "a+") as wfd, self.table(), mock.patch.dict(os.environ, ZZ_CI_TOKEN="v", ZZ_NEEDED_KEY="v"), \
+		     mock.patch.dict(self.h.PROJECTS.rows["alpha"], agent_env=["ZZ_NEEDED_KEY"]), \
+		     mock.patch.object(d.processes, "run_shell", side_effect=lambda cmd, *a, env, **k: ran.append(sorted(n for n in env if n.startswith("ZZ_"))) or 0):
+			d._watch_queue(wfd, lambda: None, 0, 5)
+		self.assertEqual(ran, [["ZZ_NEEDED_KEY"]])
+
 	def test_command_with_a_process(self):
 		"""A command that waits for a process id names that, also when it was queued in a project."""
 		self.addCleanup(Path(self.demos.AFTER_Q).unlink, missing_ok=True)
@@ -586,7 +604,7 @@ class Demos(Base):
 						self.assertEqual(out.read(), seen)
 				with mock.patch.object(self.demos.PC.subprocess, "run", return_value=types.SimpleNamespace(stdout=b"5\n")) as run:
 					self.assertEqual(self.demos.PC.spawn_detached(["x"], str(self.state / "env.log"), env), 5)
-				self.assertEqual(run.call_args.kwargs["env"], env)
+				self.assertTrue(run.call_args.kwargs["env"] == env, "another environment")
 
 	def test_test_variable(self):
 		"""The rules of the test variable replace those of every project; each project counts its own programs."""
@@ -595,6 +613,9 @@ class Demos(Base):
 		with mock.patch.dict(os.environ, AFTER_DEMO_BUSY="[x]"), mock.patch.object(self.demos, "BUSY_RULES", [{"regex": "test-rule"}]), \
 		     self.table((1, "run test-rule", self.alpha), (2, "run test-rule", self.beta), (3, "run test-rule", self.home), (4, RUN, self.alpha)):
 			self.assertEqual([self.open_pids(key=k) for k in (None, "alpha", "beta", "home")], [[1, 2, 3], [1], [2], [3]])
+
+
+SECRETS = "import os; print(sorted(n for n in os.environ if n.startswith('ZZ_'))); raise SystemExit(1)"
 
 
 class Builds(Base):
@@ -632,6 +653,12 @@ class Builds(Base):
 				self.assertIn("build now (your build) | ALPHA", self.text_of(self.hints.build_hint, "alpha"))
 			with mock.patch.dict(os.environ, MASTER_NO_BUILD_CHECK="1"):
 				self.assertEqual(self.text_of(self.hints.build_hint), "")
+
+	def test_check_runs_without_secrets(self):
+		"""The build check of a project gets no secrets but those the project lists."""
+		with mock.patch.dict(os.environ, ZZ_CI_TOKEN="v", ZZ_NEEDED_KEY="v"), \
+		     mock.patch.dict(self.h.PROJECTS.rows["alpha"], tooling={"build_check": [sys.executable, "-c", SECRETS]}, agent_env=["ZZ_NEEDED_KEY"]):
+			self.assertIn("['ZZ_NEEDED_KEY']", self.text_of(self.hints.build_hint, "alpha"))
 
 	def test_code_agents(self):
 		"""An agent is a code agent by the source types of its own project."""
@@ -969,6 +996,20 @@ class HomeOnly(Base):
 			self.assertEqual(self.briefs._template_path(key), os.path.join(str(self.home), "tools/home-brief.md"))
 		self.assertIsNone(self.demos.demo_project())
 
+	def test_check_and_queue_without_secrets(self):
+		"""Without added projects the check and a queued command get no secrets but those of the home's list."""
+		d, ran = self.demos, []
+		self.addCleanup(Path(d.AFTER_Q).unlink, missing_ok=True)
+		with mock.patch.object(d, "_watcher_running", return_value=True):
+			self.text_of(d.after_demo_add, "cmd")
+		with mock.patch.dict(os.environ, ZZ_CI_TOKEN="v", ZZ_NEEDED_KEY="v"), mock.patch.dict(self.h.CONFIG, agent_env=["ZZ_NEEDED_KEY"]):
+			with mock.patch.object(self.h, "tooling", return_value=[sys.executable, "-c", SECRETS]):
+				self.assertIn("['ZZ_NEEDED_KEY']", self.text_of(self.hints.build_hint))
+			with open(d.AFTER_WATCH_LOCK, "a+") as wfd, self.table(), mock.patch.object(self.h, "config_changed", return_value=False), \
+			     mock.patch.object(d.processes, "run_shell", side_effect=lambda cmd, *a, env, **k: ran.append(sorted(n for n in env if n.startswith("ZZ_"))) or 0):
+				d._watch_queue(wfd, lambda: None, 0, 5)
+		self.assertEqual(ran, [["ZZ_NEEDED_KEY"]])
+
 	def test_demos_and_builds(self):
 		"""A program outside the project does not count; the queue entry has no project; the check has no variable."""
 		with self.table((1, RUN, self.home), (2, RUN, self.alpha), (3, RUN, self.state), (4, RUN, None)):
@@ -998,7 +1039,7 @@ class HomeOnly(Base):
 		"""A rule that is no regular expression costs one line; the others and the command go on. The queued commands keep the environment."""
 		with mock.patch.object(self.demos, "BUSY_RULES", [{"regex": TOO_LARGE}, {"regex": TOKEN}]), self.table((1, RUN, self.home)):
 			self.assertEqual(self.warned(lambda: self.open_pids())[0], [1])
-		self.assertIsNone(self.demos._environment())
+		self.assertTrue(self.demos._environment() is None, "an environment although no project was added")
 		self.assertIsNone(self.h.asked_project())
 		self.assertEqual([self.demos._queued_project({"project_id": k}) for k in (None, "home", "alpha")], [(None, True), ("home", True), ("alpha", False)])
 		self.assertEqual(self.status_files.recent_files({"agent": "nobody", "project_id": "alpha"}), [])

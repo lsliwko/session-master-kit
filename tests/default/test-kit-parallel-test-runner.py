@@ -197,7 +197,7 @@ class Parallel(unittest.TestCase):
 		                CODEX_MASTER_DIR=self.base, GEMINI_MASTER_DIR=self.base):
 			env = r.sandbox_env(work)
 		for key in ("SESSION_MASTER_STATE_ROOT", "SESSION_MASTER_DIR", "CODEX_MASTER_DIR", "GEMINI_MASTER_DIR"):
-			self.assertNotIn(key, env)
+			self.assertNotIn(key, sorted(env))
 		self.assertEqual(env["CLAUDE_MASTER_DIR"], os.path.join(work, "state"))
 		self.assertEqual(env["HOME"], os.path.join(work, "home"))
 		self.assertEqual(env["USERPROFILE"], env["HOME"])
@@ -207,6 +207,9 @@ class Parallel(unittest.TestCase):
 		default = os.path.join(self.kit, "tests", "default")
 		os.makedirs(default)
 		shutil.copy2(os.path.join(HERE, "kit.py"), os.path.dirname(default))
+		rule = os.path.join(self.kit, "session-master-kit", "smk", "project")
+		os.makedirs(rule, exist_ok=True)
+		shutil.copy2(os.path.join(tkit.KIT, "smk", "project", "agent_env.py"), rule)
 		script = os.path.join(default, "probe.py")
 		tkit.write(script, "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\nimport kit\n"
 		           "assert 'SESSION_MASTER_STATE_ROOT' not in os.environ\nassert 'CODEX_MASTER_DIR' not in os.environ\n"

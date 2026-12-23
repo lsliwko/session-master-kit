@@ -7,11 +7,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import textwrap
 import time
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 
 from smk.base import timefmt
@@ -316,6 +317,7 @@ def _skill_groups(home=False):
 
 
 def _old_skill_paths(rel):
+	"""Return the earlier paths under which a handover skill was installed."""
 	if "handover-session-master" not in rel:
 		return
 	old = "session-master-handover"
@@ -326,11 +328,13 @@ def _old_skill_paths(rel):
 
 
 def _linked_skill(target, rel):
+	"""Tell whether a skill path leads through a link."""
 	path = os.path.join(os.path.realpath(target), rel)
 	return os.path.realpath(path) != os.path.normpath(path)
 
 
 def _remove_skill(target, rel, expected, dry=False):
+	"""Remove a generated skill file that no link or user has changed."""
 	path = os.path.join(target, rel)
 	if _linked_skill(target, rel) or _read_text(path) != expected:
 		return	# another install or a user changed the file during migration
@@ -359,7 +363,36 @@ def install_provider_handover_skills(target, dry=False):
 		_install_skills(home, dry, False, None, home=True)
 
 
+def _install_self_compaction(target, provider, with_skill, dry=False):
+	"""Copy the files of PROVIDER's SELF_COMPACT_FILES into the project TARGET: next to a generated handover skill (WITH_SKILL), and
+	always over an older copy at that place. A folder that holds another plugin, or a linked file, stays as it is."""
+	for source, folder, files in _PM.provider(provider).SELF_COMPACT_FILES:
+		name = os.path.basename(folder)
+		place = os.path.join(target, folder)
+		present = os.path.lexists(place)
+		if not present and not with_skill:
+			continue
+		manifest = _read_text(os.path.join(place, ".claude-plugin", "plugin.json")) or _read_text(os.path.join(place, files[0]))
+		if present and '"name": "%s"' % name not in manifest:
+			print("kept    %s (not the kit's %s; not installed)" % (folder, name))
+			continue
+		changed = False
+		for rel in files:
+			path = os.path.join(target, folder, rel)
+			data = _read_text(os.path.join(KIT_DIR, source, rel))
+			if _linked_skill(target, os.path.join(folder, rel)):
+				print("kept    %s/%s (link)" % (folder, rel))
+			elif _read_text(path) != data:
+				changed = True
+				if not dry:
+					os.makedirs(os.path.dirname(path), exist_ok=True)
+					_atomic_write(path, data)
+		if changed:
+			print(("would " if dry else "") + ("update" if present else "create"), folder)
+
+
 def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tasks.md"):
+	"""Install, update or keep the generated handover skills of the providers in a project or home folder."""
 	present = _generated_skills(target, home)
 	skipped = []
 	for rel, hosts in _skill_groups(home).items():
@@ -369,6 +402,7 @@ def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tas
 		path = os.path.join(target, rel)
 		display = path if home else rel
 		create = any(p in wanted for p in hosts) if isinstance(wanted, list) else bool(old) or not present
+		generated = False
 		if rel not in present and not create and not os.path.lexists(path):
 			skipped.extend(hosts)
 		elif _linked_skill(target, rel) or (os.path.lexists(path) and rel not in present):
@@ -377,10 +411,14 @@ def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tas
 			label = ", ".join(PROVIDER_HANDOVER_SKILLS[p][1] for p in hosts)
 			data = _provider_handover_skill(hosts[0], label, notes, tasks)
 			action = "update" if rel in present else "create"
+			generated = True
 			if rel not in present or present[rel][0] != data:
 				print(("would " if dry else "") + action, display)
 				if not dry:
 					_atomic_write(path, data)
+		for p in hosts:
+			if not home:
+				_install_self_compaction(target, p, generated, dry)
 		for r in old:
 			_remove_skill(target, r, present[r][0], dry)
 	if skipped:
@@ -850,6 +888,63 @@ def _choose_favicon(target, dest, dry=False):
 		print("Dashboard icon: skipped (%s: %s)" % (type(ex).__name__, ex))
 
 
+def _used_before(project):
+	"""True when anything of an earlier use of PROJECT (smk/install/ledger_upgrade.py Upgrade) is there: a configuration file, readable or not,
+	a list, the ledger, its history or an archive, an older install, records that an install converts, or a ledger database."""
+	from smk.project import config as project_config
+	root, docs = project.root, project.root / "docs"
+	found = [folder / name for folder in (project.dest, root / project_config.default_project_dir()) for name in project_config.CONFIG_NAMES]
+	found += [docs / name for name in ("open-questions.md", "open-tasks.md", "ledger.jsonl", "ledger.jsonl.history", "model-quality.jsonl")]
+	found += [root / "tools/session-master", project.state / "token-ledger.jsonl", project.db_path]
+	# this project's own ledger database (smk/ledger/store.py), in its .smk/db, else the state folder or where the environment puts it
+	own = root / folders.TEMP / folders.DATABASES
+	database = hashlib.sha256(os.fsencode(str(docs / "ledger.jsonl"))).hexdigest()[:16] + ".sqlite"
+	found += [own / database]
+	found += [Path(state, "ledger-store", database) for state in (project.state, folders.state_dir(str(root), project.config))]
+	if any(os.path.lexists(path) for path in found + project.archives()):
+		return True
+	# the same project reached by another spelling (a link, other letter case): each database names the ledger it was made for
+	states = [folders.state_dir(str(root), project.config)]
+	try:
+		with os.scandir(folders.state_root()) as entries:	# every state folder, dot names too
+			states += [entry.path for entry in entries]
+	except FileNotFoundError:
+		pass	# no state folder was made yet
+	return any(folders._same_project(_ledger_of(db), str(docs / "ledger.jsonl"))
+	           for store in [own] + [Path(state, "ledger-store") for state in states] for db in store.glob("*.sqlite"))
+
+
+def _ledger_of(db):
+	"""The ledger file that the database DB names (smk/ledger/database.py), "" when it cannot be read."""
+	from smk.ledger import database
+	uri = Path(db).absolute().as_uri() + "?mode=ro&immutable=1"	# nothing is written, no -wal or -shm file either
+	try:
+		with closing(sqlite3.connect(uri, uri=True)) as con:
+			return database._meta(con).get("ledger", "")
+	except (sqlite3.Error, ValueError):	# ValueError: a value that is no JSON
+		return ""
+
+
+def _seed_list_places(project, dry=False):
+	"""On a first install into a project that was not used before: write a configuration file into the kit folder that puts the question and
+	task lists below docs/tasks/ (the ledger beside them). A failure here never fails the install."""
+	try:
+		if _used_before(project):
+			return
+		path = os.path.join(project.dest, "session-master-config.json")
+		if dry:
+			print("Lists: would put the question and task lists below docs/tasks/, saved in " + path)
+			return
+		questions, tasks = "docs/tasks/open-questions.md", "docs/tasks/open-tasks.md"
+		settings = {"tooling": {"questions_file": questions, "tasks_file": tasks},
+		            "protected_files": ["docs/handover.md", questions, tasks, "docs/tasks/ledger.jsonl"],
+		            "doc_search": {"exclude": ["docs/agent-status/", questions, tasks]}}
+		_atomic_write(path, json.dumps(settings, indent="\t") + "\n")
+		print("Lists: the question and task lists are below docs/tasks/ (saved in %s)" % path)
+	except Exception as ex:	# the lists then stay where the built-in settings name them
+		print("Lists: kept in docs/ (%s: %s)" % (type(ex).__name__, ex))
+
+
 def _install_checked(target, dest, prune, self_test, marker):
 	"""Keep legacy writers out of the snapshot until code and data have switched together."""
 	from smk.project import folders
@@ -936,6 +1031,7 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 			upgrade.apply()
 		if not failed and first:
 			_seed_provider_settings(project)
+			_seed_list_places(project)	# before the icon: that one adds to the file
 			_choose_favicon(target, dest)
 	except (Exception, KeyboardInterrupt) as ex:
 		failed = [("install", "%s: %s" % (type(ex).__name__, ex))]
@@ -1190,6 +1286,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		if not kit_payload(dest):
 			_seed_provider_settings(upgrade, dry=True)
 			_choose_favicon(target, dest, dry=True)
+			_seed_list_places(upgrade, dry=True)
 		from smk.base.errors import KitError
 		try:
 			if upgrade._data_needed():
@@ -1579,11 +1676,11 @@ def _save_hooks(path, original, data):
 
 
 def _sync_gemini_compaction_hooks(target, dry=False):
-	"""Merge the compaction hooks into existing Gemini CLI and Antigravity settings during install/upgrade."""
+	"""Merge the session-start and compaction hooks into existing Gemini CLI and Antigravity settings during install/upgrade."""
 	from pathlib import Path
 	prov = _PM.provider("gemini")
-	for host, key, names in (("gemini-cli", "hooks", ("BeforeAgent", "PreCompress")),
-	                         ("antigravity", "session-master", ("PreInvocation",))):
+	for host, key, names in (("gemini-cli", "hooks", ("SessionStart", "BeforeAgent", "PreCompress")),
+	                         ("antigravity", "session-master", ("SessionStart", "PreInvocation"))):
 		path = Path(target).resolve() / prov.hook_file(host)
 		if not path.exists():
 			continue

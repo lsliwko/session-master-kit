@@ -141,10 +141,10 @@ class Writing(Case):
 		self.check()
 
 	def test_nothing_else_is_written(self):
-		"""A project folder gets the copy only; the mark is in the state folder."""
+		"""A project folder gets the copy only; the mark is beside the ledger database of the home."""
 		self.fill()
 		self.assertEqual(sorted(p.name for p in (self.root / "one").rglob("*") if p.is_file()), [".gitattributes", "history-0001.jsonl"])
-		self.assertEqual(len(list((self.root / "state/ledger-store").glob("*.copies.json"))), 1)
+		self.assertEqual(len(list((self.root / "local/.smk/db").glob("*.copies.json"))), 1)
 
 	def test_ledger_first(self):
 		"""A write that fails in the ledger leaves every copy as it was."""
@@ -179,7 +179,7 @@ class Writing(Case):
 		os.environ["MASTER_LEDGER_FILE"] = self.path = str(self.root / "local/docs/other.jsonl")
 		self.fill()
 		self.assertEqual([path for key in self.folders for path in self.folders[key].glob("*")], [])
-		self.assertEqual(list((self.root / "state/ledger-store").glob("*.copies.json")), [])
+		self.assertEqual(list((self.root / "local/.smk/db").glob("*.copies.json")), [])
 
 	def test_switched_on_later(self):
 		"""The first write with the setting copies the whole history."""
@@ -389,6 +389,34 @@ class Damage(Case):
 		self.assertEqual([line.split(": ")[1] for line in self.compare()], ["three"])
 		self.assertFalse(self.module("project_history").check()[1])
 
+	def test_line_numbers(self):
+		"""A line one revision ahead of the ledger, or with a number that is no integer, freezes the copy and is named."""
+		self.fill()
+		part, line = self.folders["one"] / "history-0001.jsonl", self.lines("one")[0]
+		good, ahead = part.read_bytes(), len(self.saved()) + 1
+		for name, data, words in (("revision ahead", line.replace(b'"n":2,', b'"n":%d,' % ahead), "has revision %d, but the ledger ends at %d" % (ahead, ahead - 1)),
+		                          ("note ahead", b'{"moved":{"T2":"two"},"n":%d}' % ahead, "has revision %d, but" % ahead),
+		                          *((word % n.decode(), word.encode() % n, "is not from the ledger") for n in (b"1.5", b"true", b'"3"')
+		                            for word in ('{"moved":{"T2":"two"},"n":%s}', '{"v":2,"n":%s,"put":{"T2":1}}'))):
+			with self.subTest(name):
+				self.assertNotEqual(data, line)
+				part.write_bytes(good + data + b"\n")
+				problem = self.compare()[0]
+				self.assertIn("one: line 5 of ", problem)
+				self.assertIn(words, problem)
+				self.assertEqual(part.read_bytes(), good + data + b"\n")
+
+	def test_lost_ledger_is_named(self):
+		"""`ledger-copies` without the ledger file names the missing ledger and leaves every copy as it is."""
+		self.fill()
+		before = {key: self.lines(key) for key in self.folders}
+		os.unlink(self.path)
+		err = io.StringIO()
+		with self.assertRaisesRegex(Exception, "Missing project ledger"), contextlib.redirect_stderr(err):
+			self.ledger.ledger_copies()
+		self.assertEqual(err.getvalue(), "", "no copy is called damaged")
+		self.assertEqual({key: self.lines(key) for key in self.folders}, before)
+
 	def test_attributes(self):
 		"""A missing, empty or cut-off .gitattributes is written again by the next write of any project and by a comparison that adds no
 		line; one with other content and a link are the user's own."""
@@ -454,7 +482,7 @@ class Damage(Case):
 	def test_damaged_mark(self):
 		"""A mark with other content counts as none: the next write compares and renews it."""
 		self.fill()
-		mark = next((self.root / "state/ledger-store").glob("*.copies.json"))
+		mark = next((self.root / "local/.smk/db").glob("*.copies.json"))
 		for i in range(7):
 			good = json.loads(mark.read_text())
 			bad = ({"n": good["n"]}, dict(good, copies=[]), dict(good, copies=dict(good["copies"], one=3)), dict(good, copies=dict(good["copies"], one={})),
@@ -756,7 +784,7 @@ class Moving(Case):
 		before = Path(self.path).read_bytes()
 		self.write({"T2": task("two", "text of one")})
 		Path(self.path).write_bytes(before)
-		for database in (self.root / "state/ledger-store").glob("*.sqlite"):
+		for database in (self.root / "local/.smk/db").glob("*.sqlite"):
 			database.unlink()
 		self.start()
 		self.assertIn("two: line", self.write({"T1/check/8.0": note("another revision 8")}))
@@ -782,6 +810,15 @@ class Moving(Case):
 		lines, good = self.module("project_history").check()
 		self.assertFalse(good)
 		self.assertIn("three: not a registered project; 1 revisions are only in the ledger", lines)
+
+	def test_many_lines_into_parts(self):
+		"""One addition of many lines fills each new part before the next one starts."""
+		history = self.module("project_history")
+		copy = history.Copy("x", str(self.root), str(self.root / "parts"))
+		with mock.patch.object(history, "PART_BYTES", 10):
+			copy.append([b"aaaa"] * 5)
+		self.assertEqual([(part.name, part.stat().st_size) for part in sorted((self.root / "parts").glob("*.jsonl"))],
+		                 [("history-0001.jsonl", 10), ("history-0002.jsonl", 10), ("history-0003.jsonl", 5)])
 
 
 class Restore(Case):
@@ -821,6 +858,19 @@ class Restore(Case):
 				self.assertEqual(state.next_ids, dict(T=9, Q=8, M=4), report)
 		with self.assertRaisesRegex(Exception, "unknown project: three; known: home, one, two"):
 			self.restore("three")
+
+	def test_out_is_taken(self):
+		"""A folder or a dangling link as OUT is refused like a file."""
+		self.fill()
+		(self.root / "folder").mkdir()
+		taken = [self.root / "folder"]
+		if os.name != "nt":
+			(self.root / "dangling").symlink_to(self.root / "nowhere")
+			taken.append(self.root / "dangling")
+		for out in taken:
+			with self.subTest(out.name), self.assertRaisesRegex(Exception, "exists; name a new file"):
+				self.module("project_history").restore(str(out))
+		self.assertFalse((self.root / "nowhere").exists())
 
 	def test_placeholders(self):
 		"""An empty revision has the time of the one before it, at the beginning that of the first known one."""
@@ -916,7 +966,7 @@ class Restore(Case):
 			self.assertRegex(report, "the copy of %s does not fit the new ledger .*%s.* move %s away" % (key, words, self.folders[key]))
 		self.assertEqual(report.count("does not fit"), 2)
 		os.replace(out, self.path)
-		shutil.rmtree(self.root / "state/ledger-store")
+		shutil.rmtree(self.root / "local/.smk/db")
 		self.start()
 		(self.root / "two").mkdir()
 		for key in ("home", "one"):

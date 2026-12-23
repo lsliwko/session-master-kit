@@ -1,5 +1,6 @@
 """The SessionStart hook and the resume of a restarted master."""
 import os
+import time
 
 from smk.agents import overview
 from smk.hooks import common
@@ -8,6 +9,7 @@ from smk.providers.protocol import audit_ids
 from smk.session import handover
 from smk.session import home
 from smk.session import inbox
+from smk.session import locking
 from smk.session import master_lock
 from smk.session import processes
 from smk.session import tier_notice
@@ -68,6 +70,21 @@ def _session_project(data, protocol):
 	return home.PROJECTS.on_disk(folder) or "home"
 
 
+def _first_of_start(data):
+	"""False for a second call of one session start within 10 s: Devin also runs the session hook of `.claude/settings.json`."""
+	key, now, seen = "%s %s" % (data.get("session_id"), data.get("source")), time.time(), []
+
+	def note(rows):
+		"""Return None for a key noted in the last 10 seconds, else the recent rows with it noted now."""
+		seen.extend(k for k in rows if k == key and now - rows[k] < 10)
+		return None if seen else dict({k: t for k, t in rows.items() if now - t < 10}, **{key: now})
+	try:
+		locking.locked_json_update(os.path.join(home.STATE, "session-starts.json"), note)
+	except OSError:	# better twice than never
+		return True
+	return not seen
+
+
 def session_hook():
 	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
 
@@ -78,6 +95,8 @@ def session_hook():
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	if os.environ.get("DEVIN_PROJECT_DIR") and data.get("session_id") and not _first_of_start(data):
+		return 0
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	extra = [resume_master(data)]	# before anything that elects a new master
 	if not data.get("agent_id"):

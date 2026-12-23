@@ -43,6 +43,7 @@ import time
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
+from smk.usage import cache_ttl
 from smk.usage import session_roles
 try:
 	import smk_kit_loader as _KL
@@ -325,6 +326,7 @@ def role_samples(rows, index, tune, deep=None, cutoff=None):
 			restarts = [x for x in map(_request_rows, r.get("restarts") if isinstance(r.get("restarts"), list) else ()) if x]
 			group[role].append({"model": model, "base": base, "peak": peak, "requests": n, "out": out_tokens / n,
 			                    "start": _request_rows(r.get("start_requests")), "restarts": restarts,
+			                    "writes": r.get("cache_creation") or 0, "writes_1h": r.get("cache_creation_1h") or 0,
 			                    "grown": r["grown"] if type(r.get("grown")) is int and r["grown"] > 0 else None})
 	return out
 
@@ -357,12 +359,15 @@ def _sample_inputs(s, rates, tune):
 	return warm, max(grown, 0) / float(max(useful, 1)), usd
 
 
-def model_inputs(model, samples, rates, tune, role, compact, window, margin):
+def model_inputs(model, samples, rates, tune, role, compact, window, margin, extra_1h=0.0):
 	"""Return the cost inputs of the SAMPLES of one MODEL in ROLE (medians, see the module text) as a dict for pooled_cost().
 
-	RATES: USD per 1M tokens. COMPACT: "measured", "estimated" (the role restarts through compaction) or "" (a new session).
+	RATES: USD per 1M tokens. EXTRA_1H: what a 1-hour cache write costs above RATES[2]; the write price used is the mix of the
+	samples' 5-minute and 1-hour writes. COMPACT: "measured", "estimated" (the role restarts through compaction) or "" (a new session).
 	"""
-	rates = [float(x) / 1e6 for x in rates]
+	writes = sum(s["writes"] for s in samples)
+	share = sum(s["writes_1h"] for s in samples) / float(writes) if writes else 0.0
+	rates = [float(x) / 1e6 for x in (rates[0], rates[1], rates[2] + extra_1h * share, rates[3])]
 	n_w = int(tune["warmup_requests"])
 	median = lambda values: float(statistics.median(values))
 	per = [_sample_inputs(s, rates, tune) for s in samples]
@@ -395,7 +400,7 @@ def pooled_cost(models, limit):
 STEP = 10000	# recommendations are multiples of this
 
 
-def recommend_role(role, samples, tune, model_rates, compact_mode="new_session", margin=34000, minimum=0):
+def recommend_role(role, samples, tune, model_rates, compact_mode="new_session", margin=34000, minimum=0, extra_1h=lambda model: 0.0):
 	"""Return the tuning entry of ROLE for its SAMPLES: the recommended limit with its inputs, or `skipped` with the reason.
 
 	MODEL_RATES(model) returns (input, cache_read, cache_creation, output) USD per 1M tokens or None, COMPACT_MODE is the configured restart
@@ -424,7 +429,7 @@ def recommend_role(role, samples, tune, model_rates, compact_mode="new_session",
 		entry["restart"] = "%d compaction(s) measured" % measured if compact == "measured" else "compaction, estimated" if compact else "new session"
 	else:
 		entry["restart"] = "successor"
-	models = [model_inputs(m, found, rates, tune, role, compact, model_window(m, tune["model_windows"]), margin) for m, (rates, found) in priced.items()]
+	models = [model_inputs(m, found, rates, tune, role, compact, model_window(m, tune["model_windows"]), margin, extra_1h(m)) for m, (rates, found) in priced.items()]
 	models.sort(key=lambda m: (-m["requests"], m["model"]))
 	total = sum(m["requests"] for m in models)
 	ceiling = max(int(max(m["cap"] for m in models) // STEP * STEP), STEP)
@@ -443,7 +448,7 @@ def recommend_role(role, samples, tune, model_rates, compact_mode="new_session",
 	return entry
 
 
-def recommend(rows, config, model_rates, index, deep=None, now=None, margin=34000, minimum=None):
+def recommend(rows, config, model_rates, index, deep=None, now=None, margin=34000, minimum=None, extra_1h=lambda model: 0.0):
 	"""Return the tuning document for the ledger ROWS: {"version", "computed", "providers": {provider: {"unknown": n, "master": entry, "agent": entry}}}.
 
 	INDEX is session_roles.role_index(), DEEP(provider, model) tells a deep-tier model, MINIMUM(provider) the smallest limit the host accepts;
@@ -457,7 +462,7 @@ def recommend(rows, config, model_rates, index, deep=None, now=None, margin=3400
 	for prov, group in sorted(role_samples(rows, index, tune, deep, cutoff).items()):
 		entry = doc["providers"][prov] = {"unknown": group["unknown"]}
 		for role in TUNED_ROLES:
-			entry[role] = recommend_role(role, group[role], tune, model_rates, mode, margin, minimum(prov) if minimum else 0)
+			entry[role] = recommend_role(role, group[role], tune, model_rates, mode, margin, minimum(prov) if minimum else 0, extra_1h)
 		entry["agent"]["research"] = group["research"]
 	return doc
 
@@ -476,7 +481,13 @@ def run_tune(state, config, P, ledger=None, save=True, now=None):
 	except Exception:
 		tiers = None
 	doc = recommend(rows, cfg, lambda m: P.model_rates(m, pricing), session_roles.role_index(state, rows),
-	                lambda prov, model: model_tier(model, prov, tiers) == "deep", now, P.HOST_MARGIN, P.min_context_limit)
+	                lambda prov, model: model_tier(model, prov, tiers) == "deep", now, P.HOST_MARGIN, P.min_context_limit,
+	                lambda m: P.write_1h_extra(m, pricing))
+	tune = tune_config(cfg)
+	cutoff = (time.time() if now is None else now) - float(tune["window_days"]) * 86400 if tune["window_days"] else None
+	doc["cache"] = cache_ttl.measure(rows, session_roles.role_index(state, rows),
+	                                 lambda m: P.model_rates(m, pricing) if P.write_1h_known(m, pricing) else None,
+	                                 lambda m: P.write_1h_extra(m, pricing), tune["min_sessions"], cutoff, row_end)
 	doc["ledger_rows"] = len(rows)
 	if save:
 		with _state_lock(state, True, PC.state_files().HOOK_WAIT):
@@ -609,19 +620,24 @@ def move_host_window(project, config, provider, hard, P):
 	"""Move the host's compaction window to HARD + HOST_MARGIN; return {path, old, new} or None.
 
 	Only when the settings file (main_context.auto_compact.claude_settings, else the provider's default under PROJECT) already holds a window
-	(Provider.held_compact_window): nothing is created. Open sessions read the file at start. Errors leave the file as it was (None).
+	(Provider.held_compact_window): nothing is created. Open sessions read the file at start. A file that cannot be written stays as it
+	was and the answer also holds `error`; a file that cannot be read gives None.
 	"""
 	prov = P.get_provider(provider)
 	if prov is None or not prov.COMPACT_SETTINGS_FILE:
 		return None
 	target = (compact_config((config or {}).get("main_context"))["claude_settings"] if provider == "claude" else None) or prov.COMPACT_SETTINGS_FILE
 	path = os.path.join(project, target)
+	moved = None
 	try:
 		old = prov.held_compact_window(path, None)
-		changes = prov.apply_master_window(path, hard, config, P.write_atomic) if old else []
-		return {"path": path, "old": old, "new": changes[0][2]} if changes else None
-	except (OSError, ValueError, AttributeError, TypeError):
-		return None
+		changes = prov.apply_master_window(path, hard, config, None, dry_run=True) if old else []
+		if changes:
+			moved = {"path": path, "old": old, "new": changes[0][2]}
+			prov.apply_master_window(path, hard, config, P.write_atomic)
+		return moved
+	except (OSError, ValueError, AttributeError, TypeError) as ex:
+		return dict(moved, error=str(ex)) if moved else None
 
 
 def apply_role_limits(state, project, config, provider, limits, P):
@@ -661,13 +677,14 @@ def check_role_limit(P, state, config, provider, role, value):
 		raise ValueError("unknown role %s (master, agent, research)" % role)
 	if value is None or (role == "research" and value == "max"):
 		return
-	low, high = 1, None
+	low, high = P.context_bounds(provider, config)
 	if role == "research":
 		low = P.min_context_limit(provider)
 		high = model_window(P.resolve_model_tier("deep", provider, config, P.saved_settings(state, config)), tune_config(config)["model_windows"])
-	if type(value) is not int or value < low or (high and value > high):
-		raise ValueError("The %s limit must be %s" % (ROLE_LABELS[role], "a positive whole number of tokens" if role != "research" else
-			"`max` or a whole number of tokens from %s%s" % (format(low, ","), " to %s" % format(high, ",") if high else "")))
+	high = high or P.context_bounds(provider, config)[1]
+	if type(value) is not int or value < low or value > high:
+		raise ValueError("The %s limit must be %sa whole number of tokens from %s to %s" % (ROLE_LABELS[role],
+			"max or " if role == "research" else "", format(low, ","), format(high, ",")))
 
 
 def seen_path(state):

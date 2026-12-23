@@ -192,6 +192,29 @@ class Folder(Case):
 		PC.rename_case(str(target), "A.txt", "a.txt")
 		self.assertEqual(seen[-1], str(target), "without a place beside the entry, as before")
 
+	def test_letter_case_changes(self):
+		"""A restore and an install change the letter case of a kit file through .smk/tmp; a restored file waits there too."""
+		place = folders.temp_place([str(self.one)])
+		self.patch(installer.PC, "TEMP_PLACE", place)
+		dest, store = self.one / "kit", self.root / "store"
+		kept = self.write(store / "files" / "a.txt", "old")
+		self.write(dest / "a.txt", "new")
+		renamed, moved, real = [], [], installer.PC.replace_atomic
+		self.patch(installer.PC, "case_alias", lambda _dest, rel: "A.txt")
+		self.patch(installer.PC, "rename_case", lambda *a: renamed.append(a))
+		self.patch(installer.PC, "replace_atomic", lambda a, b, **k: (moved.append(os.path.dirname(str(a))), real(a, b, **k))[1])
+		self.patch(installer, "kit_payload", lambda kit_dir=None: [])
+		manifest = {"files": {"a.txt": installer._sha256(str(kept))}, "added": []}
+		self.assertEqual(installer._restore_previous(str(store), str(dest), manifest), [])
+		self.assertEqual(renamed, [(str(dest), "A.txt", "a.txt", place)])
+		self.assertEqual(moved, [str(self.one / ".smk" / "tmp")])
+		del renamed[:]
+		self.patch(installer.M, "KIT_DIR", str(store / "files"))
+		self.patch(installer, "kit_payload", lambda kit_dir=None: ["A.txt"] if kit_dir else ["a.txt"])
+		with contextlib.redirect_stdout(io.StringIO()):
+			installer._copy_kit(str(dest))
+		self.assertEqual(renamed, [(str(dest), "A.txt", "a.txt", place)])
+
 	def test_decision_export(self):
 		"""The export of a decision is written there too, and published only over a file of its own."""
 		self.patch(PC, "TEMP_PLACE", folders.temp_place([str(self.one)]))
@@ -316,20 +339,20 @@ class Cleaning(Case):
 		return names(self.root / project / ".smk")
 
 	def test_old_files(self):
-		"""Files that nobody changed for a week go, with the folders that are empty then; newer ones, the databases and .gitignore stay."""
+		"""Files that nobody changed for 14 days go, with the folders that are empty then; newer ones, the databases and .gitignore stay."""
 		folders.project_temp(str(self.one))
 		for name in ("tmp/a", "tmp/job/deep/b", "loose", "db/x.sqlite", "tmp/lock.lock"):
 			self.old(self.one / ".smk" / name)
 		self.old(self.one / "docs" / "a")
 		before = self.left()
-		self.assertEqual(self.clean(6.9), ([], []))
+		self.assertEqual(self.clean(13.9), ([], []))
 		self.assertEqual(self.left(), before)
-		self.assertEqual(self.clean(7.1, dry=True), ([".smk of project home: would remove 4 file(s), 0.0 MB"], []))
+		self.assertEqual(self.clean(14.1, dry=True), ([".smk of project home: would remove 4 file(s), 0.0 MB"], []))
 		self.assertEqual(self.left(), before)
-		self.assertEqual(self.clean(7.1), ([".smk of project home: removed 4 file(s), 0.0 MB"], []))
+		self.assertEqual(self.clean(14.1), ([".smk of project home: removed 4 file(s), 0.0 MB"], []))
 		self.assertEqual(self.left(), [".gitignore", "db/x.sqlite", "tmp"])
 		self.assertTrue((self.one / "docs" / "a").is_file())
-		self.assertEqual(self.clean(7.1), ([], []))
+		self.assertEqual(self.clean(14.1), ([], []))
 		self.assertFalse((self.root / "gone").exists())
 
 	def test_age_per_file(self):
@@ -362,19 +385,27 @@ class Cleaning(Case):
 		self.clean()
 		self.assertEqual(self.left(), [".gitignore", "tmp"])
 
+	def test_archived_job(self):
+		"""An archived entry closes its job, also without `done`."""
+		self.old(self.one / ".smk" / "tmp" / "gone" / "a")
+		(self.root / "procs.json").write_text(json.dumps([{"kind": "agent", "agent": "gone", "state": "ORPHANED", "archived": True,
+		                                                   "added": "2020-01-01 00:00:00"}]))
+		self.clean()
+		self.assertEqual(self.left(), [".gitignore", "tmp"])
+
 	def test_job_without_a_known_worker(self):
-		"""A job that is neither closed nor seen alive counts as running until its entry and its status file are a week old."""
+		"""A job that is neither closed nor seen alive counts as running until its entry and its status file are 14 days old."""
 		status = self.write(self.root / "status.md")
 		self.patch(self.F.M, "status_abspath", lambda e: str(status))
 		state = sorted(set(self.F.RESERVED) - set(self.F.LIVE))[0]
 		self.old(self.one / ".smk" / "tmp" / "job" / "a")
-		self.jobs(("job", state, 10 * DAY))
-		self.clean(6.9)
+		self.jobs(("job", state, 20 * DAY))
+		self.clean(13.9)
 		self.assertIn("tmp/job/a", self.left())
 		os.utime(status, (time.time() + 5 * DAY,) * 2)
-		self.clean(8)
+		self.clean(15)
 		self.assertIn("tmp/job/a", self.left(), "its status file is newer")
-		self.clean(12.1)
+		self.clean(19.1)
 		self.assertNotIn("tmp/job/a", self.left())
 
 	def test_in_use(self):
@@ -387,12 +418,12 @@ class Cleaning(Case):
 			if path.endswith("a"):
 				raise self.F._Keep("a process runs in it")
 		self.guard.check = check
-		self.clean(8)
+		self.clean(15)
 		self.assertEqual(self.left(), [".gitignore", "tmp/a"])
 		self.guard.check = lambda path: None
 		self.old(self.one / ".smk" / "tmp" / "x.lock")
 		with mock.patch.object(self.F, "_lock_held", lambda path: True):
-			self.clean(8)
+			self.clean(15)
 		self.assertEqual(self.left(), [".gitignore", "tmp/x.lock"])
 
 	def test_links_and_letter_case_folders(self):
@@ -401,7 +432,7 @@ class Cleaning(Case):
 		folders.project_temp(str(self.one))
 		(self.one / ".smk" / "tmp" / "l").symlink_to(outside.parent, target_is_directory=True)
 		self.old(self.one / ".smk" / "tmp" / (PC.CASE_PREFIX + "x") / "entry")
-		_, warnings = self.clean(8)
+		_, warnings = self.clean(15)
 		self.assertEqual(self.left(), [".gitignore", "tmp/%sx/entry" % PC.CASE_PREFIX])
 		self.assertIn("can hold the only copy of a file", warnings[0])
 		self.write(outside.parent / ".gitignore")
@@ -410,7 +441,7 @@ class Cleaning(Case):
 			if place.name == "tmp":
 				self.write(place.parent / ".gitignore")
 			place.symlink_to(outside.parent, target_is_directory=True)
-			self.clean(8)
+			self.clean(15)
 			place.unlink()
 		self.assertTrue(outside.is_file())
 
@@ -422,8 +453,8 @@ class Cleaning(Case):
 		self.clean()
 		self.assertEqual((self.one / ".smk" / ".gitignore").read_text(), "*\n")
 		with mock.patch.object(self.F.os, "unlink", side_effect=PermissionError(13, "denied")):
-			self.assertIn("cannot be removed (denied)", self.clean(8)[1][0])
-		self.assertIn("time limit reached", self.F._project_temps(False, self.now + 8 * DAY, time.monotonic() - 1)[1][0])
+			self.assertIn("cannot be removed (denied)", self.clean(15)[1][0])
+		self.assertIn("time limit reached", self.F._project_temps(False, self.now + 15 * DAY, time.monotonic() - 1)[1][0])
 		self.assertIn("tmp/a", self.left())
 
 	def test_part_of_the_maintenance(self):
@@ -432,7 +463,7 @@ class Cleaning(Case):
 		self.patch(self.F.M, "STATE", str(self.root / "state"))
 		self.old(self.one / ".smk" / "tmp" / "a")
 		conf = {"temp_days": 2, "state_days": 30}
-		self.assertIn(".smk of project home: removed 1 file(s), 0.0 MB", self.F.part_temp(conf, False, self.now + 8 * DAY)[0])
+		self.assertIn(".smk of project home: removed 1 file(s), 0.0 MB", self.F.part_temp(conf, False, self.now + 15 * DAY)[0])
 		side_files.clean_noted.assert_any_call(str(self.one))
 		side_files.clean_noted.reset_mock()
 		self.F.part_temp(conf, True, self.now)
@@ -440,7 +471,7 @@ class Cleaning(Case):
 		self.patch(home, "PROJECTS", None)
 		self.patch(home, "PROJECT", str(self.two))
 		self.old(self.two / ".smk" / "tmp" / "a")
-		self.assertEqual(self.clean(8)[0], [".smk of project home: removed 1 file(s), 0.0 MB"])
+		self.assertEqual(self.clean(15)[0], [".smk of project home: removed 1 file(s), 0.0 MB"])
 
 
 if __name__ == "__main__":

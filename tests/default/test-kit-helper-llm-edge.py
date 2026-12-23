@@ -100,6 +100,9 @@ class Edge(unittest.TestCase):
 		self.tmp = tempfile.mkdtemp(prefix="smk-hedge-")
 		self.state = os.path.join(self.tmp, "state")
 		os.makedirs(self.state)
+		home = mock.patch.object(H._providers(), "project_dir", return_value=self.tmp)	# the default embedding cache lies in its .smk/db
+		home.start()
+		self.addCleanup(home.stop)
 		_Fake.mode, _Fake.answer, _Fake.embed_wrong = "ok", "2, 1", False
 
 	def tearDown(self):
@@ -149,7 +152,7 @@ class Edge(unittest.TestCase):
 			self.assertEqual(command("ask", "again")[0], 3)
 			self.assertFalse(os.path.exists(os.path.join(self.state, H.LOCK_FILE)))
 			self.assertIn("no doc index", command("index")[1])
-			rag = os.path.join(self.state, "rag")
+			rag = os.path.join(self.tmp, ".smk", "db")
 			os.makedirs(rag, exist_ok=True)
 			for db, table, row in (
 				("docs", "chunks(path,l1,heading,text)", "('a',1,'heading','text')"),

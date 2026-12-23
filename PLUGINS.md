@@ -275,7 +275,7 @@ Points: the state is one flag file under `api.state_path`, so every `master.py` 
 
 ### 5.2 task_progress: the task loop (`on_prompt`, `on_stop`, `task-loop run`)
 
-`examples/plugins/task_progress.py` pushes the master when runnable work waits. Prompts, stops and the background loop build start and wait hints from the task ledger, the progress database, file claims and the agent registry (`procs.json`). The start hint lists ready tasks in priority order. Start them in independent copies or on disjoint claimed files. A positive project or machine cap reduces available slots. Wait hints name each task and its blocker, and do not block the Stop hook. A finished agent (status file ends with `STATUS: DONE|FAILED|PARTIAL`) whose linked task is still open and idle is reported once. An open task (not done, paused or pre-release) with at least one linked agent (registry `tasks`, the progress writer `t-est --by`, or the job name in the ledger status or note) and no running or orphaned linked agent gets `T<n>: all agents done (...): t-done, t-prerelease or start the next step.` in every prompt and, once per stop gap, in the stop hook; the background loop posts it with the usual repeat backoff. It is never reported as stalled, and `t-est N --state blocked|review` silences it for a task kept open on purpose. Unread master-inbox posts (the master's own excluded) add one line, `inbox: N unread post(s) #a-#b from ...`, to the stop text (the main context hook shows it at the prompt), so posts from the background loop, the watchdog or the dashboard reach the master without a manual `master.py inbox`. Invalid `task_loop` settings fall back to the defaults below.
+`examples/plugins/task_progress.py` pushes the master when runnable work waits. Prompts, stops and the background loop build start and wait hints from the task ledger, the progress database, file claims and the agent registry (`procs.json`). The start hint lists ready tasks in priority order. Start them in independent copies or on disjoint claimed files. A positive project or machine cap reduces available slots. Wait hints name each task and its blocker, and do not block the Stop hook. A finished agent (status file ends with `STATUS: DONE|FAILED|PARTIAL`) whose linked task is still open and idle is reported once. An open task (not done, paused or pre-release) with at least one linked agent (registry `tasks`, the progress writer `t-est --by`, or the job name in the ledger status or note) and no running or orphaned linked agent gets `T<n>: agents done (JOB1, JOB2, +N): close or next step.` (the two newest jobs are named) in every prompt and, once per stop gap, in the stop hook; the background loop posts it with the usual repeat backoff. It is never reported as stalled, and `t-est N --state blocked|review` silences it for a task kept open on purpose. Unread master-inbox posts (the master's own excluded) add one line, `inbox: N unread (#a..#b, SENDERS): ...`, to the stop text (the main context hook shows it at the prompt), so posts from the background loop, the watchdog or the dashboard reach the master without a manual `master.py inbox`. Invalid `task_loop` settings fall back to the defaults below.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -303,7 +303,7 @@ def register(api):
 
 - **Migration.** Add `interval_seconds` to every `loop_tick` registration. Use a positive integer from 1 through 9007199254740991. Missing values, booleans, strings and fractions fail plugin registration. Use `interval_seconds=1` for a callback that should run on every ordinary round.
 - **Timing.** The first eligible tick can run the callback immediately. The host counts elapsed time from the start of each attempt, including failures, using a monotonic clock. A 45-second interval on a 30-second loop runs about every 60 seconds. Restarting the loop resets the timer. Store a completion record with `api.state_path` if repeating an action after a restart would be harmful.
-- **Dashboard.** Under **Open tasks → Task Loop → Special conditions**, this callback has source `plugin: queue_monitor`. Disable it or change its interval there. A registered row stays in the list while the plugin is loaded. To remove the callback, remove the registration and restart the loop.
+- **Dashboard.** In the **Task Loop** panel under **Event notices & checks**, this callback has source `plugin: queue_monitor`. Disable it or change its interval there. A registered row stays in the list while the plugin is loaded. To remove the callback, remove the registration and restart the loop.
 - **Identity.** The host uses the plugin name and function name, here `plugin:queue_monitor:check_queue`. Repeated function names receive suffixes such as `:2` in registration order. Use distinct, stable function names so overrides keep applying to the intended callbacks.
 
 ## 6. Testing a plugin
@@ -518,7 +518,7 @@ n = api.ask("Deploy target", "Where should the nightly build go?", options=["sta
 ```python
 def register(api):
 	def record(p):
-		db = api.sqlite("events.db")
+		db = api.sqlite("events.sqlite")
 		db.execute("CREATE TABLE IF NOT EXISTS ev (time TEXT, event TEXT, agent TEXT)")
 		db.execute("INSERT INTO ev VALUES (?, ?, ?)", (p["time"], p["event"], p.get("agent")))
 	api.on("agent_done", record)

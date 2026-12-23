@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 """Kimi Code CLI (kimi-code): local detection, account quota and non-interactive agent jobs."""
 import hashlib
-import http.client
 import json
 import math
 import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
 from provider_base import Provider
 from smk.session import identity
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-	def redirect_request(self, req, fp, code, msg, headers, newurl):
-		return None
 
 
 class KimiProvider(Provider):
@@ -30,6 +22,7 @@ class KimiProvider(Provider):
 	BINS = ("kimi",)
 	DIRS = ("$KIMI_CODE_HOME", "~/.kimi-code")
 	ENVS = ("KIMI_CODE_HOME", "KIMI_CODE_SESSION_ID", "KIMI_MODEL_NAME")
+	SIGN_IN_ENVS = ("KIMI_MODEL_API_KEY",)
 	SESSION_ENVS = ("KIMI_CODE_SESSION_ID",)
 	SESSION_ID_ENVS = SESSION_ENVS
 	LOGIN_COMMAND = "kimi login"
@@ -44,6 +37,7 @@ class KimiProvider(Provider):
 	KNOWN_MODELS = ("default", "kimi-code/k3", "kimi-code/kimi-for-coding", "kimi-code/kimi-for-coding-highspeed")
 	MODEL_KEYWORDS = ("kimi", "moonshot")
 	COMPACT_COMMAND = "/compact"
+	SELF_COMPACT_REASON = "not possible yet: the kit does not call the Kimi server (session compact)"
 	MODEL_SWITCH_COMMAND = "/model"
 	DEFAULT_RULE = {"complexity": "medium", "instructions": "Code editing, repository search and test execution."}
 	AGENT_STARTUP = "response"
@@ -125,6 +119,16 @@ class KimiProvider(Provider):
 				return self.login_required(source), []
 		except (OSError, ValueError, RecursionError, OverflowError):
 			return self.login_required(source), []
+		import http.client	# here: no other command pays for the network modules
+		import urllib.error
+		import urllib.request
+
+		class _NoRedirect(urllib.request.HTTPRedirectHandler):
+			"""Redirect handler that refuses every redirect."""
+			def redirect_request(self, req, fp, code, msg, headers, newurl):
+				"""Follow no redirect."""
+				return None
+
 		try:
 			request = urllib.request.Request(url, headers={"Accept": "application/json"})
 			request.add_unredirected_header("Authorization", "Bearer " + token)
@@ -173,6 +177,7 @@ class KimiProvider(Provider):
 		            detail=" · ".join(w["detail"] for w in windows)), resets
 
 	def _cached_quota(self, path, quota, now, ttl):
+		"""Return whether the cached quota is still fresh, and its probe while it may still be used."""
 		data = self.P.PC.state_files().read_json(path, default={}, kind=dict)
 		try:
 			age, probe = now - data["fetched_at"], data.get("probe")
@@ -239,7 +244,7 @@ class KimiProvider(Provider):
 		"""Return the final plain assistant reply and the session ID from the trailing resume hint."""
 		answer, session = None, None
 		for line in lines:
-			if not line.strip():
+			if not line.strip() or line.startswith("session-master: "):	# the launcher's own line
 				continue
 			row = json.loads(line)
 			if not isinstance(row, dict):
@@ -294,7 +299,7 @@ class KimiProvider(Provider):
 				args += ["--add-dir", os.path.dirname(status)]
 		args += ["-p", message]
 		pc = self.P.PC
-		with log.open("wb") as out, (log.parent / self.AGENT_OUTPUTS[0]).open("wb") as err:
+		with log.open("ab") as out, (log.parent / self.AGENT_OUTPUTS[0]).open("wb") as err:
 			try:
 				with pc.owned_process(args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
 					record(worker_pid=proc.pid)

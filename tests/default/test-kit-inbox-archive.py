@@ -303,8 +303,8 @@ class InboxArchive(unittest.TestCase):
 		self.assertFalse(posts[3]["handled"])
 		self.assertTrue(posts[4]["handled"])
 		self.m.ack_matching("task-loop", "T6")
-		self.assertIn("1 unread post(s) (#3..#3", main_context.unread_inbox_notice())
-		self.assertIn("1 unread post(s) #3-#3", tp._inbox_line(self.m, {}))
+		self.assertIn("1 unread (#3, ", main_context.unread_inbox_notice())
+		self.assertIn("1 unread (#3, ", tp._inbox_line(self.m, {}))
 		with patch.dict(vars(api_reads.shared), M=self.m):
 			result = api_reads.get_inbox(None, {})
 			self.assertEqual(result["counts"], {"all": 5, "read": 4, "unread": 1})

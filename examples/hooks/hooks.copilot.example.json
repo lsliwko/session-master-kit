@@ -2,6 +2,7 @@
   "version": 1,
   "hooks": {
     "sessionStart": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh session-hook", "timeoutSec": 8 },
       { "type": "command", "bash": "sh session-master-kit/hook.sh main-context", "timeoutSec": 8 }
     ],
     "preToolUse": [

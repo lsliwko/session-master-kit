@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.ledger import host
@@ -51,6 +52,13 @@ def q_edit(n, title=None, default=None, project=None, text=None, pictures=(), ad
 	for key, value in fields.items():
 		if "\0" in value or (key != "text" and len(value.splitlines()) > 1) or (key != "default" and not value.strip()):
 			raise KitError(f"Invalid value for --{key}.")
+	block = next((e for es in views.q_load()[1:] for e in es if e.startswith("### Q%d " % n)), None)	# open or answered
+	for key, limit, saved in (("title", bounds.QUESTION_TITLE_MAX, entries.q_title), ("text", bounds.TEXT_MAX, entries._question_text)):
+		if key in fields:
+			try:
+				bounds.check_length("question " + key, fields[key], limit, saved(block) if block else "")
+			except ValueError as ex:
+				raise KitError(str(ex)) from ex
 	if "project" in fields:
 		fields["project"] = chat._project_arg(fields["project"])
 	extra = {}
@@ -78,6 +86,7 @@ def q_write(n, text, ask=False, default=None, pictures=(), project=None):
 	if project is not None:
 		raise KitError(f"--project applies to a reply only; change the project of Q{n} in the dashboard.")
 	if turn in ("answered", "closed"):
+		print(f"WARNING: Q{n} is {turn}: this message reopens it and asks the author again.")
 		print(f"Q{n}: reopen (it is {turn})")
 		return field_cmds.item_reopen("q", n, text=text, default=default, pictures=pictures)
 	if turn == "author":

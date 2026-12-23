@@ -135,21 +135,21 @@ class Dependencies(unittest.TestCase):
 			tick()
 			tick()
 			self.assertEqual(len(messages), 1)
-			self.assertIn("dependency Q222 closed (yes)", messages[0])
+			self.assertIn("Q222 closed", messages[0])
 			self.events.append(dict(kind="t", id=232, event="prerelease", reason="tests passed"))
 			tick()
-			self.assertIn("dependency T232 closed (tests passed)", messages[-1])
+			self.assertIn("T232 closed", messages[-1])
 			self.events.append(dict(kind="t", id=232, event="done"))
 			tick("11.10.0", post=lambda line, project: False)
 			tick("11.10.0")
 			tick("11.10.0")
 			self.assertEqual(len(messages), 4)
-			self.assertIn("dependency version 11.10.0 closed", messages[2])
-			self.assertEqual(messages[-1], "T233 ready -> start it")
+			self.assertIn("version 11.10.0 closed", messages[2])
+			self.assertEqual(messages[-1], "Start T233: dependencies closed.")
 			self.events.extend([dict(kind="t", id=232, event="reopen"), dict(kind="t", id=232, event="done", text="rechecked")])
 			tick("11.10.0")
-			self.assertIn("dependency T232 closed (rechecked)", messages[-2])
-			self.assertEqual(messages[-1], "T233 ready -> start it")
+			self.assertIn("T232 closed", messages[-2])
+			self.assertEqual(messages[-1], "Start T233: dependencies closed.")
 			self.events.append(dict(kind="t", id=232, event="reopen"))
 			tick("11.10.0")
 			self.events.extend([dict(kind="t", id=232, event="done"), dict(kind="t", id=233, event="set", category="docs")])
@@ -157,7 +157,7 @@ class Dependencies(unittest.TestCase):
 			self.assertEqual(len(messages), 6)
 
 	def test_hourly(self):
-		"""Untracked work includes the note and honors both question links and active workers."""
+		"""Untracked work is reminded and honors both question links and active workers."""
 		with TemporaryDirectory() as folder:
 			path = str(Path(folder) / "seen.json")
 			titles = {n: dict(open=True, title="Check", ledger_status="open") for n in range(1, 7)}
@@ -170,7 +170,7 @@ class Dependencies(unittest.TestCase):
 				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not messages.append(text))
 				self.assertEqual(len(messages), count)
 			self.assertEqual([line.split()[0] for line in messages], ["T1", "T2"] * 2)
-			self.assertTrue(all("recheck later" in line for line in messages))
+			self.assertTrue(all(line.endswith("): no owner, update or t-block.") for line in messages))
 
 	def test_dependency_switches(self):
 		"""Silencing dependency changes leaves the separate ready notice and unowned schedule intact."""
@@ -184,9 +184,9 @@ class Dependencies(unittest.TestCase):
 			for now in (0, 89, 90):
 				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not messages.append(text), rules)
 			self.assertEqual(len(messages), 3)
-			self.assertEqual(messages[1], "T2 ready -> start it")
+			self.assertEqual(messages[1], "Start T2: dependencies closed.")
 			self.assertEqual(messages[0], messages[2])
-			self.assertIn("has no owner", messages[0])
+			self.assertIn("no owner", messages[0])
 
 	def test_cli_waits(self):
 		"""Exercise the built-in and plugin handlers with a private ledger and a fake owner."""
@@ -251,8 +251,8 @@ class Dependencies(unittest.TestCase):
 			for now in (0, 100000):
 				progress._nudge_dependencies(path, activity, ledger, now, lambda text, project: not out.append(text))
 				self.events.append(dict(kind="t", id=233, event="amend", text="update"))
-			self.assertEqual(out, ["T233: dependency T232 closed (compiled) -> update T233 (t-resume / t-est / t-done)",
-			                       "T233 ready -> start it"])
+			self.assertEqual(out, ["T233: T232 closed, t-resume, t-est or t-done.",
+			                       "Start T233: dependencies closed."])
 
 	def test_external_closures(self):
 		"""Agent, date and manual action updates keep other holds intact."""
@@ -265,7 +265,7 @@ class Dependencies(unittest.TestCase):
 			texts = [line for _, line, _, _ in progress._dependency_messages(activity, ledger) if line]
 			self.assertEqual(len(texts), 3)
 			for ref, line in zip(self.events[-2]["on"], texts):
-				self.assertIn("dependency " + ref + " closed", line)
+				self.assertIn(": " + ref + " closed", line)
 			self.events.append(dict(kind="t", id=233, event="pause"))
 			activity.update(rows={}, waits=self.replay("unknown")[2])
 			self.assertFalse(any("ready" in line for _, line, _, _ in progress._dependency_messages(activity, ledger)))
@@ -281,6 +281,7 @@ class Dependencies(unittest.TestCase):
 		def load(active, waits):
 			"""Use fixture events for both the task state and the dependency list."""
 			return ("",) + ledger.ledger_replay("t", self.events, active_waits=active, dependencies=waits)
+		tasks.shared.P  # built before patch.dict, which drops a context that is built inside it and does not build it again
 		def collect(workers=(), progress_rows=None):
 			"""Collect rows without reading live task settings or progress."""
 			with patch.dict(vars(tasks.shared), ledger=ledger.api), patch.object(ledger.api, "t_load", load), \

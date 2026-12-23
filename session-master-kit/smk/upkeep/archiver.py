@@ -12,7 +12,7 @@ Usage:
 """
 import json, os, re, shutil, sys, time
 from smk.base.errors import KitError
-from smk.base import timefmt
+from smk.base import once, timefmt
 
 M = globals().get("M")  # injected by master._submod()
 
@@ -421,6 +421,7 @@ def _due(result):
 	return bool(result)
 
 
+@once.reads()
 def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuses=False, results_now=None):
 	"""Run the archiving routines (master-only + fencing-token enforced).
 

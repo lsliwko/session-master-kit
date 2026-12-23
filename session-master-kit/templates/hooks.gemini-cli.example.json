@@ -17,6 +17,17 @@
         ]
       }
     ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$GEMINI_PROJECT_DIR/session-master-kit/hook.sh\" session-hook",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
     "BeforeAgent": [
       {
         "hooks": [

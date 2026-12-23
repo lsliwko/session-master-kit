@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from smk.project import folders
 from smk.search import paths
 
 M = globals().get("M")	# injected by master._submod()
@@ -26,7 +27,7 @@ STUCK_S = 3600	# a watcher round ends after 20 minutes at the latest (two index 
 
 def search_indexes():
 	"""Return {real path: (script, path)} of the code and docs index, resolved like code-search.py and doc-search.py do."""
-	rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
+	rag = folders.index_folder(M.PROJECT, M.STATE)
 	files = paths.indexes(M.PROJECT, M.CONFIG, rag)
 	return {os.path.realpath(path): (kind + "-search.py", path) for kind, path in files.items()}
 
@@ -62,7 +63,7 @@ def _not_ours(path, link, script, dry=False):
 	if root:
 		same = os.path.normcase(os.path.realpath(str(root))) == os.path.normcase(os.path.realpath(M.PROJECT))
 		return None if same else "it belongs to %s" % root
-	own = os.path.join(os.path.realpath(M.STATE), "")
+	own = tuple(os.path.join(os.path.realpath(p), "") for p in (M.STATE, folders.shared_database_folder(M.PROJECT, M.STATE)))
 	return None if path.startswith(own) else "its project cannot be read and it is outside the state folder"
 
 

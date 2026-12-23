@@ -135,10 +135,10 @@ ok('pt-2 pb-0 border-bottom-0' in questions and "group.topic && i === 0 ? 'pt-0'
 ok("other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false))" in APP
    and "concat(d.open, other.filter(q => q.turn === 'master'))" in APP,
    "Questions waiting for master appear once, including conversations with an unhandled answer")
-ok("questionHasReply(q) ? 'btn-success' : q.turn === 'author' && !q.read ? 'btn-primary'" in questions
+ok(':class="questionActionClass(q)"' in questions
    and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
-   and ":title=\"questionHasReply(q) ? 'Read the master reply'" in questions,
-   "A master reply stays green after reading and keeps its tooltip")
+   and "questionUnreadReply(q) ? 'Read the master reply'" in questions,
+   "A master reply is offered for reading and keeps its tooltip")
 ok("const answered = this.questionPinned(q)" in APP and "questionPinned(q) { return this.questionHasReply(q) && !(q.continuous && q.read !== false); }" in APP
    and "topic: answered ? '' : q.topic" in APP
    and "answered.concat(n ? others.slice(0, n) : others)" in APP
@@ -187,7 +187,7 @@ for what, text, needles in (
 	              "'/server/restart', { server_id: this.meta.server_id }", "'/server/shutdown', { server_id: this.meta.server_id }", 'aria-label="Menu: theme, restart, shutdown"']),
 	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
 	("T273 item 5: Answer button, answer box before the folded details", PAGE,
-	 ["openQuestion(q.id)\" x-text=\"questionHasReply(q) ? 'Answered' : q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
+	 ["openQuestion(q.id)\" x-text=\"questionAction(q)\"", "Details and command line"]),
 	("task rows and the task dialog carry the bookmark star and the Bookmarks only switch", PAGE,
 	 ['@click="toggleTaskBookmark(t)"', '@click="toggleTaskBookmark(modal.task)"', ":aria-label=\"'Bookmark T' + t.id\"", "setOpt('tasks','onlyBookmarks'"]),
 	("task bookmarks save through PATCH and show closed tasks", APP,
@@ -200,7 +200,7 @@ for what, text, needles in (
 	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Bookmarks only",
 	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
 	("T273 item 10: task dialog folds ledger fields, progress reports and command line", APP + PAGE, ["Ledger fields, progress reports and command line", "'Progress source'"]),
-	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_source === 'similar' ? null : t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "isoWithOffset(modal.quota.resets_at)"]),
+	("T273 item 16: estimate prefilled, close dialog names the item, quota date picker with offset", APP + PAGE, ["est: this.estText(t.est_source === 'similar' ? null : t.est_seconds)", "modal.title ? ' ' + modal.title", 'type="datetime-local"', "this.isoWithOffset(m.quota.resets_at)"]),
 	("sub-agent row: tasks, tokens, context, work folder", PAGE, ["a.tasks", "tokensText(a)", "contextText(a)", "a.work_dir_size"]),
 	("tier dialog: labeled effort and model controls, disabled Auto and offline warnings", PAGE,
 	 ["'tier-effort-' + tier", '<option value="" :selected="!modal.efforts[tier]">Auto</option>', 'This CLI has no effort setting',
@@ -226,8 +226,8 @@ ok(all(f'value="{mode}" :disabled="!(modal.pc.native_agent_modes || []).includes
 # --- static: the panel table defines the default order and widths
 panels = re.search(r"const PANELS = \[([\s\S]*?)\n\];", APP).group(1)
 panel_ids = re.findall(r"\bid: '([a-z-]+)'", panels)
-expected = ("questions tasks context providers usage-recent usage-history models efficiency task-groups "
-            "sqlite activities refusals agents notes test-timings processes locks ledger").split()
+expected = ("questions tasks task-loop context providers usage-recent usage-history models efficiency task-groups "
+            "sqlite activities refusals agents notes test-timings processes locks ledger projects").split()
 ok(all(key in PAGE for key in ("stats.active_bytes", "stats.lines?", "stats.snapshot_mtime", "stats.since_snapshot",
                                "stats.lines_per_second", "stats.interval_s", "stats.samples", "No local lock samples.",
                                "stats.wait_avg_ms", "stats.wait_p95_ms", "stats.hold_avg_ms", "stats.hold_p95_ms")),
@@ -252,13 +252,13 @@ ok(re.findall(r"id: '([^']+)'[^\n]*hidden: true", panels) == ["models", "refusal
    and "const hidden = Array.isArray(this.layout.hidden) ? this.layout.hidden : [];" in APP,
    "six panels start hidden from the panel table; a saved hidden list, also an empty one, wins")
 heights = dict(re.findall(r"id: '([^']+)'[^\n]*?height: '([a-z_]+)'", panels))
-ok(heights == {"questions": "large", "tasks": "large", "context": "large", "providers": "large", "notes": "small",
+ok(heights == {"questions": "large", "tasks": "large", "task-loop": "large", "context": "large", "providers": "large", "notes": "small",
                "test-timings": "small", "processes": "small", "locks": "small"},
    "default heights: questions, tasks, context and providers large; usage history medium; processes and test timings small")
-ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["sqlite"]
+ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["task-loop", "sqlite"]
    and re.search(r"id: 'usage-recent'[^\n]+range: '24h'", panels)
    and re.search(r"id: 'usage-history'[^\n]+range: '14d'", panels),
-   "SQLite is full width and usage defaults to 24 hours and 14 days")
+   "Task Loop and SQLite are full width and usage defaults to 24 hours and 14 days")
 ok("this.opt('tasks', 'recentOpen', true)" in APP and ':open="onlyTaskBookmarks() || recentOpen()"' in PAGE
    and "this.opt('processes', 'runningOnly', true)" in APP and ':checked="runningOnly()"' in PAGE
    and "id === 'tasks' ? 0 : 25" in APP and "rowLimit(modal.pid)" in PAGE,
@@ -390,8 +390,8 @@ ok("if (title) title.focus({ preventScroll: true }); else focusField(dlg);" in A
    "T274: the cursor starts in the first field of a dialog, fields and dialogs have names, the focus goes back on closing")
 ok("const title = this.modal.titleEdit && document.getElementById('question-title');" in APP,
    "a question title field opened while the dialog fades in keeps the focus when the dialog is shown")
-ok("grid-row: auto" in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,
-   "T274: phone layout: header menu, panels as tall as their content, stacked table rows, a swipe over a header scrolls")
+ok("grid-row: auto" not in CSS and "content: attr(data-label)" in CSS and "dataset.label" in APP and 'class="btn btn-sm menu-toggle"' in PAGE and "delayOnTouchOnly: true" in APP,
+   "T274: phone layout: header menu, panels of the chosen height, stacked table rows, a swipe over a header scrolls")
 ok("' · fence '" not in PAGE and "Cold-cache spikes '" not in PAGE and "fmtK(r.weight) + ' tokens'" in PAGE and ">All time</div>" in PAGE and "sourceText(t.view.progress.source)" in PAGE
    and "'resets in '" in APP and "resetTitle(pc)" in PAGE, "T274: plain words, units and the time left until a quota reset")
 ok('x-for="p in modal.projects"' in PAGE and '<option value="+">New project…</option>' in PAGE and "if (f.project === '+') f.project = f.new_project.trim();" in APP,

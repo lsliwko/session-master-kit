@@ -266,7 +266,7 @@ class LoopPush(unittest.TestCase):
 		_, _ = 0, ""
 		rc, _ = self.run_in(lambda: None)
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any(l.startswith("Start T6, T1 (") for l in lines))
+		self.assertTrue(any(l.startswith("Start T6, T1.") or l.startswith("Start T6, T1 (") for l in lines))
 		self.assertTrue(any("T3 stalled >20 min: check its agent" in l for l in lines))
 		first = self.run_in(self.stop, {})[0]
 		self.assertTrue(first)
@@ -281,7 +281,7 @@ class LoopPush(unittest.TestCase):
 		self.cache.write_text(json.dumps(self.snapshot))
 		self.assertEqual(self.run_in(self.prompt, "hi", {})[0], [
 			"Waiting: T6, T1 — quota low or unconfirmed",
-			"task loop warning: T5 blocked without a reason. Record one with t-est 5 --note REASON"])
+			"task loop warning: T5 blocked, no reason: t-est 5 --note REASON"])
 		self.assertIsNone(self.run_in(self.stop, {})[0])
 		self.snapshot["probe"]["remaining_pct"] = 80
 		self.cache.write_text(json.dumps(self.snapshot))
@@ -447,6 +447,71 @@ class Hardening(unittest.TestCase):
 		self.assertIn("master.py agent-add --from lead slow", posts[0])
 		self.assertIn("--status slow.md --task N", posts[0])
 
+	def test_reminder_is_posted_once_when_the_loop_dies_before_its_record(self):
+		"""Each reminder kind: the loop ends between the post and the record, the next one records without a second post."""
+		tp._nudge_dependencies.side_effect = self.nudge_dependencies
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		self.master.CONFIG = {"task_loop": {}}
+		job = dict(kind="agent", agent="slow", owner="lead", what="run tests", status="slow.md", run_id="first", worker_pid=22, worker_lstart="start")
+		real = tp._write_json
+		for name in ("task-loop-unassigned.json", "task-loop-dependencies.json", "task-loop-review.json"):
+			def die(path, data, name=name):
+				"""Interrupt the write of the named file and pass other writes on."""
+				if os.path.basename(path) == name:
+					raise KeyboardInterrupt
+				real(path, data)
+
+			(self.root / "inbox.jsonl").unlink(missing_ok=True)
+			for old in self.root.glob("task-loop*.json"):
+				old.unlink()
+			with self.subTest(record=name):
+				(self.root / "procs.json").write_text(json.dumps([job]))
+				with patch.object(tp, "_write_json", die), contextlib.suppress(KeyboardInterrupt):
+					self.run_clock(["run"], until=1030)
+				marked = [p for p in self.inbox() if p.get("record", "").startswith(name)]
+				self.assertTrue(marked, "the loop died after a post")
+				# Another job comes first now: its own reminder is not taken for the one that was posted.
+				(self.root / "procs.json").write_text(json.dumps([dict(job, agent="next"), job]))
+				self.run_clock(["run"], start=1030, until=1060)
+				texts = [p["text"] for p in self.inbox()]
+				self.assertEqual(texts.count(marked[-1]["text"]), 1)
+				self.assertEqual(sum(t.startswith("next has no task:") for t in texts), 1)
+				self.assertTrue((self.root / name).exists())
+
+	def clock_stamps(self):
+		"""Inbox posts carry the time of the fake clock."""
+		real = tp.time.strftime
+		return patch.object(tp.time, "strftime", lambda fmt, at=None: real(fmt, at or tp.time.localtime(tp.time.time())))
+
+	def test_line_posted_before_the_loop_died_is_not_posted_again(self):
+		"""The loop ends between a post and its record: the next loop takes the record from the inbox, only from its own posts."""
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		real = tp._write_json
+
+		def die(path, data):
+			"""Interrupt the write of the notified record and pass other writes on."""
+			if os.path.basename(path) == "task-loop-notified.json":
+				raise KeyboardInterrupt
+			real(path, data)
+
+		with self.clock_stamps():
+			with patch.object(tp, "_write_json", die), contextlib.suppress(KeyboardInterrupt):
+				self.run_clock(["run"], until=1030)
+			text, = [p["text"] for p in self.inbox()]
+			self.run_clock(["run"], start=1030, until=1060)
+			self.assertEqual([p["text"] for p in self.inbox()].count(text), 1)
+			(self.root / "task-loop-notified.json").unlink()
+			(self.root / "inbox.jsonl").write_text(json.dumps({"from": "other", "text": text, "ts": tp.time.strftime("%Y-%m-%d %H:%M:%S", tp.time.localtime(1000))}) + "\n")
+			self.run_clock(["run"], start=1060, until=1090)
+		self.assertEqual([p["from"] for p in self.inbox() if p["text"] == text], ["other", "task-loop"])
+
+	def test_recorded_reminder_is_posted_again_when_due(self):
+		"""A reminder that was recorded repeats in the same loop although the inbox still holds the earlier post."""
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		self.master.CONFIG = {"task_loop": {}}
+		self.run_clock(["run"], until=12000, interval=600)
+		self.assertGreaterEqual(sum(p.get("record", "").startswith("task-loop-review.json:") for p in self.inbox()), 2)
+
 	def test_native_verification(self):
 		"""Only a unique live child verifies its brief and suppresses the hourly reminder."""
 		tp._nudge_dependencies.side_effect = self.nudge_dependencies
@@ -469,7 +534,7 @@ class Hardening(unittest.TestCase):
 				start = 1000 + 3600 * i
 				self.run_clock(["run"], start=start, interval=30, until=start + 60)
 				self.assertEqual(probe.call_count, i + 1)
-				hourly = [p["text"].split()[0] for p in self.inbox() if "has no owner:" in p["text"]]
+				hourly = [p["text"].split()[0] for p in self.inbox() if "no owner, update" in p["text"]]
 				self.assertEqual(hourly.count("T3"), i, jobs)
 				self.assertEqual(hourly.count("T5"), i + 1)
 				stamp = json.loads((self.root / "reconcile.json").read_text())
@@ -477,7 +542,7 @@ class Hardening(unittest.TestCase):
 				self.assertEqual(dict(task=3, reason="no-verified-worker") in stamp["drift"], i != 0, jobs)
 			start += 60
 			self.run_clock(["run"], start=start, until=start + 30)
-			self.assertEqual(sum("has no owner:" in p["text"] for p in self.inbox()), len(hourly))
+			self.assertEqual(sum("no owner, update" in p["text"] for p in self.inbox()), len(hourly))
 			stamp = json.loads((self.root / "reconcile.json").read_text())
 			self.assertEqual(stamp["verified_at"], start)
 			probe.side_effect = lambda *a, **kw: (self.root / "task-loop.lease").unlink()
@@ -618,7 +683,7 @@ class Hardening(unittest.TestCase):
 		path = self.root / "docs/open-tasks.md"
 		path.write_bytes(b"## Open\n### T6 | caf\xe9 \x96 task\n- Status: blocked\n")
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertTrue(any(l.startswith("Start T6, T1 (") for l in lines), lines)
+		self.assertTrue(any(l.startswith("Start T6, T1.") or l.startswith("Start T6, T1 (") for l in lines), lines)
 
 	def test_loop3_invalid_pause_fails_open_and_is_repaired(self):
 		"""LOOP-3: an empty or corrupt pause file warns instead of silencing; start and claim remove it."""
@@ -660,12 +725,12 @@ class Hardening(unittest.TestCase):
 		(self.root / "procs.json").write_text(json.dumps([{"kind": "agent", "agent": "job-o", "pid": 777, "lstart": "x",
 		                                                    "tasks": [6]}]))
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertIn("Start T1 (1 pending, 0 agents).", lines)
+		self.assertIn("Start T1.", lines)
 		self.master.owner_state.side_effect = lambda e: "dead" if e["pid"] == 777 else "alive"
 		lines = self.run_in(self.prompt, "hi", {})[0]
-		self.assertIn("Start T6, T1 (2 pending, 0 agents).", lines)
-		self.assertTrue(any(l.startswith("agent job-o orphaned") and "T6 open" in l for l in lines), lines)
-		self.assertFalse(any(l.startswith("agent job-o") for l in self.run_in(self.prompt, "hi", {})[0]), "nudged once")
+		self.assertIn("Start T6, T1.", lines)
+		self.assertTrue(any(l.startswith("job-o orphaned") and "T6 open" in l for l in lines), lines)
+		self.assertFalse(any(l.startswith("job-o ") for l in self.run_in(self.prompt, "hi", {})[0]), "nudged once")
 
 	def test_loop8_corrupt_notified_file(self):
 		"""LOOP-8: a corrupt or non-numeric dedup file never breaks the hooks or the loop."""
@@ -880,7 +945,7 @@ class Hardening(unittest.TestCase):
 		self.run_clock(["run"], start=1090, until=1210, interval=30)
 		texts = [p["text"] for p in self.inbox()]
 		self.assertEqual(sum("Start T6, T1" in text for text in texts), 2)
-		self.assertEqual(sum("T7 done or failed" in text for text in texts), 2)
+		self.assertEqual(sum("T7 done/failed" in text for text in texts), 2)
 		self.assertEqual(texts.count("Review open work"), 2)
 		self.assertEqual(texts.count("Check notes"), 4)
 		self.assertEqual(len(texts), 10, texts)
@@ -909,8 +974,10 @@ class Hardening(unittest.TestCase):
 				"""Write the state."""
 				self.book.update(7, state=state, reopened=state == "idle")
 			return run
-		self.run_clock(["run"], until=1300, interval=5, events={1050: set_t7("idle"), 1100: set_t7("done")})
-		unclosed = [p for p in self.inbox() if p["text"].startswith("T7 done or failed")]
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		with self.clock_stamps():
+			self.run_clock(["run"], until=1300, interval=5, events={1050: set_t7("idle"), 1100: set_t7("done")})
+		unclosed = [p for p in self.inbox() if p["text"].startswith("T7 done/failed")]
 		self.assertEqual(len(unclosed), 2, "posted at 1000, gone at 1050, back at 1100, reposted 120 s after the first post")
 	def test_loop11_lease_lost_ends_the_loop(self):
 		"""LOOP-11: the loop exits when its lease was taken over (its heartbeat thread stops silently then)."""
@@ -1027,7 +1094,7 @@ class Hardening(unittest.TestCase):
 		self.assertIsNone(self.run_in(self.stop, {"stop_hook_active": True})[0])
 		self.posts.append({"from": "watchdog", "text": "agent x stalled"})
 		out = self.run_in(self.stop, {"stop_hook_active": True})[0]
-		self.assertEqual(out, ["inbox: 1 unread post(s) #1-#1 from watchdog: read them (master.py inbox), act, then master.py ack 1"])
+		self.assertEqual(out, ["inbox: 1 unread (#1, watchdog): master.py inbox, act, then master.py ack 1."])
 		self.assertIsNone(self.run_in(self.stop, {"stop_hook_active": True})[0], "repeats end the chain")
 
 

@@ -140,7 +140,7 @@ ok(count() == 1 and sum(r.startswith("recurring: added") for r in results) == 1,
 # invalid config: skipped with one warning
 config({"id": "bad id", "text": "x"}, ENTRY, dict(ENTRY, id="short", every_hours=0.08), dict(ENTRY, id="daily"))
 r = step(later + 100 * 24 * H)
-ok(r.count("WARNING") == 3 and "id is missing or invalid" in r and "recurring short: every_hours must be a number of at least 0.0833 (5 minutes)" in r and "used twice" in r, "invalid entries warn", r)
+ok(r.count("WARNING") == 3 and "id is missing or invalid" in r and "recurring short: every_hours must be a number from 0.0833 (5 minutes) to" in r and "used twice" in r, "invalid entries warn", r)
 ok(step(later + 100 * 24 * H + 60) == "None", "the warning shows once")
 config({"id": "x", "text": "t", "preset": "nope"})
 ok("unknown preset" in step(later + 200 * 24 * H), "unknown preset warns")
@@ -399,7 +399,7 @@ ok(count("recurring:retry") == 1 and count("recurring:partial") == 1, "recovery 
 # Hourly task review uses the loop's ledger/progress snapshot and persistent post receipt.
 tp = tkit.load_path("task_progress_review_test", os.path.join(P, "examples", "plugins", "task_progress.py"))
 review_file = os.path.join(ST, "task-loop-review.json")
-review_text = "go through active tasks and close released ones"
+review_text = "Review active tasks, close released ones."
 posts = []
 activity = {"titles": {}, "rows": {}}
 

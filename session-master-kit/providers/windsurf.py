@@ -15,6 +15,7 @@ class WindsurfProvider(Provider):
 	"""The Windsurf / Cascade provider."""
 
 	NAME = "windsurf"
+	SELF_COMPACT_REASON = "not possible: its hooks only report a compaction"
 	LABEL = "Devin Desktop"
 	HOOKS_FILE = ".windsurf/hooks.json"
 	_DESKTOP_BIN = "devin-desktop"

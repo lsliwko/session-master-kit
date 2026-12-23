@@ -234,6 +234,62 @@ class LedgerUpgrade(unittest.TestCase):
 		self.assertEqual(set(json.loads(self.upgrade.hashes.read_text())), {str(self.upgrade.tasks), str(self.upgrade.questions)})
 		self.assertEqual(list(self.root.rglob("*.bak")), [])
 
+	def known_as_written(self, *paths):
+		"""Record the present content of the lists PATHS as last written by this home."""
+		self.upgrade.hashes.parent.mkdir(parents=True, exist_ok=True)
+		self.upgrade.hashes.write_text(json.dumps({name: hashlib.sha256(path.read_bytes()).hexdigest()
+		                                           for path in paths for name in (str(path), os.path.realpath(path))}))
+
+	def test_lists_of_two_projects(self):
+		"""Every added project gets its lists, and the home keeps its closed entries."""
+		self.config.update(projects={"extra": {"folder": "../extra"}, "more": {"folder": "../more"}})
+		self.config["tooling"]["project_history"] = True
+		rows(self.dest / "session-master-config.json", self.config)
+		for name in ("extra", "more"):
+			(self.root.parent / name).mkdir()
+		rows(self.path, dict(self.task, on=[], project_id="extra"), dict(kind="t", id=9, event="add", title="At home"),
+		     dict(kind="t", id=9, event="done", note="ok"), dict(kind="t", id=10, event="add", title="In more", project_id="more"))
+		self.convert()
+		self.assertIn("### T10 ", (self.root.parent / "more/docs/tasks/open-tasks.md").read_text())
+		self.assertIn("### T9 ", self.upgrade.tasks.read_text().split("## Done")[1])
+
+	def test_list_known_by_its_hash_comes_back(self):
+		"""A list without the head that is the one last written belongs to the kit: a failed install brings it back."""
+		tasks = self.with_lists()[0]
+		tasks.write_text("# Former head\n")
+		self.known_as_written(tasks)
+		with contextlib.ExitStack() as stack:
+			self.upgrade.lock(stack)
+			self.upgrade.apply()
+			self.upgrade.restore()
+		self.assertEqual(tasks.read_text(), "# Former head\n")
+
+	def test_moved_home_list_known_by_its_hash(self):
+		"""A moved list of the home without the head that is the one last written is written again."""
+		tasks = self.root / "docs/tasks/open-tasks.md"
+		tasks.parent.mkdir(parents=True)
+		tasks.write_text("# Former head\n")
+		self.config["folders"] = {"tasks": "docs/tasks"}
+		self.config["tooling"]["project_history"] = True
+		rows(self.dest / "session-master-config.json", self.config)
+		self.known_as_written(tasks)
+		self.convert()
+		self.assertIn("### T8 ", tasks.read_text())
+		self.assertEqual(json.loads(self.upgrade.hashes.read_text())[str(tasks)], hashlib.sha256(tasks.read_bytes()).hexdigest())	# the new hash wins
+
+	def test_damaged_recovery_copy_of_a_project_list(self):
+		"""A recovery copy of another project's list that does not fit its checksum stops the restore."""
+		tasks = self.with_lists()[0]
+		former = tasks.read_bytes()
+		with contextlib.ExitStack() as stack:
+			self.upgrade.lock(stack)
+			self.upgrade.apply()
+			copies = [p for p in self.upgrade.recovery.iterdir() if p.name != "ready" and p.read_bytes() == former]
+			self.assertEqual(len(copies), 1)
+			copies[0].write_bytes(b"damaged")
+			with self.assertRaises(KitError):
+				self.upgrade.restore()
+
 	def test_moved_home_list(self):
 		"""The home's "folders" setting names the place of its lists. A list of the kit there that this home did not write is kept in the
 		state folder, and a failed install brings it back. A file that is not the kit's stays and is named."""

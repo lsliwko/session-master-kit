@@ -32,6 +32,7 @@ import os
 import re
 import sys
 import time
+from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
 
@@ -47,19 +48,17 @@ WINDOW_RE = re.compile(r"(\d{1,2}):(\d{2})(?:-(\d{1,2}):(\d{2}))?$")
 KNOWN_KEYS = ("id", "preset", "title", "text", "every_hours", "window", "project", "priority", "kind", "ask_providers", "enabled", "mode", "min_age_hours", "stale_days")
 
 KIT_ENHANCEMENTS_TEXT = (
-	"Daily improvement round for the Session Master Kit. 1. Ask the top model of each provider listed below for a few ranked, small, "
-	"testable improvements of the kit (read-only job, public kit content only: no project data). 2. Remove the duplicates of ideas that "
-	"are done, open or declined (search the ledger, the changelog and the open tasks first). 3. Choose the best ones within the "
-	"allowance of each provider. 4. Implement them in copies with tests and merge them. Publishing a release is NOT part of this task "
-	"and needs the usual approval.")
+	"Daily Session Master Kit improvement round. 1. Ask each top model below for a few ranked, small, testable kit improvements "
+	"(read-only, public kit content only, no project data). 2. Drop duplicates of ideas done, open or declined (check ledger, changelog, open "
+	"tasks). 3. Pick the best within each allowance. 4. Implement in copies with tests, merge. Publishing a release is NOT part "
+	"of this task and needs approval.")
 QUESTION_REVIEW_TEXT = "Review of the open questions for relevance."
 CONTEXT_FILES_TEXT = (
-	"Daily check of the files every session loads at start: AGENTS.md first, then the other instruction files of the enabled providers "
-	"that exist (CLAUDE.md, GEMINI.md and the files they import), the handover file, the memory index, the skill descriptions and the "
-	"MCP tool lists. The kit measured the sizes below. 1. When no file grew by more than about 5 % since the last run and nothing is "
-	"stale, close this task with one line. 2. Otherwise shorten the files in copies: remove duplicates, outdated state, finished work "
-	"and dead links; move long texts to a topic document and leave a link. Every rule keeps its meaning and stays findable; list where "
-	"each removed line went. 3. Back up the files before installing the copies. Dropping or changing a rule needs the user's approval.")
+	"Daily check of the files every session loads at start (sizes below): AGENTS.md first, then enabled providers' instruction files "
+	"(CLAUDE.md, GEMINI.md, their imports), handover, memory index, skill descriptions, MCP tool lists. 1. No file grown over about "
+	"5 % since the last run and nothing stale: close with one line. 2. Else shorten copies: remove duplicates, outdated state, "
+	"finished work, dead links; move long texts to a topic document, leave a link. Every rule keeps its meaning and stays findable; "
+	"list where each removed line went. 3. Back up before installing. Dropping or changing a rule needs the user's approval.")
 PRESETS = {
 	"kit-enhancements": {"id": "kit-enhancements", "title": "Session Master Kit enhancements", "text": KIT_ENHANCEMENTS_TEXT,
 	                     "every_hours": 24, "project": "Session Master Kit", "priority": "low", "kind": "kit", "ask_providers": "top"},
@@ -85,7 +84,7 @@ def parse_window(raw):
 		return None
 	start = nums[0] * 60 + nums[1]
 	end = None if nums[2] is None else nums[2] * 60 + nums[3]
-	if end is not None and end <= start:
+	if end == start:
 		return None
 	return start, end
 
@@ -113,20 +112,20 @@ def _entry(raw, index):
 	if mode not in ("tasks", "questions"):
 		return None, "%s: mode must be \"tasks\" or \"questions\"" % where
 	text = e.get("text", QUESTION_REVIEW_TEXT if mode == "questions" else None)
-	if not isinstance(text, str) or not text.strip() or len(text) > 3500:
-		return None, "%s: text must be 1 to 3500 characters" % where
+	if not isinstance(text, str) or not text.strip() or len(text) > bounds.REMINDER_MAX:
+		return None, "%s: text must be 1 to %d characters" % (where, bounds.REMINDER_MAX)
 	out = {"id": eid, "mode": mode, "text": text.strip(), "title": str(e.get("title") or eid).strip()[:120] or eid, "enabled": e.get("enabled") is not False}
 	if "enabled" in e and not isinstance(e["enabled"], bool):
 		return None, "%s: enabled must be true or false" % where
 	if "window" in e:
 		window = parse_window(e["window"])
 		if window is None:
-			return None, "%s: window must look like 09:00-11:00 or 09:00" % where
+			return None, "%s: window must look like 09:00-11:00, 22:00-02:00 or 09:00 (start and end must differ)" % where
 		out["window"] = window
 	else:
 		hours = e.get("every_hours", DEFAULT_HOURS)
-		if _num(hours) is None or hours * 3600 < MIN_SECONDS - 0.5:	# in whole seconds, so 0.0833 is 5 minutes
-			return None, "%s: every_hours must be a number of at least %.4f (%d minutes)" % (where, MIN_SECONDS / 3600, MIN_SECONDS // 60)
+		if _num(hours) is None or not MIN_SECONDS - 0.5 <= hours * 3600 <= bounds.SECONDS_MAX:	# in whole seconds, so 0.0833 is 5 minutes
+			return None, "%s: every_hours must be a number from %.4f (%d minutes) to %d" % (where, MIN_SECONDS / 3600, MIN_SECONDS // 60, bounds.SECONDS_MAX // 3600)
 		out["every_hours"] = float(hours)
 	for key, default in (("min_age_hours", 24.0), ("stale_days", 7.0)):
 		if key in e and mode != "questions":
@@ -242,13 +241,15 @@ def decide(entry, last, task, now):
 		last = now	# the clock went back: count from now
 	if "window" in entry:
 		start, end = entry["window"]
-		begin = _day_start(now, start)
+		wraps = end is not None and end < start	# over midnight: it closes on the next day
+		day = -1 if wraps and now <= _day_start(now, end) else 0	# still in the window that opened yesterday
+		begin = _day_start(now, start, days=day)
 		if now < begin:
 			nxt = begin
 		elif last is not None and last >= begin:
-			nxt = _day_start(now, start, days=1)
-		elif end is not None and now > _day_start(now, end):
-			nxt = _day_start(now, start, days=1)
+			nxt = _day_start(now, start, days=day + 1)
+		elif end is not None and now > _day_start(now, end, days=day + wraps):
+			nxt = _day_start(now, start, days=day + 1)
 		else:
 			nxt = now
 	else:

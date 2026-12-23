@@ -129,11 +129,11 @@ class QuestionHandledReporting(unittest.TestCase):
 		        {"n": 2, "title": "Answered one", "asked": 90000, "changed": 90000, "hints": ["answered but not handled (master.py q-handled 2 once done)"], "answered": True}]
 		text = self.review.compose(rows, 2)
 		self.assertIn("1 open question not touched for over 24 h (plus 1 answered, not handled).", text)
-		self.assertIn("q-done does not apply", text)
+		self.assertIn("Answered ones (no q-done)", text)
 		self.assertIn("Never mark an answer handled that has not been acted on.", text)
 		only_open = self.review.compose(rows[:1], 1)
 		self.assertIn("1 open question not touched for over 24 h.", only_open)
-		self.assertNotIn("q-done does not apply", only_open)
+		self.assertNotIn("Answered ones (no q-done)", only_open)
 		self.assertEqual(json.loads(json.dumps(rows[1]))["answered"], True)
 
 

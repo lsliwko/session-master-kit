@@ -15,6 +15,7 @@ from smk.cli import status
 from smk.cli import table
 from smk.pluginhost import loader
 from smk.session import file_locks
+from smk.session import git_commit
 from smk.session import git_gate
 from smk.session import handover
 from smk.session import home
@@ -22,6 +23,7 @@ from smk.session import inbox
 from smk.session import keepawake
 from smk.session import master_lock
 from smk.session import processes
+from smk.session import self_compact
 from smk.session import write_places
 
 
@@ -70,6 +72,19 @@ def cmd_git_gate(name, args):
 		return table.NO_MATCH
 	git_gate.open_gate(scope, minutes)
 	print(f"Home Git gate open for one {scope if scope != 'both' else 'commit or push'} within {minutes} min.")
+
+
+def cmd_git_commit(name, args):
+	"""Commit the named files of a project whose "git" setting is "commit" and push them."""
+	if "--" not in args:
+		return table.NO_MATCH
+	head, paths = args[:args.index("--")], args[args.index("--") + 1:]
+	task, project, message = (options._opt(head, o) for o in ("--task", "--project", "--message"))
+	flags = set(head)
+	number = (task or "").lstrip("Tt")
+	if not number.isdigit() or flags - {"--dry-run", "--with-earlier"} or any(v.startswith("--") for v in (project, message) if v):
+		return table.NO_MATCH
+	git_commit.run(int(number), project, message, paths, "--dry-run" in flags, "--with-earlier" in flags)
 
 
 def cmd_write_allow(name, args):
@@ -272,6 +287,16 @@ def cmd_fence(name, args):
 def cmd_context_tune(name, args):
 	"""context-tune [options]: recommended context limits of the master and the sub-agents, per provider."""
 	sys.exit(context_tune.context_tune_cmd(args))
+
+
+def cmd_self_compaction(name, args):
+	"""self-compaction: "on" or "off", the saved setting (the host mod asks before it compacts)."""
+	print("on" if home.P.self_compaction_on(home.P.saved_settings(home.STATE, home.CONFIG)) else "off")
+
+
+def cmd_self_compact(name, args):
+	"""self-compact --provider NAME --session ID: the self-compaction call of a host without a mod."""
+	sys.exit(self_compact.command(args))
 
 
 def cmd_compact_ready(name, args):

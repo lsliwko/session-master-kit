@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,8 +33,10 @@ def stream(*rows):
 
 
 class TestKimi(unittest.TestCase):
+	"""The Kimi provider is detected, builds its agent command and reads its stream output."""
 
 	def test_detection_and_model(self):
+		"""Kimi is recognized from names, processes, models and environment, and its chosen model is read."""
 		self.assertEqual(P.canonical_provider("kimi-code"), "kimi")
 		self.assertEqual(P.canonical_provider("kimi.ai"), "kimi")
 		self.assertEqual(P.detect_provider_cmd("node /opt/bin/kimi"), "kimi")
@@ -53,6 +56,7 @@ class TestKimi(unittest.TestCase):
 				self.assertEqual(KIMI.selected_model(), "")
 
 	def test_command(self):
+		"""The agent and resume commands are built, and options that would break them are refused."""
 		args = KIMI.agent_command({}, "/repo", "/job", "/index", "/job/report.md", "default")
 		self.assertEqual(args, ["kimi", "--output-format", "stream-json", "--add-dir", "/job", "--add-dir", "/index"])
 		self.assertEqual(KIMI.agent_command({}, "/repo", "/job", "/index", "/job/report.md", "kimi-code/k3"), args + ["-m", "kimi-code/k3"])
@@ -63,6 +67,7 @@ class TestKimi(unittest.TestCase):
 				KIMI.agent_extra(args, extra)
 
 	def test_stream_and_resume(self):
+		"""The final report and session id are read from the stream, and damaged or foreign rows are refused."""
 		rows = stream({"role": "meta", "type": "system.version", "version": "2.10.1"},
 		              {"role": "assistant", "content": "Working", "tool_calls": [{"type": "function", "id": "call-1",
 		               "function": {"name": "Bash", "arguments": '{"command":"ls"}'}}]},
@@ -85,8 +90,10 @@ class TestKimi(unittest.TestCase):
 
 
 class TestKimiQuota(unittest.TestCase):
+	"""The Kimi quota is read with the saved credentials, cached, and reports failures safely."""
 
 	def setUp(self):
+		"""Make a Kimi home with config and credentials and fake the usage request."""
 		folder = tempfile.TemporaryDirectory()
 		self.addCleanup(folder.cleanup)
 		self.home = Path(folder.name)
@@ -111,9 +118,11 @@ class TestKimiQuota(unittest.TestCase):
 		self.provider = Q.P.get_provider("kimi")
 
 	def probe(self, now=NOW, force=False):
+		"""Probe the Kimi quota with the test state folder."""
 		return Q.probe_provider_quota("kimi", state_dir=str(self.state), config={}, now=now, _stats={}, force_refresh=force)
 
 	def test_regional_quota_and_cache(self):
+		"""The quota of the regional endpoint is read, cached and stored without secrets."""
 		q = self.probe()
 		self.assertEqual((q["remaining_pct"], q["window"], q["status"], q["source"]), (4.0, "weekly", "exhausted", "kimi-code-usage"))
 		self.assertEqual([(w["window"], w["remaining_pct"]) for w in q["windows"]], [("5h", 75.0), ("weekly", 4.0), ("monthly", 50.0)])
@@ -139,7 +148,21 @@ class TestKimiQuota(unittest.TestCase):
 		self.probe(now=NOW + 311, force=True)
 		self.assertEqual(self.http.call_count, 3)
 
+	def test_the_call_brings_its_own_imports(self):
+		"""In an interpreter that has loaded no network module: the request is made and ends at a proxy port nothing listens on."""
+		code = ("import sys\n"
+		        "sys.path.insert(0, sys.argv[1])\n"
+		        "import kit\n"
+		        "kimi = kit.load_path('p', kit.kit_path('providers', folder=sys.argv[2])).get_provider('kimi')\n"
+		        "assert 'urllib.request' not in sys.modules\n"
+		        "print(kimi._request_quota(None, float(sys.argv[3])))\n")
+		env = dict(os.environ, https_proxy="http://127.0.0.1:1", SYSTEMROOT=os.environ.get("SYSTEMROOT", ""))
+		done = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "tests"), str(ROOT / "session-master-kit"), str(NOW)],
+		                      env=env, capture_output=True, text=True, timeout=60)
+		self.assertEqual((done.returncode, done.stdout.strip()), (0, "(None, [])"), done.stderr)
+
 	def test_missing_expired_and_rejected_credentials(self):
+		"""Missing, expired or rejected credentials ask for a login and leak nothing."""
 		self.token_file.unlink()
 		q = self.probe()
 		self.assertEqual((q["status"], q["remaining_pct"]), ("login_required", None))
@@ -158,6 +181,7 @@ class TestKimiQuota(unittest.TestCase):
 		self.assertFalse(Q.login_warning(str(self.state), "kimi"))
 
 	def test_malformed_responses_and_reset(self):
+		"""Unreadable answers and failed requests give no false quota, and a passed reset is fetched again."""
 		for data in ({}, {"usages": []}, {"usages": {"limit_5h": {"used_ratio": True}, "limit_7d": {"used_ratio": "nan"},
 		             "limit_month_total": {"used_ratio": 0.2, "reset_time": "invalid"}}}):
 			self.assertEqual(self.provider._parse_quota(Q, data, NOW), (None, []))
@@ -176,6 +200,7 @@ class TestKimiQuota(unittest.TestCase):
 		self.assertEqual(self.probe(force=True)["status"], "unknown")
 
 	def test_default_endpoint_and_custom_endpoint(self):
+		"""The default endpoint is used without a config, and an untrusted custom one is not called."""
 		self.config.unlink()
 		(self.credentials / "kimi-code.json").write_text(json.dumps(self.token), encoding="utf-8")
 		Q.set_cache_only(True)

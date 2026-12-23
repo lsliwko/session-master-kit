@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 
+from smk.base import bounds
 from smk.dashboard import actions_core
 from smk.dashboard import shared
 from smk.dashboard import task_tokens
@@ -13,12 +14,14 @@ from smk.dashboard import task_tokens
 
 def _add_task(title, description="", importance="medium", est="", category="", provider="", model="", project=None, only_provider="", after=""):
 	"""Add a new task via master.py (t-reg / t-add) and post it to the master inbox for triage & decision."""
+	if not all(value is None or isinstance(value, str) for value in (title, description)):
+		return False, {"error": "task title and description must be texts"}
 	clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
 	if not clean_title:
 		return False, {"error": "task title cannot be empty"}
-	if len(clean_title) > 200:
-		return False, {"error": "task title exceeds 200 chars"}
-	if not isinstance(after, str) or len(after) > 4000:
+	if len(clean_title) > bounds.TITLE_MAX:
+		return False, {"error": "task title exceeds %d chars" % bounds.TITLE_MAX}
+	if not isinstance(after, str) or len(after) > bounds.TEXT_MAX:
 		return False, {"error": "Dependencies must be a list such as T271, version 11.5.0"}
 	L = shared.ledger
 	use_home_default = project is None and shared.P.configured_project_name(shared.M.CONFIG)
@@ -27,8 +30,8 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 	except ValueError as ex:
 		return False, {"error": str(ex)}
 	clean_desc = str(description or "").strip()
-	if len(clean_desc) > 4000:
-		return False, {"error": "task description exceeds 4000 chars"}
+	if len(clean_desc) > bounds.TEXT_MAX:
+		return False, {"error": "task description exceeds %d chars" % bounds.TEXT_MAX}
 	if not clean_desc:
 		clean_desc = clean_title
 	clean_imp = str(importance or "medium").strip().lower()
@@ -36,10 +39,10 @@ def _add_task(title, description="", importance="medium", est="", category="", p
 		return False, {"error": "importance must be critical, high, medium, or low"}
 	clean_cat = re.sub(r"\s+", "-", str(category or "").strip())
 	if len(clean_cat) > 40 or clean_cat.startswith("-"):
-		return False, {"error": "invalid category"}
+		return False, {"error": "invalid category: at most 40 characters, not starting with -"}
 	clean_est = re.sub(r"\s+", "", str(est or "").strip())
 	if len(clean_est) > 30 or clean_est.startswith("-"):
-		return False, {"error": "invalid estimate"}
+		return False, {"error": "invalid estimate: use a duration such as 30m or 2h (at most 30 characters)"}
 	try:
 		clean_prov, clean_model = actions_core._validated_task_override(provider, model)
 		clean_only = actions_core._validated_only_provider(only_provider, clean_prov)

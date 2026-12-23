@@ -438,11 +438,21 @@ def test_temp_storage(enabled):
 			owned.close()
 
 
+def agent_env():
+	"""The kit's rule for secrets in an environment, loaded from the checkout."""
+	import importlib.util
+	spec = importlib.util.spec_from_file_location("smk_test_agent_env", os.path.join(os.path.dirname(TESTS), "session-master-kit", "smk", "project", "agent_env.py"))
+	module = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(module)
+	return module
+
+
 def clean_env(**extra):
 	"""Return os.environ without kit variables or provider project, state and index directory overrides, plus EXTRA."""
 	env = {k: v for k, v in os.environ.items() if not k.startswith(("MASTER_", "SESSION_MASTER", "CLAUDE_", "SMK_AGENT_"))
 	       and not k.endswith(("_MASTER_DIR", "_PROJECT_DIR", "_RAG_DIR"))}
 	env.pop("AGENT_ROOT", None)
+	env = agent_env().clean(env)[0]	# a failing test may print its environment
 	# kept through the cleaning: without it a fixture's writes start a real server that outlives the fixture's folder
 	env["SESSION_MASTER_SERVER"] = os.environ.get("SESSION_MASTER_SERVER", "off")
 	env.update(extra)

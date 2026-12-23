@@ -431,6 +431,37 @@ class QuestionDecisions(unittest.TestCase):
 					os.umask(mask)
 					self.assertEqual([p.stat().st_mode & 0o777 for p in (file, made)], [0o600, 0o666 & ~mask])
 
+	def test_decision_folder_on_its_own_mount(self):
+		"""The decisions folder is a mount of its own: files are built inside it, and a name taken meanwhile is still not replaced."""
+		n = self.add("Own mount", "Own mount prompt", "--topic", "Own mount")
+		topics = self.client.api.D.M._submod("question_topics")
+		folder = Path(F.PROJ) / "docs/decisions"
+
+		def crossing(real):
+			"""REAL that stops at the border of the folder."""
+			def call(src, dst, *args, **kw):
+				"""Fail as the system does."""
+				if Path(src).is_relative_to(folder) != Path(dst).is_relative_to(folder):
+					raise OSError(errno.EXDEV, "Invalid cross-device link", str(src), None, str(dst))
+				return real(src, dst, *args, **kw)
+			return call
+
+		file, real, calls = folder / f"decisions-Q{n}.md", os.fsync, []
+
+		def taken(fd):
+			"""Another program creates the file while the export is built the second time."""
+			real(fd)
+			calls.append(fd)
+			if len(calls) == 2:
+				file.write_bytes(b"Independent notes")
+
+		with mock.patch.object(topics, "_write_locked", lambda operation: operation()), mock.patch.object(os, "link", crossing(os.link)), \
+		     mock.patch.object(os, "replace", crossing(os.replace)), mock.patch.object(os, "rename", crossing(os.rename)):
+			with mock.patch.object(topics.os, "fsync", taken):
+				self.assertEqual(topics.export(n)["path"], f"docs/decisions/decisions-Q{n}-2.md")
+			self.assertEqual(file.read_bytes(), b"Independent notes")
+			self.assertEqual(topics.set_auto(n, True)["decision_export"]["warning"], "")
+
 	def test_one_off_name_taken(self):
 		"""A file that takes the name while a one-off export is written is not replaced."""
 		n = self.add("Taken", "Taken prompt", "--topic", "Taken")
@@ -465,7 +496,7 @@ class QuestionDecisions(unittest.TestCase):
 		def locked(path, *args, **kw):
 			"""Refuse to remove the root copy."""
 			if path == old:
-				raise PermissionError("locked")
+				raise OSError(errno.EBUSY, "locked")
 			return real(path, *args, **kw)
 
 		with mock.patch.object(topics, "_write_locked", lambda operation: operation()):

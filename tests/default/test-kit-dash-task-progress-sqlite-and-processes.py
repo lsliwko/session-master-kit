@@ -55,6 +55,37 @@ def test_prerelease_marks_row_done_and_resume_reopens():
 		assert lf.values(path)["T7/progress"]["state"] == expected
 
 
+def test_sqlite_panel_lists_only_sqlite_files():
+	"""Listed: a file ending .sqlite with the SQLite header. Not: another ending, another content, an empty file, a work copy below copies/."""
+	from smk.dashboard import metrics_sqlite
+	made = []
+	for rel, real in (("real.sqlite", True), ("database.db", True), ("database.sqlite3", True), (os.path.join("copies", "job", "copy.sqlite"), True),
+	                  ("text.db", False), ("text.sqlite", False), ("empty.sqlite", None), ("upper.SQLITE", True), (os.path.join("deep", "copies", "kept.sqlite"), True)):
+		path = os.path.join(M.STATE, rel)
+		made.append(path)
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		if real:
+			c = sqlite3.connect(path)
+			c.execute("CREATE TABLE t(x)")
+			c.commit()
+			c.close()
+		else:
+			with open(path, "w", encoding="utf-8") as f:
+				f.write("" if real is None else "not a database, only text")
+	if os.name != "nt":	# a link to nowhere cannot be opened
+		made.append(os.path.join(M.STATE, "gone-link.sqlite"))
+		os.symlink(os.path.join(M.STATE, "nowhere"), made[-1])
+	try:
+		names = {name for name, _ in metrics_sqlite._walk_sqlite_dbs()}
+		top = {name for name, _ in metrics_sqlite._walk_sqlite_dbs(shallow=True)}
+	finally:
+		for path in made:
+			os.remove(path)
+	wanted = {"real.sqlite", "upper.SQLITE", "deep/copies/kept.sqlite"}
+	assert names & {os.path.relpath(p, M.STATE).replace(os.sep, "/") for p in made} == wanted, names
+	assert "real.sqlite" in top and not top & {"text.sqlite", "database.db"}, top
+
+
 def test_sqlite_totals_skip_agent_copies_and_unlisted():
 	"""agents/ working copies, .git folders and the ledger database folder are not listed; totals use only the timings of listed databases."""
 	state = M.STATE

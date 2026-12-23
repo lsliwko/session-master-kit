@@ -18,11 +18,23 @@ _PRIVATE_FILES = {"auth.json", "kubeconfig", "netrc", "shadow", "htpasswd", "id_
 _PRIVATE_SUFFIXES = {".env", ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk"}
 _BINARY_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 
+# The one rule for web addresses: everything up to a space, an angle bracket or a quote; _address() cuts what follows it.
+_ADDRESS = re.compile(r"""(?P<url>(?i:https?)://[^\s\x60"<>]+)""")
+_PAIRS = {")": "(", "]": "[", "}": "{"}
+_TRAILING = ".,;:!?'*”’»…–—"
 _REFERENCE = re.compile(r"""(?P<link>!?\[(?P<label>[^\[\]\r\n]*)\]\(
 	[ \t]*(?P<dest><[^<>\r\n]+>|(?:[^\s()<>]|\([^\r\n()]*\))+)
 	(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\r\n()]*\)))?[ \t]*\))
 	|(?P<quoted>\x60[^\x60\r\n]+\x60|"[^"\r\n]+"|(?<!\w)'[^'\r\n]+'(?!\w)|<[^<>\r\n]+>)
-	|(?P<bare>[^\s\x60"'<>()[\]{},;]+)""", re.X)
+	|(?P<url>(?i:https?)://[^\s\x60"<>]+)
+	|(?P<bare>(?:(?!(?i:https?)://)[^\s\x60"'<>()[\]{},;])+)""", re.X)
+
+
+def _address(found):
+	"""Drop trailing punctuation and closing brackets that the address does not open."""
+	while found[-1] in _TRAILING or found[-1] in _PAIRS and found.count(found[-1]) > found.count(_PAIRS[found[-1]]):
+		found = found[:-1]
+	return found
 
 
 def references(text):
@@ -33,12 +45,21 @@ def references(text):
 			reference = match["dest"]
 			if reference.startswith("<"):
 				reference = reference[1:-1]
-			if not reference.lower().startswith("file:"):
+			if not re.match(r"(?:file:|https?://)", reference, re.I):
 				reference = unquote(reference)
 			label = match["label"] or reference
 		elif match["quoted"]:
 			start, end = start + 1, end - 1
 			label = reference = text[start:end]
+			addresses = list(_ADDRESS.finditer(text, start, end))
+			if addresses:
+				for found in addresses:
+					url = _address(found["url"])
+					yield found.start(), found.start() + len(url), url, url
+				continue
+		elif match["url"]:
+			label = reference = _address(match["url"])
+			end = start + len(reference)
 		else:
 			label = reference = match["bare"].rstrip(".!?:")
 			end = start + len(reference)
@@ -108,6 +129,12 @@ class QuestionPaths:
 		parts = []
 		pos = 0
 		for start, end, label, reference in references(text):
+			if re.fullmatch(r"https?://\S+", reference, re.I):
+				if start > pos:
+					parts.append({"text": text[pos:start]})
+				parts.append({"text": label, "url": reference})
+				pos = end
+				continue
 			if reference not in cache:
 				cache[reference] = self.resolve(reference) is not None
 			if cache[reference]:

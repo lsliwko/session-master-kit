@@ -113,7 +113,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
 			)
 			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
-			self.assertIn("MASTER INBOX: 1 unread post(s)", r_hook.stdout)
+			self.assertIn("MASTER INBOX: 1 unread (", r_hook.stdout)
 			self.assertIn("Add Redis cache", r_hook.stdout)
 
 			# After master acks the post, notice disappears

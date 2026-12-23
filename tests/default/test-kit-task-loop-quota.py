@@ -129,8 +129,8 @@ class InboxLine(unittest.TestCase):
 		"""The line names the unread range, the senders and the ack number."""
 		posts = [{"from": "a"}, {"from": "task-loop"}, {"from": "dashboard"}, {"from": "task-loop"}]
 		line = self.tp._inbox_line(self.master(posts, 1), {})
-		self.assertEqual(line, "inbox: 3 unread post(s) #2-#4 from dashboard, task-loop: read them (master.py inbox), act, "
-		                       "then master.py ack 4")
+		self.assertEqual(line, "inbox: 3 unread (#2..#4, dashboard, task-loop): master.py inbox, act, "
+		                       "then master.py ack 4.")
 
 	def test_own_posts_skipped(self):
 		"""Posts of the master itself do not count."""
@@ -150,8 +150,8 @@ class InboxLine(unittest.TestCase):
 		posts = [{"from": "boss", "pid": 7}] * 20 + [{"from": "boss", "pid": 8}, "junk", None]
 		m = SimpleNamespace(read_inbox=lambda: (posts, 0), session_pid=spid,
 		                    _inbox_own=lambda e, lock: self.fail("per-post lookup"))
-		self.assertEqual(self.tp._inbox_line(m, owner), "inbox: 1 unread post(s) #21-#21 from boss: read them (master.py inbox), "
-		                                              "act, then master.py ack 21")
+		self.assertEqual(self.tp._inbox_line(m, owner), "inbox: 1 unread (#21, boss): master.py inbox, "
+		                                              "act, then master.py ack 21.")
 		self.assertEqual(len(calls), 1)
 
 	def test_unreadable_inbox(self):

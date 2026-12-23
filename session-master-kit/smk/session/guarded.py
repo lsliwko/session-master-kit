@@ -58,7 +58,21 @@ for _file in LIST_FILES:
 		PROTECTED_FILES += (home.rel_repo_path(_file),)
 # each must also compile as a group of one joined pattern, else it would take the whole guard with it
 _cmds = [c for c in _setting("master_only_commands", []) if settings._is_pattern("(?:%s)" % c)]
-MAIN_CACHE_TOOLS = re.compile("|".join("(?:%s)" % c for c in _cmds)) if _cmds else None
+
+
+class _AnyOf:
+	"""Patterns that are searched one by one: joined into one they can clash, such as by the same name of a group."""
+
+	def __init__(self, patterns):
+		"""Compile PATTERNS."""
+		self.patterns = [re.compile("(?:%s)" % p) for p in patterns]
+
+	def search(self, text):
+		"""The first match of any pattern in TEXT, else None."""
+		return next(filter(None, (p.search(text) for p in self.patterns)), None)
+
+
+MAIN_CACHE_TOOLS = _AnyOf(_cmds) if _cmds else None
 PRIVATE_MARKER = _setting("private_marker", "")
 WRITE_HINT = re.compile(r"sed\s+-i|open\([^)]*['\"][wa]|\.write|tee\s|cp\s|mv\s|python3?\s+-\s*<<")
 _FD_REDIRECT = re.compile(r"\d*>&\d+|\d*>>?\s*/dev/null")

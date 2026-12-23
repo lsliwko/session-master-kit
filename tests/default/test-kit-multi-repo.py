@@ -417,7 +417,7 @@ class MultiRepo(unittest.TestCase):
 			code, _, err = self.run_kit(tool, "index", "--project", "all")
 			self.assertEqual(code, 0, err)
 		for key in ("alpha", "beta"):
-			self.assertTrue((self.state / "rag" / "projects" / key / "code.sqlite").is_file())
+			self.assertTrue((getattr(self, key) / ".smk" / "db" / "code.sqlite").is_file())
 		_, out, _ = self.run_kit("code-search.py", "def", "alpha_only", "--project", "beta")
 		self.assertNotIn("alpha_only()", out)
 		_, out, _ = self.run_kit("code-search.py", "def", "alpha_only", cwd=self.alpha)
@@ -456,7 +456,7 @@ class MultiRepo(unittest.TestCase):
 	def test_zz_repositories_untouched(self):
 		"""Only the briefs of its own jobs were written into a repository (runs last)."""
 		for repo, files in self.before.items():
-			left = {name: text for name, text in tree(repo).items() if "agent-status/briefs/" not in name.replace("\\", "/")}
+			left = {name: text for name, text in tree(repo).items() if "agent-status/briefs/" not in name.replace("\\", "/") and not name.startswith(".smk")}
 			self.assertEqual(left, files, repo)
 
 

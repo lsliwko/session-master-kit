@@ -249,8 +249,9 @@ def hint(data):
     sid = data.get("session_id") or data.get("transcript_path")
     if not sid:
         return ""
-    rag = M.P.env_rag_dir() or os.path.join(M.STATE, "rag")
+    from smk.project import folders
     from smk.search import paths
+    rag = folders.index_folder(M.PROJECT, M.STATE)
     projects = getattr(M, "PROJECTS", None)
     files = paths.indexes(M.PROJECT, M.CONFIG, rag, projects, projects.current() if projects else "home")
     folder = os.path.join(M.STATE, "index-hints")

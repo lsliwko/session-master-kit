@@ -1,6 +1,9 @@
 {
   "version": 1,
   "hooks": {
+    "sessionStart": [
+      { "command": "sh session-master-kit/hook.sh session-hook" }
+    ],
     "beforeShellExecution": [
       { "command": "sh session-master-kit/hook.sh hook" }
     ],

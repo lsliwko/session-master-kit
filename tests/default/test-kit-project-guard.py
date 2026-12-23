@@ -81,7 +81,7 @@ class Guard(unittest.TestCase):
 			record = Project(str(place), str(place / "session-master-kit"), config, str(self.root / state))
 			registry = record.registry	# it reads the variable now
 		for name, value in (("PROJECT_RECORD", record), ("PROJECT", record.path), ("REPO", record.path), ("CONFIG", record.config), ("STATE", record.state),
-		                    ("PROJECTS", registry), ("TOOLING", dict(home.TOOLING, agent_cache_dir=None, **config["tooling"]))):
+		                    ("PROJECTS", registry), ("TOOLING", dict(home.TOOLING, **{"agent_cache_dir": None, **config["tooling"]}))):
 			self.patch(home, name, value)
 
 	def answer(self, tool, inputs, agent=None, cwd="one"):
@@ -300,8 +300,29 @@ class Guard(unittest.TestCase):
 		"""A protected file of the home that lies elsewhere is protected there too."""
 		self.patch(before_tool.guarded, "PROTECTED_FILES", ("../work/ledger.jsonl",))
 		self.master = "another session"
-		self.check("protected", self.root / "work" / "ledger.jsonl", "echo a >> ../work/ledger.jsonl", "rm -rf ../work/ledger.jsonl.history", agent="id1")
+		self.check("protected", self.root / "work" / "ledger.jsonl", "echo a >> ../work/ledger.jsonl", "rm -rf ../work/ledger.jsonl.history",
+		           "echo a > ../work/ledger.jsonl.history/x", "rm ../work/ledger.jsonl.history/x", "rm ../work/ledger.jsonl.hist*/x", agent="id1")
+		self.check("protected", "echo a > ../work/ledger.jsonl.history/x", "rm ../work/ledger.jsonl.history/x", "rm ../work/ledger.jsonl.hist*/x")
 		self.check("free", self.root / "work" / "other.jsonl", agent="id1")
+
+	def test_lists_under_other_names(self):
+		"""The home's lists by `tooling.tasks_file` and `tooling.questions_file` are protected under whatever name and place they have."""
+		self.use(tooling={"tasks_file": "plan/T.md", "questions_file": "plan/Q.md"})
+		self.check("protected", "plan/T.md", "plan/Q.md", "echo a > plan/T.md", agent="id2", cwd="local")
+
+	def test_every_project_of_a_wildcard(self):
+		"""A write that reaches several projects is checked against each of them, not only the first."""
+		self.use(one={"protected_files": ["docs/secret.md"]})
+		self.master = "another session"
+		self.check("protected", "rm ../*/docs/secret.md", "rm ../*/docs/open-tasks.md")
+
+	def test_own_work_folder_setting(self):
+		"""With `tooling.agent_cache_dir` the work folder of a job lies there and not below the state folder."""
+		self.use(state="local/.state", tooling={"agent_cache_dir": "cache"}, write_folders=["src"])
+		local = self.root / "local"
+		self.assertEqual(Path(workdirs.agents_folder()), local / "cache")
+		self.check("free", local / "cache" / "t1-start" / "x", agent="id1")
+		self.check("foreign", local / ".state" / "agents" / "t1-start" / "x", agent="id1")
 
 	def test_folder_under_another_name(self):
 		"""A path that only the disk shows to be in a project (a second mount point) counts as that project."""

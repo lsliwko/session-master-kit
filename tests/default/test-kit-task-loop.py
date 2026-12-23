@@ -30,22 +30,22 @@ class Lines(unittest.TestCase):
 		for opts in ({}, {"max_parallel": 0}):
 			with self.subTest(opts=opts):
 				(line,) = tp._loop_lines(pending, running=7, **opts)
-				self.assertEqual(line, "Start T1, T2, T3, T4, T5, T6, T7, T8 (8 pending, 7 agents).")
+				self.assertEqual(line, "Start T1, T2, T3, T4, T5, T6, T7, T8.")
 				self.assertNotIn("free", line, "no limit: no free-slot count")
 
 	def test_free_slots_name_all_runnable_up_to_slots(self):
 		"""Check: free slots name all runnable up to slots."""
 		line, waiting = tp._loop_lines(tasks([1, 2, 3, 4, 5]), running=2, max_parallel=6)
-		self.assertEqual("Start T1, T2, T3, T4 (5 pending, 2 agents, 4 free).", line)
+		self.assertEqual("Start T1, T2, T3, T4.", line)
 		self.assertNotIn("T5", line)
 		self.assertEqual(waiting, "Waiting: T5 — task_loop.max_parallel 6")
 
 	def test_fewer_tasks_than_slots(self):
 		"""Check: fewer tasks than slots."""
 		(line,) = tp._loop_lines(tasks([7, 8]), running=0, max_parallel=6)
-		self.assertEqual("Start T7, T8 (2 pending, 0 agents, 6 free).", line)
+		self.assertEqual("Start T7, T8.", line)
 		(one,) = tp._loop_lines(tasks([7]), running=1)
-		self.assertEqual("Start T7 (1 pending, 1 agent).", one)
+		self.assertEqual("Start T7.", one)
 
 	def test_configured_limit_names_waiting_tasks(self):
 		"""Every deferred task is named with the configured cap and the stop can continue."""
@@ -136,8 +136,8 @@ class LedgerStates(unittest.TestCase):
 		tasks = tp._loop_tasks(titles, rows, 0)
 		self.assertEqual((tasks["pending"], tasks["stalled"], tasks["unclosed"]), ([], [], [1, 2]))
 		lines = tp._loop_lines(tasks)
-		self.assertEqual(lines, ["T1 done or failed in t-progress but open: t-done it, or t-est --state idle to retry.",
-		                         "T2 done or failed in t-progress but open: t-done it, or t-est --state idle to retry."])
+		self.assertEqual(lines, ["T1 done/failed but open: t-done, or t-est --state idle.",
+		                         "T2 done/failed but open: t-done, or t-est --state idle."])
 		self.assertTrue(all(tp._loop_blocking(l) for l in lines))
 
 	def test_pre_release_and_paused_are_skipped(self):
@@ -211,7 +211,7 @@ class Registry(unittest.TestCase):
 		running, finished = tp._agent_registry(str(self.procs), str(self.dir))
 		titles = {2: {"title": "x", "open": True, "ledger_status": "open"}}
 		self.assertEqual(tp._finished_lines(finished, running, titles, []),
-		                 ["agent a2 finished; T2 open: review its report, t-done or follow up."])
+		                 ["a2 finished, T2 open: review, t-done or follow up."])
 		self.assertEqual(tp._finished_lines(finished, running, {2: dict(titles[2], open=False)}, []), [])
 		self.assertEqual(len(tp._finished_lines(finished, running, titles, [{"task_id": 2, "state": "in_progress"}])), 1,
 		                 "in_progress with only finished agents: nobody works on it, so it is nudged (it is not 'stalled')")
@@ -309,7 +309,7 @@ class Hooks(unittest.TestCase):
 		"""Check: prompt every time stop blocks with gap."""
 		self.procs([{"kind": "agent", "agent": "a%d" % i, "tasks": [i]} for i in (1, 2)])
 		first = self.call(self.prompt, "hi", {})
-		self.assertEqual("Start T3, T4, T5, T6, T7, T8 (6 pending, 2 agents).", first[0])
+		self.assertEqual("Start T3, T4, T5, T6, T7, T8.", first[0])
 		self.assertEqual(self.call(self.prompt, "again", {}), first, "prompt hook repeats every prompt")
 		stop = self.call(self.stop, {})
 		self.assertTrue(stop and "Start T3" in stop[0])
@@ -348,7 +348,7 @@ class Hooks(unittest.TestCase):
 		self.master.read_file_locks = lambda **kw: {"shared.py": {"owner": "running-job", "pid": 11}}
 		self.master.owner_state = lambda lock: "alive"
 		lines = self.call(self.prompt, "hi", {})
-		self.assertEqual("Start T2, T4 (5 pending, 1 agent).", lines[0])
+		self.assertEqual("Start T2, T4.", lines[0])
 		self.assertEqual(lines[1:], ["Waiting: T1 — file conflict on shared.py held by running-job",
 		                            "Waiting: T3 — file conflict on next.py also needed by T2",
 		                            "Waiting: T7 — file conflict on third.py held by new-job"])
@@ -383,7 +383,7 @@ class Hooks(unittest.TestCase):
 		(self.root / "st.md").write_text("STATUS: DONE\n")
 		self.procs([{"kind": "agent", "agent": "job9", "status": "st.md", "tasks": [2]}])
 		first = self.call(self.stop, {})
-		self.assertEqual(first, ["agent job9 finished; T2 open: review its report, t-done or follow up."])
+		self.assertEqual(first, ["job9 finished, T2 open: review, t-done or follow up."])
 		self.now += 3600
 		self.assertIsNone(self.call(self.stop, {}), "nudged once")
 		self.assertIsNone(self.call(self.prompt, "hi", {}))
@@ -484,8 +484,8 @@ class Hooks(unittest.TestCase):
 		             "tasks": [120], "done": True, "ended": "2026-01-01 00:00:00"}])
 		first = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(first), 2)
-		self.assertEqual(first[0], "T120: all agents done (job-f): t-done, t-prerelease or start the next step.")
-		self.assertEqual(first[1], "agent job-f finished; T120 open: review its report, t-done or follow up.")
+		self.assertEqual(first[0], "T120: agents done (job-f): close or next step.")
+		self.assertEqual(first[1], "job-f finished, T120 open: review, t-done or follow up.")
 		self.now += 600
 		second = self.call(self.prompt, "hi", {})
 		self.assertEqual(len(second), 1, "the agent nudge once; the close reminder stays like a stalled line, never stalled itself")
@@ -518,19 +518,19 @@ class Hooks(unittest.TestCase):
 				with patch.dict(sys.modules, {"__main__": self.master}), patch.object(tp, "_loop_quota", return_value=True):
 					_, lines = tp._loop_snapshot(self.api, self.master, self.owner, now=self.now)
 				self.assertFalse(any(line.startswith(tp.REVIEW_PREFIX) for line in lines))
-				self.assertTrue(any("agent job-f finished; T120 open" in line for line in lines), lines)
+				self.assertTrue(any("job-f finished, T120 open" in line for line in lines), lines)
 
 	def test_stop_chain_blocks_only_on_new_lines(self):
 		"""stop_hook_active: block again only with a line not blocked yet in this chain (new inbox post); repeats never block."""
 		posts = [{"from": "dashboard"}]
 		self.master.read_inbox = lambda: (posts, 0)
 		first = self.call(self.stop, {})
-		self.assertTrue(any("inbox: 1 unread post(s) #1-#1" in l for l in first))
+		self.assertTrue(any("inbox: 1 unread (#1, " in l for l in first))
 		self.assertIsNone(self.call(self.stop, {"stop_hook_active": True}), "nothing new: the chain ends")
 		posts.append({"from": "task-loop"})
 		self.now += 5
 		self.assertEqual(self.call(self.stop, {"stop_hook_active": True}),
-		                 ["inbox: 2 unread post(s) #1-#2 from dashboard, task-loop: read them (master.py inbox), act, then master.py ack 2"])
+		                 ["inbox: 2 unread (#1..#2, dashboard, task-loop): master.py inbox, act, then master.py ack 2."])
 		self.now += 60
 		self.assertIsNone(self.call(self.stop, {"stop_hook_active": True}), "a line of this chain never blocks twice, even after the gap")
 		self.assertTrue(self.call(self.stop, {}), "a new chain (not active) blocks again after the gap")

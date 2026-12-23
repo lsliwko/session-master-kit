@@ -87,7 +87,7 @@ class Fixture(unittest.TestCase):
 
 	def sql(self, db, query, *args):
 		"""Run a statement on the index DB (`code` or `docs`) and commit it."""
-		c = sqlite3.connect(self.state / "rag" / (db + ".sqlite"))
+		c = sqlite3.connect(self.home / ".smk" / "db" / (db + ".sqlite"))
 		try:
 			with c:
 				return c.execute(query, args).fetchall()
@@ -137,6 +137,7 @@ class Fixture(unittest.TestCase):
 	def test_edit_with_restored_time(self):
 		"""Same size and modification time, written in place (rsync --inplace, a restore tool): the change time differs."""
 		def change(path, text):
+			"""Rewrite the file and keep its old times."""
 			old = path.stat()
 			path.write_text(text)
 			os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
@@ -145,6 +146,7 @@ class Fixture(unittest.TestCase):
 	def test_replaced_by_rename(self):
 		"""A new file renamed over the old one with the old time (git checkout, an editor's safe save, rsync)."""
 		def change(path, text):
+			"""Replace the file with a new one that has the old times."""
 			old, new = path.stat(), path.with_name(path.name + ".new")
 			new.write_text(text)
 			os.utime(new, ns=(old.st_atime_ns, old.st_mtime_ns))
@@ -154,6 +156,7 @@ class Fixture(unittest.TestCase):
 	def test_copied_with_an_old_time(self):
 		"""`cp -p` of an older file over the indexed one."""
 		def change(path, text):
+			"""Replace the file with one that has a fixed modification time."""
 			new = self.tmp / "older"
 			new.write_text(text)
 			os.utime(new, ns=(10 ** 18, 10 ** 18))
@@ -254,6 +257,88 @@ class Fixture(unittest.TestCase):
 		for db in ("code", "docs"):
 			self.assertEqual([k for k, in self.sql(db, "select key from file_state") if "session-master-kit" not in k], [])
 
+	def test_too_big_files_are_recorded(self):
+		"""A file over the size limit, seen by the loop or by the reading pool, is not opened by the next quick round."""
+		self.write("big.py", "# %s\n" % ("x" * 200))
+		data = self.cs.data_module()
+		with patch.object(data, "source_limit", lambda cfg: 100), patch.object(self.cs, "data_module", lambda: data):
+			self.index(self.cs)
+			self.assertIn(("big.py",), self.sql("code", "select key from file_state"))
+			self.sql("code", "delete from file_state")
+			pool = self.cs.scan_pool
+			with patch.object(pool, "scan", lambda paths, limit: {p: (pool.BIG, None) for p in map(str, paths)}):
+				self.index(self.cs)
+			self.assertEqual(self.index(self.cs), [])
+
+	def test_partial_and_forced_runs(self):
+		"""A run over given files keeps the records of the others; only a plain full run looks for a moved project."""
+		self.write("other.py", "def other_one():\n\tpass\n")
+		self.index(self.cs)
+		calls = []
+		with patch.object(self.cs, "_rebuild_moved", lambda *args: calls.append(args)):
+			with redirect_stdout(io.StringIO()):
+				self.cs.cmd_index(self.cs.parse_args(["index"]), quiet=True, paths=["app.py"])
+				self.assertEqual((self.index(self.cs), len(calls)), ([], 1))
+				del calls[:]
+				self.cs.cmd_index(self.cs.parse_args(["index"]), quiet=True, paths=["app.py"])
+				self.cs.cmd_index(self.cs.parse_args(["index", "--force-root"]), quiet=True)
+		self.assertEqual(calls, [])
+
+	def test_when_a_moved_index_is_rebuilt(self):
+		"""Never for a copy; refused for an index that is not the kit's or is named by a variable, and with --no-index; not for `stats`."""
+		cs, seen = self.cs, []
+		projects = SimpleNamespace(current=lambda: "home", folder=lambda key: str(self.home), rag=str(self.state / "rag"), index=lambda key: str(self.state / "rag"))
+		usage = SimpleNamespace(query_connection=lambda *args: None)
+		with patch.object(cs, "PROJECTS", projects), patch.object(cs.moved, "rebuild", lambda *args: seen.append(args[-1]) or True), \
+		     patch.object(cs.moved, "stored", lambda db: {}), patch.object(cs, "foreign_index", lambda meta: False):
+			with patch.object(cs, "COPY", object()):
+				self.assertFalse(cs._rebuild_moved(None))
+			cs._rebuild_moved(None)
+			with patch.dict(os.environ, CODE_SEARCH_DB=str(self.tmp / "own.sqlite")):
+				cs._rebuild_moved(None)
+			with patch.object(cs, "foreign_index", lambda meta: True):
+				cs._rebuild_moved(None)
+			with patch.object(cs._KL, "load", lambda *args, **kw: usage), patch.object(cs, "load_config", lambda *args: None):
+				cs.ready(SimpleNamespace(cmd="stats"))
+				cs.ready(SimpleNamespace(cmd="q", no_index=True))
+		self.assertEqual(seen, [None, "CODE_SEARCH_DB is set", "not this kit's index", "--no-index"])
+		with patch.object(cs, "_BUILD", "new.sqlite"):
+			self.assertEqual(cs.db_path(), "new.sqlite")
+			self.assertNotEqual(cs.db_path(str(self.home)), "new.sqlite")
+		with patch.object(cs.moved, "require_readable", side_effect=OSError("moved")), self.assertRaises(OSError):
+			cs.cmd_index(cs.parse_args(["index"]), quiet=True)
+
+	def test_unchanged_documents_are_counted(self):
+		"""A quick round counts a document that it did not open as reused."""
+		self.index(self.ds)
+		args = self.ds.parse_args(["index", "--quick"])
+		with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+			self.ds.cmd_index(args, quiet=True)
+		self.assertEqual((args.index_metrics["reused"], args.index_metrics["changed"]), (2, 0))
+
+	def test_when_a_moved_document_index_is_rebuilt(self):
+		"""The same for the documents, and not with --force-root."""
+		ds, seen = self.ds, []
+		projects = SimpleNamespace(current=lambda: "home", folder=lambda key: str(self.home), rag=str(self.state / "rag"),
+		                           index=lambda key: str(self.state / "rag"))
+		usage = SimpleNamespace(query_connection=lambda *args: None)
+		with patch.object(ds, "PROJECTS", projects), patch.object(ds.moved, "rebuild", lambda *args: seen.append(args[-1]) or True):
+			with patch.object(ds, "COPY", object()):
+				self.assertFalse(ds._rebuild_moved(None))
+			with patch.object(ds._KL, "load", lambda *args, **kw: usage):
+				ds.ready(SimpleNamespace(cmd="stats"))
+				ds.ready(SimpleNamespace(cmd="q", no_index=True))
+		self.assertEqual(seen, ["--no-index"])
+		with patch.object(ds, "_BUILD", "new.sqlite"):
+			self.assertEqual(ds.db_path(), "new.sqlite")
+			self.assertNotEqual(ds.db_path(True), "new.sqlite")
+		calls = []
+		with patch.object(ds, "_rebuild_moved", lambda *args: calls.append(args)), redirect_stdout(io.StringIO()):
+			ds.cmd_index(ds.parse_args(["index", "--force-root"]), quiet=True)
+		self.assertEqual(calls, [])
+		with patch.object(ds.moved, "require_readable", side_effect=OSError("moved")), self.assertRaises(OSError):
+			ds.cmd_index(ds.parse_args(["index"]), quiet=True)
+
 	@unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
 	def test_file_replaced_by_a_link(self):
 		"""Links are not indexed, also with the walk's stat in use."""
@@ -263,6 +348,91 @@ class Fixture(unittest.TestCase):
 		os.symlink(self.tmp / "outside.py", self.home / "app.py")
 		self.index(self.cs)
 		self.assertEqual(self.names(), set())
+
+	def test_vanished_file_is_no_link(self):
+		"""A file that is gone when the walk looks at it is not taken for a link."""
+		self.assertFalse(self.cs.data_module()._is_link(str(self.home / "gone.py"), "gone.py", {}))
+
+	def database(self, path, root):
+		"""An index built from ROOT."""
+		c = sqlite3.connect(path)
+		c.execute("create table if not exists meta(k text primary key, v text)")
+		c.execute("insert or replace into meta values('root', ?)", (str(root),))
+		c.commit()
+		c.close()
+		return str(path)
+
+	def test_moved_index_rules(self):
+		"""Which folder counts as another one, when the rebuild is refused, and what a rebuild leaves behind."""
+		moved, old = self.cs.moved, self.tmp / "old"
+		old.mkdir()
+		db = self.database(self.tmp / "i.sqlite", old)
+		rows = {"home": {"folder": str(self.home)}, "one": {"folder": str(old)}}
+
+		def projects(key, rows):
+			"""Return a stand-in for the project registry."""
+			return SimpleNamespace(current=lambda: key, folder=lambda k: str(self.home), rows=rows)
+
+		def build(new):
+			"""Build the new database."""
+			self.database(new, self.home)
+
+		def rebuild(key="home", listed=rows, now=None, how=build):
+			"""Run the rebuild of the database with the stand-in projects."""
+			return moved.rebuild(projects(key, listed), lambda: now or projects(key, listed), db, how)
+		real = sqlite3.connect
+
+		def locked(path, *args, **kw):
+			"""Refuse read-only opens as locked."""
+			if "mode=ro" in str(path):
+				raise sqlite3.OperationalError("locked")
+			return real(path, *args, **kw)
+		with patch.object(moved.sqlite3, "connect", locked):
+			self.assertEqual(moved.stored(db)["root"], str(old), "read all the same")
+		(old / "session-master-kit").mkdir()
+		(old / "session-master-kit/master.py").write_text("")
+		alone = {"home": {"folder": str(self.home)}}
+		with self.assertRaisesRegex(Exception, "home of its own"):
+			rebuild(listed=alone)
+		with self.assertRaisesRegex(Exception, "configuration changed"):
+			rebuild(now=projects("home", {"home": {"folder": str(old)}}))
+		with self.assertRaisesRegex(Exception, "rebuild failed"):
+			rebuild(listed=rows, how=lambda new: (_ for _ in ()).throw(OSError("full")))
+		for suffix in (".new", ".new-wal"):
+			(self.tmp / ("i.sqlite" + suffix)).write_text("left by a killed rebuild")
+		seen = []
+		self.assertTrue(rebuild(how=lambda new: (seen.append(os.path.exists(new) or os.path.exists(new + "-wal")), build(new))))
+		self.assertEqual((seen, moved.stored(db)["root"], moved.stored(db)["moved_from"]), ([False], str(self.home), str(old)))
+		self.assertEqual(list(self.tmp.glob("i.sqlite.new*")), [])
+		self.database(db, old)
+		self.assertTrue(rebuild("one", {"one": {"folder": str(self.home)}}), "only the index of the home can belong to a copy")
+		self.database(db, old)
+		answers = iter([{"root": str(old)}, {"root": str(self.home)}])
+		with patch.object(moved, "stored", lambda path: next(answers)):
+			self.assertTrue(rebuild(how=lambda new: self.fail("another process has done it")))
+		files = moved.PC.state_files()
+
+		class Busy:
+			"""State files whose lock is always busy."""
+			LockTimeout = files.LockTimeout
+
+			def locked(self, *args, **kw):
+				"""Fail as if the lock timed out."""
+				raise files.LockTimeout("busy")
+		with patch.object(moved.PC, "state_files", lambda: Busy()), self.assertRaisesRegex(Exception, "being rebuilt"):
+			rebuild()
+		if os.name != "nt":
+			os.symlink(self.home, self.tmp / "link")
+			self.assertIsNone(moved.other_folder({"root": str(self.tmp / "link")}, str(self.home)))
+		stat = os.stat
+
+		def closed(path, *args, **kw):
+			"""Deny access to paths that end in a dot."""
+			if str(path).endswith(os.sep + "."):
+				raise PermissionError(13, "no access")
+			return stat(path, *args, **kw)
+		with patch.object(moved.os, "stat", closed), self.assertRaisesRegex(Exception, "unreadable"):
+			moved.require_readable(str(self.home))
 
 	def test_record_covers_every_field(self):
 		"""Any field of the stat or the parsers of the file make it unchanged no longer; a recent change time is not trusted."""
@@ -298,7 +468,7 @@ class Fixture(unittest.TestCase):
 		seen = []
 		for module, call in ((self.cs, "refresh"), (self.ds, "refresh_index")):
 			with patch.object(module, "cmd_index", side_effect=lambda a, **kw: (seen.append(a.quick), setattr(a, "index_metrics", None))):
-				c = sqlite3.connect(self.state / "rag" / ("code.sqlite" if module is self.cs else "docs.sqlite"))
+				c = sqlite3.connect(self.home / ".smk" / "db" / ("code.sqlite" if module is self.cs else "docs.sqlite"))
 				try:
 					getattr(module, call)(type("A", (), {})(), c)
 				finally:
@@ -331,7 +501,7 @@ class Round(unittest.TestCase):
 
 	def rag(self, key):
 		"""Index folder of KEY."""
-		return self.state / "rag" if key == "home" else self.state / "rag" / "projects" / key
+		return (self.home if key == "home" else self.tmp / key) / ".smk" / "db"
 
 	def paths(self, key):
 		"""Indexed source files of KEY outside the kit."""
@@ -386,6 +556,47 @@ class Round(unittest.TestCase):
 		self.assertEqual(ran, [("code-search.py", "index", "--quick", "--project", "home")])
 		self.assertEqual(self.paths("two"), {"two.py"})
 
+	def test_batch_takes_only_its_own_answers(self):
+		"""A line about another project is not the answer; a child that cannot start is no error."""
+		import queue
+		batch = self.w._Batch([], {})
+		batch.child, batch.lines = SimpleNamespace(poll=lambda: None, kill=lambda: None), queue.Queue()
+		for line in ("done one x", "done two y"):
+			batch.lines.put(line)
+		self.assertEqual(batch.next("two"), ["y"])
+		with patch.object(self.w.subprocess, "Popen", side_effect=OSError("no")):
+			self.assertIsNone(self.w._Batch(["one"], {}).child)
+
+	def test_round_leaves_out_missing_folders(self):
+		"""The child gets the projects whose folder is there, and the round closes it."""
+		calls = []
+
+		class Batch:
+			"""Note what the round does with its child."""
+			def __init__(self, keys, env):
+				"""Record the watched keys."""
+				calls.append(keys)
+
+			def next(self, key):
+				"""Return the list of scripts."""
+				return list(self_.w.SCRIPTS)
+
+			def close(self):
+				"""Record that it was closed."""
+				calls.append("closed")
+		self_ = self
+		shutil.rmtree(self.tmp / "two")
+		with patch.object(self.w, "_Batch", Batch):
+			self.w.one_round([])
+		self.assertEqual(calls, [["home", "one"], "closed"])
+
+	def test_child_goes_on_after_an_exit(self):
+		"""A search command that ends the process costs that index only."""
+		out = io.StringIO()
+		with patch.object(self.w._KL, "spec", side_effect=SystemExit(2)), patch.dict(os.environ), redirect_stdout(out):
+			self.w.cmd_batch(SimpleNamespace(keys=["one", "two"]))
+		self.assertEqual(out.getvalue(), "done one\ndone two\n")
+
 	def test_child_that_fails(self):
 		"""A child that dies after one project: the others are indexed by their own quick commands."""
 		stub = self.tmp / "stub"
@@ -395,6 +606,7 @@ class Round(unittest.TestCase):
 
 		def run(cmd, **kwargs):
 			"""Note the fallback commands."""
+			self.assertEqual(kwargs["cwd"], self.w.ROOT)
 			ran.append((os.path.basename(cmd[2]), *cmd[3:]))
 			return self.w.subprocess.CompletedProcess(cmd, 0, stderr="")
 		self.w.HERE = str(stub)

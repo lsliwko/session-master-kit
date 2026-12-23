@@ -99,7 +99,7 @@ def suite(pack, timeout=7200, jobs=None, barrier=None, cancel=None):
 		cmd = ["bash", "tests/default/test-kit.sh"]
 	if jobs:
 		cmd.extend(["--jobs", str(jobs)])
-	env = os.environ.copy()
+	env = tkit.agent_env().clean(os.environ)[0]
 	for key in ("TEST_KIT_ONLY_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "MASTER_LEDGER_FILE",
 	            "SESSION_MASTER_PROJECT_DIR", "SESSION_MASTER_STATE_ROOT", "SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR"):
 		env.pop(key, None)

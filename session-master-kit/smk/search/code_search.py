@@ -43,7 +43,7 @@ FILE with the same keys, or the object itself):
                         optional (off unless the key is present): index data files as key/value ENTRIES (`dent` + FTS `dfts`, separate from code
                         symbols): XML (one entry per file + one per configured element), .properties, JSON/JSON5, YAML. `q` and `def`
                         also search them (`--code` code only, `--data` data only), `outline FILE.xml` lists a file's entries. All keys: data_index.py.
-  "db":                 "path"           index file (default <state dir>/rag/code.sqlite)
+  "db":                 "path"           index file (default .smk/db/code.sqlite of the project)
 State dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder name> (the kit's state dir;
 $CODE_SEARCH_DB overrides the file).
 Run with `python3 -I`.
@@ -121,15 +121,15 @@ def main_repo(root):
 
 
 def rag_dir(root):
-    """9.4.0: ONE index per project, shared by the master and every agent: $SESSION_MASTER_RAG_DIR (alias $CLAUDE_RAG_DIR), else <state dir>/rag; state dir =
-    $SESSION_MASTER_DIR (or a provider's *_MASTER_DIR) or ~/.cache/claude-master/<main checkout folder name> (worktrees resolve to the main checkout)."""
+    """9.4.0: ONE index per project, shared by the master and every agent: $SESSION_MASTER_RAG_DIR (alias $CLAUDE_RAG_DIR), else .smk/db of the main checkout
+    (worktrees resolve to it), else <state dir>/rag; state dir = $SESSION_MASTER_DIR (or a provider's *_MASTER_DIR) or ~/.cache/claude-master/<folder name>."""
     env = _registry().env_rag_dir()
     if env:
         return env
     main = main_repo(root)
     sd = project_config(main).get("state_dir")	# 10.0.0: config "state_dir"
     st = _registry().state_dir(main, {"state_dir": sd})
-    return os.path.join(st, "rag")
+    return folders.index_folder(main, st)
 
 
 def _load_kit_config(project, kit_dir):
@@ -207,7 +207,7 @@ _BUILD = None  # T1431: the new database while the index of a moved project is r
 
 
 def db_path(project=None):
-    """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder.
+    """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared index folder); creates its folder.
 
     In copy mode the copy's own index, unless PROJECT asks for the project's index."""
     if _BUILD and project is None:
@@ -827,7 +827,7 @@ def cmd_writers(a, c):
             + where + " order by r.path,r.line,r.rowid limit ?", (name, a.n)):
         if path != previous:
             source = data_module().read_source(root, path, data_module().source_limit(CFG)) if root else None
-            lines = source.splitlines() if source else []
+            lines = READERS.base.split_lines(source) if source else []
             previous = path
         excerpt = lines[line - 1].strip()[:120] if 0 < line <= len(lines) else ""
         who = ".".join(x for x in (owner, symbol) if x) or "-"
@@ -956,7 +956,7 @@ def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None
         st = PROJECTS.state if PROJECTS else _registry().state_dir(main, {"state_dir": sd})
         os.makedirs(st, exist_ok=True)
         mp = os.path.join(st, "sqlite-metrics.jsonl")
-        rag = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_rag_dir() or os.path.join(st, "rag")
+        rag = PROJECTS.index(PROJECTS.current()) if PROJECTS else folders.index_folder(main, st)
         rel = paths.metric_name(db_path(), st, "code", rag)
         rec = {"ts": round(time.time(), 3), "db": rel, "tool": "code-search", "op": str(op), "ms": round(float(ms), 3), "ok": bool(ok)}
         if PROJECTS:

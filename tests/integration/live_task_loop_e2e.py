@@ -178,6 +178,9 @@ class Fixture:
 				p.kill()
 			p.wait()
 		# The detached loop notices master death on its next fence check.
+		# The SMK server a claim starts stays on purpose: stop this fixture's one.
+		cli = os.path.join(os.path.dirname(self.master), "kit_cli.py")
+		subprocess.run([sys.executable, cli, "server", "--stop", "--dir", self.project], env=self.env, capture_output=True, timeout=60)
 		wait_for(lambda: not self.procs(), 15)
 		shutil.rmtree(self.root, ignore_errors=True)
 

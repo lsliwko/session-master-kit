@@ -12,6 +12,7 @@ from smk.hooks import end_by_name
 from smk.hooks import entry
 from smk.hooks import common
 from smk.pluginhost import loader
+from smk.session import disk_guard
 from smk.session import file_locks
 from smk.session import git_gate
 from smk.session import guarded
@@ -22,6 +23,7 @@ from smk.session import processes
 from smk.session import running
 from smk.session import shell_commands
 from smk.session import write_places
+from smk.project import config as config_mod
 from smk.project import folders
 from smk.project import names
 from smk.project import registry as registry_paths
@@ -41,10 +43,10 @@ def hook():
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
 	if home.PROJECTS:
-		data["project_id"] = home.PROJECTS.of(common._hook_cwd(data)) or "home"
+		data["project_id"] = home.PROJECTS.on_disk(common._hook_cwd(data)) or "home"
 		paths = common._edit_paths(data)
 		if paths:
-			data["project_id"] = home.PROJECTS.of(paths[0]) or "home"
+			data["project_id"] = home.PROJECTS.on_disk(paths[0]) or "home"
 	deny, allow = [], []
 	try:	# 9.10.0: plugin hook_check decisions; a deny blocks for every session, deny wins over allow
 		deny, allow = loader.plugin_hook_checks(data)
@@ -53,7 +55,7 @@ def hook():
 	if deny:
 		common._record_refusal(data, "Plugin check")
 		return P.emit_pre_tool_result(proto, denied_reason="BLOCKED (plugin): " + "; ".join(deny))
-	blocked = _hook_builtin_reason(data)
+	blocked = _hook_builtin_reason(data) or _disk_space(data)
 	if blocked:
 		gate = re.match(r"BLOCKED \((master lock|file lock)\)", blocked)
 		common._record_refusal(data, gate[1].capitalize() if gate else "Built-in check")
@@ -362,6 +364,16 @@ def _home_git(data, command, agent):
 	return None if git_gate.consume(args[0], data.get("session_id")) else denied
 
 
+def _disk_space(data):
+	"""Why the disk guard refuses a shell command, else None."""
+	if data.get("tool_name") != "Bash":
+		return None
+	def default():
+		"""The project of the calling agent, else that of the call."""
+		return (_Caller(data).key if home.PROJECTS else None) or data.get("project_id") or "home"
+	return disk_guard.shell(home.PROJECT_RECORD, (data.get("tool_input") or {}).get("command", ""), common._hook_cwd(data), default)
+
+
 def _hook_builtin_reason(data):
 	"""Check all other restrictions before consuming a one-shot Git permit."""
 	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
@@ -386,6 +398,50 @@ def _moved_folder(data):
 	return None
 
 
+def _git_values(text):
+	"""The `git` fields of the settings text TEXT: (of the home, {project: value}); None when it is not a settings object."""
+	try:
+		data = config_mod.json5_loads(text.lstrip("\ufeff"))
+		return data.get("git"), {k: v["git"] for k, v in (data.get("projects") or {}).items() if isinstance(v, dict) and "git" in v}
+	except Exception:
+		return None
+
+
+def _edited(text, data):
+	"""TEXT as the edit of the tool call DATA leaves it (line ends as LF), None when that cannot be computed."""
+	tool, inp = data.get("tool_name"), data.get("tool_input") or {}
+	text = text.replace("\r\n", "\n")
+	if tool == "Write":
+		new = inp.get("content")
+		return new if isinstance(new, str) else None
+	if tool not in ("Edit", "MultiEdit"):
+		return None
+	for edit in inp.get("edits") or [inp]:
+		old, new = edit.get("old_string"), edit.get("new_string")
+		if not old or not isinstance(old, str) or not isinstance(new, str) or old.replace("\r\n", "\n") not in text:
+			return None
+		text = text.replace(old.replace("\r\n", "\n"), new.replace("\r\n", "\n"), -1 if edit.get("replace_all") else 1)
+	return text
+
+
+def _writes_git_setting(data, cmd, commands, writes):
+	"""True when a sub-agent's tool call may change a `git` field of a settings file of the home: an edit that changes one or whose result
+	cannot be computed, or a shell command that names the file and is not sure to only read."""
+	files = {os.path.realpath(p) for p in config_mod.config_paths(home.REPO, home.KIT_DIR)}
+	if data.get("tool_name") == "Bash":
+		return (any(os.path.realpath(shell_commands.plain(w.path)) in files for w in writes)
+		        or write_places.names_file(cmd, commands, common._hook_cwd(data), files, home.REPO) and not write_places.plain_reads(cmd))
+	for path in (os.path.realpath(p) for p in common._edit_paths(data)):
+		if path not in files:
+			continue
+		with open(path, encoding="utf-8", errors="replace") as stream:
+			old = stream.read()
+		new = _edited(old, data)
+		if new is None or _git_values(new) != _git_values(old):
+			return True
+	return False
+
+
 def _tool_restriction(data, agent):
 	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
@@ -408,6 +464,9 @@ def _tool_restriction(data, agent):
 	if checked and end_by_name.refused(data, commands):
 		return "BLOCKED (agent): " + end_by_name.REASON
 	writes = write_places.shell_writes(commands)
+	if checked and _writes_git_setting(data, cmd, commands, writes):
+		return ("BLOCKED (agent): only the user can change the git setting, in the dashboard. A sub-agent may only read a settings file of the "
+		        "kit from the shell, and edit it where the result can be checked: report your wish to the master.")
 	caller = _Caller(data) if home.PROJECTS else None
 	if tool in _EDIT_TOOLS:
 		paths = common._edit_paths(data) if home.PROJECTS or checked and tool == "apply_patch" else [inp.get("file_path", "") or inp.get("notebook_path", "")]
@@ -435,6 +494,10 @@ def _tool_restriction(data, agent):
 	elif tool == "Bash":
 		if checked and write_places.permits_itself(cmd):
 			return "BLOCKED (agent): only the master can allow another place."
+		if checked and (write_places.permits_itself(cmd, "git-commit") or write_places.names_code(cmd, "git_commit")):
+			return "BLOCKED (agent): only the master can commit and push."
+		if checked and (write_places.names_code(cmd, "git-setting") or write_places.names_code(cmd, "projects_panel")):
+			return "BLOCKED (agent): only the user can change the git setting, in the dashboard."
 		home_cmd = cmd
 		if home.PROJECTS:
 			away = []

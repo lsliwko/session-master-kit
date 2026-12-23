@@ -85,22 +85,42 @@ class QuestionPictures(unittest.TestCase):
             with self.subTest(path=invalid), self.assertRaisesRegex(ValueError, reason):
                 QP.validate(str(self.project), [invalid])
 
-    def test_directory_limit_and_indices(self):
-        """Skip missing folders and invalid or duplicate pictures, preserving indices for later files."""
-        folder = self.project / "preview set"
-        folder.mkdir()
-        for index in range(14):
-            (folder / ("%02d.png" % index)).write_bytes(PNG)
-        (folder / "bad.gif").write_bytes(b"invalid")
-        references = "Compare the folders `missing` and `preview set` with `preview set/00.png`."
-        attachments = ["missing.png", "../outside.png"]
-        first = [row for row, _ in QP.entries(str(self.project), references, attachments)]
-        self.assertEqual([row["name"] for row in first], ["00.png", "missing.png"] + ["%02d.png" % i for i in range(1, 13)])
-        self.assertFalse(first[1]["available"])
-        (folder / "01.png").unlink()
-        second = [row for row, _ in QP.entries(str(self.project), references, attachments)]
-        self.assertEqual(first[3], second[2])
-        self.assertEqual(second[-1]["name"], "13.png")
+    def test_folder_names_attach_nothing(self):
+        """Only picture files named in the text or attached are listed; no spelling of a folder name adds its pictures."""
+        for name in ("docs", "preview set"):
+            (self.project / name).mkdir()
+            (self.project / name / "inside.png").write_bytes(PNG)
+        (self.project / "named.png").write_bytes(PNG)
+        for text in ("see docs/ now", "see ./docs now", "the `docs` list", 'the "preview set" list', "the 'docs/' list",
+                     "open the folder docs", "the docs directory"):
+            with self.subTest(text=text):
+                rows = [row for row, _ in QP.entries(str(self.project), text + " and named.png", ["missing.png", "../x.png"])]
+                self.assertEqual([(r["name"], r["available"]) for r in rows], [("named.png", True), ("missing.png", False)])
+        rows = [row for row, _ in QP.entries(str(self.project), "docs/ and `preview set/inside.png`", [])]
+        self.assertEqual([r["name"] for r in rows], ["inside.png"])
+
+    def test_upper_case_extension_and_punctuation(self):
+        """A named file is found with an upper-case extension and before a question mark, exclamation mark or colon."""
+        for name in ("U.PNG", "q.png", "e.png", "c.png"):
+            (self.project / name).write_bytes(PNG)
+        rows = [row for row, _ in QP.entries(str(self.project), "see U.PNG and q.png? Or e.png! Then c.png: done", [])]
+        self.assertEqual([r["name"] for r in rows], ["U.PNG", "q.png", "e.png", "c.png"])
+
+    def test_recorded_pictures_without_a_name_stay(self):
+        """A recorded picture that no event names or attaches is kept once; named, attached and outside paths are not taken."""
+        for name in ("folder.png", "named.png", "attached.png"):
+            (self.project / name).write_bytes(PNG)
+        snap = [{"p": p} for p in ("folder.png", "named.png", "attached.png", "../outside.png")]
+        events = [{"text": "see named.png", "snap": snap}, {"pictures": ["attached.png", "../x.png"], "snap": snap}]
+        kept = QP.recorded(str(self.project), events)
+        self.assertEqual(kept, [str(self.project / "folder.png")])
+        rows = [row for row, _ in QP.entries(str(self.project), "see named.png", ["attached.png"], recorded=kept)]
+        self.assertEqual([r["name"] for r in rows], ["named.png", "attached.png", "folder.png"])
+        rows = [row for row, _ in QP.entries(str(self.project), "", ["folder.png"], recorded=kept)]
+        self.assertEqual([r["name"] for r in rows], ["folder.png"])
+        (self.project / "folder.png").unlink()
+        self.assertEqual(list(QP.entries(str(self.project), "", [], recorded=kept)), [])
+        self.assertEqual([r["name"] for r, _ in QP.entries(str(self.project), "", ["folder.png"], recorded=kept)], ["folder.png"])
 
     def test_read_rechecks_bytes(self):
         """Reject a shortened file or a changed signature after the opening check."""

@@ -159,6 +159,23 @@ class GitGate(unittest.TestCase):
 		self.m.write_lock(dict(name="next", pid=123, fence_token=42))
 		self.check("git commit", True)
 
+	def test_commit_starts_git_detached(self):
+		"""The git and ssh of git-commit have no terminal to prompt on: their own session on POSIX, no console on Windows; nothing is started."""
+		from smk.session import git_commit
+		done = git_commit.subprocess.CompletedProcess([], 0, b"", b"")
+		for platform in ("linux", "win32"):
+			with self.subTest(platform=platform), mock.patch.object(git_commit.PC, "PLATFORM", platform), \
+			     mock.patch.object(git_commit.shutil, "which", return_value="git"), \
+			     mock.patch.object(git_commit.subprocess, "run", return_value=done) as run:
+				git_commit._Repository(str(self.home)).run("status")
+				kwargs = run.call_args.kwargs
+				if platform == "linux":
+					self.assertIs(kwargs.get("start_new_session"), True)
+				else:
+					flags = kwargs.get("creationflags", 0)
+					self.assertTrue(flags & 0x00000008, "DETACHED_PROCESS")
+					self.assertFalse(flags & 0x00000010, "CREATE_NEW_CONSOLE")
+
 
 if __name__ == "__main__":
 	unittest.main(argv=sys.argv[:1])

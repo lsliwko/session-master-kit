@@ -84,7 +84,7 @@ from smk.providers.environment import (  # noqa: F401
 )
 from smk.providers.models import (  # noqa: F401
 	family_tier, FAMILY_WORDS, infer_provider_from_model, known_models, KNOWN_PROVIDER_MODELS, MODEL_FAMILIES, model_family, MODEL_SUFFIX_RE,
-	model_tier_efforts, model_tiers, parse_model_tier, premium_tier, _REPORTED_TIER_EFFORTS, resolve_model_tier, saved_settings, _tier_entries,
+	model_tier_efforts, model_tiers, parse_model_tier, premium_tier, _REPORTED_TIER_EFFORTS, resolve_model_tier, saved_settings, self_compaction_on, _tier_entries,
 	tier_gaps, tier_model_warnings, validate_effort,
 )
 from smk.providers.protocol import (  # noqa: F401
@@ -106,7 +106,8 @@ from smk.providers.transcripts import (  # noqa: F401
 from smk.providers.limits import (  # noqa: F401
 	AGENT_CAP, AGENT_CAP_ROOM, agent_context_ceiling, agent_host_args, agent_context_rows, agent_limits, brief_context_limit, BRIEF_CONTEXT_LINE,
 	context_limit_missing, context_limits, _CONTEXT_TUNING_MODULE, _context_tuning_module, estimate_usd, HOST_MARGIN, host_window,
-	leftover_limit_keys, min_context_limit, MIN_CONTEXT_LIMIT, model_rates, parse_context_limit, record_guard_event,
+	context_bounds, ignored_limits, leftover_limit_keys, min_context_limit, MIN_CONTEXT_LIMIT, model_rates, parse_context_limit, record_guard_event,
+	write_1h_extra, write_1h_known, unlisted, price_extra_usd, add_price_extra, mark_unpriced, unpriced, usd_text,
 	requires_context_limit, resolve_provider_limits, ROLE_DEFAULT, role_limit, ROLES,
 )
 from smk.providers.facade import attach as _attach  # noqa: E402

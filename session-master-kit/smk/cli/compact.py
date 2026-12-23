@@ -17,9 +17,10 @@ from smk.base.flat import submod as _submod
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
-COMPACT_READY_USAGE = "usage: master.py compact-ready [--json] [--transcript FILE]\n"
+COMPACT_READY_USAGE = "usage: master.py compact-ready [--json] [--self] [--transcript FILE]\n"
 GIT_OPERATION_MARKERS = (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"),
                          ("REVERT_HEAD", "revert"), ("index.lock", "git write (index.lock)"))
+SPOILED_BY_COMPACTION = ("git_op", "inbox")	# facts that also put off a session that compacts itself: agents and processes go on
 
 
 def _git_operation():
@@ -68,22 +69,23 @@ def compact_ready_facts(transcript=None, now=None):
 
 
 def compact_ready_cmd(args):
-	"""`compact-ready [--json] [--transcript FILE]`: print READY or DEFERRED with the reasons the master is not idle yet.
+	"""`compact-ready [--json] [--self] [--transcript FILE]`: print READY or DEFERRED with the reasons the master is not idle yet.
 
 	Checks running sub-agents and registered processes, unread inbox posts, a stale handover, a git merge/rebase in progress and,
 	with --transcript (the hook passes the session's), the time since the last model request. `main_context.auto_compact.require_idle`
-	false makes it always READY. Read-only. Returns the exit code: 0 READY, 1 DEFERRED, 2 bad arguments.
+	false makes it always READY. With --self (a session that compacts itself) only the git operation and the inbox count. Read-only. Returns the exit code: 0 READY, 1 DEFERRED, 2 bad arguments.
 	"""
 	T = _submod("context_tuning")
 	tp = options._opt(args, "--transcript")
-	bad = [a for a in args if a.startswith("-") and a != "--json"]
+	bad = [a for a in args if a.startswith("-") and a not in ("--json", "--self")]
 	if bad:
 		sys.stderr.write(COMPACT_READY_USAGE + "  unknown option: %s\n" % bad[0])
 		return 2
 	main_cfg = home.CONFIG.get("main_context") if isinstance(home.CONFIG.get("main_context"), dict) else {}
 	cfg = T.compact_config(main_cfg)
 	facts = compact_ready_facts(tp) if cfg["require_idle"] else {}
-	res = T.compact_readiness(facts, cfg)
+	known = {k: v for k, v in facts.items() if k in SPOILED_BY_COMPACTION} if "--self" in args else facts
+	res = T.compact_readiness(known, cfg)
 	res["facts"] = facts
 	if "--json" in args:
 		print(json.dumps(res, indent=1, sort_keys=True))

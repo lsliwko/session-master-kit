@@ -166,6 +166,8 @@ spec = importlib.util.spec_from_file_location("resume_master", sys.argv[1])
 M = importlib.util.module_from_spec(spec); sys.modules["resume_master"] = M; spec.loader.exec_module(M)
 M.session_pid_and_provider = lambda start=None: (int(sys.argv[3]), sys.argv[4] or None)
 M.repo_sessions = lambda: []
+from smk.install import master_hooks
+master_hooks.refresh = lambda claim: None	# the claim would write hook settings into the folder above the kit under test
 M.session_hook() if sys.argv[2] == "session" else M.prompt_hook()
 """
 

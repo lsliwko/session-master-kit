@@ -283,7 +283,7 @@ class StartTimes(unittest.TestCase):
 			env = M._ps_env()
 		self.assertEqual(env["TZ"], "UTC0")
 		self.assertEqual(env["LC_TIME"], "C")
-		self.assertNotIn("LC_ALL", env)
+		self.assertNotIn("LC_ALL", sorted(env))
 		self.assertEqual(env["LC_CTYPE"], "de_DE.UTF-8")
 
 	def test_rel_repo_path_other_drive(self):

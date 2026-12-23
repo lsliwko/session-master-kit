@@ -44,8 +44,8 @@ class Runners(unittest.TestCase):
 			abandoned = Path(parallel.run_folder(str(self.root)))
 			with patch.dict(os.environ, SESSION_MASTER_DIR="outside", SESSION_MASTER_STATE_ROOT="outside"):
 				env = parallel.Runner.sandbox_env(None, str(abandoned))
-				self.assertNotIn("SESSION_MASTER_DIR", env)
-				self.assertNotIn("SESSION_MASTER_STATE_ROOT", env)
+				self.assertNotIn("SESSION_MASTER_DIR", sorted(env))
+				self.assertNotIn("SESSION_MASTER_STATE_ROOT", sorted(env))
 				tkit.isolate_home(env["HOME"])
 				cache = Path.home() / ".cache/claude-master/proj"
 				cache.mkdir(parents=True)

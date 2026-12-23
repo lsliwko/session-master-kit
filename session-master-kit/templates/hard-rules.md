@@ -41,3 +41,17 @@ Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your 
 19. Name sub-agents and their jobs after the task numbers they serve, e.g. job `t12-t14-loop`, Agent description "T12 T14 loop" (`master.py brief --task` hints when the job lacks the ids).
 20. Make minimal code changes: change only the lines the task needs. No refactors, renames, reformatting, extra features or docstring rewrites in code the task does not otherwise touch; fix a bug with the smallest change that fixes it. Propose wider changes in the report and make them only after the master or user approves. New files and tests the task asks for are allowed.
 21. Fix found bugs first: every bug found (audit, test, agent report, side finding) gets a fix task at once and starts before new feature work, in parallel with running jobs. Agents report every bug they see, also outside their scope. Only a stop request or a user-set priority overrides this.
+22. FOLDER LAYOUT OF docs/ AND tools/, THE SAME IN EVERY PROJECT. Directly in `docs/` lie only `index.md`, `hard-rules.md`, `handover.md` and `tools.md`. Everything else goes into a folder:
+    - `docs/decisions/`: the user's answers and decisions
+    - `docs/task-outcomes/YYYY-MM/`: one short file per finished task: what changed, checks, what is open
+    - `docs/tasks/`: task and question lists and the project's task history (master only)
+    - `docs/designs/`: plans written before building
+    - `docs/guides/<topic>/`: how-tos, one sub-folder per topic
+    - `docs/reference/`: facts to look up, such as module maps and formats
+    - `docs/performance/`: performance guides and trial results
+    - `docs/agent-status/`: status files of running agents, finished ones in `archive/YYYY-MM/`
+    - `docs/agent-status/briefs/`: agent briefs
+    - `docs/handovers/YYYY-MM/`: old handovers
+    - `docs/memory/`: lasting notes
+    - `tools/agents/` (start, watch and record agents), `tools/build/`, `tools/release/`, `tools/test/`, `tools/search/`, `tools/checks/` (read-only checks), `tools/maintenance/` (clean-up, disk, repairs), `tools/jobs/T1234-short-name/` (scripts made for one task only). Nothing loose in `tools/`; each folder has a line in `docs/tools.md`.
+    A project may add its own folders, each with a line in `docs/index.md` or `docs/tools.md`. New files follow this at once. Existing files move only after the user's yes, together with every link and caller; nothing is deleted in a move.

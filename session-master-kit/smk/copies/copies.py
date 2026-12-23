@@ -62,6 +62,7 @@ import time
 import zipfile
 
 from smk.base import side_files, timefmt
+from smk.project import agent_env
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
 # Keep the merge helpers available through the existing copies entry point.
@@ -966,8 +967,10 @@ def run_tests(target, argv, job):
 	os.makedirs(os.path.dirname(log), exist_ok=True)
 	if argv and argv[0].endswith(".py"):
 		argv = [sys.executable] + list(argv)
+	projects = M.PROJECTS if M else None
+	env = agent_env.clean(os.environ, agent_env.allowed(M.CONFIG if M else {}, projects, projects.of(target) if projects else None))[0]
 	try:
-		r = subprocess.run(argv, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT_S)
+		r = subprocess.run(argv, cwd=target, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT_S)
 		rc, text = r.returncode, r.stdout.decode("utf-8", "replace")
 	except subprocess.TimeoutExpired as ex:
 		rc, text = 124, ((ex.stdout or b"").decode("utf-8", "replace") if isinstance(ex.stdout, bytes) else "") + "\ntest command timed out after %s\n" % PC.format_seconds(TEST_TIMEOUT_S)

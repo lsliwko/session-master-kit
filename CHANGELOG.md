@@ -8,6 +8,54 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.2.0 - 2026-12-23
+
+### Added
+
+- Self-compaction: a switch in the dashboard's Context window panel (default off), a Claude Code mod that the installer puts in `.claude/skills/compact-on-request/` (an answer ending with `[[compact now]]` compacts the session and sends one prompt to go on), one hint to the master at 75 % of its hard context limit (not below 100,000 tokens), a hard-limit reminder that names the marker, and `master.py self-compaction`. Codex (Stop hook, app server), OpenCode (plugin) and Copilot CLI (extension) have it too, with `master.py self-compact`, one nudge after it and the reason when a session cannot be compacted.
+- Disk guard: with `disk_stop_gb` (GB, per project) commands that write much and agent starts are refused while less space is free on the project's disk; reading, deleting, file tools and the other `master.py` commands stay possible. Without the setting nothing changes.
+- `"git": "commit"` (home or `projects.KEY`) and `master.py git-commit`: the claimed master commits the named files and pushes the branch, after checks of branch, staged changes, file size, login file names and added secrets, and the optional `git_check` command; staged and committed contents are compared with what was checked before the push. Direct git writes stay blocked. A wrong `git` value of an added project is reported and counts as read-only instead of stopping the kit.
+- Dashboard panel **Projects**: every configured project with its folder, the date of its last git commit and a checkbox "SMK commits and pushes here" that sets the project's `git` value to `commit` or `read-only` in the settings file.
+- Workflow runs of Claude Code in the master session: `status-all`, `procs` and the dashboard show each run's agents (label, phase, model, effort, tokens, state) under its task, `master.py workflow [RUN N]` names a run's task, the tokens of an ended run are booked on the task once, and the task of a live run gets no missing-owner, agents-done or stalled reminder.
+- The master's task loop records session totals, compactions, restarts, setting changes, daily refused commands and daily savings in the ledger, secrets masked (messages are not recorded); the new command `state-rebuild` writes the state folder files back from them.
+- Prompt cache lifetime: the provider limits dialog and `context-tune` show per provider and role the value in use, the recommended one with the used lifetimes and the cost of 5 to 60 minute pauses, and how to set it. Claude: 5 minutes or 1 hour for the master (`promptCacheTtl`) and the sub-agents (`subagentPromptCacheTtl`), written on Apply or Save; `context-tune --apply-host` writes the chosen values.
+- Prices: Claude Opus 5.6, Sonnet 5.6, Mythos 5, 5.1 and 5.2; per request fast mode, US-only inference, Batch API and Claude Haiku 5.5 prompts over 100,000 tokens. `master.py stats backfill` recounts stored rows from the transcripts.
+
+### Changed
+
+- The code and document indexes of every project lie in `.smk/db/` of that project's repository, the embedding cache and the ledger database in `.smk/db/` of the coordination home. A `db` or `embed_db` setting, `SESSION_MASTER_RAG_DIR` and `CODE_SEARCH_DB` still win; a `.smk/db/` that cannot be made or written keeps the earlier place in the state folder. Indexes and caches are built again when absent. The ledger database, which also holds the file claims, is copied once from `ledger-store/` of the state folder; that file stays.
+- Sub-agents of a home with registered projects no longer get `SESSION_MASTER_RAG_DIR` unless the user set it, so they open the same databases as the master.
+- Temporary files of the kit lie in `.smk/tmp/`, the system temporary folder only when that cannot be used. Each agent process gets `TMPDIR`, `TMP` and `TEMP` = `.smk/tmp/<job>/`, with a short name of at most 8 characters when a Unix socket path would not fit; a very long project path can still exceed the limit. Helper AI CLIs still run outside every repository. Daily maintenance removes files there after 14 days (before: 7).
+- Agents, helper CLIs, checks, queued and `heavy` commands, merge tests and the test runners start without variables whose names look like keys, tokens or passwords (and URL values with a password); the CLI's own sign-in stays, and `agent_env` / `projects.KEY.agent_env` list further names.
+- Guards: `git remote -v` and `git apply --check` count as read-only; writes of `sort -o` and `curl -o` / `--output-dir` and ids of processes passed through a file are seen; folders under another spelling are matched; a native sub-agent is held back while the projects configuration cannot be read or is not valid; a queued hook call that already ran is not run again; more ways of starting `write-allow` are refused; `master_only_commands` patterns may repeat a group name.
+- Settings limits: dashboard, command line and configuration take the same checks, and refusals name what is allowed (context limits, quota records and thresholds, estimates up to 365 days, text lengths, intervals, unknown keys); windows over midnight work; task loop settings can be saved field by field. Saved values outside the limits are not used and are named at claim and dashboard start.
+- Dashboard: one **Task Loop** panel holds every Task Loop setting and the loop status, replacing the Task Loop dialog, the "Automatically get the next task" box in provider limits and the document consolidation switch in the SQLite panel. Saving sends only the reminder fields changed on that page, so two pages that change different fields of one row are both kept.
+- Dashboard: a blue **Answer** or outlined **Read reply** button on question rows; neutral model and token tags; one empty state for **File locks**; a conversation opens at its latest exchange, with the message box pinned on screens from 576 × 760 px; web addresses in messages are links and a `.md` path reads in a browser tab (from registered projects only); a compact **Agent results by model** table; database health first in **SQLite**, which also names registered projects whose folder is missing; tidier headers on phones. `q-write` warns before it reopens a question.
+- Compaction history knows the kinds auto, self and manual (else unknown), shown apart in the dashboard and by `context-tune --history`.
+- Questions attach only picture files named in their text or given with `--picture`; pictures already recorded from a folder stay. The rules template has the folder layout of `docs/` and `tools/`.
+- A first install into a project without a configuration file and earlier records puts the task and question lists and `ledger.jsonl` below `docs/tasks/`. Existing projects stay as they are.
+- Watchdog: no leftover post for a process in the tree of a running agent that works in a folder of a finished agent; no "process tree running >45m" post while the agent's log is written.
+- Cost estimates: 1-hour cache writes have their own price, also in context tuning; a model priced by a config `pricing` row uses the built-in factor for them; an unknown Claude version number, or a fast request without a listed fast price, has no price, and USD sums name the models without one.
+- Shorter texts of the task loop, watchdog, unread-inbox, question review and recurring presets.
+- Less CPU: dashboard snapshot, hooks in the server on macOS, repeated commands (status files and milestone times are cached), ledger writes under the lock, and the Python reader of the code index (one pass over the syntax tree).
+- A killed server, task loop or index watcher leaves no temporary files behind after daily maintenance, and a restarted task loop does not post the same reminder again.
+- Daily maintenance checks the databases of every registered project.
+- Tests: server, task loop and index watcher are killed at random moments under writes and checked after each restart (`--seed` or `SMK_KILL_SEED` repeat a run); more cases for history copies, the write guard, `.smk/tmp` clean-up, the guards and the dashboard panels.
+
+### Fixed
+
+- Dashboard: the SQLite panel lists only `.sqlite` files with the SQLite header and no longer walks the work copies in `copies/` of the state folder.
+- Dashboard: the Projects panel no longer answers an error when `projects` in the settings file is not an object.
+- A save in the dashboard or `context-tune --apply-host` that would change a read-only Claude settings file is refused before anything is written; a saved master limit (dashboard, `context-tune --apply`) stays and names the compaction window it could not write.
+- Task loop: the reminders about unassigned agents, closed dependencies and reviews are no longer posted twice when the loop ends between the post and its record.
+- Claude Opus 5.6 and Sonnet 5.6 are in the list of known models, so the tier question recommends them and a tier set to one of them counts as usable.
+- Gemini CLI, Antigravity, Copilot, Cursor and Devin hook templates run `session-hook` at session start; a Windows hook call from a folder with `%XX` in its name keeps the name.
+- Dashboard: the project filter of the Questions and Tasks panels filters the loaded rows at once, without a request (a list could stay empty).
+- Search indexes count lines of files with CR-only or mixed line ends as of LF files; a Python file with CR-only line ends no longer fails to index.
+- Code search counts form feed, U+2028, U+2029, U+0085 and vertical tab as text, not as a line end, so line numbers match editors.
+- Usage charts no longer lose the requests of transcript formats whose parser returns a generator.
+- Hook calls served by the server no longer lose their child process under parallel load on macOS: the server keeps its copy of the child's socket until the hook process confirms it has arrived, at most one second, else one new child replaces it; a call takes at most 4.5 seconds.
+
 ## 15.1.0 - 2026-12-22
 
 ### Added

@@ -38,7 +38,8 @@ class IndexUse(unittest.TestCase):
         self.project = self.base / "project"
         self.state = self.base / "state"
         self.logs = self.base / "logs"
-        self.rag = self.state / "rag"
+        self.rag = self.project / ".smk" / "db"
+        self.state.mkdir(parents=True, exist_ok=True)
         self.rag.mkdir(parents=True)
         self.kit = self.project / KIT.name
         tkit.copy_kit(self.kit, KIT, skip=(".state", "__pycache__", "plugins", "session-master*.json", ))

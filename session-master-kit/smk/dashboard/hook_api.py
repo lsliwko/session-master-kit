@@ -5,6 +5,7 @@ selected project) get different hook processes; one that resolved a project fold
 hook script as a child process. A repeated request id gets the first answer."""
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from smk.project import registry
 from smk.session import home, hook_calls, server_client
 
 CALL_TIMEOUT = 4.5	# seconds one hook may run in the server: below the client budget of 5 s
+HAND_OVER = 1.0	# seconds the server keeps its copy of a child's socket without a sign of the child
 _KEEP = 300	# seconds a result stays for a retry of the same request id
 _CONF = "server.curl"	# curl config of the hook launchers: url + key header (owner-only file)
 _MAX_PROCESSES = 6	# hook processes kept; the one unused for longest ends first
@@ -46,12 +48,7 @@ def publish(port):
 	text = '# pid %d\nurl = "http://127.0.0.1:%d/api/v3/hook"\nheader = "%s: %s"\n' % (os.getpid(), port, server_client.KEY_HEADER, key)
 	for path in conf_paths():
 		try:
-			os.makedirs(os.path.dirname(path), exist_ok=True)
-			tmp = "%s.%d.tmp" % (path, os.getpid())
-			fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-			with os.fdopen(fd, "w", encoding="ascii") as f:
-				f.write(text)
-			PC.replace_atomic(tmp, path)
+			PC.state_files().write_file(path, text, fsync=False, mode=0o600)	# its temp name is one that the maintenance removes
 		except OSError as ex:
 			hook_calls.log(shared.M.STATE, "publish", "%s: %s" % (path, ex))
 
@@ -103,6 +100,7 @@ def _zygote(env):
 	own = {k: v for k, v in os.environ.items() if k not in read}
 	own.update({k: v for k, v in read.items() if v is not None}, SESSION_MASTER_PROJECT_DIR=shared.M.PROJECT,
 	           SESSION_MASTER_DIR=shared.M.STATE, **{server_client.CHILD_ENV: "1"})
+	own["TZ"] = "UTC0"	# macOS: started with a zone file, every forked child reads it again at each local time call (each child sets its caller's zone)
 	mine, theirs = socket.socketpair()
 	log = open(os.path.join(shared.M.STATE, "hook-server.log"), "ab")
 	try:
@@ -134,16 +132,33 @@ def stop():
 			_end(z)
 
 
-def _forked(req, again=True):
-	"""One call in a forked child of a hook process: (rc, out bytes, err bytes)."""
+def _hand_over(mine, theirs, proc, end):
+	"""Close the server's copy THEIRS of the child's socket: once it has arrived (MINE is readable: the hook process
+	says so before it forks the child), the hook process PROC has ended, or after HAND_OVER seconds, never after END
+	(time.monotonic), which the child's first message has to meet too. A child lost later ends the read at once. Not at once: macOS can shut down the receiving side
+	of a socket that its sender closes while it is on the way."""
+	ready = select.poll()
+	ready.register(mine, select.POLLIN)
+	close = min(time.monotonic() + HAND_OVER, end)
+	while not ready.poll(50) and proc.poll() is None and time.monotonic() < close:
+		pass
+	theirs.close()
+	mine.settimeout(max(end - time.monotonic(), 0.001))	# what is left of the call's time
+	if mine.recv(1, socket.MSG_PEEK) == b"+":
+		mine.recv(1)	# that sign of the hook process; the child's messages follow
+
+
+def _forked(req, again=True, end=None):
+	"""One call in a forked child of a hook process: (rc, out bytes, err bytes). From the first send to the greeting of the child that takes
+	the request at most CALL_TIMEOUT pass (END), with all new tries: the caller has given up by then and runs the hook itself."""
 	mine, theirs = socket.socketpair()
 	try:
 		try:
 			with _LOCK:	# sent under the lock: another call cannot end this hook process in between
 				z = _zygote(req["env"])
-				socket.send_fds(z["ctrl"], [b"h"], [theirs.fileno()])
-			theirs.close()
-			mine.settimeout(CALL_TIMEOUT)
+				socket.send_fds(z["ctrl"], [b"a"], [theirs.fileno()])	# "a": say when the socket has arrived
+			end = end or time.monotonic() + CALL_TIMEOUT
+			_hand_over(mine, theirs, z["proc"], end)
 			child = hook_calls.recv_msg(mine)
 			if child is None:
 				raise ConnectionResetError("no hook child")
@@ -154,17 +169,18 @@ def _forked(req, again=True):
 			if registry.moved(folders):	# since this process started; the next choice ends it
 				if not again:
 					raise OSError("a project folder is being changed")
-				return _forked(req, again=False)
+				return _forked(req, again=False, end=end)
 			if not _fits(read, req["env"]):	# never run with another caller's values
 				if set(read) <= z["names"]:
 					raise OSError("no hook process for this environment")
-				return _forked(req, again)	# this process started before all variables were known
+				return _forked(req, again, end)	# this process started before all variables were known
+			mine.settimeout(CALL_TIMEOUT)	# for the request and the answer
 			hook_calls.send_msg(mine, req)
 		except (BrokenPipeError, ConnectionResetError):	# rare under load: the child never got the request, so the hook did not run
 			if not again:
 				raise
 			hook_calls.log(shared.M.STATE, "retry", "%s: the hook child did not take the request; one new child" % req["name"])
-			return _forked(req, again=False)
+			return _forked(req, again=False, end=end)
 		try:
 			res = hook_calls.recv_msg(mine)
 		except TimeoutError:
@@ -179,7 +195,7 @@ def _forked(req, again=True):
 		return int(res["rc"]), res["out"].encode("latin-1"), res["err"].encode("latin-1")
 	finally:
 		mine.close()
-		theirs.close()	# already closed after a good send
+		theirs.close()	# already closed after a good hand-over
 
 
 def _spawned(req):
@@ -195,6 +211,12 @@ def _spawned(req):
 	r = subprocess.run(cmd, input=req["stdin"].encode("latin-1"),
 	                   capture_output=True, env=req["env"], cwd=req["cwd"], timeout=CALL_TIMEOUT)
 	return r.returncode, r.stdout, r.stderr
+
+
+def _call_id(rid, stdin):
+	"""The id of one call: a reused id with another input (a shell without $RANDOM, a reused pid) is another call."""
+	import hashlib
+	return rid + "." + hashlib.blake2b(stdin, digest_size=8).hexdigest()
 
 
 def run(name, stdin, env, cwd, caller, rid):
@@ -282,8 +304,7 @@ def handle(handler, method, path):
 	except ValueError:
 		caller = 0
 	try:
-		import hashlib	# a reused id with another input (a shell without $RANDOM, a reused pid) is another call
-		res = run(name, stdin, env, cwd, caller, rid + "." + hashlib.blake2b(stdin, digest_size=8).hexdigest())
+		res = run(name, stdin, env, cwd, caller, _call_id(rid, stdin))
 	except BaseException as ex:
 		handler._send_json(503, {"ok": False, "error": "hook %s failed in the server: %s" % (name, ex)})
 		return
@@ -310,8 +331,8 @@ def run_waiting(req):
 	if not req.get("env"):
 		return 200, {"rc": 2, "out": "", "err": "hook %s: the waiting call has no environment" % req.get("hook")}
 	try:
-		res = run(req["hook"], req["stdin"].encode("latin-1"), req["env"], req.get("cwd") or "",
-		          int(req.get("caller") or 0), req["id"])
+		stdin = req["stdin"].encode("latin-1")
+		res = run(req["hook"], stdin, req["env"], req.get("cwd") or "", int(req.get("caller") or 0), _call_id(req["id"], stdin))
 	except BaseException as ex:
 		return 200, {"rc": 2, "out": "", "err": "hook %s: %s" % (req.get("hook"), ex)}
 	return 200, {"rc": 0, "hook_rc": res["rc"], "out": res["out"].decode("utf-8", "replace")[-2000:], "err": res["err"].decode("utf-8", "replace")[-2000:]}

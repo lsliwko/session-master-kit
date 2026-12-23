@@ -119,15 +119,15 @@ if part != "1/2":
 	rc, out = run("doc-search.py", "toc", "db.md")
 	ok("Migrations" in out and "Backups" in out, "doc-search toc")
 	rc, out = run("doc-search.py", "stats")
-	ok(os.path.join(ST, "rag") in out and "chunks" in out, "doc-search db is in the kit state dir")
+	ok(os.path.join(P, ".smk", "db") in out and "chunks" in out, "doc-search db is in the project's database folder")
 	open(os.path.join(P, "docs", "topics", "new.md"), "w").write("# New\n\nzebrafish handling rules\n")
 	import sqlite3
-	_c = sqlite3.connect(os.path.join(ST, "rag", "docs.sqlite"))
+	_c = sqlite3.connect(os.path.join(P, ".smk", "db", "docs.sqlite"))
 	fresh = float(_c.execute("select v from meta where k='last_index'").fetchone()[0]) + 1
 	_c.close()
 	rc, out = run("doc-search.py", "q", "zebrafish", now=fresh)
 	ok("no match" in out, "doc-search q does not re-index one second after the last index")
-	_c = sqlite3.connect(os.path.join(ST, "rag", "docs.sqlite")); _c.execute("insert or replace into meta values('last_index', '1')"); _c.commit(); _c.close()
+	_c = sqlite3.connect(os.path.join(P, ".smk", "db", "docs.sqlite")); _c.execute("insert or replace into meta values('last_index', '1')"); _c.commit(); _c.close()
 	rc, out = run("doc-search.py", "q", "zebrafish")
 	ok("zebrafish handling" in out, "doc-search q re-indexes changed files automatically once the index is older than 60 s")
 	json.dump({"doc_search": {"globs": ["AGENTS.md"], "exclude": []}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
@@ -204,7 +204,7 @@ CSS = dict(BASE)
 CSS.pop("CODE_SEARCH_DB", None)
 run(CS, "index", env=CSS)
 rc, out = run(CS, "stats", env=CSS)
-ok(os.path.join(ST, "rag") in out, "code-search db defaults to the kit state dir")
+ok(os.path.join(P, ".smk", "db") in out, "code-search db defaults to the project's database folder")
 
 # ---- context-cap hook ----
 hk = "context-cap-hook.py"

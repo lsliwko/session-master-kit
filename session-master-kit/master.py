@@ -110,20 +110,34 @@ HOOKS = {"hook": ("before_tool", "pre_tool_hook"), "agent-hook": ("agent", "agen
          "event-hook": ("events", "event_hook")}
 
 
+def _from_subagent():
+	"""True when the hook input names a sub-agent; read only when the hook cannot check the call. The input stays to be read again."""
+	import io
+	import json
+	try:
+		raw = sys.stdin.buffer.read()
+		sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding=sys.stdin.encoding, errors=sys.stdin.errors)
+		data = json.loads(raw)
+		return bool(data.get("agent_id") or data.get("agentId"))
+	except Exception:
+		return False
+
+
 def _run_hook(name):
 	"""Run the selected hook with the short lock deadline, without loading the command table."""
 	from importlib import import_module
 	project = os.environ.get("SESSION_MASTER_PROJECT_ID") if name == "hook" else None
 	try:
-		from smk.session import home, locking
-		if project and project != "home":
+		from smk.session import home, locking	# raises when the projects are not valid
+		if name == "hook":
 			from smk.project import config
-			if config.unreadable():
+			# the master goes on: it has to correct the configuration
+			if config.unreadable() and (project not in (None, "", "home") or _from_subagent()):
 				raise ValueError("configuration file cannot be read: " + ", ".join(config.unreadable()))
-			if not home.PROJECTS:
+			if project not in (None, "", "home") and not home.PROJECTS:
 				raise UnknownProject("unknown project: " + project)
 	except Exception as ex:	# UnknownProject, or projects that are not valid (a wrong pattern, a link that now leads into another project)
-		if not project:
+		if not (project or name == "hook" and _from_subagent()):
 			raise
 		reason = "SESSION_MASTER_PROJECT_ID" if isinstance(ex, UnknownProject) else "the configured projects cannot be used"
 		print("BLOCKED: %s (%s)" % (ex, reason), file=sys.stderr)	# a guard without its project cannot allow anything

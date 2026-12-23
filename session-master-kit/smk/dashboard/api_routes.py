@@ -13,6 +13,7 @@ from smk.dashboard import api_core
 from smk.dashboard import api_reads
 from smk.dashboard import api_views
 from smk.dashboard import machine
+from smk.dashboard import projects_panel
 from smk.dashboard import shared
 from smk.dashboard import snapshot_live
 
@@ -136,13 +137,15 @@ ROUTES = (
 	("GET", r"/sqlite/databases/(.+)", api_reads.get_database),
 	("GET", r"/kit/update", api_reads.get_kit_update),
 	("POST", r"/kit/upgrade", api_actions.post_kit_upgrade),
+	("POST", r"/git-setting", projects_panel.post_git_setting),
 	("POST", r"/context/ask-master", api_actions.post_context_advice),
 	("POST", r"/sqlite/ask-master", api_actions.post_search_setup),
 	("POST", r"/server/(restart|shutdown)", api_actions.post_server_action),
 )
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup,
                   api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
-                  api_actions.patch_question_title, api_actions.post_context_advice, post_ledger_snapshot, api_actions.patch_question_continuous)
+                  api_actions.patch_question_title, api_actions.post_context_advice, post_ledger_snapshot, api_actions.patch_question_continuous,
+                  projects_panel.post_git_setting)
 
 
 def _match(method, route):
@@ -225,15 +228,16 @@ def _serve_page(handler, route):
 	_send(handler, 200, body, ctype, {"Referrer-Policy": "no-referrer"})
 
 
-def _read_body(handler):
+def _read_body(handler, limit=None):
 	"""Parsed JSON object body of a write ({} when empty); 400/413/415 ApiError on a bad body."""
 	headers = handler.headers
 	lengths = headers.get_all("Content-Length", ["0"]) if hasattr(headers, "get_all") else [headers.get("Content-Length", "0")]
 	if "Transfer-Encoding" in headers or len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
 		raise api_core.ApiError(400, "bad_request", "invalid Content-Length")
 	length = int(lengths[0])
-	if length > api_core.MAX_BODY:
-		raise api_core.ApiError(413, "too_large", "body must be at most %d bytes" % api_core.MAX_BODY)
+	limit = limit or api_core.MAX_BODY
+	if length > limit:
+		raise api_core.ApiError(413, "too_large", "The request is too large: the body must be at most %d bytes (it has %d)" % (limit, length))
 	if length == 0:
 		return {}
 	if (handler.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
@@ -324,7 +328,7 @@ def handle(handler, method, ctx):
 		port = handler.server.server_port
 		if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
 			raise api_core.ApiError(403, "forbidden", "cross-origin request blocked")
-		body = _read_body(handler)
+		body = _read_body(handler, api_core.ROUTE_MAX_BODY.get((method, route[len(api_core.PREFIX):])))
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)

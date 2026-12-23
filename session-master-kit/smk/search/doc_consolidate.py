@@ -146,6 +146,7 @@ def _unavailable():
 
 def scan(project, config, state, *, rag=None, eligible=None):
     """Reuse the read-only content join and loopback model identity check. No new embeddings."""
+    from smk.project import folders
     from smk.search import doc_hybrid, helper_llm, paths
     from smk.search.doc_exclusions import load_pairs
     report = _unavailable()
@@ -157,7 +158,7 @@ def scan(project, config, state, *, rag=None, eligible=None):
     deadline = time.monotonic() + 5
     try:
         root = Path(project).resolve()
-        rag = rag or helper_llm._providers().env_rag_dir() or os.path.join(state, "rag")
+        rag = rag or folders.index_folder(str(root), state)
         index = Path(paths.indexes(str(root), config, rag)["doc"])
         with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
             db.execute("BEGIN")

@@ -26,6 +26,9 @@ does not move the cursor. Task and question writes accept the key in the existin
 `project` field. Use `project_id` for routing. Legacy coordination records default to
 `home`. Runs without an identifiable project appear only in All projects. Usage
 and model outcomes are filtered before grouping, including both usage charts.
+The dashboard page itself reads the tasks and questions panels without `project` and
+filters those rows by project name; it sends `project` for every other panel and for
+a question search.
 SQLite summary and database detail reads include shared databases and the selected
 project's code and documentation indexes. For each RAG tool and route, the SQLite
 panel computes read counts, yield and timing over the latest 1,024 successful
@@ -49,13 +52,13 @@ master gauge visible. Without a registry, Tasks and Questions use local labels.
 | Success (write) | `200`, `201` (created) or `202` (accepted) `{"ok": true, "data": ...}` |
 | Error | `{"ok": false, "error": {"code": "<code>", "message": "<text>"}}`; file preview path refusals use plain text |
 | Conditional read | `If-None-Match: <etag>` -> `304` without a body when the data has not changed |
-| Write body | JSON object, at most 16384 bytes, `Content-Type: application/json`; an empty body counts as `{}` |
+| Write body | JSON object, at most 16384 bytes (`PATCH /task-loop/nudges`: what 200 full reminders take), `Content-Type: application/json`; an empty body counts as `{}` |
 | Connections | 16 concurrent requests, 10 s idle timeout and 20 s read budget. Excess connections close before dispatch. |
 | JSON responses | Up to 16 MiB after encoding. Ask for fewer panels or items if the response is too large. |
 | Query | At most 16384 characters and 100 fields. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |
 | Write Origin | when sent on a write request, `Origin` must be this server (else `403`) |
-| Protected actions | `POST /server/*`, `/kit/upgrade`, `/context/ask-master`, `/sqlite/ask-master`, `/sqlite/embeddings/rebuild`, `/sqlite/consolidations/run`, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
+| Protected actions | `POST /server/*`, `/kit/upgrade`, `/context/ask-master`, `/git-setting`, `/sqlite/ask-master`, `/sqlite/embeddings/rebuild`, `/sqlite/consolidations/run`, note comments and opening a question path need `Origin` = this server and `server_id` from `GET /meta` in the body |
 | Caching | every answer carries `Cache-Control: no-store` |
 
 Error codes and statuses:
@@ -69,7 +72,7 @@ Error codes and statuses:
 | 408 | `timeout` | request body read timed out |
 | 409 | `busy` | another consolidation check is running |
 | 409 | `conflict` | stale `version` or `server_id`, task not open (or open, for `reopen`), or server restarting |
-| 413 | `too_large` | body over 16384 bytes |
+| 413 | `too_large` | body over the limit of the route |
 | 415 | `unsupported_media_type` | non-empty body without `Content-Type: application/json` |
 | 422 | `unprocessable` | the action was refused by its validation (empty title, blank answer, ...) |
 | 500 | `internal_error` | unexpected failure. Match the reference with the local dashboard log. |
@@ -87,9 +90,10 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 |---|---|
 | `GET /meta` | page bootstrap: `project`, `project_key`, `kit_version`, `server_id`, `page_version`, `restart_error`, `repository_url`, `refresh_seconds`, `providers` `[{id, label}]` (provider registry order), `panels` `[{id, title}]`, `usage_ranges` `[{id, label}]`, `task_categories`, `task_priorities`, `task_outcomes`, `quota_windows`, `complexity_levels`, `has_task_progress`, `last_failed_start` (`{log, line}` of the newest failed server start after which none succeeded, else `null`) |
 | `GET /view-settings` | saved project view preferences (`theme`, `layout`), or `{}` if none |
-| `GET /task-loop/nudges` | Effective project reminders as `{rows: [{id, kind, source, text, enabled, seconds, timing, title?, min_seconds?}]}`. The kind is `reminder`, `task` or `special`. A fixed trigger or window has `seconds: null`. `min_seconds` is the lowest interval of a schedule from `task_loop.recurring` (300). |
+| `GET /task-loop/nudges` | Effective project reminders as `{rows: [{id, kind, source, text, enabled, seconds, timing, title?, min_seconds?}]}`. The kind is `reminder`, `task` or `special`. A fixed trigger or window has `seconds: null`. `min_seconds` is the lowest interval of a schedule from `task_loop.recurring` (300). The reply also has `max_seconds`, the longest interval. |
 | `GET /panels?ids=a,b&known=a=<v>,b=<v>` | aggregate read: `{generated_at, server_id, page_version, restart_error, panels: {spec: {version, data}}}`; a panel whose `known` version is current comes back as `{version, unchanged: true}` without data. Default `ids`: every panel but `usage`. A request for live panels only (`context`, `tasks`, `questions`, `processes`, `locks`) answers without the session statistics: the context token figures are the last recorded ones. A full read within 2 s reuses the live part. The page asks for the live panels first, then for the rest plus `context` |
 | `GET /panels/{spec}` | one panel's data |
+| `GET /panels/projects` | `{rows: [{key, name, path, status, date, git, stamp}]}`, the home first, from the settings file as it is now. `status` is `ok` (then `date` is the committer date of the last commit, ISO 8601), `no repository`, `no commits`, `not readable` or `reading`. The date is read in the background (10 s limit, repeated after 60 s); a first read waits at most 0.3 s. `git` is `read-only`, `commit` or `deny` |
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
 | `GET /tasks` | `{open, recent_done, projects, in_review, ready_to_merge}` (list form, without `history`, `fields`, `task`, with `view`, see below; `in_review` counts open tasks in review, `ready_to_merge` counts review tasks with an empty `outstanding` list. The list appears on task rows and details and names open questions, registered workers, pauses and waits) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
@@ -101,7 +105,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 | `GET /questions/{id}/pictures/{index}` | original raster bytes with the matching image content type, `nosniff` and `no-store`; unavailable pictures or indices return `404` |
 | `GET /questions/{id}/file?reference=...` | URL-encode the exact `reference` from a question message part. Returns UTF-8 plain text (including HTML and SVG source), PNG/JPEG/GIF/WebP bytes, or a plain-text folder listing of up to 1,000 visible names. Hidden or secret-like paths, missing files, out-of-scope paths and references absent from the question return `404`. Unsupported files and files over 8 MiB return a plain-text explanation. Responses use `nosniff` and `no-store`. |
 | `GET /inbox?filter=all\|unread\|read&limit=N` | inbox posts newest first: `{items: [{id, ts, from, to, text, project_id, unread, corrupt}], counts: {all, unread, read}, total, filter, limit}`; `unread` = posts after the read cursor (the master line's `inbox_unread`); `limit` 1-500 (default 50), `total` = posts matching the filter; 400 on a bad `filter` or `limit`; read-only, never moves the cursor |
-| `GET /compactions?session=master\|agent:NAME&limit=N` | compaction history of the master (default) or of a running sub-agent, loaded when the Dashboard's compaction count is clicked: `{session, provider, summary, entries, truncated}`. `entries` are newest first, at most `limit` (1 to 1000, default 100); each has `timestamp`, `pre_tokens`, `post_tokens`, `reduction_tokens`, `reduction_pct`, `trigger` (`automatic`, `manual` or `null`), `duration_ms` and `approximate` (sizes read from the nearest Codex token counts); unknown values are `null`. `summary` has `count`, `measured` (entries with both sizes), `avg_pre_tokens`, `avg_post_tokens`, `total_reduction_tokens` and `approximate`. `400` for a bad `session` or `limit`, `404` when the provider keeps no history for the session. No transcript text is returned |
+| `GET /compactions?session=master\|agent:NAME&limit=N` | compaction history of the master (default) or of a running sub-agent, loaded when the Dashboard's compaction count is clicked: `{session, provider, summary, entries, truncated}`. `entries` are newest first, at most `limit` (1 to 1000, default 100); each has `timestamp`, `pre_tokens`, `post_tokens`, `reduction_tokens`, `reduction_pct`, `trigger` (`automatic`, `manual` or `null`), `kind` (`auto`, `self` = asked for by the session, `manual` = typed by the user, `unknown`), `duration_ms` and `approximate` (sizes read from the nearest Codex token counts); unknown values are `null`. `summary` has `count`, `measured` (entries with both sizes), `avg_pre_tokens`, `avg_post_tokens`, `total_reduction_tokens`, `approximate` and `kinds` (the count per kind over all entries). The dialog lists each kind apart. Entries with their kind are saved in the kit's compaction log, so they stay after the transcript is removed. `400` for a bad `session` or `limit`, `404` when the provider keeps no history for the session. No transcript text is returned |
 | `GET /agents/{name}/output` | recent agent messages and status text, known tool names and result lengths. Tool arguments and result bodies are omitted. Messages and status files can contain private text. |
 | `GET /agents/{name}/messages?run_id=...` | forwarding mode, availability and message history for one run. Omitting `run_id` selects the current registration |
 | `GET /sqlite/consolidations` | `{entries}` lists document consolidations recorded by the master on successful task completion, newest first, including archived tasks. Each entry has `task` (number), `ts`, `master`, `kept` (retained path), `sources` (array of paths), `result` and `project_id`. Use `?project=KEY` to filter. Suggestions and ordinary completions are excluded. A ledger read failure returns `503`. |
@@ -114,7 +118,7 @@ Question summaries and details retain `tasks`, the task numbers recorded on the 
 
 When the current closure was recorded by `q-done`, the question carries `"closure": "master"`. Earlier records may omit this field. Absence alone does not establish a user decision.
 
-Question detail and panel rows include `master_replied`. It is true while the latest message is the master's: a reply, a reopen with new text or the opening `q-add` message of a master-opened question. A master message can leave `turn` set to `author` when it includes a decision. The dashboard shows the reply as Answered and keeps the author's choices available. When `master_replied` is true, panel rows include `reply_at`, the timestamp of the latest master reply. Outside search, Answered rows appear first, newest reply first, regardless of read status.
+Question detail and panel rows include `master_replied`. It is true while the latest message is the master's: a reply, a reopen with new text or the opening `q-add` message of a master-opened question. A master message can leave `turn` set to `author` when it includes a decision. The dashboard offers the reply as Read reply (Answered once read), or Answer while a decision is yours, and keeps the author's choices available. When `master_replied` is true, panel rows include `reply_at`, the timestamp of the latest master reply. Outside search, Answered rows appear first, newest reply first, regardless of read status.
 
 Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
@@ -170,7 +174,7 @@ For independent refreshes, request live panels such as `GET /panels?ids=tasks,qu
 Group both charts for the same project in one request, for example `GET /panels?ids=usage:24h:all,usage:7d:all`.
 Concurrent statistics requests share a calculation until a write invalidates it. Completed snapshots can be reused for two seconds.
 
-The `sqlite` panel and `GET /sqlite/databases/{name}` leave out the ledger databases (`ledger-store/<id>.sqlite`), the shared read of the ledger for the dashboard and question writers.
+The `sqlite` panel and `GET /sqlite/databases/{name}` list the code and document indexes in `.smk/db/` of the home and of every registered project (or the places that a setting or the environment names) with the project of each, and the embedding cache. Other databases are listed from the state folder and the index folder when the name ends in `.sqlite` and the file has the SQLite header; `agents/` and `copies/` of the state folder are not searched. They leave out the ledger databases (`<id>.sqlite` in `.smk/db/` of the home, or `ledger-store/`), the shared read of the ledger for the dashboard and question writers. `missing_projects` in the `sqlite` panel lists the keys of registered projects whose folder does not exist; this is no error.
 
 The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`). Send `{"suggest_doc_consolidations":false}` to `PATCH /settings` to turn off daily suggestions without changing search settings. The task loop compares cached local embeddings and sends up to five unseen groups of similar documents per day to the master's inbox for review. It needs `semantic_docs` on and finds nothing otherwise. Only verified duplicates should be removed. Preserve unique guidance. The scan never edits documents.
 
@@ -258,6 +262,8 @@ and yesterday's folders and the session root. It reads tails for up to 64 matchi
 per file and up to 16 MiB of additional reads shared across files. Older sessions or large gaps can leave a job unobserved.
 
 The Context panel returns `{master, context}`. Native rows omit gauges and compaction history.
+
+`context.self_compaction` is `{enabled, supported, reason}`: the saved switch "Self-compaction" (default off, changed with `PATCH /settings` `{"self_compaction": true}`), whether the master's provider can compact itself here (for Codex, OpenCode and Copilot CLI this depends on how the host runs), and why not.
 Each other row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `cap`, and `cap_note`, `task override` for a job with its own limit), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
 when the task is no longer open).
@@ -288,7 +294,7 @@ content of the input (`"max"` or a number), `limit` the tokens in use for `model
 `master` and `agent` also carry `recommended` (null without a recommendation), `reason`, `cost_change_pct` (change of the cost per request
 against the limit in use, null when unknown), `matches`, `differs`, `new`, `sessions`, `research` and `unknown` (sessions the tuning left
 out). `new_limits` lists the recommendations not shown before, `[{role, label, recommended}]`. The tuning only recommends; a limit changes
-only through the writes below. The provider rules also carry `master_context`, `agent_context` and `research_context`.
+only through the writes below. The provider rules also carry `master_context`, `agent_context` (20,000 to the largest model window of the provider; `null` = the default) and `research_context`. `quota_thresholds` takes `warn_below_pct` and `block_below_pct` (0 to 100, one decimal, block not above warn) and `skip_exhausted` (boolean). Other values and unknown keys give `422`.
 
 When the verified master is on a mid- or light-tier model, its provider row includes `master_model_warning` with the model, tier, expected models and switch command or guidance.
 
@@ -339,14 +345,15 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
 | `POST /questions/{id}/close` | optional `revision`, optional string `reason` for master questions only; other keys give `400` | `200` |
 | `POST /questions/{id}/open-path` | `reference` from a message part and `server_id` | `200` with `action` set to `opened` or `revealed` on dispatch to the host desktop. An unmentioned, missing or out-of-scope path returns `404`. A dispatch failure returns `503`. |
-| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `agent_launch_modes`, `model_tiers`, `ollama_embed_model`, `semantic_docs`, `semantic_questions`, `suggest_doc_consolidations`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `agent_context`, `research_context` (`"max"` or a number), `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty) |
+| `PATCH /settings` | one or more of `enabled_providers`, `follow_master_only`, `quota_thresholds`, `agent_launch_modes`, `model_tiers`, `ollama_embed_model`, `semantic_docs`, `semantic_questions`, `suggest_doc_consolidations`, `self_compaction`, `provider_rules`, `delegation_instructions`, `apply_default_rules` | `200` with the new settings; a `provider_rules.{id}` object may hold `master_context`, `agent_context`, `research_context` (`"max"` or a number), `task_loop_enabled`, `instructions`, `complexity`, `low_below_pct` (0 to 100, `null` removes it) and `low_instructions` (text, at most 2000 characters), and only the keys sent change. The provider rows of the `providers` panel carry `low_instructions`, `low_below_pct` and `low_now` ("low now: 8 % left" or empty). The settings have `value_limits` (`min`, `max`, `step` of the percentage fields) and each provider `low_below_saved`; a `low_below_pct` that has no effect (no `low_instructions`, no configured reserve) is refused. |
 | `PATCH /view-settings` | `theme` (`light` or `dark`), `layout` (`order`, `hidden`, `opts`, `refresh`), or both | `200` with the saved view and a `dropped` array of JSON Pointers. Each accepted top-level field is replaced. `layout: {}` resets the layout. A non-object body or a patch with no valid settings gives `400`. |
-| `POST /providers/{id}/context-limits` | `limits` `{master \| agent \| research: tokens \| "recommended" \| "max" \| null}` (`"max"` for `research` only, `"recommended"` not for it; `null` = the default) | `200 {message, limits, window}`: saves the limits in the provider rules; `422` for an unknown role, an invalid value or `"recommended"` without a recommendation, nothing is written then. `limits` are the new rows; `window` `{path, old, new}` is the host compaction window a master limit moved, or null (it moves only when the settings file already holds one) |
+| `POST /providers/{id}/context-limits` | `limits` `{master \| agent \| research: tokens \| "recommended" \| "max" \| null, master_cache \| agent_cache: "5m" \| "1h" \| null}` (the cache lifetime is also written into the host settings file; `null` = no choice, the file key stays; `"max"` for `research` only, `"recommended"` not for it; `null` = the default) | `200 {message, limits, window}`: saves the limits in the provider rules; `422` for an unknown role, an invalid value or `"recommended"` without a recommendation, nothing is written then. `limits` are the new rows; `window` `{path, old, new}` is the host compaction window a master limit moved, or null (it moves only when the settings file already holds one) |
 | `POST /providers/{id}/context-limits-seen` | none | `200 {roles}`: records the current recommendations of the provider as shown (`<state>/context-limits-seen.json`: tokens and time per role); no limit changes. Sent when the Limits dialog opens |
-| `PUT /providers/{id}/quota` | `remaining_pct` (0 to 100; a boolean or non-finite value gives `422`), optional string `window` (`5h`, `daily`, `weekly`, `monthly`, `rolling`, `custom`; another value gives `422`), `resets_at`, `note`; other keys or non-string values give `400` | `200` |
+| `PUT /providers/{id}/quota` | `remaining_pct` (0 to 100; a boolean or non-finite value gives `422`; `note` at most 300 characters; `resets_at` up to the year 9999), optional string `window` (`5h`, `daily`, `weekly`, `monthly`, `rolling`, `custom`; another value gives `422`), `resets_at`, `note`; other keys or non-string values give `400` | `200`. A `resets_at` in the past is refused. |
 | `DELETE /providers/{id}/quota` | none | `200` |
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
 | `POST /kit/upgrade` | `server_id` | `200` |
+| `POST /git-setting` | `server_id`, `project` (a key of the `projects` panel), `commit` (boolean), `stamp` of that row | `200` with `message`: sets that project's `git` value to `commit` or `read-only` and leaves the rest of the settings file byte for byte. `403` from a dashboard that an agent started; `404` for a project without a folder; `409` when the settings file changed since the row was read; `422` for a `deny` value or when there is no settings file |
 | `POST /context/ask-master` | `server_id`, `fence_token` from `context.session_optimization` | `201` with `inbox_post` and `message`, or `409` if the claim cannot be verified or advice no longer applies |
 | `POST /sqlite/ask-master` | `server_id` | `201` with `inbox_post` and `message`, or `409` if setup is no longer needed |
 | `POST /sqlite/embeddings/rebuild` | `server_id` | `202` with a queue confirmation in `message`, `409` if the worker is unavailable or already rebuilding, or `503` if Ollama or its embedding model is disabled. |
@@ -373,11 +380,15 @@ Task rows include `linked_questions` with each question's numeric `id` and `stat
 
 Relative picture paths and message links use the question's registered project folder. Pictures must remain inside that folder or the user's Desktop after a project change. Open question rows and details expose `attachment_count` so a client can refresh explicit attachments without a change to the conversation revision.
 
+A message part with `url` is a web address. The `file` route shows a `.md` file only from the folder of a registered project.
+
 The open-path route reloads the question and checks the reference against its saved messages on every click. The path must resolve to an existing file or folder inside the question's project or the dashboard user's home. Scripts, executables, shortcuts and application bundles reveal their containing folder.
+
+`GET /task-loop/nudges` also returns `config` when the task progress plugin is loaded: `interval_seconds`, `stop_gap_seconds`, `inbox_gap_seconds`, `stall_seconds`, `keep_awake` and `require_quota` (`null` when not set). These values are read-only here.
 
 Each Task Loop row has a server-assigned `source`. It is `user` for custom reminders and project-defined schedules, `system` for built-in presets and core services, or `plugin: <name>` for plugin reminders and callbacks. For example, `plugin: task_progress` identifies the task progress plugin. A registered `loop_tick` callback appears as a `special` row with an editable interval in seconds. Use the returned `id` when updating it.
 
-`PATCH /task-loop/nudges` accepts the complete `{rows}` list and returns the saved rows. Omit `source` and `min_seconds` or return them unchanged. Omit a regular reminder or dated task to remove it. Add a reminder with a unique ID matching `custom_[a-zA-Z0-9_-]{1,73}`, text of 1–3500 characters, a boolean `enabled` and a positive integer `seconds`. Schedules with IDs starting with `task:` require at least 300 seconds. Keep fixed triggers unchanged. Special rows cannot be removed or rewritten. The `doc_consolidation` switch writes `suggest_doc_consolidations` in the shared settings. Invalid rows return 422 without saving changes.
+`PATCH /task-loop/nudges` accepts the complete `{rows}` list (at most 200 reminders, or as many as the list already has) and returns the saved rows. Instead of `rows` it takes `{changes, deleted}`: `changes` holds for each changed reminder its `id` and only the changed fields (`text`, `enabled`, `seconds`), and a whole row for a new one; `deleted` lists ids. They are applied to the saved list at the time of writing, so changes of different fields from two pages are both kept. A change without `kind` for a reminder that no longer exists gives `422`. The Task Loop panel saves this way. Omit `source` and `min_seconds` or return them unchanged. Omit a regular reminder or dated task to remove it. Add a reminder with a unique ID matching `custom_[a-zA-Z0-9_-]{1,73}`, text of 1–3500 characters, a boolean `enabled` and a positive integer `seconds`. Schedules with IDs starting with `task:` require at least 300 seconds. Keep fixed triggers unchanged. Special rows cannot be removed or rewritten. The `doc_consolidation` switch writes `suggest_doc_consolidations` in the shared settings. Invalid rows return 422 without saving changes.
 
 `PATCH /settings` accepts a partial map such as `{"agent_launch_modes":{"gpt":"native_inherited"}}`.
 The Providers panel returns the project's effective map in `settings.agent_launch_modes`. Until the project saves a
@@ -397,7 +408,8 @@ Submitting the project model and effort removes that tier override. The provider
 Used by the hook launchers `hook.sh` and `hook.cmd`; requires `X-SMK-Key` like every `/api/v3` path.
 
 - Request headers: `X-SMK-Hook-Name` (a name of `smk/session/hook_calls.py` `HOOKS`), `X-SMK-Id` (8-64 letters, digits, `-`, `_`; the same
-  for every try of one call), optional `X-SMK-Pid` (the caller's process id), `X-SMK-Cwd` (URL-encoded folder),
+  for every try of one call), optional `X-SMK-Pid` (the caller's process id), `X-SMK-Cwd` (URL-encoded folder;
+  the launchers send none: the folder is `PWD` of the environment, which hook.cmd sets),
   `X-SMK-Env-Bytes` (hook.cmd), `X-SMK-Part: out|err` (answer only one part).
 - Body: the hook input, byte `0x1e`, then the environment as `NAME=VALUE` entries, each ended by a zero byte (the output of `env -0`).
   With `X-SMK-Env-Bytes: N` the body is the input, one separator byte and the last N bytes as the output of `set` (CRLF lines).

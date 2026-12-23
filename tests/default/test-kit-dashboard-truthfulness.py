@@ -169,7 +169,7 @@ class PageSource(unittest.TestCase):
 		"""The server shape the client relies on: an error entry for the broken spec, normal entries for the others."""
 		reads = (KIT / "smk" / "dashboard" / "api_reads.py").read_text(encoding="utf-8")
 		self.assertIn('panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}', reads)
-		self.assertIn("except api_core.ApiError:\n\t\t\traise", reads)
+		self.assertIn('except api_core.ApiError as ex:\n\t\t\tif spec != "projects":\n\t\t\t\traise', reads)
 
 	def test_unreadable_ledger_fails_the_panel_and_recovers(self):
 		"""A real read failure is an error entry (the page keeps its last data); the next read answers normally again."""
@@ -237,7 +237,7 @@ class PageSource(unittest.TestCase):
 		self.assertNotIn("Ready-to-merge", PAGE + APP)
 		self.assertIn("'In review: '", PAGE)
 		self.assertIn("hidden by the filter", PAGE)
-		self.assertIn("loop().warnings", PAGE)	# task loop warnings are rendered
+		self.assertIn("status().warnings", PAGE)	# task loop warnings are rendered
 
 	def test_token_provenance(self):
 		"""Run, mixed and ledger sources get their own text; old hosts without the new fields keep the old text."""
@@ -267,7 +267,7 @@ class PageSource(unittest.TestCase):
 		self.assertIn('''<summary title="The task loop automatically rechecks these differences and fixes those it can verify."><strong x-text="'Drift · ''', PAGE)
 		self.assertIn("DRIFT_TEXT[code] || code", PAGE)
 		self.assertIn("HEARTBEAT_STALE_SECONDS", PAGE)
-		self.assertIn("loop().recurring_error", PAGE)
+		self.assertIn("status().recurring_error", PAGE)
 		for code in ("stale-heartbeat", "missing-heartbeat", "future-heartbeat", "worker-unverified"):
 			self.assertIn("'%s'" % code, APP)
 

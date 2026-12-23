@@ -42,6 +42,7 @@ class ClaudeProvider(Provider):
 	LOGIN_COMMAND = "claude auth login"
 	DIRS = ("~/.claude",)
 	ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID", "ANTHROPIC_API_KEY")
+	SIGN_IN_ENVS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 	SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_PID")	# variables that only a running Claude Code session sets
 	SESSION_ID_ENVS = ("CLAUDE_CODE_SESSION_ID",)
 	PID_ENVS = ("CLAUDE_SESSION_PID",)
@@ -62,6 +63,7 @@ class ClaudeProvider(Provider):
 	PROJECT_DIRS = (".claude",)
 	INSTRUCTION_FILES = ("CLAUDE.md",)
 	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
+	# USD per 1M tokens (input, cache_read, 5-minute cache_creation, output), platform.claude.com/docs pricing page of 2026-12-23
 	PRICING = {
 		"opus": (4.0, 0.20, 5.0, 20.0),
 		"fable": (8.0, 0.20, 10.0, 40.0),
@@ -69,20 +71,34 @@ class ClaudeProvider(Provider):
 		"haiku": (0.10, 0.01, 0.125, 0.50),
 		"opus-5": (5.0, 0.50, 6.25, 25.0),
 		"opus-5-5": (4.0, 0.20, 5.0, 20.0),
+		"opus-5-6": (4.0, 0.20, 5.0, 20.0),
 		"opus-4": (15.0, 1.50, 18.75, 75.0),
+		**{"opus-4-" + minor: (15.0, 1.50, 18.75, 75.0) for minor in ("0", "1")},
 		**{"opus-4-" + minor: (5.0, 0.50, 6.25, 25.0) for minor in ("5", "6", "7", "8")},
 		"fable-5": (10.0, 1.0, 12.50, 50.0),
 		"fable-5-1": (10.0, 0.25, 12.50, 50.0),
 		"fable-5-2": (8.0, 0.20, 10.0, 40.0),
+		"mythos-5": (10.0, 1.0, 12.50, 50.0),
+		"mythos-5-1": (10.0, 0.25, 12.50, 50.0),
+		"mythos-5-2": (8.0, 0.20, 10.0, 40.0),
 		"sonnet-5": (2.0, 0.20, 2.50, 10.0),
 		"sonnet-5-5": (2.0, 0.10, 2.50, 10.0),
+		"sonnet-5-6": (2.0, 0.10, 2.50, 10.0),
 		"sonnet-4": (3.0, 0.30, 3.75, 15.0),
+		**{"sonnet-4-" + minor: (3.0, 0.30, 3.75, 15.0) for minor in ("0", "5", "6")},
+		"haiku-5-5": (0.10, 0.01, 0.125, 0.50),
 		"haiku-4-5": (1.0, 0.10, 1.25, 5.0),
 		"3-5-haiku": (0.8, 0.08, 1.0, 4.0),
 		"3-5-sonnet": (3.0, 0.30, 3.75, 15.0),
 		"3-7-sonnet": (3.0, 0.30, 3.75, 15.0),
 	}
-	KNOWN_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+	PRICING_1H_WRITE = {key: 2 * rates[0] for key, rates in PRICING.items()}	# 1-hour cache writes: twice the input price (same page)
+	# factors on every price of one request (same page): fast mode (only the models named there), US-only inference, Batch API, and
+	# Claude Haiku 5.5 prompts over 100,000 tokens (input + cache writes + cache reads)
+	_FAST_FACTOR, _US_FACTOR, _BATCH_FACTOR, _LONG_FACTOR = 2.0, 1.1, 0.5, 5.0
+	_FAST_MODEL = re.compile(r"(?:fable-5-2|mythos-5-2|opus-5|opus-5-5|opus-5-6)(?!-?\d{1,2}(?!\d))")
+	_LONG_MODEL, _LONG_PROMPT = "haiku-5-5", 100000
+	KNOWN_MODELS = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
 	EXEMPT_AGENT_TYPES = ("web-fetch", "claude-code-guide", "statusline-setup", "Explore")
 	MODEL_KEYWORDS = ("claude", "opus", "sonnet", "haiku", "fable")	# infer_provider_from_model
 	PREMIUM_KEYWORDS = (("fable", "deep"), ("opus", "top"))	# an unknown model id with these words is premium (premium_tier)
@@ -95,9 +111,16 @@ class ClaudeProvider(Provider):
 	SKILL_PATH = ".claude/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Claude Code"
 	COMPACT_COMMAND = "/compact"
+	SELF_COMPACT = "mod"
+	SELF_COMPACT_REASON = ""
+	SELF_COMPACT_FILES = (("templates/compact-on-request", ".claude/skills/compact-on-request",
+	                       (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.ts", "tests/register.test.ts", "README.md")),)
 	MODEL_SWITCH_COMMAND = "/model"
 	COMPACT_SETTING = "top-level autoCompactWindow = <hard + 34000> in .claude/settings.local.json (all models; `context-tune --apply-host`); sub-agents: `claude --autocompact` per run"
 	AGENT_COMPACT_FLAG = ("--autocompact", "{window}")
+	CACHE_TTL_KEYS = {"master": "promptCacheTtl", "agent": "subagentPromptCacheTtl"}
+	CACHE_TTL_NOTE = ("settings keys promptCacheTtl (master) and subagentPromptCacheTtl (sub-agents), Claude Code 2.1.242 or later; the variables "
+	                  "CLAUDE_CODE_PROMPT_CACHE_TTL, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL and FORCE_PROMPT_CACHING_5M override them")
 	MIN_CONTEXT_LIMIT = 100000	# smallest autoCompactWindow Claude Code accepts, so also the smallest limit
 	COMPACT_SETTINGS_FILE = os.path.join(".claude", "settings.local.json")
 	MOVES_COMPACT_WINDOW = True
@@ -342,20 +365,41 @@ class ClaudeProvider(Provider):
 
 	def _native_parent_gone(self, parent):
 		"""True when the session record of PARENT names a process that no longer exists; False when unknown or alive."""
+		return self.session_alive(parent) is False
+
+	def workflow_dir(self, session_dir):
+		"""The folder of the workflow runs below the transcript folder SESSION_DIR."""
+		return os.path.join(session_dir, "subagents", "workflows")
+
+	def workflow_usage(self, row):
+		"""(message id, model, effort, fresh tokens) of a transcript record of a run's agent, else None."""
+		message = row.get("message")
+		if row.get("type") != "assistant" or not isinstance(message, dict):
+			return None
+		usage = message.get("usage")
+		if not isinstance(usage, dict) or message.get("model") == "<synthetic>":
+			return None
+		parts = [usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens")]
+		effort = row.get("effort")
+		return (str(message.get("id")), message.get("model"), effort if isinstance(effort, str) else None,
+		        sum(n for n in parts if type(n) is int and n > 0))
+
+	def session_alive(self, session_id):
+		"""Whether the process of the session record that names SESSION_ID runs; None without such a record."""
 		folder = os.environ.get("SESSION_MASTER_CLAUDE_SESSIONS_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
 		try:
 			names = [n for n in os.listdir(folder) if n.endswith(".json")]
 		except OSError:
-			return False
+			return None
 		for name in names:
 			try:
 				with open(os.path.join(folder, name), encoding="utf-8") as f:
 					record = json.load(f)
-				if record.get("sessionId") == parent:
-					return self.P.PC.pid_alive(record.get("pid")) is False
+				if record.get("sessionId") == session_id:
+					return self.P.PC.pid_alive(record.get("pid")) is not False
 			except (OSError, ValueError, AttributeError):
 				continue
-		return False
+		return None
 
 	def _native_meta(self, path):
 		"""Return the optional {description, model} of the child's .meta.json (short plain strings only)."""
@@ -657,28 +701,43 @@ class ClaudeProvider(Provider):
 		except (OSError, ValueError, AttributeError):
 			return None
 
+	def held_setting(self, settings_path, key):
+		"""Return the text value of the top-level KEY of the Claude settings file SETTINGS_PATH, or None."""
+		try:
+			with open(settings_path, encoding="utf-8") as f:
+				value = json.load(f).get(key)
+			return value if isinstance(value, str) else None
+		except (OSError, ValueError, AttributeError):
+			return None
+
 	def apply_compact_window(self, settings_path, window, write_atomic, dry_run=False):
 		"""Set the top-level `autoCompactWindow` = WINDOW in SETTINGS_PATH (all models); return [(None, old, new)] or [] when unchanged.
 
 		Every other key stays; leftover `modelSettings.<model>.autoCompactWindow` entries are left alone and named by
 		compact_leftovers().
 		"""
+		return self.apply_setting(settings_path, "autoCompactWindow", int(window), write_atomic, dry_run=dry_run)
+
+	def apply_setting(self, settings_path, key, value, write_atomic, dry_run=False):
+		"""Set the top-level KEY = VALUE in SETTINGS_PATH; return [(None, old, VALUE)] or [] when unchanged. Every other key stays."""
 		with contextlib.nullcontext() if dry_run else side_files.lock(settings_path):	# a preview writes no lock file
 			for _ in range(5):
 				before = self._settings_bytes(settings_path)
 				doc = json.loads(before.decode("utf-8")) if before and before.strip() else {}
 				if not isinstance(doc, dict):
 					raise ValueError("%s is not a JSON object" % settings_path)
-				old = doc.get("autoCompactWindow")
-				if old == int(window):
+				old = doc.get(key)
+				if old == value:
 					return []
 				if dry_run:
-					return [(None, old, int(window))]
-				doc["autoCompactWindow"] = int(window)
+					return [(None, old, value)]
+				if self.read_only(settings_path):	# the rename would replace it all the same
+					raise OSError("%s is read-only; not written" % settings_path)
+				doc[key] = value
 				os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
 				if self._settings_bytes(settings_path) == before:
 					write_atomic(settings_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-					return [(None, old, int(window))]
+					return [(None, old, value)]
 			raise OSError("%s keeps changing; not written" % settings_path)
 
 	def apply_master_window(self, settings_path, hard, config, write_atomic, dry_run=False):
@@ -1100,12 +1159,19 @@ class ClaudeProvider(Provider):
 		return None
 
 	def _compaction_boundary_row(self, record):
-		"""Extract compaction details and the sidechain flag, without retaining transcript text."""
+		"""Extract a boundary's details, or whether its summary row was asked for by the session; no transcript text is retained.
+
+		A boundary gives ("boundary", uuid, sidechain, detail). The summary is its child row and gives ("summary", parent uuid,
+		from the plugin compact-on-request)."""
 		metadata = self._compact_boundary(record)
 		if metadata is not None:
-			return bool(record.get("isSidechain")), self._compaction_detail(
+			return "boundary", record.get("uuid"), bool(record.get("isSidechain")), self._compaction_detail(
 				record.get("timestamp"), metadata.get("preTokens"), metadata.get("postTokens"),
 				metadata.get("trigger"), metadata.get("durationMs"))
+		if record.get("type") == "user" and record.get("isCompactSummary") and isinstance(record.get("parentUuid"), str):
+			origin = record.get("origin")
+			return "summary", record["parentUuid"], (isinstance(origin, dict) and origin.get("kind") == "plugin"
+			                                         and origin.get("name") == "compact-on-request")
 		return None
 
 	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
@@ -1113,16 +1179,31 @@ class ClaudeProvider(Provider):
 		folder = self.transcript_dir(project_dir)
 		if path:
 			path = os.path.join(folder, path)
-		elif session_id and os.path.basename(session_id) == session_id:
-			candidate = os.path.join(folder, session_id + ".jsonl")
-			if self._own(candidate, project_dir):
-				path = candidate
+		else:
+			path = self.compaction_transcript((project_dir,), session_id)
 		if path:
 			rows = self._compaction_records(path, self._compaction_boundary_row)
 			if rows is not None:
 				is_agent = self.is_agent_transcript(path)
-				return [dict(detail) for sidechain, detail in rows if is_agent or not sidechain]
+				asked = {row[1]: row[2] for row in rows if row[0] == "summary"}
+				events = []
+				for row in rows:
+					if row[0] == "boundary" and (is_agent or not row[2]):
+						event = dict(row[3])
+						if event["trigger"] == "manual" and row[1] in asked:
+							event["kind"] = "self" if asked[row[1]] else "manual"
+						events.append(event)
+				return events
 		return super().compaction_events(project_dir, session_id, log_path=log_path)
+
+	def compaction_transcript(self, project_dirs, session_id):
+		"""Look the session up by name in the Claude transcript folder of each project; no transcript is opened but the one found."""
+		if session_id and os.path.basename(session_id) == session_id:
+			for project_dir in project_dirs:
+				candidate = os.path.join(self.transcript_dir(project_dir), session_id + ".jsonl")
+				if os.path.isfile(candidate) and self._own(candidate, project_dir):
+					return candidate
+		return None
 
 	def mcp_context(self, project_dir, session_id, path=None):
 		"""Estimate the MCP part of every request from the session transcript, read with the cached compaction reader.
@@ -1214,7 +1295,7 @@ class ClaudeProvider(Provider):
 		return None
 
 	def usage_rows(self, fmt, lines):
-		"""Yield (message id, timestamp, input, cache creation, output, cache read, model) for assistant usage in LINES.
+		"""Yield (message id, timestamp, input, cache creation, output, cache read, model, 1-hour writes, price extra) for assistant usage in LINES.
 
 		Lines without a "usage" key are not parsed; a streamed message repeats its id on every record.
 		"""
@@ -1231,7 +1312,35 @@ class ClaudeProvider(Provider):
 			u = m.get("usage")
 			if u:
 				yield (m.get("id"), r.get("timestamp"), u.get("input_tokens"), u.get("cache_creation_input_tokens"), u.get("output_tokens"),
-				       u.get("cache_read_input_tokens"), m.get("model"))
+				       u.get("cache_read_input_tokens"), *self._priced(u, m.get("model")))
+
+	def _priced(self, usage, model):
+		"""Return (model, 1-hour writes, price extra) of one request with USAGE.
+
+		The price extra is None at list price, else the [input, cache read, cache write, output, 1-hour write] tokens times (factor - 1):
+		priced at list price and added, they give the request's price. A fast request of a model without a fast price gets the model id
+		"<model> [fast]", which has no price."""
+		hour = self._writes_1h(usage)
+		tokens = [usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")]
+		name = str(model or "").lower().replace(".", "-")
+		factor = 1.0
+		if usage.get("speed") == "fast":
+			if self._FAST_MODEL.search(name):
+				factor *= self._FAST_FACTOR
+			else:
+				model = "%s [fast]" % model
+		if usage.get("inference_geo") == "us":
+			factor *= self._US_FACTOR
+		if usage.get("service_tier") == "batch":
+			factor *= self._BATCH_FACTOR
+		if self._LONG_MODEL in name and sum(tokens[:3]) > self._LONG_PROMPT:
+			factor *= self._LONG_FACTOR
+		extra = [round(t * (factor - 1.0), 2) for t in tokens + [hour]] if factor != 1.0 else None
+		return model, hour, extra
+
+	def _writes_1h(self, usage):
+		"""The part of cache_creation_input_tokens that USAGE names as 1-hour cache writes."""
+		return (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
 
 	def record_items(self, r):
 		"""Return the message parts of an assistant or user record; progress, system and snapshot records have none."""
@@ -1280,7 +1389,9 @@ class ClaudeProvider(Provider):
 					mid, u = m.get("id"), m.get("usage")
 					if u and mid not in seen and m.get("model") != "<synthetic>":	# the client's own placeholder records are no requests
 						seen.add(mid)
-						yield {"kind": "request", "ts": ts, "model": m.get("model") or "", "effort": m.get("effort") or m.get("reasoning_effort") or "",
+						model, hour, extra = self._priced(u, m.get("model") or "")
+						yield {"kind": "request", "ts": ts, "model": model, "effort": m.get("effort") or m.get("reasoning_effort") or "",
+						       **({"cache_creation_1h": hour} if hour else {}), **({"price_extra": extra} if extra else {}),
 						       "input": u.get("input_tokens") or 0, "cache_read": u.get("cache_read_input_tokens") or 0,
 						       "cache_creation": u.get("cache_creation_input_tokens") or 0, "output": u.get("output_tokens") or 0}
 					for c in m.get("content") or []:
@@ -1459,7 +1570,7 @@ class ClaudeProvider(Provider):
 		# --add-dir takes several values, so the message goes first.
 		args = [args[0], "-p", message] + args[1:]
 		pc = self.P.PC
-		with log.open("wb") as out, (log.parent / self.AGENT_OUTPUTS[0]).open("wb") as err:
+		with log.open("ab") as out, (log.parent / self.AGENT_OUTPUTS[0]).open("wb") as err:
 			try:
 				with pc.owned_process(args, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as proc:
 					record(worker_pid=proc.pid)

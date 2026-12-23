@@ -222,8 +222,13 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 				add("category", m, cat(n), v)
 				add("kit", m, e.get("kit") or "before 10.2.0", v)
 			est = e.get("_run_usd")	# dashboard transcript or native message cost, including cache and output
+			names = e.get("_run_unpriced")
 			if est is None:
-				est = M.P.estimate_usd({"model": e.get("model"), "input": int(num(e.get("tokens")))}, M.CONFIG.get("pricing"))
+				usage = {"model": e.get("model"), "input": int(num(e.get("tokens")))}
+				est = M.P.estimate_usd(usage, M.CONFIG.get("pricing"))
+				names = M.P.unpriced(usage, M.CONFIG.get("pricing"))
+			M.P.mark_unpriced(sec["task"].setdefault("unpriced", {}), names, label(n))
+			M.P.mark_unpriced(sec["category"].setdefault("unpriced", {}), names, cat(n))
 			add("task", "usd", label(n), est)
 			add("category", "usd", cat(n), est)
 		elif e.get("event") == "spend":
@@ -271,6 +276,9 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 		row_usd = M.P.estimate_usd(r, pricing_cfg)
 		ov["est_usd"] += row_usd
 		prov = r.get("provider") or M.P.DEFAULT_PROVIDER
+		names = M.P.unpriced(r, pricing_cfg)
+		M.P.mark_unpriced(ov, names)
+		M.P.mark_unpriced(sec["provider"].setdefault("unpriced", {}), names, prov)
 		add("provider", "tokens", prov, fresh_val)
 		add("provider", "time", prov, int(num(r.get("duration_s"))))
 		add("provider", "usd", prov, row_usd)
@@ -415,9 +423,9 @@ def _classify(tool, summary):
 	return _STATS_MOD[0].classify(tool, summary) if _STATS_MOD[0] else (tool or "other")
 
 
-def _fmt_val(metric, v):
-	"""Format a metric value (tokens, time, usd, count) for tables."""
-	return {"tokens": M.fmt_tokens, "time": M.fmt_dur, "usd": lambda x: f"${x:,.2f}", "count": lambda x: str(int(x))}[metric](v)
+def _fmt_val(metric, v, unpriced=()):
+	"""Format a metric value (tokens, time, usd, count) for tables; a usd value names the models UNPRICED."""
+	return {"tokens": M.fmt_tokens, "time": M.fmt_dur, "usd": lambda x: M.P.usd_text(x, unpriced), "count": lambda x: str(int(x))}[metric](v)
 
 
 def _trend(v, p):
@@ -520,8 +528,8 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 			eff = f"efficiency: cache hit {chr_pct:.0f}%, re-reads {ov['rereads']}"
 			if ov["cold_spikes"] > 0:
 				eff += f", cold-cache spikes {ov['cold_spikes']} ({M.fmt_tokens(ov['cold_tokens'])} fresh)"
-			if ov["est_usd"] > 0:
-				eff += f", est. spend ${ov['est_usd']:,.2f}"
+			if ov["est_usd"] > 0 or ov.get("unpriced"):
+				eff += f", est. spend {M.P.usd_text(ov['est_usd'], ov.get('unpriced'))}"
 			out.append(eff)
 		if ov.get("old_rows"):
 			out.append(f"note: {ov['old_rows']} transcript row(s) recorded before 10.2.0 have activities by tool name only; "
@@ -535,6 +543,8 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		if m == "usd" and s not in ("task", "category", "provider"):
 			continue
 		vals = cur[s][m] if m in cur[s] else {}
+		names = cur[s].get("unpriced", {}) if m == "usd" else {}
+		vals = {**dict.fromkeys(names, 0), **vals}	# a row whose whole usage has no price has no amount, but is listed
 		if not vals and m != "count":	# a section without data for this metric: try the call counts (tools, activities)
 			continue
 		tot = sum(vals.values()) or 1
@@ -545,8 +555,8 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 		pv = prev[s][m] if prev else None
 		rows = sorted(vals.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
 		what = METRIC_NOTE[m] + (" (cost weight: result tokens x later requests)" if s in ("activity", "tool", "file") and m == "tokens" else "")
-		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
-		                                               for k, v in rows], _fmt_val(m, tot if s == "questions" else sum(vals.values()))))
+		tables.append((f"{REPORT_TITLES[s]} by {what}", [(k, _fmt_val(m, v, names.get(k)), f"{v * 100.0 / tot:.0f}%", _trend(v, (pv or {}).get(k, 0) if pv is not None else None))
+		                                               for k, v in rows], _fmt_val(m, tot if s == "questions" else sum(vals.values()), {n for ns in names.values() for n in ns})))
 	def _shorten_label(s, max_len=60):
 		"""Shorten a table label to MAX_LEN characters, keeping the prefix and the end of long paths."""
 		if len(s) <= max_len:

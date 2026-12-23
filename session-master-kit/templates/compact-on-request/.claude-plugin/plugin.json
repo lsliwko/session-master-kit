@@ -1,0 +1,1 @@
+{ "name": "compact-on-request", "version": "0.3.0", "description": "Compacts the session when Claude's answer ends with the line [[compact now]]" }

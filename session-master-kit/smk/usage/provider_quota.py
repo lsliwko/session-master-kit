@@ -22,6 +22,8 @@ import re
 import sys
 import time
 
+from smk.base import bounds
+from smk.base import once
 from smk.base import timefmt
 from smk.base import platform_compat as PC
 try:
@@ -125,6 +127,29 @@ def _quotas_file(state_dir):
 	return os.path.join(state_dir, "provider-quotas.json")
 
 
+QUOTA_WINDOWS = ("5h", "daily", "weekly", "monthly", "rolling", "custom")
+NOTE_MAX = 300
+EPOCH_MAX = 253402300799	# 9999-12-31 23:59:59 UTC
+
+
+def _usable(entry):
+	"""False for a saved quota record whose percentage or reset time is no number in range."""
+	if not isinstance(entry, dict):
+		return True
+	pct, reset = entry.get("remaining_pct"), entry.get("resets_epoch")
+	return all(v is None or type(v) in (int, float) and 0 <= v <= high for v, high in ((pct, 100), (reset, EPOCH_MAX)))
+
+
+def ignored_quotas(state_dir):
+	"""Return one line per saved quota record that is not used."""
+	try:
+		with open(_quotas_file(state_dir), encoding="utf-8") as f:
+			d = json.load(f)
+		return ["quota record of %s is not used: record it again" % k for k, v in sorted(d.items()) if not _usable(v)]
+	except Exception:
+		return []
+
+
 def load_quota_overrides(state_dir):
 	"""Load manually/CLI recorded provider quota snapshots from <state>/provider-quotas.json."""
 	if not state_dir:
@@ -133,7 +158,7 @@ def load_quota_overrides(state_dir):
 	try:
 		with open(path, encoding="utf-8") as f:
 			d = json.load(f)
-		return d if isinstance(d, dict) else {}
+		return {k: v for k, v in d.items() if _usable(v)} if isinstance(d, dict) else {}
 	except Exception:
 		return {}
 
@@ -146,24 +171,28 @@ def save_quota_override(state_dir, provider, remaining_pct=None, window="weekly"
 	if remaining_pct is None:
 		return False, "remaining_pct is required"
 	try:
-		pct = float(remaining_pct)
-	except (TypeError, ValueError):
-		return False, "remaining_pct must be a number (0..100)"
-	if pct < 0.0 or pct > 100.0:
-		return False, "remaining_pct must be between 0 and 100"
+		pct = float("nan") if isinstance(remaining_pct, bool) else float(remaining_pct)
+	except (TypeError, ValueError, OverflowError):
+		pct = float("nan")
+	if not 0.0 <= pct <= 100.0:
+		return False, "remaining_pct must be a number from 0 to 100"
 	clean_win = str(window or "weekly").strip().lower()
-	if clean_win not in ("5h", "daily", "weekly", "monthly", "rolling", "custom"):
-		clean_win = "weekly"
+	if clean_win not in QUOTA_WINDOWS:
+		return False, "window must be one of " + ", ".join(QUOTA_WINDOWS)
+	if len(str(note or "").strip()) > NOTE_MAX:
+		return False, "note must be at most %d characters" % NOTE_MAX
 	resets_epoch = _parse_iso_epoch(resets_at)
-	if str(resets_at or "").strip() and resets_epoch is None:
-		return False, "resets_at must be an ISO date/time or an epoch number"
+	if str(resets_at or "").strip() and (resets_epoch is None or not 0 <= resets_epoch <= EPOCH_MAX):
+		return False, "resets_at must be an ISO date/time or an epoch number up to the year 9999"
+	if resets_epoch is not None and resets_epoch < time.time():
+		return False, "The reset time is in the past: enter a later date and time, or leave it empty"
 	os.makedirs(state_dir, exist_ok=True)
 	entry = {
 		"remaining_pct": round(pct, 1),
 		"window": clean_win,
 		"resets_at": str(resets_at or "").strip(),
 		"resets_epoch": resets_epoch,
-		"note": str(note or "").strip()[:300],
+		"note": str(note or "").strip(),
 		"source": str(source or "manual").strip(),
 		"updated_at": timefmt.format_local(),
 		"updated_epoch": time.time(),
@@ -333,7 +362,34 @@ def low_view(provider, quota, config, settings, now=None):
 	return {"low_below_pct": rule["floor_pct"], "low_now": "low now: %g %% left" % quota["remaining_pct"] if low else ""}
 
 
-def resolve_thresholds(config=None, general_settings=None):
+def threshold_value(name, value):
+	"""Return VALUE as the quota threshold NAME (a percentage with at most one decimal, or the switch), else raise ValueError."""
+	if name == "skip_exhausted":
+		if not isinstance(value, bool):
+			raise ValueError("skip_exhausted must be true or false")
+		return value
+	if type(value) not in (int, float) or not bounds.PERCENT_MIN <= value <= bounds.PERCENT_MAX or round(value, 1) != value:
+		raise ValueError("%s must be a number from 0 to 100 with at most one decimal" % name)
+	return float(value)
+
+
+def ignored_thresholds(config=None, general_settings=None):
+	"""Return one line per configured or saved quota threshold that is invalid and therefore not used."""
+	out = []
+	for where, src in (("provider_quotas", (config or {}).get("provider_quotas")), ("quota_thresholds", (general_settings or {}).get("quota_thresholds"))):
+		for name in DEFAULT_THRESHOLDS:
+			if isinstance(src, dict) and src.get(name) is not None:
+				try:
+					threshold_value(name, src[name])
+				except ValueError as ex:
+					out.append("%s.%s is not used: %s" % (where, name, ex))
+	got = resolve_thresholds(config, general_settings, clamp=False)
+	if got["block_below_pct"] > got["warn_below_pct"]:
+		out.append("quota threshold block_below_pct is above warn_below_pct: warn_below_pct is raised to it")
+	return out
+
+
+def resolve_thresholds(config=None, general_settings=None, *, clamp=True):
 	"""Quota thresholds from the defaults, then the `provider_quotas` config, then the dashboard settings."""
 	out = dict(DEFAULT_THRESHOLDS)
 	for src in (
@@ -342,19 +398,13 @@ def resolve_thresholds(config=None, general_settings=None):
 	):
 		if not isinstance(src, dict):
 			continue
-		if src.get("warn_below_pct") is not None:
-			try:
-				out["warn_below_pct"] = max(0.0, min(100.0, float(src["warn_below_pct"])))
-			except (TypeError, ValueError):
-				pass
-		if src.get("block_below_pct") is not None:
-			try:
-				out["block_below_pct"] = max(0.0, min(100.0, float(src["block_below_pct"])))
-			except (TypeError, ValueError):
-				pass
-		if "skip_exhausted" in src:
-			out["skip_exhausted"] = bool(src["skip_exhausted"])
-	if out["block_below_pct"] > out["warn_below_pct"]:
+		for name in DEFAULT_THRESHOLDS:
+			if src.get(name) is not None:
+				try:
+					out[name] = threshold_value(name, src[name])
+				except ValueError:
+					pass
+	if clamp and out["block_below_pct"] > out["warn_below_pct"]:
 		out["warn_below_pct"] = out["block_below_pct"]
 	return out
 
@@ -427,6 +477,10 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 				toks = int(row.get("input") or 0) + int(row.get("cache_creation") or 0) + int(row.get("output") or row.get("out") or 0)
 		except (TypeError, ValueError):
 			continue
+		names = row.get("unpriced") if row.get("est_usd") is not None else P.unpriced(row, pricing)
+		P.mark_unpriced(per[prov], names, "unpriced_7d")
+		if ts >= cut_24h:
+			P.mark_unpriced(per[prov], names, "unpriced_24h")
 		if row.get("est_usd") is not None:
 			try:
 				usd = float(row.get("est_usd") or 0.0)
@@ -446,6 +500,16 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 		per[p]["usd_24h"] = round(per[p]["usd_24h"], 4)
 		per[p]["usd_7d"] = round(per[p]["usd_7d"], 4)
 	return per
+
+
+def _shared_stats_usage(state_dir, config, now):
+	"""`_collect_local_stats_usage` once per request (smk.base.once) while the statistics file and the prices are unchanged."""
+	try:
+		st = os.stat(os.path.join(state_dir or "", "session-stats.jsonl"))
+		stamp = st.st_mtime_ns, st.st_size, st.st_ino, repr(config.get("pricing") if isinstance(config, dict) else None)
+	except OSError:
+		stamp = None
+	return once.once(("stats", state_dir), stamp, lambda: _collect_local_stats_usage(state_dir, config=config, now=now))
 
 
 def _format_window_minutes(win_mins):
@@ -656,7 +720,11 @@ def _probe_budget_fallback(provider, stats_entry, config=None):
 		lim = b.get(key)
 		if lim and float(lim) > 0:
 			rem = max(0.0, min(100.0, 100.0 * (1.0 - (float(used) / float(lim)))))
-			candidates.append((rem, win, f"{label}: {used:.2f}/{float(lim):.2f}" if "USD" in label else f"{label}: {int(used):,}/{int(lim):,}"))
+			names = stats_entry.get("unpriced_7d" if win == "weekly" else "unpriced_24h") if "USD" in label else None
+			amount = f"{label}: {used:.2f}/{float(lim):.2f}" if "USD" in label else f"{label}: {int(used):,}/{int(lim):,}"
+			if names:	# only unpriced use has no used amount to show
+				amount = f"{label}: {P.usd_text(used, names)}, budget {float(lim):.2f}" if used < 0.005 else f"{amount} ({P.usd_text(0, names)})"
+			candidates.append((rem, win, amount))
 	if not candidates:
 		return None
 	rem_pct, win, detail = min(candidates, key=lambda x: x[0])
@@ -689,7 +757,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		state_dir = state_dir or def_state
 		config = config if config is not None else def_cfg
 	thresholds = resolve_thresholds(config=config, general_settings=general_settings)
-	stats_all = _stats if _stats is not None else _collect_local_stats_usage(state_dir, config=config, now=now_ts)
+	stats_all = _stats if _stats is not None else _shared_stats_usage(state_dir, config, now_ts)
 	st = stats_all.get(prov) or {"tokens_24h": 0, "tokens_7d": 0, "usd_24h": 0.0, "usd_7d": 0.0, "sessions_7d": 0}
 	unreadable = bool(getattr(stats_all, "unreadable", False))
 	overrides = _overrides if _overrides is not None else load_quota_overrides(state_dir)
@@ -772,11 +840,11 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	status = (probe or {}).get("status") or _classify(rem_pct, thresholds)
 	default_detail = (
 		"Local usage unreadable" if unreadable else
-		f"7d local usage: {st['tokens_7d']:,} tok (${st['usd_7d']:.2f})" if st["tokens_7d"] > 0 else "No quota signal recorded"
+		f"7d local usage: {st['tokens_7d']:,} tok ({P.usd_text(st['usd_7d'], st.get('unpriced_7d'))})" if st["tokens_7d"] > 0 else "No quota signal recorded"
 	)
 	if recovered_note:
 		default_detail = f"{recovered_note} · {default_detail}" if st["tokens_7d"] > 0 else recovered_note
-	return {
+	quota = {
 		"provider": prov,
 		"remaining_pct": rem_pct,
 		"status": status,
@@ -799,6 +867,10 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 		"has_override": bool(isinstance(ov, dict) and ov.get("remaining_pct") is not None),
 		"thresholds": thresholds,
 	}
+	if not unreadable:
+		for key, window in (("used_24h_unpriced", "unpriced_24h"), ("used_7d_unpriced", "unpriced_7d")):
+			P.mark_unpriced(quota, st.get(window), key)
+	return quota
 
 
 def probe_all_providers(state_dir=None, config=None, general_settings=None, now=None, force_refresh=False, providers=None, usage_stats=None, measured_usage=False):
@@ -814,6 +886,8 @@ def probe_all_providers(state_dir=None, config=None, general_settings=None, now=
 		if pid in stats:
 			for key in stats[pid]:
 				stats[pid][key] += usage.get(key, 0)
+			for key in ("unpriced_24h", "unpriced_7d"):
+				P.mark_unpriced(stats[pid], usage.get(key), key)
 	overrides = load_quota_overrides(state_dir)
 	known = P.provider_ids()
 	pool = [p for p in (providers if providers is not None else known) if p in known]

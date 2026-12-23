@@ -14,10 +14,10 @@ DEFAULT_STALE_DAYS = 7.0
 TITLE_CHARS = 48
 
 INSTRUCTION = (
-	"Check each named question against the present state. If it was already answered elsewhere (chat, another question, a finished "
-	"task) or is no longer relevant, close it with the reason: master.py q-done N \"reason\" (stays visible as \"Closed by the master: "
-	"...\"; the person can reopen it). If it is still relevant, leave it open or update its text (master.py q-edit N). When in doubt "
-	"leave it open. Never close a question that asks for an approval that is still needed, and never treat silence as a yes.")
+	"Check each named question against the present state. Answered elsewhere (chat, another question, finished task) or no longer "
+	"relevant: close with the reason, master.py q-done N \"reason\" (stays visible as \"Closed by the master: ...\"; the person can "
+	"reopen it). Still relevant: leave open or update (master.py q-edit N). In doubt, leave it open. Never close a question whose "
+	"approval is still needed; never treat silence as a yes.")
 
 
 def _age(seconds):
@@ -98,6 +98,6 @@ def compose(rows, total, min_age_hours=DEFAULT_MIN_AGE_HOURS):
 		lines.append("and %d more (master.py q-list)" % (total - MAX_LISTED))
 	lines.append(INSTRUCTION)
 	if answered:
-		lines.append("Answered questions are not open, so q-done does not apply: act on the recorded answer first, then master.py q-handled N. "
+		lines.append("Answered ones (no q-done): act on the recorded answer first, then master.py q-handled N. "
 		             "Never mark an answer handled that has not been acted on.")
 	return "\n".join(lines)

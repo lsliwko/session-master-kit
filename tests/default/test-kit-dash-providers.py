@@ -55,7 +55,7 @@ def _row(gs, pid="claude"):
 def test_claude_models_known_with_availability_note():
 	"""The Claude row lists the known models and flags them as not verifiable."""
 	row = _row(_catalog({}))
-	assert row["models"] == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], row["models"]
+	assert row["models"] == ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], row["models"]
 	assert row["model_discovery"] == "known" and all(d["available"] for d in row["models_detail"])
 	html = D._render_provider_model_availability(row)
 	for m in row["models"]:

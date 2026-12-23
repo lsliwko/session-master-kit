@@ -9,7 +9,8 @@ import time
 from smk.base import platform_compat as PC
 from smk.providers.detection import env_provider_hint
 from smk.providers.files import safe_float, safe_int
-from smk.providers.registry import DEFAULT_PRICING, DEFAULT_PROVIDER
+from smk.providers.models import infer_provider_from_model
+from smk.providers.registry import DEFAULT_PRICING, DEFAULT_PRICING_1H_WRITE, DEFAULT_PROVIDER, provider, providers
 from smk.providers.transcripts import provider_of_transcript
 from smk.providers.view import KIT_DIR, View, loader
 
@@ -91,6 +92,39 @@ def _capped(value, source, window):
 	return dict({"tokens": tokens, "source": source, "window": window}, **({"wanted": value} if tokens < value else {}))
 
 
+def context_bounds(provider, config=None):
+	"""Return (lowest, highest) context limit of the master and sub-agent roles of PROVIDER: MIN_CONTEXT_LIMIT and the largest
+	model window of the provider (of all providers when it names none), with the configured windows."""
+	tuning = _context_tuning_module()
+	owner = _owner(provider)
+	windows = list((getattr(owner, "MODEL_WINDOWS", None) or (tuning.default_model_windows() if tuning else {})).values())
+	windows += list(tuning.tune_config(config or {})["model_windows"].values()) if tuning else []
+	return MIN_CONTEXT_LIMIT, max([safe_int(w, 0) for w in windows] + [MIN_CONTEXT_LIMIT])
+
+
+def _in_bounds(value, provider, config):
+	"""True when the saved VALUE is a usable master or sub-agent limit of PROVIDER."""
+	low, high = context_bounds(provider, config)
+	return type(value) is int and low <= value <= high
+
+
+def ignored_limits(config, settings):
+	"""Return one line per saved master or sub-agent limit that is outside context_bounds() and therefore not used."""
+	rules = (settings or {}).get("provider_rules")
+	found = [("provider_rules.%s.%s_context" % (pid, role), pid, rule[role + "_context"])
+	         for pid, rule in sorted(rules.items()) if isinstance(rule, dict)
+	         for role in ("master", "agent") if rule.get(role + "_context") is not None] if isinstance(rules, dict) else []
+	for role, section, key in (("master", "main_context", "hard"), ("agent", "context_cap", "tokens")):
+		cfg = config.get(section) if isinstance(config, dict) else None
+		if isinstance(cfg, dict):
+			by = cfg.get("by_provider") if isinstance(cfg.get("by_provider"), dict) else {}
+			if key in cfg:
+				found.append(("%s.%s" % (section, key), DEFAULT_PROVIDER, cfg[key]))
+			found += [("%s.by_provider.%s.%s" % (section, pid, key), pid, sub[key]) for pid, sub in sorted(by.items()) if isinstance(sub, dict) and key in sub]
+	return ["%s %s is not used: it must be a whole number of tokens from %s to %s" % ((where, str(value)[:40]) + tuple(format(n, ",") for n in context_bounds(pid, config)))
+	        for where, pid, value in found if not _in_bounds(value, pid, config)]
+
+
 def role_limit(provider, role, config, settings, model=None, override=None):
 	"""Return {"tokens", "source", "window"}: the one hard context limit of ROLE (master | agent | research) of PROVIDER for MODEL.
 
@@ -121,10 +155,10 @@ def role_limit(provider, role, config, settings, model=None, override=None):
 		got = role_limit(provider, "agent", config, settings, model)
 		return dict(got, source="max (window unknown: sub-agent limit)")
 	value = rule.get(_ROLE_KEYS[role])
-	if type(value) is int and value > 0:
+	if _in_bounds(value, provider, config):
 		return _capped(value, "set", window)
 	value = _config_value(config, provider, role)
-	if value > 0:
+	if _in_bounds(value, provider, config):
 		return _capped(value, "config", window)
 	return _capped(ROLE_DEFAULT, "default", window)
 
@@ -290,9 +324,20 @@ def _context_tuning_module():
 def model_rates(model, pricing_cfg=None):
 	"""Return (input, cache_read, cache_creation, output) USD per 1M tokens for MODEL, or None when no price matches.
 
-	Config "pricing" wins over DEFAULT_PRICING; the longest key contained in the model id matches.
+	Config "pricing" wins over DEFAULT_PRICING; the longest key contained in the model id matches. A built-in key does not price
+	a Claude model id that continues it with a further version number, nor a "claude-3-" id that only names its family: that model
+	has no price. In a Claude model id a dot between digits reads as a hyphen.
 	"""
 	model = str(model or "").lower()
+	rates = _config_rates(model, pricing_cfg)
+	if rates is not None:
+		return rates
+	key = _default_price_key(model)
+	return DEFAULT_PRICING[key] if key else None
+
+
+def _config_rates(model, pricing_cfg):
+	"""The rates of the config "pricing" row that matches the lower-case model id MODEL, or None."""
 	if isinstance(pricing_cfg, dict):
 		for k in sorted(pricing_cfg.keys(), key=len, reverse=True):
 			if k.lower() in model:
@@ -303,10 +348,76 @@ def model_rates(model, pricing_cfg=None):
 				if isinstance(v, (list, tuple)) and len(v) >= 4:
 					return tuple(float(x) for x in v[:4])
 				break
-	for k in sorted(DEFAULT_PRICING.keys(), key=len, reverse=True):
-		if k in model:
-			return DEFAULT_PRICING[k]
 	return None
+
+
+def unlisted(model):
+	"""True for the id of requests that the host's price list cannot price: fast mode without a listed fast price."""
+	return str(model or "").lower().endswith(" [fast]")
+
+
+def _default_price_key(model):
+	"""The DEFAULT_PRICING key of the lower-case model id MODEL, or None."""
+	if unlisted(model):
+		return None
+	if "claude" in model:
+		model = re.sub(r"(?<=\d)\.(?=\d)", "-", model)
+	for k in sorted(DEFAULT_PRICING.keys(), key=len, reverse=True):
+		if k in model and not ("claude" in model and (re.match(r"-\d{1,2}(?!\d)", model.split(k, 1)[1])
+		                                             or ("claude-3-" in model and not k[0].isdigit()))):
+			return k
+	return None
+
+
+def write_1h_extra(model, pricing_cfg=None):
+	"""USD per 1M tokens that a 1-hour cache write of MODEL costs above its cache_creation price; 0.0 when unknown.
+
+	A config "pricing" row has no 1-hour price: it gets the built-in table's factor of a 1-hour write over the input price."""
+	model = str(model or "").lower()
+	rates = _config_rates(model, pricing_cfg)
+	key = _default_price_key(model if rates is None else model.split(" [")[0])
+	if key not in DEFAULT_PRICING_1H_WRITE:
+		return 0.0
+	if rates is None:
+		return DEFAULT_PRICING_1H_WRITE[key] - DEFAULT_PRICING[key][2]
+	return rates[0] * DEFAULT_PRICING_1H_WRITE[key] / DEFAULT_PRICING[key][0] - rates[2]
+
+
+def write_1h_known(model, pricing_cfg=None):
+	"""False when MODEL is priced by a config "pricing" row and the built-in table has no 1-hour factor for it."""
+	model = str(model or "").lower()
+	return _config_rates(model, pricing_cfg) is None or _default_price_key(model.split(" [")[0]) in DEFAULT_PRICING_1H_WRITE
+
+
+def unpriced(row, pricing_cfg=None):
+	"""The models of the usage ROW that have tokens and no price (its model and those of price_unlisted), else []. Free and local
+	models cost 0 and are not named."""
+	model = str(row.get("model") or "")
+	names = [m for m in row.get("price_unlisted") or () if m != model and model_rates(m, pricing_cfg) is None]
+	if model in ("", "?") or model.startswith("<") or model_rates(model, pricing_cfg) is not None:
+		return names
+	if not any(row.get(k) for k in ("input", "cache_read", "cache_creation", "output", "fresh", "total_in")):
+		return names
+	host = provider(row.get("provider") or "")
+	owner = provider(infer_provider_from_model(model) or "")
+	if any(p and p.LOCAL_MODELS for p in (host, owner)) or any(p.is_free_model(model) for p in providers()):
+		return names
+	return names + [model]
+
+
+def mark_unpriced(target, names, key="unpriced"):
+	"""Join the model NAMES without a price into the sorted list TARGET[KEY]; without names TARGET stays as it is."""
+	if names:
+		target[key] = sorted(set(target.get(key) or ()) | set(names))
+
+
+def usd_text(usd, names=()):
+	"""USD as text, with the models NAMES that have no price; an amount of less than a cent is not shown beside them."""
+	text = f"${usd:,.2f}"
+	if not names:
+		return text
+	note = "no price: " + ", ".join(sorted(set(names)))
+	return f"{text} + {note}" if usd >= 0.005 else note
 
 
 def estimate_usd(row, pricing_cfg=None):
@@ -317,10 +428,34 @@ def estimate_usd(row, pricing_cfg=None):
 	if rates is None:
 		return 0.0
 	r_in, r_cr, r_cc, r_out = rates
-	return ((float(row.get("input") or 0) * r_in
+	usd = ((float(row.get("input") or 0) * r_in
 	         + float(row.get("cache_read") or 0) * r_cr
 	         + float(row.get("cache_creation") or 0) * r_cc
-	         + float(row.get("output") or 0) * r_out) / 1_000_000.0)
+	         + float(row.get("output") or 0) * r_out
+	         + float(row.get("cache_creation_1h") or 0) * write_1h_extra(row.get("model"), pricing_cfg)) / 1_000_000.0)
+	extras = row.get("price_extra") or {}
+	if isinstance(extras, (list, tuple)):	# one request (a transcript event): its own model
+		extras = {row.get("model"): extras}
+	for model, extra in extras.items():
+		usd += price_extra_usd(extra, model, pricing_cfg)
+	for model, tokens in (row.get("price_unlisted") or {}).items():	# counted above at the row's model
+		usd += price_extra_usd(tokens, model, pricing_cfg) - price_extra_usd(tokens, row.get("model"), pricing_cfg)
+	return usd
+
+
+def price_extra_usd(extra, model, pricing_cfg=None):
+	"""USD of the price EXTRA of requests of MODEL: [input, cache read, cache write, output, 1-hour write] tokens at list price."""
+	rates = model_rates(model, pricing_cfg)
+	if not extra or rates is None:
+		return 0.0
+	return (sum(t * r for t, r in zip(extra, rates)) + extra[4] * write_1h_extra(model, pricing_cfg)) / 1_000_000.0
+
+
+def add_price_extra(total, extra):
+	"""Return the price extra TOTAL (None at first) with EXTRA added."""
+	if not extra:
+		return total
+	return [a + b for a, b in zip(total or [0] * len(extra), extra)]
 
 
 def record_guard_event(state, guard, data, pricing=None, over_cap=None):

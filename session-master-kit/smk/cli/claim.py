@@ -12,6 +12,8 @@ from smk.session import inbox
 from smk.session import master_lock
 from smk.session import services
 from smk.base import signals
+from smk.upkeep import facts
+from smk.upkeep import ignored_values
 from smk.session.home import P
 from smk.base.flat import submod as _submod
 
@@ -20,6 +22,8 @@ def claim(name):
 	"""Make the calling session the master under `name` (take_lock) and print the start-up hints
 	(older sessions, unread inbox, adopted processes, statistics)."""
 	me, start, prov, prev = master_lock.take_lock(name)
+	facts.note(home.STATE, facts.RESTARTS, {"what": "master", "name": name, "pid": me, "fence": master_lock.current_fence_token()})
+	ignored_values.show(home.CONFIG, home.STATE)
 	for p in prev:
 		# a resumed/restarted session keeps its pid but ListAgents may show it under ANOTHER name than the one it claimed with; match it by pid/socket (cross-session messages show from="uds:<socket>"), archive it by session id.
 		title = P.session_title(p.get("pid"), p.get("provider") or P.DEFAULT_PROVIDER) or p.get("title") or ""

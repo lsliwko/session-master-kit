@@ -155,7 +155,7 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 	for lo, step, chart in charts.values():
 		chart.update({provider: _chart_buckets(lo, now_ts, step) for provider in labels})
 
-	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1, model=None, measured=None):
+	def _add(prov, ts_epoch, inp, cc, out, cr, reqs=1, model=None, measured=None, hour=0, extra=None):
 		"""Add one request's token counts to the hour bucket of `ts_epoch` for the provider and for "all"."""
 		if ts_epoch is None or not cutoff <= ts_epoch <= now_ts:
 			return
@@ -165,13 +165,14 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 			if model not in rates:
 				rates[model] = reg.model_rates(model, pricing) or (0, 0, 0, 0)
 			r_in, r_cr, r_cc, r_out = rates[model]
-			cost = (inp * r_in + cr * r_cr + cc * r_cc + out * r_out) / 1_000_000
+			cost = (inp * r_in + cr * r_cr + cc * r_cc + out * r_out + hour * reg.write_1h_extra(model, pricing)) / 1_000_000 + reg.price_extra_usd(extra, model, pricing)
 			for key, lo in cuts:
 				if ts_epoch >= lo:
 					part = measured[key]
 					part["fresh"] += inp + cc + out
 					part["total_in"] += inp + cc + cr
 					part["est_usd"] += cost
+					shared.P.mark_unpriced(part, reg.unpriced(dict(model=model, provider=p, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing))
 					part["sessions"] = 1
 		for lo, step, chart in charts.values():
 			if ts_epoch < lo:
@@ -231,8 +232,8 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 							     ev.get("input"), ev.get("cache_creation"),
 							     ev.get("output"), ev.get("cache_read"), model=ev.get("model"), measured=measured)
 				else:
-					for ts_epoch, inp, cc, out, cr, *models in metrics_usage_rows._claude_usage_rows(path, fmt):
-						_add(s_prov, ts_epoch, inp, cc, out, cr, model=models[0] if models else None, measured=measured)
+					for ts_epoch, inp, cc, out, cr, model, hour, extra in metrics_usage_rows._claude_usage_rows(path, fmt):
+						_add(s_prov, ts_epoch, inp, cc, out, cr, model=model, measured=measured, hour=hour, extra=extra)
 			except Exception:
 				continue
 			parsed_paths.add(os.path.abspath(path))

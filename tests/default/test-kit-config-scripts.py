@@ -178,13 +178,14 @@ class ConfigFiles(Project):
 		self.assertTrue(os.path.isfile(os.path.join(target, "session-master-kit", "kit_cli.py")))
 
 	def test_install_does_not_ship_a_config_into_the_project(self):
-		"""A fresh install creates no configuration file."""
+		"""A fresh install ships no configuration: the only file it writes says where the lists are."""
 		target = os.path.join(self.tmp, "fresh")
 		os.makedirs(target)
 		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		names = os.listdir(os.path.join(target, "session-master-kit"))
-		self.assertFalse([n for n in names if n.startswith("session-master") and n.endswith(".json")], names)
+		self.assertEqual([n for n in names if n.startswith("session-master") and n.endswith(".json")], ["session-master-config.json"], names)
+		self.assertEqual(sorted(P.json5_load(os.path.join(target, "session-master-kit", "session-master-config.json"))), ["doc_search", "protected_files", "tooling"])
 
 	def test_shipped_example_is_valid_and_documented(self):
 		"""The shipped session-master-config.json parses, has comments, and the old example name is gone."""

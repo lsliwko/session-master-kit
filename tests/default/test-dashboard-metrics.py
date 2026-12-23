@@ -493,13 +493,13 @@ class Metrics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp).resolve() / ".cache"
             state.mkdir()
-            con = sqlite3.connect(str(state / "plain.db"))
+            con = sqlite3.connect(str(state / "plain.sqlite"))
             con.execute("create table t(x)")
             con.execute("insert into t values (1)")
             con.commit()
             con.close()
             with (state / "sqlite-metrics.jsonl").open("w") as f:
-                for db, ok in (("plain.db", False), ("plain.db", True), ("gone.db", False)):
+                for db, ok in (("plain.sqlite", False), ("plain.sqlite", True), ("gone.sqlite", False)):
                     f.write(json.dumps({"ts": 1, "db": db, "tool": "code-search", "op": "q", "ms": 1, "ok": ok}) + "\n")
             with patch.object(dashboard.M, "STATE", str(state)):
                 stats = dashboard._collect_sqlite_stats()
@@ -508,7 +508,7 @@ class Metrics(unittest.TestCase):
                 with patch.object(sqlite3, "connect", lambda *a, **k: Flaky(real_connect(*a, **k))):
                     dashboard._SQLITE_INSPECT_CACHE.clear()
                     broken = dashboard._collect_sqlite_stats()["dbs"][0]
-                self.assertNotIn(str(state / "plain.db"), dashboard._SQLITE_INSPECT_CACHE)
+                self.assertNotIn(str(state / "plain.sqlite"), dashboard._SQLITE_INSPECT_CACHE)
                 recovered = dashboard._collect_sqlite_stats()["dbs"][0]	# same unchanged file, the lock is gone
         self.assertEqual(broken["status"], "error")
         self.assertIn('cannot count the rows of "t": database is locked', broken["error"])

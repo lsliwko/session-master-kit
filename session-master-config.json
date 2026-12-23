@@ -70,6 +70,9 @@
 	// Claude agents start lean: no skills, no MCP servers, only the tools Bash, Read, Edit and Write. Settings, hooks, permissions
 	// and CLAUDE.md still load. false = the CLI's normal start; a list of tool names replaces the four tools.
 	// Per job: agent-run --with-tools TOOL[,TOOL], --with-mcp NAME[,NAME] (from the project's .mcp.json) or --full.
+	// Agents, checks and tests start without variables that look like keys, tokens or passwords. Exact names they need (INSTRUCTIONS.md,
+	// Secrets in the environment); an added project has its own list in projects.KEY.agent_env.
+	agent_env: [],
 	agent_lean_start: { claude: true },
 	agent_kind_tiers: { code: "mid", hard: "top", fix: "mid", review: "mid", sweep: "light", translate: "mid" },
 
@@ -161,13 +164,13 @@
 	// Registered projects keep separate indexes. CODE_SEARCH_DB overrides code_search.db.
 	code_search: {
 		roots: ["."], exclude_regex: ["generated/"], skip_fts_owners: [],
-		// db: ".smk/indexes/code.sqlite",  // default: code.sqlite in the search index folder
+		// db: ".smk/indexes/code.sqlite",  // default: .smk/db/code.sqlite of the project
 	},
 
 	// Document index (doc-search.py): globs of the indexed files and path prefixes to leave out.
 	doc_search: {
 		globs: ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md"], exclude: ["docs/agent-status/"],
-		// db: ".smk/indexes/docs.sqlite",  // default: docs.sqlite in the search index folder
+		// db: ".smk/indexes/docs.sqlite",  // default: .smk/db/docs.sqlite of the project
 	},
 
 	// Feedback ledger (feedback-ledger.py): one JSON file per reviewed item.
@@ -196,7 +199,7 @@
 	// installed AI CLI the Providers settings do not switch off), backend_models: {} (model per backend; opencode only with free models).
 	helper_llm: {
 		model: "", embed_model: "",
-		// embed_db: ".smk/indexes/helper-embed.sqlite",  // shared embedding cache, default: <state_dir>/helper-embed.sqlite
+		// embed_db: ".smk/indexes/helper-embed.sqlite",  // shared embedding cache, default: .smk/db/helper-embed.sqlite of the home
 	},
 
 	// ---- Plugins -------------------------------------------------------------------------------------------------------
@@ -224,7 +227,7 @@
 	// ---- Reports, pricing, quality -------------------------------------------------------------------------------------
 
 	// Approximate USD per 1M tokens for the cost estimates: model-name substring -> [input, cache_read, cache_creation, output] (or an object with those keys).
-	// Defaults cover the common models; entries here replace/extend them.
+	// Defaults cover the common models; entries here replace/extend them (cache_creation then also prices 1-hour cache writes).
 	pricing: { "my-model": [2.0, 0.2, 2.5, 10.0] },
 
 	// Folder for `report` Markdown files. Default: <state_dir>/reports.
@@ -299,7 +302,7 @@
 	// Add custom_<name> with text, seconds and enabled for a recurring inbox message.
 	task_loop: {
 		nudges: {
-			task_review: { text: "go through active tasks and close released ones" },
+			task_review: { text: "Review active tasks, close released ones." },
 			ready: { enabled: true },       // repeat_seconds, default 1800
 			stalled: { enabled: true },     // stall_seconds, default 1200
 			unclosed: { enabled: true },    // repeat_seconds
@@ -335,7 +338,8 @@
 	// the ledger and the status and brief files are only counted, `archive-state` moves them by hand).
 	// log_max_mb, log_keep: size at which a log file is rotated and the number of old log files kept.
 	// temp_days, state_days: age at which left-over temporary files and stale state files are removed.
-	// disk_min_gb: the part `health` warns below this free disk space.
+	// disk_min_gb: the part `health` warns below this free disk space. To refuse commands that write much below a limit, set disk_stop_gb (GB)
+	// at the top level (home) or in projects.KEY.
 	maintenance: {
 		enabled: true, interval_hours: 24,
 		parts: { hooks: true, archive: true, logs: true, temp: true, stale: true, health: true },
@@ -357,6 +361,7 @@
 		briefs_dir: "session-master-kit/briefs",                              // where `brief JOB` writes briefs
 		brief_write: true,                                                    // false: `brief` prints the skeleton instead
 		status_dir: "docs/agent-status",                                      // one status file per agent job
+		// A first install into a project without lists and settings saves questions_file and tasks_file below docs/tasks/.
 		questions_file: "docs/open-questions.md",                             // view of the question ledger
 		tasks_file: "docs/open-tasks.md",                                     // view of the task ledger
 		// Tasks and questions share one JSONL file. MASTER_LEDGER_FILE overrides this setting.

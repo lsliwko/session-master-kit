@@ -29,7 +29,11 @@ def clean(root, kit, ledger, quality, views, providers, state=None):
 	notes = ledger.parent / "master-improvement-ledger.jsonl"
 	locks = [(ledger, ".flock", (".views.json",)), (quality, ".flock", ()), (notes, ".self-test.lock", ())] + [(p, ".lock", ()) for p in settings]
 	written = [*views, ledger, quality, *settings] + [root / p.SKILL_PATH for p in providers if p.SKILL_PATH]
-	gone = side_files.clean_project(views, locks, [p.parent for p in written] + [kit, root / folders.TEMP / folders.TEMP_FILES], settings)
+	running = []	# where the server, the task loop and the index watcher write
+	if state:
+		running = [state, _KL.kit_state(str(kit)), *glob.glob(os.path.join(glob.escape(str(state)), "plugins", "*"))]
+		running += [os.path.join(state, *parts) for parts in (("server-requests",), ("server-waiting",), ("server-waiting", "done"))]
+	gone = side_files.clean_project(views, locks, [p.parent for p in written] + [kit, root / folders.TEMP / folders.TEMP_FILES, *running], settings)
 	exports = str(ledger) + ".decision-exports.json"
 	if os.path.isfile(exports):
 		side_files.adopt(ledger, ".decision-exports.json")

@@ -413,15 +413,16 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 		if sr is None:
 			start = end = shared.ledger.epoch(label.get("time"))
 			total = int(shared.ledger.num(label.get("tokens")))
-			usd = None
+			usd, names = None, []
 		else:
 			start, end = _run_span(sr)
 			total = _stats_fresh(sr)
 			usd = metrics_sqlite._registry().estimate_usd(sr, shared.M.CONFIG.get("pricing"))
+			names = metrics_sqlite._registry().unpriced(sr, shared.M.CONFIG.get("pricing"))
 			measured = sr.get("_native") or sr.get("_request_windows")
 			if measured and window:
 				part = measured[window[2]]
-				total, usd = part["fresh"], part["est_usd"]
+				total, usd, names = part["fresh"], part["est_usd"], part.get("unpriced", [])
 		if start is None:
 			continue
 		share, remainder = divmod(total, len(tasks))
@@ -454,6 +455,7 @@ def _task_events_with_run_tokens(events, ledger_rows, ledger_matched, stats_rows
 			             ts=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat(timespec="seconds"))
 			if usd is not None:
 				event["_run_usd"] = usd / len(tasks)
+				metrics_sqlite._registry().mark_unpriced(event, names, "_run_unpriced")
 				event["_run_output"] = output_share + (0 if n else extra_output)
 			result.append(event)
 	return result

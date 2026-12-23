@@ -28,12 +28,13 @@ banned = ("--bare", "--safe-mode", "--permission-mode", "--dangerously-skip-perm
           "--settings", "--setting-sources", "--no-session-persistence")
 assert not [a for a in args if a in banned], args
 add = args.index("--add-dir")
-assert args[add + 1] == str(work) and args[add + 2].endswith("index dir"), args
+assert args[add + 1] == str(work) and args[add + 2] == os.environ["EXPECT_INDEX"], args
+assert os.environ["SESSION_MASTER_RAG_DIR"] == os.environ["EXPECT_RAG"], "index folder"
 for name in os.environ:
 	assert name not in ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT") and not name.startswith(
 		("CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_")), name
 assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "subscription"
-assert ("ANTHROPIC_API_KEY" in os.environ) == bool(os.environ.get("EXPECT_KEY")), "key"
+assert ("ANTHROPIC_API_KEY" in os.environ) == bool(os.environ.get("EXPECT_LOGIN")), "key"
 assert os.environ["SESSION_MASTER_PROJECT_DIR"] == os.environ["CLAUDE_PROJECT_DIR"]
 git = shutil.which("git")
 assert pathlib.Path(git).parent == work / ".git-guard", git
@@ -42,6 +43,7 @@ resume = "--resume" in args
 if resume:
 	assert args[args.index("--resume") + 1] == os.environ["FAKE_SESSION"]
 (work / "argv.json").write_text(json.dumps(args))
+(work / "names.json").write_text(json.dumps(sorted(n for n in os.environ if n.startswith(("ZZ_", "OPENAI_")))))
 print("diagnostic", file=sys.stderr)
 if mode == "sleep":
 	time.sleep(30)
@@ -90,13 +92,14 @@ class AgentRunClaude(unittest.TestCase):
 		self.env = dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.root), SESSION_MASTER_DIR=str(self.state), MASTER_NO_PLUGINS="1",
 		                SESSION_MASTER_RAG_DIR=str(self.root / "index dir"), FAKE_SESSION=SESSION,
 		                PATH=str(self.bin) + os.pathsep + str(Path(sys.executable).parent))
-		for name in [n for n in self.env if n.startswith(("CLAUDE", "SESSION_MASTER_")) or n in ("AI_AGENT", "FAKE_MODE", "RC", "EXPECT_KEY")]:
+		for name in [n for n in self.env if n.startswith(("CLAUDE", "SESSION_MASTER_")) or n in ("AI_AGENT", "FAKE_MODE", "RC", "EXPECT_LOGIN")]:
 			if name not in ("SESSION_MASTER_PROJECT_DIR", "SESSION_MASTER_DIR", "SESSION_MASTER_RAG_DIR"):
 				self.env.pop(name)
 		# The parent session's identity and key, which a child agent must not receive; the subscription token stays.
 		self.env.update(CLAUDE_CODE_SESSION_ID="parent-session", CLAUDECODE="1", CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_PID="1",
 		                CLAUDE_CODE_MESSAGING_TOKEN="t", CLAUDE_CODE_CHILD_SESSION="1", AI_AGENT="x",
 		                CLAUDE_CODE_OAUTH_TOKEN="subscription", ANTHROPIC_API_KEY="sk-test")
+		self.env["EXPECT_RAG"] = self.env["EXPECT_INDEX"] = self.env["SESSION_MASTER_RAG_DIR"]
 		self.fake("claude", FAKE)
 		self.fake("git", "import sys\nsys.exit(7)\n")
 
@@ -183,7 +186,7 @@ class AgentRunClaude(unittest.TestCase):
 
 	def test_api_key_only_when_configured(self):
 		"""The subscription login is the default; a project can pass the API key on."""
-		self.env["EXPECT_KEY"] = "1"
+		self.env["EXPECT_LOGIN"] = "1"
 		denied = self.run_job("job", self.brief, "--provider", "claude")
 		self.assertNotEqual(denied.returncode, 0)
 		self.assertIn("AssertionError", (self.work / "claude.stderr.log").read_text())
@@ -191,6 +194,40 @@ class AgentRunClaude(unittest.TestCase):
 		self.state.mkdir()
 		allowed = self.run_job("job", self.brief, "--provider", "claude", config={"agent_api_keys": {"claude": True}})
 		self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+	def test_secrets_stay_out(self):
+		"""The agent starts without names and values that look like secrets; the log names them, a project lists what it needs."""
+		self.env.update(ZZ_CLOUD_TOKEN="hidden-1", ZZ_DB_URL="db://u:hidden-2@host", ZZ_NEEDED_KEY="hidden-3", ZZ_PLAIN="x", OPENAI_API_KEY="hidden-4")
+		for name in [n for n in self.env if n not in ("PATH", "HOME") and tkit.agent_env().secret(n, self.env[n])
+		             and not n.startswith(("ZZ_", "OPENAI_", "CLAUDE_", "ANTHROPIC_"))]:
+			self.env.pop(name)
+		config = {"agent_env": ["ZZ_NEEDED_KEY"]}
+		note = "session-master: variables left out because they look like secrets: OPENAI_API_KEY, ZZ_CLOUD_TOKEN, ZZ_DB_URL"
+		for args in (("job", self.brief, "--provider", "claude"), ("--follow-up", "job", self.brief)):
+			result = self.run_job(*args, config=config)
+			self.assertEqual(result.returncode, 0, result.stderr)
+			self.assertEqual(json.loads((self.work / "names.json").read_text()), ["ZZ_NEEDED_KEY", "ZZ_PLAIN"])
+			log = (self.work / "claude.log").read_text(encoding="utf-8")
+			self.assertEqual(log.splitlines()[0], note)
+			self.assertNotIn("hidden", log)
+
+	def test_secrets_of_an_added_project(self):
+		"""An added project has its own list; with nothing left out the log has no line about it."""
+		other = tempfile.TemporaryDirectory()
+		self.addCleanup(other.cleanup)
+		for name in [n for n in self.env if n not in ("PATH", "HOME") and tkit.agent_env().secret(n, self.env[n])
+		             and not n.startswith(("CLAUDE_", "ANTHROPIC_"))]:
+			self.env.pop(name)
+		self.env.update(SESSION_MASTER_PROJECT_ID="other", ZZ_NEEDED_KEY="hidden",
+		                EXPECT_INDEX=os.path.join(self.env["SESSION_MASTER_RAG_DIR"], "projects", "other"))
+		self.env.pop("ANTHROPIC_API_KEY")
+		self.env.pop("CLAUDE_CODE_MESSAGING_TOKEN")
+		config = {"agent_env": ["ZZ_HOME_KEY"], "projects": {"other": {"folder": str(Path(other.name).resolve()), "agent_env": ["ZZ_NEEDED_KEY"]}}}
+		result = self.run_job("job", self.brief, "--provider", "claude", config=config)
+		err = self.work / "claude.stderr.log"
+		self.assertEqual(result.returncode, 0, result.stderr + (err.read_text() if err.is_file() else ""))
+		self.assertEqual(json.loads((self.work / "names.json").read_text()), ["ZZ_NEEDED_KEY"])
+		self.assertNotIn("variables left out", (self.work / "claude.log").read_text(encoding="utf-8"))
 
 	def test_failures(self):
 		"""A failing exit, an error result, a missing session ID and unparsable output end as failed runs."""

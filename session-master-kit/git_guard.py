@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only git launcher for agent jobs. This PATH guard prevents mistakes, it is not a security boundary."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,9 @@ READ_COMMANDS = frozenset("""
 UNSAFE_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "--exec", "--upload-pack", "--remote")
 GLOBAL_FLAGS = ("--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs")
 BRANCH_FLAGS = frozenset("--show-current --list --all --remotes --verbose --no-color -a -r -v -vv -av -rv -avv -rvv".split())
+# options with which `apply --check` still changes nothing
+APPLY_CHECKS = re.compile(r"--(check|reverse|verbose|quiet|stat|numstat|summary|recount|ignore-whitespace|ignore-space-change)|-[Rvq]|-[pC]\d+|"
+                          r"--(directory|include|exclude|whitespace)=.*|--|[^-].*", re.S)
 BRANCH_VALUES = ("--sort=", "--format=", "--color=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=")
 
 
@@ -32,6 +36,10 @@ def allowed(args, home=False):
 	if i > len(args):
 		return False
 	command, rest = args[i], args[i + 1:]
+	if command == "remote" and rest in (["-v"], ["--verbose"]):
+		return True
+	if command == "apply":
+		return "--check" in rest[:(rest + ["--"]).index("--")] and all(APPLY_CHECKS.fullmatch(arg) for arg in rest)
 	if home:
 		if command == "remote":
 			return rest in ([], ["-v"], ["--verbose"]) or rest[:1] == ["get-url"]

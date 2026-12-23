@@ -16,6 +16,8 @@ class OllamaProvider(Provider):
 	"""The Ollama / local OpenAI-compatible servers provider."""
 
 	NAME = "ollama"
+	SELF_COMPACT_REASON = "does not apply: the program that uses the model holds the conversation"
+	LOCAL_MODELS = True
 	LABEL = "Ollama / Local"
 	HOOKS_FILE = "OpenAI-compatible local endpoint"
 	BINS = ("ollama", "llama-server", "lms")
@@ -28,6 +30,8 @@ class OllamaProvider(Provider):
 	MODEL_ID_CASE_SENSITIVE = False
 	CLAIM_PRIORITY = 0	# asked first in infer_provider_from_model: `name:tag` ids are local models whatever the name says
 	LOCAL = True	# a local model server: no per-token price, models come from the server
+	CACHE_TTL_NOTE = "OLLAMA_KEEP_ALIVE on the server sets how long a model stays loaded; keep the default of 5 minutes"
+	CACHE_TTL_RECOMMENDED = "5m"
 	TIERS = {"top": "qwen2.5-coder:32b", "mid": "qwen2.5-coder:14b", "light": "qwen2.5-coder:7b", "deep": "deepseek-r1:32b"}
 	PRICING = {
 		"qwen": (0.0, 0.0, 0.0, 0.0),

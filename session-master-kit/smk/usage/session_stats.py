@@ -28,6 +28,7 @@ import json, os, re, sys, time
 from collections import Counter, defaultdict
 from smk.base.errors import KitError
 from smk.base import timefmt
+from smk.usage import cache_ttl
 
 try:
 	import smk_kit_loader as _KL
@@ -257,6 +258,11 @@ def analyse(path, kind, provider=None):
 	cold_spikes = 0
 	cold_tokens = 0
 	start_reqs = []  # [input, cache_read, cache_creation, output] of the first START_REQUESTS requests
+	writes_1h = 0  # the part of cache_creation written for one hour
+	pauses, last_ts = [0, 0, 0], None  # cache_ttl.pause: count, re-usable tokens, written again
+	extra = {}  # model -> what its requests cost above or below list price (price_extra_usd)
+	unlisted = {}  # model without a list price -> its tokens, which the row's totals hold too
+	priced = ""  # the model of the last request that can have a list price: the row's model
 
 	for ev in P.parse_transcript(fmt, path, include_timing=True):
 		ts = ev.get("ts")
@@ -270,6 +276,7 @@ def analyse(path, kind, provider=None):
 			usage["cache_read_input_tokens"] += ev_cr
 			usage["cache_creation_input_tokens"] += ev.get("cache_creation") or 0
 			usage["output_tokens"] += ev.get("output") or 0
+			writes_1h += ev.get("cache_creation_1h") or 0
 			if ev_in >= COLD_SPIKE_THRESHOLD and ev_cr == 0:
 				cold_spikes += 1
 				cold_tokens += ev_in
@@ -277,11 +284,18 @@ def analyse(path, kind, provider=None):
 			if _large_context_drop(previous_context, ctx):
 				inferred.append((len(results), req_index - 1))
 				compacted = True
+			compacted_now = compacted
 			if compacted and previous_context:
 				restarts = restarts[1 - MAX_RESTARTS:] + [[]]
 			elif previous_context:
 				grown += ctx - previous_context
 			compacted = False
+			stamp = _ts(ts)
+			gap = None if stamp is None or last_ts is None else stamp - last_ts
+			found = None if compacted_now else cache_ttl.pause(gap, previous_context, ctx, ev.get("cache_creation") or 0)
+			if found:
+				pauses = [pauses[0] + 1, pauses[1] + found[0], pauses[2] + found[1]]
+			last_ts = stamp
 			previous_context = ctx
 			tokens = [ev_in, ev_cr, ev.get("cache_creation") or 0, ev.get("output") or 0]
 			if len(start_reqs) < START_REQUESTS:
@@ -291,6 +305,12 @@ def analyse(path, kind, provider=None):
 			peak, last = max(peak, ctx), ctx
 			first = first or ctx
 			model = ev.get("model") or model
+			if ev.get("price_extra"):
+				extra[model] = P.add_price_extra(extra.get(model), ev["price_extra"])
+			if P.unlisted(model):
+				unlisted[model] = P.add_price_extra(unlisted.get(model), tokens + [ev.get("cache_creation_1h") or 0])
+			else:
+				priced = model
 			effort = ev.get("effort") or ev.get("reasoning_effort") or ""
 			for cname, cargs in ev.get("tool_uses") or []:
 				if cname == "Read":
@@ -338,6 +358,7 @@ def analyse(path, kind, provider=None):
 			agg[3] += sec
 		big.append((n // 4, later, name, summ))
 	big.sort(reverse=True)
+	priced = priced or model
 	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
 	try:
 		folder = next((d for d in (p.transcript_dir(CWD) for p in P.iter_providers())
@@ -345,11 +366,14 @@ def analyse(path, kind, provider=None):
 		rel = os.path.relpath(path, folder) if folder else path
 	except ValueError:
 		rel = path
-	if kind == "session" and model in P.review_models():	# T80: the approval reviewer is not a session: counted as its own kind "review"
+	if kind == "session" and priced in P.review_models():	# T80: the approval reviewer is not a session: counted as its own kind "review"
 		kind = "review"
 	return {
-		"file": rel, "provider": prov, "kind": kind, "model": model, **timing.summary(),
+		"file": rel, "provider": prov, "kind": kind, "model": priced, **timing.summary(),
 		**({"effort": effort} if isinstance(effort, str) and effort else {}),
+		**({"cache_creation_1h": writes_1h} if writes_1h else {}), **({"price_extra": extra} if extra else {}),
+		**({"price_unlisted": unlisted} if unlisted else {}),
+		**({"cache_pauses": pauses} if usage["cache_creation_input_tokens"] else {}),
 		"requests": req_index, "input": usage["input_tokens"], "cache_read": usage["cache_read_input_tokens"],
 		"cache_creation": usage["cache_creation_input_tokens"], "output": usage["output_tokens"], "total_in": total_in,
 		"peak_context": peak, "last_context": last, "base_context": first, "brief_chars": brief_chars,

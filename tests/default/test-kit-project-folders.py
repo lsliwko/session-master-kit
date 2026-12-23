@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -55,6 +56,15 @@ class Folders(unittest.TestCase):
 			self.assertEqual(self.rel("two", kind, record), "two/" + place)
 		self.assertEqual(self.rel("one", "tasks", self.record({"docs": "documentation"})), "one/documentation/tasks")
 		self.assertEqual([p.name for p in (self.root / "two").iterdir()], [], "a folder was created")
+
+	def test_rules_template_names_the_folders(self):
+		"""The folder layout rule of the rules template names exactly the folders the kit uses (KINDS, TOOL_KINDS)."""
+		text = (Path(tkit.KIT) / "templates" / "hard-rules.md").read_text(encoding="utf-8")
+		rule = text[text.index("FOLDER LAYOUT OF docs/ AND tools/"):]
+		self.assertEqual(set(re.findall(r"`docs/([a-z-]+(?:/briefs)?)/", rule)), set(folders.KINDS.values()))
+		self.assertLessEqual(set(folders.TOOL_KINDS.values()), set(re.findall(r"`tools/([a-z-]+)/", rule)))
+		for root_file in ("index.md", "hard-rules.md", "handover.md", "tools.md"):
+			self.assertIn("`%s`" % root_file, rule)
 
 	def test_home(self):
 		"""Without a "folders" setting the home keeps the places of its tooling settings, also with a single project."""

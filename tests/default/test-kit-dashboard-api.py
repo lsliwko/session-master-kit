@@ -322,17 +322,21 @@ class Routes(unittest.TestCase):
 	def test_sqlite_scan_pending(self):
 		"""An unfinished directory walk still exposes root files and is shared across state writes."""
 		from smk.dashboard import metrics_sqlite as sql
-		root = Path(F.STATE, "added.db")
+		root = Path(F.STATE, "added.sqlite")
 		nested = Path(F.STATE, "extra", "nested.sqlite")
 		nested.parent.mkdir(exist_ok=True)
-		nested.touch()
+		nested.write_bytes(b"SQLite format 3\0")
 		self.addCleanup(nested.unlink)
+		other = nested.with_name("other.sqlite")
+		other.write_bytes(b"SQLite format 2\0")
+		self.addCleanup(other.unlink)
+		self.assertFalse(sql._is_database(str(other)), "another header is no database")
 		self.addCleanup(root.unlink, missing_ok=True)
 		with patch.object(sql, "_DISCOVER_ASYNC", True), patch.object(sql, "_DISCOVER_CACHE", {}), \
 		     patch.object(sql, "_DISCOVER_RUNNING", {}), patch.object(sql.threading, "Thread") as thread:
 			first = sql._discover_sqlite_dbs()
 			self.assertTrue(first.pending)
-			root.touch()
+			root.write_bytes(b"SQLite format 3\0")
 			second = sql._discover_sqlite_dbs()
 			self.assertIn(str(root), dict(second).values())
 			thread.assert_called_once()
@@ -405,6 +409,13 @@ class Routes(unittest.TestCase):
 			self.assertEqual(dashboard_settings._read_general_settings(search_only=True)[key], "")
 			self.assertEqual(self.call("PATCH", "/settings", {"follow_master_only": True})[key], "")
 
+	def test_task_loop_panel_view_is_saved(self):
+		"""The page's Task Loop panel keeps its place, visibility and height; it has no project filter."""
+		layout = dict(order=["task-loop", "tasks"], hidden=["task-loop"], opts={"task-loop": {"height": "small", "wide": False}})
+		self.assertEqual(self.call("PATCH", "/view-settings", {"layout": layout}).get("dropped", []), [])
+		self.assertEqual(self.call("GET", "/view-settings")["layout"], layout)
+		self.assertNotIn("task-loop", self.client.api._PROJECT_PANELS)
+
 	def test_nudge_settings(self):
 		"""Edit reminders in one transaction, keeping project-only triggers and unrelated settings."""
 		from smk.upkeep import nudges
@@ -425,6 +436,26 @@ class Routes(unittest.TestCase):
 			self.assertEqual(rows["task_review"]["source"], "plugin: task_progress")
 			self.assertEqual(rows["ready"]["source"], "plugin: task_progress")
 			self.assertEqual(rows["doc_consolidation"]["source"], "system")
+			import importlib.util
+			spec = importlib.util.spec_from_file_location("panel_task_progress", Path(__file__).resolve().parents[2] / "examples/plugins/task_progress.py")
+			plugin = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(plugin)
+			from smk.dashboard import shared
+			with patch.object(shared, "TP", None, create=True):
+				self.assertNotIn("config", self.call("GET", route))
+			with patch.object(shared, "TP", object(), create=True):	# an older plugin without the loop settings
+				self.assertNotIn("config", self.call("GET", route))
+			with patch.object(shared, "TP", plugin, create=True):
+				defaults = self.call("GET", route)["config"]
+				self.assertEqual(defaults, dict(interval_seconds=30, stop_gap_seconds=30, inbox_gap_seconds=120, stall_seconds=1200,
+				                                keep_awake=True, require_quota=None))
+				with patch.dict(cfg, task_loop=dict(loop, interval_seconds=45, require_quota=False, keep_awake=False)):
+					changed = self.call("GET", route)["config"]
+				self.assertEqual(changed, dict(defaults, interval_seconds=45, require_quota=False, keep_awake=False))
+				self.assertEqual(self.call("GET", route)["rows"][0]["id"], "task_review")
+				for wrong in (["no"], "no"):	# a task_loop entry that is no mapping reads as the defaults
+					with patch.dict(cfg, task_loop=wrong):
+						self.assertEqual(self.call("GET", route)["config"], defaults)
 			self.assertEqual(rows["watchdog"]["source"], "system")
 			self.assertEqual(rows["task:daily"]["source"], "user")
 			self.assertEqual(rows["task:kit-enhancements"]["source"], "system")
@@ -528,11 +559,11 @@ class Routes(unittest.TestCase):
 			timer = next(r for r in data["rows"] if r["id"] == key)
 			self.assertEqual((timer["source"], timer["kind"], timer["seconds"]), ("plugin: sample", "special", 55))
 			timer.update(enabled=False, seconds=120)
-			self.assertEqual(self.call("PATCH", route, data), data)
+			self.assertEqual(self.call("PATCH", route, data)["rows"], data["rows"])
 			self.assertEqual(json.loads(path.read_bytes())["task_loop_nudges"][key], {"enabled": False, "seconds": 120})
 			self.call("PATCH", route, {"rows": [r for r in data["rows"] if r is not timer]}, 422)
 			timer["source"] = "system"
-			self.call("PATCH", route, data, 422)
+			self.call("PATCH", route, {"rows": data["rows"]}, 422)
 			plugins["disabled"] = ["sample"]
 			loader.load_plugins(force=True)
 			hidden = self.call("GET", route)
@@ -541,7 +572,7 @@ class Routes(unittest.TestCase):
 			plugins["disabled"] = []
 			loader.load_plugins(force=True)
 			timer["source"] = "plugin: sample"
-			self.assertEqual(self.call("GET", route), data)
+			self.assertEqual(self.call("GET", route)["rows"], data["rows"])
 
 	def test_consolidation_switch(self):
 		"""Daily suggestions default on and persist independently of both search switches."""

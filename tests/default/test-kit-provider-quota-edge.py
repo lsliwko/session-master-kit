@@ -420,7 +420,7 @@ class LocalUsage(unittest.TestCase):
 		self.assertEqual((d["warn_below_pct"], d["block_below_pct"]), (20.0, 5.0))
 		t = Q.resolve_thresholds({"provider_quotas": {"warn_below_pct": "30", "block_below_pct": 150, "skip_exhausted": 0}},
 		                         {"quota_thresholds": {"warn_below_pct": "x", "block_below_pct": "y"}})
-		self.assertEqual((t["warn_below_pct"], t["block_below_pct"], t["skip_exhausted"]), (100.0, 100.0, False))
+		self.assertEqual((t["warn_below_pct"], t["block_below_pct"], t["skip_exhausted"]), (20.0, 5.0, True))
 		t = Q.resolve_thresholds({"provider_quotas": {"warn_below_pct": 1, "block_below_pct": 4}})
 		self.assertEqual((t["warn_below_pct"], t["block_below_pct"]), (4.0, 4.0))
 		self.assertEqual(Q._classify(None, d), "unknown")

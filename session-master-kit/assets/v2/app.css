@@ -33,15 +33,16 @@
 .advice-alert .small { color: var(--tblr-secondary); }
 .advice-alert .advice-title, .advice-alert .btn-outline-warning { --advice-warning: #8a4b00; color: var(--advice-warning); }
 .advice-alert .btn-outline-warning { border-color: var(--tblr-warning); }
-[data-bs-theme="dark"] .advice-alert .advice-title, [data-bs-theme="dark"] .advice-alert .btn-outline-warning { --advice-warning: var(--tblr-warning); }
+[data-bs-theme="dark"] .advice-alert .advice-title, [data-bs-theme="dark"] .advice-alert .btn-outline-warning { --advice-warning: #f5b300; }
 .advice-alert .btn-outline-warning:hover, .advice-alert .btn-outline-warning:focus-visible { color: #1d1d1d; background: var(--tblr-warning); }
+.models-outcome { display: grid; grid-template-columns: repeat(2, max-content); column-gap: .75rem; }
 .kpi-label { font-size: .75rem; text-transform: uppercase; color: var(--tblr-secondary); }
 .chart { flex: 1 0 200px; }
 .chart-heat { flex: none; min-height: 60px; }
 .pre-wrap { white-space: pre-wrap; word-break: break-word; }
 .question-row, .question-message { min-width: 0; overflow-wrap: anywhere; }
 /* Narrow screens: the title being edited takes the first header row; the header buttons move below it. */
-@media (max-width: 575.98px) { .modal-header.question-title-editing { flex-wrap: wrap; } .modal-header.question-title-editing .question-row { flex-basis: 100%; } }
+@media (max-width: 575.98px) { .modal-header.question-header { flex-wrap: wrap; } .modal-header.question-header > .question-row { flex-basis: 100%; padding-right: 2.5rem; } }
 .question-preview-collapsed { max-height: calc(var(--question-preview-lines) * 1lh); overflow: hidden; }
 .question-project { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Task rows: answered or closed questions dimmed (secondary colour keeps AA contrast), open ones bold. */
@@ -56,6 +57,10 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 @media (min-width: 577px) { [data-panel="tasks"] .card-actions { flex: 1 0 100%; flex-wrap: nowrap; } [data-panel="tasks"] .card-actions .gear { margin-left: auto; } }
 [data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
 .question-message { max-width: 92%; }
+/* The message box of a conversation stays at the bottom edge of the dialog while the text above scrolls. */
+/* Not on phones or low screens: there it would cover the answer buttons and the end of the last message. */
+@media (min-width: 576px) and (min-height: 760px) { .question-composer { position: sticky; bottom: -1rem; z-index: 2; padding-bottom: .5rem; background: var(--tblr-bg-surface); } }
+.question-composer textarea { margin-top: .5rem !important; }
 .agent-history { max-height: 32vh; overflow: auto; }
 /* Match the action button's height and extend the hit area below the star, away from the topic above. */
 .btn.question-bookmark { position: relative; width: 2.75rem; min-height: 2rem; padding: 0; font-size: 1.5rem; line-height: 1; }
@@ -67,7 +72,17 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .modal-header .btn.question-bookmark { align-self: center; }
 .btn.question-bookmark.is-set, .btn.question-bookmark.is-set:hover { color: #b58300; }
 [data-bs-theme="dark"] .btn.question-bookmark.is-set, [data-bs-theme="dark"] .btn.question-bookmark.is-set:hover { color: #f5b300; }
-/* Task Loop dialog: room for "minutes" in the time-unit lists. */
+/* Task Loop panel: configuration facts, two columns that stack when the panel is narrow, one line per setting. */
+.loop-facts { display: flex; flex-wrap: wrap; gap: .75rem 3rem; padding-bottom: .75rem; margin-bottom: .75rem; border-bottom: 1px solid var(--tblr-border-color); }
+.loop-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 0 2rem; }
+.loop-providers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .25rem 1rem; margin-top: .25rem; }
+.loop-row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; padding: .35rem 0; border-bottom: 1px solid var(--tblr-border-color); }
+.loop-row > .form-check-input { flex: none; margin: 0; }
+.loop-name { flex: 1 1 11rem; min-width: 0; overflow-wrap: anywhere; }
+.loop-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.loop-timing { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; margin-left: auto; }
+.loop-error { flex: 0 0 100%; text-align: end; }
+/* Room for "minutes" in the time-unit lists. */
 .input-group > .form-select.time-unit { flex: 0 0 7.5rem; min-width: 7.5rem; }
 /* Task actions: the "Outstanding" text comes first, the buttons stay together after it (a line of its own in the dialog and on phones). */
 [data-outstanding="row"] { margin-right: .5rem; }
@@ -130,7 +145,8 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .task-filter .text-secondary { flex: 0 0 100%; }
 /* Task state filter: one joined button group (one choice at a time); phones keep separate wrapping buttons. */
 @media (min-width: 577px) {
-  .task-filter .btn-list { gap: 0; }
+  .task-filter .btn-list { gap: 0; flex-wrap: nowrap; }
+  .task-filter .btn-list > .btn { padding-left: .5rem; padding-right: .5rem; }
   .task-filter .btn-list > .btn { margin: 0 0 0 -1px; border-radius: 0; }
   .task-filter .btn-list > .btn:first-of-type { margin-left: 0; border-radius: var(--tblr-border-radius) 0 0 var(--tblr-border-radius); }
   .task-filter .btn-list > .btn:last-of-type { border-radius: 0 var(--tblr-border-radius) var(--tblr-border-radius) 0; }
@@ -154,7 +170,14 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 /* T273: dialogs, messages */
 .smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }
 .smk-toasts > .alert { pointer-events: auto; }
-/* Loading sign of a panel without data; phone layout: one-line header with a menu, panels as tall as their content, table rows stacked. */
+/* Phones, token charts: the gear beside the title, the filters in two equal columns below. */
+@media (max-width: 576px) {
+  [data-panel^="usage-"] .card-header { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+  [data-panel^="usage-"] .card-actions { display: contents !important; }
+  [data-panel^="usage-"] .card-actions select { width: 100% !important; max-width: 100%; }
+  [data-panel^="usage-"] .card-actions .gear { grid-area: 1 / 2; justify-self: end; }
+}
+/* Loading sign of a panel without data; phone layout: one-line header with a menu, panels of the chosen height that scroll inside, table rows stacked. */
 .panel-waiting .panel-body::before { content: 'Loading…'; display: block; padding: .5rem; color: var(--tblr-secondary); }
 .menu-toggle { display: none; }
 @media (max-width: 576px) {
@@ -162,9 +185,8 @@ a.question-project.question-done { color: var(--tblr-secondary); }
   #top .navbar-brand { flex: 1 1 0; min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; padding: 0; margin: 0; }
   #top:not(.menu-open) #kit-badge, #top:not(.menu-open) .container-fluid > .ms-auto { display: none !important; }
   #top.menu-open .container-fluid > :not(.navbar-brand, .menu-toggle) { order: 1; }
-  .panel-grid { grid-auto-rows: auto; }
-  .panel-grid > [data-panel] { grid-row: auto; }
-  .panel-body { flex: none; overflow: visible; }
+  /* A shade at the lower edge while more content follows: phones hide their scroll bars. */
+  .panel-body { background: linear-gradient(transparent, var(--tblr-bg-surface) 60%) bottom / 100% 2rem no-repeat local, linear-gradient(transparent, rgba(0, 0, 0, .28)) bottom / 100% .75rem no-repeat scroll; }
   .chart { flex: none; height: 200px; }
   .panel-body table thead, .modal-body table thead { display: none; }
   .panel-body tbody, .modal-body tbody { display: block; }

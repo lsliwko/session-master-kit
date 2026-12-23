@@ -93,9 +93,9 @@ R = project("repo")
 settings_path = os.path.join(HOME, ".cache", "claude-master", "repo", "general-settings.json")
 rc, out, err = run(KM, "install", R, "--dry-run")
 ok("would enable claude, gpt, ollama" in out and not os.path.exists(settings_path), "preview shows provider choices without saving")
-ok(rc == 0 and "would copy session-master-kit/master.py" in out and out.count("would create ") == len(PROVIDER_SKILL_PATHS)
+ok(rc == 0 and "would copy session-master-kit/master.py" in out and out.count("would create ") == len(PROVIDER_SKILL_PATHS) + 3	# and the self-compaction files
    and not os.path.exists(os.path.join(R, "session-master-kit")) and not any(os.path.exists(os.path.join(R, p)) for p in PROVIDER_SKILL_PATHS),
-   "install --dry-run lists 8 skill files for 12 providers and writes nothing")
+   "install --dry-run lists 8 skill files for 12 providers and the self-compaction files, writes nothing")
 rc, codex_hint, err = run(KM, "install", R, "--dry-run", env=dict(ENV, SESSION_MASTER_PROVIDER="gpt"))
 ok(rc == 0 and "templates/hooks.codex.example.json" in codex_hint and ".codex/hooks.json" in codex_hint and "/hooks" in codex_hint,
    "Codex install guidance points to its native hook file and trust review")
@@ -111,8 +111,11 @@ ok(rc == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-mas
    and all(os.path.isfile(os.path.join(R, "session-master-kit", "templates", name)) for name in
            ("hooks.antigravity.example.json", "hooks.gemini-cli.example.json", "hooks.cursor.example.json", "hooks.windsurf.example.json", "hooks.copilot.example.json"))
    and os.path.isfile(os.path.join(R, "session-master-kit", "session-procs.py")), "install puts scripts, VERSION, provider hook templates/ into <project>/session-master-kit/")
-ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs", "session-master-config.json")),
-   "install creates no plugins/, briefs/ or session-master-config.json (project-owned)")
+SEEDED = os.path.join(R, "session-master-kit", "session-master-config.json")
+ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs"))
+   and json.loads(read(SEEDED))["tooling"] == {"questions_file": "docs/tasks/open-questions.md", "tasks_file": "docs/tasks/open-tasks.md"},
+   "install creates no plugins/ or briefs/ (project-owned); the configuration of a new project only places the lists")
+os.remove(SEEDED)	# the checks below are about a project without these settings
 settings = json.loads(read(settings_path))
 rules = settings["provider_rules"]
 ok(settings["enabled_providers"] == ["claude", "gpt", "ollama"] and settings["follow_master_only"] is False
@@ -204,7 +207,7 @@ wjson(KCFG, {"x": 1})
 wjson(settings_path, {"follow_master_only": True, "enabled_providers": [], "provider_rules": {"gpt": {"instructions": "Custom"}}})
 owned = {p: read(p) for p in (KCFG, settings_path, os.path.join(R, "session-master-kit", "plugins", "mine.py"), os.path.join(R, "session-master-kit", "briefs", "job-w.md"))}
 gpt_skill = os.path.join(R, ".agents/skills/handover-session-master/SKILL.md")
-gpt_original = read(gpt_skill)
+gpt_original = read(gpt_skill).replace("docs/tasks/open-tasks.md", "docs/open-tasks.md")	# written while the first install's setting was there
 claude_skill = os.path.join(R, ".claude/skills/handover-session-master/SKILL.md")
 with open(claude_skill, "w", encoding="utf-8") as f:
 	f.write("project-authored skill\n")

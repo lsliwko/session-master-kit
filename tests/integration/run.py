@@ -40,6 +40,7 @@ SOLO = {
 	"live-master-lock-edge": "checks renewal of a 0.3 second lease",
 	"live-clock-skew": "checks a heartbeat across a simulated clock jump",
 	"live-prompt-hook-deadline": "asserts the time box returns in under two seconds",
+	"live-hook-handover": "bounds the waits of a hook call's hand-over in seconds",
 	"live-hook-lock-wait": "compares hook and command lock deadlines",
 	"live-lock-timeouts-and-hook-writes": "bounds hook and dashboard lock waits in seconds",
 	"live-lock-lease": "a delayed heartbeat can expire the live lease",
@@ -128,7 +129,7 @@ class Worker:
 			tmp = tempfile.mkdtemp(dir=itlib.TMP)
 			home = os.path.join(tmp, "home")
 			os.mkdir(home)
-			env = dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp, HOME=home, USERPROFILE=home,
+			env = dict(itlib.tkit.agent_env().clean(os.environ)[0], TMPDIR=tmp, TEMP=tmp, TMP=tmp, HOME=home, USERPROFILE=home,
 			           SESSION_MASTER_DASHBOARD_START_PORT=str(itlib.free_port()))
 			for key in ("SESSION_MASTER_DIR", "SESSION_MASTER_STATE_ROOT", "CLAUDE_MASTER_DIR", "MASTER_LEDGER_FILE",
 			            "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE", "CLAUDE_PROJECT_DIR"):

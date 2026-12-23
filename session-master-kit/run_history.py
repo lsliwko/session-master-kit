@@ -7,6 +7,7 @@ import sys
 from smk.base.errors import KitError
 
 REFUSALS = "command-refusals.json"
+REFUSAL_COUNTS = "refusal-counts.json"	# refusals per UTC day, project, tool and gate
 TEST_PACKS = "test-pack-timings.json"
 CI_JOBS = "ci-job-timings.json"
 HISTORY_LIMIT = 250
@@ -56,6 +57,18 @@ def _tool_label(data):
 	return "Shell command"
 
 
+def _count(files, state, row):
+	"""Count ROW in the daily refusal counter: the history keeps only HISTORY_LIMIT rows, the counter every refusal of a day."""
+	def add(days):
+		"""One more for the day, project, tool and gate of ROW; days older than a month go."""
+		key = "%s|%s|%s" % (row["project_id"], row["tool"], row["gate"])
+		day = days.setdefault(row["time"][:10], {})
+		day[key] = day.get(key, 0) + 1
+		return {d: days[d] for d in sorted(days)[-31:]}
+
+	files.update_json(os.path.join(state, REFUSAL_COUNTS), add, default={}, hook=True, separators=(",", ":"))
+
+
 def record_refusal(P, state, data, gate):
 	"""Record a kit hook refusal without changing the hook decision if logging fails."""
 	try:
@@ -69,6 +82,7 @@ def record_refusal(P, state, data, gate):
 		row = {"time": utc_now(), "project_id": data.get("project_id", "home"), "tool": _tool_label(data), "gate": gate, "agent_id": agent_id,
 		       "agent": agents.get(agent_id, "")}
 		_append(files, os.path.join(state, REFUSALS), [row], hook=True)
+		_count(files, state, row)
 	except Exception:
 		pass
 

@@ -58,6 +58,14 @@ def _names(value):
 	return _texts([value] if isinstance(value, str) else value)
 
 
+def _env_names(value):
+	"""Like _texts for exact names of environment variables."""
+	if not isinstance(value, (list, tuple)):
+		return None, "expected a list of variable names; none applies"
+	good = [v for v in value if isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)]
+	return good, None if len(good) == len(value) else "%d of %d entries skipped: not an exact variable name" % (len(value) - len(good), len(value))
+
+
 def _command(value):
 	"""(VALUE, None) for a command line or a program with its arguments, else (None, problem)."""
 	return _text(value) if isinstance(value, str) else _argv(value)
@@ -95,6 +103,20 @@ def _switch(value):
 	return (value, None) if isinstance(value, int) and value in (0, 1) else (None, "expected true or false; the default applies")
 
 
+def _gigabytes(value):
+	"""(VALUE, None) for a number of GB (0 = off), else (None, problem)."""
+	if type(value) in (int, float) and value >= 0:
+		return value, None
+	return None, "expected a number of GB; no limit applies"
+
+
+def _git(value):
+	"""(VALUE, None) for a git policy, else (None, problem)."""
+	if value in ("read-only", "deny", "commit"):
+		return value, None
+	return None, 'expected "read-only", "deny" or "commit"; read-only applies'
+
+
 # name -> (value of an added project without it, check)
 SETTINGS = {
 	"tooling.busy": ((), _busy),
@@ -105,8 +127,10 @@ SETTINGS = {
 	"tooling.skip_dirs": ((), _texts),
 	"tooling.brief_write": (None, _switch),
 	"private_marker": ("", _text),
+	"disk_stop_gb": (None, _gigabytes),
 	"master_only_commands": (None, _patterns),
 	"protected_files": (None, _texts),
+	"agent_env": (None, _env_names),
 	"pitfalls": (None, _texts),
 	"code_search": (None, _group),
 	"doc_search": (None, _group),
@@ -121,8 +145,9 @@ SETTINGS = {
 }
 # settings of the home only that the guards read; checked like those above
 HOME_CHECKS = {"handover_file": (None, _text), "task_categories": (None, _texts), "question_categories": (None, _texts)}
+HOME_CHECKS["git"] = ("read-only", _git)	# the home and projects.KEY
 INHERITED = ("tooling.brief_write",)	# a habit of the one master, no path or tool of the home: without an own value the home's applies
-LISTS = ("master_only_commands", "protected_files", "pitfalls")	# read from the registry row
+LISTS = ("master_only_commands", "protected_files", "pitfalls", "agent_env")	# read from the registry row
 OTHER_NAME = {"tooling.pitfalls": "pitfalls", "tooling.template": "brief_template"}	# older fields of projects.KEY
 # Settings that exist once, for the home, the machine or all agents. In projects.KEY they have no effect, so they are named.
 HOME_ONLY = (

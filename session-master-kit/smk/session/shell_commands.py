@@ -84,6 +84,8 @@ class Command:
 		self.ran = set()	# names of all commands it runs, also in its words
 		self.piped = list(piped or ())
 		self.writes = []	# targets of its output redirects
+		self.added = []	# those that are appended to
+		self.external = []	# values that its words give GIT_EXTERNAL_DIFF, which names what git runs
 		self.reads = ""	# the file of its input redirect
 		self.text = ""	# its here-document or here-string
 		self.extended = False	# find or xargs adds operands
@@ -114,6 +116,7 @@ class _Reader:
 		self.before = None	# the folder before the last cd
 		self.files, self.done = {}, set()	# file -> the text that a command before wrote into it; those that were read as a script
 		self.document = None	# (end of the line, end of the here-documents that begin behind it)
+		self.made = {}	# file -> names of the commands whose output a command before wrote into it
 
 	def inner(self, text, keep=False):
 		"""Read TEXT as commands of its own -> the names of these commands. Its folder change ends with it unless KEEP."""
@@ -213,6 +216,7 @@ class _Reader:
 			command.text = plain(word)
 		elif ">" in sign and not (sign == ">&" and re.fullmatch(r"\d+|-", word)):
 			command.writes.append(word)
+			command.added += [word] if ">>" in sign else []
 		elif sign == "<":
 			command.reads = word
 		command.names |= output
@@ -390,6 +394,10 @@ class _Reader:
 	def finish(self, command, pipeline):
 		"""Take the complete simple COMMAND of the PIPELINE -> the names of what it runs, also in its words."""
 		words, command.cwd, command.remote = command.words, self.cwd, self.remote
+		command.external = [plain(w).partition("=")[2] for w in words if w.startswith("GIT_EXTERNAL_DIFF=")]
+		if self.made:	# what such a file holds reaches the command that names it or reads it
+			for word in (command.reads,) if "tee" in words else (*words, command.reads):	# tee writes the files it names
+				command.names |= self.made.get(self.path(word), set())
 		while words and (words[0] in _KEYWORDS or words[0] == "function"):
 			word = words.pop(0)
 			if word == "function":
@@ -438,6 +446,8 @@ class _Reader:
 		for word in command.writes + (command.words[1:] if command.name == "tee" else []):
 			if path := self.path(word):
 				self.files[path] = "\n".join(filter(None, (self.files.get(path), printed(command))))
+				adds = word in command.added or command.name == "tee" and any(w[:1] == "-" and "a" in w for w in command.words)
+				self.made[path] = (self.made.get(path, set()) if adds else set()).union(command.ran, *[c.ran for c in command.piped])
 		return command.ran
 
 	def effect(self, command):
@@ -651,3 +661,41 @@ def joined(cwd, word):
 	"""The absolute path of WORD in the folder CWD; None when it is relative and the folder is not known."""
 	path = os.path.expanduser(PC.posix_path(word))
 	return os.path.join(cwd, path) if cwd else path if os.path.isabs(path) else None
+
+
+_STARTS = r"system|popen|run|call|check_call|check_output|getoutput|getstatusoutput|Popen|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?|create_subprocess_\w+"
+
+
+def started_from_python(text):
+	"""The shell texts of the commands that the Python TEXT starts: of a call with its words, with a text, or with a name that has such a
+	value."""
+	import ast
+	import textwrap
+	import warnings
+	with warnings.catch_warnings():
+		warnings.simplefilter("ignore")
+		nodes = list(ast.walk(ast.parse(textwrap.dedent(text))))
+	values = {}
+	for node in nodes:
+		for target in node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) else ():
+			if isinstance(target, ast.Name) and node.value:
+				values.setdefault(target.id, []).append(node.value)
+
+	def words(node):
+		"""The shell text of an argument; `x` stands for what is not known."""
+		if isinstance(node, (ast.List, ast.Tuple)):
+			return " ".join(shlex.quote(words(e)) for e in node.elts)
+		if isinstance(node, ast.JoinedStr):
+			return "".join(words(v) for v in node.values)
+		if isinstance(node, ast.BinOp):
+			return words(node.left) + (" " if isinstance(node.left, (ast.List, ast.Tuple)) else "") + words(node.right) if isinstance(node.op, ast.Add) else words(node.left)
+		return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else "x"
+
+	out = []
+	for node in nodes:
+		if not isinstance(node, ast.Call) or not re.fullmatch(_STARTS, getattr(node.func, "attr", getattr(node.func, "id", ""))):
+			continue
+		given = node.args + [k.value for k in node.keywords if k.arg in ("args", "cmd", "command")]
+		given += [v for a in given if isinstance(a, ast.Name) for v in values.get(a.id, ())]
+		out += [words(a) for a in given] + [words(ast.Tuple(given, ast.Load()))]	# also the words of os.execlp() one by one
+	return out

@@ -29,7 +29,7 @@ print(json.dumps(out))
 """
 
 
-KEPT = ("local/docs", "one", "two", "state", ".cache/claude-master/machine/files")	# the last one: the side folders, with the hashes of the lists
+KEPT = ("local/docs", "local/.smk", "one", "two", "state", ".cache/claude-master/machine/files")	# the last one: the side folders, with the hashes of the lists
 
 
 class Fixture(unittest.TestCase):
@@ -64,13 +64,15 @@ class Fixture(unittest.TestCase):
 	def keep(cls, name):
 		"""Copy the folders that the commands change."""
 		for folder in KEPT:
-			shutil.copytree(cls.root / folder, cls.root / "kept" / name / folder)
+			if (cls.root / folder).is_dir():
+				shutil.copytree(cls.root / folder, cls.root / "kept" / name / folder)
 
 	def start(self, name="added"):
 		"""Put the folders back to the state NAME: "claimed" = no entry yet, "added" = those of add()."""
 		for folder in KEPT:
 			shutil.rmtree(self.root / folder, ignore_errors=True)
-			shutil.copytree(self.root / "kept" / name / folder, self.root / folder)
+			if (self.root / "kept" / name / folder).is_dir():
+				shutil.copytree(self.root / "kept" / name / folder, self.root / folder)
 
 	def setUp(self):
 		"""Begin with one task and one question in every project."""
@@ -146,6 +148,74 @@ class Lists(Fixture):
 		self.assertEqual(self.every("tasks"), {"one": [], "two": ["T1", "T2"], "home": ["T3"]})
 		self.run_kit("t-set", "1", "--project", "home")
 		self.assertEqual(self.every("tasks"), {"one": [], "two": ["T2"], "home": ["T1", "T3"]})
+
+	def test_temp_that_stays(self):
+		"""A folder with the name of a temp file, which cannot be removed, does not stop the list."""
+		(self.folder("one") / "open-tasks.md.tmp.1.2.3").mkdir()
+		out = self.run_kit("t-add", "--project", "one", "--title", "next", "text")
+		self.assertNotIn("not written", out)
+		self.assertIn("T4", self.ids("one", "tasks"))
+
+	def test_lost_ledger_with_the_questions_list_only(self):
+		"""The home's list of questions alone, without ledger and history copy, stops a new ledger."""
+		ledger = self.home / "docs/ledger.jsonl"
+		ledger.unlink()
+		shutil.rmtree(str(ledger) + ".history", ignore_errors=True)
+		for key in ("home", "one", "two"):
+			shutil.rmtree(self.folder(key) / "history", ignore_errors=True)
+			(self.folder(key) / "open-tasks.md").unlink()
+			if key != "home":
+				(self.folder(key) / "open-questions.md").unlink()
+		self.assertIn("Missing project ledger", self.run_kit("t-add", "--title", "new", "text", code=None))
+		self.assertFalse(ledger.exists())
+
+	def test_notes_that_quote_the_head(self):
+		"""Own notes that quote the head of the kit's list further down stay as they are."""
+		path = self.folder("one") / "open-tasks.md"
+		own = "# My notes\n\n## Open\n\nAnother list begins with\n\n%s\n" % path.read_text().partition("\n## Open\n")[0]
+		path.write_text(own)
+		self.run_kit("t-status", "1", "doing: x")
+		self.assertEqual(path.read_text(), own)
+
+	@unittest.skipIf(os.name == "nt", "needs symbolic links")
+	def test_temp_of_the_other_list(self):
+		"""Only the temp files of the list that is written are removed."""
+		other = self.folder("one") / "open-notes.md.tmp.1.2.3"
+		other.write_text("x")
+		self.run_kit("t-status", "1", "doing: x")
+		self.assertTrue(other.exists())
+
+	def test_tooling_set_to_null(self):
+		"""A "tooling" setting of null does not stop the document index."""
+		(self.kit / "session-master-config.json").write_text(json.dumps(dict(self.config, tooling=None)))
+		self.run_kit("index", script="doc-search.py")
+
+	def test_project_with_its_own_docs_folder(self):
+		"""Lists, history copy and guard agree on the place of a project that names its docs folder."""
+		self.configure(projects={"one": {"folder": "../one", "docs": "documents"}, "two": {"folder": "../two"}})
+		self.run_kit("ledger-copies", code=None)
+		place = self.one / "documents/tasks"
+		self.assertTrue((place / "open-tasks.md").is_file() and (place / "history/history-0001.jsonl").is_file())
+		found = self.blocked(place / "open-tasks.md", place / "history/history-0001.jsonl", f"rm {place}/open-*.md")
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+
+	def test_tasks_file_elsewhere(self):
+		"""With `tooling.tasks_file` in another folder the history copy stands beside it and is protected."""
+		self.configure(projects=None, tooling={"project_history": True, "tasks_file": "plans/open-tasks.md"})
+		self.addCleanup(shutil.rmtree, self.home / "plans", True)
+		self.run_kit("t-status", "3", "doing: x")
+		self.run_kit("ledger-copies", code=None)
+		part = self.home / "plans/history/history-0001.jsonl"
+		self.assertTrue(part.is_file())
+		found = self.blocked(part, "echo x >> plans/history/history-0001.jsonl", project=None)
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+
+	def test_folders_set_to_null(self):
+		"""A "folders" setting of null is no setting."""
+		self.configure()
+		(self.kit / "session-master-config.json").write_text(json.dumps(dict(self.config, folders=None)))
+		self.run_kit("t-status", "1", "doing: x")
+		self.assertIn("doing: x", (self.folder("one") / "open-tasks.md").read_text())
 
 	def test_hand_edit(self):
 		"""Every hand edit is kept in the state folder, not in the repo, and reported; a second one does not replace the first."""
@@ -226,6 +296,7 @@ class Lists(Fixture):
 				os.remove(tkit.side(ledger, ".views.json", self.env))
 				shutil.rmtree(self.root / "state")
 				shutil.copytree(self.root / "kept/claimed/state", self.root / "state")
+				shutil.rmtree(self.root / "local/.smk/db")
 			out = [self.run_kit(*command, code=None) for command in (("t-add", "--title", "t", "text"), ("t-list",), ("ledger-import",))]
 			self.assertIn("ledger-copies --restore " + str(ledger), out[0])
 			if fresh:	# else the saved state tells it first
@@ -241,7 +312,7 @@ class Lists(Fixture):
 		"""The installer stops on a lost common ledger with the command that restores it, also when added projects have lists."""
 		ledger = self.home / "docs/ledger.jsonl"
 		ledger.unlink()
-		shutil.rmtree(self.root / "state/ledger-store", ignore_errors=True)
+		shutil.rmtree(self.root / "local/.smk/db", ignore_errors=True)
 		got, out, err = tkit.run_script(Path(tkit.KIT) / "installer.py", "install", str(self.home), "--no-self-test",
 		                                env=self.env, cwd=str(self.home))
 		self.assertNotEqual(got, 0, out + err)
@@ -310,6 +381,122 @@ print('SEEN' + json.dumps(seen))
 		                            ("q_add", 4, "one", questions), ("t_tokens", 2, "two", tasks), ("ledger_event", 2, "two", tasks),
 		                            ("ledger_event", 5, "two", questions)):
 			self.assertIn([event, n, str(self.folder(key) / name)], seen)
+
+	def test_brief_of_the_selected_project(self):
+		"""A new job that names no task gets its brief in the selected project."""
+		self.run_kit("brief", "new-job", "--kind", "docs", env={"SESSION_MASTER_PROJECT_ID": "one"})
+		self.assertEqual(len(list(self.one.rglob("*new-job*.md"))), 1)
+
+	def test_message_names_the_first_target(self):
+		"""Of several protected files that a command writes, the refusal names the first."""
+		self.configure(messages={"blocked_protected": "refused: {file}"}, projects={"one": {"folder": "../one", "messages": {"blocked_protected": "refused: {file}"}}, "two": {"folder": "../two", "folders": {"tasks": "records"}}})
+		one = self.folder("one")
+		data = [{"hook_event_name": "PreToolUse", "session_id": "session-a", "cwd": str(self.home), "tool_name": "Bash",
+		         "tool_input": {"command": f"perl -e 'unlink @ARGV' {one}/open-tasks.md {one}/open-questions.md"}}]
+		env = {"SESSION_MASTER_PID": str(os.getpid()), "SESSION_MASTER_SESSION_ID": "session-a", "SESSION_MASTER_PROJECT_ID": "one"}
+		text = json.loads(self.script("hooks.py", HOOKS.replace('"BLOCKED" in text.getvalue()', "text.getvalue()"),
+		                              stdin=json.dumps(data), env=env).splitlines()[0])[0]
+		self.assertIn("open-tasks.md", text)
+		self.assertNotIn("open-questions.md", text)
+
+	def test_list_named_by_a_variable(self):
+		"""While a variable names a list, no list is called a former one."""
+		self.configure(history=False)
+		out = self.run_kit("t-status", "3", "doing: x", env={"MASTER_QUESTIONS_FILE": str(self.home / "docs/a.md")})
+		self.assertNotIn("former list", out)
+
+	def test_brief_task_of_another_project(self):
+		"""An open task of a brief is reused only in its own project, whatever its label says."""
+		probe = LOAD + """M._submod("ledger")
+from smk.ledger import append
+block = "### T9 | Title\\n- Source: brief\\n- Project: one\\n- Project ID: %s\\n"
+print([append._brief_task_number([block % key], "Title", "one") for key in ("one", "two")])
+"""
+		self.assertEqual(self.script("probe.py", probe).splitlines()[-1], "[9, None]")
+
+	def test_own_files_are_no_reason_to_ask_for_the_ledger(self):
+		"""With "folders" moving the lists of the home, a file of its own at the former place does not count as a list."""
+		self.configure(folders={"tasks": "docs/elsewhere"})
+		(self.home / "docs/ledger.jsonl").unlink()
+		for name in ("open-tasks.md", "open-questions.md"):
+			(self.home / "docs" / name).write_text("my own notes\n")
+		probe = LOAD + """M._submod("ledger")
+from smk.ledger import places
+places.lost_ledger = lambda: None	# the history copies would answer first
+print(places.missing_ledger())
+"""
+		self.assertEqual(self.script("probe.py", probe).splitlines()[-1], "None")
+
+	def test_written_words(self):
+		"""Which words of a statement it writes: behind an assignment, a shell word or a path, `>>`, sed in place, the removing commands;
+		options are no operands. How a wildcard names a file: `**` also stands for no folder, `.x*` for a hidden file, `[..]` for a letter."""
+		probe = LOAD + """import json
+from smk.session import guarded
+print(json.dumps([sorted(guarded.written_words(*case)) for case in json.loads(sys.stdin.read())]))
+guarded.HISTORY_DIRS, guarded._LIST_KEYS = set(), {"x/open-tasks.md"}
+print(guarded._expands_to("a/**/b", "a/b"), guarded._expands_to("a/.git*", "a/.gitattributes"), guarded.protected_glob("x/open-task[s].md"))
+"""
+		cases = [((words,), found) for words, found in (
+			(["X=1", "sed", "-i", "s", "f"], [3, 4]), (["{", "sed", "-i", "s", "f"], [3, 4]), (["/bin/sed", "-i", "s", "f"], [2, 3]),
+			(["echo", "x", ">>", "f"], [3]), (["sed", "--in-place", "s", "f"], [2, 3]), (["tee", "-a", "f"], [2]))]
+		cases += [((words, True), [len(words) - 1]) for words in (["unlink", "f"], ["truncate", "f"], ["touch", "f"], ["chmod", "f"])]
+		out = self.script("probe.py", probe, stdin=json.dumps([case for case, _ in cases])).splitlines()
+		self.assertEqual(json.loads(out[-2]), [found for _, found in cases])
+		self.assertEqual(out[-1], "True True True")
+
+	def test_which_files_are_lists_and_temps(self):
+		"""A head quoted inside a longer line makes no list; only the temps of the list itself are removed; the excluded lists of a search
+		are named from the root of the project, also when the search starts below it."""
+		probe = LOAD + """import os, re, types
+M._submod("ledger")
+from smk.ledger import views
+from smk.search import doc_search
+os.chdir(sys.argv[2])
+open("quote.md", "w").write("> " + views.HEADS["t"][0].strip() + "\\n\\n## Open\\n")
+for name in ("open-tasks.md.tmp.1.2.3", "other.md.tmp.1.2.3", "open-tasks.md", "notes.md"):
+	open(name, "w").write("x")
+views._clean_temps(os.path.abspath("open-tasks.md"))
+doc_search.COPY = types.SimpleNamespace(lead="sub/", rebase=lambda globs: globs)
+doc_search.EXCLUDE, doc_search.LISTS = ("none/",), "^sub/open-tasks"
+print(views.is_list("t", "quote.md"), os.path.exists("open-tasks.md.tmp.1.2.3"), os.path.exists("other.md.tmp.1.2.3"),
+      doc_search.find_files(os.getcwd(), ["*.md"]))
+"""
+		folder = self.root / "state/probe"
+		folder.mkdir()
+		self.assertEqual(self.script("probe.py", probe, str(folder)).splitlines()[-1], "False False True ['notes.md', 'quote.md']")
+
+	def test_guard_wildcard_spellings(self):
+		"""Wildcards behind a launcher, after a quote that does not close and on a later line; a pattern of a search is text."""
+		one = self.folder("one")
+		found = self.blocked(*("%s rm %s/open-*.md" % (start, one) for start in ("env", "doas", "nohup", "exec", "command", "builtin", "time", "timeout 5")))
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+		found = self.blocked(f"cd {one} && grep -n 'open-*.md' rm-notes.txt")
+		self.assertEqual([command for command, hit in found.items() if hit], [])
+		self.configure(projects=None)
+		found = self.blocked("sed -i s/a/b/ docs/open-*.md # don't", "ls\nsed -i s/a/b/ docs/open-*.md",
+		                     *("%s sed -i s/a/b/ docs/open-*.md" % start for start in ("env", "doas", "nohup", "timeout 5")), project=None)
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+
+	def test_guard_statement_forms(self):
+		"""The writing command behind a shell word, an assignment or a path, and each way of writing in place."""
+		one = self.folder("one")
+		found = self.blocked(f"for i in 1 2; do rm {one}/open-*.md; done", f"while true; do rm {one}/open-*.md; done",
+		                     f"if false; then x; else rm {one}/open-*.md; fi", f"X=1 rm {one}/open-*.md", "{ rm %s/open-*.md; }" % one, f"/bin/rm {one}/open-*.md",
+		                     *("%s %s/open-*.md" % (start, one) for start in ("unlink", "truncate -s 0", "touch", "chmod 600")),
+		                     f"sed --in-place s/a/b/ {one}/open-*.md",
+		                     f"rm {one}/**/open-tasks.md", f"rm {one}/history/.git*")
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+		self.configure(projects=None)
+		found = self.blocked(*("sed %s s/a/b/ docs/open-*.md" % flag for flag in ("--in-place", "-Ei")), "cp x docs/open-t*.md -f", "mv x docs/open-t*.md",
+		                     "echo x >> docs/open-t*.md", "sudo sed -i s/a/b/ docs/open-*.md", "sudo tee docs/open-*.md", "sudo cp x docs/open-t*.md",
+		                     "true || sed -i s/a/b/ docs/open-*.md", "ls | tee docs/open-t*.md",
+		                     *("%s sed -i s/a/b/ docs/open-*.md%s" % form for form in (("for i in 1; do", "; done"), ("while true; do", "; done"), ("if x; then y; else", "; fi"),
+		                                                              ("X=1", ""), ("{", "; }"))), "/bin/sed -i s/a/b/ docs/open-*.md", project=None)
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
+		found = self.blocked("tee /tmp/x < docs/open-t*.md", project=None)	# read, not written
+		self.assertEqual([command for command, hit in found.items() if hit], [])
+		found = self.blocked("echo x > ~/local/docs/open-t*.md", project=None)
+		self.assertEqual([command for command, hit in found.items() if not hit], [])
 
 	def test_guard(self):
 		"""Agents write neither the lists nor the history copy of any project, with no protected_files of its own for it, also when the

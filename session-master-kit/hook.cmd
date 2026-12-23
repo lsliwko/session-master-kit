@@ -6,6 +6,8 @@ rem No curl, no server or no answer: hook_client.py (starts the server, runs gua
 rem in the waiting folder). Errors never fail the host: only a guard can deny (exit 2).
 setlocal EnableExtensions DisableDelayedExpansion
 set "_SMKT=%TEMP%\smk-hook-%RANDOM%%RANDOM%%RANDOM%"
+rem The folder of the call goes with the environment (PWD, as hook.sh): a header value would need URL encoding (the server decodes X-SMK-Cwd).
+set "PWD=%CD%"
 set > "%_SMKT%.e" 2>nul
 set "_SMKN=%~1"
 set "_SMKK=%~dp0"
@@ -78,7 +80,7 @@ exit /b %_SMKR%
 rem One request (curl repeats it up to 2 times on connection errors and 5xx); %1 = an extra header or "". Sets _SMKE.
 set "_SMKH=%~1"
 if not defined _SMKH set "_SMKH=X-SMK-Part:"
-curl.exe -sS -K "%_SMKC%" -H "X-SMK-Hook-Name: %_SMKN%" -H "X-SMK-Id: %_SMKI%" -H "X-SMK-Env-Bytes: %_SMKS%" -H "X-SMK-Cwd: %CD%" -H "%_SMKH%" ^
+curl.exe -sS -K "%_SMKC%" -H "X-SMK-Hook-Name: %_SMKN%" -H "X-SMK-Id: %_SMKI%" -H "X-SMK-Env-Bytes: %_SMKS%" -H "%_SMKH%" ^
 	-H "Content-Type: application/octet-stream" --data-binary "@%_SMKT%" --data-binary "@%_SMKT%.e" -D "%_SMKT%.h" -o "%_SMKT%.o" ^
 	--retry 2 --retry-connrefused --retry-delay 1 --connect-timeout 1 --max-time 4.5 --retry-max-time 4 2>nul
 set "_SMKE=%errorlevel%"

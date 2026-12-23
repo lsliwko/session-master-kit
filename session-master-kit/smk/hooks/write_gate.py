@@ -67,7 +67,7 @@ def main():
 			if registry:
 				path = inp.get("file_path") or inp.get("notebook_path") or ""
 				cwd = inp.get("cwd") or data.get("cwd") or os.getcwd()
-				data["project_id"] = registry.of(os.path.join(cwd, path)) or "home"
+				data["project_id"] = registry.on_disk(os.path.join(cwd, path)) or "home"
 			_KL.load("session_master_run_history", os.path.join(KIT_DIR, "run_history.py")).record_refusal(P, _STATE, data, "Install gate")
 		except Exception:
 			pass

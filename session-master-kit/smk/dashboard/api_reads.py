@@ -131,8 +131,11 @@ def get_panels(ctx, query):
 			if snap is None:
 				raise failure
 			data = api_views.panel_data(snap, spec)
-		except api_core.ApiError:
-			raise
+		except api_core.ApiError as ex:
+			if spec != "projects":
+				raise
+			panels[spec] = {"version": "error", "error": ex.message}	# a broken settings file must not take the whole page
+			continue
 		except Exception as ex:	# one broken panel gets its own error entry; the others still answer
 			panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}
 			continue
@@ -264,7 +267,7 @@ def get_question(_ctx, query, qid):
 			parts = paths.parts(msg["text"], cache) if paths is not None else [{"text": msg["text"]}]
 			choices = questions.has_choices(msg["text"])
 			for i, part in enumerate(parts):
-				if "reference" not in part:
+				if "reference" not in part and "url" not in part:
 					part["text"] = questions.question_display(part["text"], choices, after_link=i > 0)
 			msg["parts"] = parts
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
@@ -305,6 +308,16 @@ def get_question_picture(_ctx, query, qid, index):
 	raise api_core.ApiError(404, "not_found", "This picture no longer exists or is unavailable.")
 
 
+def _outside_projects(scope, reference):
+	"""A Markdown file is shown only from the folder of a registered project, also behind a link that leads elsewhere."""
+	found = scope.resolve(reference)
+	if found is None or not any(p.suffix.lower() == ".md" for p in found):
+		return False
+	registry = shared.M.PROJECTS
+	folders = [registry.folder(key) for key in registry.rows] if registry else [shared.M.PROJECT]
+	return not any(found[0].is_relative_to(os.path.realpath(folder)) for folder in folders)
+
+
 def get_question_file(_ctx, query, qid):
 	"""Return a read-only preview of a path referenced in the question."""
 	values = query.get("reference", [])
@@ -321,6 +334,8 @@ def get_question_file(_ctx, query, qid):
 		scope = _question_paths(thread)
 		if scope is None:
 			raise ValueError("The question's project folder is unavailable.")
+		if _outside_projects(scope, reference):
+			raise ValueError("This Markdown file is outside the registered projects.")
 		body, mime = scope.preview(reference)
 		return 200, body, mime
 	except ValueError as ex:
@@ -462,11 +477,19 @@ def _db_description(db):
 
 
 def get_nudges(_ctx, _query):
-	"""Return the configured reminder rows, including the shared SQLite switch."""
+	"""Return the configured reminder rows and the loop settings only the configuration file sets."""
 	from smk.pluginhost import loader
+	from smk.base import bounds
 	from smk.upkeep import nudges
 	config = shared.M.CONFIG
-	return {"rows": nudges.editor_rows(config, shared.P.saved_settings(shared.M.STATE, config), loader.loop_intervals())}
+	data = {"rows": nudges.editor_rows(config, shared.P.saved_settings(shared.M.STATE, config), loader.loop_intervals()),
+	        "max_seconds": bounds.SECONDS_MAX}
+	if hasattr(shared.TP, "_loop_settings"):
+		loop = shared.TP._loop_settings(config)
+		raw = config.get("task_loop")
+		data["config"] = {key: loop[key] for key in ("interval_seconds", "stop_gap_seconds", "inbox_gap_seconds", "stall_seconds", "keep_awake")}
+		data["config"]["require_quota"] = raw.get("require_quota") if isinstance(raw, dict) else None
+	return data
 
 
 def get_consolidations(_ctx, query):

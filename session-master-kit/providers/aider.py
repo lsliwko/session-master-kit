@@ -12,11 +12,13 @@ class AiderProvider(Provider):
 	"""The Aider provider."""
 
 	NAME = "aider"
+	SELF_COMPACT_REASON = "not needed: Aider shortens its history itself"
 	LABEL = "Aider"
 	HOOKS_FILE = ".aider.conf.yml"
 	BINS = ("aider",)
 	DIRS = ("~/.aider",)
 	ENVS = ("AIDER_SESSION_ID",)
+	SIGN_IN_ENVS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY")	# of the models in TIERS
 	SESSION_ENVS = ENVS
 	SESSION_ID_ENVS = ENVS
 	SUBAGENT_CLI = "aider --message"

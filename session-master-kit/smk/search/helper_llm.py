@@ -63,7 +63,9 @@ import sys
 import tempfile
 import time
 
+from smk.project import agent_env
 from smk.base import platform_compat as PC
+from smk.project import folders
 from smk.search import paths
 try:
 	import smk_kit_loader as _KL
@@ -559,9 +561,18 @@ def _kill(proc):
 	PC.kill_tree(proc)
 
 
+def _outside_temp():
+	"""The system temp folder; the shared one of the system when the environment's lies in a project's .smk (an agent's TMPDIR)."""
+	base = tempfile.gettempdir()
+	if folders.TEMP not in os.path.realpath(base).split(os.sep):
+		return base
+	return PC.system_temp()
+
+
 def cli_chat(name, prompt, system=None, model=None, timeout=60.0):
 	"""Return the answer text of one non-interactive call to the AI CLI NAME; raise HelperError (not installed, free-model filter,
-	timeout, non-zero exit, empty answer). The CLI runs in a fresh temp folder; its process group is killed at the deadline."""
+	timeout, non-zero exit, empty answer). The CLI runs in a fresh temp folder outside every repository, so it loads no project's
+	instructions or hooks; its process group is killed at the deadline."""
 	spec = CLI_SPECS[name]
 	exe = cli_path(name)
 	if not exe:
@@ -574,8 +585,9 @@ def cli_chat(name, prompt, system=None, model=None, timeout=60.0):
 		argv[1 + spec.get("sub", 0):1 + spec.get("sub", 0)] = spec["model_flag"] + [model]
 	use_stdin = "{prompt}" not in spec["argv"]
 	P = _providers()
-	work = P.temp_folder(P.project_dir(KIT_DIR), "helper") if P else tempfile.mkdtemp(prefix="smk-helper-")
-	env = dict(os.environ, NO_COLOR="1")
+	work = P.temp_folder(P.project_dir(KIT_DIR), "helper", dir=_outside_temp()) if P else tempfile.mkdtemp(prefix="smk-helper-", dir=_outside_temp())
+	needed = agent_env.allowed(P.load_config(P.project_dir(KIT_DIR), KIT_DIR))
+	env = agent_env.clean(dict(os.environ, NO_COLOR="1"), P.get_provider(name).SIGN_IN_ENVS + needed)[0]
 	try:
 		kw = PC.session_kwargs()
 		proc = subprocess.Popen(argv, stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -651,7 +663,8 @@ def run_chat(cfg, state, config, prompt, system=None, model=None, timeout=None, 
 
 def _embed_db(state, path=None, timeout=10):
 	"""Open the embedding cache, creating its parent folder if needed."""
-	path = path or paths.embedding(".", {}, state)
+	P = _providers()
+	path = path or paths.embedding(P.project_dir(KIT_DIR) if P else ".", {}, state)
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 	c = sqlite3.connect(path, timeout=timeout)
 	try:
@@ -892,7 +905,7 @@ def _print_status(d):
 def _index_texts(project, config, state, docs, code, limit):
 	"""Return the texts `helper index` embeds: doc sections and/or code symbols from the search indexes (missing indexes skipped)."""
 	P = _providers()
-	rag = (P.env_rag_dir() if P is not None else None) or os.path.join(state, "rag")
+	rag = folders.index_folder(project, state)
 	projects = P.project_registry(KIT_DIR) if P and config.get("projects") else None
 	files = paths.indexes(project, config, rag, projects, projects.current() if projects else "home")
 	texts = []

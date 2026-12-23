@@ -35,7 +35,8 @@ COMMANDS = (	# refused
 	"python3 - <<E\nsubprocess.run(['bash','-c','PK -f x'])\nE", "python3 - <<E\nsubprocess.run(['bash','-c','kill $(PG -f x)'])\nE", "python3 - <<E\nsubprocess.run(['sudo','PK','-f','x'])\nE", "python3 - <<E\nsubprocess.run(args=['PK', name])\nE",
 	"python3 - <<E\ncmd = ['PK', name]\nsubprocess.run(cmd)\nE", "python3 - <<E\nif 1:\n  cmd = ['nice', 'PK'] + names\n  subprocess.Popen(cmd)\nE", "python3 -c 'os.execlp(\"PK\", \"PK\", name)'", "python3 - <<E\nsubprocess.run(f'PK {name}', shell=True)\nE",
 	"perl -e 'system(\"PK x\")'", "awk 'BEGIN{system(\"PK x\")}'",
-	"python3 -c 'run([\"taskkill\", \"/F\", \"/IM\", \"a.exe\"])'", "taskkill /F /IM a.exe", "taskkill.exe //im a.exe", "taskkill -fi 'x eq y'", "Stop-Process -Name a", "Get-Process a | Stop-Process")
+	"python3 -c 'run([\"taskkill\", \"/F\", \"/IM\", \"a.exe\"])'", "taskkill /F /IM a.exe", "taskkill.exe //im a.exe", "taskkill -fi 'x eq y'", "Stop-Process -Name a", "Get-Process a | Stop-Process",
+	"kill $(tasklist)", "Stop-Process -ProcessName a")
 TEXTS = (	# allowed
 	"PG -fl sleep", "kill $P", "kill -TERM 123", "P=$!; sleep 1; kill $P", "sleep 9 & P=$!; PS -p $P; kill \"$P\"", "kill -0 $(PG x)", "kill -l $(PS x)", "kill $(cat x.pid)", "jobs -p | xargs kill", "PS ax | grep x; kill $P", "PG x; xargs kill < own.txt",
 	'grep -n "PK" -r .', "grep PK x", 'echo "never PK by name"', "echo never PK x", "PS -Ao pid,command | grep python", "man PK | head", 'rg "PK|KA" docs', "git log --grep=PK", "sed -n 1,5p PK-notes.md", "nice -n 5 grep PK x",
@@ -96,7 +97,7 @@ class EndByName(unittest.TestCase):
 		"""Shell and Python scripts, by extension or first line, also a part of one; other files hold any text."""
 		text, code, call = named("a\nPK x\n"), named("import os\nos.system('PK x')\n"), named("run(['PK', '-f', 'x'])\n")
 		for path, content, expected in (
-				("a.sh", text, True), ("b/a.ZSH", text, True), ("a.command", text, True), ("a.cmd", named("taskkill /IM x"), True), ("a.ps1", named("Stop-Process -Name x"), True), ("a.py", code, True), ("a.py", call, True),
+				("a.sh", text, True), ("b/a.ZSH", text, True), ("a.command", text, True), ("a.cmd", named("taskkill /IM x"), True), ("a.ps1", named("Stop-Process -Name x"), True), ("a.py", code, True), ("a.py", call, True), ("a.bat", named("taskkill /IM x"), True), ("a.PY", code, True),
 				("a.py", text, False), ("a.sh", code, False), ("a.md", text, False), ("a.txt", "#!/bin/sh\n" + text, False), ("tool", "#!/bin/sh\n" + text, True), ("tool", text, False), ("tool", "#!/usr/bin/env python3\n" + call, True),
 				("tool", "#!/usr/bin/env python3\n" + text, False), ("a.sh", named("# PK x\necho 'PK x'\n"), False)):
 			self.assertEqual(self.refused("Write", file_path=path, content=content), expected, (path, content))
@@ -116,6 +117,11 @@ class EndByName(unittest.TestCase):
 		for tool in ("apply_patch", "Edit"):	# a host's patch tool can arrive under the name Edit
 			for name, sign, expected in (("a.sh", "+", True), ("a.sh", "-", False), ("a.sh", " ", False), ("a.md", "+", False)):
 				self.assertEqual(self.refused(tool, command=named(patch % (name, sign))), expected, (tool, name, sign))
+
+	def test_shipped_configuration(self):
+		"""The configuration that comes with the kit has the check on."""
+		text = Path(__file__).resolve().parents[2].joinpath("session-master-config.json").read_text(encoding="utf-8")
+		self.assertEqual(re.findall(r"^\s*end_by_name_check: *(\w+)", text, re.M), ["true"])
 
 	def test_hook_process(self):
 		"""The hook of an installed kit refuses the command and names the way out."""

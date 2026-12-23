@@ -72,7 +72,11 @@ def claim():
 P = tkit.load_path("tq_providers", tkit.kit_path("providers", root=SRC))
 ok(P.tier_gaps("claude") == {}, "default tiers of claude are all in its known list: no gap")
 ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9", "light": "haiku-9"}}})
-   == {"top": "claude-opus-5-5", "light": "claude-haiku-5-5"}, "names not in the list: gaps with the family recommendation")
+   == {"top": "claude-opus-5-6", "light": "claude-haiku-5-5"}, "names not in the list: gaps with the family recommendation")
+for ver in ("5-6", "5-5"):
+	saved = {"model_tiers": {"claude": {"top": "claude-opus-" + ver, "mid": "claude-sonnet-" + ver}}}
+	ok(P.tier_gaps("claude", settings=saved) == {}, "a saved %s choice is a usable model" % ver)
+ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"mid": "sonnet-9"}}}) == {"mid": "claude-sonnet-5-6"}, "mid: newest sonnet recommended")
 ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9"}}}, models=[]) == {}, "empty list: no gap")
 ok(P.tier_gaps("claude", settings={"model_tiers": {"claude": {"top": "opus-9"}}}, models=["foo"])
    == {"top": "", "mid": "", "light": "", "deep": ""}, "no model fits: gap with an empty recommendation")
@@ -88,7 +92,7 @@ ok(claim() == 0 and not tier_qs(), "default configuration: no question")
 settings({"model_tiers": {"claude": {"top": "opus-9", "mid": "sonnet-9"}}})
 ok(claim() == 0 and len(tier_qs()) == 1, "two missing tiers: one question")
 q = (tier_qs() or [""])[0]
-ok("tier(s) top, mid" in q and "top=claude-opus-5-5" in q and "mid=claude-sonnet-5-5" in q and "model_tiers.claude" in q,
+ok("tier(s) top, mid" in q and "top=claude-opus-5-6" in q and "mid=claude-sonnet-5-6" in q and "model_tiers.claude" in q,
    "question lists both tiers, the recommendations and the setting key")
 ok("(OK =): (a)" in q, "default is the recommendation (a)")
 claim()

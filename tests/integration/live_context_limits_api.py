@@ -157,9 +157,11 @@ try:
 	   "the three limits are independent")
 	ok(call(PORT, "POST", LIMITS, {"limits": {"research": "max"}}, ORIGIN)[0] == 200 and claude_rows()[0]["research"]["limit"] == 966000, "max gives the model maximum back")
 
-	ok(call(PORT, "POST", LIMITS, {"limits": {"master": 2000000}}, ORIGIN)[0] == 200, "a limit above the model window is stored")
+	kept = stored()
+	ok(call(PORT, "POST", LIMITS, {"limits": {"master": 2000000}}, ORIGIN)[0] == 422 and stored() == kept, "a limit above the model window is refused, nothing stored")
+	ok(call(PORT, "POST", LIMITS, {"limits": {"master": 1000000}}, ORIGIN)[0] == 200, "a limit at the model window is stored")
 	master = claude_rows()[0]["master"]
-	ok((master["limit"], master["value"]) == (966000, 2000000) and "allows 966,000" in master["recommendation"], "and capped, the sentence says so: " + master["recommendation"])
+	ok((master["limit"], master["value"]) == (966000, 1000000) and "allows 966,000" in master["recommendation"], "and capped, the sentence says so: " + master["recommendation"])
 
 	# --- validation: nothing is written on an error
 	before = stored()
@@ -199,7 +201,7 @@ try:
 	   "only the changed field is stored: %s" % stored())
 	ok(patch({"research_context": "max", "agent_context": 160000})[0] == 200 and (stored()["master_context"], stored()["agent_context"], stored()["research_context"])
 	   == (210000, 160000, "max"), "the other limits stay")
-	ok([patch(rule)[0] for rule in ({"master_context": 0}, {"agent_context": "max"}, {"agent_context": None})] == [422] * 3, "0, a text and null are rejected")
+	ok([patch(rule)[0] for rule in ({"master_context": 0}, {"agent_context": "max"}, {"agent_context": None})] == [422, 422, 200], "0 and a text are rejected; null is the default")
 	ok(claude_rows()[0]["master"]["limit"] == 210000, "the row shows the limit of the settings")
 	ok(call(PORT, "POST", API + "/server/shutdown", {"server_id": call(PORT, "GET", "/api/server-id")[1]["server_id"]}, ORIGIN)[0] == 202, "shutdown")
 	try:

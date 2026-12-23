@@ -12,6 +12,7 @@ if not P._CONTEXT_TUNING_MODULE:
 
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 from smk import project as _project  # noqa: E402
+from smk.project import folders  # noqa: E402
 from smk.providers.protocol import audit_ids
 from smk.search import paths
 from smk.session import tier_notice
@@ -109,18 +110,19 @@ def compaction_point(prov, path=None, model=None):
 	               % (window, point // 1000, seen[-1] // 1000, seen[-1] // 1000))
 
 
-def compact_deferral(path=None):
+def compact_deferral(path=None, own=False):
 	"""Return the reasons the master is not ready to compact yet (list of short phrases), or [] when it is READY.
 
 	Runs `master.py compact-ready --json --transcript PATH` with the `ready_timeout` of `main_context.auto_compact`; every error,
-	timeout or missing master.py counts as READY (the hook never blocks the compaction request on a failed check).
+	timeout or missing master.py counts as READY (the hook never blocks the compaction request on a failed check). OWN = the
+	session compacts itself: only what compaction could spoil counts (`compact-ready --self`).
 	"""
 	import subprocess
 	cfg = T.compact_config(CFG)
 	master = os.path.join(KIT_DIR, "master.py")
 	if not cfg["require_idle"] or not os.path.isfile(master):
 		return []
-	cmd = [sys.executable, "-I", master, "compact-ready", "--json"] + (["--transcript", path] if path else [])
+	cmd = [sys.executable, "-I", master, "compact-ready", "--json"] + (["--transcript", path] if path else []) + (["--self"] if own else [])
 	try:
 		r = subprocess.run(cmd, cwd=PROJECT, capture_output=True, timeout=float(cfg["ready_timeout"]), **P.PC.text_kwargs())
 		doc = json.loads(r.stdout)
@@ -129,12 +131,25 @@ def compact_deferral(path=None):
 		return []
 
 
-def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
+def deferred_line(ctx, hard, reasons):
+	"""The note of a compaction that is put off: it asks for nothing."""
+	return "CONTEXT %dk >= %dk (main-context-hook): compaction deferred: %s." % (ctx // 1000, hard // 1000, "; ".join(reasons))
+
+
+def hard_message(ctx, hard, banner, prov, path=None, protocol=None, own=False):
 	"""Return the line injected at or above the hard limit: compaction steps for providers that compact, else the hand-over banner.
 
 	While the master is not idle and ready (`compact_deferral`, PATH = transcript) the compaction line is replaced by a single
-	short `compaction deferred: <reasons>` note that asks for nothing.
+	short `compaction deferred: <reasons>` note that asks for nothing. OWN = this session compacts itself (`self_compacts`):
+	the line names the marker (from HINT_MIN on: below it the mod ignores it) and asks the user for nothing, in both modes, unless
+	compaction could spoil something just now (deferred note).
 	"""
+	if own and ctx >= HINT_MIN:
+		reasons = compact_deferral(own=True)
+		if reasons:
+			return deferred_line(ctx, hard, reasons)
+		return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. Rewrite the handover first (state, running agents, next steps), "
+		        "then end the answer with [[compact now]]: the session compacts itself." % (ctx // 1000, hard // 1000))
 	cmd = compact_mode(prov, protocol, path)
 	point = None if cmd else compaction_point(prov, path)
 	if point:
@@ -146,7 +161,7 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None):
 		        "(nothing running, rules written down, handover rewritten)." % (ctx // 1000, hard // 1000, banner))
 	reasons = compact_deferral(path)
 	if reasons:
-		return "CONTEXT %dk >= %dk (main-context-hook): compaction deferred: %s." % (ctx // 1000, hard // 1000, "; ".join(reasons))
+		return deferred_line(ctx, hard, reasons)
 	return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) Rewrite the handover first (state, running agents, next steps): "
 	        "it is what survives compaction. 2) Then ask the user for exactly one action, to type `%s`, and end EVERY output with the "
 	        "line `TIME TO COMPACT: type %s` until the context is small again. Master role, lock and running agents are re-checked and "
@@ -162,6 +177,44 @@ def retune_if_stale(now=None):
 		return T.run_tune(STATE, _FULL_CFG, P, now=now)
 	except Exception:
 		return None
+
+
+HINT_AT = 0.75	# share of the master's hard limit from which the self-compaction hint is due ...
+HINT_MIN = 100000	# ... but not below this context: the mod ignores the marker there
+
+
+def self_compacts(sid, prov):
+	"""True when session SID holds the master claim, the setting "self_compaction" is on and PROV can compact itself."""
+	try:
+		with open(os.path.join(STATE, "master.json"), encoding="utf-8") as f:
+			lock = json.load(f)
+		owner = lock.get("session_id") or lock.get("thread_id")
+		if not lock.get("name") or str(owner) != str(sid):
+			return False
+		host = P.get_provider(prov)
+		return bool(P.self_compaction_on(P.saved_settings(STATE, _FULL_CFG)) and not os.path.exists(host.failure_mark(STATE, sid))
+		            and not host.self_compaction_problem())
+	except Exception:
+		return False
+
+
+def self_compaction_hint(tier_sid, ctx, hard):
+	"""Return the hint of a self-compacting master (`self_compacts`), once per crossing of HINT_AT of its HARD limit, else None.
+
+	A context below the threshold, a compaction (tier_notice.reset) or a deferral (`compact_deferral`) arms it again.
+	"""
+	over = ctx >= max(hard * HINT_AT, HINT_MIN)
+	try:
+		fresh, changed = tier_notice.deliver(STATE, tier_sid, "compact-hint", {"over": "1" if over else ""})
+	except Exception:
+		return None
+	if not over or not (fresh or changed):
+		return None
+	if compact_deferral(own=True):
+		tier_notice.deliver(STATE, tier_sid, "compact-hint", {"over": ""})	# due again when nothing puts it off
+		return None
+	return ("Context %dk of %dk: compact at the next clean point: save handover and notes, then end the answer with [[compact now]]"
+	        % (ctx // 1000, hard // 1000))
 
 
 def reinject_after_compaction(sid, ctx):
@@ -238,12 +291,12 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 	return None
 
 
-def message(ctx, path=None, now=None, model=None, protocol=None):
+def message(ctx, path=None, now=None, model=None, protocol=None, own=False):
 	"""Return the context lines for a main session at CTX tokens (the one hard-limit reminder, cold-cache warning), or None."""
 	hard, banner = limits_for(path, model=model)
 	parts = []
 	if level_of(ctx, hard) == 2:
-		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path, protocol=protocol))
+		parts.append(hard_message(ctx, hard, banner, provider_for(path), path=path, protocol=protocol, own=own))
 	cold = idle_cold_cache_message(ctx, path=path, now=now)
 	if cold:
 		parts.append(cold)
@@ -475,16 +528,14 @@ def unread_inbox_notice(session_id=None):
 	first_id, last_id = unread[0][0], unread[-1][0]
 	latest = unread[-1][1]
 	sender = str(latest.get("from") or "unknown")
-	snip = " ".join(str(latest.get("text") or "").split())[:160]
-	return (
-		f'MASTER INBOX: {len(unread)} unread post(s) (#{first_id}..#{last_id}; latest from {sender}: "{snip}") '
-		f'— run `python3 -I session-master-kit/master.py inbox` to process & decide, then `master.py ack {last_id}`.'
-	)
+	snip = " ".join(str(latest.get("text") or "").split())[:100]
+	ids = f"#{last_id}, " if len(unread) == 1 else f"#{first_id}..#{last_id}, latest "
+	return f'MASTER INBOX: {len(unread)} unread ({ids}{sender}: "{snip}"): `master.py inbox`, then `master.py ack {last_id}`.'
 
 
 def shared_rag_notice():
 	"""Remind master and sub-agents to query and update the shared SQLite RAG store when present."""
-	rag_dir = P.env_rag_dir() or os.path.join(STATE, "rag")
+	rag_dir = folders.index_folder(PROJECT, STATE)
 	projects = _REC.registry
 	files = paths.indexes(PROJECT, _FULL_CFG, rag_dir, projects, projects.current() if projects else "home")
 	dbs = [files[k] for k in ("doc", "code") if os.path.isfile(files[k])]
@@ -601,10 +652,14 @@ def main():
 		if state_msg:
 			tier_notice.reset(STATE, tier_sid)	# the compacted context gets every notice again
 		hard = limits_for(tp)[0]
-		msg = message(ctx, path=tp, protocol=proto)	# computed first: the one hard-limit reminder
+		own = self_compacts(sid, provider_for(tp))
+		msg = message(ctx, path=tp, protocol=proto, own=own)	# computed first: the one hard-limit reminder
 		guard_msg = guard_notice(data, hard)
 		if guard_msg and _first_hook(tier_sid, "critical"):	# prompt-hook carries the same line
 			msg = "\n".join(x for x in (msg, guard_msg) if x)
+		hint = self_compaction_hint(tier_sid, ctx, hard) if own else None
+		if hint:
+			msg = "\n".join(x for x in (msg, hint) if x)
 		if state_msg:
 			msg = "\n".join(x for x in (state_msg, msg) if x)
 		elif proto == "antigravity":

@@ -25,7 +25,7 @@ def _usage(events, stats_rows=None):
 		_task_events_with_run_tokens=lambda evs, *a: evs, _task_events_with_run_seconds=lambda evs: evs)
 	fake = SimpleNamespace(
 		M=SimpleNamespace(CONFIG={}, STATE=os.devnull, LEDGER=os.devnull, PROJECT=os.devnull),
-		P=SimpleNamespace(PROVIDERS={}, DEFAULT_PROVIDER="", estimate_usd=lambda *a: 0.0, has_session_prefix=lambda s: False,
+		P=SimpleNamespace(PROVIDERS={}, DEFAULT_PROVIDER="", estimate_usd=lambda *a: 0.0, unpriced=lambda *a: [], mark_unpriced=lambda *a: None, has_session_prefix=lambda s: False,
 		                  infer_provider_from_model=lambda m: "", model_tiers=lambda *a: {}, premium_tier=lambda *a: "", family_tier=lambda m: ""),
 		ledger=SimpleNamespace(ledger_events=lambda _all: events, epoch=_epoch, task_token_summary=lambda evs: {}),
 		reporting=SimpleNamespace(jsonl=lambda path: []))
