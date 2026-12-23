@@ -40,7 +40,7 @@ def make(kit_dir):
 	working folder), its merged configuration and its state folder. Nothing is written."""
 	kit_dir = os.path.abspath(kit_dir)
 	path = folders.project_dir(kit_dir)
-	config = config_mod.load_config(path, kit_dir)
+	config = folders.usable(path, config_mod.load_config(path, kit_dir))
 	return Project(path, kit_dir, config, folders.state_dir(path, config))
 
 
@@ -64,5 +64,8 @@ def registry_of(kit_dir, config=None, state=None, home=None):
 		config = config_mod.load_config(home, kit_dir)
 	if not config.get("projects"):
 		return None
-	from smk.project import registry
+	from smk.project import names, registry
+	entries = config["projects"]
+	if isinstance(entries, dict) and all(names.name_only(e) for e in entries.values()):
+		return None	# names without folders route nothing
 	return registry.Registry(home, state or folders.state_dir(home, config), config, folders.env_rag_dir())

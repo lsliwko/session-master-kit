@@ -14,11 +14,14 @@ def enabled():
 	return guard is True or guard in ("read-only", "deny") or home.CONFIG.get("git") in ("read-only", "deny")
 
 
+AGENT_ENV = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SESSION_MASTER_PROJECT_ID")	# set in the processes of a started agent
+
+
 @contextmanager
-def _master(session_id=None):
-	"""Hold the claim lock while checking identity and changing the permit."""
-	if any(os.environ.get(k) for k in ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SESSION_MASTER_PROJECT_ID")):
-		raise KitError("The Git gate is master-only.")
+def master_only(what="The Git gate", session_id=None):
+	"""Hold the claim lock while checking identity and changing the permit; WHAT names the caller in a refusal."""
+	if any(os.environ.get(k) for k in AGENT_ENV):
+		raise KitError(what + " is master-only.")
 	me = processes.session_pid()
 	os.makedirs(os.path.dirname(master_lock.GUARD), exist_ok=True)
 	with open(master_lock.GUARD, "a+") as guard:
@@ -26,7 +29,7 @@ def _master(session_id=None):
 		lock = master_lock.read_lock() or {}
 		if (not me or not lock.get("name") or processes.owner_state(lock) != "alive"
 		    or master_lock.owner_mismatch(lock, me, session_id)):
-			raise KitError("The Git gate requires a live master claim by this session.")
+			raise KitError(what + " requires a live master claim by this session.")
 		yield {key: lock.get(key) for key in ("pid", "lstart", "fence_token")}
 
 
@@ -40,7 +43,7 @@ def open_gate(scope, minutes):
 	"""Replace any outstanding permit with one for the current master claim."""
 	if not enabled():
 		raise KitError('Enable "git_guard": true in the home project configuration first.')
-	with _master() as owner:
+	with master_only() as owner:
 		permit = dict(owner=owner, scope=scope, expires=int(time.time()) + 60 * minutes)
 		path = os.path.join(home.STATE, "git-gate.json")
 		locking.write_json(path, permit)
@@ -56,7 +59,7 @@ def consume(command, session_id):
 	path = os.path.join(home.STATE, "git-gate.json")
 	if not os.path.isfile(path):
 		return False
-	with _master(session_id) as owner:
+	with master_only(session_id=session_id) as owner:
 		permit = locking.read_json(path, {})
 		if not isinstance(permit, dict) or permit.get("owner") != owner:
 			return False

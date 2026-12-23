@@ -354,7 +354,7 @@ class Copies(unittest.TestCase):
 		self.assertEqual(rc, 1, out)
 		self.assertNotIn("Traceback", out)
 		self.assertEqual(snapshot(self.R), before)
-		self.assertFalse(any(n.endswith(".smk-tmp") for _, _, fn in os.walk(self.R) for n in fn))
+		self.assertFalse(any(".tmp." in n for _, _, fn in os.walk(self.R) for n in fn))
 
 	def test_copy_with_pre_1980_mtime(self):
 		"""A source file with a modification time before 1980 is copied and merged back."""

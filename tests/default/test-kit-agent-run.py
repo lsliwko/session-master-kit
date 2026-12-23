@@ -463,9 +463,10 @@ print("diagnostic output", file=sys.stderr)
 			spawn = use(mock.patch.object(subprocess, "Popen"))
 			kill = use(mock.patch.object(pc, "kill_agent_tree"))
 			gone = use(mock.patch.object(pc, "group_gone"))
+			use(mock.patch.object(time, "sleep"))
 			emit = use(mock.patch.object(runner.signals, "emit"))
 			observe = use(mock.patch.object(runner.registry, "observe_run", return_value={}))
-			for job in ("normal", "confirmed", "double", "group"):
+			for job in ("normal", "confirmed", "late", "double", "group"):
 				with self.subTest(job=job), contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
 					master.write_procs([dict(kind="agent", agent=job, owner="test", project_id="home")])
 					proc = spawn.return_value = mock.Mock(pid=43, returncode=None, stdin=None, stdout=None, stderr=None)
@@ -478,6 +479,7 @@ print("diagnostic output", file=sys.stderr)
 						return proc.returncode
 
 					proc.wait.side_effect = wait
+					gone.side_effect = [False, False, True] if job == "late" else None
 					gone.return_value = job == "confirmed"
 					for spy in (kill, gone, emit, observe):
 						spy.reset_mock()
@@ -487,14 +489,14 @@ print("diagnostic output", file=sys.stderr)
 					if rc:
 						proc.wait.assert_called_with(timeout=5)
 					self.assertEqual(kill.call_count, int(job != "normal"))
-					self.assertEqual(gone.call_count, int(job in ("confirmed", "group")))
+					self.assertEqual(gone.call_count, {"confirmed": 1, "late": 3, "group": 100}.get(job, 0))
 					self.assertNotIn("stopped process group", err.getvalue())
 					entry, = self.registry()
 					self.assertIsNone(entry["launcher_pid"])
 					history = [row for row in self.stats() if row["job"] == job]
 					events = [call.args[0] for call in emit.call_args_list]
 					ended = [call for call in observe.call_args_list if call.kwargs.get("ended")]
-					if job in ("normal", "confirmed"):
+					if job in ("normal", "confirmed", "late"):
 						self.assertTrue(entry["worker_exit"])
 						self.assertEqual([(row["status"], row["exit"]) for row in history], [("SUCCESS" if not rc else "TIMEOUT", rc)])
 						self.assertEqual(events, ["worker_started", "worker_exited"])

@@ -12,15 +12,15 @@ RESERVED = LIVE + ("UNKNOWN", "REGISTERED")
 FINAL = ("DONE", "FAILED", "PARTIAL", "BLOCKED", "CANCELLED", "STOPPED")
 
 
-def resolve(entry, project, root=None, line=None, now=None, probe=None):
-	"""Separate observed execution from the reported result and the owner's session."""
+def resolve(entry, project, root=None, line=None, now=None, probe=None, locate=None):
+	"""Separate observed execution from the reported result and the owner's session. LOCATE(entry) names the status file (default: below PROJECT)."""
 	now = time.time() if now is None else now
 	if probe is None:
 		from smk.session.identity import identity_state
 		probe = lambda row: identity_state(row.get("pid"), row.get("lstart"))
 	if line is None and not entry.get("archived"):	# an archived attempt is settled without its status file
 		path = entry.get("status")
-		line = PC.latest_agent_status(os.path.join(project, path), decorated=True) if isinstance(path, str) and path else None
+		line = PC.latest_agent_status(locate(entry) if locate else os.path.join(project, path), decorated=True) if isinstance(path, str) and path else None
 	line = line or entry.get("final") or ""
 	match = re.match(r"^STATUS:\s*(\w+)\b", line, re.I)
 	report = match[1].upper() if match else entry.get("outcome")
@@ -96,6 +96,7 @@ def resolve(entry, project, root=None, line=None, now=None, probe=None):
 
 def reconcile(entries, rows, titles, now, fence):
 	"""Compare measured execution and stored task disposition without changing either store."""
+	from smk.agents.status_files import entry_key
 	drift = []
 	live = set()
 	for entry, facts in entries:
@@ -111,7 +112,7 @@ def reconcile(entries, rows, titles, now, fence):
 			drift.append(dict(agent=job, reason="unassigned"))
 		for tid in tasks:
 			meta = titles.get(tid, {})
-			if not meta.get("open") or meta.get("project_id", "home") != entry.get("project_id", "home"):
+			if not meta.get("open") or meta.get("project_id", "home") != entry_key(entry):
 				drift.append(dict(agent=job, task=tid, reason="closed-or-unmatched"))
 			elif meta.get("ledger_status", "").lower().startswith(("paused", "blocked", "hold", "waiting", "done")):
 				drift.append(dict(agent=job, task=tid, reason="held-with-worker"))

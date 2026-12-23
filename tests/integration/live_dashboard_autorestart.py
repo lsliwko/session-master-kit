@@ -129,7 +129,7 @@ class Dash:
 	def pid(self):
 		"""The pid the running server wrote to its pid file, else None."""
 		try:
-			with open(os.path.join(self.kit, ".state", "dashboard-%d.pid" % self.port), encoding="utf-8") as f:
+			with open(os.path.join(tkit.kit_state(self.kit, self.env), "dashboard-%d.pid" % self.port), encoding="utf-8") as f:
 				return int(f.read().strip())
 		except (OSError, ValueError):
 			return None
@@ -184,7 +184,7 @@ c.version("90.4.0")
 time.sleep(14)
 ok(a.server_id() == sid0 and a.pid() == pid0, "no change: same server process after several checks")
 
-pending = os.path.join(a.kit, ".state", "install.pending")
+pending = os.path.join(tkit.kit_state(a.kit, a.env), "install.pending")
 with open(pending, "w") as f:
 	f.write("upgrade")
 a.patch("m1")

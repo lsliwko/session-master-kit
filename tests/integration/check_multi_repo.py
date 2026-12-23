@@ -54,12 +54,12 @@ def check_parallel_agents():
 		for tool in ("code-search.py", "doc-search.py"):
 			run(tool, "index", "--project", "all")
 		jobs = {"alpha": ("t1-ajob", "1", beta), "beta": ("t2-bjob", "2", alpha)}
+		agents, status = {}, {"alpha": alpha / "docs" / "agent-status", "beta": beta / "handbook" / "agent-status"}
 		for key, (job, task, _) in jobs.items():
 			run("master.py", "brief", job.split("-", 1)[1], "--task", task, "--provider", "claude", "--kind", "code")
-		agents = {}
 		for key, (job, task, other) in jobs.items():
 			own = dict(env, FAKE_JOB=job, FAKE_OTHER="beta" if key == "alpha" else "alpha", FAKE_OTHER_FOLDER=str(other))
-			agents[key] = subprocess.Popen([sys.executable, "-I", str(kit / "master.py"), "agent-run", job, str(kit / "briefs" / (job + ".md")),
+			agents[key] = subprocess.Popen([sys.executable, "-I", str(kit / "master.py"), "agent-run", job, str(status[key] / "briefs" / (job + ".md")),
 			                                "--provider", "claude", "--task", task, "--kind", "code"], cwd=str(home), env=own,
 			                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 		results = {}
@@ -95,9 +95,9 @@ def check_parallel_agents():
 			if failed:
 				return "FAIL", "%s: %s; seen %s" % (key, ", ".join(failed), json.dumps(seen)[:1500])
 		for repo, files in before.items():
-			if FIXTURE.tree(repo) != files:
+			if {n: t for n, t in FIXTURE.tree(repo).items() if "agent-status/" not in n} != files:
 				return "FAIL", "files changed in " + repo.name
-	return "PASS", "two agent-run jobs in parallel, 11 isolation checks each, both repositories unchanged"
+	return "PASS", "two agent-run jobs in parallel, 11 isolation checks each, both repositories unchanged except their status folders"
 
 
 CHECKS = [("multi-repo-parallel-agents", check_parallel_agents)]

@@ -1,7 +1,7 @@
 """Handlers of the commands about the master session: claim, status, who, posts and inbox, hooks, keep-awake, demos, file locks, handover, context."""
 import sys
 
-from smk.base import signals
+from smk.base import signals, timefmt
 from smk.agents import demos
 from smk.agents import workdirs
 from smk.base import platform_compat as PC
@@ -22,6 +22,7 @@ from smk.session import inbox
 from smk.session import keepawake
 from smk.session import master_lock
 from smk.session import processes
+from smk.session import write_places
 
 
 def cmd_claim(name, a):
@@ -69,6 +70,28 @@ def cmd_git_gate(name, args):
 		return table.NO_MATCH
 	git_gate.open_gate(scope, minutes)
 	print(f"Home Git gate open for one {scope if scope != 'both' else 'commit or push'} within {minutes} min.")
+
+
+def cmd_write_allow(name, args):
+	"""List, add or end the places outside docs, tools and code where agents may write because the user asked for it."""
+	project, hours = options._opt(args, "--project"), options._opt(args, "--hours", "24")
+	remove = "--remove" in args
+	args = [a for a in args if a != "--remove"]
+	try:
+		hours = float(hours)
+	except ValueError:
+		return table.NO_MATCH
+	if not args and not remove:
+		for r in write_places.permits():
+			print("[%s] %s until %s: %s" % (r["project"], r["path"], timefmt.format_local(r["until"]), r["reason"]))
+		return None
+	if len(args) != (1 if remove else 2) or args[0].startswith("-"):
+		return table.NO_MATCH
+	if remove:
+		print("Permit ended." if write_places.withdraw(args[0], project) else "No permit for that path.")
+	else:
+		row = write_places.allow(args[0], args[1], hours, project)
+		print("Agents may write %s in project %s until %s." % (row["path"], row["project"], timefmt.format_local(row["until"])))
 
 
 def cmd_post(name, a):
@@ -196,7 +219,7 @@ def cmd_after_demo_clear(name, a):
 
 def cmd_demo_open(name, a):
 	"""demo-open [--any]: exit 0 when a demo GAME process is open (not just a demo script); prints it."""
-	m = demos.busy_matches(games_only="--any" not in a)
+	m = demos.busy_matches(games_only="--any" not in a, key=demos.demo_project())
 	print(f"open: {m[0][1]}" if m else "none open")
 	sys.exit(0 if m else 1)
 

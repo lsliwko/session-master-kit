@@ -1,7 +1,8 @@
 """The hook process of the SMK server (the table of hook names: smk/session/hook_calls.py). On POSIX that process imports the
 hook code once and forks one child per call (a few ms instead of a Python start); the child takes the caller's environment,
-folder, stdin and parent pid, runs the hook and sends back its exit code and output. Windows has no fork: the server runs the
-hook script as a child process instead."""
+folder, stdin and parent pid, runs the hook and sends back its exit code and output. Modules keep what they read from the
+environment while they are imported, so the process records those variables; a call with other values goes to another hook process.
+Windows has no fork: the server runs the hook script as a child process instead."""
 import io
 import os
 import signal
@@ -9,12 +10,23 @@ import socket
 import sys
 import time
 
-from smk.session.hook_calls import GUARDS, HOOKS, QUEUED, SEPARATOR, log, recv_msg, send_msg, split_body	# noqa: F401 (names of the hook clients)
+from smk.session.hook_calls import GUARDS, HOOKS, NAME_HEADER, QUEUED, join_body, log, recv_msg, send_msg	# noqa: F401 (names of the hook clients)
 
-# Imported once to warm the imports they pull in. The hook scripts run their code again in each child under their own module name
-# (kit_loader.load without `shared`), so values read from the environment at import time come from the caller, not the server.
+# Imported once; every child starts with these modules and all they pull in, with the values they read at import (_READ).
 _PRELOAD = ("before_tool", "agent", "stop", "prompt", "after_tool", "session_start", "events", "write_gate", "agent_brief",
             "main_context", "context_cap", "reread_guard", "codex_patch", "statusline")
+_READ = {}	# environment variables read during the preload -> value then (None: not set)
+_FOLDERS = {}	# project folders as configured -> resolved folder during the preload
+
+
+class _Recording(type(os.environ)):
+	"""Class of os.environ during the preload: notes every variable that is looked up."""
+
+	def __getitem__(self, name):
+		"""The value of NAME, as without the recording."""
+		_READ.setdefault(name, None)
+		_READ[name] = value = super().__getitem__(name)
+		return value
 
 
 def run_here(kit, name, stdin_bytes, args=()):
@@ -58,8 +70,10 @@ def run_here(kit, name, stdin_bytes, args=()):
 def _child(conn, kit):
 	"""In the forked child: one hook call on CONN, then exit."""
 	try:
-		send_msg(conn, {"pid": os.getpid()})
+		send_msg(conn, {"pid": os.getpid(), "read": _READ, "folders": _FOLDERS})
 		req = recv_msg(conn)
+		if req is None:	# the caller has other values of the variables in _READ, or a project folder moved: another hook process takes the call
+			return
 		t0 = time.perf_counter()
 		os.environ.clear()
 		os.environ.update(req["env"])
@@ -86,11 +100,15 @@ def _child(conn, kit):
 def zygote(kit, fd):
 	"""Main loop of the hook process: import the hook code, then fork one child per connection received on the socket FD."""
 	from importlib import import_module
+	plain, os.environ.__class__ = os.environ.__class__, _Recording
 	for mod in _PRELOAD:
 		try:
 			import_module("smk.hooks." + mod)
 		except Exception:
 			pass
+	os.environ.__class__ = plain
+	projects = getattr(sys.modules.get("smk.session.home"), "PROJECTS", None)
+	_FOLDERS.update(projects.configured if projects else {})
 	ctrl = socket.socket(fileno=fd)
 	signal.signal(signal.SIGCHLD, signal.SIG_IGN)	# children are reaped by the system
 	while True:

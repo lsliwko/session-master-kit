@@ -20,10 +20,9 @@ _CODE_EXTS = (".java", ".kt", ".scala", ".ts", ".tsx", ".js", ".jsx", ".go", ".r
 def _agent_texts(e):
 	"""Texts of an agent's status file and brief (used to match files and tasks)."""
 	out = []
-	paths = [status_files.status_abspath(e.get("status"))]
-	bd = status_files.briefs_dir()
-	if bd and e.get("agent"):
-		paths.append(os.path.join(home.REPO, bd, e["agent"] + ".md"))
+	paths = [status_files.status_abspath(e)]
+	if e.get("agent"):
+		paths.append(status_files.find_brief(e["agent"], status_files.entry_key(e)) or "")
 	for p in paths:
 		try:
 			with open(p, encoding="utf-8", errors="replace") as f:
@@ -33,12 +32,16 @@ def _agent_texts(e):
 	return "\n".join(out)
 
 
-def code_agents(paths=()):
-	"""9.6.0. RUNNING agents whose status file or brief
+def _source_names(key):
+	"""Pattern of the source file names of project KEY: `tooling.code_exts`, else the common languages."""
+	return re.compile(r"[\w$-]+(?:%s)(?![\w])" % "|".join(re.escape(x) for x in home.tooling("code_exts", key) or _CODE_EXTS))
+
+
+def code_agents(paths=(), key=None):
+	"""9.6.0. RUNNING agents (of project KEY when given) whose status file or brief
 	names one of PATHS (file name or class name) -> (agent, "touch", names); other RUNNING agents that name any source file with a
-	TOOLING["code_exts"] extension -> (agent, "code", names)."""
-	exts = tuple(home.TOOLING.get("code_exts") or _CODE_EXTS)
-	ext_re = re.compile(r"[\w$-]+(?:%s)(?![\w])" % "|".join(re.escape(x) for x in exts))
+	`tooling.code_exts` extension of their project -> (agent, "code", names)."""
+	patterns = {}
 	names = set()
 	for p in paths:
 		b = os.path.basename(p)
@@ -49,45 +52,69 @@ def code_agents(paths=()):
 	for e in running.read_procs():
 		if e.get("kind") != "agent" or e.get("archived") or registry.agent_state(e) not in registry.execution.RESERVED:
 			continue
+		project = e.get("project_id") or "home"
+		if home.PROJECTS and key not in (None, project):
+			continue
+		if project not in patterns:
+			patterns[project] = _source_names(project)
 		txt = _agent_texts(e)
 		hit = sorted(n for n in names if re.search(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])", txt))
 		if hit:
 			out.append((e.get("agent", "?"), "touch", hit[:5]))
 		else:
-			code = sorted(set(ext_re.findall(txt)))
+			code = sorted(set(patterns[project].findall(txt)))
 			if code:
 				out.append((e.get("agent", "?"), "code", code[:3]))
 	return out
 
 
-def build_hint():
-	"""After agent-done / claim: no code agent RUNNING and the build check (TOOLING["build_check"], argv run in the project) says
-	stale (exit 1) -> one line "compile now". Silent when not configured, fresh, a code agent still runs, or MASTER_NO_BUILD_CHECK=1."""
-	cmd = home.TOOLING.get("build_check")
-	if not cmd or os.environ.get("MASTER_NO_BUILD_CHECK") == "1":
+def build_hint(key=None):
+	"""After agent-done (KEY = the project of the agent) / claim (None = every project): no code agent of the project RUNNING and its
+	build check (`tooling.build_check`, argv run in the project) says stale (exit 1) -> one line "compile now". Silent when not
+	configured, fresh, a code agent still runs, or MASTER_NO_BUILD_CHECK=1."""
+	if os.environ.get("MASTER_NO_BUILD_CHECK") == "1":
 		return
-	run = code_agents()
+	for project in ([key] if key else home.PROJECTS.rows) if home.PROJECTS else ["home"]:
+		_build_hint(project)
+
+
+def _build_hint(key):
+	"""build_hint() for one project; the lines of an added project start with its key."""
+	cmd = home.tooling("build_check", key)
+	if not cmd:
+		return
+	tag = "" if key == "home" else "[%s] " % key
+	run = code_agents(key=key)
 	if run:
-		print("build: not checked, code agent(s) still RUNNING: %s (compile the main build when the last one finishes)"
+		print(tag + "build: not checked, code agent(s) still RUNNING: %s (compile the main build when the last one finishes)"
 		      % ", ".join(a for a, k, n in run[:5]))
 		return
 	try:	# 9.7.0: an agent nobody registered is invisible to code_agents(); a fresh UNREGISTERED status file may be one editing code
 		active = [os.path.splitext(os.path.basename(p))[0] for p, t, quiet, k in status_files.unregistered_status_files()
-		          if k == "UNREGISTERED" and not quiet]
+		          if k == "UNREGISTERED" and not quiet and _may_belong(p, key)]
 	except Exception:
 		active = []
 	if active:
-		print("build: not checked, UNREGISTERED agent status file(s) updated in the last hour: %s (agent-add them, or wait until they "
+		print(tag + "build: not checked, UNREGISTERED agent status file(s) updated in the last hour: %s (agent-add them, or wait until they "
 		      "end with STATUS:, then compile)" % ", ".join(active[:5]))
 		return
 	try:
-		r = subprocess.run(list(cmd), cwd=home.REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+		root, env = home.REPO, None
+		if home.PROJECTS:
+			root, env = home.PROJECTS.folder(key), dict(os.environ, SESSION_MASTER_PROJECT_ID=key)
+		r = subprocess.run(list(cmd), cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
 	except Exception as ex:
-		print("build: check failed to run (%s)" % PC.subprocess_error(ex))
+		print(tag + "build: check failed to run (%s)" % PC.subprocess_error(ex))
 		return
 	if r.returncode == 1:
 		first = (r.stdout.decode("utf-8", "replace").strip().splitlines() or ["stale"])[0][:160]
-		print("BUILD STALE and no code agent RUNNING -> compile the main build now (%s) | %s" % (home.TOOLING.get("build_cmd") or "your build", first))
+		print(tag + "BUILD STALE and no code agent RUNNING -> compile the main build now (%s) | %s" % (home.tooling("build_cmd", key) or "your build", first))
+
+
+def _may_belong(path, key):
+	"""True when the unregistered status file PATH can be of an agent of project KEY: it lies in that project, or at the home, where the
+	agents of every project may write theirs."""
+	return not home.PROJECTS or home.PROJECTS.of(os.path.join(home.REPO, path)) in (None, "home", key)
 
 
 def context_cap_installed(prov=None):

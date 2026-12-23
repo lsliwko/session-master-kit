@@ -12,7 +12,7 @@ import tempfile
 import time
 from smk.base import signals, timefmt
 from smk.session import identity, observations, processes, running
-from smk.agents import launch, registry, results, status_files
+from smk.agents import launch, registry, results, status_files, workdirs
 
 
 def _ground_rules(outputs, override):
@@ -62,7 +62,7 @@ def _record(job, fields, reopen=False, new_run=None, expected_run=None):
 		                or entry.get("external") and not entry.get("done")):
 			raise ValueError("conflicting run ID or external registration")
 		if reopen:
-			path = Path(M.status_abspath(fields.get("status") or entry.get("status")) or Path(fields["work_dir"]) / "status.md")
+			path = Path(M.status_abspath(dict(entry, status=fields.get("status") or entry.get("status")), strict=True) or Path(fields["work_dir"]) / "status.md")
 			status_files.registered_status(path, entry)
 			last = M.PC.latest_agent_status(path, decorated=True) or ""
 			if (fields.get("job_kind") != "sweep" or path.exists()) and not last.endswith("Follow-up started."):
@@ -268,7 +268,7 @@ def _run(opts, queued=()):
 		raise ValueError(f"{provider.NAME}: agent jobs not supported")
 	if opts.provider and M.P.canonical_provider(opts.provider) != provider.NAME:
 		raise ValueError("provider conflicts with saved session")
-	cache = Path(M._work_root() or Path(M.STATE) / "agents")
+	cache = Path(workdirs.agents_folder())
 	work = Path(entry.get("work_dir") or opts.work_dir or cache / opts.job).expanduser().absolute()
 	if previous:
 		work = Path(previous["work"])
@@ -289,15 +289,20 @@ def _run(opts, queued=()):
 		raise ValueError(f"{provider.NAME}: {warning}")
 	runtime = _runtime_seconds(opts, provider)
 	tasks = launch.tasks_for(opts.job, opts.task, entry, follow_up)
-	key = M.project_for_tasks(tasks, entry.get("project_id"))
-	if entry.get("project_id", key) != key:
+	# --task tells the project of an entry that does not say it
+	registered = M.entry_key(entry if entry.get("tasks") or entry.get("status_base") else dict(entry, tasks=tasks)) if entry else None
+	key = M.project_for_tasks(tasks, registered)
+	if registered not in (None, key):
 		raise ValueError("task assignment conflicts with registered project")
 	if M.PROJECTS and M.PROJECTS.selected and key != M.PROJECTS.selected:
 		raise ValueError("project conflicts with registered job")
 	target = M.PROJECTS.folder(key) if M.PROJECTS else M.PROJECT
 	saved_root = (previous or saved).get("root") if follow_up else None
+	if saved_root and M.PROJECTS and key != "home" and Path(saved_root).resolve() == Path(M.PROJECTS.folder("home")).resolve():
+		saved_root = None	# the job moved with its project: it resumes in that project's folder
 	root = Path(saved_root or opts.root or entry.get("status_root") or os.environ.get("AGENT_ROOT") or target).expanduser().absolute()
-	if M.PROJECTS and (M.PROJECTS.of(str(root)) or "home") != key:
+	copy = workdirs.in_own_work(str(root), opts.job)	# of an added project
+	if M.PROJECTS and (M.PROJECTS.of(str(root)) or "home") != key and not copy:
 		raise ValueError("working directory conflicts with registered project")
 	if entry.get("status_root") and Path(entry["status_root"]).resolve() != root.resolve():
 		raise ValueError("working directory conflicts with registered status file")
@@ -311,36 +316,44 @@ def _run(opts, queued=()):
 		if M.PROJECTS.of(str(work)) not in (None, "home"):
 			raise ValueError("work folder inside added project")
 		if key != "home":
-			header = M.PROJECTS.instructions(key).encode()
+			plain = M.PROJECTS.instructions(key).encode()
+			header = M.PROJECTS.instructions(key, str(root)).encode() if copy else plain
 			if not brief.startswith(header):
-				brief = header + brief
+				brief = header + brief.removeprefix(plain)
 	text = brief.decode("utf-8-sig", errors="replace")
 	named = status_files.status_res()[0].findall(text.replace(os.sep, "/")) if not previous else []
 	status = status_files.clean_status_path(entry.get("status"))
 	status_root = root if root != Path(target) else None
-	status = status_files.copy_status_path(opts.job, status_root, status) or status
+
+	def located(path):
+		"""Absolute path of the status file PATH of this job, for a registered one as its entry names files."""
+		if path and entry.get("status"):
+			return M.status_abspath(dict(entry, status=path, tasks=entry.get("tasks") or tasks), strict=True)
+		return M.status_abspath(path)
+
+	status = status_files.copy_status_path(opts.job, status_root, status, key) or status
 	if opts.status:
-		requested = status_files.copy_status_path(opts.job, status_root, opts.status) or str(opts.status.absolute())
-		if status and Path(M.status_abspath(status)).resolve() != Path(requested).resolve():
+		requested = status_files.copy_status_path(opts.job, status_root, opts.status, key) or str(opts.status.absolute())
+		if status and Path(located(status)).resolve() != Path(requested).resolve():
 			raise ValueError("status file conflicts with registered job")
 		status = requested
 	from_brief = named and not status
 	for path in named:
-		declared = status_files.copy_status_path(opts.job, status_root, path) or path
-		if status and Path(M.status_abspath(status)).resolve() != Path(M.status_abspath(declared)).resolve():
+		declared = status_files.copy_status_path(opts.job, status_root, path, key) or path
+		if status and Path(located(status)).resolve() != Path(located(declared)).resolve():
 			raise ValueError("brief status file conflicts with registered job or --status")
 		status = status or declared
 	if not status and (provider.AGENT_REQUIRES_STATUS or status_root):
-		status = os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), opts.job + ".md")
-	copied = status_files.copy_status_path(opts.job, status_root, status)
+		status = status_files.default_status(opts.job, key, copy=bool(status_root))
+	copied = status_files.copy_status_path(opts.job, status_root, status, key)
 	status = copied or status
 	if from_brief and not copied:
-		status_dir = Path(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status")).resolve()
-		if Path(M.status_abspath(status)).resolve().parent != status_dir:
+		status_dir = Path(M.status_dir(key)).resolve()
+		if Path(status_files.validate_status(status, opts.job, key) if key != "home" else M.status_abspath(status)).resolve().parent != status_dir:
 			raise ValueError("brief status file is outside the configured status directory")
 	if status and not copied and not entry.get("status"):
-		status = status_files.validate_status(status, opts.job)
-	launch.check_copy(text, target, root, work, index, status, opts.job)
+		status = status_files.validate_status(status, opts.job, key)
+	launch.check_copy(text, target, root, work, index, located(status), opts.job, key)
 	prompt = provider.agent_prompt(work)
 	report = work / "report.md"
 	if follow_up:
@@ -386,7 +399,7 @@ def _run(opts, queued=()):
 	outputs = {p.resolve() for p in (prompt, report, log)}
 	outputs.update((work / name).resolve() for name in provider.AGENT_OUTPUTS)
 	if follow_up or status:
-		status_path = Path(M.status_abspath(status) or work / "status.md").resolve()
+		status_path = Path(located(status) or work / "status.md").resolve()
 		if status_path in outputs:
 			raise ValueError("status file conflicts with a job output")
 		outputs.add(status_path)
@@ -402,7 +415,7 @@ def _run(opts, queued=()):
 	index.mkdir(parents=True, exist_ok=True)
 	args = provider.agent_start_args(args, start, str(root), str(work))
 	if status:
-		Path(M.PC.checked_write_path(M.status_abspath(status))).parent.mkdir(parents=True, exist_ok=True)
+		Path(M.PC.checked_write_path(located(status))).parent.mkdir(parents=True, exist_ok=True)
 	# Never overwrite an earlier report if its results could not be saved.
 	M._submod("job_results").keep_run(opts.job, work)
 	env = provider.agent_environment(_environment(root, work, index), M.CONFIG)
@@ -419,12 +432,14 @@ def _run(opts, queued=()):
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
 	if copied:
 		context["status_root"] = str(root)
+	if M.PROJECTS:
+		context["project_id"] = key
 	run = _record(opts.job, dict(agent_run=details, owner=owner, tasks=tasks, status=status, worker_rc=None, provider=provider.NAME, work_dir=str(work), log=str(log),
 	                            agent_id=session, requested_model=model, observed_model=model if follow_up or provider.AGENT_REQUIRES_STATUS else None,
 	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
 	                            worker_pid=None, worker_lstart=None, worker_exit=None, followup_from=source_run,
 	                            observed_effort=effort, launch_effort=effort, job_kind=kind, **context),
-	              reopen=follow_up or bool(entry.get("agent_run") or entry.get("done") or (entry and status_files.status_final(status))),
+	              reopen=follow_up or bool(entry.get("agent_run") or entry.get("done") or (entry and status_files.status_final(located(status)))),
 	              new_run=(opts.run_id if not queued else None) or os.urandom(12).hex(),
 	              expected_run=entry.get("run_id"))["run_id"]
 	opts.claim = run
@@ -468,7 +483,7 @@ def _run(opts, queued=()):
 
 	opts.stop()
 	if provider.AGENT_STARTUP == "response":
-		rc, observed, stats = provider.run_agent(command, root, env, prompt, report, log, M.status_abspath(status),
+		rc, observed, stats = provider.run_agent(command, root, env, prompt, report, log, located(status),
 		                                         kind, session, record, deadline, launch.check_quota, opts.stop)
 		if "tokens" not in stats:
 			stats = dict(_run_stats(provider, log), **stats)
@@ -532,7 +547,7 @@ def _run_chain(opts):
 				return rc
 			if not reason and not ended.get("agent_id"):
 				reason = "The run did not report a resumable session ID."
-			status = M.status_last(ended.get("status")).upper().split()
+			status = M.status_last(ended).upper().split()
 			if not reason and (ended.get("archived") or status[:2] in (["STATUS:", "STOPPED"], ["STATUS:", "CANCELLED"])):
 				reason = "The agent was stopped or archived."
 			if reason:
@@ -562,7 +577,7 @@ def _run_chain(opts):
 		entry = messages._entry(opts.job) or {}
 		if opts.claim and entry.get("run_id") == opts.claim and entry.get("launcher_pid") == os.getpid() and entry.get("worker_exit"):
 			entry = _record(opts.job, dict(launcher_pid=None), expected_run=entry["run_id"])
-			path = M.status_abspath(entry.get("status"))
+			path = M.status_abspath(entry)
 			done = status_files.status_final(path, decorated=True)
 			sweep = entry.get("job_kind") == "sweep" and not (path and os.path.exists(path))
 			signals.emit("worker_exited", agent=opts.job, tasks=entry.get("tasks", []), run_id=entry["run_id"])

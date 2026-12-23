@@ -63,7 +63,7 @@ def service_line(out):
 def sidecar():
 	"""The dashboard record of this port."""
 	try:
-		with open(os.path.join(KIT, ".state", "dashboard-%d.pid.json" % PORT), encoding="utf-8") as f:
+		with open(os.path.join(tkit.kit_state(KIT, ENV), "dashboard-%d.pid.json" % PORT), encoding="utf-8") as f:
 			return json.load(f)
 	except (OSError, ValueError):
 		return {}
@@ -167,7 +167,7 @@ from smk.base import platform_compat as PC  # noqa: E402
 sys.path.pop(0)
 rec = sidecar()
 rec["owner"] = {"name": "OLD", "fence": 1, "pid": sleeper.pid, "lstart": PC.fresh_process_row(sleeper.pid)["start"]}
-with open(os.path.join(KIT, ".state", "dashboard-%d.pid.json" % PORT), "w", encoding="utf-8") as f:
+with open(os.path.join(tkit.kit_state(KIT, ENV), "dashboard-%d.pid.json" % PORT), "w", encoding="utf-8") as f:
 	json.dump(rec, f)
 code, out = cli("claim", "M2")
 line = service_line(out)

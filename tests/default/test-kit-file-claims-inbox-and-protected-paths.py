@@ -77,6 +77,7 @@ class Proj:
 		self.root = os.path.join(TMP, "p%d" % Proj.n)
 		self.state = os.path.join(TMP, "s%d" % Proj.n)
 		os.makedirs(os.path.join(self.root, "docs", "agent-status"))
+		os.makedirs(os.path.join(self.root, "src"))	# agents may not make a new top folder
 		os.makedirs(self.state)
 		self.kit = os.path.join(self.root, "session-master-kit")
 		tkit.copy_kit(self.kit, KIT_SRC, skip=("__pycache__", "plugins", ".state", "session-master-config.json", "session-master.json", ))
@@ -229,6 +230,38 @@ class ModuleUnits(unittest.TestCase):
 			self.assertFalse(M.writes_protected("cp docs/handover.md /tmp/x"))
 			self.assertFalse(M.writes_protected("cat docs/handover.md"))
 			self.assertTrue(M.writes_protected("sed -i s/a/b/ docs/handover.md"))
+
+	def test_protected_path_under_another_name(self):
+		"""Links and the second mount point of the macOS data volume lead to the same protected file and to the history folder next to it."""
+		M, repo = self.M, os.path.join(os.path.realpath(TMP), "named repo")
+		os.makedirs(os.path.join(repo, "docs", "log.jsonl.history"))
+		names = [repo, "/System/Volumes/Data" + repo]
+		try:
+			os.symlink(repo, repo + " link", target_is_directory=True)
+			os.symlink(os.path.join(repo, "docs", "log.jsonl"), os.path.join(repo, "file link"))
+			names.append(repo + " link")
+		except OSError:
+			pass
+		with mock.patch.object(M, "REPO", repo), mock.patch.object(M, "PROTECTED_FILES", ("docs/log.jsonl",)):
+			for name in names:
+				if os.path.isdir(name):
+					for path in ("log.jsonl", "log.jsonl.history", "log.jsonl.history/1.jsonl"):
+						self.assertTrue(M._is_protected_path("%s/docs/%s" % (name, path)), (name, path))
+					for path in ("log.jsonl.bak", "log.jsonl.history.bak", "log.jsonl/x", "1.jsonl"):
+						self.assertFalse(M._is_protected_path("%s/docs/%s" % (name, path)), (name, path))
+			self.assertEqual(M._is_protected_path("file link"), len(names) > 2)
+		if len(names) > 2:	# the protected file is a link itself: the history next to the link and next to the file
+			with mock.patch.object(M, "REPO", repo), mock.patch.object(M, "PROTECTED_FILES", ("file link",)):
+				for path in ("file link", "file link.history/1", "docs/log.jsonl", "docs/log.jsonl.history/1"):
+					self.assertTrue(M._is_protected_path(path), path)
+				self.assertFalse(M._is_protected_path("docs"))
+			os.symlink(os.path.join(repo, "old history"), os.path.join(repo, "docs", "moved.jsonl.history"), target_is_directory=True)
+			registry = M._is_protected_path.__globals__["registry"]
+			with mock.patch.object(M, "REPO", repo), mock.patch.object(M, "PROTECTED_FILES", ("docs/moved.jsonl",)), \
+			     mock.patch.object(registry, "_disk_place", side_effect=lambda path: (path, (object(),), [])):	# no file numbers: the resolved text counts
+				for path in ("docs/moved.jsonl", "docs/moved.jsonl.history/1", "old history/1"):
+					self.assertTrue(M._is_protected_path(path), path)
+				self.assertFalse(M._is_protected_path("old history 2/1"))
 
 	def test_m17_inbox_looks_up_the_session_once(self):
 		"""inbox_collapse asks for the session process once for all posts."""

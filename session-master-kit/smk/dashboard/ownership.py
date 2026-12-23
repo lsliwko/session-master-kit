@@ -1,16 +1,32 @@
 """Dashboard transitions shared by the server and the checkout command."""
+import contextlib
 import json
 import os
 import re
 import urllib.request
 
 from smk.base import platform_compat as PC
+try:
+	import smk_kit_loader as _KL
+except ImportError:
+	import kit_loader as _KL
 from smk.session import identity
 
 
-def transition(state):
-	"""One lock covers automatic port selection, explicit starts, stops and restarts."""
-	return PC.state_files().locked(os.path.join(state, "dashboard"))
+def folders(kit):
+	"""The folders with the dashboard records of the kit folder KIT: kit_loader.kit_state(KIT) and KIT/.state, where a dashboard that a kit
+	before 15.1.0 started keeps its record and lock until it restarts."""
+	return _KL.kit_state(kit), os.path.join(kit, ".state")
+
+
+@contextlib.contextmanager
+def transition(kit, **wait):
+	"""One lock covers automatic port selection, explicit starts, stops and restarts -> the folder for new records. While KIT/.state holds
+	records its lock is taken too."""
+	state, old = folders(kit)
+	with PC.state_files().locked(os.path.join(state, "dashboard"), **wait):
+		with PC.state_files().locked(os.path.join(old, "dashboard"), **wait) if records(old) else contextlib.nullcontext():
+			yield state
 
 
 def marker(state, port):
@@ -72,21 +88,19 @@ def serving(port, project, rec, member=None):
 		return False
 
 
-def records(state):
-	"""Enumerate only service markers, excluding locks and temporary files."""
-	try:
-		names = os.listdir(state)
-	except FileNotFoundError:
-		return []
-	return sorted((int(m[1]), os.path.join(state, m[0])) for name in names
+def records(*states):
+	"""Enumerate only service markers in the folders STATES, excluding locks and temporary files."""
+	return sorted((int(m[1]), os.path.join(state, m[0])) for state in states if os.path.isdir(state) for name in os.listdir(state)
 	              for m in [re.fullmatch(r"dashboard-(\d{1,5})\.pid", name)] if m and 1 <= int(m[1]) <= 65535)
 
 
-def find(state, project, port=None, starting=False, member=None):
-	"""A read-only probe may skip uncertainty. Under the transition lock it prevents a second launch."""
-	script = os.path.join(os.path.dirname(state), "dashboard.py")
+def find(kit, project, port=None, starting=False, member=None, states=()):
+	"""The running dashboard of the kit folder KIT; its records lie in STATES (default folders(KIT)).
+
+	A read-only probe may skip uncertainty. Under the transition lock it prevents a second launch."""
+	script = os.path.join(kit, "dashboard.py")
 	uncertain = None
-	for number, path in records(state):
+	for number, path in records(*(states or folders(kit))):
 		if port is not None and number != port:
 			continue
 		rec = read(path)
@@ -123,7 +137,7 @@ def find_shared(project, providers):
 		if providers.project_id(root) != other or providers.state_owner(state) != root:
 			continue
 		try:
-			found = find(os.path.join(root, "session-master-kit", ".state"), root, member="machine:" + key)
+			found = find(os.path.join(root, "session-master-kit"), root, member="machine:" + key)
 		except OSError:
 			continue
 		if found:

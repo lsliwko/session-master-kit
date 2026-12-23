@@ -82,6 +82,9 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"    elif action == 'bookmark':\n"
 		"        ledger.set_question_bookmark(n, options['bookmarked'])\n"
 		"        print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
+		"    elif action == 'task-bookmark':\n"
+		"        ledger.set_task_bookmark(n, options['bookmarked'])\n"
+		"        print(json.dumps({'task_id': n, 'bookmarked': options['bookmarked']}))\n"
 		"    elif action == 'title':\n"
 		"        ledger.set_question_title(n, text, revision)\n"
 		"        print(json.dumps({'question_id': n}))\n"
@@ -113,6 +116,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	receipt = re.search(rf"(?m)^{ticket}:({expected})\r?\n", err)
 	if receipt:
 		n = int(receipt[1])
+		if action == "task-bookmark" and (interrupted or proc.returncode):
+			return True, {"task_id": n, "bookmarked": bookmarked, "message": f"T{n} saved. View refresh or notification may be incomplete. Do not resend."}
 		if interrupted or proc.returncode:
 			data = {"question_id": n, "message": f"Q{n} saved. View refresh or notification may be incomplete. Do not resend."}
 			if action == "read":
@@ -124,18 +129,19 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 			return True, data
 		if f"Q{n} saved. Inbox unavailable:" in err:
 			return True, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."}
+	item = "" if n is None else ("T%d" if action == "task-bookmark" else "Q%d") % n
 	# Only exports can succeed without publishing a question to the ledger.
 	if interrupted or (action != "export" and not proc.returncode and not receipt):
-		raise api_core.ApiError(503, "unavailable", "Save outcome unknown. Check the latest questions before sending again.")
+		raise api_core.ApiError(503, "unavailable", f"Save outcome unknown. Check {item or 'the latest questions'} before sending again.")
 	if f"{ticket}:busy" in err.splitlines():
-		raise api_core.ApiError(503, "busy", "Question not saved. The writer is busy. Try again shortly.")
+		raise api_core.ApiError(503, "busy", f"{item or 'Question'} not saved. The writer is busy. Try again shortly.")
 	if proc.returncode:
 		return False, (proc.stderr or proc.stdout).strip()
 	if action == "close-prompt":
 		return True, {"question_id": n, "message": f"Q{n} closed."}
 	if action in ("answer", "review"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
-	if action in ("export", "bookmark", "read", "continuous"):
+	if action in ("export", "bookmark", "task-bookmark", "read", "continuous"):
 		return True, json.loads(proc.stdout.splitlines()[-1])
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 

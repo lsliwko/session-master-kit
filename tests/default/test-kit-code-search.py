@@ -13,8 +13,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import sqlite_fixture  # noqa: E402
 sys.path.pop(0)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -354,6 +356,18 @@ READER = FailingReader()"""))
             self.assertEqual(rc, 0, err)
             self.assertIn("Animal", out)
         self.assertIn("G59.n59", self.q("def", "G59.n59"))
+
+
+class Open(Base):
+    """The index connection, called directly."""
+
+    def test_failed_open_closes_its_connection(self):
+        """A failure in any statement of the open, Ctrl-C too, leaves no open handle."""
+        env = {"SESSION_MASTER_DIR": self.state, "SESSION_MASTER_PROJECT_DIR": self.proj}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "path", [KIT] + sys.path):
+            from smk.search import code_search as module
+            with mock.patch.object(module, "db_path", lambda: os.path.join(self.tmp, "open.sqlite")):
+                sqlite_fixture.check_open(self, module.connect, 3)
 
 
 class Parsers(Base):

@@ -48,8 +48,10 @@ def hook_commands(settings_path):
 
 
 def backups(folder):
-	"""Return the sorted names of the `.bak` copies in FOLDER."""
-	return sorted(p.name for p in Path(folder).glob("*.bak*"))
+	"""Return the `.bak` copies of files in FOLDER, sorted: they lie outside the project, none is beside the files."""
+	assert not list(Path(folder).glob("*.bak*")), "backup inside the project"
+	side = HOME / ".cache" / "claude-master" / "machine" / "files" / str(Path(folder).resolve()).strip("/").replace("/", "+")
+	return sorted(side.glob("*.bak*"))
 
 
 FOREIGN = {"permissions": {"allow": ["Bash(ls)"]}, "env": {"NAME": "Zoë"},
@@ -71,7 +73,7 @@ ok(any("session-master-kit/hook.sh" in (c or "") for c in cmds), "kit hooks are 
 data = json.loads(sj.read_text(encoding="utf-8"))
 ok(data["permissions"] == FOREIGN["permissions"] and data["env"] == {"NAME": "Zoë"}, "foreign top-level keys and Unicode values are kept")
 bk = backups(sj.parent)
-ok(len(bk) == 1 and (sj.parent / bk[0]).read_bytes() == orig, "exactly one backup, byte-identical to the original")
+ok(len(bk) == 1 and bk[0].read_bytes() == orig, "exactly one backup, byte-identical to the original")
 ok((P1 / "session-master-kit" / "master.py").is_file() and (P1 / "session-master-kit" / "VERSION").is_file(), "kit files installed into the project path with spaces and Unicode")
 kit_version = (KIT / "VERSION").read_text().strip()
 ok((P1 / "session-master-kit" / "VERSION").read_text().strip() == kit_version, "installed VERSION matches the kit")
@@ -157,7 +159,7 @@ r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, env=
 ok(r.returncode == 9, f"installer killed after 12 file replacements (exit {r.returncode})")
 payload = [p_ for p_ in (P8 / "session-master-kit").rglob("*") if p_.is_file()]
 ok(0 < len(payload) < len(inst.kit_payload(str(KIT))) + 50, "half-finished install has some files")
-ok(any(".tmp-" in q.name for q in payload), "the kill left a temporary file behind")
+ok(any(".tmp" in q.name for q in payload), "the kill left a temporary file behind")
 ok(not (P8 / ".claude" / "settings.json").exists(), "killed before the hooks step: no settings.json written")
 rc, out = setup(P8, "--yes")
 ok(rc == 0 and (P8 / ".claude" / "settings.json").is_file(), "rerun after the kill completes: " + out[-150:].strip())

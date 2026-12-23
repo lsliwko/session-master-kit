@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Upgrades from released versions: each one is taken from the kit's git tags, installed into a project with tasks, questions, a plugin
 and a configuration, then upgraded with this checkout, used, and rolled back. Temporary folders only; SKIP without git or the tags."""
+import glob
 import io
 import json
 import os
@@ -149,7 +150,9 @@ def _upgrade(version):
 	expected = dict(template["Stop"][0]["hooks"][0], timeout=37)
 	assert events["Stop"] == [{"hooks": [local, expected]}], "%s: stale command or lost project hook or timeout" % version
 	assert events["PreToolUse"] == template["PreToolUse"], "%s: missing hooks after upgrade" % version
-	assert _read(hooks + ".bak") == original, "%s: missing original hook settings" % version
+	kept = os.path.join(env["SESSION_MASTER_STATE_ROOT"], "machine", "files", os.path.realpath(os.path.dirname(hooks)).strip("/").replace("/", "+"))
+	assert original in [_read(p) for p in glob.glob(os.path.join(kept, "hooks.json.old-*.bak"))], "%s: missing original hook settings" % version
+	assert not os.path.exists(hooks + ".bak"), "%s: backup inside the project" % version
 	master(kit, "claim", "recheck")
 	assert _read(hooks) == refreshed, "%s: repeat claim changed hooks" % version
 	for owner, result in (("upgrade", "refreshed"), ("recheck", "unchanged")):

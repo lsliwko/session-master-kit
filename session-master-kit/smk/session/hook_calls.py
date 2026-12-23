@@ -20,7 +20,8 @@ HOOKS = {
 GUARDS = frozenset(("hook", "write-gate", "agent-brief"))
 # Hooks whose records are kept: without the server their input waits in the waiting folder (the others only answer the host).
 QUEUED = frozenset(("agent-hook", "stop-hook", "prompt-hook", "post-hook", "session-hook", "event-hook"))
-SEPARATOR = b"\x1e"	# body of a hook call: stdin bytes, this byte, then the output of `env` (JSON input never holds a raw 0x1e)
+NAME_HEADER = "X-SMK-Hook-Name"	# renamed with the body format: a launcher and a server of different formats get a 400 and check locally
+SEPARATOR = b"\x1e"	# body of a hook call: stdin bytes, this byte, then the output of `env -0` (JSON input never holds a raw 0x1e)
 
 LOG = "hook-errors.log"	# the hook log of the state folder: one line per failure, LOG_BYTES then one older file (.1)
 LOG_BYTES = 256 << 10
@@ -42,18 +43,40 @@ def log(state, kind, text):
 		pass
 
 
+def join_body(stdin, env):
+	"""The body of a hook call: the hook input STDIN (bytes) and the environment ENV, each NAME=VALUE ended by a zero byte."""
+	return stdin + SEPARATOR + b"".join(os.fsencode("%s=%s" % item) + b"\0" for item in env.items())
+
+
 def split_body(body):
-	"""(stdin bytes, environment dict) of a hook call body; env lines that do not start a NAME= continue the previous value."""
-	stdin, sep, rest = body.partition(SEPARATOR)
-	env, last = {}, None
-	if sep:
-		for line in rest.decode("utf-8", "replace").split("\n"):
-			name, eq, value = line.partition("=")
-			if eq and name and (name[0].isalpha() or name[0] == "_") and all(c.isalnum() or c == "_" for c in name):
-				env[name], last = value, name
-			elif last is not None:
-				env[last] += "\n" + line
+	"""(stdin bytes, environment dict) of a body of join_body or hook.sh; the environment is empty when its end is missing."""
+	stdin, _, rest = body.partition(SEPARATOR)
+	*entries, end = rest.split(b"\0")
+	env = {}
+	if not end:
+		for entry in entries:
+			name, eq, value = os.fsdecode(entry).partition("=")
+			if name and eq:
+				env.setdefault(name, value)	# a name that comes twice: the first one counts, as in os.environ
 	return stdin, env
+
+
+def split_set(output):
+	"""Environment dict from the output of `set` (hook.cmd). Empty when a value has several lines: such a line can look like another
+	variable. Signs of it: a line feed without CR, a line without NAME=, a name that comes twice (hook.cmd finds a name that is not defined)."""
+	try:
+		text = output.decode("utf-8")
+	except UnicodeDecodeError:
+		text = output.decode("oem")	# the code page of cmd
+	*lines, end = text.split("\r\n")
+	env, seen = {}, set()
+	for line in lines:
+		name, eq, value = line.partition("=")
+		if not name or not eq or "\n" in line or name.upper() in seen:
+			return {}
+		seen.add(name.upper())
+		env[name] = value
+	return {} if end else env
 
 
 def send_msg(sock, obj):

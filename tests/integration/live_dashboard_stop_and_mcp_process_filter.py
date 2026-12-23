@@ -101,10 +101,11 @@ rc, out, err = run("claim", "t253")
 ok(rc == 0, "claim in the temp project: " + (out + err)[-120:])
 
 # ---- M10: dashboard --stop does not kill a foreign process with the stored pid
-os.makedirs(os.path.join(KIT, ".state"), exist_ok=True)
+PIDS = tkit.kit_state(KIT, ENV)
+os.makedirs(PIDS, exist_ok=True)
 foreign = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])
 try:
-	write(os.path.join(KIT, ".state", "dashboard-58125.pid"), str(foreign.pid))
+	write(os.path.join(PIDS, "dashboard-58125.pid"), str(foreign.pid))
 	rc, out, err = run_script(tkit.kit_path("kit_cli", folder=KIT), "dashboard", "--dir", PR, "--stop", "--port", "58125")
 	time.sleep(0.5)
 	ok(foreign.poll() is None, "M10: a live foreign process with the stored pid survives dashboard --stop: " + (out + err)[-160:])

@@ -50,7 +50,8 @@ def scan(paths, limit):
 	try:
 		with _workers_see_worker_module():
 			worker = importlib.import_module("smk_scan_worker")	# the top-level copy: the one that is pickled by name
-			with ProcessPoolExecutor(n, mp_context=multiprocessing.get_context("spawn")) as pool:
+			with ProcessPoolExecutor(n, mp_context=multiprocessing.get_context("spawn"),
+									 initializer=worker.end_with_parent) as pool:
 				return dict(zip(paths, pool.map(worker.file_state, paths, itertools.repeat(limit), chunksize=256)))
 	except Exception:	# no spawn possible, a worker died, ...: the serial scan gives the same index
 		return {}

@@ -67,7 +67,7 @@ def snap(proj, leave_out="pycache"):
 
 def stale_cache(proj):
 	"""Put a file into the compiled-code cache of PROJ's kit -> its path."""
-	f = proj / "session-master-kit" / ".state" / "pycache" / "stale.bin"
+	f = Path(tkit.kit_state(proj / "session-master-kit", ENV)) / "pycache" / "stale.bin"
 	f.parent.mkdir(parents=True, exist_ok=True)
 	f.write_bytes(b"old")
 	return f
@@ -81,7 +81,7 @@ def version(proj):
 
 def marker(proj):
 	"""Path of the pending-install marker of PROJ."""
-	return proj / "session-master-kit" / ".state" / "install.pending"
+	return Path(tkit.kit_state(proj / "session-master-kit", ENV)) / "install.pending"
 
 
 V1 = source("v1", "1.0.0", {"gone_later.py": '"""Old module."""\n'})

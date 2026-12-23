@@ -97,6 +97,193 @@ class MultiRepo(unittest.TestCase):
 		                   input=stdin, capture_output=True, text=True, timeout=120)
 		return r.returncode, r.stdout, r.stderr
 
+	def session_context(self, payload=None, key=None, cwd=None, source="startup", hostenv=None):
+		"""Text the SessionStart hook adds for one session."""
+		data = dict({"hook_event_name": "SessionStart", "source": source, "session_id": "fixture"}, **(payload or {}))
+		with mock.patch.dict(self.env, hostenv or {}):
+			code, out, err = self.run_kit("master.py", "session-hook", key=key, cwd=cwd, stdin=json.dumps(data))
+		self.assertEqual((code, err), (0, ""))
+		return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
+
+	def handover_files(self):
+		"""Give every folder a handover of its own for one test."""
+		for folder, mark in ((self.home, "HOME"), (self.alpha, "ALPHA"), (self.beta, "BETA")):
+			path = folder / "docs" / "handover.md"
+			write(path, "%s_HANDOVER\n" % mark)
+			self.addCleanup(path.unlink, missing_ok=True)
+
+	def test_session_start_home(self):
+		"""A home session gets the home handover and one line per added project, after a compaction too."""
+		self.handover_files()
+		for source in ("startup", "compact"):
+			text = self.session_context({"cwd": str(self.home)}, source=source)
+			self.assertIn("HOME_HANDOVER", text)
+			self.assertNotIn("ALPHA_HANDOVER", text)
+			self.assertNotIn("BETA_HANDOVER", text)
+			for key, repo in (("alpha", self.alpha), ("beta", self.beta)):
+				line = "[%s] %s: handover %s (read it when you work on this project)" % (key, key, repo / "docs" / "handover.md")
+				self.assertEqual(text.splitlines().count(line), 1, text)
+
+	def test_session_start_added_project(self):
+		"""A session or agent of an added project gets that handover only: the variable wins, else the folder of the session."""
+		self.handover_files()
+		cases = (("BETA", {"payload": {"cwd": str(self.beta / "src")}}),	# the payload folder, not the hook process folder
+		         ("BETA", {"payload": {"cwd": str(self.beta)}, "source": "compact"}),
+		         ("BETA", {"cwd": self.beta}),	# a host that sends no folder
+		         ("ALPHA", {"key": "alpha"}),
+		         ("ALPHA", {"key": "alpha", "payload": {"cwd": str(self.beta)}}))
+		for mark, kwargs in cases:
+			text = self.session_context(**kwargs)
+			for other in ("HOME", "ALPHA", "BETA"):
+				self.assertEqual("%s_HANDOVER" % other in text, other == mark, (kwargs, text))
+			self.assertNotIn("read it when you work", text)
+
+	def test_session_start_none(self):
+		"""Home agents and native sub-agents get no handover; a missing handover is no error."""
+		self.handover_files()
+		for kwargs in ({"key": "home"}, {"payload": {"agent_id": "a1", "cwd": str(self.alpha)}}):
+			self.assertNotIn("HANDOVER", self.session_context(**kwargs).upper(), kwargs)
+		(self.alpha / "docs" / "handover.md").unlink()
+		self.assertIn("[alpha] Handover unavailable at %s" % (self.alpha / "docs" / "handover.md"),
+		              self.session_context({"cwd": str(self.alpha)}))
+		self.assertIn("HOME_HANDOVER", self.session_context({"cwd": str(self.home)}))
+
+	def assert_handovers(self, mark, **kwargs):
+		"""The session gets the handover of MARK and no other; only the home one comes with the lines of the others."""
+		text = self.session_context(**kwargs)
+		for other in ("HOME", "ALPHA", "BETA"):
+			self.assertEqual("%s_HANDOVER" % other in text, other == mark, (kwargs, text))
+		self.assertEqual("read it when you work" in text, mark == "HOME", (kwargs, text))
+
+	def test_session_project_is_fixed(self):
+		"""The host's project folder decides over the current folder; the variable of the agent over both."""
+		self.handover_files()
+		for source in ("compact", "clear", "resume"):
+			self.assert_handovers("HOME", payload={"cwd": str(self.alpha)}, source=source, hostenv={"CLAUDE_PROJECT_DIR": str(self.home)})
+		self.assert_handovers("BETA", payload={"cwd": str(self.home)}, hostenv={"CLAUDE_PROJECT_DIR": str(self.beta / "src")})
+		self.assert_handovers("HOME", payload={"cwd": str(self.alpha)}, hostenv={"CLAUDE_PROJECT_DIR": str(self.user)})
+		self.assert_handovers("ALPHA", key="alpha", hostenv={"CLAUDE_PROJECT_DIR": str(self.beta)})
+		self.assert_handovers("BETA", payload={"cwd": str(self.beta)}, hostenv={"GEMINI_PROJECT_DIR": str(self.alpha)})	# not this host's
+
+	def test_session_master_lock(self):
+		"""Without a host variable the master session stays home after a cd; other sessions follow their folder."""
+		self.handover_files()
+		lock = self.state / "master.json"
+		old = lock.read_bytes() if lock.exists() else None
+		self.addCleanup(lambda: lock.write_bytes(old) if old is not None else lock.unlink(missing_ok=True))
+		write(lock, json.dumps({"name": "boss", "pid": os.getpid(), "session_id": "fixture"}))
+		self.assert_handovers("HOME", payload={"cwd": str(self.alpha)}, source="compact")
+		self.assert_handovers("ALPHA", payload={"cwd": str(self.alpha), "session_id": "other"}, source="compact")
+		self.assert_handovers("ALPHA", payload={"cwd": str(self.alpha)}, hostenv={"CLAUDE_PROJECT_DIR": str(self.alpha)})
+
+	def test_session_start_codex(self):
+		"""A Codex SessionStart payload takes CODEX_PROJECT_DIR, never another host's variable."""
+		self.handover_files()
+		rollout = str(self.home / "sessions/2026/12/22/rollout-2026-12-22T10-00-00-0199-fixture.jsonl")
+		for path in (rollout, None):
+			with self.subTest(transcript_path=path):
+				codex = {"model": "gpt-6", "permission_mode": "default", "transcript_path": path}
+				self.assert_handovers("ALPHA", payload=codex, cwd=self.alpha, hostenv={"CLAUDE_PROJECT_DIR": str(self.home)})
+				self.assert_handovers("BETA", payload=codex, cwd=self.alpha, hostenv={"CODEX_PROJECT_DIR": str(self.beta)})
+		claude = {"transcript_path": str(self.home / "projects/x/fixture.jsonl")}
+		self.assert_handovers("BETA", payload=claude, cwd=self.alpha, hostenv={"CLAUDE_PROJECT_DIR": str(self.beta)})
+
+	def test_session_lock_without_session_id(self):
+		"""A payload and a lock that both lack a session id do not make the session the master's."""
+		self.handover_files()
+		self.state.mkdir(parents=True, exist_ok=True)
+		lock = self.state / "master.json"
+		old = lock.read_bytes() if lock.exists() else None
+		self.addCleanup(lambda: lock.write_bytes(old) if old is not None else lock.unlink(missing_ok=True))
+		lock.write_text('{"name": "boss", "pid": %d}' % os.getpid())
+		self.assert_handovers("ALPHA", payload={"session_id": None}, cwd=self.alpha)
+
+	def test_session_without_lock_file(self):
+		"""With no master lock a session without a host variable is placed by its working folder."""
+		self.handover_files()
+		(self.state / "master.json").unlink(missing_ok=True)
+		self.assert_handovers("ALPHA", cwd=self.alpha)
+
+	def test_session_rollout_folder_is_claude(self):
+		"""Only the file name of a transcript marks a Codex session, not a folder that contains `rollout-`."""
+		self.handover_files()
+		claude = {"transcript_path": str(self.home / "-x-rollout-service" / "fixture.jsonl")}
+		self.assert_handovers("BETA", payload=claude, cwd=self.home, hostenv={"CLAUDE_PROJECT_DIR": str(self.beta)})
+
+	def change_gpt_provider(self, text):
+		"""Append TEXT to the gpt provider of the fixture kit for one test."""
+		path = self.kit / "providers" / "gpt.py"
+		old = path.read_bytes()
+		self.addCleanup(path.write_bytes, old)
+		path.write_bytes(old + text.encode())
+
+	def test_session_without_gpt_provider(self):
+		"""A broken gpt provider file costs no session its handover."""
+		self.handover_files()
+		self.change_gpt_provider("\nraise RuntimeError('broken')\n")
+		claude = {"transcript_path": str(self.home / "fixture.jsonl")}
+		self.assert_handovers("BETA", payload=claude, cwd=self.home, hostenv={"CLAUDE_PROJECT_DIR": str(self.beta)})
+
+	def test_session_choice_error_is_home(self):
+		"""An error while the project is chosen ends in the home handover."""
+		self.handover_files()
+		self.change_gpt_provider("\nPROVIDER.SESSION_KEY_PREFIX = 0\n")
+		self.assert_handovers("HOME", payload={"transcript_path": "x.jsonl"}, cwd=self.alpha)
+
+	def test_folder_lookup_passes_missing_folders(self):
+		"""A registered or asked folder that does not exist does not end the search for the same folder under another spelling."""
+		reg = self.m.PROJECTS
+		link = self.user / "beta-link"
+		try:
+			link.symlink_to(self.beta, target_is_directory=True)
+		except OSError:
+			self.skipTest("no symlinks")
+		self.addCleanup(link.unlink)
+		with mock.patch.dict(reg.rows["alpha"], folder=str(self.user / "gone")), mock.patch.object(reg, "of", return_value=None):
+			self.assertEqual(reg.on_disk(str(link)), "beta")
+			self.assertEqual(reg.on_disk(str(link / "no" / "such")), "beta")
+
+	def test_session_outside_every_project(self):
+		"""A session started outside every registered folder is a home session."""
+		self.handover_files()
+		self.assert_handovers("HOME", payload={"cwd": str(self.user)}, cwd=self.user)
+
+	def hook_with_variable(self, value):
+		"""Text of the hook when the agent variable is set to VALUE after the registry is loaded (as in a served hook)."""
+		code = ("import json,os,sys; sys.path.insert(0, sys.argv[1]); import master; from smk.session import home; "
+		        "assert home.PROJECTS.selected is None; os.environ['SESSION_MASTER_PROJECT_ID'] = sys.argv[2]; "
+		        "from smk.hooks import session_start; session_start.session_hook()")
+		r = subprocess.run([sys.executable, "-I", "-c", code, str(self.kit), value], cwd=str(self.home), env=self.env, capture_output=True,
+		                   text=True, timeout=120, input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(self.home)}))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+
+	def test_session_variable_of_the_call(self):
+		"""The agent variable is read on each call, not from the registry built earlier (the server's in a served hook)."""
+		self.handover_files()
+		text = self.hook_with_variable("beta")
+		self.assertIn("BETA_HANDOVER", text)
+		self.assertNotIn("HOME_HANDOVER", text)
+
+	def test_session_unknown_variable_is_home(self):
+		"""An unknown project id that reaches the hook gets the home handover, not none."""
+		self.handover_files()
+		self.assertIn("HOME_HANDOVER", self.hook_with_variable("missing"))
+
+	def test_session_other_letter_case(self):
+		"""The same folder on disk is the same project."""
+		if not os.path.exists(str(self.beta).upper()) or not os.path.samefile(str(self.beta).upper(), self.beta):
+			self.skipTest("case-sensitive disk")
+		self.handover_files()
+		self.assert_handovers("BETA", payload={"cwd": str(self.beta.parent / "BETA" / "SRC")})
+		self.assert_handovers("BETA", hostenv={"CLAUDE_PROJECT_DIR": str(self.beta.parent / "Beta")})
+
+	def test_project_named(self):
+		"""The path line of another project carries its name, not its key."""
+		reg = self.m.PROJECTS
+		with mock.patch.dict(reg.rows["beta"], name="Beta Game"):
+			self.assertIn("[beta] Beta Game: handover ", reg.handovers("docs/handover.md"))
+
 	def test_registry_fields(self):
 		"""Own files and folders resolve inside each repository; malformed values are refused."""
 		reg = self.m.PROJECTS
@@ -110,7 +297,7 @@ class MultiRepo(unittest.TestCase):
 		self.assertIn(str(self.beta / "handbook"), text)
 		self.assertIn(str(self.beta / "scripts"), text)
 		self.assertNotIn(str(self.alpha), text)
-		for field, value in (("hard_rules", ""), ("docs", 3), ("brief_template", " "), ("pitfalls", "one"), ("pitfalls", [""])):
+		for field, value in (("hard_rules", ""), ("docs", 3), ("brief_template", " "), ("rules", "one"), ("rules", [""])):
 			with self.assertRaises(ValueError):
 				type(reg)(str(self.home), str(self.state), {"projects": {"extra": {"folder": str(self.root / "extra"), field: value}}})
 
@@ -152,10 +339,15 @@ class MultiRepo(unittest.TestCase):
 		for job, task, extra in (("ajob", 1, ("--kind", "code")), ("bjob", 2, ())):
 			code, _, err = self.run_kit("master.py", "brief", job, "--task", task, *extra)
 			self.assertEqual(code, 0, err)
-			briefs[job] = next((self.kit / "briefs").glob("t%d-%s.md" % (task, job))).read_text(encoding="utf-8")
+			folder = (self.alpha / "docs" if job == "ajob" else self.beta / "handbook") / "agent-status"
+			briefs[job] = (folder / "briefs" / ("t%d-%s.md" % (task, job))).read_text(encoding="utf-8")
+			self.assertIn("Status file: %s/" % folder.as_posix(), briefs[job])
+			row = next(e for e in json.loads((self.state / "procs.json").read_text(encoding="utf-8")) if e["agent"].endswith(job))
+			self.assertEqual(Path(row["status"]).parent, folder)
+			self.assertFalse(list(self.home.rglob("*%s*.md" % job)), "nothing of this job lies at the home")
 		alpha, beta = briefs["ajob"], briefs["bjob"]
 		for text in ("ALPHA TEMPLATE", "ALPHA PITFALL", "rules --project alpha --kind code", str(self.alpha / "docs" / "hard-rules.md"),
-		             str(self.alpha / "tools"), "holds the status file and registry"):
+		             str(self.alpha / "tools"), "holds the registry)"):
 			self.assertIn(text, alpha)
 		for text in ("Read %s first" % (self.beta / "RULES.md"), "Hard rules read: %s" % (self.beta / "RULES.md"), str(self.beta / "handbook"),
 		             str(self.beta / "scripts")):
@@ -171,24 +363,26 @@ class MultiRepo(unittest.TestCase):
 			_, out, err = self.run_kit("agent-brief-hook.py", stdin=json.dumps(payload))
 			self.assertEqual("its brief must name that project's hard rules" in out + err, denied, out + err)
 
-	def guard(self, tool, inp, key=None, agent=None, cwd=None):
-		"""The built-in PreToolUse reason for one tool call of an agent of project KEY (or of native agent AGENT)."""
+	def guard(self, tool, inp, key=None, agent=None, cwd=None, job=None):
+		"""The built-in PreToolUse reason for one tool call of an agent of project KEY (or of native agent AGENT, or of the started JOB)."""
 		raw = {"hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(cwd or self.home), "tool_input": inp}
 		if agent:
 			raw["agent_id"] = agent
 		_, data = self.m.P.normalize_hook_payload(raw)
-		procs = [{"kind": "agent", "agent": "t2-bjob", "agent_id": "native-beta", "project_id": "beta"}]
+		procs = [{"kind": "agent", "agent": "t2-bjob", "agent_id": "native-beta", "project_id": "beta"},
+		         {"kind": "agent", "agent": "t1-ajob", "project_id": "alpha", "status": "docs/agent-status/t1-ajob.md"}]
 		from smk.hooks import before_tool
-		with mock.patch.object(self.m.PROJECTS, "selected", key), mock.patch.object(before_tool.running, "read_procs", return_value=procs):
+		with mock.patch.object(self.m.PROJECTS, "selected", key), mock.patch.object(before_tool.running, "read_procs", return_value=procs), \
+		     mock.patch.dict(os.environ, {"SMK_AGENT_JOB": job} if job else {}):
 			return before_tool._hook_builtin_reason(data)
 
 	def test_write_guard(self):
-		"""An agent writes only its own repository and, at home, its status file; reads and the master session stay free."""
+		"""An agent writes only its own repository and, at home, its registered status file; reads and the master session stay free."""
 		a, b, h = self.alpha, self.beta, self.home
 		write_file = lambda path: {"file_path": str(path), "content": "x"}  # noqa: E731
 		cases = [("Write", write_file(a / "src" / "shared.py"), "alpha", None, a, False),
 		         ("Write", write_file(b / "src" / "shared.py"), "alpha", None, a, True),
-		         ("Write", write_file(h / "docs" / "agent-status" / "t1-ajob.md"), "alpha", None, a, False),
+		         ("Write", write_file(h / "docs" / "agent-status" / "t1-ajob.md"), "alpha", None, a, True),
 		         ("Edit", {"file_path": str(h / "AGENTS.md"), "old_string": "a", "new_string": "b"}, "alpha", None, a, True),
 		         ("Bash", {"command": "echo x > ../beta/src/shared.py"}, "alpha", None, a, True),
 		         ("Bash", {"command": "cp src/shared.py ../beta/src/"}, "alpha", None, a, True),
@@ -203,6 +397,10 @@ class MultiRepo(unittest.TestCase):
 		for tool, inp, key, agent, cwd, denied in cases:
 			reason = self.guard(tool, inp, key, agent, cwd)
 			self.assertEqual(bool(reason and "cannot write" in reason), denied, (tool, inp, key, agent, reason))
+		write(h / "docs" / "agent-status" / "t1-ajob.md", "- started before the project was added\n")
+		for name, allowed in (("t1-ajob.md", True), ("t2-bjob.md", False), ("briefs/t1-ajob.md", False)):
+			reason = self.guard("Write", write_file(h / "docs" / "agent-status" / name), "alpha", None, a, "t1-ajob")
+			self.assertEqual(reason is None, allowed, reason)
 
 	def test_foreign_write_refused_before_file_lock(self):
 		"""A write into another project is refused as foreign even while that project's agent holds a file lock on the target."""
@@ -256,9 +454,10 @@ class MultiRepo(unittest.TestCase):
 			self.assertEqual(copies.default_source(m.PROJECTS.folder("home")), str(self.home))
 
 	def test_zz_repositories_untouched(self):
-		"""Nothing of the kit was written into either repository (runs last)."""
+		"""Only the briefs of its own jobs were written into a repository (runs last)."""
 		for repo, files in self.before.items():
-			self.assertEqual(tree(repo), files, repo)
+			left = {name: text for name, text in tree(repo).items() if "agent-status/briefs/" not in name.replace("\\", "/")}
+			self.assertEqual(left, files, repo)
 
 
 class OneRepo(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Synthetic project revisions for command and dashboard fixtures."""
 import os
 from pathlib import Path
+import sys
 from unittest.mock import patch
 
 import kit
@@ -8,7 +9,7 @@ import kit
 
 def modules():
 	"""Load the ledger package without booting a session."""
-	kit.kit_loader(kit.kit_path("kit_loader")).install()
+	sys.modules.setdefault("smk_kit_loader", kit.kit_loader(kit.kit_path("kit_loader"))).install()
 	from smk.ledger import records, revisions
 	return records, revisions
 

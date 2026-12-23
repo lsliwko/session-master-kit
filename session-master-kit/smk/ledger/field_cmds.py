@@ -8,6 +8,7 @@ from smk.base import timefmt
 from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
+from smk.ledger import outcomes
 from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import format
@@ -106,7 +107,7 @@ def tokens_saved(new, evs, agent, model, model_id, agent_kind, note, run_id):
 		print(f"T{n}: " + ", ".join(got or ["+0 tokens"]) + (f" (1/{k} share)" if k > 1 else "") + f"; total {timing.tokens_note(s)}")
 		host.up("plugin_event")("t_tokens", id=n, title=titles.get(n, ""), tokens=ev.get("tokens"), seconds=ev.get("seconds"), total=s["tokens"],
 		             total_seconds=s["seconds"], agents=len(s["agents"]), split=k, agent=agent, model=model, model_id=model_id or model,
-		             kind=agent_kind, note=note, **({"run_id": run_id} if run_id else {}), **chat._qt_paths(places.t_path(), "tasks_path"))
+		             kind=agent_kind, note=note, **({"run_id": run_id} if run_id else {}), **chat._qt_paths(views.list_path("t", n), "tasks_path"))
 	return [ev["id"] for ev in new]
 
 
@@ -157,6 +158,8 @@ def _bad_value(v):
 
 def _project_scope(value):
 	"""Use the registered home ID when a command scopes itself to the implicit named home."""
+	if entries.project_names():
+		return chat._project_arg(value)
 	return "home" if entries._named_home_owner(value) else chat._project_arg(value)
 
 
@@ -325,8 +328,10 @@ def item_reopen(kind, n, reason=None, note=None, text=None, default=None, pictur
 	views.write_view(kind)
 	if kind == "t":
 		host.up("plugin_event")("ledger_event", kind=kind, id=n, type="reopen", fields=json.dumps({"note": note or ""}),
-		               **chat._qt_paths(places.t_path(), "tasks_path"))
+		               **chat._qt_paths(views.list_path("t", n), "tasks_path"))
 	print(f"{kind.upper()}{n} reopened")
+	if kind == "t":
+		outcomes.reopened(n, ": ".join(v for v in (reason, note) if v))
 
 
 def is_unassigned(e):

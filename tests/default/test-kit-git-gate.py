@@ -82,6 +82,19 @@ class GitGate(unittest.TestCase):
 			self.check('git -C "../other" commit', True)
 			self.check("git --no-pager -C. commit", False)
 
+	def test_what_runs(self):
+		"""The calls that the shell makes count, in brackets, substitutions and texts for a shell too, not the word git in other places."""
+		for command in ("echo $(git commit)", "echo `git commit`", "echo \"$(git push)\"", "x=$(git add .)", "git log $(git commit)", "cat <<E\n$(git commit)\nE", "bash -c 'git commit'", "eval 'git push'", "echo commit | xargs git", "xargs git commit < f",
+		                "env git commit", "A=1 git commit", "nice git commit", "flock l git push", "(git commit)", "{ git commit; }", "if true; then git commit; fi", "G=git; $G commit", "find . -exec git commit \\;", "git $X", "sh <<E\ngit push\nE", "echo 'a\ngit commit"):
+			self.check(command, True)
+			self.open_gate()
+			self.check(command, True)	# a permit is for a call that stands alone
+		for command in ("git commit > log", "git commit < f", "git commit -F - <<E\nx\nE", "git commit &", "git commit | cat"):
+			self.check(command, True)
+		self.check("git commit", False)
+		for command in ("grep git commit.txt", "echo git commit", "grep -rn 'git push' docs", "rg git x", "python3 x.py --tool git commit", "type git push", "for c in git ls; do which $c; done", "echo 'git add x'", "cat > n.md <<'E'\ngit commit\n$(git push)\nE"):
+			self.check(command, False)
+
 	def test_arguments(self):
 		"""Invalid lifetimes and scopes cannot grant access."""
 		for args in (("--minutes", "0"), ("--minutes", "-1"), ("--minutes", "bad"), ("--for", "add")):

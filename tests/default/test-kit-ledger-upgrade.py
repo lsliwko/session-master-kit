@@ -36,6 +36,9 @@ class LedgerUpgrade(unittest.TestCase):
 		self.root = Path(self.project.proj)
 		self.dest = self.root / tkit.KIT_FOLDER
 		self.state = self.root / "private"
+		patch = mock.patch.dict(os.environ, self.project.env, clear=True)
+		patch.start()
+		self.addCleanup(patch.stop)
 		self.config = {"state_dir": "private", "tooling": {"ledger_file": "history/main.jsonl"}}
 		rows(self.dest / "session-master-config.json", self.config)
 		self.upgrade = Upgrade(self.root, self.dest, self.config, self.state)
@@ -43,9 +46,6 @@ class LedgerUpgrade(unittest.TestCase):
 		self.question = dict(kind="q", id=4, event="add", title="Choose", text="A or B?", pictures=["drawing"])
 		self.task = dict(kind="t", id=8, event="add", title="Wait for a choice", on=["Q4"])
 		rows(self.path, self.task, self.question)
-		patch = mock.patch.dict(os.environ, self.project.env, clear=True)
-		patch.start()
-		self.addCleanup(patch.stop)
 
 	def convert(self):
 		"""Acquire the upgrade lock, apply migration and return the converted state."""
@@ -53,6 +53,222 @@ class LedgerUpgrade(unittest.TestCase):
 			self.upgrade.lock(stack)
 			self.upgrade.apply()
 		return revisions.load(self.path)
+
+	def test_lists_of_every_project(self):
+		"""With the project copies on, each entry goes to the list of its project. A file that is not the kit's and a missing project stop
+		nothing, and a failed install puts every list back."""
+		extra = self.root.parent / "extra"
+		tasks, questions = extra / "docs/tasks/open-tasks.md", extra / "docs/tasks/open-questions.md"
+		tasks.parent.mkdir(parents=True)
+		questions.write_text("own notes")
+		self.config.update(projects={"extra": {"folder": "../extra"}, "gone": {"folder": "../gone"}})
+		self.config["tooling"]["project_history"] = True
+		rows(self.dest / "session-master-config.json", self.config)
+		rows(self.path, dict(self.task, on=[], project_id="extra"), dict(self.question, project_id="extra"),
+		     dict(kind="t", id=9, event="add", title="At home"), dict(kind="t", id=10, event="add", title="Far away", project_id="gone"))
+		before = self.path.read_bytes()
+		from smk.ledger import views
+		former = views.T_HEAD + "\n## Open\n\n### T90 | of another kit\n\n## Done\n\n"
+		err = io.StringIO()	# one warning for the file that stays, over all rounds of this process
+		for old in (None, former):
+			if old:
+				tasks.write_text(old)
+			with contextlib.ExitStack() as stack, contextlib.redirect_stderr(err):
+				self.upgrade.lock(stack)
+				self.upgrade.apply()
+				self.assertIn("### T8 ", tasks.read_text())
+				self.upgrade.restore()
+			self.assertEqual(tasks.read_text() if tasks.exists() else None, old)
+			self.assertEqual((self.path.read_bytes(), self.upgrade.tasks.exists()), (before, False))
+		with contextlib.redirect_stderr(err):
+			self.convert()
+		home = self.upgrade.tasks.read_text()
+		self.assertIn("### T9 ", home)
+		self.assertNotIn("### T8 ", home)
+		self.assertNotIn("### T9 ", tasks.read_text())
+		self.assertNotIn("### Q4 ", self.upgrade.questions.read_text())
+		self.assertEqual(questions.read_text(), "own notes")
+		self.assertEqual(err.getvalue().count(os.path.realpath(questions)), 1)
+		self.assertFalse((self.root.parent / "gone").exists())
+		self.assertEqual((self.state / "hand-edits/extra-open-tasks.md.hand-edit.bak").read_text(), former)
+		hashes = json.loads(self.upgrade.hashes.read_text())
+		self.assertEqual(hashes[os.path.realpath(tasks)], hashlib.sha256(tasks.read_bytes()).hexdigest())
+
+	def with_lists(self, **config):
+		"""Give the home and the project "extra" one entry of each kind and "extra" lists with the kit's head; returns its two lists."""
+		from smk.ledger import views
+		self.config.update(projects={"extra": {"folder": "../extra"}}, **config)
+		self.config["tooling"]["project_history"] = True
+		rows(self.dest / "session-master-config.json", self.config)
+		rows(self.path, dict(self.task, on=[], project_id="extra"), dict(self.question, project_id="extra"), dict(kind="t", id=9, event="add", title="At home"),
+		     dict(kind="q", id=5, event="add", title="At home", text="x"), dict(kind="q", id=6, event="ask", title="why so", text="why so?", project_id="extra"))
+		lists = [self.root.parent / "extra/docs/tasks" / name for name in ("open-tasks.md", "open-questions.md")]
+		lists[0].parent.mkdir(parents=True)
+		for path, head in zip(lists, (views.T_HEAD, views.Q_HEAD)):
+			path.write_text(head + "\n## Open\n\n")
+		return lists
+
+	def failing(self, name, *paths):
+		"""Make the function NAME (read, write) of the files PATHS fail."""
+		from smk.install import ledger_upgrade
+		from smk.ledger import store
+		names = {os.path.realpath(path) for path in paths}
+
+		def refuse(old):
+			"""OLD, with an error for these files."""
+			def call(path, *args, **kw):
+				if os.path.realpath(path) in names:
+					raise PermissionError("no access to " + str(path))
+				return old(path, *args, **kw)
+			return call
+		stack = contextlib.ExitStack()
+		for owner, attribute in ((store, "_open_read"), (Path, "read_bytes")) if name == "read" else ((ledger_upgrade.state_files, "write_file"),):
+			stack.enter_context(mock.patch.object(owner, attribute, refuse(getattr(owner, attribute))))
+		return stack
+
+	def test_restore_with_files_that_fail(self):
+		"""restore() only warns about a list of another project that it cannot write, and leaves an unchanged one alone. An error for a file
+		of the home is raised, and the recovery copies stay."""
+		from smk.ledger import views
+		tasks, questions = self.with_lists()
+		before = self.path.read_bytes()
+		out = io.StringIO()
+		with contextlib.ExitStack() as stack, contextlib.redirect_stdout(out):
+			self.upgrade.lock(stack)
+			self.upgrade.apply()
+			with self.failing("write", self.path), self.assertRaises(PermissionError):
+				self.upgrade.restore()
+			self.assertTrue((self.upgrade.recovery / "ready").exists())
+			with self.failing("write", tasks):
+				self.upgrade.restore()
+			self.assertEqual((self.path.read_bytes(), "### T8 " in tasks.read_text(), "### Q4 " in questions.read_text()), (before, True, False))
+			self.assertEqual([str(tasks) in line for line in out.getvalue().splitlines() if "was not restored" in line], [True])
+			with mock.patch.object(views, "_write_added"):
+				self.upgrade.apply()
+			with self.failing("write", tasks, questions):
+				self.upgrade.restore()
+		self.assertEqual(out.getvalue().count("was not restored"), 1)
+
+	def test_lists_that_cannot_be_used(self):
+		"""A list of another project that cannot be read, or that is a link out of it, gets a warning; the conversion succeeds. A link
+		without a target survives also a failed install."""
+		tasks, questions = self.with_lists()
+		before, err = self.path.read_bytes(), io.StringIO()
+		with contextlib.redirect_stderr(err), contextlib.ExitStack() as stack:
+			self.upgrade.lock(stack)
+			with self.failing("read", tasks):
+				self.upgrade.apply()
+			self.upgrade.restore()
+			self.assertEqual(err.getvalue().count("WARNING: Project lists: extra"), 1)
+			self.assertNotIn("### T8 ", tasks.read_text())
+			if os.name != "nt":
+				tasks.unlink()
+				tasks.symlink_to("../missing.md")
+				self.upgrade.apply()
+				self.upgrade.restore()
+				self.assertTrue(tasks.is_symlink())
+				self.assertEqual(self.path.read_bytes(), before)
+				tasks.unlink()
+				tasks.symlink_to(self.root.parent / "outside.md")
+			self.upgrade.apply()
+		self.assertIn("### T9 ", self.upgrade.tasks.read_text())
+		self.assertFalse((self.root.parent / "outside.md").exists())
+
+	def test_author_question(self):
+		"""A question the author asked in another project stands in the list of that project only."""
+		_, questions = self.with_lists()
+		self.convert()
+		self.assertIn("why so?", questions.read_text())
+		self.assertNotIn("why so?", self.upgrade.questions.read_text())
+
+	def test_first_ledger(self):
+		"""When only Markdown exists and every project has its own lists, the copy of the old list goes to the state folder."""
+		self.with_lists()
+		self.path.unlink()
+		former = "# T\n\n## Open\n\n### T3 | old\n- Added: 2026-01-01\n- Source: x\n- Task: y\n- Status: open\n\n## Done\n\n"
+		self.upgrade.tasks.parent.mkdir(parents=True, exist_ok=True)
+		self.upgrade.tasks.write_text(former)
+		self.convert()
+		self.assertEqual(list(self.root.rglob("*.pre-ledger.bak")) + list(self.upgrade.tasks.parent.glob("*.bak")), [])
+		self.assertEqual((self.state / "hand-edits/home-open-tasks.md.hand-edit.bak").read_text(), former)
+
+	def test_lost_ledger(self):
+		"""While a project has a history copy, or a list with entries, of a ledger that is missing, the installer stops before it writes
+		anything, with and without the hashes of the lists."""
+		tasks = self.with_lists()[0]
+		self.convert()
+		self.path.unlink()
+		copy = tasks.parent / "history/history-0001.jsonl"
+		tkit.write(str(copy), "{}\n")
+		for lost, text in ((None, "ledger-copies --restore"), (self.upgrade.hashes, "ledger-copies --restore"), (copy, "Put the ledger back from a backup")):
+			if lost:
+				lost.unlink()
+			before = {p: p.read_bytes() for folder in (self.root, tasks.parent) for p in folder.rglob("*") if p.is_file() and p.suffix != ".flock"}
+			with mock.patch.object(installer, "_copy_kit"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+				self.assertEqual(installer._install_checked(str(self.root), str(self.dest), False, False, io.StringIO()), 1)
+			self.assertIn(text, err.getvalue())
+			self.assertEqual({p: p.read_bytes() for folder in (self.root, tasks.parent) for p in folder.rglob("*") if p.is_file() and p.suffix != ".flock"}, before)
+
+	def test_home_place_that_cannot_be_read(self):
+		"""A folder, or a file that cannot be read, where "folders" moves a list of the home gets one warning, and the ledger is made. The
+		list at the usual place, from which it is made, is named as a former one."""
+		from smk.ledger import views
+		self.with_lists(folders={"tasks": "docs/plan"})
+		self.path.unlink()
+		tkit.write(str(self.upgrade.tasks), views.T_HEAD + "\n## Open\n\n### T3 | old\n- Added: 2026-01-01\n- Source: x\n- Task: y\n- Status: open\n\n## Done\n\n")
+		tasks, questions = (self.root / "docs/plan" / name for name in ("open-tasks.md", "open-questions.md"))
+		tasks.mkdir(parents=True)
+		questions.write_text("own")
+		with self.failing("read", questions), contextlib.redirect_stderr(io.StringIO()) as err:
+			self.assertIn("T3", self.convert().values)
+		self.assertEqual([err.getvalue().count(str(path) + text) for path, text in ((tasks, " is not"), (questions, " is not"), (self.upgrade.tasks, " is a former"))], [1, 1, 1], err.getvalue())
+		self.assertEqual((tasks.is_dir(), questions.read_text()), (True, "own"))
+
+	def test_old_hashes(self):
+		"""With the setting off the hash file holds the two lists only, and a list without a known hash gets no copy."""
+		self.upgrade.tasks.parent.mkdir(parents=True, exist_ok=True)
+		self.upgrade.tasks.write_text("other\n")
+		self.upgrade.hashes.parent.mkdir(parents=True, exist_ok=True)
+		self.upgrade.hashes.write_text(json.dumps({"/old/open-tasks.md": "1"}))
+		self.convert()
+		self.assertEqual(set(json.loads(self.upgrade.hashes.read_text())), {str(self.upgrade.tasks), str(self.upgrade.questions)})
+		self.assertEqual(list(self.root.rglob("*.bak")), [])
+
+	def test_moved_home_list(self):
+		"""The home's "folders" setting names the place of its lists. A list of the kit there that this home did not write is kept in the
+		state folder, and a failed install brings it back. A file that is not the kit's stays and is named."""
+		from smk.ledger import views
+		tasks, questions = (self.root / "docs/tasks" / name for name in ("open-tasks.md", "open-questions.md"))
+		tasks.parent.mkdir(parents=True)
+		former = views.T_HEAD + "\n## Open\n\n### T90 | mine\n"
+		tasks.write_text(former)
+		self.config["folders"] = {"tasks": "docs/tasks"}
+		self.config["tooling"]["project_history"] = True
+		rows(self.dest / "session-master-config.json", self.config)
+		with contextlib.ExitStack() as stack:
+			self.upgrade.lock(stack)
+			self.upgrade.apply()
+			self.assertIn("### T8 ", tasks.read_text())
+			self.upgrade.restore()
+		self.assertEqual((tasks.read_text(), questions.exists()), (former, False))
+		before, own = self.path.read_bytes(), "# My plan\n\n## Open\n\n- buy the parts\n"
+		self.convert()
+		self.assertIn("### T8 ", tasks.read_text())
+		self.assertIn("### Q4 ", questions.read_text())
+		self.assertEqual((self.state / "hand-edits/home-open-tasks.md.hand-edit.bak").read_text(), former)
+		self.assertEqual([p.name for p in tasks.parent.glob("*.bak")], [])
+		self.assertFalse(self.upgrade.tasks.exists())
+		self.path.write_bytes(before)
+		self.upgrade.hashes.unlink()
+		self.convert()	# lists that do not change need no copy
+		self.assertEqual(len(list((self.state / "hand-edits").iterdir())), 1)
+		self.path.write_bytes(before)
+		tasks.write_text(own)
+		with contextlib.redirect_stderr(io.StringIO()) as err:
+			self.convert()
+		self.assertEqual((tasks.read_text(), err.getvalue().count(str(tasks))), (own, 1), err.getvalue())
+		self.assertNotIn(str(tasks), json.loads(self.upgrade.hashes.read_text()))
+		self.assertEqual(len(list((self.state / "hand-edits").iterdir())), 1)
 
 	def test_install_preview(self):
 		"""Detect an actual legacy ledger without changing the project or assuming a version range."""
@@ -67,9 +283,7 @@ class LedgerUpgrade(unittest.TestCase):
 		text = preview()
 		self.assertIn("would convert legacy data to version 2 in " + str(self.path), text)
 		self.assertIn("would check " + str(db), text)
-		self.assertIn("/history/main.jsonl.views.json", text)
-		self.assertIn("/history/main.jsonl.flock", text)
-		self.assertNotIn("/docs/ledger.jsonl.flock", text)
+		self.assertNotIn(".gitignore", text)
 		self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
 		self.convert()
 		text = preview()
@@ -596,7 +810,7 @@ class LedgerUpgrade(unittest.TestCase):
 		self.path.unlink()
 		tkit.write(str(self.upgrade.tasks), "# Tasks\n\n## Open\n\n### T5 | Test\n- Added: 2001-01-01\n- Task: Recover\n- Status: open\n")
 		self.assertIn("T5", self.convert().values)
-		self.assertTrue(Path(str(self.upgrade.tasks) + ".pre-ledger.bak").exists())
+		self.assertTrue(tkit.kept(self.upgrade.tasks, "pre-ledger"))
 
 
 if __name__ == "__main__":

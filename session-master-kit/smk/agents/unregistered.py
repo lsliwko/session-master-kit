@@ -29,7 +29,7 @@ def sync_status_done(decorated=True):
 				results._agent_done_unlock_files(n, [e])
 	with processes.ps_snapshot():	# one process-table read for all launcher checks instead of one `ps -p` each
 		cand = [e for e in procs if e.get("kind") == "agent" and not e.get("done") and not e.get("archived")
-		        and not registry.foreground_launcher_alive(e) and status_files.status_final(e.get("status"), decorated)
+		        and not registry.foreground_launcher_alive(e) and status_files.status_final(e, decorated)
 		        and registry.agent_state(e) not in registry.execution.RESERVED]
 	if not cand:
 		return []
@@ -52,14 +52,14 @@ def forward_done_reports(hours=6, decorated=False):
 	cand = []
 	with processes.ps_snapshot():	# one process-table read for all launcher checks
 		live = [e for e in running.read_procs() if not (e.get("kind") != "agent" or e.get("archived") or e.get("reported") or
-		        registry.foreground_launcher_alive(e) or not status_files.status_final(e.get("status"), decorated)
+		        registry.foreground_launcher_alive(e) or not status_files.status_final(e, decorated)
 		        or registry.agent_state(e) in registry.execution.RESERVED)]
 	for e in live:
 		if now - float(e.get("reporting") or 0) < 120:
 			continue	# another process is posting it
 		if e.get("done") and e.get("done_by") != "status file":
 			continue	# closed by agent-done: the owner has handled the report
-		sp = status_files.status_abspath(e.get("status"))
+		sp = status_files.status_abspath(e)
 		try:
 			if now - os.path.getmtime(sp) > hours * 3600:
 				continue
@@ -106,7 +106,7 @@ def forward_done_reports(hours=6, decorated=False):
 		if e.get("owner") == master:
 			sent.append(e)
 			continue
-		text = "AGENT %s %s (owner %s): %s\n%s" % (e.get("agent"), (status_files.status_final(e.get("status")) or "DONE").replace("STATUS: ", ""),
+		text = "AGENT %s %s (owner %s): %s\n%s" % (e.get("agent"), (status_files.status_final(e) or "DONE").replace("STATUS: ", ""),
 		                                           e.get("owner"), e.get("status"), status_files.done_report_text(e))
 		saved, sys.stdout = sys.stdout, io.StringIO()
 		err = None
@@ -150,7 +150,7 @@ def finished_without_status(agents, closed_tasks, reports):
 			runs[key + (row["run_id"],)] = row
 	finished = {}
 	known = _submod("agent_metadata").known
-	latest = {status_files._norm_status(e.get("status")): e for e in agents if e.get("kind") == "agent" and not e.get("archived")}
+	latest = {status_files._norm_status(e): e for e in agents if e.get("kind") == "agent" and not e.get("archived")}
 	for path, e in latest.items():
 		if path not in paths or not e.get("done"):
 			continue
@@ -185,10 +185,11 @@ def unreg_lines(claim_view=False, rows=None):
 		      + (f"; after checking their results close the dead ones: `master.py archive {' '.join(nost[:12])}`" if nost else "")))
 		return len(rows)
 	for p, t, q, k in rows:
-		rel = PC.posix_path(home.rel_repo_path(p))
+		tag = status_files.project_tag(p)
+		rel = status_files.shown(p)
 		how = (f"not in the registry: `master.py agent-add --from OWNER JOB \"what\" --status {rel}`" if k == "UNREGISTERED" else
 		       "registry says done, but the agent never wrote its STATUS line: died silently? check its result, start a fresh agent if needed")
 		line = PC.latest_agent_status(p, decorated=True) or status_files.status_last(p)
 		label = "DONE " if k == "NO STATUS LINE" else "QUIET > 1 h " if q else ""
-		print(PC.terminal_text(f"{stem(p)} {label}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}"))
+		print(PC.terminal_text(f"{tag}{stem(p)} {label}{k} ({how}), status {timefmt.ago(t)} old | {line[:140]}"))
 	return len(rows)

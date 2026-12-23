@@ -7,8 +7,13 @@
   index-watch.py status               running pid, interval, last round, last error
   index-watch.py run [--every 10]     the loop itself, in the foreground (what `start` launches)
 
-Each round runs `code-search.py index` and `doc-search.py index` (incremental by mtime: well under a second when nothing
-changed) with SMK_SEARCH_NO_METRICS=1, so the rounds write no rows to sqlite-metrics.jsonl (the metrics show queries only).
+Each round runs `code-search.py index --quick` and `doc-search.py index --quick` (a file whose size, times and file id are
+those of its last read is not opened; every file is read again every 10 minutes) with SMK_SEARCH_NO_METRICS=1, so the rounds write no rows to sqlite-metrics.jsonl (the metrics show queries only).
+With a configured "projects" registry a round indexes home and every registered project, one command per project and index,
+each into its own index folder (one `batch` process does them all; what it could not index runs again as its own command, which
+reports the error). The registry is read again every round, so an added or removed project needs no restart. A
+failing project or a missing or unreadable project folder (its index is kept) does not stop the others; `status` shows each
+project, and an index built from another folder than its key points to now (it is rebuilt by itself, see moved.py).
 A round that is still busy delays the next one; rounds never overlap. Queries keep their own fallback (a quiet index first when
 the last one is older than 15 s) for the time the watcher is not running.
 The example plugin examples/plugins/rag_index.py starts it on claim, session start and every prompt.
@@ -18,15 +23,20 @@ stopped = true after `stop`); log <state dir>/rag-index-watch.log
 (errors only, trimmed to 200 lines). Run with `python3 -I`.
 """
 import argparse
+import contextlib
+import importlib.util
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from smk.base.errors import KitError
 from smk.session import identity
+from smk.search import moved, paths
 from smk.base import platform_compat as PC
 try:
     import smk_kit_loader as _KL
@@ -110,21 +120,118 @@ def log_error(text):
         pass
 
 
-def one_round(stop):
-    """Run every index script once; returns the error text, or "" when all succeeded."""
+BATCH_SECONDS = 600  # the longest wait for one project of the batch child
+
+
+def _read_lines(stream, lines):
+    """Hand every line of STREAM to LINES; the reader closes it, since a close from another thread waits for the read."""
+    with stream:
+        for line in stream:
+            lines.put(line)
+
+
+class _Batch:
+    """One child that indexes the projects KEYS in order and names, per project, the indexes it brought up to date.
+
+    A child that dies or hangs names nothing more: the round then runs the remaining commands one by one."""
+
+    def __init__(self, keys, env):
+        self.child = None
+        if keys and not env.get("SESSION_MASTER_SEARCH_COPY"):
+            with contextlib.suppress(OSError):
+                self.child = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "index-watch.py"), "batch", *keys], cwd=ROOT, env=env,
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **PC.text_kwargs())
+        if self.child:
+            self.lines = queue.Queue()
+            self.reader = threading.Thread(target=_read_lines, args=(self.child.stdout, self.lines), daemon=True)
+            self.reader.start()
+
+    def next(self, key):
+        """The scripts that succeeded for KEY. Never waits for the end of the pipe: what the child started may still hold it."""
+        if not self.child:
+            return []
+        end = time.monotonic() + BATCH_SECONDS
+        gone = False
+        while True:
+            try:
+                words = self.lines.get(timeout=0.2).split()
+            except queue.Empty:
+                if gone or time.monotonic() >= end:
+                    break
+                gone = self.child.poll() is not None  # one more wait for what it wrote before it ended
+                continue
+            if words[:2] == ["done", key]:
+                return words[2:]
+        self.child.kill()
+        return []
+
+    def close(self):
+        """End the child, also when the round was stopped before its last project."""
+        if self.child:
+            self.child.kill()
+            self.child.wait()
+            self.reader.join(1)
+
+
+def cmd_batch(a):
+    """The child of _Batch: a fresh copy of each search module per project, since a module binds its project when it loads."""
+    out = sys.stdout
+    for key in a.keys:
+        os.environ["SESSION_MASTER_PROJECT_ID"] = key
+        ok = []
+        for script in SCRIPTS:
+            name = script[:-3].replace("-", "_")
+            try:
+                with contextlib.redirect_stdout(sys.stderr):
+                    spec = _KL.spec("batch_%s_%s" % (name, key), os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    module.cmd_index(module.parse_args(["index", "--quick"]), quiet=True)
+                ok.append(script)
+            except (Exception, SystemExit):
+                pass
+        print("done", key, *ok, file=out, flush=True)
+
+
+def one_round(stop, done=None):
+    """Index home, or every registered project; returns the error text, or "" when all succeeded.
+
+    DONE(key, error, ms) is called after each registered project; it may fill STOP to end the round there."""
     env = dict(os.environ, SMK_SEARCH_NO_METRICS="1", SESSION_MASTER_PROJECT_DIR=ROOT)
+    try:
+        registry = _providers().project_registry(HERE)
+    except Exception as e:
+        return "project registry: %s" % e
     errs = []
-    scope = ["--project", "all"] if _providers().project_registry(HERE) else []
-    for s in SCRIPTS:
+    batch = _Batch([k for k in registry.rows if os.path.isdir(registry.folder(k))] if registry and not stop else [], env)
+    for key in list(registry.rows) if registry else [None]:
         if stop:
             break
-        try:
-            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index", *scope], cwd=ROOT, env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
-            if r.returncode:
-                errs.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))
-        except Exception as e:
-            errs.append("%s: %s" % (s, PC.subprocess_error(e)))
+        t0, mine = time.time(), []
+        if key and not os.path.isdir(registry.folder(key)):
+            mine.append("project folder missing")  # indexing it would empty its index
+        else:
+            ready = batch.next(key) if key else []
+            for s in SCRIPTS:
+                if stop:
+                    break
+                if s in ready:
+                    continue
+                try:
+                    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index", "--quick", *(["--project", key] if key else [])],
+                                       cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
+                    if r.returncode:
+                        mine.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))
+                except Exception as e:
+                    mine.append("%s: %s" % (s, PC.subprocess_error(e)))
+        if not key:
+            errs += mine
+            continue
+        if mine:
+            errs.append("%s: %s" % (key, "; ".join(mine)))
+        if done and not stop:
+            done(key, "; ".join(mine), int((time.time() - t0) * 1000))
+    batch.close()
     return "; ".join(errs)
 
 
@@ -171,11 +278,24 @@ def cmd_run(a):
         except PC.state_files().LockTimeout:
             pass
 
+    projects = {}
+
+    def done(key, error, ms):
+        """A long round over many projects stays visibly alive, and ends early once stopped or replaced."""
+        projects[key] = {"error": error, "ms": ms}
+        publish(mono=time.monotonic())
+        if not current():
+            stop.append(1)
+
     while not stop and current():
         t0 = time.time()
-        err = one_round(stop)
+        projects.clear()
+        err = one_round(stop, done)
         if err:
             log_error(err)
+        rec.pop("projects", None)
+        if projects:
+            rec["projects"] = dict(projects)
         publish(last_round=time.time(), mono=time.monotonic(), last_ms=int((time.time() - t0) * 1000), last_error=err)
         end = t0 + a.every
         while not stop and time.time() < end:
@@ -238,6 +358,20 @@ def cmd_stop(a):
         _stop(read_state(), a.restart)
 
 
+def folder_notes():
+    """T1431: the indexes built from another folder than their key points to now, or rebuilt because of that."""
+    try:
+        registry = _providers().project_registry(HERE)
+        for key in registry.rows if registry else ():
+            root = registry.folder(key)
+            for kind, db in paths.indexes(root, registry.search_config(key), registry.rag, registry, key).items():
+                note = moved.note(db, root)
+                if note:
+                    print("  %s %s index: %s" % (key, kind, note))
+    except Exception as e:
+        print("  project registry: %s" % e)
+
+
 def cmd_status(a):
     """Print pid, interval, age of the last round, its duration and the last error."""
     rec = read_state()
@@ -249,6 +383,9 @@ def cmd_status(a):
     age = "%s ago" % PC.format_seconds(time.time() - lr) if lr else "none yet"
     print("index-watch: running pid %s, every %s, last round %s (%s ms)%s" % (
         pid, PC.format_seconds(rec["every"]) if rec.get("every") is not None else "unknown", age, rec.get("last_ms"), ", last error: " + rec["last_error"] if rec.get("last_error") else ""))
+    for key, row in (rec.get("projects") or {}).items():
+        print("  %s: %s (%s ms)" % (key, " ".join(row["error"].split()) if row["error"] else "ok", row["ms"]))
+    folder_notes()
 
 
 def main():
@@ -268,6 +405,9 @@ def main():
     p.add_argument("--restart", action="store_true", help="a start follows: the maintenance may start the watcher again")
     p.set_defaults(f=cmd_stop)
     sp.add_parser("status").set_defaults(f=cmd_status)
+    p = sp.add_parser("batch")
+    p.add_argument("keys", nargs="+")
+    p.set_defaults(f=cmd_batch)
     a = ap.parse_args()
     try:
         a.f(a)

@@ -49,6 +49,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 			editable = ledger.editable_task_ids()
 		else:
 			opn_t, editable = [block], current.editable
+		bookmarks = ledger.task_bookmarks(ledger.ledger_events(False) if current is None else current.events)
 		for block in sorted(opn_t, key=ledger.t_num):
 			first = block.splitlines()[0] if block else ""
 			open_tasks.append(first.replace("### ", "", 1))
@@ -109,13 +110,14 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 				if item["state"] == "prerelease":	# finished work, also without a progress report
 					item.update(progress_pct=100, progress_source="ledger")
 			item["id"] = tid
+			item["bookmarked"], item["can_bookmark"] = tid in bookmarks, True
 			item["editable"] = tid in editable and view.get("state") == "idle" and not starts
 			item["title"] = title
 			item["ledger_status"] = ledger_status
 			item["waits_for"] = ledger.wait_reason(block)	# "waits for Q416, T271: NOTE" while t-block holds the task
 			item["task"] = fields.get("Task", "")
 			item["extra_instructions"] = fields.get("Extra instructions", "")
-			item["project"] = fields.get("Project") or ledger.PROJECT_UNDECIDED
+			item["project"] = fields.get("Project") or (None if ledger.project_names() else ledger.PROJECT_UNDECIDED)
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")
@@ -188,8 +190,17 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 		model_overrides = actions_core._load_task_model_overrides()
 	usage_by_id = task_usage if isinstance(task_usage, dict) else {}
 	done_events = {}
+	ledger = shared.ledger
+	bookmarks, archived = set(), {}
 	try:
-		for ev in shared.ledger.ledger_events(False) if current is None else current.events:
+		events = ledger.ledger_events(False) if current is None else current.events
+		bookmarks = ledger.task_bookmarks(events)
+		# Bookmarked tasks stay reachable after the archive; a removed bookmark can be set again from the open dialog.
+		wanted = bookmarks if only is None else {only} if ledger.bookmarked_before(only) else set()
+		if wanted:
+			archived = ledger.archived_tasks(wanted)
+			events = events + ledger.archived_task_events(set(archived))
+		for ev in events:
 			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
 	except OSError:
 		raise
@@ -199,8 +210,14 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 	done_detail = []
 	try:
 		done_t = shared.ledger.t_load()[2] if current is None else [block]
-		picked = [b for b in done_t if shared.ledger.t_num(b) == only][-1:] if only is not None else reversed(done_t[-limit:])
-		for block in picked:
+		if only is not None:
+			picked = [b for b in done_t if shared.ledger.t_num(b) == only][-1:] or list(archived.values())
+		else:
+			picked = list(reversed(done_t[-limit:]))
+			recent = len(picked)
+			older = [b for b in done_t[:-limit] if shared.ledger.t_num(b) in bookmarks]
+			picked += sorted(older + [b for n, b in archived.items() if n in bookmarks], key=shared.ledger.t_num, reverse=True)
+		for i, block in enumerate(picked):
 			tid = shared.ledger.t_num(block)
 			title = shared.ledger.q_title(block)
 			ledger_status = shared.ledger.q_field(block, "Status")
@@ -219,6 +236,11 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			if fields.get("Result") and len(fields["Result"]) > len(item.get("note") or ""):
 				item["note"] = fields["Result"]
 			item["id"] = tid
+			item["bookmarked"], item["can_bookmark"] = tid in bookmarks, True
+			if only is None and i >= recent:
+				item["beyond_recent"] = True	# listed only with "Bookmarks only"
+			if tid in archived:
+				item["archived"] = True
 			done_ev = done_events.get(str(tid), {})
 			for key in ("models", "complexity", "quality", "confidence", "confidence_note"):
 				if key in done_ev: item[key] = done_ev[key]
@@ -226,7 +248,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			item["ledger_status"] = ledger_status
 			item["task"] = fields.get("Task", "")
 			item["extra_instructions"] = fields.get("Extra instructions", "")
-			item["project"] = fields.get("Project") or shared.ledger.PROJECT_UNDECIDED
+			item["project"] = fields.get("Project") or (None if shared.ledger.project_names() else shared.ledger.PROJECT_UNDECIDED)
 			item["added"] = fields.get("Added", "")
 			item["source"] = fields.get("Source", "")
 			item["ledger"] = fields.get("Ledger", "")

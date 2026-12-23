@@ -15,7 +15,7 @@ The checkout also contains [examples](examples/), [benchmarks](benchmark/), the 
 ## The kit folder
 
 Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-master-kit/kit_loader.py) makes
-`smk` importable under `python3 -I` and caches compiled code in `.state/pycache/`.
+`smk` importable under `python3 -I` and caches compiled code in the kit's [side folder](INSTRUCTIONS.md#side-files), outside the project.
 
 | Path | Purpose |
 |---|---|
@@ -38,7 +38,7 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 | 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
 | 3 | `ledger` | Task and question events, replay, views, history and token totals |
 | 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
-| 1 | `project` | Folder selection, JSON5 configuration, project registry and `Project` record |
+| 1 | `project` | Folder selection, JSON5 configuration, project registry, stored project names, settings per project and `Project` record |
 | 0 | `base` | Platform operations, safe file writes, timestamps, command errors, module loading and callbacks |
 
 Modules import from their own package or a lower layer. The import test checks syntax trees and the module inventory below.
@@ -61,20 +61,20 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | Package | Modules |
 |---|---|
 | `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs` |
-| `base` | `entry`, `errors`, `flat`, `platform_compat`, `signals`, `state_files`, `task_waits`, `timefmt` |
+| `base` | `entry`, `errors`, `flat`, `platform_compat`, `side_files`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
 | `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `embedding_queue`, `embedding_sources`, `forward`, `hook_api`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `server_v3`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
-| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `write_gate` |
+| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `end_by_name`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `write_gate` |
 | `install` | `favicon`, `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
-| `ledger` | `api`, `append`, `archive`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `places`, `progress`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `ledger` | `api`, `append`, `archive`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `outcomes`, `places`, `progress`, `project_history`, `project_lines`, `question_cmds`, `records`, `replay`, `revisions`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
 | `pluginhost` | `drift`, `facade`, `loader`, `names` |
-| `project` | `config`, `folders`, `record`, `registry` |
+| `project` | `config`, `folders`, `names`, `record`, `registry`, `settings` |
 | `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
-| `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
-| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `server_client`, `services`, `shared_queue`, `tier_notice` |
-| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `work_sweep` |
+| `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `moved`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
+| `session` | `file_locks`, `git_gate`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `server_client`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `write_places` |
+| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `side_cleanup`, `work_sweep` |
 | `usage` | `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_roles`, `session_stats` |
 
 </details>
@@ -115,6 +115,10 @@ For hook commands without extra arguments, `master.py` uses its `HOOKS` map and 
 Handlers fail open on internal exceptions. The `hook` handler retries during installation and can still deny a tool request.
 The optional `*-hook.py` scripts and `statusline.py` delegate to `smk/hooks/`.
 
+The `hook` handler reads a shell command once, with `smk/session/shell_commands.py`: every simple command with its words, redirects and folder,
+also those inside other texts. `write_places.shell_writes()` turns them into the paths that are written, and `smk/hooks/end_by_name.py` looks for
+processes ended by name. New commands that write files belong into `write_places.py`, whose lists every guard uses.
+
 `smk/providers/protocol.py` normalizes hook session IDs before provider-specific tool fields. The first populated key in
 `session_id`, `codex_session_id`, `sessionId`, `conversationId`, `conversation_id`, `trajectory_id` supplies `session_id`.
 Command auditing uses the same lookup. Hooks can use the canonical key for session-scoped state; provider fields are retained.
@@ -146,8 +150,13 @@ Hooks are clients of the same server. The host settings call `hook.sh NAME` (or 
 input and environment to `/api/v3/hook` with curl, using `<state>/server.curl` (first line `# pid N`, then the URL and key header).
 [`smk/dashboard/hook_api.py`](session-master-kit/smk/dashboard/hook_api.py) keeps one hook process
 (`master.py hook-server FD`, [`smk/hooks/served.py`](session-master-kit/smk/hooks/served.py)) that has the hook modules loaded and
-forks one child per call over a Unix socket pair (Windows: one child process per call). Results are kept 300 s per request id and
-input hash, so a retried call runs once. [`hook_client.py`](session-master-kit/hook_client.py) is the fallback when curl or the
+forks one child per call over a Unix socket pair (Windows: one child process per call). The hook process records the environment
+variables that its modules read while they are imported, such as the selected project. A caller with other values gets a hook process
+started with those values (at most 6 are kept), so no call runs with the values of the server or of another caller. The same holds
+for the project folders: when a configured folder is a link that now leads elsewhere, the hook process that resolved it before ends. Results are
+kept 300 s per request id, input hash and project, so a retried call runs once. The environment travels as zero-terminated entries, so
+a value of several lines stays one value; a call without a readable environment is refused and never runs with the server's own.
+[`hook_client.py`](session-master-kit/hook_client.py) is the fallback when curl or the
 server is missing: it starts the server, retries, then runs guards here, queues record-keeping hooks in the waiting folder and
 answers nothing for the rest. `HOOKS`, `GUARDS` and `QUEUED` in [`smk/session/hook_calls.py`](session-master-kit/smk/session/hook_calls.py) are the one table of hook names.
 
@@ -176,6 +185,17 @@ database lacks are imported by the next writer and replayed in memory by readers
 database is rebuilt from the file by the next writer. When the file lacks or changed an event the database holds, commands stop and
 name the event; a last saved event cut short on disk is completed from the database. The database uses the rollback journal, so
 read commands and dry runs create, rebuild or change nothing.
+
+`smk/ledger/project_history.py` keeps a copy of the history in every project folder (`tooling.project_history`, default off). It is
+called by `revisions.publish` after the ledger and the database are saved, under the same lock. Each copy gets the lines of its own
+project: whole ledger lines, the own part of a revision of several projects, and a note when an entry moves to another project. The
+mark `ledger-store/<hash>.copies.json` holds the last copied revision and the stat of every file; while it fits, a write only
+appends, otherwise all copies are compared with the ledger and missing lines are added. A copy with a line that the ledger does
+not explain or that never belonged to its project is reported and left alone. The copies are never read as a source, except by
+`ledger-copies --restore`. What the lines of a copy mean is in `project_lines.py`. With the same setting
+`smk/ledger/views.py` writes the task and question lists once per project (`_split`, `_write_added`). `smk/ledger/places.py` answers
+where a list of the home is (`q_path`, `t_path`, `import_list`) and whether a missing ledger must be restored first (`lost_ledger`);
+`smk/project/folders.py` `list_places` gives the place in any project.
 
 ## Where to add things
 

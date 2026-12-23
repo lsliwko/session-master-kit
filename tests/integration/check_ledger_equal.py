@@ -115,7 +115,11 @@ def _read_copy(base, target):
 	shutil.copytree(base, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("pycache", "__pycache__"))
 	provider = modules()[0]
 	old_id, new_id = (provider.project_id(os.path.join(root, "w", "proj")) for root in (base, target))
-	for rel in ("w/proj/session-master-kit/session-master-config.json", "w/proj/docs/ledger.jsonl.views.json",
+	sides, marks = os.path.join(target, "root", "machine", "files"), [p.strip("/").replace("/", "+") for p in (base, target)]
+	for name in os.listdir(sides) if os.path.isdir(sides) else ():	# side folders are named after the folder paths
+		os.rename(os.path.join(sides, name), os.path.join(sides, name.replace(*marks)))
+	views = os.path.join("root/machine/files", os.path.join(marks[1], "w/proj/docs").replace("/", "+"), "ledger.jsonl.views.json")
+	for rel in ("w/proj/session-master-kit/session-master-config.json", "w/proj/docs/ledger.jsonl.views.json", views,
 	            "root/proj/project.json", "root/machine/projects.json", "root/machine/masters.json"):
 		path = os.path.join(target, rel)
 		if os.path.isfile(path):
@@ -183,7 +187,7 @@ def _differences(res, say):
 	for sub in sorted(set(res["old"]["trees"]) | set(res["new"]["trees"])):
 		fo, fn = res["old"]["trees"].get(sub, {}), res["new"]["trees"].get(sub, {})
 		for rel in sorted(set(fo) | set(fn)):
-			if rel.startswith(("pycache/", ".state/")) or rel.endswith(".views.json"):	# the views file holds hashes of views that carry times
+			if L.side_file(rel):
 				continue
 			if fo.get(rel) != fn.get(rel):
 				diffs.append("file %s/%s: %s" % (sub, rel, "only old" if rel not in fn else "only new" if rel not in fo else "differs " + _where(fo[rel], fn[rel])))

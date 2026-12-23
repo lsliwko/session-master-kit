@@ -9,6 +9,7 @@ _KL = sys.modules["smk_kit_loader"]
 P = _KL.providers(KIT_DIR)
 
 from smk import project as _project  # noqa: E402
+from smk.project import settings
 from smk.session import tier_notice
 _REC = _project.build(KIT_DIR)
 PROJECT, _cfg, STATE = _REC.path, _REC.config, _REC.state
@@ -16,6 +17,19 @@ GUARD_CFG = _cfg.get("reread_guard") if isinstance(_cfg.get("reread_guard"), dic
 THRESHOLD = P.safe_int(os.environ.get("REREAD_GUARD_THRESHOLD") or GUARD_CFG.get("threshold"), 3)	# a bad value falls back: the hook must not fail
 SEARCH_DIR = str(GUARD_CFG.get("search_dir") or "session-master-kit").rstrip("/")	# folder of the search tools as named in nudges
 LARGE_FILE_LINES = P.safe_int(os.environ.get("REREAD_GUARD_LARGE_LINES") or GUARD_CFG.get("large_file_lines"), 400)
+
+
+def _search_dir(path):
+	"""Folder of the search tools for the file PATH as named in nudges: the home's setting, for a file of an added project (in its folder or
+	a working copy, or outside every project while it is the selected one) that project's own `reread_guard.search_dir`, else the full
+	path of the shared kit."""
+	try:
+		key = _REC.registry.owner(path) or _REC.registry.selected or "home"
+		if key != "home":
+			return (settings.own("reread_guard.search_dir", key, _REC.registry.rows[key]) or P.PC.posix_path(KIT_DIR)).rstrip("/")
+	except Exception:	# no registry
+		pass
+	return SEARCH_DIR
 
 
 def _is_doc(path):
@@ -125,14 +139,14 @@ def main():
 			msg = f"REREAD GUARD: `{rel}` was read {rec['count']}x unchanged; use `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead of reading the kit's command modules."
 		else:
 			hint = "doc-search.py section/q" if _is_doc(rel) else "code-search.py outline/def/q"
-			msg = f"REREAD GUARD: `{rel}{rk}` was read {rec['count']}x unchanged in this session; prefer `python3 -I {SEARCH_DIR}/{hint}` to save context tokens."
+			msg = f"REREAD GUARD: `{rel}{rk}` was read {rec['count']}x unchanged in this session; prefer `python3 -I {_search_dir(abs_fp)}/{hint}` to save context tokens."
 		_emit_nudge(proto, data, sid, msg, "reread")
 	elif rec["count"] == 1 and _is_kit_module(rel):
 		msg = f"TOKEN TIP: avoid reading `{rel}` directly; run `python3 -I session-master-kit/master.py help <cmd>` or `plugin-api` instead."
 		_emit_nudge(proto, data, sid, msg)
 	elif (rec["count"] == 1 and not rk and LARGE_FILE_LINES > 0 and not _is_doc(rel) and not tier_notice.is_binary(abs_fp)
 	      and _count_lines_capped(abs_fp, LARGE_FILE_LINES) > LARGE_FILE_LINES and tier_notice.once(STATE, sid, "large-file")):
-		msg = f"LARGE FILE TIP: `{rel}` >{LARGE_FILE_LINES} lines; use `python3 -I {SEARCH_DIR}/code-search.py outline {rel}` or line ranges next time."
+		msg = f"LARGE FILE TIP: `{rel}` >{LARGE_FILE_LINES} lines; use `python3 -I {_search_dir(abs_fp)}/code-search.py outline {rel}` or line ranges next time."
 		_emit_nudge(proto, data, sid, msg)
 	else:
 		P.emit_post_tool_noop(proto)

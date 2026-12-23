@@ -2,6 +2,7 @@
 
 The entry file `ledger.py` registers one resolver; the ledger asks for a name when it needs it, so the package imports nothing from a higher layer."""
 
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -40,6 +41,11 @@ def up(name):
 	return _resolver(name)
 
 
+def scoped(name):
+	"""The value that `read_scope` gives NAME for this request, else None."""
+	return _read_scope.get().get(name)
+
+
 def get(name, default=None):
 	"""The value of the master name NAME, DEFAULT when master has no such name."""
 	try:
@@ -55,6 +61,27 @@ def has(name):
 	except AttributeError:
 		return False
 	return True
+
+
+_WARNED = set()
+
+
+def project_names():
+	"""The stored project names (smk.project.names.Names) of this project, or None without a list or without a host."""
+	try:
+		config = get("CONFIG")
+	except RuntimeError:
+		return None
+	if not config or not (config.get("projects") or "project_aliases" in config):
+		return None
+	from smk.project import names
+	listed = names.of(config, up("PROJECT"))
+	if listed and listed.problems:
+		line = "session-master.json: project list: " + "; ".join(listed.problems)
+		if line not in _WARNED:
+			_WARNED.add(line)
+			sys.stderr.write(line + "\n")
+	return listed
 
 
 def progress_plugin():

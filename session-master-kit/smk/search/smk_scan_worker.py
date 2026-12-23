@@ -3,9 +3,18 @@
 Standard library only, no kit imports. A spawned worker has no kit loader, so it imports this file as the top-level module
 `smk_scan_worker` from the folder that scan_pool.py puts on the sys.path of the workers. Plain strings and ints in and out."""
 import hashlib
+import multiprocessing
 import os
+import threading
 
 GONE, BIG, SKIP, OK = "gone", "big", "skip", "ok"
+
+
+def end_with_parent():
+	"""Pool initializer: a worker ends when the process that started it dies, so none stays behind holding its pipes."""
+	parent = multiprocessing.parent_process()
+	if parent is not None:
+		threading.Thread(target=lambda: (parent.join(), os._exit(1)), daemon=True).start()
 
 
 def file_state(path, limit):

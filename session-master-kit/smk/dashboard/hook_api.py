@@ -1,6 +1,8 @@
 """Hooks in the SMK server: `POST /api/v3/hook` (the call of `hook.sh` / `hook.cmd` / hook_client.py; the answer is stdout then
-stderr, split by the header X-SMK-Out-Bytes). The hook code runs in the hook process (smk/hooks/served.py),
-one forked child per call; Windows runs the hook script as a child process. A repeated request id gets the first answer."""
+stderr, split by the header X-SMK-Out-Bytes). The hook code runs in a hook process (smk/hooks/served.py),
+one forked child per call. Callers whose environments differ in a variable that the hook code reads while it is imported (such as the
+selected project) get different hook processes; one that resolved a project folder before its link was changed ends. Windows runs the
+hook script as a child process. A repeated request id gets the first answer."""
 import json
 import os
 import socket
@@ -11,15 +13,18 @@ import time
 
 from smk.base import platform_compat as PC
 from smk.dashboard import shared
-from smk.session import hook_calls, server_client
+from smk.project import registry
+from smk.session import home, hook_calls, server_client
 
 CALL_TIMEOUT = 4.5	# seconds one hook may run in the server: below the client budget of 5 s
 _KEEP = 300	# seconds a result stays for a retry of the same request id
 _CONF = "server.curl"	# curl config of the hook launchers: url + key header (owner-only file)
+_MAX_PROCESSES = 6	# hook processes kept; the one unused for longest ends first
 _LOCK = threading.Lock()
-_SEND = threading.Lock()
-_Z = {"proc": None, "ctrl": None, "sig": None}
-_RESULTS = {}	# request id -> (time, result dict) or threading.Event while it runs
+_Z = []	# the hook processes, last used last: {"proc", "ctrl", "sig", "read": environment variables read at import -> value, "names": _NAMES at its start,
+	# "folders": project folders as configured -> resolved at import}
+_NAMES = set()	# every variable that a hook process has read at import
+_RESULTS = {}	# (request id, project of the caller) -> (time, result dict) or threading.Event while it runs
 
 
 def conf_paths():
@@ -28,7 +33,7 @@ def conf_paths():
 	try:
 		from smk.project import folders
 		if os.path.realpath(folders.state_dir(shared.M.PROJECT, shared.M.CONFIG, use_environment=False)) == os.path.realpath(shared.M.STATE):
-			paths.append(os.path.join(shared.KIT_DIR, ".state", _CONF))
+			paths.append(os.path.join(home.KIT_STATE, _CONF))
 	except Exception:
 		pass
 	return paths
@@ -65,7 +70,6 @@ def unpublish(port):
 def _config_sig():
 	"""Times of the configuration files: a change starts a new hook process (it read the configuration at its start)."""
 	sig = []
-	from smk.session import home
 	for path in home.config_paths():
 		try:
 			sig.append(os.stat(path).st_mtime_ns)
@@ -74,52 +78,87 @@ def _config_sig():
 	return tuple(sig)
 
 
-def _zygote():
-	"""The control socket of a running hook process; a dead one, or one older than the configuration, is replaced."""
+def _fits(read, env):
+	"""True when a hook process that read the variables READ at import can serve a caller with the environment ENV."""
+	return all(env.get(name) == value for name, value in read.items())
+
+
+def _zygote(env):
+	"""The hook process for a caller with the environment ENV (under _LOCK); dead ones and those older than the configuration end.
+	A new one gets the server's environment with the caller's values of _NAMES."""
 	sig = _config_sig()
-	proc = _Z["proc"]
-	if proc is not None and proc.poll() is None and _Z["sig"] == sig:
-		return _Z["ctrl"]
-	stop()
+	for z in [z for z in _Z if z["proc"].poll() is not None or z["sig"] != sig]:
+		_end(z)
+	z = next((z for z in _Z if _fits(z["read"], env)), None)
+	if z is not None and registry.moved(z["folders"]):
+		_end(z)
+		z = None
+	if z is not None:
+		_Z.remove(z)
+		_Z.append(z)
+		return z
+	if len(_Z) >= _MAX_PROCESSES:
+		_end(_Z[0])
+	read = {name: env.get(name) for name in _NAMES}
+	own = {k: v for k, v in os.environ.items() if k not in read}
+	own.update({k: v for k, v in read.items() if v is not None}, SESSION_MASTER_PROJECT_DIR=shared.M.PROJECT,
+	           SESSION_MASTER_DIR=shared.M.STATE, **{server_client.CHILD_ENV: "1"})
 	mine, theirs = socket.socketpair()
 	log = open(os.path.join(shared.M.STATE, "hook-server.log"), "ab")
 	try:
 		proc = subprocess.Popen([sys.executable, "-I", os.path.join(shared.KIT_DIR, "master.py"), "hook-server", str(theirs.fileno())],
 		                        pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-		                        cwd=shared.M.PROJECT, env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=shared.M.PROJECT, SESSION_MASTER_DIR=shared.M.STATE,
-		                                 **{server_client.CHILD_ENV: "1"}))
+		                        cwd=shared.M.PROJECT, env=own)
 	finally:
 		theirs.close()
 		log.close()
-	_Z.update(proc=proc, ctrl=mine, sig=sig)
-	return mine
+	z = {"proc": proc, "ctrl": mine, "sig": sig, "read": read, "names": set(read), "folders": {}}
+	_Z.append(z)
+	return z
+
+
+def _end(z):
+	"""Stop the hook process Z; calls it has taken still finish."""
+	_Z.remove(z)
+	z["ctrl"].close()	# the hook process ends at EOF
+	try:
+		z["proc"].wait(2)
+	except subprocess.TimeoutExpired:
+		z["proc"].kill()
 
 
 def stop():
-	"""Stop the hook process."""
-	ctrl, proc = _Z["ctrl"], _Z["proc"]
-	_Z.update(proc=None, ctrl=None)
-	if ctrl is not None:
-		ctrl.close()	# the hook process ends at EOF
-	if proc is not None:
-		try:
-			proc.wait(2)
-		except subprocess.TimeoutExpired:
-			proc.kill()
+	"""Stop the hook processes."""
+	with _LOCK:
+		for z in list(_Z):
+			_end(z)
 
 
 def _forked(req, again=True):
-	"""One call in a forked child of the hook process: (rc, out bytes, err bytes)."""
-	with _LOCK:
-		ctrl = _zygote()
+	"""One call in a forked child of a hook process: (rc, out bytes, err bytes)."""
 	mine, theirs = socket.socketpair()
 	try:
 		try:
-			with _SEND:
-				socket.send_fds(ctrl, [b"h"], [theirs.fileno()])
+			with _LOCK:	# sent under the lock: another call cannot end this hook process in between
+				z = _zygote(req["env"])
+				socket.send_fds(z["ctrl"], [b"h"], [theirs.fileno()])
 			theirs.close()
 			mine.settimeout(CALL_TIMEOUT)
-			pid = (hook_calls.recv_msg(mine) or {}).get("pid")
+			child = hook_calls.recv_msg(mine)
+			if child is None:
+				raise ConnectionResetError("no hook child")
+			pid, read, folders = child["pid"], child["read"], child["folders"]
+			with _LOCK:	# other calls choose their hook process by these
+				z["read"], z["folders"] = read, folders
+				_NAMES.update(read)
+			if registry.moved(folders):	# since this process started; the next choice ends it
+				if not again:
+					raise OSError("a project folder is being changed")
+				return _forked(req, again=False)
+			if not _fits(read, req["env"]):	# never run with another caller's values
+				if set(read) <= z["names"]:
+					raise OSError("no hook process for this environment")
+				return _forked(req, again)	# this process started before all variables were known
 			hook_calls.send_msg(mine, req)
 		except (BrokenPipeError, ConnectionResetError):	# rare under load: the child never got the request, so the hook did not run
 			if not again:
@@ -159,7 +198,8 @@ def _spawned(req):
 
 
 def run(name, stdin, env, cwd, caller, rid):
-	"""Run hook NAME once per request id RID; result {rc, out, err (bytes), ms, repeated}."""
+	"""Run hook NAME once per request id RID and project of ENV; result {rc, out, err (bytes), ms, repeated}."""
+	rid = (rid, env.get("SESSION_MASTER_PROJECT_ID"))
 	with _LOCK:
 		_prune()
 		hit = _RESULTS.get(rid)
@@ -171,7 +211,7 @@ def run(name, stdin, env, cwd, caller, rid):
 	if isinstance(hit, tuple):
 		return dict(hit[1], repeated=True)
 	if hit is not None:
-		raise TimeoutError("the first call of request %s did not finish" % rid)
+		raise TimeoutError("the first call of request %s did not finish" % rid[0])
 	t0 = time.perf_counter()
 	env = dict(env, SESSION_MASTER_PROJECT_DIR=shared.M.PROJECT, SESSION_MASTER_DIR=shared.M.STATE, **{server_client.CHILD_ENV: "1"})
 	req = {"name": name, "stdin": stdin.decode("latin-1"), "env": env, "cwd": cwd if os.path.isdir(cwd or "") else shared.M.PROJECT,
@@ -209,9 +249,9 @@ def handle(handler, method, path):
 		return
 	t0 = time.perf_counter()
 	h = handler.headers
-	name, rid = h.get("X-SMK-Hook") or "", h.get("X-SMK-Id") or ""
+	name, rid = h.get(hook_calls.NAME_HEADER) or "", h.get("X-SMK-Id") or ""
 	if name not in hook_calls.HOOKS or not (8 <= len(rid) <= 64 and all(c.isalnum() or c in "-_" for c in rid)):
-		handler._send_json(400, {"ok": False, "error": "bad hook call: X-SMK-Hook and X-SMK-Id are required"})
+		handler._send_json(400, {"ok": False, "error": "bad hook call: %s and X-SMK-Id are required" % hook_calls.NAME_HEADER})
 		return
 	try:
 		size = int(h.get("Content-Length") or 0)
@@ -225,19 +265,25 @@ def handle(handler, method, path):
 		env_bytes = int(h.get("X-SMK-Env-Bytes") or -1)	# hook.cmd: stdin, "&", then the env lines of `set` (no 0x1e in cmd)
 	except ValueError:
 		env_bytes = -1
-	if 0 <= env_bytes < len(body):
-		stdin, env = hook_calls.split_body(body[:len(body) - env_bytes - 1] + hook_calls.SEPARATOR + body[len(body) - env_bytes:].replace(b"\r\n", b"\n"))
-	else:
-		stdin, env = hook_calls.split_body(body)
+	try:
+		if 0 <= env_bytes < len(body):
+			stdin, env = body[:len(body) - env_bytes - 1], hook_calls.split_set(body[len(body) - env_bytes:])
+		else:
+			stdin, env = hook_calls.split_body(body)
+	except (ValueError, LookupError):	# undecodable
+		stdin, env = b"", {}
 	from urllib.parse import unquote
 	cwd = unquote(h.get("X-SMK-Cwd") or "") or env.get("PWD") or env.get("CD") or ""	# hook.sh sends no folder header: PWD of its env
+	if not env:	# never the server's own environment: the launcher falls back to hook_client.py, where a guard checks the call itself
+		handler._send_json(400, {"ok": False, "error": "bad hook call: no environment, or one that can be read in two ways"})
+		return
 	try:
 		caller = int(h.get("X-SMK-Pid") or 0)
 	except ValueError:
 		caller = 0
 	try:
 		import hashlib	# a reused id with another input (a shell without $RANDOM, a reused pid) is another call
-		res = run(name, stdin, env or dict(os.environ), cwd, caller, rid + "." + hashlib.blake2b(stdin, digest_size=8).hexdigest())
+		res = run(name, stdin, env, cwd, caller, rid + "." + hashlib.blake2b(stdin, digest_size=8).hexdigest())
 	except BaseException as ex:
 		handler._send_json(503, {"ok": False, "error": "hook %s failed in the server: %s" % (name, ex)})
 		return
@@ -261,8 +307,10 @@ def _raw(handler, code, body, headers=None):
 
 def run_waiting(req):
 	"""A hook call of the waiting folder (written by hook_client.py while the server was down): (http code, result dict)."""
+	if not req.get("env"):
+		return 200, {"rc": 2, "out": "", "err": "hook %s: the waiting call has no environment" % req.get("hook")}
 	try:
-		res = run(req["hook"], req["stdin"].encode("latin-1"), req.get("env") or dict(os.environ), req.get("cwd") or "",
+		res = run(req["hook"], req["stdin"].encode("latin-1"), req["env"], req.get("cwd") or "",
 		          int(req.get("caller") or 0), req["id"])
 	except BaseException as ex:
 		return 200, {"rc": 2, "out": "", "err": "hook %s: %s" % (req.get("hook"), ex)}

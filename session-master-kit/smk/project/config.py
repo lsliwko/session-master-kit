@@ -244,6 +244,11 @@ def load_config(project, kit_dir=None):
 	return cfg
 
 
+def unreadable():
+	"""The configuration files that load_config() skipped in this process because they could not be read."""
+	return sorted(_CONFIG_WARNED)
+
+
 def _insert_project_name(text, settings, name):
 	"""Insert the project name as the first field of a JSON5 object without reformatting existing text."""
 	return insert_first_field(text, settings, "project_name", name)

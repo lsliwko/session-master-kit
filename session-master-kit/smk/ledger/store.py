@@ -8,11 +8,14 @@ import time
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
+from smk.base import side_files
 from smk.ledger import host
 from smk.ledger import places, records, revisions
 
 
 _LEDGER_WARNED = set()
+STORE_DIR = "ledger-store"	# folder of the ledger databases in the state folder
+project_history = host.lazy("project_history")	# loaded only with the setting `project_history`
 
 
 def _database_for(path):
@@ -24,12 +27,34 @@ def _database_for(path):
 			return None
 		if sys.version_info < (3, 12):
 			raise KitError("the ledger database needs Python 3.12 or newer")
-		return os.path.join(host.up("STATE"), "ledger-store", hashlib.sha256(os.fsencode(path)).hexdigest()[:16] + ".sqlite")
+		return os.path.join(host.up("STATE"), STORE_DIR, hashlib.sha256(os.fsencode(path)).hexdigest()[:16] + ".sqlite")
 	except RuntimeError:
 		return None
 
 
 revisions.database_for = _database_for
+
+
+def _copies_on(path):
+	"""True when the projects keep their own copies (`tooling.project_history`) and PATH is the configured ledger, not a file that an
+	environment variable names (tests, sandboxes)."""
+	return bool(host.up("TOOLING").get("project_history")) and os.path.abspath(path) == os.path.abspath(
+		places.configured_ledger(host.up("REPO"), host.up("TOOLING")))
+
+
+def _with_copies(path, db, put, save):
+	"""SAVE() a revision with the keys PUT, then add it to the projects' own copies when they are on."""
+	return project_history.save(path, db, put, save) if _copies_on(path) else save()
+
+
+revisions.with_copies = _with_copies
+
+
+def copies_lines(compare=False):
+	"""The lines about problems of the projects' own copies, with COMPARE after comparing them with the ledger; [] when they are off."""
+	if not _copies_on(places.ledger_path()):
+		return []
+	return project_history.refresh()[1] if compare else project_history.state()
 
 
 def file_claims():
@@ -89,21 +114,27 @@ class _AnswerRead:
 		return reader.load(path)
 
 
-_EVENTS = {}	# path -> (shared restore, its facts): the projection is reused while revisions.load returns the same restore
+_EVENTS = {}	# path -> (shared restore, its active facts, all its facts): reused while revisions.load returns the same restore
+
+
+def shared_facts():
+	"""(state, active facts, all facts with the archived ones) of the ledger, projected once per restore; nobody may change them."""
+	path = places.ledger_path()
+	state = revisions.load(path)
+	hit = _EVENTS.get(path)
+	if hit is None or hit[0] is not state:
+		facts = records.facts(state)
+		hit = _EVENTS[path] = (state, records.active(state, facts), facts)
+	return hit
 
 
 def ledger_events(warn=True, *, metrics=None):
 	"""Read the current facts from the single revision store. Invalid history fails closed.
 	The facts of one restore are projected once per process; each caller gets its own list and must not change the rows."""
-	path = places.ledger_path()
 	if metrics is None:
-		state = revisions.load(path)
-		hit = _EVENTS.get(path)
-		if hit is None or hit[0] is not state:
-			hit = _EVENTS[path] = (state, records.active(state))
-		return list(hit[1])
+		return list(shared_facts()[1])
 	info = {}
-	state = revisions.load(path, metrics=info)
+	state = revisions.load(places.ledger_path(), metrics=info)
 	metrics.update(_ledger_metrics(state.n, info))
 	return records.active(state)
 
@@ -161,9 +192,12 @@ def _open_read(path, mode="r", **kw):
 	return host.up("P").open_retry(path, mode, **kw)
 
 
+OLD_SIDE_FILES = (".views.json",)	# kits before 15.1.0 kept them beside the ledger; they go away with the old lock file
+
+
 def _ledger_flock_path():
-	"""Co-located lock file next to ledger.jsonl so writers from different providers/state dirs serialize on the same file."""
-	return places.ledger_path() + ".flock"
+	"""Lock file of the ledger outside the project, the same for writers of every provider and state folder."""
+	return side_files.path(places.ledger_path(), ".flock")
 
 
 _LOCK_SAMPLES = 128
@@ -215,7 +249,7 @@ def _ledger_metrics(total, info):
 
 
 def _with_ledger_lock(fn, *, sample_if=None):
-	"""Acquire co-located ledger flock (re-entrant within the same process) and run fn(); a lock that stays busy raises state_files.LockTimeout."""
+	"""Acquire the ledger lock (re-entrant within the same process) and run fn(); a lock that stays busy raises state_files.LockTimeout."""
 	with _LEDGER_THREAD_LOCK:
 		if _LEDGER_LOCK_HELD[0] > 0:
 			return fn()
@@ -224,7 +258,7 @@ def _with_ledger_lock(fn, *, sample_if=None):
 		lock = None
 		sample = True
 		try:
-			with PC.state_files().locked(path, PC.state_files().COMMAND_WAIT if wait is None else wait, suffix="") as lock:
+			with side_files.lock(places.ledger_path(), wait, ".flock", OLD_SIDE_FILES) as lock:
 				_LEDGER_LOCK_HELD[0] += 1
 				try:
 					result = fn()

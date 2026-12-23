@@ -45,7 +45,7 @@ _PANEL_VIEW_OPTIONS = {
 	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
 	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
 	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"),
-	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool},
+	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool, "onlyBookmarks": bool},
 	"questions": {"onlyBookmarks": bool},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
 }

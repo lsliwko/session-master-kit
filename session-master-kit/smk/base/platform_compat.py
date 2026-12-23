@@ -52,6 +52,9 @@ def has_proc():
 	return PLATFORM.startswith("linux") and os.path.isdir("/proc/self")
 
 
+TEMP_PLACE = None	# function: path -> the temporary folder of the project that holds PATH, or None (set by smk/session/home.py)
+
+
 def state_files():
 	"""Return the module state_files.py (JSON and JSONL state files with one error policy), loaded from this folder on first use."""
 	mod = sys.modules.get("smk_state_files")
@@ -1079,16 +1082,16 @@ _SPAWN_DETACHED = ("import subprocess,sys\n"
                    "print(p.pid)\n")
 
 
-def spawn_detached(argv, log):
+def spawn_detached(argv, log, env=None):
 	"""Start ARGV fully DETACHED from this session: a short-lived middle process starts it in a new session (Windows: detached
 	process group) and exits at once, so its parent is init (POSIX) / gone (Windows) and it outlives the session that queued it.
-	Output -> LOG (appended). Returns the pid."""
+	Output -> LOG (appended). ENV replaces the environment. Returns the pid."""
 	# Pass a protected log through the launcher's unused stdin so it never reopens the path.
 	stream = hasattr(log, "fileno")
 	if not stream:
 		os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
 	r = subprocess.run([sys.executable, "-I", "-c", _SPAWN_DETACHED, "" if stream else log] + list(argv), stdin=log if stream else subprocess.DEVNULL,
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
 	return int(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
 
 
@@ -1167,8 +1170,14 @@ def owned_process(args, **kwargs):
 		for stream in (proc.stdin, proc.stdout, proc.stderr):
 			if stream is not None:
 				stream.close()
-		if timed_out and token and not group_gone(proc.pid):
-			raise WorkerStopUnconfirmed("worker exited, process group stop unconfirmed")
+		if timed_out and token:
+			# other members of the group can end a moment after the reaped leader: they get up to 5 s too
+			for _ in range(100):
+				if group_gone(proc.pid):
+					break
+				time.sleep(0.05)
+			else:
+				raise WorkerStopUnconfirmed("worker exited, process group stop unconfirmed")
 
 
 def wait_worker(proc, deadline, stop, capture=False):
@@ -1197,10 +1206,10 @@ def group_gone(pid):
 	return False
 
 
-def run_shell(cmd, cwd, out, timeout=None, stop=None):
+def run_shell(cmd, cwd, out, timeout=None, stop=None, env=None):
 	"""Run a queued command line, output into file OUT; returns the exit code. $MASTER_SHELL (path to bash) wins; else bash/sh on POSIX,
-	cmd.exe (shell=True) on Windows."""
-	kw = dict(cwd=cwd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+	cmd.exe (shell=True) on Windows. ENV replaces the environment."""
+	kw = dict(cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
 	sh = os.environ.get("MASTER_SHELL")
 	if not sh and is_windows():
 		args = cmd
@@ -1446,8 +1455,12 @@ def case_alias(root, rel):
 	return actual if actual != rel else None
 
 
-def rename_case(root, old, new):
-	"""Change the spelling of an entry through a temporary sibling, restoring it on failure."""
+CASE_PREFIX = ".smk-case-"	# the entry in such a folder can be the only copy of a file: nothing removes it
+
+
+def rename_case(root, old, new, place=None):
+	"""Change the spelling of an entry through a temporary name, restoring it on failure. The temporary folder lies in PLACE(path of the
+	entry), without PLACE or its answer beside the entry."""
 	for before, after in zip(old.split(os.sep), new.split(os.sep)):
 		src, dst = os.path.join(root, before), os.path.join(root, after)
 		if before != after:
@@ -1457,7 +1470,7 @@ def rename_case(root, old, new):
 				continue
 			if after in names:
 				raise FileExistsError(dst)
-			folder = tempfile.mkdtemp(prefix=".smk-case-", dir=root)
+			folder = tempfile.mkdtemp(prefix=CASE_PREFIX, dir=place and place(src) or root)
 			tmp = os.path.join(folder, "entry")
 			try:
 				replace_atomic(src, tmp)
@@ -1603,6 +1616,11 @@ def replace_atomic(src, dst, retries=5):
 			if not is_windows() or attempt >= retries:
 				raise
 			time.sleep(backoff(attempt, 0.02, 0.25))
+
+
+def hard_link(path, name):
+	"""Make NAME a second name of the file PATH; FileExistsError when NAME is taken, another OSError on a file system without hard links."""
+	os.link(path, name)
 
 
 def flush_to_disk(fd):

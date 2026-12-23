@@ -111,7 +111,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 				owner = {"project_id": "home"}
 	project = chat._project_arg(project)
 	topic = host.submod("question_topics").topic_arg(topic) if topic is not None else ""
-	key = project if host.up("PROJECTS") and project in host.up("PROJECTS").rows else "home"
+	key = entries.label_key(project) if host.up("PROJECTS") else "home"
 	pictures = chat._validate_pictures(pictures, key) if pictures else []
 	if all_pictures and not approval:
 		raise KitError("--all-pictures requires --approval.")
@@ -184,7 +184,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		print("Approval: all pictures together" if all_pictures else "Approval: choose one picture (" + "/".join("ABC"[:len(pictures)]) + ")")
 	_print_freed(waiting)
 	host.up("plugin_event")("q_add", id=n, title=title, board=board, where=where, asked=d, text=question, default=dval, project=project,
-	             supersedes=supersedes if old is not None else None, **chat._qt_paths(places.q_path()))
+	             supersedes=supersedes if old is not None else None, **chat._qt_paths(views.list_path("q", n)))
 	if question_block is not None:
 		chat._item_event_saved(question_block)
 	return n
@@ -198,12 +198,12 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 		threads, author = history.conversations()
 		hits = 0
 		for n, block in author.items():
-			if (unassigned and not field_cmds.is_unassigned(block)) or (project and append.entry_project(block) != project):
+			if (unassigned and not field_cmds.is_unassigned(block)) or (project and append.entry_label(block) != project):
 				continue
 			if master and threads[n]["turn"] != "master":
 				continue
 			hits += 1
-			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}{', continuous' if entries.q_field(block, 'Continuous') else ''}] {entries.q_title(block)} · {append.entry_project(block)}")
+			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}{', continuous' if entries.q_field(block, 'Continuous') else ''}] {entries.q_title(block)} · {append.entry_label(block)}")
 			if threads[n]["turn"] == "master":
 				print(chat.reply_hint(n, threads[n]))
 		if master:
@@ -215,8 +215,8 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 		opn = [e for e in opn if field_cmds.is_unassigned(e)]
 		ans = [e for e in ans if field_cmds.is_unassigned(e)]
 	if project is not None:
-		opn = [e for e in opn if append.entry_project(e) == project]
-		ans = [e for e in ans if append.entry_project(e) == project]
+		opn = [e for e in opn if append.entry_label(e) == project]
+		ans = [e for e in ans if append.entry_label(e) == project]
 	listed = {replay.q_num(e) for e in opn}.union(author if show_all else ())	# --all printed the conversations already
 	continuous = [e for e in _continuous_blocks(project, unassigned) if replay.q_num(e) not in listed]
 	if not opn and not continuous:
@@ -236,7 +236,7 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 		print(f"ASK NEXT: Q{replay.q_num(nxt)} {entries.q_title(nxt)}  (then: master.py q-asked {replay.q_num(nxt)})")
 	shown = {replay.q_num(e) for e in continuous}
 	for e in continuous:
-		print(e if full else f"Q{replay.q_num(e)} [continuous, {entries.q_field(e, 'Status')}] {entries.q_title(e)} · {append.entry_project(e)}")
+		print(e if full else f"Q{replay.q_num(e)} [continuous, {entries.q_field(e, 'Status')}] {entries.q_title(e)} · {append.entry_label(e)}")
 	if show_all:
 		for e in ans:
 			if replay.q_num(e) in shown:	# listed above
@@ -255,7 +255,7 @@ def _continuous_blocks(project=None, unassigned=False):
 	author = {}
 	opened, closed = replay.ledger_replay("q", events, author=author)
 	return sorted((b for b in opened + closed + list(author.values()) if replay.q_num(b) in flagged
-	               and (not unassigned or field_cmds.is_unassigned(b)) and (project is None or append.entry_project(b) == project)), key=replay.q_num)
+	               and (not unassigned or field_cmds.is_unassigned(b)) and (project is None or append.entry_label(b) == project)), key=replay.q_num)
 
 
 def set_question_continuous(n, continuous, revision):
@@ -285,7 +285,7 @@ def q_asked(n, reason=None):
 	views.q_save(head, opn, ans)
 	ok = host.up("q_ok")(e)
 	print(f"Q{n}: last asked {d}" + (f" | {ok}" if ok else ""))
-	host.up("plugin_event")("q_asked", id=n, title=entries.q_title(e), date=d, **chat._qt_paths(places.q_path()))	# 10.1.0
+	host.up("plugin_event")("q_asked", id=n, title=entries.q_title(e), date=d, **chat._qt_paths(views.list_path("q", n)))	# 10.1.0
 
 
 def answer_type(text, default=None):
@@ -319,7 +319,7 @@ def print_unhandled_answers(project=None, unassigned=False):
 	if pending and (project is not None or unassigned):
 		author = {}
 		opened, closed = replay.ledger_replay("q", events, author=author)
-		visible = {replay.q_num(b) for b in opened + closed + list(author.values()) if (field_cmds.is_unassigned(b) if unassigned else append.entry_project(b) == project)}
+		visible = {replay.q_num(b) for b in opened + closed + list(author.values()) if (field_cmds.is_unassigned(b) if unassigned else append.entry_label(b) == project)}
 		pending = [ev for ev in pending if ev["id"] in visible]
 	for ev in pending[:10]:
 		print(answer_warning(ev))
@@ -389,7 +389,7 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	views._write_views(("t", "q") if blocked else ("q",), _read=read)	# 10.2.0: the tasks this question blocked stop waiting
 	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat else " and moved to Answered"))
 	_print_freed(waiting, read)
-	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.q_path()))
+	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(views.list_path("q", n)))
 
 
 def _notice_answer(n, text, answer, decision, dashboard, read=None):

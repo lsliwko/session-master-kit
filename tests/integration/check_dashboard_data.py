@@ -233,7 +233,7 @@ def check_decision_export_writers():
 			master_state = str(root / "writer-0")
 			rc, result = itlib.run(command, env=dict(env, SESSION_MASTER_DIR=master_state, CLAUDE_MASTER_DIR=master_state), cwd=f.PROJ)
 			assert rc == 0, result
-		path = Path(f.PROJ) / "decisions-Q9001.md"
+		path = Path(f.PROJ) / "docs" / "decisions" / "decisions-Q9001.md"
 		processes = []
 		try:
 			for worker, answer in enumerate(("First decision", "Second decision")):
@@ -246,7 +246,7 @@ def check_decision_export_writers():
 				assert proc.returncode == 0, (out, err)
 			text = path.read_text(encoding="utf-8")
 			assert "> First decision" in text and "> Second decision" in text, text
-			assert len(list(Path(f.PROJ).glob("decisions-Q9001*.md"))) == 1
+			assert len(list(path.parent.glob("decisions-Q9001*.md"))) == 1
 		finally:
 			for proc in processes:
 				itlib.kill(proc)

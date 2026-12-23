@@ -18,12 +18,12 @@ from smk.dashboard import snapshot_live
 from smk.dashboard import snapshot_parts
 
 
-def project_snapshot(snapshot, key, panels=None):
+def project_snapshot(snapshot, key, panels=None, name=None):
 	"""Filter a copy, leaving the shared master and machine gauges intact."""
 	if not key or key == "all":
 		return snapshot
 	registry = shared.M.PROJECTS
-	if not registry or key not in registry.rows:
+	if not name and (not registry or key not in registry.rows):
 		raise ValueError("unknown project")
 
 	def wants(*ids):
@@ -35,8 +35,13 @@ def project_snapshot(snapshot, key, panels=None):
 		return row.get("project_id", "home") == key
 
 	view = dict(snapshot, _project_id=key)
-	for field in ("tasks_detail", "recent_done_tasks", "questions_detail", "other_questions", "procs"):
-		view[field] = [r for r in snapshot.get(field, ()) if matches(r)]
+	def labelled(row, undecided):
+		"""Tasks and questions go by their project name; a question nobody has placed yet shows under every project."""
+		return matches(row) if not name else row.get("project") == name or undecided and row.get("project") == "(master decides)"
+
+	for field in ("tasks_detail", "recent_done_tasks", "questions_detail", "other_questions"):
+		view[field] = [r for r in snapshot.get(field, ()) if labelled(r, "questions" in field)]
+	view["procs"] = [r for r in snapshot.get("procs", ()) if matches(r)]
 	view["file_locks"] = {p: v for p, v in snapshot.get("file_locks", {}).items() if matches(v)}
 	view["tokens_by_agent"] = [r for r in snapshot.get("tokens_by_agent", ()) if r.get("project_id") == key]
 	if "sqlite" in snapshot and wants("sqlite"):

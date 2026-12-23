@@ -62,15 +62,15 @@ def _same_agent(e, name, status, agent_id=None, *, hook=False):
 		return False
 	if e.get("agent") == name or (agent_id and e.get("agent_id") == agent_id) or (e.get("agent_id") and e.get("agent_id") == name):
 		return True
-	return bool(status) and (not e.get("done") or (hook and e.get("brief_path"))) and status_files._norm_status(e.get("status")) == status_files._norm_status(status)
+	return bool(status) and (not e.get("done") or (hook and e.get("brief_path"))) and status_files._norm_status(e) == status_files._norm_status(status)
 
 
 def set_status_path(entry, path, rows):
 	"""Correct an unambiguous agent status path in the caller's locked registry snapshot."""
-	root = os.path.abspath(os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status")))
-	full = status_files._norm_status(path)
-	if (not full or not full.endswith(".md") or os.path.dirname(full) != root or not os.path.isfile(full)
-	    or any(other is not entry and status_files._norm_status(other.get("status")) == full for other in rows)):
+	roots = [os.path.abspath(folder) for _, folder in status_files.status_dirs()]
+	full = status_files._norm_status(dict(entry, status=path))
+	if (not full or not full.endswith(".md") or os.path.dirname(full) not in roots or not os.path.isfile(full)
+	    or any(other is not entry and status_files._norm_status(other) == full for other in rows)):
 		return False
 	try:
 		PC.checked_write_path(full)
@@ -78,6 +78,24 @@ def set_status_path(entry, path, rows):
 		return False
 	entry["status"] = path
 	return True
+
+
+def job_project(tasks, prior, status):
+	"""Project key of a job: its TASKS, else its earlier entry PRIOR, else the project that the full path STATUS lies in."""
+	return project_for_tasks(tasks, status_files.entry_key(prior) if prior else status_files.path_project(status) if os.path.isabs(status) else None)
+
+
+def job_status(status, name, key, prior=None):
+	"""STATUS as it is registered for job NAME of project KEY. The file that the entry PRIOR already names keeps its registered path, and an
+	agent of an added project that is already writing at the home (status-all lists its file) is registered with that file."""
+	path = status_files.clean_status_path(status)
+	if prior and prior.get("status") and status_files._norm_status(prior, strict=True) == status_files._norm_status(dict(prior, status=path), strict=True):
+		return prior["status"]
+	here = status_files._norm_status(path)
+	if (key != "home" and here and os.path.dirname(here) == os.path.normpath(status_files.status_dir()) and os.path.isfile(here)
+	        and not status_files._looks_finished(here) and not os.path.isfile(os.path.join(status_files.status_dir(key), os.path.basename(here)))):
+		status, key = PC.posix_path(home.rel_repo_path(here)), "home"
+	return status_files.validate_status(status, name, key)
 
 
 def infer_tasks(name, what=""):
@@ -92,6 +110,16 @@ def infer_tasks(name, what=""):
 	except Exception:
 		pass
 	return (nums, src) if nums else ([], None)
+
+
+def unknown_tasks(tasks):
+	"""Those of TASKS that the tasks ledger does not have; [] when it cannot be read."""
+	from smk.ledger import revisions
+	try:
+		values = revisions.load(LEDGER).values if tasks else {}
+	except Exception:
+		return []
+	return [n for n in tasks or () if "T%d" % n not in values]
 
 
 def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=False, tasks=None, work_dir=None, job_kind=None, fresh=False, provider=None, model=None, effort=None, prompt="", brief_path=None, context_limit=None, continues=None, est=None, devices=None, *, run_id=None, worker_pid=None, worker_start=None, status_root=None, reservation=None, reasons=None, require_limit=False):
@@ -130,13 +158,21 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				status_root = next((e["status_root"] for e in old if e.get("status_root") and (
 					e.get("agent") == name or (by == "agent-hook" and e.get("brief_path")
 					and os.path.basename(e["status"]) == name + ".md"))), None)
-			copied = status_files.copy_status_path(name, status_root, status)
-			status = copied or status_files.validate_status(status, name)
-		prev = [e for e in old if _same_agent(e, name, status, agent_id, hook=by == "agent-hook")]
+			prior = next((e for e in old if _same_agent(e, name, status, agent_id, hook=by == "agent-hook")), {})
+			prior = dict(prior, tasks=list(tasks)) if tasks and prior else prior	# --task also tells the project of an entry without one
+			target = key = job_project(list(tasks or []) or prior.get("tasks") or inferred[0], prior, status)
+			copied = status_files.copy_status_path(name, status_root, status, key)
+			if not copied and prior.get("status_root") and (copied := status_files.registered_copy_status(status)):
+				status_root = prior["status_root"]	# registered in another folder of the copy by an earlier kit
+			told = by == "agent-hook" and not prior and not os.path.isabs(status)	# a native agent writes where its brief says: below the home
+			status = copied or job_status(status, name, "home" if told else key, prior)
+		# a relative path of an earlier run is found in its project
+		full = None if not status else status_files._norm_status(dict(prior, status=status) if prior.get("status") else status, strict=True)
+		prev = [e for e in old if _same_agent(e, name, full, agent_id, hook=by == "agent-hook")]
 		if len(prev) > 1 or (prev and prev[0].get("agent") != name and prev[0].get("agent_id") != name
 		                     and not (by == "agent-hook" and prev[0].get("brief_path"))):
 			raise KitError("agent-add: ambiguous job or status file")
-		procs = [e for e in old if not _same_agent(e, name, status, agent_id, hook=by == "agent-hook")]
+		procs = [e for e in old if not _same_agent(e, name, full, agent_id, hook=by == "agent-hook")]
 		prior_run = prev[0] if len(prev) == 1 else {}
 		# A nested Agent call can quote its parent's status path. It cannot replace the registered dispatch.
 		if by == "agent-hook" and prior_run and not fresh and (
@@ -147,7 +183,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			return prior_run
 		if (prior_run.get("status") and (run_id or prior_run.get("external") or prior_run.get("agent_run"))
 		    and not fresh and not prior_run.get("done")):
-			if status_files._norm_status(status) != status_files._norm_status(prior_run["status"]):
+			if full != status_files._norm_status(dict(prior_run, tasks=list(tasks or []) or prior_run.get("tasks")), strict=True):
 				raise KitError("agent-add: status file conflicts with registered run")
 			status = prior_run["status"]
 		if run_id is not None:
@@ -170,18 +206,20 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			name = prev[0]["agent"]
 		entry = {"kind": "agent", "agent": name, "pid": me, "lstart": start, "owner": owner, "what": what,
 		         "status": status, "added": timefmt.format_local()}
+		base = status_files.status_base(status, prior_run)
+		if base:
+			entry["status_base"] = base
 		if status:
-			full = status_files._norm_status(status)
 			if copied:
 				entry["status_root"] = os.path.abspath(status_root)
 			if by == "agent-hook" or brief_path:
-				folder = os.path.abspath(os.path.join(status_root if copied else home.REPO, home.TOOLING.get("status_dir", "docs/agent-status")))
-				if os.path.dirname(full) != folder or (by == "agent-hook" and prior_run.get("status")):
+				folders = map(os.path.abspath, status_files.report_folders(key if os.path.isabs(status) else "home"))
+				if (not copied and os.path.dirname(full) not in folders) or (by == "agent-hook" and prior_run.get("status")):
 					status_files.registered_status(full, prior_run)
 			PC.checked_write_path(full)
 		observing = by == "agent-hook" and prev and not fresh and (
 			not agent_id or not prior_run.get("agent_id") or agent_id == prior_run["agent_id"])
-		final = bool(prev and status_files.status_final(status, decorated=True))
+		final = bool(prev and status_files.status_final(full, decorated=True))
 		restarting = bool(prev and not observing and (prior_run.get("done") or final))
 		if run_id is not None and restarting:
 			raise KitError("agent-add: cannot reopen a finished run with an observation")
@@ -235,7 +273,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				entry["tasks_from"] = src
 		if tl:
 			entry["tasks"] = tl
-		entry["project_id"] = project_for_tasks(tl, prev[0].get("project_id") if prev else None)
+		entry["project_id"] = project_for_tasks(tl, status_files.entry_key(prev[0]) if prev else target if status else None)
+		if prior_run.get("run_id") == entry["run_id"] and status_files.entry_key(prior_run) == entry["project_id"]:
+			entry["project_id"] = prior_run.get("project_id", "home")	# the ledger has the run under the key that the entry was recorded with
 		if entry.get("external") and prev and (entry["project_id"] != prior_run.get("project_id", "home")
 		                                       or name != prior_run.get("agent") or status != prior_run.get("status")):
 			raise KitError("agent-add: external run belongs to a different job or project")
@@ -270,12 +310,12 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			return entry
 		procs.append(entry)
 		if final and not observing:
-			status_files._append_agent_restart(status_files.status_abspath(status), prior_run)
+			status_files._append_agent_restart(full, dict(prior_run, tasks=tl))
 		# A post-dispatch Agent hook may already be observing the current worker's report.
 		elif by != "agent-hook" and (not prev or fresh) and (
-			status_files.status_final(status, decorated=True) or status_files.status_handoff(status, decorated=True)
+			status_files.status_final(full, decorated=True) or status_files.status_handoff(full, decorated=True)
 		):
-			status_files._append_agent_restart(status_files.status_abspath(status), entry)
+			status_files._append_agent_restart(full, dict(entry, status=full))
 		if entry.get("external") and entry.get("worker_pid") and run_id:
 			from smk.agents import external
 			external.commit(procs, prior_run, entry)
@@ -499,7 +539,7 @@ def foreground_launcher_alive(e):
 
 def agent_state(e, status_line=None):
 	"""Project the shared observation onto the legacy state string."""
-	return execution.resolve(e, home.REPO, home.STATE, line=status_line, probe=processes.owner_state)["state"]
+	return execution.resolve(e, home.REPO, home.STATE, line=status_line, probe=processes.owner_state, locate=status_files.status_abspath)["state"]
 
 
 def tail(path, n=2):

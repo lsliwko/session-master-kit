@@ -67,7 +67,7 @@ def snap(proj, leave_out="pycache"):
 
 def stale_cache(proj):
 	"""Put a file into the compiled-code cache of PROJ's kit -> its path."""
-	f = proj / "session-master-kit" / ".state" / "pycache" / "stale.bin"
+	f = Path(tkit.kit_state(proj / "session-master-kit", ENV)) / "pycache" / "stale.bin"
 	f.parent.mkdir(parents=True, exist_ok=True)
 	f.write_bytes(b"old")
 	return f
@@ -86,7 +86,7 @@ def stores():
 
 def marker(proj):
 	"""Path of the pending-install marker of PROJ."""
-	return proj / "session-master-kit" / ".state" / "install.pending"
+	return Path(tkit.kit_state(proj / "session-master-kit", ENV)) / "install.pending"
 
 
 V1 = source("v1", "1.0.0", {"gone_later.py": '"""Old module."""\n'})
@@ -173,7 +173,7 @@ CHILD = ("import importlib.util,os,sys\nkit,proj,mode=sys.argv[1:4]\nsys.argv=['
          " if mode=='stuck' and bad and os.path.basename(b)=='ledger.py': raise PermissionError(13,'file in use',b)\n"
          " return real(a,b,**k)\n"
          "I.PC.replace_atomic=rep\n"
-         "if mode=='hold':\n f=open(os.path.join(proj,'session-master-kit','.state','install.pending'),'a+'); assert M.lock_try(f)\n print('held',flush=True); sys.stdin.read(); sys.exit(0)\n"
+         "if mode=='hold':\n f=open(os.path.join(I._KL.kit_state(os.path.join(proj,'session-master-kit')),'install.pending'),'a+'); assert M.lock_try(f)\n print('held',flush=True); sys.stdin.read(); sys.exit(0)\n"
          "print('pending before', M.install_pending(os.path.join(proj,'session-master-kit')))\n"
          "sys.exit(M.install_kit(proj))\n")
 
@@ -235,7 +235,7 @@ ok(rc == 3 and "damaged" in out and "archiver.py" in out and marker(P).stat().st
 rc, out = install(V1, P)
 ok(rc == 0 and version(P) == "1.0.0" and not marker(P).exists(), "a later install completes the kit folder: " + out[-200:].strip())
 
-(P / "session-master-kit" / ".state").mkdir(exist_ok=True)
+marker(P).parent.mkdir(parents=True, exist_ok=True)
 holder = subprocess.Popen([sys.executable, "-I", "-c", CHILD, str(V1), str(P), "hold"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ENV)
 try:
 	ok(holder.stdout.readline().strip() == b"held", "another install holds the kit folder")

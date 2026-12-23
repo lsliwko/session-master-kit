@@ -32,7 +32,7 @@ def resolve(key, home, rows):
 	matches = [k for k, (path, _, _) in rows.items() if os.path.basename(path) == key]
 	if len(matches) == 1 and key != os.path.basename(shared.M.PROJECT):
 		return matches[0]
-	raise api_core.ApiError(400, "bad_request", "Project not registered or ambiguous. Run install or claim in the same state root, then choose its ID from /api/v2/meta.")
+	raise api_core.ApiError(400, "bad_request", "Project not registered or ambiguous. Run install or claim in the same state root, then choose its ID from /api/v2/meta." + shared.known_projects())
 
 
 def _work(project, state, config):
@@ -52,7 +52,7 @@ def _work(project, state, config):
 
 		with host.read_scope(PROJECTS=None, STATE=state, kit_version=version,
 		                     read_procs=lambda: shared.PC.state_files().read_json(os.path.join(state, "procs.json"), [], list),
-		                     status_final=lambda p, **kw: shared.M.status_final(os.path.join(project, p), **kw)):
+		                     status_final=lambda e, **kw: shared.M.status_final(os.path.join(project, e["status"]), **kw)):
 			tasks, done = replay.ledger_replay("t", events)
 			opened, answered = replay.ledger_replay("q", events, author=author)
 	else:

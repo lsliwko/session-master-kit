@@ -2,6 +2,7 @@
 """Check document overlap, cache identity and review-only output without an embedding server."""
 import array
 from contextlib import closing
+import json
 import math
 from pathlib import Path
 import sqlite3
@@ -148,6 +149,18 @@ class Cache(unittest.TestCase):
         self.assertEqual((report["files"], report["sections"], report["embedded"]), (2, 2, 2))
         self.assertEqual(len(report["suggestions"]), 1)
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_docs_switch(self):
+        """Without the docs switch the scan has nothing to compare and asks no model. It never overrides the switch."""
+        provider = helper_llm._providers().get_provider("ollama")
+        tags = {"models": [{"name": "local", "digest": "1234"}]}
+        saved = {"enabled_providers": ["ollama"], "follow_master_only": False, "ollama_embed_model": "local"}
+        for changes, status in (({}, "unavailable"), ({"semantic_docs": False}, "unavailable"), ({"semantic_docs": True}, "ok")):
+            (self.root / "general-settings.json").write_text(json.dumps({**saved, **changes}), encoding="utf-8")
+            with patch.object(provider, "_local_embedding_request", return_value=lambda *_: tags) as transport:
+                report = mod.scan(self.root, self.config, str(self.root), rag=str(self.root))
+            self.assertEqual((report["status"], transport.called), (status, status == "ok"))
+            self.assertEqual("semantic search for docs" in report.get("reason", ""), status != "ok")
 
     def test_pair_exclusion_file(self):
         """The next scan honors pair changes and leaves the exclusion file untouched."""

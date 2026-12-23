@@ -10,6 +10,7 @@ from smk.dashboard import metrics_usage_rows
 from smk.dashboard import render
 from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
+from smk.project import folders
 
 
 _FAST_COPIES_STATE = {"busy": False, "answer": None, "async": False}
@@ -45,7 +46,7 @@ def _provider_self_test(general_settings, stats_rows, force=False):
 	if shared.PST is None or os.environ.get("MASTER_NO_SELF_TEST") == "1":
 		return {"providers": [], "changed": False}
 	try:
-		notes_path = os.path.join(shared.M.PROJECT, "docs", "master-improvement-ledger.jsonl")
+		notes_path = folders.improvement_ledger(shared.M.PROJECT_RECORD)
 		return shared.PST.run_throttled(general_settings.get("providers_catalog") or [], stats_rows, notes_path, shared.M.STATE, force=force)
 	except Exception as ex:
 		return {"providers": [], "changed": False, "error": str(ex)}
@@ -54,7 +55,7 @@ def _provider_self_test(general_settings, stats_rows, force=False):
 def _collect_improvement_notes_detail(path=None):
 	"""Collect active self-improvement notes from the append-only project ledger."""
 	try:
-		notes_path = path or os.path.join(shared.M.PROJECT, "docs", "master-improvement-ledger.jsonl")
+		notes_path = path or folders.improvement_ledger(shared.M.PROJECT_RECORD)
 		items = {}
 		for row in shared.PC.state_files().read_rows(notes_path):	# a torn line is skipped, the other notes stay visible
 			ident = row.get("note_id")
@@ -171,7 +172,7 @@ def _live_codex_stats(reg):
 			pass
 	if not sid:
 		return {}
-	root = shared.M.PROJECTS.folder(reg.get("project_id", "home")) if shared.M.PROJECTS else shared.M.PROJECT
+	root = shared.M.PROJECTS.folder(shared.M.entry_key(reg)) if shared.M.PROJECTS else shared.M.PROJECT
 	run = reg.get("agent_run") or {}
 	copy = shared.submod("copies").copy_path(reg["agent"]) if os.path.isfile(os.path.join(shared.M.STATE, "copies.json")) else None
 	path = provider._session_transcript(sid, tuple(p for p in (root, run.get("root"), copy) if p))
@@ -262,9 +263,9 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		limit_reason = str(own_limit.get("reason") or "") if own_limit.get("tokens") else ""
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
-		agent_sources[name] = {"transcript": r.get("file") or "", "status": shared.M.status_abspath(reg.get("status")) or ""}
+		agent_sources[name] = {"transcript": r.get("file") or "", "status": shared.M.status_abspath(reg) or ""}
 		subagent_contexts.append({
-			"project_id": reg.get("project_id", "home"),
+			"project_id": shared.M.entry_key(reg),
 			"name": name, "run_id": shared.submod("agent_messages").run_id(reg),
 			"provider": prov,
 			"model": "" if model in ("?", "unknown", prov) or model in shared.P.PROVIDERS else model,

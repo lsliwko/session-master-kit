@@ -113,6 +113,7 @@ ROUTES = (
 	("GET", r"/questions/" + _SEG + r"/file", api_reads.get_question_file),
 	("POST", r"/questions/" + _SEG + r"/open-path", api_reads.post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", api_actions.patch_question_bookmark),
+	("PATCH", r"/tasks/" + _SEG + r"/bookmark", api_actions.patch_task_bookmark),
 	("PATCH", r"/questions/" + _SEG + r"/read", api_actions.patch_question_read),
 	("PATCH", r"/questions/" + _SEG + r"/title", api_actions.patch_question_title),
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export)", api_actions.post_question_action),
@@ -257,7 +258,7 @@ def _project_read(fn, ctx, query, args):
 	if len(query["project"]) != 1:
 		raise api_core.ApiError(400, "bad_request", "Choose one project.")
 	key = query["project"][0]
-	if key == "all" or shared.M.PROJECTS and key in shared.M.PROJECTS.rows:
+	if key == "all" or shared.listed_row(key) or shared.M.PROJECTS and key in shared.M.PROJECTS.rows:
 		return fn(ctx, query, *args)
 	home, rows = machine.catalog()
 	selected = machine.resolve(key, home, rows)
@@ -277,7 +278,7 @@ def _project_read(fn, ctx, query, args):
 def _question_lock(lock):
 	"""Bound the queue before a question writer even starts."""
 	if not lock.acquire(timeout=2):
-		raise api_core.ApiError(503, "busy", "Question not saved. The dashboard is busy. Try again shortly.")
+		raise api_core.ApiError(503, "busy", "Not saved. The dashboard is busy. Try again shortly.")
 	try:
 		yield
 	finally:
@@ -328,7 +329,7 @@ def handle(handler, method, ctx):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		call_ctx = dict(ctx)
 		lock = _index_write() if fn is api_actions.post_consolidation_check else ctx["write_lock"]
-		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_question_read,
+		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_task_bookmark, api_actions.patch_question_read,
 		          api_actions.patch_question_continuous, api_actions.patch_question_title):
 			lock = _question_lock(lock)
 		with lock:

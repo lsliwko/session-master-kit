@@ -99,6 +99,7 @@ with tempfile.TemporaryDirectory() as tmp:
 	# 2. missing allowance: exactly one note
 	catalog = [entry("claude", remaining=None), entry("gpt"), entry("gemini", models=(), remaining=None)]
 	res = PST.evaluate(catalog, rows, notes, NOW)
+	check(os.listdir(os.path.dirname(notes)) == [os.path.basename(notes)], "the lock of the notes lies outside the project")
 	n = open_notes(notes)
 	check(len(n) == 1 and n[0]["self_test_key"] == "claude:allowance", "missing allowance: one note for claude:allowance")
 	check(res["providers"][0]["status"] == "GAP" and res["providers"][0]["gaps"] == ["allowance"] and res["changed"], "result reports the gap and the change")
@@ -205,7 +206,7 @@ with tempfile.TemporaryDirectory() as tmp:
 	retry = PST.run_throttled(gap, [row("gpt")], notes, state, due + 1)
 	check(retry["changed"] and len(ledger_rows(notes)) == 1, "the next self-test retries immediately")
 
-	host = SimpleNamespace(CONFIG={}, PROJECT=project, STATE=state, LEDGER=thr, _submod=lambda name: PST)
+	host = SimpleNamespace(CONFIG={}, PROJECT=project, PROJECT_RECORD=SimpleNamespace(path=project, config={}, registry=None), STATE=state, LEDGER=thr, _submod=lambda name: PST)
 	feedback = tkit.load("model_feedback", root=ROOT, attrs={"M": host})
 	with patch.object(feedback, "table", return_value=[]), patch.object(feedback, "patterns", return_value=[
 	        ("key", {"provider": "gpt", "model": "m1", "kind": "code"}, "details", "proposal")]):

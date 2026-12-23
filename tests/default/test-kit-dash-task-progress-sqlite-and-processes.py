@@ -56,9 +56,12 @@ def test_prerelease_marks_row_done_and_resume_reopens():
 
 
 def test_sqlite_totals_skip_agent_copies_and_unlisted():
-	"""agents/ working copies are not listed (the ledger index is); totals use only the timings of listed databases."""
+	"""agents/ working copies, .git folders and the ledger database folder are not listed; totals use only the timings of listed databases."""
 	state = M.STATE
-	for rel in ("live.sqlite", os.path.join("agents", "job", "copy.sqlite")):
+	# only the ledger-store/ folder of the state folder itself is left out, not a folder of this name further down
+	nested = os.path.join("other", "ledger-store", "nested.sqlite")
+	for rel in ("live.sqlite", os.path.join("agents", "job", "copy.sqlite"), os.path.join("ledger-store", "left.sqlite"),
+	            os.path.join(".git", "kept.sqlite"), nested):
 		path = os.path.join(state, rel)
 		os.makedirs(os.path.dirname(path), exist_ok=True)
 		c = sqlite3.connect(path)
@@ -68,11 +71,13 @@ def test_sqlite_totals_skip_agent_copies_and_unlisted():
 	with open(os.path.join(state, "sqlite-metrics.jsonl"), "w", encoding="utf-8") as f:
 		now = time.time()
 		f.write('{"db": "live.sqlite", "ms": 10, "ts": %s}\n{"db": "live.sqlite", "ms": 20, "ts": %s}\n{"db": "gone.sqlite", "ms": 9000, "ts": %s}\n' % (now, now, now))
-	stats = DM._collect_sqlite_stats()
-	names = [d["name"] for d in stats["dbs"]]
-	store = os.path.join(state, "ledger-store")
-	ledger = sorted("ledger-store/" + n for n in os.listdir(store) if n.endswith(".sqlite")) if os.path.isdir(store) else []
-	assert len(ledger) <= 1 and names == ledger + ["live.sqlite"], names
+	from smk.dashboard import metrics_sqlite
+	with patch.object(metrics_sqlite, "_DISCOVER_CACHE", {}) as cache:	# a full walk of its own, not an earlier test's
+		stats = DM._collect_sqlite_stats()
+		cached = [name for _at, found in cache.values() for name, _path in found]
+	names = sorted(d["name"] for d in stats["dbs"])
+	assert names == ["live.sqlite", "other/ledger-store/nested.sqlite"], names
+	assert "live.sqlite" in cached and not [n for n in cached if n.startswith("ledger-store/")], cached
 	assert stats["max_query_ms"] == 20, stats["max_query_ms"]
 	assert stats["total_queries"] == 2 and stats["avg_query_ms"] == 15, stats
 

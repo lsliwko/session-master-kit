@@ -243,6 +243,15 @@ def cmd_ledger_stats(name, args):
 	_submod("ledger").ledger_stats()
 
 
+def cmd_ledger_copies(name, args):
+	"""ledger-copies [--check | --restore OUT [--only KEY]]: the projects' own copies of the ledger."""
+	if not args or args == ["--check"]:
+		sys.exit(_submod("ledger").ledger_copies(check_only=bool(args)))
+	if len(args) not in (2, 4) or args[0] != "--restore" or args[2:3] not in ([], ["--only"]):
+		return table.NO_MATCH
+	sys.exit(_submod("ledger").ledger_copies(out=args[1], only=args[3] if args[3:] else None))
+
+
 def cmd_ledger_import(name, args):
 	"""ledger-import: read the older question and task files into the ledger."""
 	_submod("ledger").ledger_import()
@@ -452,6 +461,7 @@ def cmd_t_done(name, args):
 	date = options._opt(args, "--date")
 	outcome, sup, dup = options._opt(args, "--outcome"), options._opt(args, "--superseded-by"), options._opt(args, "--duplicate-of")	# 10.2.0
 	note_opt = options._opt(args, "--note")
+	checked, left = options._opt(args, "--checks"), options._opt(args, "--open")
 	kept = options._opt(args, "--kept")
 	if "--kept" in args:
 		sys.exit("t-done accepts only one --kept path")
@@ -460,7 +470,7 @@ def cmd_t_done(name, args):
 		sources.append(options._opt(args, "--consolidated"))
 	rest = args[1:]
 	if rest and rest[0].startswith("-"):
-		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--auto-size]\n'
+		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--outcome O] [--superseded-by M] [--duplicate-of M] [--checks TEXT] [--open TEXT] [--auto-size]\n'
 		         f'  unknown flag: {rest[0]}')
 	result_text = " ".join(rest + (literal or [])).strip()
 	if note_opt:
@@ -470,7 +480,7 @@ def cmd_t_done(name, args):
 	numbers = list(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")))
 	_submod("ledger").t_done(numbers[0] if len(numbers) == 1 else numbers, result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
 	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None,
-	       auto_size=auto_size, kept=kept, consolidated=sources)
+	       auto_size=auto_size, checks=checked, left=left, kept=kept, consolidated=sources)
 
 
 def cmd_t_tokens(name, args):

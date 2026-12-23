@@ -55,6 +55,8 @@ def _defaults(config, settings):
 		row = dict(id="task:" + entry["id"], kind="task", text=entry["text"], enabled=entry["enabled"],
 		           source=entry["source"],
 		           seconds=None if window else round(entry["every_hours"] * 3600), timing=timing, title=entry["title"])
+		if not window:
+			row["min_seconds"] = recurring_nudges.MIN_SECONDS
 		if entry["mode"] == "questions":
 			row.update(kind="special", text=entry["title"] + " when questions need review")
 		yield row
@@ -90,7 +92,7 @@ def rows(config, settings):
 
 def _valid_delay(key, seconds):
 	"""New intervals use whole seconds that the browser can represent exactly."""
-	return type(seconds) is int and (3600 if key.startswith("task:") else 1) <= seconds <= 2 ** 53 - 1
+	return type(seconds) is int and (recurring_nudges.MIN_SECONDS if key.startswith("task:") else 1) <= seconds <= 2 ** 53 - 1
 
 
 def editor_rows(config, settings, intervals):
@@ -116,7 +118,7 @@ def update(config, settings, proposed, intervals):
 	changes = {"task_loop_nudges": overrides}
 	seen = set()
 	for row in proposed:
-		if not isinstance(row, dict) or set(row) - {"id", "kind", "source", "text", "enabled", "seconds", "timing", "title"}:
+		if not isinstance(row, dict) or set(row) - {"id", "kind", "source", "text", "enabled", "seconds", "min_seconds", "timing", "title"}:
 			raise ValueError("Invalid reminder fields")
 		key = row.get("id")
 		if not isinstance(key, str) or key in seen or (key not in current and not _CUSTOM.fullmatch(key)):
@@ -125,8 +127,8 @@ def update(config, settings, proposed, intervals):
 		old = current.get(key, {"kind": "reminder", "source": "user", "seconds": 3600})
 		if "source" in row and row["source"] != old["source"]:
 			raise ValueError("Cannot change a reminder source")
-		if row.get("kind") != old["kind"] or "title" in row and row["title"] != old.get("title"):
-			raise ValueError("Cannot change the reminder type or schedule title")
+		if row.get("kind") != old["kind"] or any(k in row and row[k] != old.get(k) for k in ("title", "min_seconds")):
+			raise ValueError("Cannot change the reminder type, schedule title or lowest interval")
 		if not isinstance(row.get("enabled"), bool) or "seconds" not in row:
 			raise ValueError("Each reminder needs an enabled switch and seconds")
 		text, seconds = row.get("text"), row["seconds"]

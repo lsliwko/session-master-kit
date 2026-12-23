@@ -3,7 +3,8 @@
   part_logs   rotates the kit's log files above "log_max_mb": the old content goes to NAME.1.gz (NAME.2.gz is older, ...), "log_keep"
               generations stay.
   part_temp   removes the project's abandoned temp folders, dashboard restart folders and state left by ended test fixtures ("temp_days"),
-              and state folders of projects that no longer exist ("state_days"); counts work folders that no registry knows (never deleted).
+              and state folders of projects that no longer exist ("state_days"); cleans the temporary folder inside every project
+              (folders.TEMP: closed jobs, files older than PROJECT_TEMP_S); counts work folders that no registry knows (never deleted).
   part_stale  removes leases, locks and pid records of ended processes, marks ended processes in the registry, and names agents and kit
               processes without an owner (never stopped).
 
@@ -23,7 +24,12 @@ import shutil
 import stat
 import tempfile
 import time
+from smk.agents.state import LIVE, RESERVED
+from smk.base import side_files
 from smk.base import timefmt
+from smk.project import folders
+from smk.session import home
+from smk.upkeep import side_cleanup
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -36,6 +42,7 @@ PID_MIN_AGE_S = 600	# a pid record without a lock of its own is judged only when
 ORPHAN_S = 86400	# agents without a live owner are reported after this time
 RUN_KEEP = 100	# run-*.stdout.txt / run-*.stderr.txt files kept per plugin, newest first
 RUN_MIN_AGE_S = 3600	# a newer one is always kept: the plugin may still read it
+PROJECT_TEMP_S = 7 * 86400	# files in the temporary folder of a project go after this time
 KIT_PROC_AGE_S = 3600	# kit processes without an owner are reported from this age on
 
 _LOCK_SUFFIXES = (".lock", ".flock", ".guard")
@@ -267,7 +274,7 @@ def _log_files():
 	out = [M.AFTER_LOG]
 	for name in ("plugin.log", "spawn.log"):
 		out += glob.glob(os.path.join(state, "plugins", "*", name))
-	out += [p for p in glob.glob(os.path.join(glob.escape(M.KIT_DIR), ".state", "dashboard-*.log"))
+	out += [p for p in glob.glob(os.path.join(glob.escape(home.KIT_STATE), "dashboard-*.log"))
 	        if re.match(r"dashboard-\d+\.log$", os.path.basename(p))]
 	try:
 		out += glob.glob(os.path.join(glob.escape(M._submod("copies").copies_dir()), "logs", "*-test.log"))
@@ -535,8 +542,114 @@ def _unknown_work_dirs(deadline):
 		len(unknown), part, _mb(size), root)
 
 
+def _jobs(now):
+	"""({name: start} of the running jobs, names of the closed ones). A job without a verified worker counts as running until its entry and
+	its status file are PROJECT_TEMP_S old."""
+	active, closed = {}, set()
+	for e in _load(M.PROCS) or []:
+		if not isinstance(e, dict) or e.get("kind") != "agent" or not e.get("agent"):
+			continue
+		state, start = M.agent_state(e), timefmt.parse_local(e.get("added"), "%Y-%m-%d %H:%M:%S") or 0
+		seen = start
+		if state in RESERVED and state not in LIVE:
+			try:
+				seen = max(start, os.path.getmtime(M.status_abspath(e) or ""))
+			except OSError:
+				pass
+		if state in LIVE or state in RESERVED and now - seen < PROJECT_TEMP_S:
+			active[e["agent"]] = min(start, active.get(e["agent"], start))
+		elif e.get("done") or e.get("archived"):
+			closed.add(e["agent"])
+	return active, closed - set(active)
+
+
+def _content(path):
+	"""([(file or link, time of its last change, size)], [(folder, time)] with every parent before what it holds) of PATH; no link is followed."""
+	files, dirs, todo = [], [], [path]
+	while todo:
+		path = todo.pop()
+		st = os.lstat(path)
+		if stat.S_ISDIR(st.st_mode) and not os.path.isjunction(path):
+			dirs.append((path, max(st.st_mtime, st.st_ctime)))
+			todo += [e.path for e in os.scandir(path)]
+		else:
+			files.append((path, max(st.st_mtime, st.st_ctime), st.st_size))
+	return files, dirs
+
+
+def _clean_temp_entry(path, limit, since, dry):
+	"""Remove the files of PATH that were last changed up to the time LIMIT and before SINCE, and the folders that are empty then.
+	Return (number, bytes)."""
+	files, dirs = _content(path)
+	old = [(p, size) for p, at, size in files if at <= limit and at < since and not (p.endswith(_LOCK_SUFFIXES) and _lock_held(p))]
+	if not dry:
+		for p, _ in old:
+			os.unlink(p)
+		for p, at in reversed(dirs):
+			if at <= limit and at < since and not os.listdir(p):
+				os.rmdir(p)
+	return len(old), sum(size for _, size in old)
+
+
+def _temp_entries(top):
+	"""The entries of the folder for temporary files in TOP (folders.TEMP of a project), and loose ones beside it. The databases stay out."""
+	own = (".gitignore", folders.TEMP_FILES, folders.DATABASES)
+	out = [os.path.join(top, name) for name in os.listdir(top) if name not in own]
+	place = os.path.join(top, folders.TEMP_FILES)
+	if os.path.isdir(place) and not os.path.islink(place) and not os.path.isjunction(place):
+		out += [os.path.join(place, name) for name in os.listdir(place)]
+	return sorted(out)
+
+
+def _project_temps(dry, now, deadline):
+	"""Clean the temporary folder of every project: what a closed job left there (<job>/ and <job>.*) and files that were not changed for
+	PROJECT_TEMP_S. What a running job uses stays: everything under its name, other files changed since its start, and whatever a process
+	names or works in. A folder of a letter-case change can hold the only copy of a file and is only reported."""
+	actions, warnings, guard = [], [], None
+	for key, root in [(k, r["folder"]) for k, r in home.PROJECTS.rows.items()] if home.PROJECTS else [("home", home.PROJECT)]:
+		place = os.path.join(root, folders.TEMP)
+		try:
+			if not dry:
+				side_files.clean_noted(root)	# what a killed merge had set aside moves out first
+			if not os.path.isdir(place) or os.path.islink(place) or os.path.isjunction(place):
+				continue
+			if not dry and not folders.temp_hidden(place):
+				folders.project_temp(root)	# the folder was made by hand, or its first use was cut off
+			entries = _temp_entries(place)
+		except OSError as ex:
+			warnings.append("%s cannot be read (%s)" % (place, _why(ex)))
+			continue
+		count = size = 0
+		for path in entries:
+			if time.monotonic() > deadline:
+				warnings.append("%s: time limit reached, the rest follows in the next run" % place)
+				break
+			name = os.path.basename(path)
+			if name.startswith(M.PC.CASE_PREFIX):
+				warnings.append("%s can hold the only copy of a file: move it to its place, then delete the folder" % path)
+				continue
+			if guard is None:
+				guard, (active, closed) = _Guard(), _jobs(now)
+			owners = {name, *(name[:i] for i, c in enumerate(name) if c == ".")}
+			if owners & set(active):
+				continue
+			try:
+				guard.check(path)
+				n, b = _clean_temp_entry(path, *((now, now + 1) if owners & closed else (now - PROJECT_TEMP_S, min([now, *active.values()]))), dry)
+			except _Keep:
+				continue
+			except OSError as ex:
+				warnings.append("%s cannot be removed (%s)" % (path, _why(ex)))
+				continue
+			count, size = count + n, size + b
+		if count:
+			actions.append("%s of project %s: %s %d file(s), %s" % (folders.TEMP, key, "would remove" if dry else "removed", count, _mb(size)))
+	return actions, warnings
+
+
 def part_temp(conf, dry, now):
-	"""Remove old temp folders of the kit and state folders of vanished projects; count unknown work folders."""
+	"""Remove old temp folders of the kit and state folders of vanished projects, clean the temporary folders of the projects; count
+	unknown work folders."""
 	actions, warnings = [], []
 	temp = os.path.realpath(tempfile.gettempdir())
 	deadline = time.monotonic() + PART_SECONDS
@@ -557,6 +670,8 @@ def part_temp(conf, dry, now):
 		restarts = _temp_folders(M.STATE, restart_limit, r"dashboard-restart-[A-Za-z0-9_]{8}(?:\.del)?")
 		a, w = _clean("dashboard restart folders", restarts, restart_limit, dry, deadline)
 		actions, warnings = actions + a, warnings + w
+	a, w = _project_temps(dry, now, deadline)
+	actions, warnings = actions + a, warnings + w
 	line = _unknown_work_dirs(time.monotonic() + PART_SECONDS / 3)
 	return actions, warnings + ([line] if line else [])
 
@@ -657,7 +772,7 @@ def _stale_records(dry, now):
 		jobs.append((path, lambda p=path: _drop_lease(p, dry)))
 	if _old_enough(awake, now):
 		jobs.append((awake, lambda: _drop_pid_record(awake, awake_gone, dry, awake + ".lock")))
-	for path in glob.glob(os.path.join(glob.escape(M.KIT_DIR), ".state", "dashboard-*.pid")):
+	for path in glob.glob(os.path.join(glob.escape(home.KIT_STATE), "dashboard-*.pid")):
 		if _old_enough(path, now):
 			jobs.append((path, lambda p=path: _drop_pid_record(p, lambda pid: not os.path.exists(p + ".json") and gone_by("dashboard.py")(pid),
 			                                                   dry, os.path.join(os.path.dirname(p), "dashboard.lock"))))
@@ -703,7 +818,7 @@ def _orphan_agents(now):
 		if added is not None:
 			times.append(added)
 		try:
-			times.append(os.path.getmtime(M.status_abspath(e.get("status")) or ""))
+			times.append(os.path.getmtime(M.status_abspath(e) or ""))
 		except OSError:
 			pass
 		if times and now - max(times) > ORPHAN_S:
@@ -738,6 +853,21 @@ def _some(items, limit=8):
 	return ", ".join(str(i) for i in items[:limit]) + (" ... (+%d)" % (len(items) - limit) if len(items) > limit else "")
 
 
+def _side_files():
+	"""Clean the project's old side files and the side folders of deleted work copies. Return what was done."""
+	if home.install_pending():
+		return []
+	ledger, quality = M._submod("ledger"), M.CONFIG.get("model_quality")
+	quality = os.path.join(M.PROJECT, (quality.get("file") if isinstance(quality, dict) else None) or "docs/model-quality.jsonl")
+	out, gone = [], side_cleanup.clean(M.PROJECT, home.KIT_DIR, ledger.ledger_path(), quality, (ledger.q_path(), ledger.t_path()), M.P.providers(), home.STATE)
+	if gone:
+		out.append("moved or removed %d side file(s) of the project: %s" % (len(gone), _some([os.path.basename(p) for p in gone])))
+	folders = side_files.clean_side_folders()
+	if folders:
+		out.append("removed %d side folder(s) of deleted folders" % len(folders))
+	return out
+
+
 def part_stale(conf, dry, now):
 	"""Remove records of ended processes, mark them in the registry, and name agents and kit processes without an owner."""
 	actions = []
@@ -752,6 +882,8 @@ def part_stale(conf, dry, now):
 		n = _mark_ended(dry)
 		if n:
 			actions.append("%s %d ended process(es) in the registry" % ("would mark" if dry else "marked", n))
+		if not dry:
+			actions.extend(_side_files())
 		agents = _orphan_agents(now)
 		if agents:
 			warnings.append("%d agent(s) without a live owner for more than 24 h: %s; check their results, then `master.py archive JOB`" % (len(agents), _some(agents)))

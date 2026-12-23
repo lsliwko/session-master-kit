@@ -31,6 +31,7 @@ def _kit_loader():
 _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
+from smk.base import side_files  # noqa: E402
 from smk.base import timefmt  # noqa: E402
 
 IN_USE_DAYS = 7
@@ -140,7 +141,7 @@ def _append(path, row):
 
 def _locked(path, lock_path=None):
 	"""Require the notes writer lock before reading the ledger or allocating an ID."""
-	return PC.state_files().locked(lock_path or path + ".self-test.lock", suffix="")
+	return PC.state_files().locked(lock_path, suffix="") if lock_path else side_files.lock(path, suffix=".self-test.lock")
 
 
 def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):

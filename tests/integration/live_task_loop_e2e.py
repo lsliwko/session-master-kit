@@ -406,7 +406,7 @@ class LoopE2E(unittest.TestCase):
 	def test_pending_install_keeps_loop(self):
 		"""While an install is pending a changed kit file starts no new loop; the loop restarts once the install is done."""
 		old = self.one_loop(self.claim(self.a, "alpha"))
-		state = os.path.join(self.fx.project, "session-master-kit", ".state")
+		state = tkit.kit_state(os.path.join(self.fx.project, "session-master-kit"), self.fx.env)
 		os.makedirs(state, exist_ok=True)
 		with open(os.path.join(state, "install.pending"), "w") as f:
 			f.write("upgrade")

@@ -10,7 +10,8 @@ import weakref
 def install():
 	"""Track actual Popen instances so a mock or a reused PID cannot authorize a signal."""
 	children = weakref.WeakValueDictionary()
-	owner = os.getpid()
+	getpid = os.getpid  # a test that patches os.getpid must not change who owns the children
+	owner = getpid()
 	start = subprocess.Popen.__init__
 	send = os.kill
 
@@ -26,7 +27,7 @@ def install():
 			os.getpgid(pid)  # existence probe without a signal, including for the runner
 			return
 		proc = children.get(pid)
-		if pid <= 0 or os.getpid() != owner or proc is None or proc.poll() is not None:
+		if pid <= 0 or getpid() != owner or proc is None or proc.poll() is not None:
 			raise AssertionError("refusing os.kill(%d, %d): not a live test child" % (pid, sig))
 		return send(pid, sig)
 

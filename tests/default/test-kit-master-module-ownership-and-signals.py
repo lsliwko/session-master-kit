@@ -47,7 +47,7 @@ for rel in service_modules():
 
 # cut 2: take_lock writes the lock without the hints; claim prints them
 proj = tkit.temp_project("kit-cuts61-")
-master = tkit.kit_path("master", ROOT)
+master = os.path.join(tkit.copy_kit(os.path.join(proj.proj, "session-master-kit"), KIT), "master.py")	# a claim writes the host settings beside the kit
 code, out, err = proj.run(master, "claim", "alpha")
 ok(code == 0 and out.startswith("MASTER = alpha"), "claim prints the MASTER line", out + err)
 ok("def take_lock(" in module_text("session/master_lock"), "session.master_lock has take_lock")

@@ -1,5 +1,4 @@
 """Work folders of agent jobs: create, remove, keep list."""
-import glob
 import os
 import re
 import shutil
@@ -10,6 +9,7 @@ from contextlib import contextmanager
 
 from smk.base.errors import KitError
 from smk.agents import status_files
+from smk.project import registry
 from smk.session import home
 from smk.base.flat import submod as _submod
 
@@ -23,6 +23,16 @@ def own_folders(extra=()):
 		copies = []
 	registered = [r["folder"] for k, r in home.PROJECTS.rows.items() if k != "home"] if home.PROJECTS else []
 	return [f for f in [home.REPO, home.STATE, _work_root()] + registered + copies + list(extra) if isinstance(f, str) and f]
+
+
+def project_folders(key):
+	"""Folders that belong to the registered project KEY alone: its own folder and the working copies made from it."""
+	try:
+		copies = [e for e in _submod("copies").read_registry().values() if isinstance(e, dict)]
+	except Exception:
+		copies = []
+	return [home.PROJECTS.folder(key)] + [e["path"] for e in copies if isinstance(e.get("path"), str) and isinstance(e.get("source"), str)
+	                                      and home.PROJECTS.of(e["source"]) == key]
 
 
 # ---- brief skeleton (briefs are generated from the template by a script) ----
@@ -53,6 +63,23 @@ def _work_root():
 		return None
 	d = os.path.expanduser(os.path.expandvars(str(d)))
 	return os.path.abspath(d if os.path.isabs(d) else os.path.join(home.REPO, d))
+
+
+def agents_folder():
+	"""The folder with one work folder per agent job: tooling.agent_cache_dir, else `agents` in the state folder."""
+	return _work_root() or os.path.join(home.STATE, "agents")
+
+
+def in_own_work(path, job):
+	"""True when PATH lies below the work folder agents_folder()/JOB or the folder copies/JOB in the state folder, where `copy JOB` puts a
+	working copy, links resolved. A link in the place of such a folder does not count."""
+	if not job or job in (".", "..") or "/" in job or os.sep in job:
+		return False
+	for base in (agents_folder(), os.path.join(home.STATE, "copies")):
+		own = os.path.join(registry.canonical(base), os.path.normcase(job))
+		if registry.canonical(own) == own and registry.holder(os.path.dirname(registry.canonical(path)), {job: own}) == job:
+			return True
+	return False
 
 
 def check_job_name(job):
@@ -184,10 +211,10 @@ def keep_jobs(known_jobs=(), strict=False):
 	survive any cleanup -> {job: [reasons]}:
 	  - every job named in an OPEN question of the questions file (dated names like foo-20261208, also inside paths; undated names of
 	    known jobs = status files and agent cache folders, as whole words);
-	  - every job whose status file (changed in the last TOOLING["keep_days"] days, default 14) says in its last 15 lines
+	  - every job whose status file, live or archived (changed in the last TOOLING["keep_days"] days, default 14) says in its last 15 lines
 	    TOOLING["keep_patterns"] (default: NOT installed / ready to install / waiting)."""
-	sdir = os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"))
-	known = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(sdir, "*.md"))}
+	files = status_files.status_globs(archive=True)
+	known = {os.path.splitext(os.path.basename(p))[0] for p in files}
 	known.update(known_jobs)
 	cd = _agent_cache_dir()
 	if cd and os.path.isdir(cd):
@@ -213,7 +240,7 @@ def keep_jobs(known_jobs=(), strict=False):
 	pat = re.compile(home.TOOLING.get("keep_patterns", r"\bnot installed\b|\bready to install\b|\bwaiting\b"), re.I)
 	days = float(home.TOOLING.get("keep_days", 14))
 	now = time.time()
-	for p in glob.glob(os.path.join(sdir, "*.md")):
+	for p in files:
 		try:
 			if now - os.path.getmtime(p) > days * 86400:
 				continue

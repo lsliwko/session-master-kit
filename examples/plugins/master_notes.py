@@ -248,7 +248,7 @@ def _display_note(row):
 def register(api):
 	"""Expose the request and improvement workflows as plugin commands, keeping protected master.py unchanged."""
 	project = getattr(api, "project_dir", None) or os.getcwd()
-	notes_path = os.path.join(project, "docs", "master-improvement-ledger.jsonl")
+	notes_path = getattr(api, "improvement_ledger", None) or os.path.join(project, "docs", "master-improvement-ledger.jsonl")
 	requests_path = api.state_path("question-requests.jsonl")
 
 	def note_parser():

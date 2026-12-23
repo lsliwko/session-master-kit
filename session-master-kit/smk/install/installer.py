@@ -2,18 +2,23 @@
 """Install, migrate, and platform-check helpers for session-master-kit (lazy-loaded by master.py)."""
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
 import shutil
+import stat
 import sys
-import tempfile
 import textwrap
 import time
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 
 from smk.base import timefmt
 from smk.base import platform_compat as PC
+from smk.base import side_files
+from smk.project import folders
+from smk.project.record import Project
 try:
 	import smk_kit_loader as _KL
 except ImportError:
@@ -97,18 +102,16 @@ def python_report(dest, record=False, dry=False):
 
 	RECORD saves this process's interpreter as DEST's record (kit_loader.PYTHON_FILE), which a kit script started on an older Python
 	runs again with, and clears the note of a stopped old run; DRY only says so."""
-	folder = os.path.join(dest, os.path.relpath(_KL.PYTHON_DIR, _KL.KIT_DIR))
+	folder = os.path.join(_KL.kit_state(dest), "python")
 	path, old_run = os.path.join(folder, os.path.basename(_KL.PYTHON_FILE)), os.path.join(folder, os.path.basename(_KL.OLD_RUN_FILE))
 	rows = [("OK", "Python %d.%d.%d (%s) runs this command" % (sys.version_info[:3] + (sys.executable,)))]
 	if record:
 		if not dry:
-			if not os.path.isfile(os.path.join(folder, ".gitignore")):
-				_atomic_write(os.path.join(folder, ".gitignore"), "*\n")
 			_atomic_write(path, sys.executable + "\n")
 			if os.path.isfile(old_run):
 				os.unlink(old_run)
 		rows.append(("INFO", "%s %s as the Python of kit scripts that start on an older Python (%s)" % (
-			"would record" if dry else "recorded", sys.executable, os.path.relpath(path, os.path.dirname(dest)))))
+			"would record" if dry else "recorded", sys.executable, path)))
 	try:
 		with open(path, encoding="utf-8") as f:
 			recorded = f.read().strip()
@@ -215,10 +218,18 @@ def drift_report(target):
 	return 1 if (diff or only_here or only_there) else 0
 
 
+_SEQ = itertools.count()
+
+
+def _temp_name(path):
+	"""A new name for a temporary file that is moved over PATH; side_files.clean_temps knows such names."""
+	return "%s.tmp.%d.%d.%d" % (os.path.join(PC.state_files().temp_folder(path), os.path.basename(path)), os.getpid(), time.time() * 1e6, next(_SEQ))
+
+
 def _stage(path, data, mode=None):
-	"""Write DATA to a temporary file beside PATH and return its name; the caller replaces PATH with it (see _atomic_write)."""
+	"""Write DATA to a temporary file and return its name; the caller replaces PATH with it (see _atomic_write)."""
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = path + ".tmp-%d" % os.getpid()
+	tmp = _temp_name(path)
 	try:
 		with open(tmp, "wb") as f:
 			f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
@@ -234,7 +245,7 @@ def _stage(path, data, mode=None):
 def _atomic_write(path, data, mode=None):
 	"""Write DATA (bytes or text) to PATH through a temporary file and replace, optionally setting the file mode."""
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = path + ".tmp-%d" % os.getpid()
+	tmp = _temp_name(path)
 	try:
 		with open(tmp, "wb") as f:
 			f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
@@ -265,7 +276,7 @@ def _notes_plugin_installed(target):
 	return os.path.isfile(os.path.join(target, "session-master-kit", "plugins", "master_notes.py"))
 
 
-def _provider_handover_skill(provider, label, notes=False):
+def _provider_handover_skill(provider, label, notes=False, tasks="docs/open-tasks.md"):
 	"""Return the generated takeover skill text; step 5 names q-requests/improvements only when NOTES (master_notes installed) is true."""
 	step5 = ("5. " + ("With master_notes enabled, review `q-requests`, promote or dismiss each, then run `improvements next` and `improvements queue` before choosing work. " if notes else "")
 	         + "Reuse a fresh `t-list` for immediate selection. Refresh after queue processing, new input, changes, completions or blockers, when capacity opens and before stopping.")
@@ -277,7 +288,7 @@ def _provider_handover_skill(provider, label, notes=False):
 		"%s %s; edits may be replaced on kit upgrade. -->" % (PROVIDER_SKILL_MARK, _kit_version(KIT_DIR)), "",
 		"# Session-master handover — " + label, "",
 		"Use this when taking over a stalled master session, switching providers, or handing the master role to another session.", "",
-		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `docs/open-tasks.md`.",
+		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `%s`." % tasks,
 		"2. Use the host session name and provider. Claim once with `python3 -I session-master-kit/master.py claim <session-name>`, then run the five reads in step 4.",
 		"   Use `python3 -I session-master-kit/master.py CMD` or define `m() { python3 -I session-master-kit/master.py \"$@\"; }` in the same shell call. A command string like `$M inbox` fails in zsh.",
 		"3. Verify ownership. On UNKNOWN keep the lock and retry with host process access. Contact older live sessions via `post` and check their processes even if the UI looks idle. Monitor work with `proc-wait` in the background.",
@@ -339,14 +350,16 @@ def install_provider_handover_skills(target, dry=False):
 	Config "takeover_skills" lists the providers whose file is created. Without it a project that has generated files gets no others,
 	so files the project deleted stay away; a project without one gets the files of all providers."""
 	notes = _notes_plugin_installed(target)
-	wanted = _PM.load_config(target, os.path.join(target, "session-master-kit")).get("takeover_skills")
-	_install_skills(target, dry, notes, wanted)
+	config = _PM.load_config(target, os.path.join(target, "session-master-kit"))
+	tooling = config.get("tooling")
+	tasks = tooling.get("tasks_file") if isinstance(tooling, dict) else None
+	_install_skills(target, dry, notes, config.get("takeover_skills"), tasks=tasks or "docs/open-tasks.md")
 	home = os.path.expanduser("~")
 	if os.path.isabs(home) and os.path.realpath(home) != os.path.realpath(target):
 		_install_skills(home, dry, False, None, home=True)
 
 
-def _install_skills(target, dry, notes, wanted, home=False):
+def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tasks.md"):
 	present = _generated_skills(target, home)
 	skipped = []
 	for rel, hosts in _skill_groups(home).items():
@@ -362,7 +375,7 @@ def _install_skills(target, dry, notes, wanted, home=False):
 			print("kept    %s (user-authored file or link; generated skill not installed)" % display)
 		else:
 			label = ", ".join(PROVIDER_HANDOVER_SKILLS[p][1] for p in hosts)
-			data = _provider_handover_skill(hosts[0], label, notes)
+			data = _provider_handover_skill(hosts[0], label, notes, tasks)
 			action = "update" if rel in present else "create"
 			if rel not in present or present[rel][0] != data:
 				print(("would " if dry else "") + action, display)
@@ -465,13 +478,13 @@ def _version_tuple(text):
 
 
 def _target_states(target, dest):
-	"""State folders of the project TARGET to look in: its configured or default folder (never the calling session's SESSION_MASTER_DIR) and DEST/.state. Writes nothing."""
+	"""State folders of the project TARGET to look in: its configured or default folder (never the calling session's SESSION_MASTER_DIR) and the running files of DEST (also where kits before 15.1.0 kept them). Writes nothing."""
 	cfg = M.P.load_config(target, dest)
 	if M.P.env_state_dir():	# that folder belongs to the calling session
 		main = os.path.normpath(os.path.join(target, os.path.expanduser(str(cfg["state_dir"])))) if cfg.get("state_dir") else None
 	else:
 		main = M.P.state_dir(target, cfg)
-	return [d for i, d in enumerate([main, os.path.join(dest, ".state")]) if d and d not in ([main, os.path.join(dest, ".state")][:i])]
+	return [d for d in dict.fromkeys([main, _KL.kit_state(dest), os.path.join(dest, ".state")]) if d]
 
 
 def running_processes(target):
@@ -482,7 +495,7 @@ def running_processes(target):
 	cli = PC.quote_arg(os.path.join(dest, "kit_cli.py"))
 	try:
 		kc = _KL.load("smk_kit_cli", os.path.join(M.KIT_DIR, "kit_cli.py"))
-		found = next((f for f in (kc._running_dashboard(st, target) for st in states) if f), None)
+		found = kc._running_dashboard(dest, target, states)
 		if found:
 			port, pid = found
 			try:
@@ -519,13 +532,13 @@ def _hook_lines(settings, standalone=False):
 
 
 def _remove_stale_temp_files(dest, dry=False):
-	"""Delete (or with DRY list) the `NAME.tmp-<pid>` files that an interrupted `_atomic_write` left in the kit folder DEST."""
+	"""Delete (or with DRY list) the `NAME.tmp*` files that an interrupted install left in the kit folder DEST."""
 	if not os.path.isdir(dest):
 		return
 	for root, dirs, files in os.walk(dest):
 		dirs[:] = [d for d in dirs if d not in _NOT_PAYLOAD and d not in ("plugins", "briefs")]
 		for f in files:
-			if re.search(r"\.tmp-\d+$", f):
+			if re.search(r"\.tmp(-\d+|(\.\d+){3})$", f):
 				path = os.path.join(root, f)
 				print("%s leftover temporary file %s" % ("would remove" if dry else "remove", os.path.relpath(path, dest).replace(os.sep, "/")))
 				if not dry:
@@ -608,13 +621,13 @@ def _restore_previous(store, dest, manifest):
 		try:
 			alias = PC.case_alias(dest, rel) if rel not in installed else None
 			if alias:
-				PC.rename_case(dest, alias, rel)
+				PC.rename_case(dest, alias, rel, PC.TEMP_PLACE)
 			if os.path.isfile(dst) and _sha256(dst) == sha:
 				continue
 			if _sha256(src) != sha:
 				raise OSError("the kept copy is damaged")
 			os.makedirs(os.path.dirname(dst), exist_ok=True)
-			tmp = dst + ".tmp-%d" % os.getpid()
+			tmp = _temp_name(dst)
 			shutil.copy2(src, tmp)
 			PC.replace_atomic(tmp, dst)
 			if _sha256(dst) != sha:
@@ -635,7 +648,7 @@ def _restore_previous(store, dest, manifest):
 			os.rmdir(folder)
 			folder = os.path.dirname(folder)
 	_remove_stale_temp_files(dest)
-	shutil.rmtree(os.path.join(dest, ".state", "pycache"), ignore_errors=True)	# compiled code of the version that did not stay
+	shutil.rmtree(os.path.join(_KL.kit_state(dest), "pycache"), ignore_errors=True)	# compiled code of the version that did not stay
 	return problems
 
 
@@ -689,7 +702,7 @@ def _copy_kit(dest, dry=False, prune=False, retire=None):
 				raise OSError("cannot install %s over %s" % (rel, alias))
 			print("%scase-only rename: %s -> %s" % ("would apply " if dry else "", alias, rel))
 			if not dry:
-				PC.rename_case(dest, alias, rel)
+				PC.rename_case(dest, alias, rel, PC.TEMP_PLACE)
 		if os.path.exists(dst) and _same_file(src, dst):
 			counts["same"] += 1
 			continue
@@ -701,7 +714,7 @@ def _copy_kit(dest, dry=False, prune=False, retire=None):
 				data = f.read()
 			if copy_rank(rel) < 2:	# the package and its loader only add files: copied at once
 				_atomic_write(dst, data, PC.mode_bits(os.stat(src)))
-			else:	# modules, entry files and VERSION that replace files are written beside their place first and swapped back to back
+			else:	# modules, entry files and VERSION that replace files are all written first and swapped back to back
 				staged.append((rel, dst, _stage(dst, data, PC.mode_bits(os.stat(src)))))
 	try:
 		for rel, dst, tmp in staged:
@@ -716,14 +729,14 @@ def _copy_kit(dest, dry=False, prune=False, retire=None):
 		retire = [r for r in retire if r not in payload and PC.case_alias(dest, r) not in payload]
 		_remove_retired(dest, retire, dry)
 	if not dry:
-		shutil.rmtree(os.path.join(dest, ".state", "pycache"), ignore_errors=True)	# compiled code of the previous version (kit_loader.py)
+		shutil.rmtree(os.path.join(_KL.kit_state(dest), "pycache"), ignore_errors=True)	# compiled code of the previous version (kit_loader.py)
 	print("install%s: %s -> %s (%d new, %d updated, %d unchanged; plugins/, briefs/, configuration file kept)" % (
 		" --dry-run" if dry else "", M.KIT_DIR, dest, counts["new"], counts["updated"], counts["same"]))
 	stale = sorted(set(kit_payload(dest)) - payload) if os.path.isdir(dest) else []
 	if dry and retire:
 		stale = [r for r in stale if r not in retire]
 	if stale:
-		keep = os.path.join(dest, ".state", "pruned-" + time.strftime("%Y%m%d-%H%M%S"))
+		keep = os.path.join(_KL.kit_state(dest), "pruned-" + time.strftime("%Y%m%d-%H%M%S"))
 		for rel in stale:
 			verb = ("would move" if dry else "moved") if prune else "installed only (no longer in the kit; --prune moves it away):"
 			print("%s %s/%s" % (verb, M.KIT_FOLDER, rel.replace(os.sep, "/")))
@@ -871,7 +884,7 @@ def _install_checked(target, dest, prune, self_test, marker):
 def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 	"""Copy the kit to DEST, test it and put the previous version back when that fails -> exit code (see install_kit).
 
-	MARKER: open file <kit folder>/.state/install.pending. It holds "first" or "upgrade" from the first copied file until DEST is complete
+	MARKER: open file install.pending in kit_loader.kit_state(DEST). It holds "first" or "upgrade" from the first copied file until DEST is complete
 	again, so a killed install is recognized by the next one and by install_pending()."""
 	_remove_stale_temp_files(dest)
 	store, new, installed = _previous_dir(target, dest), kit_payload(), kit_payload(dest)
@@ -958,28 +971,64 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 
 def _with_marker(dest, action):
 	"""Run ACTION(marker file) while this process alone may change the kit folder DEST -> its exit code, 2 when another install runs."""
-	path = os.path.join(dest, ".state", M.INSTALL_MARKER)
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	f = open(path, "a+", encoding="utf-8")
-	if not M.lock_try(f):
-		f.close()
-		print("install: another install into %s is running" % dest, file=sys.stderr)
-		return 2
+	state, old = _KL.kit_state(dest), os.path.join(dest, ".state")
+	files = [os.path.join(state, M.INSTALL_MARKER)]
+	if os.path.isdir(old):	# a kit before 15.1.0: its installer and its running services look there
+		files.append(os.path.join(old, M.INSTALL_MARKER))
+	held, owned = [], False
 	try:
-		return action(f)
+		os.makedirs(state, exist_ok=True)
+		for path in files:
+			held.append(open(path, "a+", encoding="utf-8"))
+			if not M.lock_try(held[-1]):
+				print("install: another install into %s is running" % dest, file=sys.stderr)
+				return 2
+		if len(held) > 1:
+			_adopt_marker(held, old, state)
+		owned = True
+	except OSError as ex:
+		print("install: cannot write the marker of a running install (%s); nothing was changed. This process needs write access to %s, or set "
+		      "SESSION_MASTER_STATE_ROOT to another folder for every process that uses this kit." % (ex, state), file=sys.stderr)
+		return 2
 	finally:
-		f.seek(0)
-		done = not f.read()	# text in it: DEST is not complete
-		M.lock_un(f)
-		f.close()
+		if not owned:
+			for f in held:
+				f.close()
+	try:
+		return action(held[0])
+	finally:
+		held[0].seek(0)
+		done = not held[0].read()	# text in it: DEST is not complete
+		for f in held:
+			f.close()
 		if done:
-			try:
-				os.remove(path)
-				for folder in (os.path.dirname(path), dest):	# only when the install leaves them empty
-					if not os.listdir(folder):
-						os.rmdir(folder)
-			except OSError:	# opened by another install; an empty marker means nothing
-				pass
+			for path in files:
+				try:
+					os.remove(path)
+				except OSError:	# opened by another install; an empty marker means nothing
+					pass
+			for folder in (state, old, dest):	# only when the install leaves them empty
+				try:
+					os.rmdir(folder)
+				except OSError:
+					pass
+
+
+def _adopt_marker(held, old, state):
+	"""Take over an upgrade that an older installer did not finish (its marker text and recovery files); its services then see the marker
+	of this install until it ends."""
+	held[0].seek(0)
+	held[1].seek(0)
+	text = held[1].read()
+	if text.strip() in ("first", "upgrade") and not held[0].read():
+		held[0].write(text)
+		held[0].flush()
+		recovery = os.path.join(old, "ledger-upgrade")
+		if os.path.isdir(recovery) and not os.path.lexists(os.path.join(state, "ledger-upgrade")):
+			shutil.move(recovery, os.path.join(state, "ledger-upgrade"))
+	if not text:
+		held[1].write("running")
+		held[1].flush()
 
 
 def _release_notes(changelog, old, new):
@@ -1079,51 +1128,29 @@ def _upgrade_notes(target, previous, dry):
 		print("  - " + (notes[0] if len(notes) == 1 else "Read the upgrade instructions in the notes file."))
 	if len(selected) < 2:
 		print("  - Check project plugins with master.py plugins --check.")
-	log = os.path.join(target, "docs", "smk-upgrade-log.md")
+	log = folders.existing("home", "reference", "smk-upgrade-log.md", "docs/smk-upgrade-log.md",
+		Project(target, os.path.join(target, "session-master-kit"), dict(M.P.load_config(target, os.path.join(target, "session-master-kit")), projects={}), ""))
 	if os.path.isfile(log):
 		print("Existing project upgrade log (maintained by the project, unchanged by the installer): " + log)
 
 
-def _ignore_local_files(root, dry, upgrade=None):
-	"""Append only project-relative lock, view cache and Claude backup rules."""
-	import stat
-	path = root / ".gitignore"
-	rules = []
-	files = ((upgrade.path, ".flock"), (upgrade.hashes, ""), (upgrade.quality, ".flock")) if upgrade else ()
-	for file, suffix in files:
-		try:
-			name = file.relative_to(root)
-		except ValueError:
-			continue
-		if ".." not in name.parts and not any(c in str(name) for c in "\r\n"):
-			rules.append("/" + re.sub(r"([\\*?\[])", r"\\\1", name.as_posix()) + suffix)
-	rules.extend(("/.claude/settings.json.bak", "/.claude/settings.json.bak.[0-9]*"))
-	try:
-		info = path.lstat() if os.path.lexists(path) else None
-		if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-			raise ValueError("linked or non-regular file")
-		data = path.read_bytes() if info else b""
-		if b"\0" in data:
-			raise ValueError("unexpected file encoding")
-		existing = set(data.splitlines())
-		add = [r for r in rules if r.encode() not in existing and r[1:].encode() not in existing]
-		if not add:
-			return
-		if not dry:
-			nl = b"\r\n" if b"\r\n" in data else b"\n"
-			prefix = nl if data and not data.endswith(b"\n") else b""
-			with path.open("ab" if info else "xb") as stream:
-				if info and not os.path.samestat(info, os.fstat(stream.fileno())):
-					raise ValueError("file changed during install")
-				stream.write(prefix + nl.join(r.encode() for r in add) + nl)
-		print(("Would add to " if dry else "Added to ") + str(path) + ": " + ", ".join(add))
-	except (OSError, ValueError) as ex:
-		print(f"WARNING: cannot update {path} ({ex}). Ignore these local files: " + ", ".join(rules), file=sys.stderr)
+def clean_side_files(upgrade):
+	"""Move or remove the side files that kits before 15.1.0 left in the project of UPGRADE (_project_upgrade), and leftovers of killed writers."""
+	from smk.upkeep import side_cleanup
+	gone = side_cleanup.clean(upgrade.root, upgrade.dest, upgrade.path, upgrade.quality, (upgrade.questions, upgrade.tasks), _PM.providers(), upgrade.state)
+	if gone:
+		print("moved %d side file(s) of an older kit out of the project, to %s" % (len(gone), os.path.dirname(_KL.kit_state(upgrade.dest))))
+	lock, exports = str(upgrade.path) + ".flock", str(upgrade.path) + ".decision-exports.json"
+	if os.path.isfile(lock):
+		print("%s stays while an older kit may still write; the first ledger write %d minutes after its last use removes it (not when the "
+		      "project and the state root lie on different file systems)" % (lock, side_files.RETIRE_SECONDS // 60))
+	if os.path.isfile(exports):
+		print("%s cannot be removed; its copy %s is used" % (exports, side_files.path(upgrade.path, ".decision-exports.json")))
 
 
 def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=True):
 	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
-	atomically; PRUNE moves installed files that are no longer part of the kit into <kit folder>/.state/pruned-<time>/ instead of only listing them);
+	atomically; PRUNE moves installed files that are no longer part of the kit into kit_loader.kit_state()/pruned-<time>/ instead of only listing them);
 	plugins/, briefs/ and the configuration file (session-master-config.json or the older session-master.json) of the target are never touched.
 	The replaced version is temporarily saved in the state folder and comes back when the copy or the self-test (install_check.py; SELF_TEST False skips
 	it) fails; REPORT_HOOKS merges Gemini compaction hooks and lists missing hook entries. Exit code 0, 1 = failed and the previous version is back, 2 = usage error, 3 = failed
@@ -1144,6 +1171,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		_remove_stale_temp_files(dest, True)
 		_copy_kit(dest, True, prune)
 	else:
+		PC.TEMP_PLACE = folders.temp_place([target])	# from now on this process writes into TARGET
 		folder = None
 		if not M.P.env_state_dir():	# such a folder belongs to the calling session, not to TARGET
 			try:
@@ -1173,7 +1201,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 				print(f"Ledger: would check {upgrade.db_path} and remove it only after verifying the complete import")
 		except (KitError, OSError) as ex:
 			print(f"WARNING: cannot preview ledger conversion ({ex})", file=sys.stderr)
-	_ignore_local_files(upgrade.root, dry, upgrade)
+	if not dry:
+		clean_side_files(upgrade)
 	for level, text in python_report(dest, record=True, dry=dry):
 		print("python: %s %s" % (level, text))
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
@@ -1531,7 +1560,7 @@ def _merge_hooks(settings, template):
 
 
 def _save_hooks(path, original, data):
-	"""Write the settings bytes `data` to `path` through a temp file, after saving the previous bytes next to it as a `.bak` copy.
+	"""Write the settings bytes `data` to `path` through a temp file, after keeping the previous bytes in the side folder of `path`.
 
 	`original` is the content read earlier (None when the file did not exist); raise ValueError when the file changed since.
 	"""
@@ -1539,23 +1568,14 @@ def _save_hooks(path, original, data):
 		raise ValueError("settings changed while awaiting confirmation: " + str(path))
 	path.parent.mkdir(parents=True, exist_ok=True)
 	if original is not None:
-		backup = str(path) + ".bak"
-		if os.path.lexists(backup):
-			backup += "." + str(time.time_ns())
-		# 10.8.1: O_BINARY (Windows CRT descriptors default to text mode: LF -> CRLF, the backup would differ from the original)
-		with os.fdopen(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY | PC.O_BINARY, 0o600), "wb") as f:
-			f.write(original)
-		print("backup", backup)
-	fd, tmp = tempfile.mkstemp(dir=str(path.parent))
-	try:
-		with os.fdopen(fd, "wb") as f:
-			f.write(data)
-		if original is not None:
-			shutil.copymode(path, tmp)
-		PC.replace_atomic(tmp, path)
-	finally:
-		if os.path.exists(tmp):
-			os.unlink(tmp)
+		print("backup", side_files.keep(path, "old", original))
+	mode = stat.S_IMODE(path.stat().st_mode) if original is not None else 0o600
+
+	def replace(tmp, target):
+		"""Give the new file the permissions of the old one before it takes its place."""
+		os.chmod(tmp, mode)
+		PC.replace_atomic(tmp, target)
+	PC.state_files().write_file(str(path), data, replace=replace)
 
 
 def _sync_gemini_compaction_hooks(target, dry=False):
@@ -1573,7 +1593,7 @@ def _sync_gemini_compaction_hooks(target, dry=False):
 			template = Path(M.KIT_DIR) / "templates" / ("hooks." + prov.hook_template(host) + ".example.json")
 			events = json.loads(template.read_text(encoding="utf-8"))[key]
 			definitions = {key: {event: events[event] for event in names}}
-			lock = nullcontext() if dry else PC.state_files().locked(str(path))
+			lock = nullcontext() if dry else side_files.lock(path)
 			with lock:
 				original = path.read_bytes()
 				settings = json.loads(original, object_pairs_hook=_unique_object)
@@ -1655,10 +1675,6 @@ def _setup(args, kit):
 		except ValueError as e:
 			parser.error(f"cannot merge {path}: {e}")
 		print("merge and back up" if original is not None else "create", path)
-	# Setup from an installed kit skips install_kit but can still create a settings backup.
-	backup = dest == kit and changes.get(root / ".claude" / "settings.json", (None,))[0] is not None
-	if backup:
-		_ignore_local_files(root, True)
 	if opts.dry_run:
 		return 0
 	if not opts.yes and input("Apply changes? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -1666,8 +1682,6 @@ def _setup(args, kit):
 		return 1
 	if dest != kit and install_kit(str(root), report_hooks=False):
 		return 2
-	if backup:
-		_ignore_local_files(root, False)
 	for path, (original, data) in changes.items():
 		_save_hooks(path, original, data)
 	_ask_system_optimisations(root, dest, opts.yes)

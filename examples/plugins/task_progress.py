@@ -656,6 +656,24 @@ def _agent_entries(procs_path):
 	return [e for e in data if isinstance(e, dict) and e.get("kind") == "agent"] if isinstance(data, list) else []
 
 
+def _status_files(project_dir):
+	"""The kit's module for the status files of all projects when it serves PROJECT_DIR in this process, else None."""
+	home = sys.modules.get("smk.session.home")
+	if home is None or os.path.realpath(home.REPO) != os.path.realpath(project_dir):
+		return None
+	from smk.agents import status_files
+	return status_files
+
+
+def _status_path(entry, project_dir):
+	"""Absolute path of the status file of the registry ENTRY as status-all finds it, None when it names none."""
+	path = entry.get("status")
+	if not isinstance(path, str) or not path.strip():
+		return None
+	kit = _status_files(project_dir)
+	return kit.status_abspath(entry) if kit else os.path.join(project_dir, path)
+
+
 class _Observed(dict):
 	"""A per-read projection. Registry JSON cannot supply the observation attribute."""
 
@@ -666,7 +684,8 @@ def _facts(entry, project_dir, master=None, now=None):
 		return entry.facts
 	_pc()
 	from smk.agents.state import resolve
-	return resolve(entry, project_dir, getattr(master, "STATE", None), now=now, probe=getattr(master, "owner_state", None))
+	return resolve(entry, project_dir, getattr(master, "STATE", None), now=now, probe=getattr(master, "owner_state", None),
+	               locate=lambda e: _status_path(e, project_dir))
 
 
 def _observe(agents, project_dir, master, now=None):
@@ -714,10 +733,14 @@ def _handoff_lines(agents, titles, project_dir, master=None):
 		if isinstance(project, str) and project and isinstance(value, str) and value:
 			return project, value
 
-	def status_path(path):
-		"""Resolve relative registry paths against the project before comparing them."""
-		if isinstance(path, str) and path.strip():
-			return os.path.normpath(os.path.join(project_dir, path))
+	def file_key(entry, value):
+		"""(project, live place of the file) that the status path VALUE means for ENTRY; the same place before and after the file is archived."""
+		kit = _status_files(project_dir)
+		if not isinstance(value, str) or not value.strip():
+			return None
+		if kit:
+			return project_key(dict(entry, project_id=kit.entry_key(entry)), kit._norm_status(dict(entry, status=value, archived=True)))
+		return project_key(entry, os.path.normpath(os.path.join(project_dir, value)))
 
 	taken = set()
 	for successor in agents:
@@ -726,10 +749,10 @@ def _handoff_lines(agents, titles, project_dir, master=None):
 			continue
 		facts = _facts(successor, project_dir)
 		if facts["active"] or (facts["state"] == "DONE" and facts["source"] == "status"):
-			own = status_path(successor.get("status"))
+			own = file_key(successor, successor.get("status"))
 			for predecessor in prior:
-				path = status_path(predecessor)
-				if path != own and (key := project_key(successor, path)):
+				key = file_key(successor, predecessor)
+				if key and key != own:
 					taken.add(key)
 
 	recorded = None
@@ -750,7 +773,7 @@ def _handoff_lines(agents, titles, project_dir, master=None):
 		steps = []
 		if not run or not recorded or run not in recorded:
 			steps.append("agent-done %s --tokens N" % job)
-		if project_key(e, status_path(e.get("status"))) not in taken:
+		if file_key(e, e.get("status")) not in taken:
 			steps.append("brief %s --continue" % job)
 		if steps:
 			note = "; %s open" % ", ".join("T%d" % t for t in open_ids) if open_ids else ""
@@ -810,7 +833,7 @@ def _agent_activity(entry, project_dir):
 	entries) and its registration time; None when none is known."""
 	times = [_epoch_of(entry.get("added"))]
 	for key in ("status", "log", "transcript", "output"):
-		path = entry.get(key)
+		path = _status_path(entry, project_dir) if key == "status" else entry.get(key)
 		if isinstance(path, str) and path:
 			try:
 				times.append(os.path.getmtime(path if os.path.isabs(path) else os.path.join(project_dir, path)))
@@ -836,7 +859,7 @@ def _completion_text(entry, project_dir, ends_with_report):
 	if _agent_final(entry, project_dir):
 		return True
 	for key in ("status", "output", "log"):
-		value = entry.get(key)
+		value = _status_path(entry, project_dir) if key == "status" else entry.get(key)
 		if not isinstance(value, str) or not value:
 			continue
 		try:
@@ -856,9 +879,9 @@ def _completion_text(entry, project_dir, ends_with_report):
 
 def _clean_worker_report(entry, project_dir):
 	"""Return the report of an exited worker with an explicitly empty QUESTIONS field."""
-	path = entry.get("status")
+	path = _status_path(entry, project_dir)
 	if (not entry.get("worker_exit") or type(entry.get("worker_rc")) is not int or entry["worker_rc"] != 0
-	        or entry.get("launcher_pid") or not isinstance(path, str) or not path):
+	        or entry.get("launcher_pid") or not path):
 		return None
 	try:
 		with open(os.path.join(project_dir, path), "rb") as f:

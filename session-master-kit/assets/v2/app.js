@@ -11,6 +11,7 @@ const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpi
 const drawn = new Map();	// panel id -> what its charts last showed: an unchanged refresh skips the redraw
 const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
+const LABEL_PANELS = ['tasks', 'questions'];	// their rows carry a project name
 const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
 let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
 let opener = null;	// element that had the focus before the dialog opened; gets it back when the dialog closes
@@ -522,7 +523,7 @@ document.addEventListener('alpine:init', function () {
   });
   Alpine.data('dash', function () {
     // Requests and their status belong to this view, one per phase and project.
-    const flights = new Map(), results = new Map();
+    const flights = new Map(), results = new Map(), savedStars = new Map();	// savedStars: task number -> last bookmark saved on this page
     let request = 0, lastContext = 0, lastMeta = 0;
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', questionQuery: '', showClosed: false,	// quick filter texts of the Tasks and Questions panels, not stored
@@ -690,12 +691,14 @@ document.addEventListener('alpine:init', function () {
         for (const [panel, key] of VIEW_FILTERS) {
           const stored = this.opt(panel, key);
           if (!stored?.sha256) continue;
-          const labels = key === 'project' ? this.projectOptions().map((p) => p.id) : this.d(panel)?.models || [];
+          // 15.0.0 saved the folder key; with a list of names it stands for its name.
+          const keys = key === 'project' && this.meta.project_names ? ['home', ...this.meta.project_names.filter(p => p.folder).map(p => p.key)] : [];
+          const labels = key === 'project' ? this.projectOptions().map((p) => p.id).concat(keys) : this.d(panel)?.models || [];
           if (!labels.length) continue;
           const digests = await Promise.all(labels.map(viewDigest));
           const index = digests.indexOf(stored.sha256);
           if (index >= 0 && this.opt(panel, key) === stored) {
-            this.layout.opts[panel][key] = labels[index];
+            this.layout.opts[panel][key] = key === 'project' ? this.listedProject(labels[index])?.name || labels[index] : labels[index];
             if (key === 'project' && this.projectParam(panel)) changed = true;
           }
         }
@@ -898,6 +901,7 @@ document.addEventListener('alpine:init', function () {
             }
           });
           if (!failed.includes('questions') && got.questions && (!got.questions.unchanged || this.projectParam('questions'))) this.refreshQuestion();
+          if (!failed.includes('tasks') && got.tasks) this.refreshTaskStar();
           this.restoreViewFilters().catch(function () {});
           if (!failed.length) result.at = res.generated_at;
           if (!this.generatedAt && !failed.length) this.generatedAt = res.generated_at;	// first load: nothing older to mislead
@@ -991,6 +995,7 @@ document.addEventListener('alpine:init', function () {
       },
       goToTasks(group) {
         this.taskQuery = '';
+        if (this.onlyTaskBookmarks()) this.setOpt('tasks', 'onlyBookmarks', false);
         if (group === 'review') this.tasksReview = true;
         else this.setOpt('tasks', 'group', group);
         if (this.d('tasks') && this.tasksShown().length < this.d('tasks').open.filter(function (t) { return inTaskGroup(t, group); }).length) {
@@ -1175,10 +1180,16 @@ document.addEventListener('alpine:init', function () {
       projectChoice(id) {
         const value = this.opt(id, 'project', '');
         if (typeof value !== 'string') return '';
+        if (this.meta.project_names) {
+          // A name without a folder is offered only where rows carry a project name.
+          const p = this.listedProject(value);
+          return p && (LABEL_PANELS.includes(id) || p.folder) ? p.name : '';
+        }
         return this.meta.projects?.home ? (Object.hasOwn(this.meta.projects, value) ? value : '') : this.displayProject(value);
       },
       globalProject() {
-        const choices = new Set(this.projectPanels().map(id => this.projectChoice(id)));
+        const stored = id => this.listedProject(this.opt(id, 'project', ''))?.name || this.projectChoice(id);
+        const choices = new Set(this.projectPanels().map(stored));
         return choices.size === 1 ? choices.values().next().value : null;
       },
       setGlobalProject(value) {
@@ -1191,7 +1202,7 @@ document.addEventListener('alpine:init', function () {
       },
       // Native options keep project names as text. Rebuild only when the available projects change.
       syncProjectSelect(select, id) {
-        const choices = this.projectOptions(), signature = JSON.stringify(choices);
+        const choices = this.projectOptions(id), signature = JSON.stringify(choices);
         if (select.dataset.choices !== signature) {
           select.replaceChildren(new Option('All projects', ''), ...choices.map(p => new Option(p.label, p.id)));
           if (!id) select.add(new Option('Mixed', '__mixed__'));
@@ -1208,15 +1219,30 @@ document.addEventListener('alpine:init', function () {
       },
       UNDECIDED: '(master decides)',	// ledger.PROJECT_UNDECIDED
       projectParam(id, first = false) {
-        const key = PROJECT_PANELS.includes(id) && this.projectChoice(id);
-        return key && Object.hasOwn(this.meta.projects || {}, key) ? (first ? '?' : '&') + 'project=' + encodeURIComponent(key) : '';
+        let key = PROJECT_PANELS.includes(id) && this.projectChoice(id);
+        // With a list of names the label panels ask by name; the others only know folders and ask by key.
+        const named = !!(key && this.meta.project_names);
+        if (named && !LABEL_PANELS.includes(id)) key = this.folderKey(key);
+        const known = key && (named && LABEL_PANELS.includes(id) || Object.hasOwn(this.meta.projects || {}, key));
+        return known ? (first ? '?' : '&') + 'project=' + encodeURIComponent(key) : '';
       },
+      // With a list of project names (meta.project_names) filters and forms use names; a key or an alias stands for its name.
+      listedProject(value) {
+        const list = this.meta.project_names || [], fold = x => String(x).toLowerCase().replace(/[\s_-]+/g, '');
+        return list.find(p => p.name === value) || list.find(p => p.folder && p.key === value)
+          || list.find(p => [p.name, ...(p.aliases || [])].some(x => fold(x) === fold(value)));
+      },
+      folderKey(name) { return this.listedProject(name)?.key || 'home'; },
       displayProject(key) {
+        if (this.meta.project_names) return this.listedProject(key)?.name || this.meta.projects?.[key] || key;
         const home = this.meta.projects?.home ? 'home' : this.meta.project_folder;
         return key === home && this.meta.project_name ? this.meta.project_name : key;
       },
-      projectTag(x) { return this.meta.projects?.home && x.project_id ? '[' + this.displayProject(x.project_id) + '] ' : ''; },
-      projectOf(x) { return x.project_id || this.displayProject(x.project) || this.meta.project; },
+      projectTag(x) { return this.meta.projects?.home && x.project_id ? '[' + (this.meta.project_names ? this.projectOf(x) : this.displayProject(x.project_id)) + '] ' : ''; },
+      projectOf(x) {
+        if (this.meta.project_names) return x.project ? this.listedProject(x.project)?.name || x.project : this.displayProject(x.project_id || 'home');
+        return x.project_id || this.displayProject(x.project) || this.meta.project;
+      },
       inProject(x, panel = 'tasks') {
         const p = this.projectChoice(panel);
         return !p || this.projectOf(x) === p || (panel === 'questions' && this.projectOf(x) === this.UNDECIDED);
@@ -1224,7 +1250,8 @@ document.addEventListener('alpine:init', function () {
       catLabel(c) { return c === 'kit' ? 'Session Master Kit' : cap(c); },
       // The category chip is left out when the project tag already says the same.
       showCategory(t) { return !!t.category && this.catLabel(t.category) !== this.projectOf(t); },
-      projectOptions() {
+      projectOptions(id) {
+        if (this.meta.project_names) return this.meta.project_names.filter(p => !id || LABEL_PANELS.includes(id) || p.folder).map(p => ({ id: p.name, label: p.name }));
         if (this.meta.projects?.home) return Object.entries(this.meta.projects).map(([id, name]) => ({ id, label: id === name ? id : id + ' · ' + name }));
         const t = this.d('tasks'), q = this.d('questions');
         const items = (t ? t.open.concat(t.recent_done) : []).concat(q ? q.open.concat(q.other || []) : []);
@@ -1236,7 +1263,7 @@ document.addEventListener('alpine:init', function () {
         return name === '' ? this.meta.default_project : this.displayProject(name);
       },
       projectNames(current, adding = false) {
-        const home = this.meta.projects?.home && this.meta.project_name ? 'home' : this.meta.project;
+        const home = this.meta.project_names ? this.meta.project_names[0].name : this.meta.projects?.home && this.meta.project_name ? 'home' : this.meta.project;
         const names = new Set([this.UNDECIDED].concat(this.projectOptions().map(p => p.id).concat(home, current).sort()));
         if (adding && this.meta.default_project) {
           names.add('');
@@ -1256,7 +1283,8 @@ document.addEventListener('alpine:init', function () {
       // Open tasks after the project, provider and search filters, before the state filter.
       tasksMatching() {
         const d = this.d('tasks'), only = this.opt('tasks', 'onlyProvider', '');
-        return d ? d.open.filter((t) => this.inProject(t) && this.inSearch(t) && (!only || (only === '*' ? !!t.only_provider : t.only_provider === only))) : [];
+        const marked = this.onlyTaskBookmarks();
+        return d ? d.open.filter((t) => this.inProject(t) && this.inSearch(t) && (!marked || t.bookmarked) && (!only || (only === '*' ? !!t.only_provider : t.only_provider === only))) : [];
       },
       // A browser that stored "Hide paused" switched off keeps seeing every task.
       taskFilter() {
@@ -1264,8 +1292,14 @@ document.addEventListener('alpine:init', function () {
         const group = this.opt('tasks', 'group', this.opt('tasks', 'hidePaused') === false ? 'all' : 'active');
         return group === 'question' ? 'blocked' : group;
       },
-      tasksShown() {
+      onlyTaskBookmarks() { return this.opt('tasks', 'onlyBookmarks', false); },
+      // "Bookmarks only" shows every bookmarked task whatever its state; the review filter of the overview strip still applies.
+      shownGroup() {
         const group = this.taskFilter();
+        return this.onlyTaskBookmarks() && group !== 'review' ? 'all' : group;
+      },
+      tasksShown() {
+        const group = this.shownGroup();
         return this.tasksMatching().filter(function (t) { return inTaskGroup(t, group); });
       },
       taskCounts() {
@@ -1273,8 +1307,20 @@ document.addEventListener('alpine:init', function () {
         TASK_GROUPS.concat([{ id: 'review' }]).forEach(function (g) { counts[g.id] = rows.filter(function (t) { return inTaskGroup(t, g.id); }).length; });
         return counts;
       },
+      // The line shown in place of the open tasks. With "Bookmarks only" it tells no bookmark from bookmarks that the filters hide.
+      tasksEmptyText() {
+        const d = this.d('tasks');
+        if (!d) return '';
+        if (this.onlyTaskBookmarks()) {
+          const hidden = d.open.some(t => t.bookmarked);
+          if (this.recentShown().length) return hidden ? 'No matching open tasks.' : 'No bookmarked open tasks.';
+          return hidden || d.recent_done.some(t => t.bookmarked) ? 'No matching tasks.' : 'No bookmarked tasks.';
+        }
+        return !d.open.length ? 'No open tasks.' : this.taskQuery ? 'No matching tasks.' : 'No tasks in this view.';
+      },
       // "41 of 48 tasks hidden: 3 waiting, 30 paused, 8 pre-release" ("" when the list shows every open task).
       tasksHiddenText() {
+        if (this.onlyTaskBookmarks()) return '';
         const all = this.d('tasks') ? this.d('tasks').open.length : 0, counts = this.taskCounts(), group = this.taskFilter(), hidden = all - counts[group];
         const bits = group === 'all' || group === 'review' ? [] : TASK_GROUPS.filter(function (g) { return g.id !== 'all' && g.id !== group && counts[g.id]; }).map(function (g) { return counts[g.id] + ' ' + g.label.toLowerCase(); });
         if (all > counts.all) bits.push(all - counts.all + ' by the quick filter or the filters above');
@@ -1290,8 +1336,10 @@ document.addEventListener('alpine:init', function () {
       },
       recentShown() {
         const d = this.d('tasks');
-        return d ? d.recent_done.filter((t) => this.inProject(t) && this.inSearch(t)) : [];
+        const marked = this.onlyTaskBookmarks();
+        return d ? d.recent_done.filter((t) => this.inProject(t) && this.inSearch(t) && (marked ? t.bookmarked : !t.beyond_recent)) : [];
       },
+      recentRows() { return this.onlyTaskBookmarks() ? this.recentShown() : this.limited(this.recentShown(), 'tasks', 'recentLimit', 5); },
       recentOpen() { return this.opt('tasks', 'recentOpen', true); },
       questionsShown() {
         if (this.inQuestionSearch()) return this.questionSearch.items.filter(q => this.inProject(q, 'questions'));
@@ -1306,7 +1354,7 @@ document.addEventListener('alpine:init', function () {
       },
       topicTask(topic) { return topic?.startsWith('T') ? this.dependencyId(topic) : 0; },
       // Match question_topics._key even when two stored project labels have the same display name.
-      questionTopicKey(q) { return q?.topic ? JSON.stringify([q.project_id || q.project || this.meta.project, q.topic]) : ''; },
+      questionTopicKey(q) { return q?.topic ? JSON.stringify([this.meta.project_names ? this.projectOf(q) : q.project_id || q.project || this.meta.project, q.topic]) : ''; },
       questionGroups() {
         const groups = new Map();
         for (const q of this.questionRows()) {
@@ -1359,9 +1407,15 @@ document.addEventListener('alpine:init', function () {
       async openTask(id) {
         const request = this.taskRequest = (this.taskRequest || 0) + 1, previous = this.modal;
         try {
-          const task = await api('GET', '/tasks/' + id + '?view=current');
+          const task = await this.readTask(id, 'current');
           if (request === this.taskRequest && this.modal === previous) this.openModal('task', { task, loadingHistory: false });
         } catch (e) { if (request === this.taskRequest && this.modal === previous) this.toast(e.message, 'danger'); }
+      },
+      /** Read a task for its dialog. A bookmark saved on this page meanwhile is newer than the answer. */
+      async readTask(id, view) {
+        const before = savedStars.get(id), task = await api('GET', '/tasks/' + id + '?view=' + view), saved = savedStars.get(id);
+        if (saved !== before) task.bookmarked = saved.bookmarked;
+        return task;
       },
       async loadTaskHistory() {
         const m = this.modal;
@@ -1369,7 +1423,7 @@ document.addEventListener('alpine:init', function () {
         m.loadingHistory = true;
         m.error = '';
         try {
-          const task = await api('GET', '/tasks/' + m.task.id + '?view=history');
+          const task = await this.readTask(m.task.id, 'history');
           if (this.modal === m) m.task = task;
         } catch (e) { if (this.modal === m) m.error = e.message; }
         finally { m.loadingHistory = false; }
@@ -1562,6 +1616,26 @@ document.addEventListener('alpine:init', function () {
           if (item?.id === q.id) item.bookmarked = saved.bookmarked;
         }
       },
+      taskRow(n) {
+        const d = this.d('tasks');
+        return d?.open.find(t => t.id === n) || d?.recent_done.find(t => t.id === n);
+      },
+      /** The star of the open dialog follows the lists. They hold every open and every bookmarked task, unless they are read for one project only. */
+      refreshTaskStar() {
+        const task = this.modal.task, row = task && this.taskRow(task.id);
+        if (row || (task && !this.projectParam('tasks'))) task.bookmarked = !!row?.bookmarked;
+      },
+      /** Share a saved task bookmark between the lists and the open dialog. */
+      async toggleTaskBookmark(t) {
+        if (this.busy || !t.can_bookmark) return;
+        const saved = await this.act('PATCH', '/tasks/' + t.id + '/bookmark', { bookmarked: !t.bookmarked },
+                                     t.bookmarked ? 'Bookmark removed' : 'Bookmark added');
+        if (!saved) return;
+        savedStars.set(t.id, saved);
+        for (const item of [t, this.taskRow(t.id), this.modal.task]) {
+          if (item?.id === t.id) item.bookmarked = saved.bookmarked;
+        }
+      },
       /** Save the Continuous flag at once; ticking it keeps the question open, also a closed one. */
       async toggleQuestionContinuous(q, box) {
         const continuous = box.checked;
@@ -1651,7 +1725,7 @@ document.addEventListener('alpine:init', function () {
         if (this.modal !== m) return;
         if (saved && m.question.revision === revision) {
           q.project = project;
-          if (q.project_id) q.project_id = Object.hasOwn(this.meta.projects, project) ? project : 'home';
+          if (q.project_id) q.project_id = this.meta.project_names ? this.folderKey(project) : Object.hasOwn(this.meta.projects, project) ? project : 'home';
           q.revision++;
           await this.refreshQuestion(true);
         } else if (!saved) {
@@ -1761,7 +1835,7 @@ document.addEventListener('alpine:init', function () {
         const change = model ? 'Change the embedding model from ' + (before || 'keyword search only') + ' to ' + model + '?'
                              : 'Clear ' + before + ' and switch Questions and docs to keyword search only?';
         const search = this.d('sqlite') || this.d('providers').settings;
-        const targets = [search.semantic_questions !== false && 'Questions', search.semantic_docs !== false && 'docs'].filter(Boolean).join(' and ');
+        const targets = [search.semantic_questions !== false && 'Questions', search.semantic_docs === true && 'docs'].filter(Boolean).join(' and ');
         const detail = !model ? '' : targets
           ? ' With ' + pc.label + ' enabled and the model available locally, the dashboard will re-embed ' + targets + ' in the background. It reuses matching cached embeddings.'
           : ' Both semantic searches are off. No re-embedding will start.';
@@ -1985,8 +2059,8 @@ document.addEventListener('alpine:init', function () {
           if (this.modal !== m) return;
           m.rows = rows.map(row => {
             if (row.seconds === null) return row;
-            const unit = row.seconds % 3600 === 0 ? 3600 : row.seconds % 60 === 0 ? 60 : 1;
-            return { ...row, unit, amount: row.seconds / unit };
+            const unit = row.seconds % 3600 === 0 ? 3600 : row.seconds % 60 === 0 || row.min_seconds ? 60 : 1;
+            return { ...row, unit, amount: this.nudgeAmount(row.seconds, unit) };
           });
           this.pristine = this.inputsState();
         } catch (e) { if (this.modal === m) m.error = e.message; }
@@ -1996,9 +2070,34 @@ document.addEventListener('alpine:init', function () {
         this.modal.rows.push({ id, kind: 'reminder', source: 'user', enabled: true, text: '', seconds: 3600, unit: 3600, amount: 1 });
         this.$nextTick(() => document.getElementById('nudge-' + id)?.focus());
       },
+      // The number shown for S seconds. Four decimals are enough to get whole seconds back from minutes and hours.
+      nudgeAmount(s, unit) { return +(s / unit).toFixed(4); },
+      // The seconds of a row: as loaded while its number still stands for them, else what was entered.
+      nudgeSeconds(r) {
+        if (r.amount === this.nudgeAmount(r.seconds, r.unit)) return r.seconds;
+        return r.unit === 1 ? r.amount : Math.round(r.amount * r.unit);
+      },
+      // Another unit shows the same interval, converted.
+      setNudgeUnit(r, unit) {
+        if (typeof r.amount === 'number') r.amount = this.nudgeAmount(this.nudgeSeconds(r), unit);
+        r.unit = unit;
+      },
+      // Why the interval of a row cannot be saved, in plain words; '' when it can.
+      nudgeError(r) {
+        if (r.seconds === null) return '';
+        if (typeof r.amount !== 'number') return 'Enter a number.';
+        const s = this.nudgeSeconds(r);
+        if (s === r.seconds) return '';
+        if (r.min_seconds && s < r.min_seconds) return 'Too short: a scheduled task needs ' + r.min_seconds / 60 + ' minutes or more between runs.';
+        if (s < 1) return 'Too short: use 1 second or more.';
+        return Number.isInteger(s) ? '' : 'Use whole seconds.';
+      },
       async saveNudges() {
         const m = this.modal;
-        const rows = m.rows.map(({ amount, unit, ...row }) => row.seconds === null ? row : { ...row, seconds: amount * unit });
+        const rows = m.rows.map(r => {
+          const { amount, unit, ...row } = r;
+          return row.seconds === null ? row : { ...row, seconds: this.nudgeSeconds(r) };
+        });
         const saved = await this.act('PATCH', '/task-loop/nudges', { rows }, 'Task loop settings saved');
         if (!saved) return;
         const docs = saved.rows.find(r => r.id === 'doc_consolidation');
@@ -2079,7 +2178,7 @@ document.addEventListener('alpine:init', function () {
         if (!view || target === '+' || target === this.UNDECIDED) return '';
         const known = this.projectOptions().map(p => p.id).concat(this.meta.projects?.home ? ['home'] : [this.meta.project_folder, this.meta.project]);
         const wanted = target === '' ? this.meta.default_project : target;
-        const to = known.find(id => id === wanted || this.displayProject(id) === wanted || this.projectLabel(id) === wanted) ?? wanted;
+        const to = this.listedProject(wanted)?.name || (known.find(id => id === wanted || this.displayProject(id) === wanted || this.projectLabel(id) === wanted) ?? wanted);
         return !wanted || to === view ? '' : 'Viewing ' + this.projectLabel(view) + ' · Saving to ' + this.projectLabel(to);
       },
       limitText(rows, id, noun, key, dflt) {

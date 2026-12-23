@@ -65,7 +65,8 @@ def claim(name):
 
 def lessons_claim_lines():
 	"""claim: 9.6.0 lines (each best effort)."""
-	for fn in (lambda: closing.close_lines(claim_view=True), hints.context_cap_line, hints.build_hint, _submod("ledger").ledger_hint, hints.tier_question_lines):
+	for fn in (lambda: closing.close_lines(claim_view=True), hints.context_cap_line, hints.build_hint, _submod("ledger").ledger_hint, hints.tier_question_lines,
+	           lambda: [print(line) for line in _submod("ledger").copies_lines(compare=True)]):
 		try:
 			fn()
 		except (Exception, SystemExit):

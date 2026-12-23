@@ -19,6 +19,7 @@ import contextlib
 import pathlib
 
 from provider_base import Provider
+from smk.base import side_files
 from smk.providers.compact_advice import compact_advice as _compact_advice
 
 
@@ -161,7 +162,7 @@ class GeminiProvider(Provider):
 				raise ValueError("%s: duplicate JSON key" % path)
 			return obj
 
-		lock = contextlib.nullcontext() if dry_run else self.P.PC.state_files().locked(str(path))
+		lock = contextlib.nullcontext() if dry_run else side_files.lock(path)
 		with lock:
 			for _ in range(5):
 				before = read_bytes()

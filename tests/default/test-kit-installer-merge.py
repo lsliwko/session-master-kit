@@ -37,9 +37,11 @@ def project(name):
 	return p
 
 
-def backups(folder):
-	"""Return the sorted names of the `.bak` copies in FOLDER."""
-	return sorted(p.name for p in Path(folder).glob("*.bak*"))
+def backups(file):
+	"""Return the kept copies of the settings FILE; a copy inside the project is a failure."""
+	inside = list(Path(file).parent.glob("*.bak*"))
+	ok(not inside, "no backup lies in the project", inside) if inside else None
+	return [Path(p) for p in tkit.kept(file, "old")]
 
 
 FOREIGN = {"permissions": {"allow": ["Bash(ls)"]}, "env": {"NAME": "Zoë"},
@@ -59,10 +61,9 @@ except ValueError as ex:
 	changed_before = "changed" in str(ex)
 ok(changed_before and f.read_bytes() == b'{"a": 1}\n', "_save_hooks refuses when the file differs from what was previewed")
 inst._save_hooks(f.resolve(), b'{"a": 1}\n', b'{"a": 9}\n')
-ok(f.read_bytes() == b'{"a": 9}\n' and backups(p) == ["settings.json.bak"], "_save_hooks writes and keeps one .bak")
-(p / "settings.json.bak").write_bytes(b"x")
+ok(f.read_bytes() == b'{"a": 9}\n' and [b.read_bytes() for b in backups(f)] == [b'{"a": 1}\n'], "_save_hooks writes and keeps one backup outside the project")
 inst._save_hooks(f.resolve(), b'{"a": 9}\n', b'{"a": 10}\n')
-ok(len(backups(p)) == 2 and (p / "settings.json.bak").read_bytes() == b"x", "an existing .bak is not overwritten (timestamped copy added)")
+ok(sorted(b.read_bytes() for b in backups(f)) == [b'{"a": 1}\n', b'{"a": 9}\n'], "an existing backup is not overwritten")
 
 # ---- 11. pure helpers
 tmpl = json.loads((KIT / "templates" / "hooks.claude.example.json").read_text(encoding="utf-8"))
@@ -124,7 +125,7 @@ original = {"model": {"name": "gemini-2.5-pro", "compressionThreshold": 0.345}, 
 raw = json.dumps(original).encode()
 gemini.write_bytes(raw)
 inst._sync_gemini_compaction_hooks(str(root), True)
-ok(gemini.read_bytes() == raw and not backups(gemini.parent), "Gemini sync dry run leaves settings and backups alone")
+ok(gemini.read_bytes() == raw and not backups(gemini), "Gemini sync dry run leaves settings and backups alone")
 inst._sync_gemini_compaction_hooks(str(root))
 merged = json.loads(gemini.read_bytes())
 ok(merged["model"] == original["model"] and merged["extra"] == 23 and merged["hooks"]["BeforeTool"] == original["hooks"]["BeforeTool"],
@@ -132,14 +133,15 @@ ok(merged["model"] == original["model"] and merged["extra"] == 23 and merged["ho
 pre = merged["hooks"]["PreCompress"][0]["hooks"]
 ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "hook.sh\" event-hook" in pre[1]["command"],
    "Gemini sync adds the PreCompress hook alongside the custom hook")
+ok(sorted(p.name for p in gemini.parent.iterdir()) == ["settings.json"], "Gemini sync leaves no lock or backup beside the settings")
 ok("hook.sh\" main-context" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
 installed = gemini.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
-ok(gemini.read_bytes() == installed and gemini.with_suffix(".json.bak").read_bytes() == raw and len(backups(gemini.parent)) == 1,
+ok(gemini.read_bytes() == installed and [b.read_bytes() for b in backups(gemini)] == [raw],
    "Gemini sync backs up the original once and is idempotent")
 gemini.write_bytes(b'{"hooks": []}')
 inst._sync_gemini_compaction_hooks(str(root))
-ok(gemini.read_bytes() == b'{"hooks": []}' and len(backups(gemini.parent)) == 1, "Gemini sync keeps malformed settings")
+ok(gemini.read_bytes() == b'{"hooks": []}' and len(backups(gemini)) == 1, "Gemini sync keeps malformed settings")
 
 # Antigravity setup and upgrade both install the two PreInvocation hooks.
 ag = root / ".agents/hooks.json"
@@ -152,14 +154,14 @@ original = {"session-master": {"PreInvocation": [dict(fresh[0], timeout=123), {"
 raw = json.dumps(original).encode()
 ag.write_bytes(raw)
 inst._sync_gemini_compaction_hooks(str(root), True)
-ok(ag.read_bytes() == raw and not backups(ag.parent), "Antigravity sync dry run is read-only")
+ok(ag.read_bytes() == raw and not backups(ag), "Antigravity sync dry run is read-only")
 inst._sync_gemini_compaction_hooks(str(root))
 merged = json.loads(ag.read_bytes())
 ok(merged["session-master"]["PreInvocation"] == original["session-master"]["PreInvocation"] + [fresh[1]] and merged["other"] == 1,
    "Antigravity sync adds the context hook alongside the prompt and custom hooks")
 installed = ag.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
-ok(ag.read_bytes() == installed and ag.with_suffix(".json.bak").read_bytes() == raw and len(backups(ag.parent)) == 1,
+ok(ag.read_bytes() == installed and [b.read_bytes() for b in backups(ag)] == [raw],
    "Antigravity sync backs up the original once and is idempotent")
 
 # ---- 12. migrate: repath, invalid old config, --update-settings

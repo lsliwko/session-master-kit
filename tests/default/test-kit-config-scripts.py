@@ -199,6 +199,8 @@ class ConfigFiles(Project):
 		self.assertIn("// state_dir:", text)	# documented, but off in the sample
 		self.assertNotRegex(text, r"(?i)\.claude[/\\]|claude-master[/\\]")
 		self.assertEqual(cfg["tooling"]["ledger_file"], "docs/ledger.jsonl")
+		self.assertEqual({k: v for k, v in cfg["general_settings"].items() if k.startswith("semantic_")},
+		                 {"semantic_docs": False, "semantic_questions": True})
 		example = P.json5_loads(text.replace("// db:", "db:").replace("// embed_db:", "embed_db:"))
 		for section, field in (("code_search", "db"), ("doc_search", "db"), ("helper_llm", "embed_db")):
 			self.assertNotIn(field, cfg[section])

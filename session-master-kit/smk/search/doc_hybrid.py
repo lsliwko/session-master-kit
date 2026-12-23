@@ -8,17 +8,17 @@ from pathlib import Path
 import sqlite3
 import time
 
-from smk.search import embedding_model, helper_llm, paths
+from smk.search import embedding_model, helper_llm, paths, semantic_switches
 
 _BUDGET = 5.0
 
 
-def _target(state, config):
-	"""Honor the same effective provider selection and dedicated model as the background warmer."""
+def _target(state, config, force=False):
+	"""Honor the same effective provider selection and dedicated model as the background warmer. FORCE skips only the docs switch."""
 	registry = helper_llm._providers()
 	settings = registry.saved_settings(state, config)
 	model = embedding_model(settings)
-	if not model or settings.get("semantic_docs", True) is not True:
+	if not model or not (force or semantic_switches(settings)["semantic_docs"]):
 		return None
 	enabled = [name for name in settings.get("enabled_providers") or [] if name in registry.PROVIDERS]
 	if settings.get("follow_master_only", True) or not enabled:
@@ -49,11 +49,11 @@ def _cached(c, cache, tag, deadline):
 				yield tuple(row), found[key], 1.0
 
 
-def prepare(c, *, project, config, state, deadline=None):
+def prepare(c, *, project, config, state, deadline=None, force=False):
 	"""Return a reusable snapshot of available docs embeddings, or None when unavailable."""
 	try:
 		deadline = deadline if deadline is not None else time.monotonic() + _BUDGET
-		target = _target(state, config)
+		target = _target(state, config, force)
 		path = Path(paths.embedding(project, config, state))
 		if not target or not path.is_file():
 			return None
@@ -96,8 +96,8 @@ def _scores(rows, query, deadline):
 				yield (*row, score)
 
 
-def rank(c, query, k, keyword_rows, *, project, config, state, prepared=None):
-	"""Return (semantic, hybrid). An unavailable semantic ranking is None and leaves BM25 untouched."""
+def rank(c, query, k, keyword_rows, *, project, config, state, prepared=None, force=False):
+	"""Return (semantic, hybrid). An unavailable semantic ranking is None and leaves BM25 untouched. FORCE: also with semantic_docs off."""
 	keyword = keyword_rows[:k]
 	fallback = None, keyword
 	if k <= 0 or not query.strip():
@@ -106,11 +106,11 @@ def rank(c, query, k, keyword_rows, *, project, config, state, prepared=None):
 		deadline = time.monotonic() + _BUDGET
 		reuse = prepared is not None
 		if not reuse:
-			prepared = prepare(c, project=project, config=config, state=state, deadline=deadline)
+			prepared = prepare(c, project=project, config=config, state=state, deadline=deadline, force=force)
 		if not prepared:
 			return fallback
 		target, tag, rows = prepared
-		if reuse and target != _target(state, config):
+		if reuse and target != _target(state, config, force):
 			return fallback
 		provider, url, model = target
 		request = provider._local_embedding_request(url, deadline)

@@ -8,6 +8,23 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.1.0 - 2026-12-22
+
+### Added
+
+- `.smk/` in a project's top folder is the one place for temporary files inside its repository: `.smk/tmp/`, made when needed with a `.gitignore` of its own. Agents may write there in their own project, searches, work copies and scans leave it out, and the daily maintenance removes the files of closed jobs and files older than 7 days. The kit writes its own temporary files for project files, installations and merges there instead of beside the file.
+- Agents cannot end processes by name or pattern (`pkill`, `killall`, `kill` with ids from `pgrep` or `ps`), in shell commands, here-documents and scripts they write. `end_by_name_check: false` switches the check off.
+- `agent-run --root DIR` accepts a copy of an added project below the job's own work folder or in `copies/JOB/` of the state folder, so the brief of `brief JOB --copy` and a copy of `copy JOB` can be started there.
+
+### Changed
+
+- The write guard between registered projects reads a shell command as the shell does: `sh -c`, here-documents, `find -delete`, `xargs`, `sed -i`, `patch`, the source of `mv`, wildcards, variables and links count too. An agent writes in another project only the status file it is registered with; before, it could write every status file and brief of the coordination home. The task and question lists and the ledger copies of every project are written only by the master, whatever `protected_files` of the project names. Git commands of an agent in the home folder of another project are read-only.
+- `git_guard` finds the Git calls that the shell makes, also in `$(...)`, backquotes, `sh -c` and behind `xargs`, and no longer refuses a command because a text or a file name in it contains the word `git`.
+- With several registered projects, session start adds only the handover of the session's own project. A session of the coordination home also gets one line with name and handover path per added project, instead of every handover.
+- Recurring tasks can run every 5 minutes or less often (`task_loop.recurring` `every_hours` from 0.0833, before: 1 hour). The Task Loop dialog, `PATCH /task-loop/nudges` and the config use the same limit; `GET /task-loop/nudges` names it as `min_seconds`.
+- Task Loop dialog: another time unit converts the number, scheduled tasks offer minutes and hours only, and an interval that is too short is explained under its field.
+- Semantic search is on for Questions and now off for docs when `semantic_docs` is not set, for speed (measured on a real project: 0.36 s per docs search with it, 0.10 s without). A `true` or `false` set in the dashboard or the configuration is kept. With docs off nothing embeds docs in the background, cached vectors stay, and the daily consolidation suggestions pause. `doc-search.py q --hybrid` adds the cached semantic matches to one search, also with the switch off.
+
 ## 15.0.0 - 2026-12-22
 
 This release needs Python 3.12 or newer. It runs every write through one SMK server process per project, always keeps the ledger in a SQLite index next to the text file, and removes the root scripts, the search MCP server, the test workers and twelve commands that the dashboard replaces.

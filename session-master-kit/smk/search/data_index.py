@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import re
+import stat
 import sys
 
 from smk import readers as READERS
@@ -153,7 +154,23 @@ def inside_source(root, relative):
     return None
 
 
-def walk_sources(root, roots, selection, excluded_dirs, excludes, lead=""):
+def _is_link(path, rel, stats):
+    """os.path.islink; with STATS (a dict) the lstat result of a file that is no link is kept there under REL."""
+    if stats is None:
+        return os.path.islink(path)
+    found = stats.get(rel)
+    if found is None:
+        try:
+            found = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(found.st_mode):
+            return True
+        stats[rel] = found
+    return False
+
+
+def walk_sources(root, roots, selection, excluded_dirs, excludes, lead="", stats=None):
     """Yield the indexable files under the configured roots, skipping excluded directories and patterns and anything that resolves outside ROOT.
 
     LEAD is put before each relative path when it is matched against the patterns (ROOT is a copy of the project folder LEAD)."""
@@ -182,7 +199,7 @@ def walk_sources(root, roots, selection, excluded_dirs, excludes, lead=""):
                     rel = prefix + name
                     if (rel in seen or any(rx.search(lead + rel) for rx in excludes)
                             or (includes and not any(rx.search(lead + rel) for rx in includes))
-                            or os.path.islink(os.path.join(folder, name))):
+                            or _is_link(os.path.join(folder, name), rel, stats)):
                         continue
                     seen.add(rel)
                     yield rel

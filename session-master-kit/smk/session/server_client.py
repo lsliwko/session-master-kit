@@ -59,6 +59,7 @@ def start_log_dir(state):
 
 def ensure_key(state):
 	"""Create the key file once (random, owner-only); return the key."""
+	os.makedirs(state, exist_ok=True)	# the dashboard can be the first command of a project
 	path = key_path(state)
 	try:
 		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

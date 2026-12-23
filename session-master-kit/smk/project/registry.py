@@ -1,16 +1,29 @@
 """Registry of further project folders: route work to registered folders while retaining one local coordination home."""
 import configparser
 import html
+import json
 import os
 import re
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
-from smk.base.errors import KitError
+from smk.base import platform_compat as PC
+from smk.base.errors import KitError, UnknownProject
+from smk.project import folders, names, settings
+
+
+
+_LONGEST_PATH = 32767	# characters (Windows; the other systems take less)
+
+
+def real(path):
+	"""os.path.realpath() for a word that may be no path at all. No system call takes a longer path than _LONGEST_PATH, so only the
+	beginning of such a word is resolved: with many thousand names the whole word would take seconds."""
+	return os.path.realpath(path if len(path) <= _LONGEST_PATH else os.path.normpath(path)[:_LONGEST_PATH])
 
 
 def canonical(path):
 	"""Resolve aliases, including links through existing parent folders."""
-	return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+	return os.path.normcase(real(os.path.expanduser(path)))
 
 
 def inside(path, root):
@@ -19,6 +32,66 @@ def inside(path, root):
 		return os.path.commonpath((path, root)) == root
 	except ValueError:
 		return False
+
+
+def holder(path, folders):
+	"""Key of the nearest folder in FOLDERS (key -> canonical path) that PATH is or lies in, else None, however the path is spelled (see Places)."""
+	return Places(folders).holder(path)
+
+
+def moved(folders):
+	"""True when a path of FOLDERS (path as configured -> its canonical path at that time) leads to another folder now: a link was changed."""
+	return any(canonical(path) != folder for path, folder in folders.items())
+
+
+class Places:
+	"""Paths (key -> canonical path) that are recognised by their text and by their place on the disk, so also under another spelling
+	(letter case on a case-insensitive disk, a second mount point)."""
+
+	def __init__(self, paths):
+		"""Look at the disk once for each of PATHS."""
+		self.keys = {place: key for key, path in paths.items() for place in (path, _place(*_disk_place(path)))}
+		self.depth = max((path.count(os.sep) for path in paths.values()), default=0)	# no path has more names than this
+
+	def at(self, path):
+		"""Key of the path that the canonical PATH is, else None."""
+		key = self.keys.get(path)
+		return self.keys.get(_place(*_disk_place(path))) if key is None else key
+
+	def holder(self, path):
+		"""Key of the nearest path that PATH is or lies in, else None. Reads the disk once for each name of PATH."""
+		path = canonical(path)
+		while True:
+			path, number, names = _disk_place(path)
+			for end in range(min(len(names), self.depth), -1, -1):	# the missing folders below PATH, then PATH itself
+				for place in (os.path.join(path, *names[:end]), _place(path, number, names[:end])):
+					if place in self.keys:
+						return self.keys[place]
+			parent = os.path.dirname(path)
+			if parent == path:
+				return None
+			path = parent
+
+
+def _disk_place(path):
+	"""Where PATH is on the disk: PATH or its nearest existing parent, the device and file number of that folder, and the names below it.
+	A file system without file numbers is passed over like a missing folder."""
+	names = []
+	while True:
+		try:
+			info = os.stat(path)
+		except OSError:
+			info = None
+		parent = os.path.dirname(path)
+		if info and info.st_ino or parent == path:
+			return path, (info.st_dev, info.st_ino) if info and info.st_ino else (PC.path_key(path),), names[::-1]
+		names.append(os.path.basename(path))
+		path = parent
+
+
+def _place(_folder, number, names):
+	"""The answer of _disk_place() as one value that is the same for every spelling of the path."""
+	return (*number, *map(PC.path_key, names))
 
 
 def configured_project_name(config):
@@ -130,12 +203,17 @@ class Registry:
 		self.state = state
 		self.rag = canonical(rag or os.path.join(state, "rag"))
 		self.rows = {"home": {"folder": canonical(home), "name": configured_project_name(config) or os.path.basename(home)}}
+		self.configured = {home: self.rows["home"]["folder"]}	# for moved(): the folders are resolved here only
+		folders.check_places(home, config.get("folders"), "folders")
 		for key, entry in config["projects"].items():
+			if names.name_only(entry):
+				continue
 			if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", key) or key in ("home", "all"):
 				raise ValueError("invalid or reserved project key: " + key)
 			if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str) or not entry["folder"]:
 				raise ValueError("project needs a folder: " + key)
-			root = canonical(os.path.join(home, os.path.expanduser(entry["folder"])))
+			path = os.path.join(home, os.path.expanduser(entry["folder"]))
+			root = self.configured[path] = canonical(path)
 			if any(inside(root, r["folder"]) or inside(r["folder"], root) for r in self.rows.values()):
 				raise ValueError("overlapping project folders: " + key)
 			if any(inside(p, root) for p in (canonical(state), self.rag)):
@@ -145,27 +223,49 @@ class Registry:
 					raise ValueError("expected nonempty text for " + field)
 			if entry.get("git", "read-only") not in ("read-only", "deny"):
 				raise ValueError("expected read-only or deny for git: " + key)
-			for field in ("rules", "protected_files", "master_only_commands", "allowed_commands", "pitfalls"):
+			for field in ("rules", "allowed_commands", "write_folders"):
 				values = entry.get(field, [])
 				if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
 					raise ValueError("expected a list of strings for " + field)
 				if field.endswith("commands"):
 					for pattern in values:
 						re.compile(pattern)
-			self.rows[key] = dict(entry, folder=root, name=entry.get("name") or key)
+			folders.check_places(root, entry.get("folders"), "projects.%s.folders" % key)
+			self.rows[key] = dict(settings.usable(key, entry), folder=root, name=entry.get("name") or key)
 		self.selected = os.environ.get("SESSION_MASTER_PROJECT_ID")
+		listed = names.of(config, self.rows["home"]["folder"]) if self.selected else None
+		if listed and listed.find(self.selected):
+			self.selected = listed.key(self.selected)
 		self.require(self.selected or "home")
 
 	def require(self, key):
 		"""Reject unknown selectors before deriving any paths."""
 		if not isinstance(key, str) or key not in self.rows:
-			raise ValueError("unknown project: " + str(key))
+			raise UnknownProject("unknown project: " + str(key))
 		return key
 
 	def of(self, path):
 		"""Return the owner of a touched path, independent of the selected task."""
 		path = canonical(path)
 		return next((k for k, row in self.rows.items() if inside(path, row["folder"])), None)
+
+	def places(self):
+		"""The registered folders, to look up many paths in one go."""
+		return Places({k: row["folder"] for k, row in self.rows.items()})
+
+	def on_disk(self, path):
+		"""of() that also knows a registered folder under another spelling of its path (see Places)."""
+		return self.places().holder(path)
+
+	def owner(self, path):
+		"""of() that also knows the registered working copies (copies.json of the shared state): one belongs to the project of its source."""
+		place = canonical(path)
+		try:
+			with open(os.path.join(self.state, "copies.json"), encoding="utf-8") as stream:
+				copies = [e for e in json.load(stream).values() if isinstance(e, dict) and isinstance(e.get("path"), str) and isinstance(e.get("source"), str)]
+		except (OSError, ValueError, AttributeError):
+			copies = []
+		return next((self.of(e["source"]) for e in copies if inside(place, canonical(e["path"]))), None) or self.of(path)
 
 	def current(self):
 		"""Explicit job context wins over the working directory for new records."""
@@ -185,14 +285,13 @@ class Registry:
 		return path
 
 	def search_config(self, key):
-		"""Use local defaults with per-project overrides, never the code folder's config."""
-		cfg = dict(self.config)
-		for field in ("code_search", "doc_search"):
-			cfg[field] = dict(cfg.get(field) or {}, **self.rows[key].get(field, {}))
-		return cfg
+		"""Configuration for the search tools in project KEY: `code_search` and `doc_search` of an added project come from its own entry
+		only (the folder lists of the home name folders of the home), never from the code folder's config."""
+		return dict(self.config, **{field: dict((self.config.get(field) if key == "home" else settings.own(field, key, self.rows[key])) or {})
+		                            for field in ("code_search", "doc_search")})
 
 	def own_file(self, key, field):
-		"""Absolute path of the file FIELD (`hard_rules`, `brief_template`) of an added project, or None when the home file applies."""
+		"""Absolute path of the file FIELD (`hard_rules`, `brief_template`) of an added project, or None when it has no own one."""
 		row = self.rows[self.require(key)]
 		if key == "home" or not row.get(field):
 			return None
@@ -203,16 +302,18 @@ class Registry:
 		row = self.rows[self.require(key)]
 		return os.path.join(row["folder"], os.path.expanduser(row.get(field) or field))
 
-	def instructions(self, key):
-		"""Name the target, its written rules, docs and tools, and the shared kit in an agent prompt."""
+	def instructions(self, key, copy=None):
+		"""Name the target, its written rules, docs and tools, and the shared kit in an agent prompt; with COPY, a working copy of the
+		project, the folders and files in it."""
 		row = self.rows[key]
-		root = row["folder"]
+		root = copy or row["folder"]
+		docs, tools = (os.path.join(root, os.path.relpath(p, row["folder"])) if inside(p, row["folder"]) else p
+		               for p in (self.place(key, "docs"), self.place(key, "tools")))
 		files = [os.path.join(root, p) for p in row.get("rules", ["AGENTS.md"])]
 		return ("Project %s. Work in %s. Use the shared kit at %s only.\n" %
 		        (key, root, os.path.join(self.folder("home"), "session-master-kit"))
 		        + "".join("Read %s before starting.\n" % p for p in files)
-		        + "Docs: %s. Tools: %s. Use these, never the docs, tools or files of another project.\n" % (
-			        self.place(key, "docs"), self.place(key, "tools"))
+		        + "Docs: %s. Tools: %s. Use these, never the docs, tools or files of another project.\n" % (docs, tools)
 		        + "Git policy: %s.\n" % row.get("git", "read-only"))
 
 	def search_cli(self, script, argv):
@@ -230,16 +331,25 @@ class Registry:
 				codes = [subprocess.call([sys.executable, "-I", script, *argv[1:]],
 				                         env=dict(os.environ, SESSION_MASTER_PROJECT_ID=k)) for k in self.rows]
 				raise KitError(code=2 if any(c not in (0, 1) for c in codes) else int(0 not in codes))
+			listed = names.of(self.config, self.rows["home"]["folder"])
+			if listed and listed.find(key):
+				key = listed.key(key)
 			if key not in self.rows:
-				raise KitError("unknown project: " + key)
+				raise KitError("unknown project: " + key + ("; known: " + ", ".join(listed.known()) if listed else ""))
 			self.selected = key
 		print("[%s]" % self.current(), flush=True)
 
-	def handovers(self, home_file):
-		"""Read bounded summaries only, without creating anything in a code folder."""
+	def handovers(self, home_file, own="home"):
+		"""Read the bounded summary of project OWN, without creating anything in a code folder. The home project also gets one line per
+		added project; an added project gets nothing about the others."""
 		out = []
 		for key, row in self.rows.items():
+			if own not in ("home", key):
+				continue
 			path = os.path.join(row["folder"], row.get("handover", home_file if key == "home" else "docs/handover.md"))
+			if key != own:
+				out.append("[%s] %s: handover %s (read it when you work on this project)" % (key, row["name"], path))
+				continue
 			try:
 				with open(path, encoding="utf-8", errors="replace") as stream:
 					out.append("[%s] %s\n%s" % (key, path, stream.read(5000)))

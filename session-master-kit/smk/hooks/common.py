@@ -9,6 +9,7 @@ from smk.hooks.entry import run as fail_open
 from smk.agents import overview
 from smk.agents import registry
 from smk.pluginhost import loader
+from smk.project.registry import real
 from smk.session import handover
 from smk.session import home
 from smk.session import locking
@@ -130,7 +131,7 @@ def _edit_paths(data):
 	patch = inp.get("patch") or inp.get("input") or inp.get("command")
 	if isinstance(patch, str):
 		paths.extend(re.findall(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", patch, re.M))
-	return [os.path.realpath(os.path.join(_hook_cwd(data), PC.posix_path(p.strip()))) for p in paths]
+	return [real(os.path.join(_hook_cwd(data), PC.posix_path(p.strip()))) for p in paths]
 
 
 

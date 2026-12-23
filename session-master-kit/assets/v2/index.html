@@ -413,10 +413,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></template>
   <div class="task-filter" x-show="d('tasks')">
     <div class="btn-list" role="group" aria-label="Task state" x-data="{ n: () => taskCounts() }">
-      <template x-for="g in TASK_GROUPS" :key="g.id"><button type="button" class="btn btn-sm" :class="taskFilter() === g.id && 'active'" :aria-pressed="taskFilter() === g.id" :title="g.hint" @click="setOpt('tasks','group',g.id)" x-text="g.label + ' (' + n()[g.id] + ')'"></button></template></div>
+      <template x-for="g in TASK_GROUPS" :key="g.id"><button type="button" class="btn btn-sm" :class="shownGroup() === g.id && 'active'" :aria-pressed="shownGroup() === g.id" :disabled="onlyTaskBookmarks()" :title="g.hint" @click="setOpt('tasks','group',g.id)" x-text="g.label + ' (' + n()[g.id] + ')'"></button></template></div>
     <button type="button" class="btn btn-sm active" x-show="taskFilter() === 'review'" aria-pressed="true" title="Tasks in review, opened from the overview strip; click to show the previous filter again" @click="tasksReview = false" x-text="'In review (' + taskCounts().review + ') ×'"></button>
-    <label class="form-check form-switch mb-0"><input type="checkbox" role="switch" class="form-check-input" :checked="!opt('tasks','showRecent',true)"
+    <label class="form-check form-switch mb-0"><input type="checkbox" role="switch" class="form-check-input" :checked="!opt('tasks','showRecent',true)" :disabled="onlyTaskBookmarks()"
       @change="setOpt('tasks','showRecent',!$event.target.checked)"><span class="form-check-label">Show non-closed only</span></label>
+    <label class="form-check form-switch mb-0" title="Show bookmarked tasks only"><input type="checkbox" role="switch" class="form-check-input" :checked="onlyTaskBookmarks()"
+      @change="setOpt('tasks','onlyBookmarks',$event.target.checked)"><span class="form-check-label">Bookmarks only</span></label>
     <div class="input-group input-group-sm quick-filter"><input type="search" class="form-control" placeholder="Filter (a, b, *x*)" x-model="taskQuery" @keydown.enter.prevent @keydown.escape.prevent.stop="taskQuery = ''"
       aria-label="Filter tasks by number, title, project, category, note or agent. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text"
       title="Number, title, project, category, note or agent. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text, *x* anywhere. Escape clears">
@@ -427,7 +429,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="list-group list-group-flush">
       <template x-for="t in limited(tasksShown(), 'tasks')" :key="t.id"><div class="list-group-item px-0 py-2">
         <div class="d-flex gap-2 align-items-start flex-wrap">
-          <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
+          <div class="d-flex gap-2 align-items-start mw-100">
+          <button type="button" class="btn question-bookmark flex-shrink-0" x-show="t.can_bookmark" :disabled="busy"
+            :aria-label="'Bookmark T' + t.id" :aria-pressed="t.bookmarked" :class="t.bookmarked && 'is-set'"
+            :title="t.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleTaskBookmark(t)" x-text="t.bookmarked ? '★' : '☆'"></button>
+          <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a></div>
           <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" :title="t.block_reason || t.waits_for || hint('state', t.state)">
             <span x-text="t.untracked_block && !(t.linked_questions || []).some(q => q.state === 'open') ? 'Blocked: no dependency, no agent' : t.blocked_by?.length ? 'Blocked' : taskStateLabel(t)"></span>
           </span>
@@ -478,13 +484,17 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
       </div></template>
     </div>
-    <div class="small text-secondary" x-show="d('tasks') && !tasksShown().length" x-text="taskQuery && d('tasks')?.open.length ? 'No matching tasks.' : d('tasks') && d('tasks').open.length ? 'No tasks in this view.' : 'No open tasks.'"></div>
+    <div class="small text-secondary" x-show="d('tasks') && !tasksShown().length" x-text="tasksEmptyText()"></div>
     <div class="small text-secondary px-2 py-1" x-show="limitText(tasksShown(), 'tasks', 'open tasks')"><span x-text="limitText(tasksShown(), 'tasks', 'open tasks')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'tasks' })">⚙ settings</a></div>
-    <details class="mt-2" x-show="opt('tasks','showRecent',true) && recentShown().length" :open="recentOpen()" @toggle="if ($event.target.open !== recentOpen()) setOpt('tasks','recentOpen',$event.target.open)">
-      <summary class="text-secondary" x-text="countTitle('Recently completed', limited(recentShown(), 'tasks', 'recentLimit', 5).length, recentShown().length)"></summary>
+    <details class="mt-2" x-show="(opt('tasks','showRecent',true) || onlyTaskBookmarks()) && recentShown().length" :open="onlyTaskBookmarks() || recentOpen()" @toggle="if (!onlyTaskBookmarks() && $event.target.open !== recentOpen()) setOpt('tasks','recentOpen',$event.target.open)">
+      <summary class="text-secondary" x-text="countTitle(onlyTaskBookmarks() ? 'Completed' : 'Recently completed', recentRows().length, recentShown().length)"></summary>
       <div class="list-group list-group-flush">
-        <template x-for="t in limited(recentShown(), 'tasks', 'recentLimit', 5)" :key="t.id"><div class="list-group-item px-0 d-flex gap-2 align-items-center flex-wrap">
-          <a href="#" class="w-100" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a>
+        <template x-for="t in recentRows()" :key="t.id"><div class="list-group-item px-0 d-flex gap-2 align-items-center flex-wrap">
+          <div class="w-100 d-flex gap-2 align-items-start">
+          <button type="button" class="btn question-bookmark flex-shrink-0" x-show="t.can_bookmark" :disabled="busy"
+            :aria-label="'Bookmark T' + t.id" :aria-pressed="t.bookmarked" :class="t.bookmarked && 'is-set'"
+            :title="t.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleTaskBookmark(t)" x-text="t.bookmarked ? '★' : '☆'"></button>
+          <a href="#" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a></div>
           <span class="badge bg-green-lt" :title="hint('state', t.state)" x-text="cap(t.state)"></span>
           <template x-for="m in t.view.models" :key="m.label"><span class="badge" :class="m.strong ? 'bg-orange-lt' : 'bg-indigo-lt'" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
           <span class="badge bg-teal-lt" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span>
@@ -705,6 +715,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </h4>
         <button type="button" class="btn btn-sm btn-outline-primary" @click="createSnapshot(stats)" :disabled="!canSnapshot(stats)" title="Compact ledger and keep all history">Create Snapshot</button>
       </div>
+      <template x-for="line in (stats.warnings || [])" :key="line"><div class="text-warning text-break mb-2" role="status" x-text="line"></div></template>
       <dl class="row mb-2">
         <dt class="col-6">Active file</dt><dd class="col-6" x-text="stats.active_bytes == null ? '—' : fmtBytes(stats.active_bytes)"></dd>
         <dt class="col-6">Total lines</dt><dd class="col-6" x-text="stats.lines?.toLocaleString() ?? '—'"></dd>
@@ -732,7 +743,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
       <div class="d-flex flex-wrap column-gap-3 small">
         <label class="form-check mb-0">
-          <input class="form-check-input" type="checkbox" id="semantic-docs" :checked="q().semantic_docs !== false"
+          <input class="form-check-input" type="checkbox" id="semantic-docs" :checked="q().semantic_docs === true"
                  :disabled="busy" @change="setSemanticSearch('semantic_docs', $el)">
           <span class="form-check-label">Semantic search for docs</span>
         </label>
@@ -844,13 +855,14 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
               <div class="col-12 col-sm-auto d-flex gap-2 align-items-center justify-content-end flex-wrap">
                 <span class="small text-secondary" x-text="r.timing || 'Every'"></span>
                 <template x-if="r.seconds !== null"><div class="input-group input-group-sm w-auto">
-                  <input class="form-control" type="number" required :step="Number.isInteger(r.seconds) ? 1 : 'any'" :min="r.id.startsWith('task:') ? 3600 / r.unit : Math.min(r.seconds, 1)" style="width:5rem" :aria-label="'Interval for ' + (r.title || r.text)" x-model.number="r.amount" :disabled="busy">
-                  <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" x-model.number="r.unit" :disabled="busy">
-                    <option value="1">seconds</option><option value="60">minutes</option><option value="3600">hours</option>
+                  <input class="form-control" type="number" step="any" style="width:5rem" :aria-label="'Interval for ' + (r.title || r.text)" x-model.number="r.amount" x-effect="$el.setCustomValidity(nudgeError(r))" :disabled="busy">
+                  <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" @change="setNudgeUnit(r, Number($event.target.value))" :disabled="busy">
+                    <template x-for="u in (r.min_seconds ? [60, 3600] : [1, 60, 3600])" :key="u"><option :value="u" :selected="u === r.unit" x-text="{ 1: 'seconds', 60: 'minutes', 3600: 'hours' }[u]"></option></template>
                   </select>
                 </div></template>
                 <template x-if="r.kind !== 'special'"><button type="button" class="btn btn-sm btn-ghost-danger" :disabled="busy" :aria-label="'Delete ' + (r.title || r.text)" @click="modal.rows = modal.rows.filter(item => item.id !== r.id)">Delete</button></template>
               </div>
+              <div class="col-12 small text-danger text-end" data-nudge-error role="alert" x-show="nudgeError(r)" x-text="nudgeError(r)"></div>
             </div>
           </template>
           <template x-if="section.kind === 'reminder'"><button type="button" class="btn btn-sm" :disabled="busy" @click="addNudge()">+ Add reminder</button></template>
@@ -925,7 +937,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></template>
 
   <template x-if="modal.kind === 'task'"><div class="d-contents">
-    <div class="modal-header"><h5 class="modal-title" x-text="'T' + modal.task.id + ' ' + modal.task.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-header"><h5 class="modal-title me-auto" x-text="'T' + modal.task.id + ' ' + modal.task.title"></h5>
+    <button type="button" class="btn question-bookmark flex-shrink-0" x-show="modal.task.can_bookmark" :disabled="busy"
+            :aria-label="'Bookmark T' + modal.task.id" :aria-pressed="modal.task.bookmarked" :class="modal.task.bookmarked && 'is-set'"
+            :title="modal.task.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleTaskBookmark(modal.task)" x-text="modal.task.bookmarked ? '★' : '☆'"></button>
+    <button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <div class="d-flex gap-2 mb-2 flex-wrap"><span class="badge task-wait" :class="'bg-' + taskStateColor(modal.task) + '-lt'" :title="modal.task.block_reason || modal.task.waits_for || hint('state', modal.task.state)">
         <span x-text="taskStateLabel(modal.task)"></span><template x-for="(ref, i) in (modal.task.blocked_by || [])" :key="ref">
@@ -1067,9 +1083,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <span x-show="modal.question.answer_handled === false" class="badge bg-yellow-lt" title="Clears when the master records action on the answer">not handled yet</span></div>
       <button type="button" class="btn btn-sm text-wrap" x-show="modal.question.read != null" :aria-disabled="busy" :class="{ disabled: busy }"
               @click="toggleQuestionRead(modal.question, $el)" x-text="questionReadLabel(modal.question)"></button>
-      <button type="button" class="btn btn-sm flex-shrink-0" x-show="modal.question.can_bookmark" :disabled="busy"
-              aria-label="Bookmark question" :aria-pressed="modal.question.bookmarked" :class="modal.question.bookmarked ? 'btn-primary' : ''"
-              @click="toggleQuestionBookmark(modal.question)" x-text="modal.question.bookmarked ? 'Bookmarked' : 'Bookmark'"></button>
+      <button type="button" class="btn question-bookmark flex-shrink-0" x-show="modal.question.can_bookmark" :disabled="busy"
+              :aria-label="'Bookmark Q' + modal.question.id" :aria-pressed="modal.question.bookmarked" :class="modal.question.bookmarked && 'is-set'"
+              :title="modal.question.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleQuestionBookmark(modal.question)" x-text="modal.question.bookmarked ? '★' : '☆'"></button>
       <label class="form-check small mb-0 flex-shrink-0 text-nowrap" x-show="modal.question.can_set_continuous || modal.question.continuous" title="Stays open until you untick it">
         <input type="checkbox" class="form-check-input" :checked="modal.question.continuous" :disabled="busy || !modal.question.can_set_continuous"
                @change="toggleQuestionContinuous(modal.question, $event.target)"><span class="form-check-label">Continuous</span></label>

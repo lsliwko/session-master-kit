@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import kit as tkit
 import ledger_fixture as lf
 from dash_request import Client
 
@@ -145,18 +146,20 @@ class MachineProjects(unittest.TestCase):
 	def test_shared_port(self):
 		"""Only a verified peer advertising this installation takes precedence over the saved private port."""
 		import kit_cli
-		from smk.dashboard import ownership, server
+		from smk.dashboard import ownership, server, service
+		self.assertEqual(os.path.basename(service._state_dir()), os.path.basename(tkit.kit_state(self.home / self.kit.name)), "the records lie outside the project")
 		self.registry.register_project(str(self.home), self.m.P.claim_state_dir(str(self.home))[0])
 		self.registry.register_project(str(self.project), self.state)
-		marker = self.kit / ".state" / "dashboard-8111.pid"
-		marker.parent.mkdir()
+		marker = Path(tkit.kit_state(self.kit)) / "dashboard-8111.pid"
+		marker.parent.mkdir(parents=True)
 		ownership.publish(str(marker), dict(pid=42, port=8111, generation="live", server_id="current"))
 		meta = {"project_key": self.m.PC.folder_key(str(self.project)), "server_id": "current"}
-		with patch.object(ownership, "state_of", return_value="alive"), patch.object(server, "serve") as serve, \
+		with patch.object(ownership, "state_of", return_value="alive") as state_of, patch.object(server, "serve") as serve, \
 		     patch("urllib.request.urlopen") as get, contextlib.redirect_stdout(io.StringIO()) as out:
 			reply = get.return_value.__enter__.return_value
 			reply.read.return_value = b'{"data": null}'
 			self.assertIsNone(ownership.find_shared(str(self.home), self.m.P))
+			self.assertEqual(state_of.call_args.args, (ownership.read(str(marker)), 8111, str(self.project), str(self.kit / "dashboard.py")))
 			reply.read.return_value = json.dumps({"data": meta}).encode()
 			self.assertIsNone(ownership.find_shared(str(self.home), self.m.P))
 			meta["machine_projects"] = self.read("meta")["machine_projects"]

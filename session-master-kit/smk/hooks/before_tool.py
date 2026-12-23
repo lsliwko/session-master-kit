@@ -1,4 +1,5 @@
 """The PreToolUse hook."""
+import functools
 import json
 import os
 import re
@@ -6,6 +7,8 @@ import sys
 import time
 
 from smk.agents import status_files
+from smk.agents import workdirs
+from smk.hooks import end_by_name
 from smk.hooks import entry
 from smk.hooks import common
 from smk.pluginhost import loader
@@ -17,9 +20,14 @@ from smk.session import home
 from smk.session import master_lock
 from smk.session import processes
 from smk.session import running
+from smk.session import shell_commands
+from smk.session import write_places
+from smk.project import folders
+from smk.project import names
 from smk.project import registry as registry_paths
 from smk.session.home import P
 from smk.base import platform_compat as PC
+from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
 
 
@@ -66,156 +74,298 @@ def hook():
 	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
 
 
-def _protected_targets(key):
-	"""Canonical names of the master-only files of one registered folder."""
+@functools.lru_cache(maxsize=None)	# one process answers one call
+def _records(registry, key):
+	"""(task and question lists, folder of the history copy) of project KEY, as the settings name them."""
+	lists, history = folders.list_places(key, home.PROJECT_RECORD)
+	return list(lists.values()), history
+
+
+def _protected_files(key):
+	"""The master-only files of one registered folder: its protected files, its handover, its task and question lists."""
 	row = home.PROJECTS.rows[key]
-	files = list(row.get("protected_files", guarded.PROTECTED_FILES))
+	files = list(row.get("protected_files", guarded.PROTECTED_FILES if key == "home" else guarded.DEFAULT_PROTECTED)) + list(guarded.LIST_FILES)
 	if row.get("handover"):
 		files.append(row["handover"])
-	return {PC.path_key(os.path.realpath(os.path.join(row["folder"], p))) for p in files}
+	files += _records(home.PROJECTS, key)[0]
+	return [os.path.join(row["folder"], p) for p in files]
 
 
-def _agent_project(data):
-	"""Registered project of the agent behind a tool call: SESSION_MASTER_PROJECT_ID, else the project of the registry entry of the
-	hook's agent id; None for the session itself or an agent without a single registered project."""
-	if home.PROJECTS.selected:
-		return home.PROJECTS.selected
-	aid = P.hook_agent_id(data)
-	if not aid:
+def _protected_targets(key):
+	"""_protected_files(KEY) for guarded.protected_target()."""
+	return guarded.protected_places(_protected_files(key))
+
+
+_HISTORY_NAMES = ("history-0000.jsonl", "history-9999.jsonl")	# a name with an unknown part that fits one of them can be a history file
+
+
+class _Caller:
+	"""The session or agent behind a tool call, for the guard between registered projects."""
+
+	def __init__(self, data):
+		"""Take the hook payload DATA."""
+		self.data, self.files, self.histories = data, {}, {}
+
+	@functools.cached_property
+	def roots(self):
+		"""{project: the comparable parts of its folder}."""
+		return {key: write_places.comparable(shell_commands.literal(row["folder"])) for key, row in home.PROJECTS.rows.items()}
+
+	@functools.cached_property
+	def entry(self):
+		"""The newest registry entry of the agent: that of the hook's agent id, else that of the started job; {} without one."""
+		agent = P.hook_agent_id(self.data) or P.transcript_agent_id(str(self.data.get("transcript_path") or ""))
+		names = [n for n in (agent, os.environ.get("SMK_AGENT_JOB")) if n]
+		rows = [e for e in running.read_procs() if e.get("kind") == "agent"] if names else []
+		return next((e for name in names for e in reversed(rows) if name in (e.get("agent_id"), e.get("agent"))), {})
+
+	@functools.cached_property
+	def key(self):
+		"""Project of the agent: SESSION_MASTER_PROJECT_ID, else the one its registry entry records, also by an older name; None for a session,
+		for an agent that is not registered and for one of a project that is not registered any more."""
+		rows, key = home.PROJECTS.rows, home.PROJECTS.selected or (self.entry.get("project_id") or "home" if self.entry else None)
+		listed = names.of(home.PROJECTS.config, rows["home"]["folder"]) if key and key not in rows else None
+		key = listed.key(key) if listed and listed.find(key) else key
+		return key if key in rows else None
+
+	def owners(self, write, parts):
+		"""The projects that WRITE (its comparable PARTS) changes something in."""
+		keys = {key for key, root in self.roots.items() if write_places.reaches(write, parts, root, True)}
+		return keys or {home.PROJECTS.on_disk(shell_commands.plain(write.path))} - {None}
+
+	def refuses(self, write):
+		"""(foreign, reason) for one write_places.Write, None when it is allowed. Foreign: it changes another project than that of the agent,
+		where only its registered status file and its work folder are its own. Else it changes a file that only the master writes."""
+		parts = write_places.comparable(write.path)
+		keys = self.owners(write, parts)
+		others = sorted(keys - {self.key}) if self.key else ()
+		if others and not self.own(write):
+			return True, ("an agent of project %s cannot write %s, which belongs to project %s. In another project it writes only the status file "
+			              "that it is registered with." % (self.key, shell_commands.plain(write.path), others[0]))
+		for key in keys or ("home",):	# the ledger of the home can lie outside every project
+			files = [PC.path_key(os.path.realpath(p)).split("/") for p in _protected_files(key)]
+			if (any(self.changes(write, parts, p) for p in files) or self.history(key, write, parts)
+			    or guarded.protected_target(shell_commands.plain(write.path), self.protected(key))):
+				return False, home.msg("blocked_protected", key, file=PC.posix_path(shell_commands.plain(write.path)))
 		return None
-	keys = {e.get("project_id") for e in running.read_procs() if e.get("kind") == "agent" and aid in (e.get("agent_id"), e.get("agent"))}
-	keys &= set(home.PROJECTS.rows)
-	return keys.pop() if len(keys) == 1 else None
+
+	def changes(self, write, parts, place):
+		"""True when WRITE changes the protected file PLACE or its history, also with a file that it unpacks."""
+		return (write_places.reaches(write, parts, place, named=True) or write_places.reaches(write, parts, place[:-1] + [place[-1] + ".history"], True, named=True)
+		        or bool(write.packed and write_places.brings(write, parts, place[:-1], re.escape(place[-1]))))
+
+	def history(self, key, write, parts):
+		"""True when WRITE changes or adds a file of the copy that project KEY has of its history (tooling.project_history), or can add one because
+		nobody knows what it copies or unpacks there."""
+		folder = _records(home.PROJECTS, key)[1] if home.TOOLING.get("project_history") else None
+		if not folder:
+			return False
+		if key not in self.histories:
+			try:
+				names = [n for n in os.listdir(folder) if re.fullmatch(folders.HISTORY_FILE, n)] if os.path.isdir(folder) else [""]	# none yet: the folder itself
+			except OSError:	# cannot be read: any file of the history can be in it
+				names = list(_HISTORY_NAMES)
+			self.histories[key] = write_places.comparable(shell_commands.literal(folder)), names
+		place, names = self.histories[key]
+		new = parts[-1] if len(parts) == len(place) + 1 and all(map(write_places.fits, place, parts)) else ""
+		return (bool(re.fullmatch(folders.HISTORY_FILE, new)) or shell_commands.UNKNOWN in new and any(write_places.fits(n, new) for n in _HISTORY_NAMES)
+		        or any(write_places.reaches(write, parts, place + [PC.path_key(n)] if n else place) for n in names)
+		        or write_places.brings(write, parts, place, folders.HISTORY_FILE, self.roots[key]) is not False)
+
+	def protected(self, key):
+		"""_protected_targets(KEY), found once per call."""
+		if key not in self.files:
+			self.files[key] = _protected_targets(key)
+		return self.files[key]
+
+	def own(self, write):
+		"""True when WRITE changes nothing but the registered status file of the agent, or something in the work folder of its job."""
+		return self.scratch(write.path) or self.status_file(shell_commands.plain(write.path))
+
+	def scratch(self, path):
+		"""True when PATH lies in the work folder of the agent's job, or of the started job that the agent helps."""
+		path = shell_commands.plain(path)
+		return workdirs.in_own_work(path, os.environ.get("SMK_AGENT_JOB")) or workdirs.in_own_work(path, self.entry.get("agent"))
+
+	def status_file(self, path):
+		"""True when PATH is the status file that the agent is registered with, in the status folder of a project. A link in its place leads
+		elsewhere and does not count."""
+		try:
+			own = status_files.status_abspath(self.entry, strict=True)
+			if not own:
+				return False
+			place = os.path.join(registry_paths.canonical(os.path.dirname(own)), os.path.basename(own))
+			dirs = [registry_paths.canonical(status_files.status_dir(key)) for key in self.roots]
+		except (KitError, ValueError):
+			return False
+		return os.path.dirname(place) in dirs and PC.path_key(place) == PC.path_key(registry_paths.canonical(path))
 
 
-def _foreign_write(key, path):
-	"""Reason why an agent of project KEY may not write PATH, else None. Writes into another registered project are refused; in the
-	home folder an agent of an added project writes only status files and briefs. Paths outside every project stay allowed."""
-	owner = home.PROJECTS.of(path)
-	if owner in (None, key):
-		return None
-	if owner == "home":
-		records = (home.TOOLING.get("status_dir", "docs/agent-status"), status_files.briefs_dir())
-		if any(registry_paths.inside(registry_paths.canonical(path), registry_paths.canonical(os.path.join(home.REPO, r))) for r in records):
-			return None
-	return "an agent of project %s cannot write %s, which belongs to project %s." % (key, path, owner)
+_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch")
 
 
-_WRITE_ALL = ("rm", "rmdir", "touch", "mkdir", "tee", "truncate", "unlink", "chmod")
-_WRITE_LAST = ("cp", "mv", "install", "ln", "rsync")
-
-
-def _shell_writes(words):
-	"""Indexes of the words of one shell statement that a command writes: redirect targets, the operands of rm, touch, tee and
-	similar, and the destination of cp, mv and similar."""
-	out = {i for i in range(1, len(words)) if words[i - 1] in (">", ">>")}
-	name = os.path.basename(words[0]).lower() if words else ""
-	operands = [i for i in range(1, len(words)) if not words[i].startswith("-") and words[i] not in (">", ">>", "<")]
-	if name in _WRITE_ALL:
-		out.update(operands)
-	elif name in _WRITE_LAST and len(operands) > 1:
-		out.add(operands[-1])
+def _git_calls(commands):
+	"""(command, its words, whether git_guard allows it to an agent, and at the home) for every call of git among COMMANDS. A call that gets
+	all its words from a list (xargs git) is not allowed."""
+	guard, out = _submod("git_guard"), []
+	for command in commands:
+		if command.name == "git" and not command.remote:
+			words = [shell_commands.plain(w) for w in command.words[1:]]
+			known = bool(words) or not command.extended
+			out.append((command, words, known and guard.allowed(words), known and guard.allowed(words, home=True)))
 	return out
 
 
-def _project_shell(data, command):
-	"""Check the working folder and every named path, including cd and git -C."""
+def _project_git(caller, commands):
+	"""Why one of COMMANDS may not run git in the project that it works in or names a path of, else None."""
+	for command, words, reads, _ in _git_calls(commands):
+		paths = [command.cwd or "/"] + [shell_commands.joined(command.cwd, w.split("=", 1)[-1]) or "/" for w in words]
+		for key in sorted({home.PROJECTS.on_disk(p) for p in paths} - {None}):
+			if (key != "home" or caller.key not in (None, "home")) and (home.PROJECTS.rows[key].get("git") == "deny" or not reads):
+				return "git policy for " + key
+	return None
+
+
+def _master_only_text(marker, key="home"):
+	"""Why a master-only command of project KEY is refused; the default text also says which MARKER would allow it."""
+	custom = home.own("messages.blocked_master_only", key) if key != "home" else "blocked_master_only" in (home.CONFIG.get("messages") or {})
+	return home.msg("blocked_master_only", key, marker=marker) + (
+		f" (allowed with {marker} = your own build folder)" if marker and not custom else "")
+
+
+_STATEMENTS = re.compile(r"&&|\|\||[;|\n]")	# separators of shell statements
+# Text after which the folder of a statement is not certain: variables, substitutions, subshells, groups, patterns, comments, here-documents,
+# a path in one word with an option or behind a colon
+_UNCLEAR = re.compile(r"""[$`(){*?\[#]|<<|(?<!\S)["']?-\w\S*(?:/|\.\.)|:(?:/|\.\.)""")
+_BACKGROUND = re.compile(r"(?<![<>])&(?!>)")	# a single "&", not that of a redirect such as 2>&1 or &>file
+# Words that run other commands or change the folder: anywhere in a statement, or as its first word
+_NESTED = {"cd", "pushd", "popd", "eval", "source", "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh"}
+_BLOCK = {".", "then", "do"}
+
+
+def _certain_folders(command, cwd):
+	"""[bool]: for each statement of the shell COMMAND started in CWD, whether the folder that _project_shell follows (a plain `cd DIR`) is
+	surely the one it runs in. After the first unclear statement none is certain. A `cd` that runs only when the statements before it
+	succeed (`a && cd DIR`) is certain up to the end of its `&&` chain."""
 	import shlex
-	cwd = common._hook_cwd(data)
-	agent_key = _agent_project(data)
-	for stmt in re.split(r"&&|\|\||[;|\n]", command):
+	out, certain, chained, joint, real = [], True, False, "", registry_paths.real(cwd)
+	statements, between = _STATEMENTS.split(command), _STATEMENTS.findall(command)
+	for number, stmt in enumerate(statements):
+		if number and not (between[number - 1] == "\n" and joint and not statements[number - 1].strip()):	# a line may end with its operator
+			joint = between[number - 1]
+		if chained and joint != "&&":
+			certain = False
 		try:
-			words = shlex.split(re.sub(r"([<>]+)", r" \1 ", stmt))
-		except ValueError:
-			words = stmt.split()
+			words = shlex.split(stmt)
+		except ValueError:	# a quoted text goes on in the next statement
+			certain, words = False, []
+		if _UNCLEAR.search(stmt) or _BACKGROUND.search(stmt) or words and words[0] in _BLOCK:
+			certain = False
+		if words[:1] == ["cd"] and len(words) == 2:
+			folder = os.path.expanduser(words[1])
+			cwd, real = os.path.normpath(os.path.join(cwd, folder)), registry_paths.real(os.path.join(real, folder))
+			if (folder.startswith("-") or not os.path.isdir(cwd) or registry_paths.real(cwd) != real or joint in ("|", "||")
+			    or between[number:number + 1] == ["|"]):
+				certain = False
+			chained = joint == "&&"
+		elif any(os.path.basename(word) in _NESTED for word in words):
+			certain = False
+		out.append(certain)
+	return out
+
+
+def _without(command, numbers):
+	"""COMMAND without the text of its statements NUMBERS; the separators stay."""
+	between = _STATEMENTS.findall(command) + [""]
+	return "".join(("" if n in numbers else stmt) + between[n] for n, stmt in enumerate(_STATEMENTS.split(command)))
+
+
+def _project_shell(caller, command, commands, writes, away=None):
+	"""Check every one of the WRITES of the shell COMMAND (COMMANDS: what it runs), its working folder and every named path, including cd and
+	git -C. A statement outside every project counts for the project of the agent where master-only commands are concerned. The list AWAY
+	receives the numbers of the statements that surely concern added projects only. Return (final, reason); a reason that is not final does
+	not hold for the master."""
+	refusals = [r for r in map(caller.refuses, writes) if r]
+	if refusals:
+		return max(refusals)
+	if reason := _project_git(caller, commands):
+		return True, reason
+	cwd = common._hook_cwd(caller.data)
+	folders_ = home.PROJECTS.places()
+	certain = _certain_folders(command, cwd)
+	for number, stmt in enumerate(_STATEMENTS.split(command)):
+		words = guarded.shell_words(stmt)
 		if not words:
 			continue
 		if words[0] == "cd" and len(words) > 1:
-			cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(words[-1])))
+			cwd = registry_paths.real(os.path.join(cwd, os.path.expanduser(words[-1])))
 			continue
 		operands = [w.split("=", 1)[-1] for w in words]
 		# Quoted filenames in a script argument are not separate shell words.
 		operands.extend(re.findall(r"""["']([^"']+)["']""", stmt))
-		paths = [os.path.realpath(os.path.join(cwd, os.path.expanduser(PC.posix_path(w)))) for w in operands]
-		if agent_key:
-			for i in sorted(_shell_writes(words)):
-				foreign = _foreign_write(agent_key, paths[i])
-				if foreign:
-					return True, foreign
-		keys = {home.PROJECTS.of(p) for p in paths + [cwd]} - {None}
+		paths = [registry_paths.real(os.path.join(cwd, os.path.expanduser(PC.posix_path(w)))) for w in operands]
+		keys = {folders_.holder(p) for p in {*paths, cwd}} - {None}
+		owners = keys or {caller.key} - {None}
+		if away is not None and certain[number] and owners and "home" not in owners:
+			away.append(number)
 		for key in sorted(keys):
 			row = home.PROJECTS.rows[key]
 			if key != "home":
 				allowed = row.get("allowed_commands", home.CONFIG.get("allowed_commands"))
 				if allowed is not None and not any(re.search(p, stmt.strip()) for p in allowed):
 					return True, "command outside allowed_commands for " + key
-				for i, word in enumerate(words):
-					if os.path.basename(word).lower() in ("git", "git.exe"):
-						if row.get("git") == "deny" or not _submod("git_guard").allowed(words[i + 1:]):
-							return True, "git policy for " + key
-			protected = _protected_targets(key)
-			targets = {i for i, path in enumerate(paths) if guarded.protected_target(PC.path_key(path), protected)}
-			if targets:
-				redirect = any(0 < i < len(words) and words[i - 1] in (">", ">>") for i in targets)
-				copy = "cp" in words and len(words) - 1 in targets
-				if redirect or copy or guarded.WRITE_HINT_OTHER.search(stmt) or re.search(r"\b(mv|rm|unlink|truncate|touch|chmod)\b", stmt):
-					return False, home.msg("blocked_protected", file=key)
-			if any(re.search(p, stmt) for p in row.get("master_only_commands", [])):
-				return False, home.msg("blocked_master_only", marker="")
+			if guarded.WRITE_HINT_OTHER.search(stmt) or re.search(r"\b(mv|rm|unlink|truncate|touch|chmod)\b", stmt):
+				written = range(len(paths))
+			else:	# a redirect or a copy writes one word
+				written = [i for i in range(1, len(words)) if words[i - 1] in (">", ">>") or "cp" in words and i == len(words) - 1]
+			if written:	# only then: the comparison reads the disk
+				protected = caller.protected(key)
+				wild = guarded.written_words(words)
+				path = next((paths[i] for i in written if guarded.protected_target(paths[i], protected)
+				             or i in wild and guarded.protected_glob(PC.path_key(paths[i]))), None)
+				if path:
+					return False, home.msg("blocked_protected", key, file=PC.posix_path(path))
+		for key in sorted(owners):
+			if any(re.search(p, stmt) for p in home.PROJECTS.rows[key].get("master_only_commands", [])):
+				marker = home.own("private_marker", key)
+				if not (marker and marker in command):
+					return False, _master_only_text(marker, key)
 	return False, None
 
 
 def _home_git(data, command, agent):
-	"""Apply the home policy after other checks. Only a single direct call can spend a permit."""
-	import shlex
-	denied = "BLOCKED: git policy for home"
-	lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
-	lexer.whitespace = " \t\r"
-	lexer.whitespace_split = True
-	lexer.commenters = ""
-	try:
-		words = list(lexer)
-	except ValueError:
-		return denied if re.search(r"\bgit\b", command, re.I) else None
-	parts = [[]]
-	for word in words:
-		if re.fullmatch(r"[;&|()<>\n]+", word):
-			parts.append([])
-		else:
-			parts[-1].append(word)
-	for part in parts:
-		for i, word in enumerate(part):
-			if os.path.basename(PC.posix_path(word)).lower() not in ("git", "git.exe"):
-				continue
-			args = part[i + 1:]
-			guard = _submod("git_guard")
-			if guard.allowed(args, home=True):
-				break
-			if agent or i or len(parts) != 1 or "$(" in command or "`" in command:
-				return denied
-			cwd = common._hook_cwd(data)
-			while args and args[0].startswith("-"):
-				if args[0] in guard.GLOBAL_FLAGS:
-					args.pop(0)
-					continue
-				if not args[0].startswith("-C"):
-					return denied
-				path = args.pop(0)[2:]
-				if not path and args:
-					path = args.pop(0)
-				if re.search(r"[$*?\[{}]", path):
-					return denied
-				cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
-			if not args or args[0] not in ("commit", "push") or not home.under(cwd, home.REPO):
-				return denied
-			return None if git_gate.consume(args[0], data.get("session_id")) else denied
-	return None
+	"""Apply the home policy to every call of git that COMMAND makes, after other checks. Only a single direct call can spend a permit."""
+	denied, guard = "BLOCKED: git policy for home", _submod("git_guard")
+	commands = shell_commands.read(command, common._hook_cwd(data), os.environ)
+	calls = [(c, words) for c, words, _, reads in _git_calls(commands) if not reads]
+	if not calls:
+		return None
+	call, args = calls[0]
+	if (agent or len(commands) != 1 or call.writes or call.reads or call.text or "$(" in command or "`" in command
+	    or not re.match(r"\s*['\"]?(?:[\w.:/\\-]*[/\\])?git(?:\.exe)?['\"]?\s", command, re.I) or re.search(r"[;&|()]\s*$", command)):
+		return denied
+	cwd = common._hook_cwd(data)
+	while args and args[0].startswith("-"):
+		if args[0] in guard.GLOBAL_FLAGS:
+			args.pop(0)
+			continue
+		if not args[0].startswith("-C"):
+			return denied
+		path = args.pop(0)[2:]
+		if not path and args:
+			path = args.pop(0)
+		if re.search(r"[$*?\[{}%s]" % shell_commands.UNKNOWN, path):
+			return denied
+		cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
+	if not args or args[0] not in ("commit", "push") or not home.under(cwd, home.REPO):
+		return denied
+	return None if git_gate.consume(args[0], data.get("session_id")) else denied
 
 
 def _hook_builtin_reason(data):
 	"""Check all other restrictions before consuming a one-shot Git permit."""
 	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
-	reason = _tool_restriction(data, agent)
+	reason = _tool_restriction(data, agent) or _moved_folder(data)
 	if reason or data.get("tool_name") != "Bash" or not git_gate.enabled():
 		return reason
 	cmd = (data.get("tool_input") or {}).get("command", "")
@@ -228,31 +378,48 @@ def _hook_builtin_reason(data):
 		return "BLOCKED: cannot verify home Git policy"
 
 
+def _moved_folder(data):
+	"""Reason to block a tool call that can write while a link of a registered folder is changed: the checks before this one compared
+	the path as it is now with the folders as they were when the hook started. Also blocks the master; the next call finds the new folder."""
+	if home.PROJECTS and data.get("tool_name") in (*_EDIT_TOOLS, "Bash") and registry_paths.moved(home.PROJECTS.configured):
+		return "BLOCKED: a project folder was changed during this check. Try again."
+	return None
+
+
 def _tool_restriction(data, agent):
 	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
 	if agent:
-		handover_path = PC.path_key(os.path.join(home.REPO, handover.HANDOVER))
+		handover_places = guarded.protected_places([os.path.join(home.REPO, handover.HANDOVER)])
 		path = inp.get("file_path") or inp.get("notebook_path") or ""
 		cmd = inp.get("command") or ""
 		preview = re.fullmatch(r"\s*[^;&|<>\n]+\bmaster\.py[\"']?\s+handover-refresh\s+--preview\s*", cmd)
 		if ((tool in ("Edit", "Write", "MultiEdit", "NotebookEdit") and path
-		     and PC.path_key(os.path.join(home.REPO, PC.posix_path(path))) == handover_path)
+		     and guarded.protected_target(os.path.join(home.REPO, PC.posix_path(path)), handover_places, own=False))
 		    or (tool == "Bash" and (guarded.writes_protected(cmd, (handover.HANDOVER,))
 		        or re.search(r"\bmaster\.py\b[\"']?\s+handover-refresh\b", cmd)
 		        and not preview))):
 			return "BLOCKED (master lock): only the master session can refresh or edit the handover."
 	reason = None
-	if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
-		paths = common._edit_paths(data) if home.PROJECTS else [inp.get("file_path", "") or inp.get("notebook_path", "")]
-		agent_key = _agent_project(data) if home.PROJECTS else None
+	checked = write_places.is_agent(data)
+	cmd = inp.get("command", "").replace("\0", "") if tool == "Bash" else ""
+	commands = shell_commands.read(cmd, common._hook_cwd(data), os.environ) if cmd and (checked or home.PROJECTS) else []
+	if checked and end_by_name.refused(data, commands):
+		return "BLOCKED (agent): " + end_by_name.REASON
+	writes = write_places.shell_writes(commands)
+	caller = _Caller(data) if home.PROJECTS else None
+	if tool in _EDIT_TOOLS:
+		paths = common._edit_paths(data) if home.PROJECTS or checked and tool == "apply_patch" else [inp.get("file_path", "") or inp.get("notebook_path", "")]
 		for path in paths:
 			if not path:
 				continue
-			foreign = _foreign_write(agent_key, path) if agent_key else None
-			if foreign:	# before the file lock: unlocking cannot make a foreign project writable
-				return "BLOCKED: " + foreign
+			refusal = caller and caller.refuses(write_places.Write(shell_commands.literal(path)))
+			if refusal and refusal[0]:	# before the file lock: unlocking cannot make a foreign project writable
+				return "BLOCKED: " + refusal[1]
+			misplaced = checked and write_places.refused(os.path.join(common._hook_cwd(data), path))
+			if misplaced and not (caller and caller.scratch(shell_commands.literal(path))):
+				return "BLOCKED: " + misplaced
 			rp = file_locks.norm_lock_path(path)
 			flocks = file_locks.read_file_locks(prune=True)
 			fl = flocks.get(rp)
@@ -263,21 +430,29 @@ def _tool_restriction(data, agent):
 				diff_pid = bool(fl.get("pid") and me_fl and fl["pid"] != me_fl)
 				if diff_sid or diff_pid or not common._hook_agent_owns(data, fl):
 					return f"BLOCKED (file lock): {rp} is claimed by {fl.get('owner')} (pid {fl.get('pid')}). Coordinate via master.py post or unlock-files."
-			protected = guarded.protected_target(PC.path_key(path), _protected_targets(home.PROJECTS.of(path) or "home")) if home.PROJECTS else guarded.is_protected_path(path)
-			if protected:
+			if refusal or not home.PROJECTS and guarded.is_protected_path(path):
 				reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
-		cmd = inp.get("command", "")
+		if checked and write_places.permits_itself(cmd):
+			return "BLOCKED (agent): only the master can allow another place."
+		home_cmd = cmd
 		if home.PROJECTS:
-			deny, reason = _project_shell(data, cmd)
+			away = []
+			deny, reason = _project_shell(caller, cmd, commands, writes, away)
 			if deny:
 				return "BLOCKED: " + reason
+			if away:	# the home's own patterns are not for the commands of other projects
+				home_cmd = _without(cmd, away)
+		if checked and writes and (kept := write_places.databases(writes)):
+			return "BLOCKED: " + kept
+		for path in write_places.shell_targets(cmd, common._hook_cwd(data)) if checked else ():
+			misplaced = write_places.refused(path)
+			if misplaced and not (caller and caller.scratch(shell_commands.literal(path))):
+				return "BLOCKED: " + misplaced
 		if not home.PROJECTS and guarded.writes_protected(cmd):
 			reason = home.msg("blocked_protected", file=next((p for p in guarded.PROTECTED_FILES if p in cmd), guarded.PROTECTED_FILES[0]))
-		elif guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in cmd):
-			custom = "blocked_master_only" in (home.CONFIG.get("messages") or {})
-			reason = home.msg("blocked_master_only", marker=guarded.PRIVATE_MARKER) + (
-				f" (allowed with {guarded.PRIVATE_MARKER} = your own build folder)" if guarded.PRIVATE_MARKER and not custom else "")
+		elif not reason and guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(home_cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in cmd):
+			reason = _master_only_text(guarded.PRIVATE_MARKER)
 		if not reason and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
 			try:
 				busy = _submod("machine_runs").hook_reason(cmd)
@@ -287,7 +462,7 @@ def _tool_restriction(data, agent):
 				return busy
 	if not reason:
 		return None
-	if home.PROJECTS and (P.hook_agent_id(data) or os.environ.get("SESSION_MASTER_PROJECT_ID")):
+	if caller and (P.hook_agent_id(data) or caller.key):
 		return "BLOCKED (agent): " + reason
 	me = processes.session_pid()
 	try:
@@ -301,13 +476,17 @@ def _tool_restriction(data, agent):
 
 
 def pre_tool_hook():
-	"""The PreToolUse hook as the `hook` command runs it: fails open, but retries while the kit files are being replaced."""
+	"""The PreToolUse hook as the `hook` command runs it: fails open, but retries while the kit files are being replaced.
+	A call whose text is not valid is blocked."""
 	import io
 	payload = sys.stdin.read()	# kept, so that a retry during an install sees the same payload
 	for attempt in range(10):
 		sys.stdin = io.StringIO(payload)
 		try:
 			return hook()
+		except UnicodeError as ex:	# half a character in a path or command: the host replaces it, so the check would see another path
+			print("BLOCKED: the call holds text that is not valid (%s)" % ex, file=sys.stderr)
+			return 2
 		except Exception:
 			if attempt == 9 or not home.install_pending():	# fail open, but not while the kit files are being replaced
 				return entry.fail_open("pre_tool_hook")

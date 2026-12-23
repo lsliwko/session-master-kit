@@ -56,15 +56,32 @@ def _with_tasks(block, tasks):
 PROJECT_UNDECIDED = "(master decides)"	# label of a task or question added without a project: the master sets the real one
 
 
+project_names = host.project_names
+
+
+def label_key(label):
+	"""Folder key of a task or question label; only for a registry of several folders."""
+	lst = project_names()
+	if lst:
+		return lst.key(label)
+	return label if label in host.up("PROJECTS").rows else "home"
+
+
 def task_project(value=None):
 	"""Target label only. Never use a task project as a checkout path."""
+	implicit, name = value is None and not os.environ.get("MASTER_TASK_PROJECT"), None
 	if value is None:
 		key = host.up("PROJECTS").current() if host.up("PROJECTS") else "home"
 		name = host.up("P").configured_project_name(host.up("CONFIG")) if key == "home" else None
 		value = os.environ.get("MASTER_TASK_PROJECT") or name or (key if host.up("PROJECTS") else os.path.basename(host.up("PROJECT")))
 	if not isinstance(value, str) or not value.strip() or len(value.strip()) > 120 or len(value.strip().splitlines()) != 1 or "\0" in value:
 		raise ValueError("project must be a single line of 1 to 120 characters")
-	return value.strip()
+	lst = project_names()
+	if lst and implicit and not name and value == os.path.basename(host.up("PROJECT")):
+		return lst.label(lst.row_of_key("home"))	# the folder's name may be shared with another project
+	if not lst or value.strip() == PROJECT_UNDECIDED or implicit and name:
+		return value.strip()	# the home's own name needs no look-up: its ID is home whatever else claims the label
+	return lst.require(value.strip())
 
 
 def _named_home_owner(value):

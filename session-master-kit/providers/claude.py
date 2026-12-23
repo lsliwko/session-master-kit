@@ -15,6 +15,7 @@ import sys
 import time
 
 from provider_base import Provider
+from smk.base import side_files
 from smk.session import identity
 from smk.providers.compact_advice import compact_advice as _compact_advice
 
@@ -556,7 +557,7 @@ class ClaudeProvider(Provider):
 		changes = self.builtin_mcp_changes(project_dir, servers)
 		if dry_run or not changes:	# nothing to do: no lock file is created either
 			return changes
-		with self.P.PC.state_files().locked(path):
+		with side_files.lock(path):
 			for _ in range(5):
 				before, doc = self._settings_doc(path)
 				changes = self.builtin_mcp_changes(project_dir, servers)
@@ -616,7 +617,7 @@ class ClaudeProvider(Provider):
 		change = self.output_style_change(project_dir)
 		if dry_run or not change:	# nothing to do: no lock file is created either
 			return [change] if change else []
-		with self.P.PC.state_files().locked(path):
+		with side_files.lock(path):
 			for _ in range(5):
 				before, doc = self._settings_doc(path)
 				change = self.output_style_change(project_dir)
@@ -662,7 +663,7 @@ class ClaudeProvider(Provider):
 		Every other key stays; leftover `modelSettings.<model>.autoCompactWindow` entries are left alone and named by
 		compact_leftovers().
 		"""
-		with contextlib.nullcontext() if dry_run else self.P.PC.state_files().locked(settings_path):	# a preview writes no lock file
+		with contextlib.nullcontext() if dry_run else side_files.lock(settings_path):	# a preview writes no lock file
 			for _ in range(5):
 				before = self._settings_bytes(settings_path)
 				doc = json.loads(before.decode("utf-8")) if before and before.strip() else {}

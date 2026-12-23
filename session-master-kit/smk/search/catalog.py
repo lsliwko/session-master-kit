@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from smk.base.errors import KitError
 from smk.search import data_index, queries
@@ -16,6 +17,53 @@ DEFAULTS = {
 }
 EXAMPLE = re.compile(r"(?<![\w./-])(?:\./)?((?:[\w.-]+/)*[\w.-]+\.\w+)\b")
 DATED = re.compile(r"(?<!\d)20\d\d[-_]?\d\d[-_]?\d\d(?!\d)")
+FULL_SECONDS = 600  # `index --quick` reads every file again when the last full read is older than this
+RACY_NS = 3_000_000_000  # a file changed this recently may change again with the same times (coarse disk clocks): not trusted
+
+
+class Snapshot:
+    """What each file looked like on disk when it was last read, so a quick run need not open it again.
+
+    A file counts as unchanged when size, modification time, change time (creation time on Windows), device and file id are the
+    ones recorded and the index still holds the content stamp recorded with them (another program writing the index: read again).
+    The records live in their own table, so a kit without them reads and writes the same index as before."""
+
+    def __init__(self, db, quick, rebuild=False):
+        """Load the records; a run that is not quick, rebuilds the index or is due for a full read trusts none of them."""
+        db.execute("create table if not exists file_state(key text primary key, state text, stamp text)")
+        self.db = db
+        self.now = time.time()
+        self.start = time.time_ns()  # taken before any file is looked at
+        self.old = {key: (state, stamp) for key, state, stamp in db.execute("select * from file_state")}
+        last = db.execute("select v from meta where k='full_index'").fetchone()
+        self.full = bool(not quick or rebuild or not last or not 0 <= self.now - float(last[0]) < FULL_SECONDS)
+        self.seen = {}
+
+    @staticmethod
+    def state(stat, kind):
+        """The disk side of a record."""
+        return f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_dev}:{stat.st_ino}:{kind}"
+
+    def unchanged(self, key, stat, kind, stamp):
+        """True when KEY need not be read: STAT is as recorded and STAMP (None: nothing indexed) is the recorded one."""
+        if self.full or stat is None or self.old.get(key) != (self.state(stat, kind), stamp):
+            return False
+        self.seen[key] = self.old[key]
+        return True
+
+    def record(self, key, stat, kind, stamp):
+        """Remember that the content STAMP was read from the file STAT describes; STAT must be taken before the read."""
+        if stat is not None and max(stat.st_mtime_ns, stat.st_ctime_ns) < self.start - RACY_NS:
+            self.seen[key] = (self.state(stat, kind), stamp)
+
+    def finish(self, complete):
+        """Write what differs. COMPLETE: every file was looked at, so other records are dropped and a full read gets its time."""
+        self.db.executemany("insert or replace into file_state values(?,?,?)",
+                            [(k, *v) for k, v in self.seen.items() if self.old.get(k) != v])
+        if complete:
+            self.db.executemany("delete from file_state where key=?", [(k,) for k in self.old if k not in self.seen])
+            if self.full:
+                self.db.execute("insert or replace into meta values('full_index', ?)", (str(self.now),))
 
 
 def settings(cfg, docs):
@@ -130,7 +178,7 @@ def byte_limit(role):
     return 32_000_000 if role == "ledger" else data_index.SOURCE_BYTES
 
 
-def update(db, root, project, sources, paths, metrics):
+def update(db, root, project, sources, paths, metrics, snapshot=None):
     """Replace changed file ranges inside the caller's transaction. Partial scans retain unrelated rows."""
     prior = db.execute("select v from meta where k='catalog'").fetchone()
     if not prior and not sources:
@@ -167,8 +215,14 @@ def update(db, root, project, sources, paths, metrics):
     first = db.execute("select coalesce(max(rowid),0)+1 from catalog").fetchone()[0]
     for key in sorted(files.keys() | old.keys()):
         role, rel = key
+        mark = "\0" + role + "\0" + rel
+        if snapshot and key in old and key in files and snapshot.unchanged(mark, files[key], "", old[key][0]):
+            metrics["reused"] += 1
+            continue
         source = data_index.read_source(root, rel, byte_limit(role)) if key in files else None
         stamp = file_stamp(files[key], source.encode()) if source is not None else None
+        if snapshot and source is not None:
+            snapshot.record(mark, files[key], "", stamp)
         if key in old:
             previous, start, end = old[key]
             if stamp is not None and stamp == previous:

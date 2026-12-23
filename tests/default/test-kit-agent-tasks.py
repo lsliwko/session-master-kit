@@ -137,6 +137,12 @@ rc, out = run("t-show", "2")
 ok("500" in out, "the late link gives the tokens to the task", out)
 ok(len(rows("lonely")) == 1 and rows("lonely")[0].get("tokens") == 500, "late link keeps one row with the same tokens")
 
+# a task number that does not exist: a warning, not a refusal
+rc, out = add("early", "work", "--task", "1,77,78")
+ok(rc == 0 and "WARNING: no such task T77, T78: " in out and (entry("early") or {}).get("tasks") == [1, 77, 78], "agent-add warns about unknown tasks and registers", out)
+rc, out = add("known", "work", "--task", "1,2")
+ok(rc == 0 and "no such task" not in out, "no warning for tasks that exist", out)
+
 # parallel agent-done: every row complete, none lost
 names = ["par%d" % i for i in range(8)]
 for n in names:

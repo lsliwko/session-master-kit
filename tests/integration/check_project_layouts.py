@@ -187,6 +187,11 @@ def trace_end(err):
 	return "<state folder not writable>" if lines[-1].startswith("PermissionError") and ".flock" in lines[-1] else "Traceback: " + lines[-1]
 
 
+def side_file(rel):
+	"""True for the running files and the side files (locks, hashes, backups): their place depends on the version."""
+	return rel.startswith(("pycache/", ".state/", "machine/files/")) or rel.endswith((".flock", ".views.json", ".bak", ".decision-exports.json"))
+
+
 def tree(root, base):
 	"""{relative path: normalised bytes} of every file below ROOT (cache folders and lock files that carry only times excluded)."""
 	files = {}
@@ -257,7 +262,7 @@ def compare(old_kit, kinds, say=print):
 			for sub in sorted(set(to) | set(tn)):
 				fo, fn = to.get(sub, {}), tn.get(sub, {})
 				for rel in sorted(set(fo) | set(fn)):
-					if rel.startswith(("pycache/", ".state/")):
+					if side_file(rel):
 						continue
 					if fo.get(rel) != fn.get(rel):
 						diffs.append("file %s/%s: %s" % (sub, rel, "only old" if rel not in fn else "only new" if rel not in fo else

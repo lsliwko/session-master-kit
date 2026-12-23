@@ -6,15 +6,15 @@ from smk.base import platform_compat as PC, timefmt
 
 
 def successors(entry, rows):
-	"""Find explicit, same-project successors by the predecessor's status path."""
+	"""Find explicit, same-project successors by the predecessor's status path, live or archived."""
 	from smk.agents import status_files
-	path = status_files.status_abspath(entry.get("status"))
+	path = entry.get("status")
 	if not path:
 		return []
-	key = PC.path_key(path)
+	key = PC.path_key(status_files._norm_status(entry))
 	return [other for other in rows if other.get("kind") == "agent" and other.get("agent") != entry.get("agent")
-	        and other.get("project_id", "home") == entry.get("project_id", "home")
-	        and any(PC.path_key(status_files.status_abspath(p)) == key for p in other.get("continues") or [])]
+	        and (path in (other.get("continues") or []) or key in map(PC.path_key, status_files.continued(other)))
+	        and status_files.entry_key(other) == status_files.entry_key(entry)]
 
 
 def active(entry, commands):
@@ -26,7 +26,7 @@ def active(entry, commands):
 		pid = entry.get(prefix + "pid")
 		if pid and processes.owner_state(dict(pid=pid, lstart=entry.get(prefix + "lstart"))) != "dead":
 			return True
-	paths = (entry.get("work_dir"), status_files.status_abspath(entry.get("status")), entry.get("brief_path"))
+	paths = (entry.get("work_dir"), status_files.status_abspath(entry), entry.get("brief_path"))
 	return any(p and PC.names_path(commands, p) for p in paths)
 
 
@@ -40,7 +40,7 @@ def policy(config):
 def reason(entry, rows, closed, now):
 	"""Return a close reason only for a stable report or an abandoned registration."""
 	from smk.agents import status_files
-	path = status_files.status_abspath(entry.get("status"))
+	path = status_files.status_abspath(entry)
 	if path:
 		if not os.path.isfile(path) or os.path.realpath(path) != os.path.abspath(path):
 			return None
@@ -98,7 +98,7 @@ def run(master, dry, now):
 			job = e["agent"]
 			why = reason(e, rows, ctx.closed_tasks, now)
 			if not why or not commands or active(e, commands) or any(
-				p.get("owner") in (job, e.get("agent_id") or job) or (e.get("status") and p.get("status") == e["status"])
+				p.get("owner") in (job, e.get("agent_id") or job) or status_files.same_status(e, p)
 				for p in ctx.procs):
 				continue
 			if not fresh:	# a process started after the early read must still keep its job
@@ -111,7 +111,7 @@ def run(master, dry, now):
 				continue
 			if why != "done":
 				e.update(archived=timefmt.format_local(now), held=why,
-				         held_status=PC.latest_agent_status(status_files.status_abspath(e.get("status")), decorated=True))
+				         held_status=PC.latest_agent_status(status_files.status_abspath(e), decorated=True))
 			actions.append(f"close {job} ({why})")
 			pending.append((e, why))
 		if actions and not dry:

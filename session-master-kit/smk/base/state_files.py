@@ -73,7 +73,7 @@ def record_lock(f, identity):
 		pass	# A diagnostic write must never invalidate a successful acquisition.
 
 
-def _lock_record(f):
+def lock_record(f):
 	"""Read a bounded snapshot after byte zero. A concurrent rewrite can leave an incomplete record."""
 	try:
 		fd = f.fileno()
@@ -125,7 +125,7 @@ def lock_info(path):
 			if PC.lock_try(f):
 				PC.lock_un(f)
 				return None
-			record = _lock_record(f)
+			record = lock_record(f)
 	except FileNotFoundError:
 		return None
 	except OSError:
@@ -153,7 +153,7 @@ def lock_timeout(path, began, guard=None, lease=None, *, log_master=False):
 	"""Build a one-line timeout with structured details. Do not retry the lock or read protected data after the deadline."""
 	waited = max(0.0, time.monotonic() - began)
 	if lease is None:
-		record = _lock_record(guard)
+		record = lock_record(guard)
 		message = "%s is locked by another process" % path
 	else:
 		record = lease
@@ -183,11 +183,12 @@ def lock_timeout(path, began, guard=None, lease=None, *, log_master=False):
 
 
 class locked:
-	"""Context manager: exclusive lock on `PATH + SUFFIX`, polled for at most WAIT seconds; raises LockTimeout, or OSError when the lock file cannot be opened."""
+	"""Context manager: exclusive lock on `PATH + SUFFIX`, polled for at most WAIT seconds; raises LockTimeout, or OSError when the lock file cannot be opened.
+	RECORD false leaves the owner record in the lock file as it is."""
 
-	def __init__(self, path, wait=COMMAND_WAIT, suffix=".lock"):
+	def __init__(self, path, wait=COMMAND_WAIT, suffix=".lock", *, record=True):
 		"""Remember the lock file name and the wait time."""
-		self.path, self.wait, self.f = path + suffix, wait, None
+		self.path, self.wait, self.record, self.f = path + suffix, wait, record, None
 
 	def __enter__(self):
 		"""Take the lock."""
@@ -203,7 +204,8 @@ class locked:
 				time.sleep(PC.backoff(n, 0.005, 0.1))
 				n += 1
 			self.began, self.acquired = began, time.monotonic()
-			record_lock(f, identity)
+			if self.record:
+				record_lock(f, identity)
 		except BaseException:
 			f.close()
 			raise
@@ -229,14 +231,20 @@ def _read_bytes(path):
 			n += 1
 
 
-def write_file(path, data, fsync=True, replace=None):
-	"""Write DATA (str or bytes) to a unique temp file next to PATH and move it into place with REPLACE(tmp, path)
-	(default platform_compat.replace_atomic); the temp file is removed on error."""
+def temp_folder(path):
+	"""The folder for a temp file that is moved over PATH: the temporary folder of its project, elsewhere the folder of PATH."""
+	return PC.TEMP_PLACE and PC.TEMP_PLACE(path) or os.path.dirname(os.path.abspath(path))
+
+
+def write_file(path, data, fsync=True, replace=None, mode=0o666):
+	"""Write DATA (str or bytes) to a unique temp file in temp_folder(PATH) and move it into place with REPLACE(tmp, path)
+	(default platform_compat.replace_atomic); the temp file is removed on error. MODE: access rights of the new file, less the umask."""
 	os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-	tmp = "%s.tmp.%d.%d.%d" % (path, os.getpid(), int(time.time() * 1e6), next(_SEQ))	# unique per process and per call
+	tmp = "%s.tmp.%d.%d.%d" % (os.path.join(temp_folder(path), os.path.basename(path)), os.getpid(), int(time.time() * 1e6),
+	                           next(_SEQ))	# unique per process and per call
 	raw = data.encode("utf-8") if isinstance(data, str) else data
 	try:
-		with open(tmp, "wb") as f:
+		with open(tmp, "wb", opener=lambda name, flags: os.open(name, flags, mode)) as f:
 			f.write(raw)
 			if fsync:
 				f.flush()

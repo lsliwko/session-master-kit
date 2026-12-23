@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import kit as tkit
 import ledger_fixture as lf
 sys.path.pop(0)
 
@@ -62,8 +63,8 @@ class DashboardCommands(unittest.TestCase):
 
 	def test_unconfirmed_stop(self):
 		"""Even a matching command cannot authorize a stop with a missing birth token."""
-		path = Path(CLI.__file__).parent / ".state" / "dashboard-8114.pid"
-		path.parent.mkdir(exist_ok=True)
+		path = Path(tkit.kit_state(Path(CLI.__file__).parent)) / "dashboard-8114.pid"
+		path.parent.mkdir(parents=True, exist_ok=True)
 		path.write_text("51")
 		self.addCleanup(lambda: path.unlink(missing_ok=True))
 		with patch.object(CLI, "_port_open", return_value=False), patch.object(CLI.PC, "pid_alive", return_value=True), \
@@ -85,12 +86,12 @@ class DashboardCommands(unittest.TestCase):
 			self.assertEqual(CLI.cmd_dashboard(["--port", "8115"]), 1)
 			spawn.return_value.kill.assert_called_once()
 			spawn.return_value.wait.assert_called_once()
-			self.assertFalse((Path(CLI.__file__).parent / ".state" / "dashboard-8115.pid").exists())
+			self.assertFalse((Path(tkit.kit_state(Path(CLI.__file__).parent)) / "dashboard-8115.pid").exists())
 
 	def test_recorded_dashboard(self):
 		"""Reuse a matching dashboard and discard stale records without stopping unrelated owners."""
-		state = Path(CLI.__file__).parent / ".state"
-		state.mkdir(exist_ok=True)
+		state = Path(tkit.kit_state(Path(CLI.__file__).parent))
+		state.mkdir(parents=True, exist_ok=True)
 		record = state / "dashboard-8101.pid"
 		record.write_text("42")
 		other = state / "dashboard-8100.pid"
@@ -123,7 +124,7 @@ class DashboardCommands(unittest.TestCase):
 		row = dict(pid=72, start="birth")
 		child = Mock(pid=72)
 		child.poll.return_value = None
-		path = str(Path(CLI.__file__).parent / ".state" / "dashboard-8102.pid")
+		path = str(Path(tkit.kit_state(Path(CLI.__file__).parent)) / "dashboard-8102.pid")
 
 		def launch(argv, env, **kwargs):
 			"""Return the ready receipt in the unique handoff directory."""

@@ -146,13 +146,13 @@ class Sources:
 		"""Recover fields from the status file, then fill gaps from available briefs."""
 		if not name or name in (".", "..") or "/" in name or "\\" in name:
 			return {}
-		default_status = os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), name + ".md")
-		status = M.status_abspath(entry.get("status") or default_status)
+		default_status = M.default_status(name)
+		status = M.status_abspath(entry if entry.get("status") else dict(entry, status=default_status))
 		fields = _header(status)
 		if len(fields) == 3 and fields["model"].lower() not in _TIERS | _DEFAULT_MODELS:
 			return fields
-		briefs = [os.path.join(M.REPO, M.briefs_dir(), name + ".md"),
-		          os.path.join(M.REPO, "tools", name, "brief.md")]
+		briefs = [M.find_brief(name, M.entry_key(entry) if entry else None) or "",
+		          os.path.join(M.job_tools(name), "brief.md")]
 		if entry.get("work_dir"):
 			briefs[:0] = [os.path.join(entry["work_dir"], file) for file in ("brief.md", "prompt.md")]
 		for brief in briefs:

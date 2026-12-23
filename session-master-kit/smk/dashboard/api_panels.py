@@ -202,6 +202,12 @@ def _row_project(row):
 	key = row.get("project_id")
 	label = row.get("project")
 	name = _configured_name()
+	try:
+		listed = shared.ledger.project_names()
+	except AttributeError:
+		listed = None
+	if label and label != "(master decides)" and listed:
+		return label
 	if name and (key == "home" or (not key and label == os.path.basename(shared.M.PROJECT))):
 		return name
 	return key or label or _repo_name()
@@ -354,9 +360,15 @@ def _task_list_item(item, done_at=None):
 	return dict({k: v for k, v in item.items() if k not in api_core.TASK_LIST_OMIT}, view=_task_view(item), times=_task_times(item, done_at or {}))
 
 
+def _done_times(rows):
+	"""Completion times by task number, those of the archived tasks among ROWS included."""
+	archived = {t["id"] for t in rows if t.get("archived")}
+	return {**_done_epochs(), **(_done_epochs(shared.ledger.archived_task_events(archived)) if archived else {})}
+
+
 def _panel_tasks(snap, _args):
 	"""Open tasks and recently completed tasks (list form) plus the projects they belong to."""
-	done_at = _done_epochs()
+	done_at = _done_times(snap.get("recent_done_tasks") or [])
 	open_ = [dict(_task_list_item(t, done_at), actions=_task_actions(t), outstanding=_outstanding_work(t) if t.get("state") == "review" else [])
 	         for t in snap.get("tasks_detail") or []]
 	done = [_task_list_item(t, done_at) for t in snap.get("recent_done_tasks") or []]

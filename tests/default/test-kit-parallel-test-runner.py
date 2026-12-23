@@ -102,10 +102,12 @@ class Parallel(unittest.TestCase):
 			send.assert_not_called()
 			with subprocess.Popen([sys.executable, "-I", "-c", "input()"], stdin=subprocess.PIPE) as child:
 				os.kill(child.pid, signal.SIGTERM)
+				with patch.object(os, "getpid", return_value=42):
+					os.kill(child.pid, signal.SIGTERM)
 				child.communicate(b"\n")
 				with self.assertRaises(AssertionError):
 					os.kill(child.pid, signal.SIGTERM)
-				send.assert_called_once_with(child.pid, signal.SIGTERM)
+				self.assertEqual([c.args for c in send.call_args_list], [(child.pid, signal.SIGTERM)] * 2)
 
 	def test_detached_fixture_signal(self):
 		"""A detached PID needs a current command naming this exact fixture."""

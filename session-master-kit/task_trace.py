@@ -112,13 +112,16 @@ def _all_procs():
 	return [e for e in rows if e.get("kind") == "agent"]
 
 
-def _status_last_line(agent, status):
-	"""(path, last STATUS line or last non-empty line) of an agent's status file (live, else archive/YYYY-MM/), or (path, "")."""
-	cands = []
-	if status:
-		cands.append(status if os.path.isabs(status) else os.path.join(M.REPO, status))
-	sdir = os.path.join(M.REPO, M.TOOLING.get("status_dir", "docs/agent-status"))
-	cands += [os.path.join(sdir, agent + ".md")] + sorted(glob.glob(os.path.join(sdir, "archive", "*", agent + ".md")))
+def _status_last_line(agent, entry):
+	"""(path, last STATUS line or last non-empty line) of an agent's status file (live, else archive/YYYY-MM/), or (path, "").
+	By its name only in the project of its registry ENTRY; without an entry in the one project that has such a file."""
+	cands = [M.status_abspath(entry)] if entry and entry.get("status") else []
+	key = M.entry_key(entry) if entry else None
+	named = [[os.path.join(sdir, agent + ".md")] + sorted(glob.glob(os.path.join(sdir, "archive", "*", agent + ".md")))
+	         for k, sdir in M.status_dirs() if key in (None, k)]
+	named = [paths for paths in named if any(map(os.path.isfile, paths))] or named[:1]
+	if len(named) == 1:
+		cands += named[0]
 	for p in cands:
 		if os.path.isfile(p):
 			try:
@@ -148,7 +151,7 @@ def trace(n, events=None, procs=None):
 	merges, release); `missing` names every link that has no stored data."""
 	n = int(n)
 	events = _all_events() if events is None else _unique(events)
-	mine = [e for e in events if e.get("kind") == "t" and str(e.get("id")) == str(n)]
+	mine = [e for e in events if e.get("kind") == "t" and str(e.get("id")) == str(n) and e.get("event") != "bookmark"]	# a star is no step of the work
 	if not mine:
 		return None
 	add = next((e for e in mine if e.get("event") == "add"), {})
@@ -232,7 +235,7 @@ def trace(n, events=None, procs=None):
 		return None, {}
 	used = set()
 	for e in matched:
-		path, last = _status_last_line(e.get("agent", ""), e.get("status"))
+		path, last = _status_last_line(e.get("agent", ""), e)
 		key, tk = run_tokens(e.get("agent"), e.get("run_id") or None)
 		if key:
 			used.add(key)

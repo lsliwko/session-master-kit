@@ -21,9 +21,10 @@ last explicit `index`); `--no-index` skips it. A db that was never built is not 
 Default indexed files: AGENTS.md, CLAUDE.md, README.md, docs/**/*.md except docs/agent-status/ and the questions/tasks files.
 Configure in <project>/session-master-kit/session-master-config.json (or .claude/session-master-config.json): "doc_search": {"globs": ["docs/**/*.md", "AGENTS.md"], "exclude": ["docs/agent-status/"]}
 (--glob on the command line overrides the globs). The root is also searched when `q`/`section` run from a sub folder.
-By default `q` combines BM25 and cached local Ollama matches when available, else it keeps the keyword order.
-Use --no-hybrid for BM25 alone. Set semantic_docs to false in general_settings for keyword search only.
-To compare the top three hybrid and keyword results, request six with -k 6. If a section helped, you can run the
+By default `q` uses keywords only (BM25), for speed: 0.10 s per search instead of 0.36 s, measured on a real project.
+--hybrid adds cached local Ollama matches to one search when available. Set semantic_docs to true in general_settings to
+embed docs in the background and add the matches to every search; --no-hybrid then gives BM25 alone.
+To compare the top three hybrid and keyword results, request six with --hybrid -k 6. If a section helped, you can run the
 printed command once with its result number, e.g. useful TOKEN 5 for the fifth section.
 DB: <state dir>/rag/docs.sqlite; state dir = $SESSION_MASTER_DIR / $CLAUDE_MASTER_DIR / $GEMINI_MASTER_DIR / $CODEX_MASTER_DIR, else config "state_dir", else ~/.cache/claude-master/<project folder
 name> (the kit's state dir).
@@ -34,7 +35,8 @@ import argparse, glob, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
-from smk.search import catalog, copy_index, paths, queries
+from smk.project import folders
+from smk.search import catalog, copy_index, moved, paths, queries
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -65,6 +67,7 @@ def find_project():
     return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
 
 
+copy_index.select_project(PROJECTS)
 COPY = copy_index.target(find_project, KIT_DIR)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
 if PROJECTS and __name__ == "__main__" and not COPY:
     PROJECTS.search_cli(os.path.join(KIT_DIR, "doc-search.py"), sys.argv)
@@ -105,11 +108,20 @@ RAG_DIR = PROJECTS.index(PROJECTS.current()) if PROJECTS else _registry().env_ra
 CFG = _CONF.get("doc_search", {}) if isinstance(_CONF.get("doc_search", {}), dict) else {}
 DEFAULT_GLOBS = CFG.get("globs", _registry().instruction_files() + list(DOCUMENT.GLOBS))
 EXCLUDE = tuple(CFG.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))  # status files, master-only logs: noise
+LISTS = None	# pattern of the project's own lists and history copy, left out whatever "exclude" says
+if (_CONF.get("tooling") or {}).get("project_history"):
+    from smk import project as smk_project
+    LISTS = smk_project.folders.list_excludes(PROJECTS.current() if PROJECTS else "home", smk_project.make(KIT_DIR))
+
+
+_BUILD = None  # T1431: the new database while the index of a moved project is rebuilt
 
 
 def db_path(project=False):
     """Return the configured documentation index or the shared docs.sqlite and create its parent (in copy mode the copy's own
     index unless PROJECT is true)."""
+    if _BUILD and not project:
+        return _BUILD
     if COPY and not project:
         return COPY.db("docs")
     key = PROJECTS.current() if PROJECTS else "home"
@@ -121,12 +133,16 @@ def db_path(project=False):
 def connect(timeout=30):
     """Open the index database (WAL mode) and create its tables on first use."""
     c = sqlite3.connect(db_path(), timeout=timeout)
-    # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
-    c.execute("pragma journal_mode=wal")
-    c.execute("create table if not exists files(path text primary key, mtime real, size int)")
-    c.execute("create table if not exists chunks(id integer primary key, path text, l1 int, l2 int, heading text, text text)")
-    c.execute("create index if not exists chunks_path on chunks(path)")
-    c.execute("create virtual table if not exists fts using fts5(heading, text, content='chunks', content_rowid='id', tokenize='porter unicode61')")
+    try:
+        # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
+        c.execute("pragma journal_mode=wal")
+        c.execute("create table if not exists files(path text primary key, mtime real, size int)")
+        c.execute("create table if not exists chunks(id integer primary key, path text, l1 int, l2 int, heading text, text text)")
+        c.execute("create index if not exists chunks_path on chunks(path)")
+        c.execute("create virtual table if not exists fts using fts5(heading, text, content='chunks', content_rowid='id', tokenize='porter unicode61')")
+    except BaseException:
+        c.close()	# an open handle stops Windows from moving a damaged file aside
+        raise
     return c
 
 
@@ -137,7 +153,7 @@ def find_files(root, globs):
     for g in (COPY.rebase(globs) if COPY else globs):
         for p in glob.glob(os.path.join(root, g), recursive=True):
             rel = os.path.relpath(p, root).replace(os.sep, "/")
-            if os.path.isfile(p) and not (lead + rel).startswith(EXCLUDE):
+            if os.path.isfile(p) and not (lead + rel).startswith(EXCLUDE) and not (LISTS and re.search(LISTS, lead + rel)) and folders.TEMP not in rel.split("/"):
                 seen.add(rel)
     return sorted(seen)
 
@@ -150,6 +166,9 @@ def cmd_index(a, quiet=False, paths=None, timeout=30):
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
         raise KitError(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", code=2)
+    moved.require_readable(root)  # T1431
+    if paths is None and not force_root and _rebuild_moved(lambda: cmd_index(a, quiet, None, timeout)):  # T1431
+        return
     from contextlib import closing
     with closing(connect(timeout=timeout)) as c:
         return _index_files(c, a, root, force_root, quiet, paths)
@@ -163,7 +182,7 @@ def parser_sig():
 
 def config_sig():
     """Signature of the settings an index was made with; a change rebuilds it."""
-    return json.dumps([DEFAULT_GLOBS, EXCLUDE, CFG], sort_keys=True)
+    return json.dumps([DEFAULT_GLOBS, EXCLUDE, CFG] + ([LISTS] if LISTS else []), sort_keys=True)
 
 
 def _index_files(c, a, root, force_root, quiet, paths):
@@ -196,17 +215,26 @@ def _index_files(c, a, root, force_root, quiet, paths):
         files = [f for f in files if f in paths]
     t0 = time.time()
     known = dict(c.execute("select path, stamp from files"))
+    snapshot = catalog.Snapshot(c, getattr(a, "quick", False), rebuild)
     n_new = n_chunks = 0
     reused = 0
     current = set()
     for rel in files:
         current.add(rel)
         p = os.path.join(root, rel)
+        try:
+            found = os.stat(p)
+        except OSError:
+            found = None  # gone meanwhile: the open below reports it
+        if snapshot.unchanged(rel, found, "", known.get(rel)):
+            reused += 1
+            continue
         with open(p, encoding="utf-8", errors="replace") as stream:
             stat = os.fstat(stream.fileno())
             text = stream.read()
         stamp = catalog.file_stamp(stat, text.encode())
         if catalog.same_content(known.get(rel), stamp, bool(COPY)):
+            snapshot.record(rel, found, "", known.get(rel))
             reused += 1
             continue
         drop(c, rel)
@@ -216,6 +244,7 @@ def _index_files(c, a, root, force_root, quiet, paths):
             c.execute("insert into fts(rowid,heading,text) values(?,?,?)", (cur.lastrowid, head, txt))
             n_chunks += 1
         c.execute("insert or replace into files values(?,?,?,?)", (rel, stat.st_mtime, stat.st_size, stamp))
+        snapshot.record(rel, found, "", stamp)
         n_new += 1
     removed = set(known) - current
     if paths is not None:
@@ -237,7 +266,8 @@ def _index_files(c, a, root, force_root, quiet, paths):
         c.execute("delete from meta where k='globs'")
     a.index_metrics = {"reused": reused, "changed": n_new, "removed": len(removed)}
     catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, True),
-                   paths, a.index_metrics)
+                   paths, a.index_metrics, snapshot)
+    snapshot.finish(paths is None)
     c.commit()
     tot = c.execute("select count(*) from chunks").fetchone()[0]
     if quiet:
@@ -314,10 +344,28 @@ def copy_prepare():
           f"{PC.format_seconds(time.time() - t0)}", file=sys.stderr)
 
 
+def _rebuild_moved(build, refusal=None):
+    """T1431: replace the index of a project whose folder changed, by BUILD() into a new database (see moved.rebuild)."""
+    if not PROJECTS or COPY or _BUILD:
+        return False
+
+    def into(new):
+        global _BUILD
+        _BUILD = new
+        try:
+            build()
+        finally:
+            _BUILD = None
+    return moved.rebuild(PROJECTS, lambda: _registry().project_registry(KIT_DIR), db_path(), into, refusal)
+
+
 def ready(a):
     """Open the index for a search, allowing a read-only copy in restricted environments."""
     if COPY:
         copy_prepare()
+    if PROJECTS and getattr(a, "cmd", None) != "stats":  # T1431: never answer from another folder's index
+        args = argparse.Namespace(root=PROJECTS.folder(PROJECTS.current()), glob=None)
+        _rebuild_moved(lambda: cmd_index(args, quiet=True), "--no-index" if getattr(a, "no_index", False) else None)
     usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
     return usage.query_connection(db_path(), connect, refresh_index, a)
 
@@ -335,7 +383,7 @@ def refresh_index(a, c):
     if built and time.time() - float(meta.get("last_index") or 0) > FRESH_SECONDS:
         root = meta.get("root") or PROJECT
         if os.path.isdir(root) and not _registry().is_home_or_parent(root):
-            args = argparse.Namespace(root=root, glob=None)
+            args = argparse.Namespace(root=root, glob=None, quick=True)
             cmd_index(args, quiet=True)
             a.index_metrics = args.index_metrics
 
@@ -349,7 +397,7 @@ def cmd_q(a, c=None):
     if a.hybrid is not False:
         from smk.search import doc_hybrid
         home = PROJECTS.folder("home") if PROJECTS else PROJECT
-        semantic, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE)
+        semantic, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE, force=bool(a.hybrid))
     if not rows:
         print("no match (run `index`?)")
     for path, l1, l2, head, txt, s in rows:
@@ -439,10 +487,10 @@ def parse_args(argv=None):
     """Resolve the command, arguments and defaults shared by CLI and MCP searches."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("index"); p.add_argument("--root", default=PROJECT); p.add_argument("--glob", action="append"); p.add_argument("--default-globs", action="store_true"); p.add_argument("--force-root", action="store_true"); p.add_argument("--quick", action="store_true", help=argparse.SUPPRESS); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("question"); p.add_argument("-k", type=int, default=3); p.add_argument("--cap", type=int, default=1500)
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--hybrid", dest="hybrid", action="store_true", default=None, help="combine BM25 with enabled local semantic matches (default)")
+    mode.add_argument("--hybrid", dest="hybrid", action="store_true", default=None, help="add cached local semantic matches to this search, also with semantic_docs off")
     mode.add_argument("--no-hybrid", dest="hybrid", action="store_false", help="keyword order only"); p.set_defaults(f=cmd_q)
     p = sp.add_parser("section"); p.add_argument("file"); p.add_argument("heading"); p.add_argument("--cap", type=int, default=6000); p.set_defaults(f=cmd_section)
     queries.add(sp, "toc", cmd_toc, queries.MAX_LIMIT)

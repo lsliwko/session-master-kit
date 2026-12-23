@@ -23,6 +23,7 @@ from smk.dashboard import snapshot
 from smk.dashboard import snapshot_cache
 from smk.dashboard import snapshot_live
 from smk.dashboard import snapshot_parts
+from smk.session import home
 
 
 DEFAULT_PORT = 8765
@@ -168,7 +169,7 @@ def _bind_server(handler, port, remembered=None, restoring=False):
 
 def running_dashboard():
 	"""Return (port, pid) of a dashboard of this project that still runs (pid file, live pid that is dashboard.py, serves this project), else None."""
-	return ownership.find(os.path.join(shared.KIT_DIR, ".state"), shared.M.PROJECT)
+	return ownership.find(home.KIT_DIR, shared.M.PROJECT)
 
 
 def serve(port=None, args=()):
@@ -277,7 +278,7 @@ def serve(port=None, args=()):
 
 	port_path = os.path.join(shared.M.STATE, "dashboard-port")
 	attempted = set()
-	state = os.path.join(shared.KIT_DIR, ".state")
+	state = home.KIT_STATE
 	args = list(args)
 	generation = None
 	if "--generation" in args:
@@ -286,6 +287,8 @@ def serve(port=None, args=()):
 			raise KitError("dashboard: missing launch reservation")
 		generation = args[i + 1]
 		del args[i:i + 2]
+		if os.path.basename(os.path.dirname(os.path.dirname(ready_file))) == ".state":	# the parent, of a kit before 15.1.0, publishes there
+			state = ownership.folders(home.KIT_DIR)[1]
 
 	def remember():
 		"""Publish the port only after the generation is accepted."""
@@ -295,23 +298,29 @@ def serve(port=None, args=()):
 			pass
 
 	def ready():
-		"""Report from the request loop. Only the parent publishes ownership during a handoff."""
+		"""Report from the request loop. Only the parent publishes ownership during a handoff; a record in KIT_DIR/.state moves then."""
+		nonlocal state, pidfile
 		if not os.path.isdir(os.path.dirname(ready_file)):
 			raise KitError("dashboard: launch expired")
 		shared.PC.state_files().write_file(ready_file, json.dumps(rec), fsync=False)
-		with ownership.transition(state):
+		with ownership.transition(home.KIT_DIR):
 			if ownership.read(pidfile) != rec:
 				raise KitError("dashboard: launch superseded")
+			if state != home.KIT_STATE:
+				old, state = pidfile, home.KIT_STATE
+				pidfile = ownership.marker(state, port)
+				ownership.publish(pidfile, rec)
+				ownership.clear(old, rec)
 			remember()
 
 	restoring = False
 	while True:
 		child = generation and not restoring
 		# A launched child's parent holds the lock until service_actions sends its receipt.
-		with contextlib.nullcontext() if child else ownership.transition(state):
+		with contextlib.nullcontext() if child else ownership.transition(home.KIT_DIR):
 			if restoring and ownership.read(pidfile) != rec:
 				return
-			if not child and port is None and ownership.find(state, shared.M.PROJECT, starting=True):
+			if not child and port is None and ownership.find(home.KIT_DIR, shared.M.PROJECT, starting=True):
 				return
 			srv = _bind_server(Handler, port, _last_port(port_path) if port is None else None, restoring=restoring)
 			port = srv.server_port
@@ -352,7 +361,7 @@ def serve(port=None, args=()):
 			srv.drain()
 			server_v3.stopped(server_id)
 			if not restarting.is_set() or shutting_down.is_set():
-				with ownership.transition(state):
+				with ownership.transition(home.KIT_DIR):
 					ownership.clear(pidfile, rec)
 		if not restarting.is_set() or shutting_down.is_set():
 			return
@@ -361,7 +370,7 @@ def serve(port=None, args=()):
 			argv[len(command) + args.index("--port") + 1] = str(port)
 		else:
 			argv += ["--port", str(port)]
-		with ownership.transition(state):
+		with ownership.transition(home.KIT_DIR):
 			if ownership.read(pidfile) != rec or rec.get("stopping"):
 				return
 			automatic = "restart_version" in v2_ctx

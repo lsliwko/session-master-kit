@@ -63,6 +63,8 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 /* A plain star, no button face: grey when not set, yellow when set (darker yellow on light for 3:1). */
 .btn.question-bookmark { align-self: flex-start; color: var(--tblr-secondary); background: transparent; border-color: transparent; box-shadow: none; }
 .btn.question-bookmark:hover { color: var(--tblr-body-color); background: transparent; border-color: transparent; }
+.btn.question-bookmark:focus-visible { outline: 2px solid var(--tblr-primary); outline-offset: -2px; }
+.modal-header .btn.question-bookmark { align-self: center; }
 .btn.question-bookmark.is-set, .btn.question-bookmark.is-set:hover { color: #b58300; }
 [data-bs-theme="dark"] .btn.question-bookmark.is-set, [data-bs-theme="dark"] .btn.question-bookmark.is-set:hover { color: #f5b300; }
 /* Task Loop dialog: room for "minutes" in the time-unit lists. */

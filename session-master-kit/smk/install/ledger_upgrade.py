@@ -1,17 +1,23 @@
 """One-time conversion of the project ledger under the install recovery marker."""
-from contextlib import closing, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import datetime
 import hashlib
 from itertools import chain
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 import stat
 
 from smk.base import platform_compat
+from smk.base import side_files
 from smk.base.errors import KitError
 from smk.ledger import places
+try:
+	import smk_kit_loader as _KL
+except ImportError:
+	import kit_loader as _KL
 
 state_files = platform_compat.state_files()
 
@@ -399,12 +405,13 @@ class Upgrade:
 		"""Resolve ledger, view, plugin and recovery paths from the installation configuration."""
 		self.root, self.state = Path(target), Path(state)
 		self.config = config
-		self.recovery = Path(dest) / ".state" / "ledger-upgrade"
+		self.dest = Path(dest)
+		self.recovery = Path(_KL.kit_state(dest)) / "ledger-upgrade"
 		tooling = config.get("tooling", {})
 		self.questions = self.root / Path(tooling.get("questions_file", "docs/open-questions.md")).expanduser()
 		self.tasks = self.root / Path(tooling.get("tasks_file", "docs/open-tasks.md")).expanduser()
 		self.path = Path(places.configured_ledger(self.root, tooling, self.questions))
-		self.hashes = Path(str(self.path) + ".views.json")
+		self.hashes = Path(side_files.path(self.path, ".views.json"))
 		quality = config.get("model_quality")
 		location = quality.get("file") if isinstance(quality, dict) else None
 		self.quality = self.root / (location or "docs/model-quality.jsonl")
@@ -459,18 +466,45 @@ class Upgrade:
 		first = next(_rows(self.path), None)
 		if first is not None:
 			return first.get("v") != 2
-		if self.archives():
-			return True
-		if self.path.exists():
-			return self.quality.exists() or (self.state / "token-ledger.jsonl").exists()
-		return self.questions.exists() or self.tasks.exists() or self.quality.exists() or (self.state / "token-ledger.jsonl").exists()
+		sources = [self.quality, self.state / "token-ledger.jsonl"]
+		if not self.path.exists():
+			sources += [self.questions, self.tasks]
+		if not self.archives() and not any(path.exists() for path in sources):
+			return False
+		if self.config.get("tooling", {}).get("project_history"):
+			from smk.providers import files
+			with self._scope(P=files):	# no ledger is loaded here, and the lists of added projects are read
+				problem = places.lost_ledger()
+			if problem:
+				raise KitError(problem)
+		return True
+
+	@contextmanager
+	def _scope(self, **more):
+		"""The settings of the target for the ledger modules, without the variables of the calling session, which name files of its own project."""
+		from smk.ledger import host
+		from smk.project import Project
+		project = Project(str(self.root), str(self.recovery.parents[1]), self.config, str(self.state))
+		try:
+			registry = project.registry
+		except ValueError as ex:
+			raise KitError(str(ex)) from ex
+		names = ("MASTER_LEDGER_FILE", *places.LIST_VARIABLES.values())
+		saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+		try:
+			with host.read_scope(CONFIG=self.config, PROJECTS=registry, PROJECT_RECORD=project, REPO=str(self.root),
+			                     TOOLING=self.config.get("tooling", {}), PROJECT=str(self.root), STATE=str(self.state), **more):
+				yield
+		finally:
+			os.environ.update(saved)
 
 	def lock(self, stack):
 		"""Respect the registry, ledger, preference, assessment and progress writers' locks."""
-		for path, suffix in ((self.state / "master.json", ".flock"), (self.path, ".flock"),
-		                     (self.state / "task-priorities.json", ".lock"),
-		                     (self.state / "task-overrides.json", ".lock"), (self.quality, ".flock")):
-			stack.enter_context(state_files.locked(str(path), suffix=suffix))
+		stack.enter_context(state_files.locked(str(self.state / "master.json"), suffix=".flock"))
+		stack.enter_context(side_files.lock(self.path, suffix=".flock", old=(".views.json",)))
+		for name in ("task-priorities.json", "task-overrides.json"):
+			stack.enter_context(state_files.locked(str(self.state / name)))
+		stack.enter_context(side_files.lock(self.quality, suffix=".flock"))
 		db = self.db_path
 		if db.is_file():
 			try:
@@ -535,8 +569,8 @@ class Upgrade:
 				return
 			with ExitStack() as stack:
 				if self.db is None:
-					for target in (self.state / "master.json", self.path):
-						stack.enter_context(state_files.locked(str(target), wait=0, suffix=".flock"))
+					stack.enter_context(state_files.locked(str(self.state / "master.json"), wait=0, suffix=".flock"))
+					stack.enter_context(side_files.lock(self.path, 0, ".flock", (".views.json",)))
 				else:
 					# The migration still holds both file locks. Recheck with exclusive SQLite access.
 					self.db.close()
@@ -572,23 +606,49 @@ class Upgrade:
 		else:
 			print(f"Removed verified legacy progress database {path}")
 
+	def _changed(self, path, originals, written):
+		"""True when PATH was written after the upgrade: it holds neither its content of before nor what the upgrade wrote."""
+		if not path.exists():
+			return False
+		found = hashlib.sha256(path.read_bytes()).hexdigest()
+		return found not in (originals.get(str(path)), written.get(str(path)))
+
 	def restore(self):
-		"""Restore original output files from checksum-verified recovery copies."""
+		"""Restore original output files from checksum-verified recovery copies. When the ledger was written after an interrupted upgrade,
+		every file stays as it is and the recovery copies are kept aside; other changed files are kept as backups."""
 		manifest = self.recovery / "ready"
 		if manifest.exists():
 			originals = json.loads(manifest.read_bytes())
+			written = originals.pop("written", None)	# not from an installer before 15.1.0
+			if written is not None and self._changed(self.path, originals, written):
+				aside = f"{self.recovery}.kept-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
+				self.recovery.rename(aside)
+				print(f"{self.path} was written after an interrupted upgrade and stays as it is. The files saved before that upgrade are kept in {aside}")
+				return
 			paths = self.outputs + ((self.plugin,) if str(self.plugin) in originals else ())
-			for i, path in enumerate(paths):
-				if str(path) not in originals:
+			former = str(self.path) + ".views.json"	# the hashes of an installer before 15.1.0
+			lists = [Path(p) for p in originals if Path(p) not in paths and p != former]	# of the other projects
+			for i, path in enumerate([*paths, *lists]):
+				name = str(path)
+				if path == self.hashes and name not in originals:
+					name = former
+				if name not in originals:
 					raise KitError(f"Ledger recovery path changed: {path}")
-				checksum = originals[str(path)]
-				if checksum is None:
-					path.unlink(missing_ok=True)
-					continue
-				data = (self.recovery / str(i)).read_bytes()
-				if hashlib.sha256(data).hexdigest() != checksum:
+				checksum = originals[name]
+				if written is not None and path != self.hashes and self._changed(path, originals, written):
+					print(f"{path} was changed after an interrupted upgrade: kept as {side_files.keep(str(path), 'old')}")
+				data = (self.recovery / str(i)).read_bytes() if checksum else None
+				if data is not None and hashlib.sha256(data).hexdigest() != checksum:
 					raise KitError(f"Damaged ledger recovery copy for {path}")
-				state_files.write_file(str(path), data)
+				try:
+					if data is None:
+						path.unlink(missing_ok=True)
+					elif path not in lists or path.read_bytes() != data:
+						state_files.write_file(str(path), data)
+				except OSError as ex:
+					if path not in lists:
+						raise
+					print(f"WARNING: {path} was not restored ({ex}); the next write of the list renews it", flush=True)
 			manifest.unlink()
 		self.discard()
 
@@ -596,17 +656,21 @@ class Upgrade:
 		"""Remove the upgrade recovery directory."""
 		shutil.rmtree(self.recovery, ignore_errors=True)
 
-	def _save(self):
-		"""Back up output files and record their checksums in the recovery manifest."""
+	def _save(self, changes, lists=()):
+		"""Back up output files and the LISTS of the other projects and record their checksums in the recovery manifest, with those of the
+		CHANGES {path: data} to be written."""
+		if self.plugin_update:
+			changes = {**changes, self.plugin: self.plugin_update[1]}
 		originals = {}
 		paths = self.outputs + ((self.plugin,) if self.plugin_update else ())
-		for i, path in enumerate(paths):
+		for i, path in enumerate([*paths, *lists]):
 			if path.exists():
 				data = path.read_bytes()
 				state_files.write_file(str(self.recovery / str(i)), data)
 				originals[str(path)] = hashlib.sha256(data).hexdigest()
 			else:
 				originals[str(path)] = None
+		originals["written"] = {str(path): hashlib.sha256(data).hexdigest() for path, data in changes.items()}
 		state_files.write_file(str(self.recovery / "ready"), json.dumps(originals))
 
 	def _source(self):
@@ -657,9 +721,10 @@ class Upgrade:
 		return path.read_bytes(), records.active(staged)
 
 	def _views(self, events, facts):
-		"""Render task and question views with hashes after verifying task dependencies."""
+		"""Render task and question views with hashes after verifying task dependencies. When every project has its own lists, the views
+		hold the home's entries, and the last result has the arguments of views._write_added for the others."""
 		from smk.ledger import replay, views
-		hashes, changes = {}, {}
+		hashes, changes, kinds, added = {}, {}, {}, []
 		for kind, path, header, tail in (("q", self.questions, views.Q_HEAD, "Answered"),
 		                                 ("t", self.tasks, views.T_HEAD, "Done")):
 			author = {} if kind == "q" else None
@@ -670,14 +735,21 @@ class Upgrade:
 				replay.ledger_replay(kind, events, waits=before)
 				if {k: v[0] for k, v in before.items()} != {k: v[0] for k, v in waits.items()}:
 					raise KitError("Ledger conversion changed task dependencies")
+			record = views._own_lists(kind)
+			if record:
+				keys = list(record.registry.rows) if record.registry else ["home"]
+				parts = views._split(kind, opn, closed, author, facts, keys)
+				opn, closed, author = parts["home"]
+				path = Path(places._moved_list(kind) or path)
+				added += [(record, key, kind, parts[key]) for key in keys[1:]]
 			text = views._view_head(str(path), header) + "\n## Open\n\n" + "\n".join(opn)
 			text += f"\n## {tail}\n\n" + "\n".join(closed)
 			if author:
 				text += "\n## From author\n\n" + "\n".join(author.values())
 			changes[path] = text.encode("utf-8")
 			hashes[str(path)] = hashlib.sha256(changes[path]).hexdigest()
-		changes[self.hashes] = (json.dumps(hashes, indent=1) + "\n").encode("utf-8")
-		return changes
+			kinds[path] = kind
+		return changes, hashes, kinds, added
 
 	def apply(self):
 		"""Switch the progress plugin and ledger within the installer's recovery window."""
@@ -687,43 +759,62 @@ class Upgrade:
 			self._convert()
 		if self.plugin_update:
 			if not (self.recovery / "ready").exists():
-				self._save()
+				self._save({})
 			print(f"WARNING: Replacing {self.plugin} will overwrite local edits. No backup will remain after success.", flush=True)
 			state_files.write_file(str(self.plugin), self.plugin_update[1])
 			print(f"WARNING: Replaced {self.plugin}. Check whether you need to reapply customizations.")
 
 	def _convert(self):
 		"""Convert legacy data and replace ledger outputs within the recovery window."""
-		from smk.ledger import host
-		from smk.project import registry_of
-		projects = registry_of(str(self.recovery.parents[1]), self.config, str(self.state), str(self.root))
+		from smk.ledger import views
+		from smk.project import folders
 		procs = state_files.read_json(str(self.state / "procs.json"), [], list)
 		for proc in procs:
 			if isinstance(proc, dict) and isinstance(proc.get("status"), str) and proc["status"]:
 				proc["status"] = str(self.root / proc["status"])
-		with host.read_scope(CONFIG=self.config, PROJECTS=projects, REPO=str(self.root),
-		                     TOOLING=self.config.get("tooling", {}), read_procs=lambda: procs,
-		                     PROJECT=str(self.root), STATE=str(self.state)):
+		with self._scope(read_procs=lambda: procs):
 			events, archived = self._source()
 			data, facts = self._build(events, archived)
 			# Empty Markdown templates still require a ledger before the first command.
 			if not data:
 				if not self.path.exists() and (self.questions.exists() or self.tasks.exists()):
-					self._save()
+					self._save({self.path: b""})
 					state_files.write_file(str(self.path), b"")
 				return
-			changes = self._views(events, facts)
-		self._save()
-		hashes = json.loads(self.hashes.read_bytes()) if self.hashes.is_file() else {}
-		for path in (self.questions, self.tasks):
-			if path.exists():
-				old = path.read_bytes()
-				known = hashes.get(str(path))
-				if not self.path.exists() or (known and known != hashlib.sha256(old).hexdigest()):
-					backup = Path(str(path) + (".hand-edit.bak" if self.path.exists() else ".pre-ledger.bak"))
-					if not backup.exists():
-						state_files.write_file(str(backup), old)
-		for path, value in changes.items():
-			state_files.write_file(str(path), value)
-		state_files.write_file(str(self.path), data)
+			changes, new, kinds, added = self._views(events, facts)
+			known = next((p for p in (self.hashes, Path(str(self.path) + ".views.json")) if p.is_file()), None)
+			hashes = json.loads(known.read_bytes()) if known else {}
+			for path, kind in kinds.items():
+				if views._moved_home(kind) and views._foreign(kind, str(path), "home", hashes.get(str(path))):
+					del changes[path], new[str(path)]
+			lists = [path for path in changes if path not in self.outputs]
+			for record, key, kind, _ in added:
+				try:
+					path = Path(folders.list_file(key, kind, record))
+					if not views._foreign(kind, str(path), key, hashes.get(str(path))):
+						lists.append(path)
+				except (OSError, ValueError):
+					pass	# _write_added reports it
+			self._save({**changes, self.path: data}, lists)
+			for path in changes:
+				if path.exists():
+					old = path.read_bytes()
+					known = hashes.get(str(path))
+					own = views._own_lists(kinds[path])
+					changed = known != hashlib.sha256(old).hexdigest() and (old != changes[path] if own else known)
+					if not self.path.exists() or changed:
+						if not own:
+							side_files.keep(str(path), "hand-edit" if self.path.exists() else "pre-ledger", old)
+						elif not Path(views._backup_path(kinds[path], str(path), "home")).exists():
+							state_files.write_file(views._backup_path(kinds[path], str(path), "home"), old)
+			for args in added:
+				views._write_added(*args, hashes)
+			imported = [] if self.path.exists() else [os.path.abspath(path) for path in (self.questions, self.tasks) if path.exists()]
+			former = {**hashes, **dict.fromkeys(imported)}
+			hashes = {path: value for path, value in hashes.items() if Path(path) in lists}
+			changes[self.hashes] = (json.dumps({**hashes, **new}, indent=1) + "\n").encode("utf-8")
+			for path, value in changes.items():
+				state_files.write_file(str(path), value)
+			state_files.write_file(str(self.path), data)
+			views._name_former(former)
 		print(f"Converted {len(events)} ledger events and supporting records in {self.path}")

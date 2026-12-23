@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ledger_fixture as lf
 import dashfix as F
+import kit as tkit
 from dash_request import Client
 
 
@@ -119,6 +120,12 @@ class Routes(unittest.TestCase):
 			settings["providers_catalog"] = [{"id": "ollama", "model_discovery": "empty"}]
 			with patch.object(shared.M, "post", side_effect=OSError):
 				self.call("POST", path, body, 503)
+			with patch.object(shared.M, "post", return_value=1) as post:
+				for flags, sources in ((dict(semantic_docs=True), "Questions and docs"), (dict(semantic_docs=True, semantic_questions=False), "docs")):
+					dashboard_settings._read_general_settings.return_value = {**settings, **flags}
+					self.call("POST", path, body, 201)
+					self.assertIn(f"set up semantic search for {sources}. ", post.call_args.args[1])
+			dashboard_settings._read_general_settings.return_value = settings
 			result = self.call("POST", path, body, 201)
 		inbox = self.call("GET", "/inbox")
 		self.assertEqual(inbox["total"], before + 1)
@@ -126,7 +133,7 @@ class Routes(unittest.TestCase):
 		self.assertEqual(msg["id"], result["inbox_post"])
 		self.assertEqual(msg["from"], "dashboard")
 		self.assertTrue(msg["unread"])
-		self.assertIn("Install qwen3-embedding:4b-q8_0", msg["text"])
+		self.assertIn("set up semantic search for Questions. Install qwen3-embedding:4b-q8_0", msg["text"])
 		self.assertIn("start local Ollama", msg["text"])
 
 	def test_project_view_settings(self):
@@ -426,6 +433,8 @@ class Routes(unittest.TestCase):
 			self.assertEqual(rows.pop("task_review")["seconds"], 3600)
 			self.assertFalse(rows["completion"]["enabled"])
 			self.assertIsNone(rows["task:daily"]["seconds"])
+			self.assertEqual({k: r["min_seconds"] for k, r in rows.items() if "min_seconds" in r},
+			                 {"task:kit-enhancements": 300, "task:question-review": 300})
 			self.assertEqual(rows["task:question-review"]["kind"], "special")
 			rows["ready"].update(enabled=False, seconds=900)
 			rows["custom_project"]["enabled"] = False
@@ -455,17 +464,39 @@ class Routes(unittest.TestCase):
 			for key, bad in [("ready", None), ("ready", {"kind": "reminder"}), ("stalled", {"text": "replace"}),
 			                 ("ready", {"source": "user"}), ("custom_one", {"source": "plugin: fake"}),
 			                 ("completion", {"enabled": 0}), ("doc_consolidation", {"seconds": 1}),
-			                 ("task:daily", {"seconds": 3600}), ("task:kit-enhancements", {"seconds": 60}),
-			                 ("custom_one", {"seconds": True}), ("custom_one", {"seconds": 0}),
+			                 ("task:daily", {"seconds": 3600}), ("task:kit-enhancements", {"seconds": 299}),
+			                 ("task:kit-enhancements", {"seconds": 600.5}), ("task:kit-enhancements", {"min_seconds": 60}),
+			                 ("task:kit-enhancements", {"title": "Other"}),
+			                 ("task:question-review", {"seconds": 299}), ("custom_one", {"min_seconds": 1}),
+			                 ("custom_one", {"seconds": True}), ("custom_one", {"seconds": 0}), ("custom_one", {"unit": 60}),
 			                 ("task:question-review", None)]:
 				test = dict(result)
 				original = test.pop(key)
 				if bad:
 					test[key] = dict(original, **bad)
-				self.call("PATCH", route, {"rows": list(test.values())}, 422)
+				error = self.call("PATCH", route, {"rows": list(test.values())}, 422)
+				if bad and "min_seconds" in bad:
+					self.assertIn("lowest interval", error["message"])
 			self.call("PATCH", route, {"rows": saved["rows"] + [custom]}, 422)
 			self.call("PATCH", route, {"rows": [], "unrelated": 0}, 400)
 			self.assertEqual(path.read_bytes(), before)
+			for seconds in (600, 300, 7200):
+				result["task:kit-enhancements"]["seconds"] = seconds
+				saved = self.call("PATCH", route, {"rows": list(result.values())})
+				self.assertEqual(saved["rows"], list(result.values()))
+				loaded, warnings = nudges.recurring_nudges.settings(nudges.effective_config(cfg, json.loads(path.read_bytes())))
+				self.assertEqual(([round(e["every_hours"] * 3600) for e in loaded if "every_hours" in e], warnings), ([86400, seconds], []))
+			for seconds, want in ((299, 86400), (300, 300)):	# an override in the project config follows the same limit
+				project = {"task_loop": {"recurring": schedules, "nudges": {"task:kit-enhancements": {"seconds": seconds}}}}
+				self.assertEqual([r["seconds"] for r in nudges.rows(project, {}) if r["id"] == "task:kit-enhancements"], [want])
+			result["custom_one"]["seconds"] = 1	# reminders keep their limit of one second
+			self.assertEqual(self.call("PATCH", route, {"rows": list(result.values())})["rows"], list(result.values()))
+			lowest = {"task_loop": {"recurring": [{"id": "a", "text": "t", "every_hours": 0.0833}, {"id": "b", "text": "t"}]}}
+			self.assertEqual({r["id"]: r["seconds"] for r in nudges.rows(lowest, {}) if "min_seconds" in r}, {"task:a": 300, "task:b": 86400})
+			loaded, warnings = nudges.recurring_nudges.settings(nudges.effective_config(lowest, {"task_loop_nudges": {"task:b": {"seconds": 600}}}))
+			self.assertEqual(([(e["id"], round(e["every_hours"] * 3600)) for e in loaded], warnings), ([("a", 300), ("b", 600)], []))
+			without = [{k: v for k, v in r.items() if k != "min_seconds"} for r in result.values()]
+			self.assertEqual(self.call("PATCH", route, {"rows": without})["rows"], list(result.values()))
 			del result["custom_one"], result["task:daily"]
 			after = self.call("PATCH", route, {"rows": list(result.values())})
 			self.assertEqual(after["rows"], list(result.values()))
@@ -530,11 +561,11 @@ class Routes(unittest.TestCase):
 			self.assertFalse(self.call("PATCH", "/settings", {key: False})[key])
 			self.assertFalse(settings._read_general_settings(search_only=True)[key])
 			panel = self.call("GET", "/panels/sqlite")
-			self.assertEqual((panel[key], panel["semantic_docs"], panel["semantic_questions"]), (False, True, True))
+			self.assertEqual((panel[key], panel["semantic_docs"], panel["semantic_questions"]), (False, False, True))
 			changed.assert_not_called()
-			self.assertFalse(self.call("PATCH", "/settings", {"semantic_docs": False})[key])
+			self.assertFalse(self.call("PATCH", "/settings", {"semantic_docs": True})[key])
 			self.assertTrue(self.call("PATCH", "/settings", {key: True})[key])
-			self.assertFalse(self.call("GET", "/panels/sqlite")["semantic_docs"])
+			self.assertTrue(self.call("GET", "/panels/sqlite")["semantic_docs"])
 
 	def test_semantic_switches(self):
 		"""Separate project defaults and local switches survive saves and reject non-boolean input."""
@@ -544,6 +575,18 @@ class Routes(unittest.TestCase):
 			self.addCleanup(path.write_bytes, path.read_bytes())
 		else:
 			self.addCleanup(path.unlink, missing_ok=True)
+		path.write_text(json.dumps({"follow_master_only": False, "enabled_providers": ["ollama"]}), encoding="utf-8")
+		for configured, docs in (({}, False), ({"semantic_docs": True}, True), ({"semantic_docs": False}, False)):
+			with patch.dict(self.client.api.D.M.CONFIG, general_settings=configured):
+				self.assertEqual(settings._read_general_settings(search_only=True)["semantic_docs"], docs)
+				self.assertEqual(question_search.embedding_plan()[1:], (True, docs))
+		with patch.dict(self.client.api.D.M.CONFIG, general_settings={}), \
+		     patch.object(embedding_queue, "settings_changed") as changed:
+			self.call("PATCH", "/settings", {"semantic_docs": False})
+			changed.assert_not_called()
+			self.call("PATCH", "/settings", {"semantic_docs": True})
+			changed.assert_called_once()
+			self.assertEqual(question_search.embedding_plan()[1:], (True, True))
 		path.write_text(json.dumps({"follow_master_only": False, "enabled_providers": ["ollama"]}), encoding="utf-8")
 		with patch.dict(self.client.api.D.M.CONFIG, general_settings={"semantic_docs": False}), \
 		     patch.object(embedding_queue, "settings_changed") as changed:
@@ -789,17 +832,18 @@ class Routes(unittest.TestCase):
 			for server in (first, second):
 				server.drain.assert_called_once()
 				server.server_close.assert_called_once()
-			self.assertFalse((Path(F.KIT) / ".state" / "dashboard-8123.pid").exists())
+			self.assertFalse((Path(tkit.kit_state(F.KIT)) / "dashboard-8123.pid").exists())
 
 	def test_existing_server(self):
 		"""A remembered port is only a hint. A live PID must also serve this project."""
 		import dashboard as d
-		with patch.object(d, "KIT_DIR", F.TMP), patch.object(d.PC, "pid_alive", return_value=True), \
+		with patch.object(d.PC, "pid_alive", return_value=True), \
 		     patch.object(d.PC, "command_line_of", return_value="dashboard.py"), patch("urllib.request.urlopen") as get:
-			state = Path(F.TMP) / ".state"
-			state.mkdir(exist_ok=True)
+			state = Path(tkit.kit_state(F.KIT))
+			state.mkdir(parents=True, exist_ok=True)
 			marker = state / "dashboard-8012.pid"
 			marker.write_text("123")
+			self.addCleanup(marker.unlink)
 			response = get.return_value.__enter__.return_value
 			response.read.return_value = b'{"data":{"project":"other","project_key":"other"}}'
 			self.assertIsNone(d.running_dashboard())

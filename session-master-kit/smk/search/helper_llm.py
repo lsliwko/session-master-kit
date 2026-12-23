@@ -183,8 +183,8 @@ def base_url(cfg):
 def state_dir(project, config):
 	"""Return the kit state folder of PROJECT: $SESSION_MASTER_DIR (or a provider alias), else config "state_dir", else the default."""
 	P = _providers()
-	if P is None:	# standalone copy without providers/: the kit's local state folder
-		return os.path.join(os.path.abspath(project), "session-master-kit", ".state")
+	if P is None:	# standalone copy without providers/: the default state folder
+		return os.path.join(os.path.expanduser("~"), ".cache", "claude-master", os.path.basename(os.path.abspath(project)))
 	return P.state_dir(project, config if isinstance(config, dict) else {})
 
 
@@ -654,13 +654,17 @@ def _embed_db(state, path=None, timeout=10):
 	path = path or paths.embedding(".", {}, state)
 	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 	c = sqlite3.connect(path, timeout=timeout)
-	c.execute("pragma journal_mode=wal")
-	c.execute("create table if not exists emb(key text primary key, model text, dim int, vec blob, ts real)")
-	# Keep five-column inserts working for older writers. Trust a unit marker only
-	# while it matches the exact bytes, even after an in-place replacement.
-	c.execute("create table if not exists emb_unit(key text primary key, checksum blob) without rowid")
-	c.execute("create trigger if not exists emb_unit_delete after delete on emb "
-	          "begin delete from emb_unit where key=old.key; end")
+	try:
+		c.execute("pragma journal_mode=wal")
+		c.execute("create table if not exists emb(key text primary key, model text, dim int, vec blob, ts real)")
+		# Keep five-column inserts working for older writers. Trust a unit marker only
+		# while it matches the exact bytes, even after an in-place replacement.
+		c.execute("create table if not exists emb_unit(key text primary key, checksum blob) without rowid")
+		c.execute("create trigger if not exists emb_unit_delete after delete on emb "
+		          "begin delete from emb_unit where key=old.key; end")
+	except BaseException:
+		c.close()	# an open handle stops Windows from moving a damaged file aside
+		raise
 	return c
 
 

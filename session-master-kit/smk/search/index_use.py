@@ -317,9 +317,11 @@ def query_connection(path, connect, refresh, args):
     try:
         conn = sqlite3.connect(uri, uri=True)
         conn.execute("select count(*) from sqlite_master")
-    except sqlite3.OperationalError:
+    except BaseException as exc:
         if conn is not None:
             conn.close()
+        if not isinstance(exc, sqlite3.OperationalError):
+            raise
         # A checkpointed WAL database may require a writable directory for missing sidecars.
         if os.path.exists(str(db) + "-wal") and os.path.getsize(str(db) + "-wal"):
             raise

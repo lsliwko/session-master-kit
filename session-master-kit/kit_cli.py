@@ -87,9 +87,9 @@ def _port_open(port):
 		return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _running_dashboard(state, project):
-	"""Discover dashboards for read-only installation notices."""
-	return ownership.find(state, project)
+def _running_dashboard(kit, project, states):
+	"""Discover dashboards with records in STATES for read-only installation notices."""
+	return ownership.find(kit, project, states=states)
 
 
 def _stop_dashboard(port, pidfile, project):
@@ -161,18 +161,18 @@ def cmd_dashboard(args):
 		port = int(opts["--port"]) if opts.get("--port") else None	# None: the first free port from 8765
 	except ValueError:
 		sys.exit("--port needs a number")
-	dash = os.path.join(os.path.dirname(master), "dashboard.py")
-	state = os.path.join(os.path.dirname(master), ".state")
-	env = _child_env(os.path.dirname(master), project)
+	kit = os.path.dirname(master)
+	dash = os.path.join(kit, "dashboard.py")
+	env = _child_env(kit, project)
 	if port is not None and not 1 <= port <= 65535:
 		sys.exit("--port must be between 1 and 65535")
 	argv = [sys.executable, "-I", dash] + (["--port", str(port)] if port is not None else [])
 	if opts.get("--foreground") and not opts.get("--stop"):
 		return subprocess.call(argv, env=env)
 	try:
-		with ownership.transition(state):
+		with ownership.transition(kit) as state:
 			if opts.get("--stop"):
-				found = ownership.records(state) if port is None else [(port, ownership.marker(state, port))]
+				found = [r for r in ownership.records(*ownership.folders(kit)) if port in (None, r[0])] or ([(port, ownership.marker(state, port))] if port else [])
 				if not found:
 					print("no dashboard of this project recorded")
 					return 1
@@ -180,7 +180,7 @@ def cmd_dashboard(args):
 				if not code and not opts.get("--takeover"):	# a stop by hand: the master services leave it stopped
 					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
 				return code
-			running = ownership.find(state, project, port, starting=True)
+			running = ownership.find(kit, project, port, starting=True)
 			if not running and port is None and not opts.get("--own"):	# --own: the project's server, the one writer of its ledger
 				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
 			if running:
@@ -266,7 +266,7 @@ def cmd_server(args):
 			print("SMK server not running: no installed kit in %s (%s)" % (project, ex))
 			return 1
 		port = opts.get("--port")
-		running = ownership.find(os.path.join(kit, ".state"), project, *([int(port)] if port and port.isdigit() else []))
+		running = ownership.find(kit, project, *([int(port)] if port and port.isdigit() else []))
 		if running and PC.pid_alive(running[1]):
 			print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
 			return 0
@@ -327,8 +327,7 @@ def cmd_server(args):
 		return fail("damaged ledger line %s" % report["ledger_bad_line"].split(":", 1)[0], "restore the ledger file from git or fix that line")
 	if str(report.get("database_check", "ok")) not in ("ok",):
 		log.add("damaged database: moved aside on the next write and rebuilt from the ledger")
-	state_kit = os.path.join(kit, ".state")
-	running = ownership.find(state_kit, project)
+	running = ownership.find(kit, project)
 	if running:
 		log.add("already running: pid %d port %d" % (running[1], running[0]))
 		log.finish(True, "already running at http://127.0.0.1:%d (pid %d)" % (running[0], running[1]))
@@ -355,9 +354,9 @@ def cmd_server(args):
 	def may_run():
 		"""False when no server of the project lives and no other start is under way: waiting cannot help."""
 		try:
-			with PC.state_files().locked(os.path.join(state_kit, "dashboard"), wait=0):
+			with ownership.transition(kit, wait=0):
 				return any(ownership.state_of(ownership.read(path), number, project, os.path.join(kit, "dashboard.py")) != "dead"
-				           for number, path in ownership.records(state_kit))
+				           for number, path in ownership.records(*ownership.folders(kit)))
 		except OSError:	# another start holds the lock
 			return True
 
@@ -365,7 +364,7 @@ def cmd_server(args):
 		"""The running server of the project within SECONDS (its ownership probe can miss a busy, just started server); else None."""
 		until = time.monotonic() + seconds
 		while True:
-			found = ownership.find(state_kit, project)
+			found = ownership.find(kit, project)
 			if found and PC.pid_alive(found[1]):
 				return found
 			if time.monotonic() >= until or not may_run():
@@ -380,7 +379,7 @@ def cmd_server(args):
 			print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
 			return 0
 	if code:
-		tail = ""
+		tail, state_kit = "", _KL.kit_state(kit)
 		for name in sorted((n for n in os.listdir(state_kit) if n.startswith("dashboard-") and n.endswith(".log")), key=lambda n: os.path.getmtime(os.path.join(state_kit, n)))[-1:]:
 			with open(os.path.join(state_kit, name), encoding="utf-8", errors="replace") as f:
 				tail = f.read()[-6000:]

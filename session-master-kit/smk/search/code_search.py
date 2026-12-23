@@ -53,7 +53,8 @@ import argparse, bisect, json, os, re, sqlite3, sys, time
 from smk.base.errors import KitError
 from smk import readers as READERS
 from smk.base import platform_compat as PC
-from smk.search import catalog, copy_index, paths, queries, scan_pool
+from smk.project import folders
+from smk.search import catalog, copy_index, moved, paths, queries, scan_pool
 try:
     import smk_kit_loader as _KL
 except ImportError:
@@ -95,6 +96,7 @@ def find_project():
     return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
 
 
+copy_index.select_project(PROJECTS)
 COPY = copy_index.target(find_project, KIT_DIR)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
 if PROJECTS and __name__ == "__main__" and not COPY:
     PROJECTS.search_cli(os.path.join(KIT_DIR, "code-search.py"), sys.argv)
@@ -201,10 +203,15 @@ def load_config(root, cfg_file=None):
         raise KitError(f"cannot read config {cfg_file}", code=2)
 
 
+_BUILD = None  # T1431: the new database while the index of a moved project is rebuilt
+
+
 def db_path(project=None):
     """Path of the code index database ($CODE_SEARCH_DB, the configured `db`, else code.sqlite in the shared rag folder); creates its folder.
 
     In copy mode the copy's own index, unless PROJECT asks for the project's index."""
+    if _BUILD and project is None:
+        return _BUILD
     if COPY and project is None:
         return COPY.db("code")
     project = project or ROOT
@@ -220,9 +227,10 @@ def connect(create=True, timeout=30):
     if not CFG and ROOT == ".":
         load_config(find_project())
     c = sqlite3.connect(db_path(), timeout=timeout)
-    # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
-    c.execute("pragma journal_mode=wal")
-    c.executescript("""
+    try:
+        # 9.4.0: one index shared by the master and all agents: WAL lets searches read while another agent re-indexes
+        c.execute("pragma journal_mode=wal")
+        c.executescript("""
     create table if not exists files(path text primary key, mtime real, kind text);
     create table if not exists sym(id integer primary key, path text, module text, line int, kind text, name text, owner text, sig text, doc text);
     create index if not exists sym_name on sym(name);
@@ -243,7 +251,10 @@ def connect(create=True, timeout=30):
     create index if not exists dent_path on dent(path);
     create virtual table if not exists dfts using fts5(name, owner, sig, text, tokenize='unicode61');
     """)
-    c.executescript(data_module().SOURCE_SCHEMA)
+        c.executescript(data_module().SOURCE_SCHEMA)
+    except BaseException:
+        c.close()	# an open handle stops Windows from moving a damaged file aside
+        raise
     return c
 
 
@@ -260,11 +271,18 @@ def module_of(rel):
     return rel.split("/", 1)[0] if "/" in rel else ""
 
 
-def find_files(root):
+def history_excludes():
+    """The pattern of the project's own copy of its ledger history: never a source, whatever the configuration selects."""
+    from smk import project as smk_project
+    pattern = smk_project.folders.list_excludes(PROJECTS.current() if PROJECTS else "home", smk_project.make(KIT_DIR), lists=False)
+    return [re.compile(pattern)] if pattern else []
+
+
+def find_files(root, stats=None):
     """Discover each path once, with all of the parsers requested for it."""
     m = data_module()
-    dirs = {d.lower() for d in CFG.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)} | {".git", ".hg", ".svn"} | ({".state"} if COPY else set())
-    excludes = m.source_excludes(CFG)
+    dirs = {d.lower() for d in CFG.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)} | {".git", ".hg", ".svn", folders.TEMP} | ({".state"} if COPY else set())
+    excludes = m.source_excludes(CFG) + history_excludes()
     selection = m.source_selection(CFG)
     roots = CFG.get("roots", ["."])
     data = CFG.get("data_files") or {}
@@ -280,12 +298,12 @@ def find_files(root):
         dsel = {ext.lower() for ext in (data.get("extensions") or READERS.REFERENCE_EXTENSIONS)}
     einc = m.compile_patterns(dc, "include_regex", "code_search.data_entries") if dc else []
     eexc = m.compile_patterns(dc, "exclude_regex", "code_search.data_entries") if dc else []
-    files = {path: "code" for path in m.walk_sources(root, rebase(roots), selection, dirs, excludes, lead)}
+    files = {path: "code" for path in m.walk_sources(root, rebase(roots), selection, dirs, excludes, lead, stats)}
     if dsel is not None:
-        for path in m.walk_sources(root, rebase(data.get("roots", roots)), (dsel, (), dinc), dirs, excludes + dexc, lead):
+        for path in m.walk_sources(root, rebase(data.get("roots", roots)), (dsel, (), dinc), dirs, excludes + dexc, lead, stats):
             files[path] = files[path] + "+data" if path in files else "data"
     if dc:
-        for path in m.walk_sources(root, rebase(dc["roots"] or roots), (set(dc["extensions"]), (), einc), dirs, excludes + eexc, lead):
+        for path in m.walk_sources(root, rebase(dc["roots"] or roots), (set(dc["extensions"]), (), einc), dirs, excludes + eexc, lead, stats):
             if m.wanted_name(path, dc):
                 files[path] = files[path] + "+dent" if path in files else "dent"
     return files.items()
@@ -398,7 +416,10 @@ def cmd_index(a, quiet=False, paths=None, timeout=30):
     force_root = getattr(a, "force_root", False)
     if not force_root and _registry().is_home_or_parent(root):
         raise KitError(f"refused: {root} is the home directory or one of its ancestors. Pass --force-root to index it.", code=2)
+    moved.require_readable(root)  # T1431
     load_config(root, a.config)
+    if paths is None and not force_root and _rebuild_moved(lambda: cmd_index(a, quiet, None, timeout)):  # T1431
+        return
     from contextlib import closing
     m = data_module()
     limit = m.source_limit(CFG)
@@ -424,7 +445,8 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
               f"for a separate index, or pass --force-root to replace it.", code=2)
     if foreign:
         c.execute("delete from meta where k='schema'")
-    files = find_files(root)  # Validate patterns even if the index is empty or the scan is partial.
+    stats = {}
+    files = find_files(root, stats)  # Validate patterns even if the index is empty or the scan is partial.
     t0 = time.time()
     sig = index_signature()
     old = (c.execute("select v from meta where k='config'").fetchone() or (None,))[0]
@@ -434,7 +456,8 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     if paths is not None and (foreign or not same_root or old != sig or parser_changed):
         raise ValueError("full scan required after a root, configuration or parser change")
     catalog.ensure_file_stamps(c)
-    if foreign or not same_root or version != SCHEMA or parser_changed or content_settings(old_cfg) != content_settings(CFG):
+    rebuild = foreign or not same_root or version != SCHEMA or parser_changed or content_settings(old_cfg) != content_settings(CFG)
+    if rebuild:
         for t in ("files", "sym", "cls", "ref", "fts", "dent", "dfts", "source_span", "source_fts"):
             c.execute("delete from " + t)
     c.execute("insert or replace into meta values('root', ?)", (root,))
@@ -447,6 +470,8 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     if paths is not None:
         files = [(f, kind) for f, kind in files if f in paths]
         known_all.intersection_update(paths)
+    snapshot = catalog.Snapshot(c, getattr(a, "quick", False), rebuild)
+    fresh = {rel for rel, kind in files if snapshot.unchanged(rel, stats.get(rel), kind, known.get(rel, (None,))[0])}
     dc = data_cfg()
     nf = ns = 0
     reused = 0
@@ -454,18 +479,27 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
     m = data_module()
     skipped = 0
     # a full scan of a filled index reads and hashes every file: a pool does that part, the loop below only reads the files that changed
-    pooled = scan_pool.scan([os.path.join(root, rel) for rel, _ in files], limit) if paths is None and known else {}
+    pooled = scan_pool.scan([os.path.join(root, rel) for rel, _ in files if rel not in fresh], limit) if paths is None and known else {}
     for rel, kind in files:
-        path = os.path.join(root, rel)
+        if rel in fresh:  # not opened: as recorded at its last read (without a row: too large or binary then)
+            if rel in known:
+                cur.add(rel)
+                reused += 1
+            continue
+        path, found = os.path.join(root, rel), kind
         state, pooled_stamp = pooled.get(path, (None, None))
         if state == scan_pool.GONE or state == scan_pool.SKIP:
+            if state == scan_pool.SKIP:
+                snapshot.record(rel, stats.get(rel), found, None)
             continue
         if state == scan_pool.BIG:
+            snapshot.record(rel, stats.get(rel), found, None)
             skipped += 1
             continue
         if state == scan_pool.OK:
             old_file = known.get(rel)
             if old_file and old_file[0] == pooled_stamp and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+                snapshot.record(rel, stats.get(rel), found, pooled_stamp)
                 cur.add(rel)
                 reused += 1
                 continue
@@ -474,6 +508,7 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
         except OSError:
             continue
         if stat.st_size > limit:
+            snapshot.record(rel, stats.get(rel), found, None)
             skipped += 1
             continue
         try:
@@ -482,11 +517,13 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
         except OSError:
             continue
         if len(raw) > limit or b"\0" in raw:
+            snapshot.record(rel, stats.get(rel), found, None)
             continue
         cur.add(rel)
         stamp = catalog.file_stamp(stat, raw)
         old_file = known.get(rel)
         if old_file and catalog.same_content(old_file[0], stamp, bool(COPY)) and old_file[1].replace("dentbad", "dent").replace("dentbig", "dent") == kind:
+            snapshot.record(rel, stats.get(rel), found, old_file[0])
             reused += 1
             continue
         drop(c, rel)
@@ -515,6 +552,7 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
                 else:
                     ns += store_entries(c, rel, result.data)
         c.execute("insert or replace into files values(?,?,?,?)", (rel, stat.st_mtime, kind, stamp))
+        snapshot.record(rel, stats.get(rel), found, stamp)
         nf += 1
     removed = known_all - cur
     for rel in removed:
@@ -525,7 +563,8 @@ def _index_files(c, a, root, force_root, quiet, paths, limit):
         c.execute("insert or replace into meta values('last_index', ?)", (str(time.time()),))
     a.index_metrics = {"reused": reused, "changed": nf, "removed": len(removed)}
     catalog.update(c, root, PROJECTS.current() if PROJECTS else "home", catalog.settings(CFG, False),
-                   paths, a.index_metrics)
+                   paths, a.index_metrics, snapshot)
+    snapshot.finish(paths is None)
     c.commit()
     tot = c.execute("select count(*) from sym").fetchone()[0]
     if quiet:
@@ -963,12 +1002,35 @@ def _copy_prepare():
           f"{PC.format_seconds(time.time() - t0)}", file=sys.stderr)
 
 
+def _rebuild_moved(build, refusal=None):
+    """T1431: replace the index of a project whose folder changed, by BUILD() into a new database (see moved.rebuild)."""
+    if not PROJECTS or COPY or _BUILD:
+        return False
+    db = db_path()
+    if os.environ.get("CODE_SEARCH_DB") and PROJECTS.current() == "home":
+        refusal = refusal or "CODE_SEARCH_DB is set"
+    if foreign_index(moved.stored(db)):
+        refusal = refusal or "not this kit's index"
+
+    def into(new):
+        global _BUILD
+        _BUILD = new
+        try:
+            build()
+        finally:
+            _BUILD = None
+    return moved.rebuild(PROJECTS, lambda: _registry().project_registry(KIT_DIR), db, into, refusal)
+
+
 def ready(a):
     """Open the index for a search, allowing a read-only copy in restricted environments."""
     if COPY:
         _copy_prepare()
     elif not CFG and ROOT == ".":
         load_config(find_project())
+    if PROJECTS and getattr(a, "cmd", None) != "stats":  # T1431: never answer from another folder's index
+        args = argparse.Namespace(root=PROJECTS.folder(PROJECTS.current()), config=None, force_root=False)
+        _rebuild_moved(lambda: cmd_index(args, quiet=True), "--no-index" if getattr(a, "no_index", False) else None)
     usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
     return usage.query_connection(db_path(), connect, refresh, a)
 
@@ -988,7 +1050,7 @@ def refresh(a, c):
         return  # Other existing configuration changes still use the explicit index command.
     if version == SCHEMA and old == CFG and meta.get("parser_sig") == parser_sig() and time.time() - float(meta["last_index"]) <= FRESH_SECONDS:
         return
-    args = argparse.Namespace(root=root, config=cfg_file, force_root=False)
+    args = argparse.Namespace(root=root, config=cfg_file, force_root=False, quick=True)
     cmd_index(args, quiet=True)
     a.index_metrics = args.index_metrics
 
@@ -1005,7 +1067,7 @@ def parse_args(argv=None):
     labels = ", ".join(r.LABEL for r in READERS.iter_readers() if "callers" in r.SUPPORTS)
     ap = argparse.ArgumentParser(description=__doc__ + "\nCallers by name: " + labels, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.set_defaults(f=cmd_index)
+    p = sp.add_parser("index"); p.add_argument("--root"); p.add_argument("--config"); p.add_argument("--force-root", action="store_true"); p.add_argument("--quick", action="store_true", help=argparse.SUPPRESS); p.set_defaults(f=cmd_index)
     p = sp.add_parser("q"); p.add_argument("text"); p.add_argument("-k", type=int, default=12); add_data_filter(p); p.set_defaults(f=cmd_q)
     add_source_commands(sp)
     queries.add(sp, "writers", cmd_writers, 30)

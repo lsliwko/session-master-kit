@@ -10,19 +10,71 @@ from smk.base.flat import submod as _submod
 from smk.cli import helptext
 from smk.cli import main
 from smk.pluginhost import loader
+from smk.project import settings
 from smk.session import home
 from smk.session.home import P
 
 
 def cmd_projects(name, a):
 	"""projects: the local project registry as JSON, with the hard-rules file, docs and tools folders that apply to each project."""
-	if not home.PROJECTS:
-		print(json.dumps({"home": {"folder": home.PROJECT}}, indent=2))
+	if a == ["check"]:
+		_check_projects()
 		return
-	rules = _submod("hard_rules")
-	rows = {k: dict(row, hard_rules_path=rules.rules_path(k), docs_path=home.PROJECTS.place(k, "docs"),
-	                tools_path=home.PROJECTS.place(k, "tools")) for k, row in home.PROJECTS.rows.items()}
+	if a:
+		_add_project(a)
+		return
+	_submod("ledger").project_names()	# a bad list of names is reported here, in one line
+	rows = {"home": {"folder": home.PROJECT}}
+	if home.PROJECTS:
+		rules = _submod("hard_rules")
+		rows = {k: dict(row, hard_rules_path=rules.rules_path(k), docs_path=home.PROJECTS.place(k, "docs"),
+		                tools_path=home.PROJECTS.place(k, "tools")) for k, row in home.PROJECTS.rows.items()}
+		for k, row in home.PROJECTS.rows.items():
+			if k != "home":
+				settings.check(k, row)	# names wrong settings
+	from smk.project import names
+	listed = names.of(home.CONFIG, home.PROJECT)
+	for row in listed.rows if listed else ():	# names without a folder have no registry row
+		rows.setdefault(row["key"], {}).update(name=row["name"], aliases=row["aliases"])
 	print(json.dumps(rows, indent=2))
+
+
+def _check_projects():
+	"""projects check: list the tasks and questions whose project name and stored folder ID disagree; nothing is written."""
+	from smk.project import names
+	listed = _submod("ledger").project_names()
+	if not listed:
+		print("No list of project names: nothing to check.")
+		return
+	items = {}
+	for fact in _submod("ledger").ledger_events(False):
+		if fact["kind"] in ("t", "q"):
+			key = (fact["kind"], fact["id"])
+			items[key] = (fact.get("project") or items.get(key, ("",))[0], fact.get("project_id", "home"))
+	lines = names.mismatches(listed, items, _submod("ledger").PROJECT_UNDECIDED)
+	for line in lines:
+		print(line)
+	print("%d of %d tasks and questions disagree (nothing was changed)." % (len(lines), len(items)))
+	if lines:
+		sys.exit(1)
+
+
+def _add_project(args):
+	"""projects add NAME [--alias A]... [--folder DIR]: store a project name, more aliases or its folder in the settings."""
+	rest, aliases, folder = list(args[1:]), [], None
+	while "--alias" in rest and rest.index("--alias") + 1 < len(rest):
+		at = rest.index("--alias")
+		aliases.append(rest[at + 1])
+		del rest[at:at + 2]
+	if "--folder" in rest and rest.index("--folder") + 1 < len(rest):
+		at = rest.index("--folder")
+		folder = rest[at + 1]
+		del rest[at:at + 2]
+	if args[0] != "add" or len(rest) != 1 or rest[0].startswith("--"):
+		sys.exit("usage: master.py projects [check | add NAME [--alias A]... [--folder DIR]]")
+	from smk.project import names
+	name, path = names.add(home.PROJECT, home.KIT_DIR, rest[0], aliases, folder)
+	print(f"Stored project {name!r} in {path}. A running dashboard reads it after a restart.")
 
 
 def cmd_plugin_api(name, a):

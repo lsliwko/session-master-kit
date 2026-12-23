@@ -191,6 +191,25 @@ rc, out, err = run("improvements", "queue")
 check(rc == 0 and not out.strip(), "repeated idle sweep creates no duplicate tasks", out, err)
 tasks = (PROJECT / "docs" / "open-tasks.md").read_text(encoding="utf-8")
 check("First instruction" in tasks and "Second <instruction>" in tasks, "linked task contains both comments")
+# The notes follow the folder table once the file was moved there, and stay protected in the new place.
+MOVED = PROJECT / "docs" / "tasks" / NOTES.name
+CONFIG_FILE = PROJECT / "session-master-kit" / "session-master-config.json"
+config = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+CONFIG_FILE.write_text(json.dumps(dict(config, folders={"tasks": "docs/tasks"})), encoding="utf-8")
+rc, out, err = run("improvements", "comment", "MI-0003", "--text", "before the move")
+check(rc == 0 and NOTES.exists() and not MOVED.exists(), "notes stay in one file until they are moved", out, err)
+MOVED.parent.mkdir()
+NOTES.rename(MOVED)
+rc, out, err = run("improvements", "comment", "MI-0003", "--text", "after the move")
+check(rc == 0 and b"after the move" in MOVED.read_bytes() and not NOTES.exists(), "notes are kept in the folder of the table", out, err)
+NOTES = MOVED
+lock = (STATE / "master.json").read_text(encoding="utf-8")
+with subprocess.Popen([sys.executable, "-I", "-c", "input()"], stdin=subprocess.PIPE) as other:	# another live session is the master
+	(STATE / "master.json").write_text(json.dumps(dict(json.loads(lock), pid=other.pid)), encoding="utf-8")
+	rc, out, err = run("hook", data=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(MOVED), "content": ""}, "cwd": str(PROJECT), "session_id": "s"}))
+	other.communicate(b"\n")
+(STATE / "master.json").write_text(lock, encoding="utf-8")
+check(rc == 2 and MOVED.name in err, "the moved notes are protected", out, err)
 # Explicit labels do not authorize actions with no established owner.
 (STATE / "master.json").rename(STATE / "saved-master.json")
 for command in [("improvements", "comment", "MI-0003", "--text", "unowned"),

@@ -47,9 +47,10 @@ def _send(rec, key, name, rid, body):
 	"""One try of the hook call: (status, rc, stdout bytes, stderr bytes) or None without an answer."""
 	import http.client
 	from urllib.parse import quote
+	from smk.hooks import served
 	conn = http.client.HTTPConnection("127.0.0.1", rec["port"], timeout=max(0.2, left()))
 	try:
-		conn.request("POST", "/api/v3/hook", body, {"X-SMK-Key": key, "X-SMK-Hook": name, "X-SMK-Id": rid, "X-SMK-Pid": str(os.getppid()),
+		conn.request("POST", "/api/v3/hook", body, {"X-SMK-Key": key, served.NAME_HEADER: name, "X-SMK-Id": rid, "X-SMK-Pid": str(os.getppid()),
 		             "X-SMK-Cwd": quote(os.getcwd()), "Content-Type": "application/octet-stream"})
 		r = conn.getresponse()
 		out = r.read()
@@ -128,7 +129,7 @@ def main(argv):
 		with open(body_file, "rb") as f:
 			stdin = f.read()
 	INPUT.append(stdin)
-	body = stdin + served.SEPARATOR + "".join("%s=%s\n" % kv for kv in os.environ.items()).encode("utf-8", "surrogateescape")
+	body = served.join_body(stdin, os.environ)
 	from smk.session import home, server_client
 	state = home.STATE
 	rec = _wait_for_server(home, server_client, name)
@@ -176,7 +177,7 @@ if __name__ == "__main__":
 		_name = sys.argv[1] if len(sys.argv) > 1 else ""
 		try:
 			from smk.hooks import served
-			state = os.environ.get("SESSION_MASTER_DIR") or os.path.join(KIT, ".state")	# no smk.session.home here: it may be what failed
+			state = os.environ.get("SESSION_MASTER_DIR") or _KL.kit_state(KIT)	# no smk.session.home here: it may be what failed
 			try:
 				from smk.session import home
 				state = home.STATE

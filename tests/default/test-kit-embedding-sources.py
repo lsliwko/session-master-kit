@@ -3,6 +3,7 @@ import json
 import math
 from pathlib import Path
 import runpy
+import sqlite3
 import sys
 import unittest
 from unittest.mock import patch
@@ -82,6 +83,43 @@ class EmbeddingSources(unittest.TestCase):
 		page.write_text("# Guide\nIntro\n## Next\nUpdated", encoding="utf-8")
 		self.sources.warm_batch(self.key, self.sources.doc_texts())
 		self.assertEqual(self.api.sent, ["Guide > Next\n## Next\nUpdated"])
+
+	def test_background_docs_switch(self):
+		"""The worker embeds docs only when the switch is on. Off or absent it reads no doc and keeps the old vectors."""
+		from smk.dashboard import api_panels, embedding_queue as queue
+		page = Path(fixture["F"].PROJ, "docs", "background.md")
+		page.parent.mkdir(exist_ok=True)
+		page.write_text("# Old\nExample", encoding="utf-8")
+		self.addCleanup(page.unlink)
+		questions, old = list(self.sources.question_texts()), list(self.sources.doc_texts())
+		self.sources.warm_batch(self.key, old)
+		page.write_text("# Old\nExample\n# New\nExample", encoding="utf-8")
+		new = [text for text in self.sources.doc_texts() if text not in old]
+		self.assertEqual(len(new), 1)
+		cache = sqlite3.connect(Path(fixture["F"].PROJ, "test-vectors.sqlite"))
+		self.addCleanup(cache.close)
+
+		def vectors():
+			"""Return the saved vectors of this test's model."""
+			return set(cache.execute("select key, vec from emb where model like ?", ("%@" + self.id(),)))
+
+		before = vectors()
+		self.assertEqual(len(before), len(old))
+		for saved, expected in (({}, questions), ({"semantic_docs": False}, []), ({"semantic_questions": False}, []),
+		                        ({"semantic_docs": True}, new)):
+			with self.subTest(saved), patch.object(queue, "Thread") as thread, queue.running():
+				self.api.save(**saved)
+				self.api.sent.clear()
+				self.api.transport.reset_mock()
+				stop, wake = thread.call_args.kwargs["args"]
+				with patch.object(self.sources, "doc_texts", wraps=self.sources.doc_texts) as reads, \
+				     patch.object(wake, "wait", side_effect=lambda delay: stop.set() if delay >= queue._POLL else None):
+					queue._run(stop, wake)
+				self.assertCountEqual(self.api.sent, expected)
+				self.assertEqual(reads.called, "semantic_docs" in saved and saved["semantic_docs"])
+				self.assertEqual(self.api.transport.called, "semantic_questions" not in saved)
+				self.assertIsNone(api_panels._panel_sqlite({"general_settings": self.api.settings}, [])["docs_scan"])
+				self.assertLessEqual(before, vectors())
 
 	def test_force_rebuild(self):
 		"""Drive the protected action and worker against an already warm cache, without timers or a socket."""
@@ -191,7 +229,7 @@ class EmbeddingSources(unittest.TestCase):
 
 	def test_disabled(self):
 		"""A queued batch cannot use a stale configuration."""
-		self.api.save(semantic_questions=False)
+		self.api.save(semantic_questions=False, semantic_docs=True)
 		with self.assertRaises(ValueError):
 			self.sources.warm_batch(self.key, ["text"], (True, True))
 		self.api.transport.assert_not_called()

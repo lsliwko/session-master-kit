@@ -90,27 +90,35 @@ def active_seconds(interval, activity, idle=IDLE_GAP_SECONDS):
 
 def status_index():
 	"""Index the registry once, newest status path first for each agent name and ID."""
-	paths = {}
+	paths, named = {}, {}
+	repo = host.scoped("REPO")	# a request about another installation: its files, not those of the projects of this one
 	try:
 		for e in reversed(host.up("read_procs")()):
 			if e.get("kind") != "agent" or not isinstance(e.get("status"), str) or not e["status"]:
 				continue
-			p = e["status"]
-			p = p if os.path.isabs(p) else os.path.join(host.up("REPO"), p)
+			p = os.path.join(repo, e["status"]) if repo else host.up("status_abspath")(e)
+			folder = dict(_folders(repo)).get(None if repo else host.up("entry_key")(e))
 			for key in (e.get("agent"), e.get("agent_id")):
 				if isinstance(key, str):
 					entries = paths.setdefault(key, [])
 					if p not in entries:
 						entries.append(p)
+					if folder:	# also by its name, but only in its own project
+						named.setdefault(key, []).append(os.path.join(folder, key + ".md"))
 	except Exception:
 		pass
-	return paths
+	return {key: entries + [p for p in dict.fromkeys(named.get(key, ())) if p not in entries] for key, entries in paths.items()}
+
+
+def _folders(repo):
+	"""[(project key, status folder)] of all projects, for the installation REPO its own one."""
+	return [(None, os.path.join(repo, host.up("TOOLING").get("status_dir", "docs/agent-status")))] if repo else host.up("status_dirs")()
 
 
 def status_activity(agent, lookup=status_index):
 	"""Epoch times of the '- YYYY-MM-DD HH:MM' milestone lines in the agent's status file (best effort, [] when missing).
 	10.8.1: the status file registered for the agent (procs.json "status", e.g. docs/agent-status/<job>-YYYYMMDD.md) first, then
-	<status_dir>/<agent>.md. A file is parsed again only when its inode, size or modification time changed."""
+	<status folder of its project>/<agent>.md; without an entry the one project that has such a file. A file is parsed again only when its inode, size or modification time changed."""
 	for path in _status_paths(agent, lookup):
 		try:
 			s = os.stat(path)
@@ -139,6 +147,8 @@ def _status_paths(agent, lookup=status_index):
 	if hit and time.time() - hit[0] < 60:
 		return hit[1]
 	out = list(lookup().get(key, ()))
-	out.append(os.path.join(host.up("REPO"), host.up("TOOLING").get("status_dir", "docs/agent-status"), key + ".md"))
+	if not out:
+		out = [os.path.join(folder, key + ".md") for _, folder in _folders(host.scoped("REPO"))]
+		out = out if sum(map(os.path.isfile, out)) < 2 else []
 	_STATUS_PATHS[key] = (time.time(), out)
 	return out

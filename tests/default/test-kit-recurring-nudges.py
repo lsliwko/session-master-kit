@@ -138,15 +138,54 @@ ok(count() == 1 and sum(r.startswith("recurring: added") for r in results) == 1,
 # paused and disabled loops: tests/default/test-kit-recurring-loop.py runs the real plugin
 
 # invalid config: skipped with one warning
-config({"id": "bad id", "text": "x"}, ENTRY, dict(ENTRY, id="short", every_hours=0.5), dict(ENTRY, id="daily"))
+config({"id": "bad id", "text": "x"}, ENTRY, dict(ENTRY, id="short", every_hours=0.08), dict(ENTRY, id="daily"))
 r = step(later + 100 * 24 * H)
-ok(r.count("WARNING") == 3 and "id is missing or invalid" in r and "every_hours" in r and "used twice" in r, "invalid entries warn", r)
+ok(r.count("WARNING") == 3 and "id is missing or invalid" in r and "recurring short: every_hours must be a number of at least 0.0833 (5 minutes)" in r and "used twice" in r, "invalid entries warn", r)
 ok(step(later + 100 * 24 * H + 60) == "None", "the warning shows once")
 config({"id": "x", "text": "t", "preset": "nope"})
 ok("unknown preset" in step(later + 200 * 24 * H), "unknown preset warns")
 with open(CONF, "w") as f:
 	json.dump({"task_loop": {"recurring": "yes"}}, f)
 ok("must be a list" in step(later + 300 * 24 * H), "recurring that is no list warns")
+
+# the lower limit is 5 minutes, counted in whole seconds; whole hours stay what they were
+rc, out = run(py='''
+r = m._submod("recurring_nudges")
+def hours(value):
+    entries, warnings = r.settings({"task_loop": {"recurring": [{"id": "a", "text": "t", "every_hours": value}]}})
+    return entries[0]["every_hours"] if entries and not warnings else None
+assert [hours(v) for v in (1, 24, 168, 0.5, 1 / 6, 5 / 60, 0.0833, 299.5 / 3600)] == [1, 24, 168, 0.5, 1 / 6, 5 / 60, 0.0833, 299.5 / 3600]
+assert [hours(v) for v in (299.45 / 3600, 0.0831, 0, -1, True, None, "1", float("nan"), float("inf"))] == [None] * 9
+from smk.cli.helptext import HELP
+limits = "every_hours (at least %.4f = %d minutes, default %g) or window" % (r.MIN_SECONDS / 3600, r.MIN_SECONDS // 60, r.DEFAULT_HOURS)
+assert limits in " ".join(HELP["recurring"].replace("#", " ").split()), limits
+print("limits passed")
+''')
+ok(rc == 0 and "limits passed" in out, "every_hours: 5 minutes or more, also in the help text", out)
+
+# every 10 minutes: due after 600 seconds, never a second open task, one catch-up
+config(dict(ENTRY, id="often", every_hours=1 / 6))
+often = later + 400 * 24 * H
+ok(step(often).startswith("recurring: added") and count("recurring:often") == 1, "every 10 minutes: the first run adds one task")
+ok(step(often + 600) == step(often + 1200) == "None" and count("recurring:often") == 1, "every 10 minutes: nothing while the task is open")
+rc, out = run("recurring", "dry-run", "often")
+ok(rc == 0 and "would add nothing: T%d is still open" % json.load(open(STATE_FILE))["entries"]["often"]["task"] in out, "every 10 minutes: the dry run names the open task", out)
+run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok")
+json.dump({"entries": {"often": {"last": often}}}, open(STATE_FILE, "w"))
+ok(step(often + 599) == "None", "every 10 minutes: not after 599 seconds")
+ok(step(often + 600).startswith("recurring: added") and count("recurring:often") == 1, "every 10 minutes: the next task after 600 seconds")
+run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok")
+ok(step(often + 7200).startswith("recurring: added") and step(often + 7230) == "None" and count("recurring:often") == 1, "every 10 minutes: one catch-up task")
+run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok")
+
+# the interval of the dashboard counts for the commands too
+config(dict(ENTRY, id="often"))
+json.dump({"task_loop_nudges": {"task:often": {"seconds": 600}}}, open(os.path.join(ST, "general-settings.json"), "w"))
+for age, want in ((660, "would add a task now"), (540, "would add nothing: not due")):
+	json.dump({"entries": {"often": {"last": time.time() - age}}}, open(STATE_FILE, "w"))
+	rc, out = run("recurring", "dry-run", "often")
+	ok(rc == 0 and want in out, "dashboard interval of 10 minutes, last run %d seconds ago: %s" % (age, want), out)
+os.remove(os.path.join(ST, "general-settings.json"))
 
 # window: one run a day inside the window, one catch-up after it
 day = time.mktime(time.strptime("2030-05-06 00:00", "%Y-%m-%d %H:%M"))

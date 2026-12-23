@@ -209,7 +209,7 @@ _OS_MODULES = ("ctypes", "fcntl", "msvcrt", "platform", "pwd", "grp", "resource"
 _OS_CALLS = {"sys.platform", "sys.getwindowsversion", "os.name", "os.uname", "os.kill", "os.killpg", "os.setsid", "os.getpgid", "os.nice",
              "os.link", "os.replace", "os.startfile", "os.getloadavg", "os.sysconf", "os.O_BINARY"}
 _OS_KEYWORDS = ("creationflags", "start_new_session", "preexec_fn", "startupinfo")
-_OS_ALLOWED = {("kit_loader.py", "os.name")}	# the Python version gate runs before any kit module can be loaded, platform_compat.py included
+_OS_ALLOWED = {("kit_loader.py", "os.name"), ("kit_loader.py", "sys.platform")}	# it runs before any kit module can be loaded, platform_compat.py included
 
 
 MASTER_RELS = {os.path.relpath(p, KIT).replace(os.sep, "/") for p in tkit.master_files(folder=KIT)}	# the files of the module `master`

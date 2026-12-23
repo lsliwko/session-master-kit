@@ -819,7 +819,7 @@ async function checkPanelControls(size, theme) {
   const restored = await waitFor(visible, 3000);
   check(`${size} ${theme}: tasks panel switch hides and restores completed tasks`, shown && hidden && restored, JSON.stringify({shown, hidden, restored}));
   const aligned = await js(`(() => {
-    const star = document.querySelector('.question-bookmark');
+    const star = document.querySelector('[data-panel="questions"] .question-bookmark');
     star.scrollIntoView({block: 'center', behavior: 'instant'});
     const box = star.getBoundingClientRect(), action = star.nextElementSibling.firstElementChild.getBoundingClientRect();
     const hits = (x, y) => document.elementFromPoint(box.left + x, box.top + y) === star;
@@ -1149,9 +1149,14 @@ async function checkTaskLoop(size) {
     };
     let rows = [
       {id:'task_review', kind:'reminder', source:'plugin: task_progress', text:'Review open tasks', enabled:true, seconds:3600, timing:'Every'},
-      {id:'task:sync', kind:'task', source:'user', title:'Daily sync', text:'Sync <b>tasks</b>', enabled:false, seconds:86400, timing:'Every'},
+      {id:'task:sync', kind:'task', source:'user', title:'Daily sync', text:'Sync <b>tasks</b>', enabled:false, seconds:86400, min_seconds:300, timing:'Every'},
+      {id:'task:odd', kind:'task', source:'user', title:'Odd', text:'Odd', enabled:true, seconds:3601, min_seconds:300, timing:'Every'},
+      {id:'stalled', kind:'special', source:'plugin: task_progress', text:'Stalled tasks', enabled:true, seconds:0.25, timing:'After inactivity of'},
       {id:'doc_consolidation', kind:'special', source:'system', text:'Suggest similar documents', enabled:true, seconds:null, timing:'Daily'},
-      {id:'plugin:sample:remind', kind:'special', source:'plugin: sample', text:'Remind', enabled:true, seconds:1, timing:'Minimum interval'}
+      {id:'plugin:sample:remind', kind:'special', source:'plugin: sample', text:'Remind', enabled:true, seconds:1, timing:'Minimum interval'},
+      {id:'ready', kind:'special', source:'plugin: task_progress', text:'Ready tasks', enabled:true, seconds:1800, timing:'Repeat every'},
+      {id:'unhandled_answer', kind:'special', source:'plugin: task_progress', text:'Unhandled answers', enabled:true, seconds:90, timing:'After'},
+      {id:'task:review', kind:'special', source:'system', title:'Question review', text:'Question review', enabled:true, seconds:3601, min_seconds:300, timing:'Every'}
     ];
     let writes = 0;
     window.fetch = async (url, init) => {
@@ -1174,7 +1179,7 @@ async function checkTaskLoop(size) {
         if (!label?.offsetWidth || label.textContent !== row.source) return 'missing source ' + row.id;
       }
       if (body.scrollWidth > body.clientWidth || body.querySelector('b')) return 'overflow or rendered markup';
-      if (body.querySelectorAll('input[type=checkbox]').length !== 4 || get('[data-nudges=special] button') ||
+      if (body.querySelectorAll('input[type=checkbox]').length !== 9 || get('[data-nudges=special] button') ||
           get('[data-nudges=special] textarea') || get('[data-nudge=doc_consolidation] input[type=number]')) return 'controls';
       get('[data-nudge=task_review] button').click();
       get('[data-nudges=reminder] > button').click();
@@ -1185,6 +1190,38 @@ async function checkTaskLoop(size) {
       changed('[data-nudges=reminder] input[type=number]', '45');
       get('[data-nudge=doc_consolidation] input').click();
       get('[data-nudges=task] input[type=checkbox]').click();
+      // [row, unit to choose or null, number to type or null, number shown, explanation shown]; '*' marks the chosen unit.
+      const units = id => [...get('[data-nudge="' + id + '"] select').options].map(o => o.textContent + (o.selected ? '*' : '')).join();
+      const short = 'Too short: a scheduled task needs 5 minutes or more between runs.', plugin = 'plugin:sample:remind';
+      if (units('task:sync') !== 'minutes,hours*' || units('task:odd') !== 'minutes*,hours' || units(plugin) !== 'seconds*,minutes,hours' ||
+          units('ready') !== 'seconds,minutes*,hours' || units('unhandled_answer') !== 'seconds*,minutes,hours' || units('task:review') !== 'minutes*,hours') return 'units';
+      if (get('[data-nudge="task:sync"] [data-nudge-error]').getAttribute('role') !== 'alert') return 'explanation is not announced';
+      for (const [id, unit, typed, shown, why] of [
+        ['task:sync', null, null, '24', ''], ['task:sync', 60, null, '1440', ''], ['task:sync', null, '4', '4', short],
+        ['task:sync', 3600, null, '0.0667', short], ['task:sync', 60, '', '', 'Enter a number.'], ['task:sync', 3600, null, '', 'Enter a number.'],
+        ['task:sync', null, '1.5', '1.5', ''], ['task:sync', 60, null, '90', ''], ['task:sync', null, '5', '5', ''],
+        ['task:sync', 3600, null, '0.0833', ''], ['task:sync', 60, null, '5', ''], ['task:sync', null, '4.98', '4.98', short],
+        ['task:sync', null, '7', '7', ''], ['task:sync', 3600, null, '0.1167', ''], ['task:sync', 60, null, '7', ''],
+        ['task:sync', 3600, '0.1667', '0.1667', ''], ['task:sync', 60, null, '10', ''],
+        ['task:review', null, null, '60.0167', ''], ['task:review', null, '4', '4', short], ['task:review', null, '10', '10', ''],
+        ['ready', null, null, '30', ''], ['ready', null, '1.51', '1.51', ''], ['ready', null, '30', '30', ''], ['unhandled_answer', null, null, '90', ''],
+        ['task:odd', null, null, '60.0167', ''], ['task:odd', 3600, null, '1.0003', ''],
+        ['stalled', null, null, '0.25', ''], ['stalled', 60, null, '0.0042', ''], ['stalled', 1, null, '0.25', ''],
+        ['stalled', null, '1', '1', ''], ['stalled', null, '0.5', '0.5', 'Too short: use 1 second or more.'], ['stalled', null, '0.25', '0.25', ''],
+        [plugin, null, '1.5', '1.5', 'Use whole seconds.'], [plugin, null, '0', '0', 'Too short: use 1 second or more.'], [plugin, null, '1', '1', '']]) {
+        const row = '[data-nudge="' + id + '"] ', field = get(row + 'input[type=number]'), note = get(row + '[data-nudge-error]');
+        if (unit) changed(row + 'select', String(unit));
+        await Alpine.nextTick();
+        if (typed !== null) changed(row + 'input[type=number]', typed);
+        let got;
+        for (let t = 0; t < 40; t++) {	// the explanation appears after a timer of the page
+          await new Promise(resolve => setTimeout(resolve, 25));
+          got = JSON.stringify([field.value, note.offsetWidth ? note.textContent : '', field.validationMessage, body.scrollWidth > body.clientWidth]);
+          if (got === JSON.stringify([shown, why, why, false])) break;
+        }
+        if (got !== JSON.stringify([shown, why, why, false])) return 'interval ' + JSON.stringify([id, unit, typed, got]);
+      }
+      if (get('[data-nudge=doc_consolidation] [data-nudge-error]').offsetWidth) return 'explanation without a number';
       await Alpine.nextTick();
       if (!view.isDirty() || !dlg.querySelector('form').checkValidity()) return 'edit state';
       get('button[type=submit]').click();
@@ -1194,7 +1231,8 @@ async function checkTaskLoop(size) {
       get('button[type=submit]').click();
       await hidden;
       const added = rows.find(r => r.id.startsWith('custom_'));
-      if (writes !== 2 || rows.length !== 4 || !added || added.seconds !== 2700 || added.text !== 'Follow up' ||
+      if (writes !== 2 || rows.length !== 9 || rows.some(r => 'amount' in r || 'unit' in r) || !added || added.seconds !== 2700 || added.text !== 'Follow up' ||
+          !['task:sync 600', 'task:odd 3601', 'stalled 0.25', 'plugin:sample:remind 1', 'task:review 600', 'ready 1800', 'unhandled_answer 90'].every(want => rows.some(r => r.id + ' ' + r.seconds === want)) ||
           !rows.find(r => r.id === 'task:sync').enabled || rows.find(r => r.id === 'doc_consolidation').enabled) return JSON.stringify(rows);
       return '';
     } finally { window.fetch = original; }
@@ -1241,18 +1279,18 @@ async function checkSemanticSearch(size) {
     const view = Alpine.$data(document.body), ask = view.askConfirm;
     const docs = document.querySelector('#semantic-docs'), questions = document.querySelector('#semantic-questions');
     const suggest = document.querySelector('#suggest-doc-consolidations');
-    if (!docs?.checked || !questions?.checked || !suggest?.checked) return 'defaults';
+    if (!docs || docs.checked || !questions?.checked || !suggest?.checked) return 'defaults';
     if (!suggest.closest('label').title.includes('verified duplicates')) return 'tooltip';
     let prompt, wantSuggestions = true;
     view.askConfirm = (title, body) => { prompt = body; };
     try {
       for (const [box, d, q, expected] of [
-        [suggest, true, true, 're-embed Questions and docs in'],
-        [docs, false, true, 're-embed Questions in'],
-        [questions, false, false, 'No re-embedding'],
-        [docs, true, false, 're-embed docs in'],
-        [questions, true, true, 're-embed Questions and docs in'],
-        [suggest, true, true, 're-embed Questions and docs in']
+        [suggest, false, true, 're-embed Questions in'],
+        [docs, true, true, 're-embed Questions and docs in'],
+        [questions, true, false, 're-embed docs in'],
+        [docs, false, false, 'No re-embedding'],
+        [questions, false, true, 're-embed Questions in'],
+        [suggest, false, true, 're-embed Questions in']
       ]) {
         box.click();
         while (view.busy) await new Promise(resolve => setTimeout(resolve, 25));
@@ -1317,7 +1355,7 @@ async function checkEmbeddingModel(size) {
       if (writes.length || view.modal.kind) return 'unchanged model';
       if (!await respond('<b>draft</b>', false, [original, '<b>draft</b>']) || writes.length ||
           settings.ollama_embed_model !== original) return 'cancel';
-      if (!await respond(' next-model ', true, [original, 'next-model', 'Questions and docs', 'cached']) ||
+      if (!await respond(' next-model ', true, [original, 'next-model', 're-embed Questions in', 'cached']) ||
           field.value !== 'next-model' || writes.join() !== 'next-model') return 'confirm';
       if (!await respond('', true, ['next-model', 'keyword search only']) || field.value !== '' ||
           writes.length !== 2 || writes[1] !== '') return 'disable';

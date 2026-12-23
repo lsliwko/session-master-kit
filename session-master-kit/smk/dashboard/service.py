@@ -16,18 +16,18 @@ _PORT = {}	# the port of the dashboard a take-over stopped, for the start that f
 
 def _state_dir():
 	"""The kit state folder that holds the dashboard records."""
-	return os.path.join(home.KIT_DIR, ".state")
+	return home.KIT_STATE
 
 
 def check():
 	"""State of this project's dashboard (port and owner from its record)."""
-	state = _state_dir()
+	state, records = _state_dir(), ownership.records(*ownership.folders(home.KIT_DIR))
 	script = os.path.join(home.KIT_DIR, "dashboard.py")
-	found = ownership.find(state, home.PROJECT)
+	found = ownership.find(home.KIT_DIR, home.PROJECT)
 	if found:
-		rec = ownership.read(ownership.marker(state, found[0])) or {}
+		rec = next((r for port, path in records if port == found[0] for r in [ownership.read(path)] if r and r.get("pid") == found[1]), {})
 		return {"state": "alive", "pid": found[1], "port": found[0], "owner": rec.get("owner"), "detail": "port %d" % found[0]}
-	for port, path in ownership.records(state):
+	for port, path in records:
 		rec = ownership.read(path)
 		if ownership.state_of(rec, port, home.PROJECT, script) != "dead":
 			return {"state": "unknown", "pid": (rec or {}).get("pid"), "port": port, "detail": "port %d not confirmed" % port}
@@ -72,7 +72,7 @@ def stop():
 
 def used():
 	"""The project uses its dashboard once one has served (remembered port) or a record exists."""
-	return os.path.exists(os.path.join(home.STATE, "dashboard-port")) or bool(ownership.records(_state_dir()))
+	return os.path.exists(os.path.join(home.STATE, "dashboard-port")) or bool(ownership.records(*ownership.folders(home.KIT_DIR)))
 
 
 SERVICE = services.Service("dashboard", check, start, stop, used)

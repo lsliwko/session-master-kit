@@ -307,6 +307,9 @@ class Feedback(unittest.TestCase):
 		self.assertEqual([e["event"] for e in events], ["add", "update", "done", "reopen"])
 		self.assertEqual(len({e["note_id"] for e in events}), 1)
 		self.assertIn("gpt-test", events[-1]["recommendation"])
+		m.CONFIG["folders"] = {"tasks": "docs/tasks"}
+		(self.docs / "tasks").mkdir()
+		self.notes = self.notes.rename(self.docs / "tasks" / self.notes.name)	# moved by hand to the place of the folder table
 		m.CONFIG["model_feedback"] = {"quality_gap": 0.9, "min_judged": 2, "failure_share": 0.8}
 		self.assertEqual(check()[-1]["status"], "done")
 		m.CONFIG["model_feedback"] = {"enabled": False}

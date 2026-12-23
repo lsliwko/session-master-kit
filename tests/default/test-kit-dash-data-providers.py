@@ -155,6 +155,17 @@ def test_self_test_gap_without_budget_and_api_line():
 		assert [(p["id"], p["status"]) for p in st["providers"]] == [("claude", "GAP")], st
 
 
+def test_self_test_notes_in_the_folder_of_the_table():
+	"""Another folder for tasks: the self-test writes its note there and the notes panel reads it from there."""
+	old, new = (os.path.join(F.PROJ, "docs", *place, "master-improvement-ledger.jsonl") for place in ((), ("tasks",)))
+	config = {k: v for k, v in F.CONFIG.items() if k != "provider_quotas"}	# no budget: one gap to note
+	with F.changed_files({CFG: json.dumps(dict(config, folders={"tasks": "docs/tasks"})), old: None, new: None,
+	                      os.path.join(F.STATE, "provider-self-test.json"): None}):
+		notes = F.fresh_snapshot({"MASTER_NO_SELF_TEST": ""})["improvement_notes_detail"]
+		assert os.path.isfile(new) and not os.path.exists(old)
+		assert "allowance" in json.dumps(notes), notes
+
+
 def test_context_limits_ignore_a_stored_model_limit():
 	"""Context gauge: the default master limit of 150000 also with the tuning on and a limit stored for the model."""
 	c = F.snapshot()["context"]

@@ -173,7 +173,7 @@ def scan(project, config, state, *, rag=None, eligible=None):
                 report.update(status="ok", suggestions=_suggestions(cached, deadline, excluded))
                 del report["reason"]
                 return report
-        report["reason"] = "Need current cached embeddings for at least two guides and an enabled local docs model."
+        report["reason"] = "Need semantic search for docs switched on, a local model and current cached embeddings for at least two guides."
     except (OSError, ValueError, sqlite3.Error):
         pass
     return report

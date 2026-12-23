@@ -166,7 +166,7 @@ try:
 	   "page and meta share the page version")
 	for path in ("/v2/dashboard", "/v2/assets/app.js", "/v2/assets/app.css"):
 		ok(call("GET", path)[2].get("cache-control") == "no-store", path + " is never cached")
-	install_marker = Path(DASH).parent / ".state" / "install.pending"
+	install_marker = Path(tkit.kit_state(Path(DASH).parent, ENV)) / "install.pending"
 	asset = Path(DASH).parent / "assets/v2/app.js"
 	asset_before = asset.read_bytes()
 	try:

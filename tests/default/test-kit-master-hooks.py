@@ -55,10 +55,10 @@ ok(updated["hooks"]["Stop"] == original["hooks"]["Stop"] and updated["extra"] ==
    updated["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["command"] == "keep-local" and
    updated["hooks"]["PreToolUse"][0]["hooks"][0] == dict(original["hooks"]["PreToolUse"][0]["hooks"][0], timeout=77),
    "missing and stale commands repaired, custom settings and options preserved")
-ok(codex.with_name("hooks.json.bak").read_bytes() == before, "backup contains exact original bytes")
+ok([open(p, "rb").read() for p in tkit.kept(codex, "old", case.env)] == [before], "backup contains exact original bytes")
 snapshot = codex.read_bytes()
 third = claim("three")
-ok("unchanged" in third and snapshot == codex.read_bytes() and len(list(codex.parent.glob("*.bak*"))) == 1,
+ok("unchanged" in third and snapshot == codex.read_bytes() and len(tkit.kept(codex, "old", case.env)) == 1 and not list(codex.parent.glob("*.bak*")),
    "repeat claims cause no rewrite or duplicate backup")
 case.env["SESSION_MASTER_FENCE_TOKEN"] = "1"
 rc, out, err = case.run(master, "claim", "stale")

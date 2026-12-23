@@ -42,9 +42,11 @@ Config (session-master-config.json, all optional):
              "keep_both": ["glob", ...]}
   ignore: names or relative paths (fnmatch) left out of copies and merges, on top of .git, .state, .DS_Store and Python bytecode caches.
   keep_both: names or relative paths merged as with --keep-both, entries added by both sides once (default ["CHANGELOG*"]; [] = none).
+  An added project has test, ignore, keep_both and hardlink_readonly of its own in projects.KEY.copies, never those of the home.
 """
 import contextlib
 import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -59,8 +61,9 @@ import tempfile
 import time
 import zipfile
 
-from smk.base import timefmt
+from smk.base import side_files, timefmt
 from smk.base import platform_compat as PC
+from smk.base.errors import KitError
 # Keep the merge helpers available through the existing copies entry point.
 from smk.copies.merge import (
 	BASE_TEXT_MAX, DIFF_COST_MAX, CONFLICTS_SHOWN, CONFLICT_ROWS, CONFLICT_WIDTH,
@@ -70,7 +73,7 @@ from smk.copies.merge import (
 	merge_file, _list_item, _item_texts, merge_inline, _regions, _span, _render, _eol_of,
 	merge3, _printable, _clip, conflict_report, _marker_count,
 )
-from smk.project import folders
+from smk.project import folders, settings
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -102,9 +105,15 @@ def _same(a, b):
 	return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-def _cfg():
-	"""Return the "copies" block of the project config (empty dict when missing or not an object)."""
-	c = M.CONFIG.get("copies")
+def _cfg(folder=None):
+	"""Return the "copies" block of the home's config (empty dict when missing or not an object); for a FOLDER in an added project `test`,
+	`ignore`, `keep_both` and `hardlink_readonly` of that project's own entry instead."""
+	reg = getattr(M, "PROJECTS", None)
+	key = reg.of(folder) if reg and folder else None
+	if key not in (None, "home"):
+		return {name: value for name in ("test", "ignore", "keep_both", "hardlink_readonly")
+		        if (value := settings.own("copies." + name, key, reg.rows[key])) is not None}
+	c = getattr(M, "CONFIG", {}).get("copies")	# no kit is attached where only the merge functions are used
 	return c if isinstance(c, dict) else {}
 
 
@@ -212,18 +221,38 @@ def _copy_lock(job, wait=COPY_LOCK_WAIT):
 
 # ---- tree walking, hashing, copying ----
 
-def _ignored(rel, name):
-	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list or is the folder of the agent status files."""
+def _status_folder(source):
+	"""A function with the folder of the agent status files of the project that SOURCE belongs to, relative to its root; looked up once."""
+	return functools.lru_cache(None)(lambda: PC.posix_path(M.status_rel((M.PROJECTS.of(source) if M.PROJECTS and source else None) or "home")))
+
+
+def _reports(info):
+	"""Places (relative, with "/") where the job of the copy INFO writes its report: the registered one and those of its name in the status
+	folders of the project and of the home. A report is collected, never merged as a file of the project."""
+	job, top, source = info.get("job"), info["path"], info.get("source")
+	if not job:
+		return set()
+	key = (M.PROJECTS.of(source) if M.PROJECTS and source else None) or "home"
+	rows = [e.get("status") or "" for e in M.read_procs() if e.get("kind") == "agent" and e.get("agent") == job]
+	paths = [os.path.relpath(p, top) for p in rows if Path(p).is_relative_to(top)] + [M.default_status(job, k, copy=True) for k in (key, "home")]
+	return {PC.posix_path(p) for p in paths}
+
+
+def _ignored(rel, name, cfg, status):
+	"""Return True when the file or folder REL (relative path with "/", last part NAME) matches the ignore list of the "copies" settings CFG or
+	lies in the folder STATUS() of the agent status files."""
 	# Old manifests may still list files inside a directory now skipped by the walk.
-	if any(part in (".state", "__pycache__") for part in rel.split("/")):
+	if any(part in (".state", "__pycache__", folders.TEMP) for part in rel.split("/")):
 		return True
-	pats = list(DEFAULT_IGNORE) + [M.TOOLING.get("status_dir") or "docs/agent-status"] + [str(x) for x in (_cfg().get("ignore") or []) if x]
+	if (rel + "/").startswith(status() + "/"):
+		return True
+	pats = list(DEFAULT_IGNORE) + [str(x) for x in (cfg.get("ignore") or []) if x]
 	return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in pats)
 
 
-def _keep_both_style(rel):
-	"""Return how the file REL is treated by config copies.keep_both (default CHANGELOG*): "" (not listed), "markdown" or "text"."""
-	pats = _cfg().get("keep_both")
+def _keep_both_style(rel, folder=None):
+	"""Return how the file REL is treated by config copies.keep_both of FOLDER's project (default CHANGELOG*): "" (not listed), "markdown" or "text"."""
+	pats = _cfg(folder).get("keep_both")
 	pats = KEEP_BOTH_DEFAULT if pats is None else [pats] if isinstance(pats, str) else pats if isinstance(pats, (list, tuple)) else ()
 	name = rel.rsplit("/", 1)[-1]
 	if not any(fnmatch.fnmatch(name, str(p)) or fnmatch.fnmatch(rel, str(p)) for p in pats):
@@ -232,18 +261,21 @@ def _keep_both_style(rel):
 	return "markdown" if ext in (".md", ".markdown", ".mdx") or (not ext and name.upper().startswith("CHANGELOG")) else "text"
 
 
-def _walk(top, exclude=()):
-	"""Yield (relative path with "/", absolute path) of every regular file under TOP, skipping ignored names, symlinks and the EXCLUDE folders."""
+def _walk(top, exclude=(), source=None):
+	"""Yield (relative path with "/", absolute path) of every regular file under TOP, skipping ignored names, symlinks and the EXCLUDE folders.
+	SOURCE: the folder that TOP is a copy of."""
 	excl = set(os.path.normcase(os.path.realpath(x)) for x in exclude if x)
+	status = _status_folder(source or top)
+	cfg = _cfg(source or top)
 	for dp, dn, fn in os.walk(top):
 		rel_dir = os.path.relpath(dp, top).replace(os.sep, "/")
 		rel_dir = "" if rel_dir == "." else rel_dir
-		dn[:] = sorted(d for d in dn if not _ignored((rel_dir + "/" + d).lstrip("/"), d)
+		dn[:] = sorted(d for d in dn if not _ignored((rel_dir + "/" + d).lstrip("/"), d, cfg, status)
 		               and os.path.normcase(os.path.realpath(os.path.join(dp, d))) not in excl and not os.path.islink(os.path.join(dp, d)))
 		for n in sorted(fn):
 			p = os.path.join(dp, n)
 			rel = (rel_dir + "/" + n).lstrip("/")
-			if not _ignored(rel, n) and not os.path.islink(p) and os.path.isfile(p):
+			if not _ignored(rel, n, cfg, status) and not os.path.islink(p) and os.path.isfile(p):
 				yield rel, p
 
 
@@ -410,9 +442,9 @@ def _base_id(files):
 	return h.hexdigest()
 
 
-def _readonly_paths():
-	"""Accept only explicit source-relative file and directory names, never the project root."""
-	paths = _cfg().get("hardlink_readonly", [])
+def _readonly_paths(source):
+	"""Accept only explicit file and directory names relative to SOURCE, never the project root."""
+	paths = _cfg(source).get("hardlink_readonly", [])
 	if not isinstance(paths, list) or any(
 			not isinstance(p, str) or any(c in p for c in "\\:*?[]") or
 			any(part in ("", ".", "..") for part in p.split("/")) for p in paths):
@@ -621,7 +653,7 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 		if os.path.exists(_next_base_path(job)):
 			os.remove(_next_base_path(job))	# left by a killed refresh of an earlier copy
 		clone = _probe_clone(src, dst)
-		readonly = () if clone else _readonly_paths()
+		readonly = () if clone else _readonly_paths(src)
 		nested = os.path.realpath(dst).startswith(os.path.realpath(src).rstrip(os.sep) + os.sep)
 		allowed = set() if clone and not nested and PC.supports_tree_clone() else None
 		need, base_need = _copy_sizes(src, [M.STATE, copies_dir(), dst, *exclude], clone or bool(readonly),
@@ -654,7 +686,7 @@ def make_copy(job, source=None, dest=None, *, exclude=(), locked=False):
 
 
 def copy_info(job, reg=None):
-	"""Return {"path", "base", "source", "manifest"} for JOB from the registry; raise MergeStop when there is no usable copy."""
+	"""Return {"job", "path", "base", "source", "manifest"} for JOB from the registry; raise MergeStop when there is no usable copy."""
 	e = (reg if reg is not None else read_registry()).get(job)
 	if not (e and e.get("path")):
 		raise MergeStop("no copy for %s: not in the registry (%s)" % (job, registry_path()))
@@ -665,7 +697,7 @@ def copy_info(job, reg=None):
 			manifest = json.load(fh)
 	except (OSError, ValueError):
 		raise MergeStop("copy of %s has no base manifest (%s); make it again with `copy`" % (job, _manifest_path(job)))
-	return {"path": e["path"], "base": e.get("base") or manifest.get("id"), "source": e.get("source"),
+	return {"job": job, "path": e["path"], "base": e.get("base") or manifest.get("id"), "source": e.get("source"),
 	        "base_commit": e.get("base_commit"), "manifest": manifest}
 
 
@@ -689,9 +721,11 @@ def scan_changes(info, exclude=(), where="the copy"):
 	man = info["manifest"]
 	files = man["files"]
 	racy_ns = int(man.get("created_ns", 0)) - 3 * 10 ** 9	# a file touched about when the copy was made is hashed even if size and time match
-	out, seen = [], set()
-	for rel, p in _walk(info["path"], exclude):
+	out, seen, cfg, reports = [], set(), _cfg(info.get("source")), _reports(info)
+	for rel, p in _walk(info["path"], exclude, info.get("source")):
 		seen.add(rel)
+		if rel in reports:
+			continue
 		st = os.stat(p)
 		e = files.get(rel)
 		if e is None:
@@ -708,8 +742,9 @@ def scan_changes(info, exclude=(), where="the copy"):
 				sys.stderr.write("WARNING: " + msg + "\n")
 				raise MergeStop(msg)
 			out.append({"path": rel, "kind": "M", "sha": sha, "mode": _mode(st)})
+	status = _status_folder(info.get("source"))
 	for rel in files:
-		if rel not in seen and not _ignored(rel, rel.rsplit("/", 1)[-1]):
+		if rel not in seen and rel not in reports and not _ignored(rel, rel.rsplit("/", 1)[-1], cfg, status):
 			if _link_in_path(info["path"], rel):
 				raise MergeStop("%s is a symlink in %s (it was a file in the base); symlinks are not transferred: "
 				                "replace it with a regular file or restore the file" % (rel, where))
@@ -852,7 +887,7 @@ def plan_merge(job, info, changes, target, keep_both=False, swap=False):
 			problems.append("%s changed on both sides and cannot be merged line by line (binary, oversized, too repetitive or no base text)" % rel)
 		else:
 			details = []
-			merged, nconf, kept = merge_file(_lines(bdata), _lines(tdata), _lines(cdata), keep_both, _keep_both_style(rel), details, swap)
+			merged, nconf, kept = merge_file(_lines(bdata), _lines(tdata), _lines(cdata), keep_both, _keep_both_style(rel, target), details, swap)
 			if nconf:
 				state = "conflict"
 			actions.append({"path": rel, "op": "write", "data": b"".join(merged), "mode": mode, "conflicts": nconf, "kept": kept, "details": details})
@@ -881,19 +916,28 @@ def _case_actions(target, actions):
 
 def apply_actions(target, actions):
 	"""Write the planned actions into TARGET (files written, deleted; emptied folders removed)."""
+	note = side_files.note(target, {os.path.dirname(os.path.join(target, *a["path"].split("/"))) for a in actions if a["op"] == "write"}
+	                       | {os.path.join(target, folders.TEMP, folders.TEMP_FILES)})
+	try:
+		_apply_actions(target, actions)
+	finally:
+		os.remove(note)
+
+
+def _apply_actions(target, actions):
+	"""The writes of apply_actions."""
 	for a in _case_actions(target, actions):
 		p = os.path.join(target, *a["path"].split("/"))
 		if "rename" in a:
-			PC.rename_case(target, os.path.normpath(a["rename"]), os.path.normpath(a["path"]))
+			PC.rename_case(target, os.path.normpath(a["rename"]), os.path.normpath(a["path"]), folders.temp_place([target]))
 			if a["op"] == "write" and _read(p) == a["data"] and _mode(os.stat(p)) == a["mode"]:
 				continue
 		if a["op"] == "write":
-			os.makedirs(os.path.dirname(p), exist_ok=True)
-			tmp = p + ".smk-tmp"	# written beside the target file, then renamed over it: a crash never leaves a truncated file
-			with open(tmp, "wb") as fh:
-				fh.write(a["data"])
-			PC.apply_mode(tmp, a["mode"])
-			PC.replace_atomic(tmp, p)
+			def replace(tmp, dst, mode=a["mode"]):
+				"""Give the new file its mode before it takes its place."""
+				PC.apply_mode(tmp, mode)
+				PC.replace_atomic(tmp, dst)
+			PC.state_files().write_file(p, a["data"], fsync=False, replace=replace)	# a crash never leaves a truncated file
 		elif a["op"] == "delete" and not _case_alias(target, a["path"]):
 			os.remove(p)
 			d = os.path.dirname(p)
@@ -1188,7 +1232,7 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 			owner = M.master_blocks(M.session_pid())
 			if owner:
 				raise MergeStop("BLOCKED (master lock): merge-copies is master-only. Master is %s." % owner)
-		argv = None if no_test else test_argv(test if test is not None else _cfg().get("test"))
+		argv = None if no_test else test_argv(test if test is not None else _cfg(tgt).get("test"))
 		scope = "targeted"
 		if not argv and not no_test and not dry and os.path.isfile(os.path.join(tgt, "tests", "test-kit.sh")):
 			scope = "default"
@@ -1208,14 +1252,17 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 				with _copy_lock(job):
 					current = read_registry()
 					r = merge_one(job, tgt, argv, opts, current, out)
-					status = next((e.get("status") for e in M.read_procs() if e.get("agent") == job and e.get("kind") == "agent"), None)
-					status = status or os.path.join(M.TOOLING.get("status_dir", "docs/agent-status"), job + ".md")
+					row = next((e for e in M.read_procs() if e.get("agent") == job and e.get("kind") == "agent"), {})
+					source = current[job].get("source")
+					key = M.entry_key(row) if row else (M.PROJECTS.of(source) if M.PROJECTS and source else None) or "home"
+					reports = [os.path.join(current[job]["path"], M.default_status(job, k, copy=True)) for k in dict.fromkeys((key, "home"))]	# the home's folder: an earlier kit
+					status = row.get("status") or next(filter(os.path.isfile, reports), reports[0])
 					try:
-						if M.collect_status(job, current[job]["path"], status, force=force, dry=dry):
+						if M.collect_status(job, current[job]["path"], status, key=key, force=force, dry=dry):
 							out("%s: %s status to project" % (job, "would copy" if dry else "copied"))
-					except OSError as ex:
+					except (OSError, KitError) as ex:
 						raise MergeStop("%s: status left in the copy: %s" % (job, ex))
-			except MergeStop as ex:
+			except (MergeStop, KitError) as ex:
 				if not dry:
 					raise
 				out("  dry run: would stop: %s" % ex)	# a dry run checks every copy, each against the current target
@@ -1235,7 +1282,7 @@ def merge_copies(jobs, target=None, test=None, no_test=False, test_end=False, dr
 		out("done: %d file change(s) +%d -%d in %s; nothing committed. Review the changes in the target, then commit."
 		    % (tot["files"], tot["plus"], tot["minus"], tgt))
 		return 0
-	except MergeStop as ex:
+	except (MergeStop, KitError) as ex:
 		out("STOPPED: %s" % ex)
 		return 1
 
@@ -1444,7 +1491,7 @@ def list_overlap(out=print):
 			continue
 		try:
 			changes = scan_changes(copy_info(job, reg))
-		except MergeStop as ex:
+		except (MergeStop, KitError) as ex:
 			out("%s: not checked: %s" % (job, ex))
 			continue
 		m = reg[job].get("merge") or {}
@@ -1474,6 +1521,9 @@ def list_copies(out=print):
 				changed = "%d changed path(s)" % len(scan_changes(copy_info(job, reg)))
 			except MergeStop:
 				changed = "status unknown"
+			except KitError as ex:	# the project of this copy cannot be used: the others are listed
+				changed = "status unknown"
+				sys.stderr.write("WARNING: copy %s not checked: %s\n" % (job, ex))
 		else:
 			changed = "folder gone"
 		m = e.get("merge") or {}

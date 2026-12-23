@@ -77,14 +77,14 @@ def procs_list(show_all=False):
 	proven = native.states(procs, master_lock.read_lock() or {}, [dict(state=st) if st else None for st in resolved],
 	                       home.PROJECT, home.PROJECTS, providers, time.time())
 	for index, e in enumerate(procs):
-		tag = "[" + e.get("project_id", "home") + "] " if home.PROJECTS else ""
+		tag = "[" + (status_files.entry_key(e) if e.get("kind") == "agent" else e.get("project_id", "home")) + "] " if home.PROJECTS else ""
 		if e.get("archived") and not show_all:
 			continue
 		if e.get("kind") == "agent":
 			st = proven.get(index) or resolved[index]
 			if st == "DONE" and not show_all:
 				continue
-			sp = status_files.status_abspath(e.get("status"))
+			sp = status_files.status_abspath(e)
 			hint = " -> owner session gone: start a FRESH agent from its status file" if st == "ORPHANED" else status_files.handoff_hint(e) if st == "HANDOFF" else ""
 			if st == "RUNNING" and sp and os.path.exists(sp) and time.time() - os.path.getmtime(sp) > 3600:
 				hint = " -> QUIET > 1 h: ask the owner session"
@@ -96,7 +96,7 @@ def procs_list(show_all=False):
 			session = f" (session pid {e['pid']})" if e.get("pid") else ""
 			print(f"{tag}agent {e['agent']} {st}{_agent_tags(e, st, cache)} owner {e['owner']}{session}{mt}: {e['what']}{hint}")
 			if e.get("status"):
-				print(f"    status file: {e['status']}")
+				print(f"    status file: {status_files.shown(sp) if home.PROJECTS else e['status']}")
 			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(home.STATE, "copies.json")) else None	# 10.10.0
 			if cp:
 				print(f"    copy: {cp}")
@@ -126,29 +126,27 @@ def status_all(full=False):
 	procs = running.read_procs()
 	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
 	closed = {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}
-	resolved = [(e, registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state)) for e in agents]
+	resolved = [(e, registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state, locate=status_files.status_abspath)) for e in agents]
 	succeeded = set()
 	for e, facts in resolved:
 		prior = e.get("continues")
 		project = e.get("project_id", "home")
 		if not isinstance(prior, list) or not prior or not isinstance(project, str) or not project:
 			continue
+		project = status_files.entry_key(e)
 		if facts["active"] or (facts["state"] == "DONE" and facts["source"] == "status"):
-			own = status_files._norm_status(e.get("status"))
-			for p in prior:
-				if isinstance(p, str) and p.strip() and (path := status_files._norm_status(p)) != own:
-					succeeded.add((project, path))
+			succeeded.update((project, path) for path in status_files.continued(e) - {status_files._norm_status(e)})
 	rows = []
 	active_paths = set()
 	for e, facts in resolved:
-		path = status_files._norm_status(e.get("status"))
+		path = status_files._norm_status(e)
 		st, line = facts["state"], facts["reason"] or facts["line"]
 		if st == "DONE" and not full:
 			continue
 		if st == "RUNNING" and not re.match(r"^STATUS: (DONE|FAILED|PARTIAL|HANDOFF|BLOCKED)\b", facts["line"]) and time.time() - status_files._status_mtime(e) > 3600:
 			st = "QUIET"
 		active_paths.add(path)
-		handoff_pending = st == "HANDOFF" and ((e.get("project_id", "home"), path) not in succeeded
+		handoff_pending = st == "HANDOFF" and ((status_files.entry_key(e), path) not in succeeded
 		                  and not registry._linked_tasks_closed(e.get("tasks"), closed))
 		if not full and st == "HANDOFF" and not handoff_pending:
 			continue
@@ -167,7 +165,7 @@ def status_all(full=False):
 	cache = {}
 	for e, st, line, hint in rows:
 		tags = _agent_tags(e, "RUNNING" if st == "QUIET" else st, cache)
-		sp = status_files.status_abspath(e.get("status"))
+		sp = status_files.status_abspath(e)
 		if sp and os.path.exists(sp):
 			if st == "DONE" and e.get("done") and not status_files._looks_finished(sp):
 				st = "DONE NO STATUS LINE"
@@ -197,6 +195,8 @@ def status_all(full=False):
 	for line in services.status_lines():
 		print(PC.terminal_text(line))
 	for line in shared_queue.status_lines(home.CONFIG.get("shared_queues")):
+		print(PC.terminal_text(line))
+	for line in _submod("ledger").copies_lines():
 		print(PC.terminal_text(line))
 	signals.show("status")
 	if not full:
@@ -370,7 +370,7 @@ def agent_live_signs(e, window):
 		blob = "%s %s %s" % (p.get("what") or "", p.get("log") or "", p.get("status") or "")
 		if any(j in blob for j in jobs) or (e.get("status") and e["status"] == p.get("status")):
 			signs.append("registered process pid %s" % p.get("pid"))
-	needles = ["tools/%s/" % j for j in jobs] + ["agents/%s" % j for j in jobs] + ([e["status"]] if e.get("status") else [])
+	needles = ["tools/%s/" % j for j in jobs] + ["agents/%s" % j for j in jobs] + status_files.status_names(e)
 	if needles:
 		folders = None
 		for row in processes.command_rows():
@@ -465,7 +465,7 @@ def agents_stalled(minutes=None):
 		since = timefmt.parse_local(e.get("added"), "%Y-%m-%d %H:%M:%S")
 		if since is None:
 			continue
-		sp = status_files.status_abspath(e.get("status"))
+		sp = status_files.status_abspath(e)
 		mt = os.path.getmtime(sp) if sp and os.path.exists(sp) else None
 		last = mt if mt is not None else since	# the last report: status line (else registration) or (below) progress note
 		until = 0

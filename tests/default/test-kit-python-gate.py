@@ -76,6 +76,10 @@ class Gate(unittest.TestCase):
 		                   stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(self.env, **env), timeout=60)
 		return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
+	def python_state(self):
+		"""Folder of the interpreter records of the probe kit."""
+		return os.path.join(tkit.kit_state(self.kit, self.env), "python")
+
 	def fake(self, name="fake-python"):
 		"""Path of an executable that prints its arguments and the loop guard variable instead of running Python."""
 		path = os.path.join(self.bin, name)
@@ -97,10 +101,9 @@ class Gate(unittest.TestCase):
 			self.assertIn("session-master-kit hook skipped: Python 99.0", err)
 		rc, out, err = self.run_probe("statusline.py", **guard)
 		self.assertEqual((rc, out.strip(), err), (0, "SMK: Python 3.12+ needed", ""))
-		with open(os.path.join(self.kit, ".state", "python", "old-run.txt"), encoding="utf-8") as f:
+		with open(os.path.join(self.python_state(), "old-run.txt"), encoding="utf-8") as f:
 			self.assertIn("Python %d.%d" % sys.version_info[:2], f.read())
-		with open(os.path.join(self.kit, ".state", "python", ".gitignore"), encoding="utf-8") as f:
-			self.assertEqual(f.read(), "*\n")
+		self.assertFalse(os.path.exists(os.path.join(self.kit, ".state")), "nothing is written into the kit folder")
 
 	def test_loop_guard(self):
 		"""An interpreter that is also too old runs the command once more, then stops with the line that names it."""
@@ -115,7 +118,7 @@ class Gate(unittest.TestCase):
 		first, recorded, on_path = self.fake(), self.fake("recorded-python"), self.fake("python3.30")
 		self.assertEqual(self.run_probe("master.py", "a", "b c", SESSION_MASTER_PYTHON=first),
 		                 (0, "fake:-I -B -X utf8 %s a b c:%s\n" % (probe, first), ""))
-		tkit.write(os.path.join(self.kit, ".state", "python", "interpreter.txt"), recorded + "\n")
+		tkit.write(os.path.join(self.python_state(), "interpreter.txt"), recorded + "\n")
 		self.assertEqual(self.run_probe("master.py", "x")[1], "fake:-I -B -X utf8 %s x:%s\n" % (probe, recorded))
 		os.unlink(recorded)
 		self.assertEqual(self.run_probe("master.py", "x")[1], "fake:-I -B -X utf8 %s x:%s\n" % (probe, on_path))
@@ -159,7 +162,7 @@ class Report(unittest.TestCase):
 		self.installer = tkit.load("master", register=True)._submod("installer")
 		self.dest = os.path.join(tempfile.mkdtemp(prefix="kit-pyreport-"), "session-master-kit")
 		self.addCleanup(shutil.rmtree, os.path.dirname(self.dest), ignore_errors=True)
-		self.folder = os.path.join(self.dest, ".state", "python")
+		self.folder = os.path.join(tkit.kit_state(self.dest), "python")
 		env = patch.dict(os.environ)
 		env.start()
 		self.addCleanup(env.stop)
@@ -177,7 +180,7 @@ class Report(unittest.TestCase):
 		return [level for level, line in rows if text in line]
 
 	def test_record_and_dry_run(self):
-		"""A dry run writes nothing; an install records this interpreter, ignores the folder in git and clears the old-run note."""
+		"""A dry run writes nothing; an install records this interpreter outside the project and clears the old-run note."""
 		old = ("3.9.6", "/usr/bin/python3")
 		rows = self.report(old, record=True, dry=True)
 		self.assertEqual(self.levels(rows, "would record " + sys.executable), ["INFO"])
@@ -189,7 +192,7 @@ class Report(unittest.TestCase):
 		self.assertEqual(self.levels(rows, "recorded " + sys.executable), ["INFO"])
 		self.assertFalse(os.path.exists(os.path.join(self.folder, "old-run.txt")))
 		self.assertEqual(tkit.read(os.path.join(self.folder, "interpreter.txt")).strip(), sys.executable)
-		self.assertEqual(tkit.read(os.path.join(self.folder, ".gitignore")), "*\n")
+		self.assertFalse(os.path.exists(os.path.join(self.dest, ".state")), "nothing is written into the kit folder")
 		self.assertEqual(self.levels(self.report(old), "kit scripts start again with " + sys.executable), ["INFO"])
 
 	def test_hook_interpreter_levels(self):

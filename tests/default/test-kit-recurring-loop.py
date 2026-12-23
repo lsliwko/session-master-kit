@@ -136,6 +136,14 @@ ok("ranked, small, testable" in txt and "NOT part of this task" in txt and "[pri
 ok(json.load(open(STATE_FILE))["entries"]["kit-enhancements"]["last"] == NOW, "last run recorded with the fixed clock")
 out = loop_pass()
 ok("RC 0" in out and "added" not in out and tasks().count("recurring:kit-enhancements") == 1, "the next pass adds nothing", out + tasks())
+# the dashboard sets the same schedule to every 10 minutes; the running loop follows it
+json.dump({"task_loop_nudges": {"task:kit-enhancements": {"seconds": 600}}}, open(os.path.join(ST, "general-settings.json"), "w"))
+ok("added" not in loop_pass(NOW + 600) and tasks().count("recurring:kit-enhancements") == 1, "every 10 minutes: no second open task")
+ok(run("t-done", "1", "ok")[0] == 0, "close the task")
+ok("added" not in loop_pass(NOW + 599), "every 10 minutes: not after 599 seconds")
+out = loop_pass(NOW + 600)
+ok("added T2" in out and tasks().count("recurring:kit-enhancements") == 1, "every 10 minutes: the next task after 600 seconds", out)
+os.remove(os.path.join(ST, "general-settings.json"))
 REVIEW_STATE = os.path.join(PLUG, "task-loop-review.json")
 ok(not os.path.exists(REVIEW_STATE), "configured off: no task review despite an open task")
 
@@ -166,14 +174,14 @@ loop_pass(NOW + 3600)
 ok(reviews() == 2, "task review: repeats hourly without recurring configuration")
 
 # A preserved older plugin calls loop_step without the owner argument, even after a kit update.
-ok(run("t-done", "1", "ok")[0] == 0, "close the first task")
+ok(run("t-done", "2", "ok")[0] == 0, "close the last task")
 ENV["SESSION_MASTER_PROVIDER"] = "gemini"
 ENV["SESSION_MASTER_PID"] = ENV.pop("CLAUDE_SESSION_PID")
 ok(run("claim", "boss")[0] == 0, "Gemini master claim")
 json.dump({"task_loop": {"recurring": [{"preset": "kit-enhancements"}, {"id": "status-sync", "text": "Review status."}]}}, open(CONF, "w"))
 os.remove(STATE_FILE)
 out = loop_pass(legacy=True)
-ok("RC 0" in out and "added T2" in out and "added T3" in out and "BLOCKED (master lock)" not in out, "detached legacy loop creates both tasks", out)
+ok("RC 0" in out and "added T3" in out and "added T4" in out and "BLOCKED (master lock)" not in out, "detached legacy loop creates both tasks", out)
 txt = tasks()
 ok(txt.count("recurring:kit-enhancements") == 1 and txt.count("recurring:status-sync") == 1, "both recurring tasks are open", txt)
 state = json.load(open(STATE_FILE))["entries"] if os.path.exists(STATE_FILE) else {}

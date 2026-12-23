@@ -93,13 +93,6 @@ def test_t145_12_finished_agent_rows_are_capped():
 	assert len([p for p in procs if p["state"] == "DONE"]) <= 50, len(procs)
 
 
-def _ledger_db():
-	"""Name of the fixture ledger's SQLite index (`ledger-store/<hash>.sqlite`), the second live database of the state folder."""
-	names = [n for n in os.listdir(os.path.join(F.STATE, "ledger-store")) if n.endswith(".sqlite")]
-	assert len(names) == 1, names
-	return "ledger-store/" + names[0]
-
-
 def _rag(dbs):
 	"""The row of the RAG database with the recorded query metrics."""
 	return next(d for d in dbs if d["name"] == "rag/code.sqlite")
@@ -107,18 +100,15 @@ def _rag(dbs):
 
 def test_sqlite_database_facts():
 	"""The RAG database: size in pages, two tables with 7 + 3 rows, no indexes, rollback journal, status warn (one recorded query failed).
-	The ledger index is listed too: its six tables, rollback journal, read probe only, status ok."""
+	The ledger databases of the state folder are not listed."""
+	assert [n for n in os.listdir(os.path.join(F.STATE, "ledger-store")) if n.endswith(".sqlite")]
 	sq = F.snapshot()["sqlite"]
-	assert sq["db_count"] == 2 and [d["name"] for d in sq["dbs"]] == [_ledger_db(), "rag/code.sqlite"], sq["dbs"]
+	assert sq["db_count"] == 1 and [d["name"] for d in sq["dbs"]] == ["rag/code.sqlite"], sq["dbs"]
 	d = _rag(sq["dbs"])
 	assert (d["total_rows"], d["table_count"], d["index_count"], d["journal_mode"], d["status"]) == (10, 2, 0, "delete", "warn"), d
 	assert sorted((t["name"], t["rows"]) for t in d["tables"]) == [("chunks", 3), ("files", 7)]
 	assert d["size_bytes"] == d["page_size"] * d["page_count"] == d["total_bytes"] and d["wasted_bytes"] == 0
-	led = sq["dbs"][0]
-	assert sorted(t["name"] for t in led["tables"]) == ["claims", "events", "ids", "meta", "requests", "vals"], led["tables"]
-	assert (led["table_count"], led["journal_mode"], led["status"], led["query_count"], led["query_source"]) == (6, "delete", "ok", 0, "probe"), led
-	assert led["total_rows"] == sum(t["rows"] for t in led["tables"]) and led["size_bytes"] == led["page_size"] * led["page_count"], led
-	assert (sq["total_rows"], sq["total_tables"], sq["total_bytes"]) == (10 + led["total_rows"], 8, d["total_bytes"] + led["total_bytes"]), sq
+	assert (sq["total_rows"], sq["total_tables"], sq["total_bytes"]) == (10, 2, d["total_bytes"]), sq
 
 
 def test_sqlite_recorded_timings():
@@ -147,7 +137,7 @@ def test_sqlite_probe_only_database():
 		os.remove(other)
 	d = next(x for x in s["sqlite"]["dbs"] if x["name"] == "plain.db")
 	assert (d["query_count"], d["avg_query_ms"], d["query_source"], d["total_rows"]) == (0, None, "probe", 0), d
-	assert s["sqlite"]["db_count"] == 3 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
+	assert s["sqlite"]["db_count"] == 2 and api_dbs["plain.db"]["query_source"] == "probe" and api_dbs["plain.db"]["query_count"] == 0
 
 
 def test_rag_reads():
@@ -187,7 +177,7 @@ def test_sqlite_status_reasons():
 def test_api_sqlite_rows_and_rag_tables():
 	"""/api/v2/panels/sqlite carries the database with its sort data, the error count, the table count and the RAG rows."""
 	d = F.api("/panels/sqlite")
-	assert [x["name"] for x in d["dbs"]] == [_ledger_db(), "rag/code.sqlite"], d["dbs"]
+	assert [x["name"] for x in d["dbs"]] == ["rag/code.sqlite"], d["dbs"]
 	db = _rag(d["dbs"])
 	assert (db["name"], db["query_count"], db["total_rows"], db["error_count"], db["table_count"]) == ("rag/code.sqlite", 4, 10, 1, 2), db
 	c = d["rag_reads"]["code-search"]
@@ -205,7 +195,7 @@ def test_t145_13_agent_copies_are_not_counted():
 		sq = F.fresh_snapshot()["sqlite"]
 	finally:
 		shutil.rmtree(os.path.join(F.STATE, "agents"))
-	assert sq["db_count"] == 2 and [d["name"] for d in sq["dbs"]] == [_ledger_db(), "rag/code.sqlite"], [d["name"] for d in sq["dbs"]]
+	assert sq["db_count"] == 1 and [d["name"] for d in sq["dbs"]] == ["rag/code.sqlite"], [d["name"] for d in sq["dbs"]]
 
 
 def test_t145_14_summary_timing_matches_database_rows():

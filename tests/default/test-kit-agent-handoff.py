@@ -4,6 +4,7 @@ the HANDOFF state in the registry and the task loop, and `master.py brief JOB --
 Usage: python3 test-kit-agent-handoff.py [KIT_PROJECT_ROOT]"""
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -265,6 +266,33 @@ class Registry(Fx):
 		with open(self.status, "a", encoding="utf-8") as f:
 			f.write("STATUS: HANDOFF\n")
 		self.assertIn("-continue-2", self.m("brief", JOB, "--continue"))
+
+	def test_brief_beside_the_scripts(self):
+		"""The original brief is also found with the scripts of the job: tools/jobs/<job>, and tools/<job> of earlier versions."""
+		brief, procs = Path(self.entry()["brief_path"]), Path(self.state, "procs.json")
+		text = brief.read_text(encoding="utf-8")
+		brief.unlink()
+		for folder, successor in (("tools/", "-continue.md"), ("tools/jobs/", "-continue-2.md")):
+			place = Path(self.P, folder, JOB, "brief.md")
+			place.parent.mkdir(parents=True)
+			place.write_text(text, encoding="utf-8")
+			procs.write_text(json.dumps([dict(e, brief_path=None) for e in json.loads(procs.read_text(encoding="utf-8"))]), encoding="utf-8")
+			self.end("STATUS: HANDOFF")
+			self.m("brief", JOB, "--continue")
+			self.assertIn(folder + JOB + "/brief.md", brief.with_name(JOB + successor).read_text(encoding="utf-8"))
+
+	def test_scripts_of_a_job(self):
+		"""The facts of a job's brief and its newest files are read in tools/jobs/<job>, and in tools/<job> of earlier versions."""
+		code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import master as m; job = sys.argv[2]; "
+		        "print(json.dumps([m._submod('agent_metadata').Sources([])._notes(job, {}), [p for _, p in m.recent_files({'agent': job})]]))")
+		for folder, model in (("tools", "old-1"), ("tools/jobs", "new-1")):
+			place = Path(self.P, folder, "t9-other")
+			place.mkdir(parents=True)
+			(place / "brief.md").write_text("MODEL: %s\n" % model, encoding="utf-8")
+			r = subprocess.run([sys.executable, "-c", code, self.kit, "t9-other"], capture_output=True, encoding="utf-8", cwd=self.P, env=self.env, timeout=90)
+			self.assertEqual(r.returncode, 0, r.stderr)
+			fields, files = json.loads(r.stdout)
+			self.assertEqual((fields.get("model"), files), (model, [folder + "/t9-other/brief.md"]))
 
 	def test_old_agent_id_is_dropped(self):
 		"""The successor's entry does not carry the id of the stopped agent."""

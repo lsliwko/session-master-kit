@@ -31,6 +31,7 @@ import sys
 import time
 from smk.base import timefmt
 from smk.agents import workdirs
+from smk.base.errors import KitError
 from smk.upkeep import agent_completion, artifacts
 
 M = globals().get("M")	# injected by master._submod()
@@ -130,7 +131,7 @@ def _ended(entries):
 	if times:
 		return max(times)
 	for e in entries:
-		p = M.status_abspath(e.get("status"))
+		p = M.status_abspath(e)
 		try:
 			if p:
 				return os.path.getmtime(p)
@@ -205,14 +206,14 @@ def _status_reason(entries):
 	for e in entries:
 		if e.get("held"):
 			continue
-		line = status_files.PC.latest_agent_status(status_files.status_abspath(e.get("status")), decorated=True) if e.get("status") else None
+		line = status_files.PC.latest_agent_status(status_files.status_abspath(e), decorated=True) if e.get("status") else None
 		if line and not re.match(r"STATUS: DONE\b", line):
 			return "last status is not DONE (%s)" % line[:60]
 		if e.get("status_root"):
 			try:
-				if status_files.collect_status(e["agent"], e["status_root"], e["status"], dry=True):
+				if status_files.collect_status(e["agent"], e["status_root"], e["status"], key=status_files.entry_key(e), dry=True):
 					return "status not copied to project"
-			except OSError as ex:
+			except (OSError, KitError) as ex:
 				return "status left in the copy (%s)" % ex
 	return None
 
@@ -246,7 +247,7 @@ def _reference_reason(ctx, e, seen):
 		return "cyclic handoff"
 	children = agent_completion.successors(e, (row for rows in ctx.agents.values() for row in rows))
 	if e.get("held"):
-		if M.PC.latest_agent_status(M.status_abspath(e.get("status")), decorated=True) != e.get("held_status"):
+		if M.PC.latest_agent_status(M.status_abspath(e), decorated=True) != e.get("held_status"):
 			return "held status changed"
 		tasks = e.get("tasks") or []
 		if (not tasks and not children) or not ctx.closed_tasks.issuperset(tasks):

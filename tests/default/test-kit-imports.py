@@ -116,16 +116,18 @@ HOST_CALLBACKS = {
 	"history": "PROJECT PROJECTS STATE",
 	"imports": "q_default",
 	"item_facts": "P PROJECTS STATE",
-	"places": "REPO TOOLING",
+	"outcomes": "PROJECT_RECORD REPO TOOLING",
+	"places": "PROJECT_RECORD REPO TOOLING",
 	"progress": "P current_fence_token kit_version",
+	"project_history": "PROJECT_RECORD",
 	"question_cmds": "CONFIG P PROJECT PROJECTS plugin_event post project_for_tasks q_default q_ok q_options read_lock",
 	"replay": "PROJECTS STATE kit_version q_options read_procs status_final",
 	"stats": "LEDGER",
-	"store": "KIT_FOLDER LOCK_WAIT P PROJECT STATE TOOLING _under master_blocks session_pid",
+	"store": "KIT_FOLDER LOCK_WAIT P PROJECT REPO STATE TOOLING _under master_blocks session_pid",
 	"task_cmds": "CONFIG GUARD KIT_DIR P PROJECT PROJECTS STATE ack_matching kit_version lock_ex plugin_event plugin_report read_lock session_provider verify_owner_fence",
-	"timing": "REPO TOOLING read_procs",
+	"timing": "TOOLING entry_key read_procs status_abspath status_dirs",
 	"token_sums": "CONFIG",
-	"views": "CONFIG _read_json",
+	"views": "CONFIG PROJECT_RECORD REPO STATE _read_json",
 }
 HOST_CALLBACKS = {("smk.ledger." + module, name) for module, names in HOST_CALLBACKS.items() for name in names.split()}
 

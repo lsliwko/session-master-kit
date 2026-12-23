@@ -46,6 +46,7 @@ class HybridDocs(unittest.TestCase):
 		offline.start()
 		self.addCleanup(offline.stop)
 		self.api.setUp()
+		self.api.save(semantic_docs=True)
 		# Loading the MCP worker can reload the dashboard in the temporary kit.
 		warmer = question_search.shared.P.get_provider("ollama")
 		if warmer is not self.api.provider:
@@ -158,17 +159,33 @@ class HybridDocs(unittest.TestCase):
 			self.cli.parse_args(["q", self.query, "--hybrid", "--no-hybrid"])
 
 	def test_semantic_switch(self):
-		"""A docs opt-out wins over explicit hybrid requests, independently of Questions."""
-		self.api.save(semantic_docs=False, semantic_questions=True)
-		for flags in ([], ["--hybrid"]):
-			args = self.cli.parse_args(["q", self.query] + flags)
+		"""An absent or false docs switch means keywords only, independently of Questions. --hybrid wins for one search."""
+		def found(*flags):
+			"""Tell whether the semantic-only section is in the CLI output, next to the keyword match."""
+			args = self.cli.parse_args(["q", self.query, *flags])
 			with redirect_stdout(io.StringIO()) as output:
-				self.assertEqual(args.f(args, c=self.db), len(self.keyword))
+				args.f(args, c=self.db)
 			self.assertIn("Repairs", output.getvalue())
-			self.assertNotIn("Transport", output.getvalue())
-		self.api.transport.assert_not_called()
-		self.api.save(semantic_docs=True, semantic_questions=False)
-		self.assertEqual(self.rank()[0][0][3], "Transport")
+			return "Transport" in output.getvalue()
+
+		for saved, on in (({}, False), ({"semantic_docs": False}, False), ({"semantic_docs": True}, True)):
+			with self.subTest(saved):
+				self.api.save(semantic_questions=not on, **saved)
+				self.api.sent.clear()
+				self.api.transport.reset_mock()
+				self.assertFalse(found("--no-hybrid"))
+				self.assertEqual(self.hybrid._target(self.options["state"], self.options["config"]) is not None, on)
+				self.api.transport.assert_not_called()
+				self.assertEqual(found(), on)
+				self.assertEqual(self.api.sent, [self.query] * on)
+				self.assertEqual(self.hybrid.prepare(self.db, **self.options) is not None, on)
+				self.assertEqual(self.api.transport.called, on)
+				self.api.sent.clear()
+				self.assertTrue(found("--hybrid"))
+				self.assertEqual(self.api.sent, [self.query])  # The draft without a vector is not embedded.
+				prepared = self.hybrid.prepare(self.db, force=True, **self.options)
+				self.assertTrue(self.rank(prepared=prepared, force=True)[0])
+				self.assertEqual(self.rank(prepared=prepared)[0] is not None, on)
 
 	def test_semantic_only(self):
 		"""Match a synonym even when the keyword list is empty, and ignore the passage after an edit."""
@@ -271,8 +288,9 @@ class HybridDocs(unittest.TestCase):
 		self.assertEqual(self.rank(config={}), (None, self.keyword))
 		self.assertEqual(self.rank(state=Path(fixture["F"].TMP, "unused")), (None, self.keyword))
 		for changes in ({"enabled_providers": ["claude"]}, {"ollama_embed_model": ""}, {"follow_master_only": True}):
-			self.api.save(**changes)
+			self.api.save(semantic_docs=True, **changes)
 			self.assertEqual(self.rank(), (None, self.keyword))
+			self.assertEqual(self.rank(force=True), (None, self.keyword))
 		self.api.transport.assert_not_called()
 
 	def test_errors(self):

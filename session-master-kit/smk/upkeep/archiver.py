@@ -163,6 +163,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 		                 op="archive", put=put, kit=M.kit_version(), fence=M.current_fence_token())
 		M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
 		L._write_views(("t", "q"))
+		for line in L.copies_lines(compare=True):
+			print(line)
 	return {"archived_items": len(arch_keys), "archived_events": arch_ev_count,
 	        "kept_events": len(events) - arch_ev_count, "files": []}
 
@@ -285,7 +287,7 @@ def _archive_procs(cutoff_ep, dry_run=False, closed_statuses=None):
 			kept.append(e)
 			continue
 		if closed_statuses is not None and e.get("kind") == "agent" and not e.get("archived"):
-			path = M._norm_status(e.get("status"))
+			path = M._norm_status(e)
 			if path and path not in closed_statuses and os.path.isfile(path) and not M._looks_finished(path):
 				kept.append(e)
 				continue
@@ -306,11 +308,17 @@ def _archive_procs(cutoff_ep, dry_run=False, closed_statuses=None):
 	return {"archived": arch_count, "kept": len(kept), "files": files}
 
 
+def _written_at_home(job, key):
+	"""True when the home's brief of the name JOB belongs to the job of the added project KEY (written before the project was added): the
+	registered jobs of that name or the task in the name say so, and the home has no status file of its own for it."""
+	if os.path.isfile(os.path.join(M.status_dir(), job + ".md")):
+		return False
+	rows = [e for e in M.read_procs() if e.get("kind") == "agent" and job in (e.get("agent"), os.path.basename(e.get("status") or "")[:-3])]
+	return {M.entry_key(e) for e in rows or [dict(tasks=M.infer_tasks(job)[0])]} == {key}
+
+
 def _archive_files(cutoff_ep, dry_run=False):
-	"""Move finished agent-status & brief markdown files (not in keep_list) into <dir>/archive/YYYY-MM/."""
-	tool = M.CONFIG.get("tooling") if isinstance(M.CONFIG.get("tooling"), dict) else {}
-	status_dir = os.path.join(M.REPO, tool.get("status_dir") or "docs/agent-status")
-	briefs_dir = os.path.join(M.REPO, tool.get("briefs_dir") or "session-master-kit/briefs")
+	"""Move finished agent-status & brief markdown files (not in keep_list) into <dir>/archive/YYYY-MM/ of its own project."""
 	protected_jobs = {}	# 10.8.1: keep_jobs() is a dict {job: [reasons]}; matched with keep_match (dated and undated job names)
 	try:
 		if hasattr(M, "keep_jobs"):
@@ -320,10 +328,39 @@ def _archive_files(cutoff_ep, dry_run=False):
 			print("archive-state files: keep-list failed (%s): no status/brief file moved" % ex, file=sys.stderr)
 			return {"archived": 0, "files": []}
 
-	moved = []
-	finished_jobs = {}
-	if os.path.isdir(status_dir):
-		for fn in sorted(os.listdir(status_dir)):
+	moved, finished, skipped = [], {}, set()	# finished: (project, job) -> month
+
+	def skip(folder, ex):
+		"""One warning for FOLDER that cannot be read or written; the other folders go on."""
+		if folder not in skipped:
+			print("archive-state files: %s skipped: %s" % (folder, ex), file=sys.stderr)
+		skipped.add(folder)
+
+	def move(path, month):
+		"""Move PATH to archive/MONTH beside it. Return whether it is there (in a dry run: would be)."""
+		folder, name = os.path.split(path)
+		dest = os.path.join(folder, "archive", month, name)
+		try:
+			if not dry_run:
+				if not os.access(folder, os.W_OK):	# shutil.move would leave a second copy in the archive
+					raise PermissionError("the folder cannot be written")
+				os.makedirs(os.path.dirname(dest), exist_ok=True)
+				shutil.move(path, dest)
+		except OSError as ex:
+			skip(folder, ex)
+			return False
+		moved.append(dest)
+		return True
+
+	for key, status_dir in M.status_dirs():
+		if not os.path.isdir(status_dir):
+			continue
+		try:
+			names = sorted(os.listdir(status_dir))
+		except OSError as ex:
+			skip(status_dir, ex)
+			continue
+		for fn in names:
 			if not fn.endswith(".md"):
 				continue
 			job = fn[:-3]
@@ -343,25 +380,16 @@ def _archive_files(cutoff_ep, dry_run=False):
 			if not lines or not re.match(r"^STATUS:\s*(DONE|FAILED)\b", lines[-1], re.I):
 				continue
 			ym = time.strftime("%Y-%m", time.localtime(mtime))
-			finished_jobs[job] = ym
-			dest_dir = os.path.join(status_dir, "archive", ym)
-			dest = os.path.join(dest_dir, fn)
-			moved.append(dest)
-			if not dry_run:
-				os.makedirs(dest_dir, exist_ok=True)
-				shutil.move(fp, dest)
+			if move(fp, ym):
+				finished[key, job] = ym
 
-	if os.path.isdir(briefs_dir) and finished_jobs:
-		for job, ym in sorted(finished_jobs.items()):
-			bf = os.path.join(briefs_dir, job + ".md")
-			if not os.path.isfile(bf):
-				continue
-			dest_dir = os.path.join(briefs_dir, "archive", ym)
-			dest = os.path.join(dest_dir, job + ".md")
-			moved.append(dest)
-			if not dry_run:
-				os.makedirs(dest_dir, exist_ok=True)
-				shutil.move(bf, dest)
+	briefs = dict(M.briefs_dirs())
+	for (key, job), ym in sorted(finished.items()):
+		bf = os.path.join(briefs[key], job + ".md") if key in briefs else ""
+		if key != "home" and not os.path.isfile(bf) and _written_at_home(job, key):
+			bf = os.path.join(briefs["home"], job + ".md")
+		if os.path.isfile(bf):
+			move(bf, ym)
 
 	return {"archived": len(moved), "files": moved}
 

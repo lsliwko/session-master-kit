@@ -6,7 +6,7 @@ import threading
 import time
 
 from smk.dashboard import shared
-from smk.search import embedding_model, helper_llm, paths
+from smk.search import embedding_model, helper_llm, paths, semantic_switches as switches
 
 _BUDGET = 5.0
 _busy = threading.Lock()
@@ -16,11 +16,6 @@ _last = (None, "", False)  # target, fallback reason, needs setup. Never retain 
 def _target(model):
 	"""Identify the configuration that produced a result without retaining search content."""
 	return shared.M.STATE, shared.P.ollama_base_url(), model
-
-
-def switches(settings):
-	"""Both searches keep keywords and default to adding local semantic ranks when available."""
-	return {name: settings.get(name, True) is True for name in ("semantic_docs", "semantic_questions")}
 
 
 def embedding_plan(*, rebuild=False):

@@ -7,7 +7,8 @@ sha256, not the timestamp), adds new files and drops deleted ones. The project's
 
 SESSION_MASTER_SEARCH_PREFIX=P: the copy holds the project folder P (paths in the copy index are relative to the copy, filters and
 settings still apply to P/<path>). Without it the copy holds the whole tree. Both values are kept in DIR/.state/search/copy.json;
-a different prefix later starts the copy index again. Settings come from the project the index was made for.
+a different prefix later starts the copy index again. Settings come from the project the index was made for: with several projects the
+selected one, else that of the copy's source.
 """
 import fnmatch
 import json
@@ -98,6 +99,14 @@ class Copy:
 			if path.startswith(self.lead) and os.path.isfile(os.path.join(self.folder, path[len(self.lead):])):
 				out.append((path, path[len(self.lead):]))
 		return out
+
+
+def select_project(projects):
+	"""Select the project that the working copy named by SESSION_MASTER_SEARCH_COPY was made from, so that its settings and its index apply;
+	a selection by the caller stays. PROJECTS is the registry or None."""
+	value = os.environ.get(COPY_ENV, "").strip()
+	if projects and value and not projects.selected:
+		projects.selected = projects.owner(os.path.expanduser(value))
 
 
 def target(find_project, kit_dir):

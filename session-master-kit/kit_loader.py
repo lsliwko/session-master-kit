@@ -1,4 +1,4 @@
-"""Module loader of the kit: loads a Python file by path and keeps its compiled code in <kit folder>/.state/pycache/.
+"""Module loader of the kit: loads a Python file by path and keeps its compiled code in kit_state()/pycache/, outside the project.
 
 Every script starts with `python3 -I`, which keeps the kit folder off sys.path, so each file carries the same short `_kit_loader()`
 function that runs this file once per process; everything else is loaded through spec() / load() / code().
@@ -26,10 +26,37 @@ import sys
 from importlib.machinery import SourceFileLoader
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(KIT_DIR, ".state", "pycache")
+
+
+def side_folder(folder):
+	"""The folder outside the projects that holds the locks, backups and other side files of the files in FOLDER.
+
+	The name is made of the real path alone ("/" becomes "+"), below the machine folder of the default state folders: every process gets
+	the same answer, whatever its state folder is, and hook.sh and hook.cmd build it without another program. A path with a "+" of its
+	own, or a very long one, gets a hash (hook.sh and hook.cmd then leave the call to hook_client.py). Writes nothing."""
+	real = os.path.realpath(folder)
+	if sys.platform == "darwin":	# its disks take both spellings of an accented letter for one name
+		import unicodedata
+		real = unicodedata.normalize("NFC", real)
+	name = real.replace("\\", "/").replace(":", "").strip("/").replace("/", "+") if os.name == "nt" else real.strip("/").replace("/", "+")
+	if "+" in real or len(os.fsencode(name)) > 200:
+		import hashlib
+		if sys.platform in ("darwin", "win32"):	# these disks take either letter case for one folder
+			real, name = real.lower(), name.lower()
+		name = "%s+%s" % (name[-40:], hashlib.sha256(os.fsencode(real)).hexdigest()[:16])
+	root = os.environ.get("SESSION_MASTER_STATE_ROOT") or os.path.join("~", ".cache", "claude-master")
+	return os.path.join(os.path.abspath(os.path.expanduser(root)), "machine", "files", name or "root")
+
+
+def kit_state(kit_dir=KIT_DIR):
+	"""The folder of the running files of the kit in KIT_DIR: compiled code, server records and logs, install marker."""
+	return side_folder(kit_dir)
+
+
+CACHE_DIR = os.path.join(kit_state(), "pycache")
 CACHE_WRITES = True
 MIN_PYTHON = (3, 12)
-PYTHON_DIR = os.path.join(KIT_DIR, ".state", "python")
+PYTHON_DIR = os.path.join(kit_state(), "python")
 PYTHON_FILE = os.path.join(PYTHON_DIR, "interpreter.txt")	# one absolute path, written by the installer
 OLD_RUN_FILE = os.path.join(PYTHON_DIR, "old-run.txt")	# the last run that found no 3.12+ interpreter
 _RESTARTED = "SESSION_MASTER_PYTHON_RESTARTED"
@@ -94,9 +121,6 @@ def python_gate(argv=None):
 	try:
 		import time
 		os.makedirs(PYTHON_DIR, exist_ok=True)
-		if not os.path.isfile(os.path.join(PYTHON_DIR, ".gitignore")):
-			with open(os.path.join(PYTHON_DIR, ".gitignore"), "w") as f:
-				f.write("*\n")
 		with open(OLD_RUN_FILE, "w", encoding="utf-8") as f:
 			f.write("%s Python %s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), version, where, " ".join([script] + argv[1:2])))
 	except Exception:
@@ -135,12 +159,8 @@ def _read(file, key):
 def _write(file, key, code):
 	"""Store CODE in the cache file FILE; a failure (read-only folder, full disk, file in use) is ignored.
 	No temporary file is needed: _read() refuses a file that is written in part or by two processes at once."""
-	ignore = os.path.join(CACHE_DIR, ".gitignore")
 	try:
 		os.makedirs(CACHE_DIR, exist_ok=True)
-		if not os.path.isfile(ignore) or not os.path.getsize(ignore):
-			with open(ignore, "wb") as f:
-				f.write(b"*\n")
 		data = marshal.dumps(code)
 		with open(file, "wb") as f:
 			f.write(key + importlib.util.source_hash(data) + data)

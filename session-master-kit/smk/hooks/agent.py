@@ -4,6 +4,7 @@ import os
 import sys
 
 from smk.agents import registry
+from smk.session import running
 from smk.agents import status_files
 from smk.base.errors import KitError
 from smk.session import home
@@ -42,7 +43,11 @@ def agent_hook():
 	try:
 		path = paths.pop()
 		copied = status_files.registered_copy_status(path)
-		status = copied or status_files.validate_status_path(path)
+		path = copied or status_files.native_status(path, data.get("cwd"))
+		key = (status_files.path_project(path) if os.path.isabs(path) else None) or "home"
+		if key != "home" and os.path.dirname(path) not in map(PC.posix_path, status_files.report_folders(key)):
+			key = "home"	# some other folder of that repo: refused below
+		status = copied or status_files.validate_status_path(path, key)
 	except KitError:
 		P.emit_post_tool_noop(proto)
 		return

@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.0.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.1.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -154,8 +154,8 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - **Inspect** open work with `status-all`, `t-list`, `t-trace N`, and `report`, or in the dashboard alongside context size, hourly tokens, cost, active processes, and file locks.
 - **Review a task** by opening its current details, then expand **History** for the sequence of changes.
 - **Check the ledger** in the **Ledger** panel. Review revision counts, snapshot activity, and lock timings, or open the active JSONL file in a new tab.
-- **Inspect the ledger database** in the **SQLite** panel. `ledger-store/<id>.sqlite` is the index of the project ledger that the dashboard and question writers read; the JSONL file stays the source.
-- **Suggest similar document consolidations** in the **SQLite** panel is on by default. The task loop compares cached local document embeddings daily and sends up to five unseen groups of similar documents to the master’s inbox. Review each match and remove only verified duplicates, preserving unique guidance. The scan never edits documents.
+- The **SQLite** panel leaves out the ledger databases (`ledger-store/<id>.sqlite`, the index of the project ledger that the dashboard and question writers read; the JSONL file stays the source).
+- **Suggest similar document consolidations** in the **SQLite** panel is on by default and works while **Semantic search for docs** (off by default) is on. The task loop compares cached local document embeddings daily and sends up to five unseen groups of similar documents to the master’s inbox. Review each match and remove only verified duplicates, preserving unique guidance. The scan never edits documents.
 - For a false positive, the master can run `master.py doc-exclude docs/a.md docs/b.md`. Future scans keep these paths out of the same group. Both documents can still match other guides. Use `master.py doc-exclude --undo docs/a.md docs/b.md` to restore the comparison.
 - Choose **Run consolidation check now** in the **SQLite** panel to check cached embeddings once without waiting for the daily scan. Matches reach the inbox like scheduled ones, and daily settings stay unchanged.
 - Open **SQLite → Consolidation history** to see completed consolidations, newest first. Each entry identifies the master, task, time, document kept, sources of duplicate material and result.

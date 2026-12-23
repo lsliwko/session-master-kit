@@ -41,7 +41,7 @@ class Setup(SetupCase):
         commands = merged["hooks"]["PreToolUse"][0]["hooks"]
         self.assertEqual(commands[:2], existing["hooks"])
         self.assertEqual(len({item["command"] for item in commands}), len(commands))
-        self.assertEqual(Path(str(self.settings) + ".bak").read_bytes(), initial)
+        self.assertEqual(self.backup(self.settings), initial)
         for rel in (".codex/hooks.json", ".cursor/hooks.json", ".gemini/settings.json", ".agents/hooks.json",
                     ".windsurf/hooks.json", ".github/hooks/session-master.json"):
             self.assertRegex((self.project / rel).read_text(), r'session-master-kit/hook\.sh(\\")? hook"')
@@ -51,9 +51,15 @@ class Setup(SetupCase):
         self.assertEqual(gemini_merged["hooks"]["PreCompress"][0]["hooks"][0], custom["hooks"][0])
         self.assertIn("hook.sh\" event-hook", gemini_merged["hooks"]["PreCompress"][0]["hooks"][1]["command"])
         self.assertIn("hook.sh\" main-context", gemini_merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"])
-        self.assertEqual(json.loads(gemini.with_suffix(".json.bak").read_bytes()), gemini_initial)
+        self.assertEqual(json.loads(self.backup(gemini)), gemini_initial)
         self.assertEqual(self.setup(*args, "--yes").count("unchanged /" if os.name != "nt" else "unchanged "), 7)
-        self.assertEqual(len(list(self.project.rglob("*.bak*"))), 2)
+        self.assertEqual(len(tkit.kept(self.settings, "old", self.env)) + len(tkit.kept(gemini, "old", self.env)), 2)
+        self.assertFalse(list(self.project.rglob("*.bak*")))
+
+    def backup(self, path):
+        """Content of the one backup of the settings file PATH."""
+        name, = tkit.kept(path, "old", self.env)
+        return Path(name).read_bytes()
 
     def test_invalid_files_remain_untouched(self):
         """Check: invalid files remain untouched."""
@@ -79,7 +85,7 @@ class Setup(SetupCase):
         self.assertNotIn("hooks", updated)
         self.assertEqual(updated["PreToolUse"][0]["hooks"][0], custom["hooks"][0])
         self.assertIn("hook.sh hook", updated["PreToolUse"][0]["hooks"][1]["command"])
-        self.assertEqual(path.with_suffix(".json.bak").read_bytes(), initial)
+        self.assertEqual(self.backup(path), initial)
         self.assertTrue((self.project / ".windsurf/hooks.json").is_file())
         self.assertEqual(self.setup("--provider", "devin-desktop", "--yes").count("unchanged "), 1)
 

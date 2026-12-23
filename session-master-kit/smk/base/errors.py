@@ -8,3 +8,7 @@ class KitError(Exception):
 		"""Keep the diagnostic separate from the exit status."""
 		super().__init__(message)
 		self.code = code
+
+
+class UnknownProject(ValueError):
+	"""A selected project that the configuration does not register."""

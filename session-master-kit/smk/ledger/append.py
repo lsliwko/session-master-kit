@@ -139,7 +139,7 @@ def _do_append(w, operation=None):
 			return False
 	for ev in w.wait_changes:
 		_check_task_wait(ev, w.old)
-	_check_bookmarks(w)
+	archive.check_bookmarks(w.old, w.bookmarks, entry_project if host.up("PROJECTS") else None)
 	_check_author_read(w)
 	_check_continuous(w)
 	if w.reuse_brief_task:
@@ -187,7 +187,7 @@ def _do_append(w, operation=None):
 	revisions.publish(w.lp, row, base=state)
 	# Acknowledge the assigned number before any secondary work can fail or block.
 	notify = question_published.get()
-	if notify and first["kind"] == "q":
+	if notify and (first["kind"] == "q" or first["event"] == "bookmark"):
 		notify(first["id"])
 	if w.me and host.has("ack_matching"):
 		for ev in w.evs:
@@ -238,28 +238,16 @@ def _collect(w):
 	w.turns = [ev for ev in evs if ev["kind"] == "q" and not ev.get("imported") and
 	           ev["event"] in ("reply", "close", "followup", "reopen", "answer", "set", "continuous")]
 	w.wait_changes = [ev for ev in evs if ev.get("kind") == "t" and "on" in ev and not ev.get("imported")]
-	w.bookmarks = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "bookmark"]
+	w.bookmarks = [ev for ev in evs if ev["kind"] in ("q", "t") and ev["event"] == "bookmark"]
 	w.edits = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "edit"]
 	w.handled = {ev["id"]: ev for ev in evs if ev["kind"] == "q" and ev["event"] == "handled"}
 	check_items = any(ev["kind"] == "q" or ev["event"] == "dep_done" for ev in evs)
-	if host.up("PROJECTS") or check_items or w.new_kind or w.require_question or w.closing or w.wait_changes or any(
+	if host.up("PROJECTS") or check_items or w.bookmarks or w.new_kind or w.require_question or w.closing or w.wait_changes or any(
 	        ev.get("event") == "add" and not ev.get("imported") and not ev.get("batch") for ev in evs):
 		w.old = w.read.events() if w.read else store.ledger_events(False)
 	else:
 		w.old = []
 	w.receipts = _handled_events(w.old, w.handled, w.actor, w.outcome) if w.handled else []
-
-
-def _check_bookmarks(w):
-	"""A bookmark needs its question in the ledger or the archive; a bookmark in the archive takes the project of that question."""
-	for ev in w.bookmarks:
-		n = ev["id"]
-		if not any(row["kind"] == "q" and row["event"] in ("add", "ask") and str(row["id"]) == str(n) for row in w.old):
-			archived = archive.archived_questions({n}).get(n)
-			if not archived:
-				raise KitError(f"Q{n} not found")
-			if host.up("PROJECTS"):
-				ev["project_id"] = entry_project(archived)
 
 
 def _check_author_read(w):
@@ -420,7 +408,7 @@ def _compose(w):
 		ref = (d["kind"], str(d["id"]))
 		key = d.get("project_id") or owners.get(ref, "home")
 		if host.up("PROJECTS") and not d.get("imported") and "project" in d and not d.get("project_id"):
-			key = d["project"] if d["project"] in host.up("PROJECTS").rows else "home"
+			key = entries.label_key(d["project"])
 		owners[ref] = d["project_id"] = key
 		if d["kind"] == "q" and d.get("event") in host.submod("question_pictures").SNAP_EVENTS and not d.get("imported"):
 			snap = _picture_snapshot(d, w.old)
@@ -494,6 +482,17 @@ def entry_project(e):
 	return entries.q_field(e, "Project") or entries.task_project(None)
 
 
+def entry_label(e):
+	"""What `--project` is compared with: the listed name with a list of project names, else entry_project."""
+	lst = entries.project_names()
+	return lst.read(entries.q_field(e, "Project"), entries.q_field(e, "Project ID")) if lst else entry_project(e)
+
+
+def scope_label(e):
+	"""Like entry_label; without a list and a registry the stored label, "" for an entry without one."""
+	return entry_label(e) if entries.project_names() or host.up("PROJECTS") else entries.q_field(e, "Project")
+
+
 def q_find(n, opn):
 	"""Return the open question entry number N from OPN, or exit when it is not open."""
 	for e in opn:
@@ -552,7 +551,7 @@ def t_find(n, opn):
 def _brief_task_number(open_tasks, title, project):
 	"""Find an open task created for this brief label in the same project."""
 	return next((entries.t_num(e) for e in open_tasks if entries.q_field(e, "Source") == "brief" and
-	             entries.q_field(e, "Project") == project and (not host.up("PROJECTS") or entry_project(e) == (project if project in host.up("PROJECTS").rows else "home"))
+	             entries.q_field(e, "Project") == project and (not host.up("PROJECTS") or entry_project(e) == entries.label_key(project))
 	             and e.splitlines()[0].partition(" | ")[2] == title), None)
 
 

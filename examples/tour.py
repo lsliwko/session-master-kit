@@ -59,9 +59,9 @@ def _load(name, stub):
 
 
 def _stub():
-	"""Return the small stand-in for master.py that task_trace needs: no state folder, no project, only the ledger helpers."""
+	"""Return the small stand-in for master.py that task_trace needs: no state folder, no project, no status files, only the ledger helpers."""
 	stub = types.SimpleNamespace(REPO=os.path.join(os.sep, "tour-has-no-project"), STATE=os.path.join(os.sep, "tour-has-no-state"),
-	                             TOOLING={}, CONFIG={}, PROJECTS={})
+	                             TOOLING={}, CONFIG={}, PROJECTS={}, status_dirs=list, entry_key=lambda entry: "home")
 	cache = {}
 	stub._submod = lambda name: cache.get(name) or cache.setdefault(name, _load(name, stub))
 	return stub

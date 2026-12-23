@@ -17,11 +17,15 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"claim": """  python3 -I session-master-kit/master.py claim NAME   # become master and show unhandled answers""",
 	"status": """  python3 -I session-master-kit/master.py status       # who is master, alive?, older sessions""",
 	"who": """  python3 -I session-master-kit/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)""",
-	"projects": """  python3 -I session-master-kit/master.py projects     # local registry, including home""",
+	"projects": """  python3 -I session-master-kit/master.py projects     # local registry and project names, including home
+  python3 -I session-master-kit/master.py projects check   # read only: entries whose name and stored folder ID disagree
+  python3 -I session-master-kit/master.py projects add NAME [--alias A]... [--folder DIR]   # store a name, more aliases or a folder""",
 	"am-i": """  python3 -I session-master-kit/master.py am-i         # exit 0 = this session is master (or no live master)""",
 	"hook": """  python3 -I session-master-kit/master.py hook         # PreToolUse hook (.claude/settings.json): blocks master-only actions""",
 	"git-gate": """  python3 -I session-master-kit/master.py git-gate open [--for commit|push|both] [--minutes N]
                                                # claimed master only, one home Git command (default commit, 5 minutes). Both permits either once.""",
+	"write-allow": """  python3 -I session-master-kit/master.py write-allow [PATH "REASON" [--hours 24] | PATH --remove] [--project KEY]
+                                               # claimed master only: agents may write PATH, outside docs, tools and the code folders, because the user asked for it; no arguments = list""",
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
 	"inbox": """  python3 -I session-master-kit/master.py inbox        # master: unread posts (numbered); survives master crashes/changes""",
 	"inbox-wait": """  python3 -I session-master-kit/master.py inbox-wait [--pid N] [--hours 2] [--other-after 600] [--every 5]   # run as a background call of the master: ends (and prints the posts) when posts wait while the session is idle; dashboard posts at once, others after --other-after s; exit 0 posts, 3 nothing within --hours, 4 session ended; start it again after each wake""",
@@ -49,9 +53,10 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
                                                  # Bash run_in_background AND timeout 7200000 (max; the default background limit is 30 min)
                                                  # -> the harness wakes the session when it ends; after a stop by a signal: start it again (9.9.0)""",
 	"text-3": """""",
-	"after-demo": """python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (TOOLING busy rules) is gone, or PID N ends
+	"after-demo": """python3 -I session-master-kit/master.py after-demo [--pid N] [--from NAME] "COMMAND"   # queue: runs when the open demo/process (tooling.busy rules) is gone, or PID N ends
+                                               # (several projects: the demos of the project of the working folder; from the home: of every project)
                                                # (9.3.0: the watcher runs DETACHED, own log; a COMMAND starting with "-" is refused)""",
-	"after-demo-list": """python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]""",
+	"after-demo-list": """python3 -I session-master-kit/master.py after-demo-list | after-demo-clear | demo-open [--any]   # demo-open: exit 0 while a demo is open, projects as for after-demo""",
 	"q-add": """python3 -I session-master-kit/master.py q-add --title T [--newlines] [--topic LABEL] [--approval [--all-pictures]] [--picture PATH ...] [--board B] [--where "x,y"] [--asked D] [--default a|TEXT] [--supersedes N] "QUESTION"   # docs/open-questions.md; 9.9.0: label each option (a), (b), … on its own line. --newlines expands \\n in the question; --supersedes N closes Q N as superseded""",
 	"q-picture": """python3 -I session-master-kit/master.py q-picture N PATH [PATH ...]  # attach pictures to an open question without sending a notification""",
 	"q-edit": """python3 -I session-master-kit/master.py q-edit N [--newlines] [--title T] [--default D] [--project NAME] [--text "QUESTION"] [--picture PATH ...] [--add-picture PATH ...]  # edit supplied fields of an open question; --picture replaces its pictures, --add-picture adds; both count as new in this round""",
@@ -63,8 +68,10 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-write": """python3 -I session-master-kit/master.py q-write N [--newlines] [--ask] [--default a|TEXT] [--picture PATH ...] [--project NAME] [--] "TEXT"  # one command to write into a question: reply when the author wrote last, reopen when answered or closed, edit while it waits for the author; prints the action it took""",
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
 	"q-show": """python3 -I session-master-kit/master.py q-show N [--full] | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
+	"ledger-copies": """python3 -I session-master-kit/master.py ledger-copies [--check | --restore OUT [--only KEY]]   # master-only: compare the ledger copy in every project folder with the ledger and add what is missing, then write the task and question lists of every project (setting tooling.project_history)
+                                               # --check writes nothing and proves the copies; --restore writes a new ledger file OUT from all copies, or from the one of KEY""",
 	"t-add": """python3 -I session-master-kit/master.py t-add --title T [--source S] [--only-provider P] [--on DEPENDENCIES | --after DEPENDENCIES] "TASK\"""",
-	"t-list": """python3 -I session-master-kit/master.py t-list [--all | --state open] [--full | --flat] [--paused | --active] [--no-prerelease] [--only-provider P] | t-status N "doing: ..." | t-done N[,N] "RESULT" [--date D]
+	"t-list": """python3 -I session-master-kit/master.py t-list [--all | --state open] [--full | --flat] [--paused | --active] [--no-prerelease] [--only-provider P] | t-status N "doing: ..." | t-done N[,N] "RESULT" [--checks TEXT] [--open TEXT] [--date D]
                                                # --active skips held tasks; --no-prerelease only skips DONE, PRE-RELEASE tasks. t-done closes selected tasks together.""",
 	"t-amend": """python3 -I session-master-kit/master.py t-amend N "EXTRA INSTRUCTIONS"   # append to an open or paused task that is not started (original text kept); use it instead of a second t-add""",
 	"t-pause": """python3 -I session-master-kit/master.py t-pause N [REASON] | t-resume N | t-pause --project NAME [REASON] | t-resume --project NAME   # PAUSED task state: stays open, skipped by the task loop""",
@@ -158,8 +165,8 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # config "work_sweep": enabled, interval_hours (24), grace_hours (24); master-only unless --dry-run""",
 	"results": """python3 -I session-master-kit/master.py results [JOB] [--run N]     # list saved job results and dated runs, or show one run""",
 	"recurring": """python3 -I session-master-kit/master.py recurring [list] | recurring dry-run [ID] | recurring run ID
-                                               # opt-in recurring tasks of the task loop (config task_loop.recurring: id, every_hours or window, text, project,
-                                               # priority, kind, ask_providers, mode, or presets "kit-enhancements", "question-review", "context-files"): list = last and next run; dry-run = what would be
+                                               # opt-in recurring tasks of the task loop (config task_loop.recurring: id, every_hours (at least 0.0833 = 5 minutes,
+                                               # default 24) or window, text, project, priority, kind, ask_providers, mode, or presets "kit-enhancements", "question-review", "context-files"): list = last and next run; dry-run = what would be
                                                # added; run = add the task now (master-only). Preset "question-review" posts one inbox nudge
                                                # (open questions older than 24 h: close answered or obsolete ones with q-done N "reason");
                                                # preset "context-files" adds a daily task to shorten the files loaded in every session,
@@ -182,7 +189,7 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # status + latencies, one chat answer (auto uses cached quota), embedding cache (helper_llm.py)""",
 	"platform-check": """python3 -I session-master-kit/master.py platform-check   # v9: self-test of the OS helpers (locks, process table, keep-awake); exit 0 = OK""",
 	"plugins": """python3 -I session-master-kit/master.py plugins [--check]   # 9.10.0: loaded/failed/disabled plugins (session-master-kit/plugins/*.py); --check: exit 1 on any problem""",
-	"install": """python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to .state/
+	"install": """python3 -I <kit checkout>/session-master-kit/master.py install PROJECT [--dry-run] [--prune]   # 10.0.0: install/upgrade into PROJECT/session-master-kit/ (keeps plugins/, briefs/, session-master-config.json); files that left the kit are listed, --prune moves them to the kit's side folder (INSTRUCTIONS "Side files")
                                                # install runs without prompting. Preview with --dry-run first. Use installer.py setup PROJECT for an interactive hook merge.
                                                # the installed kit is tested (--no-self-test skips it); a failure puts the previous version back.
                                                # exit 1 = failed, previous version back; 3 = incomplete""",

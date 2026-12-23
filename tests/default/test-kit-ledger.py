@@ -117,7 +117,8 @@ with open(QN, "a", newline="") as f:
 rc, out, err = run(PN, EN, "q-list")
 ok("edited by hand" in err, "q-list warns about a hand-edited view")
 rc, out, err = run(PN, EN, "q-asked", "2")
-ok("hand written line" not in open(QN, newline="").read() and os.path.exists(QN + ".hand-edit.bak"), "next write regenerates the view and keeps the hand edit as .hand-edit.bak")
+ok("hand written line" not in open(QN, newline="").read() and len(tkit.kept(QN, env=EN)) == 1 and "hand written line" in tkit.read(tkit.kept(QN, env=EN)[0]),
+   "next write regenerates the view and keeps the hand edit outside the project")
 rc, out, err = run(PN, EN, "q-list")
 ok("edited by hand" not in err, "no warning after the regeneration")
 # ---- corrupt / partial last line
@@ -157,7 +158,7 @@ ok("Missing project ledger" in err and "installer" in err, "q-list directs an un
 rc, out, err = run(PI, EI, "claim", "tester")
 ok(rc == 0 and "installer" in out + err, "claim prints the migration hint")
 rc, out, err = run(PI, EI, "ledger-import")
-ok(rc == 0 and "imported" in out and os.path.exists(QI + ".pre-ledger.bak") and os.path.exists(TI + ".pre-ledger.bak"), "ledger-import seeds the ledger and keeps backups")
+ok(rc == 0 and "imported" in out and tkit.kept(QI, "pre-ledger", EI) and tkit.kept(TI, "pre-ledger", EI), "ledger-import seeds the ledger and keeps backups")
 imp = lf.facts(LI)
 ok(imp and all(e.get("imported") for e in imp), 'imported events are marked "imported": true')
 ok(open(QI, newline="").read() == before_q and open(TI, newline="").read() == before_t, "views after the import are identical to the old files")

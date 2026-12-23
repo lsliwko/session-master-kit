@@ -44,6 +44,7 @@ def load_copies():
 	sf = mod.PC.state_files()
 	mod.M = tkit.project_master(PROJ, STATE, folder=KIT, TOOLING={},
 		read_procs=lambda: [], collect_status=lambda *args, **kwargs: False,
+		entry_key=lambda e: "home", status_rel=lambda key="home": "docs/agent-status", default_status=lambda job, key="home", copy=False: "docs/agent-status/%s.md" % job,
 		GUARD=os.path.join(STATE, "guard"), lock_ex=mod.PC.lock_ex, session_pid=os.getpid,
 		master_blocks=lambda pid: "", _read_state_json=lambda p, kind: json.loads(read(p).decode("utf-8")) if os.path.exists(p) else kind(),
 		_write_state_json=lambda p, data: sf.write_json(p, data))
@@ -67,9 +68,10 @@ def read(path):
 
 
 def tree(top):
-	"""Return {relative path: (bytes, permission bits)} of every file under TOP."""
+	"""Return {relative path: (bytes, permission bits)} of every file under TOP but those of its temporary folder."""
 	out = {}
-	for dp, _dn, fn in os.walk(top):
+	for dp, dn, fn in os.walk(top):
+		dn[:] = [n for n in dn if n != ".smk"]
 		for n in fn:
 			p = os.path.join(dp, n)
 			out[os.path.relpath(p, top).replace(os.sep, "/")] = (read(p), CM.PC.mode_bits(os.stat(p)))
@@ -551,6 +553,7 @@ class Refresh(unittest.TestCase):
 		self.assertEqual(tree(self.R), tree(self.C))
 		self.merge(force=True)
 		self.assertEqual(tree(self.R), tree(self.C))
+		self.assertEqual(os.listdir(os.path.join(self.R, ".smk", "tmp")), [], "the rename leaves nothing there")
 
 	def test_case_rename_folder(self):
 		"""A refresh changes a shared parent once and preserves both files."""

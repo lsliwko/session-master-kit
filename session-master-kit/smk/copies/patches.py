@@ -1,6 +1,7 @@
 """Apply unified text patches in order, validating the complete result before writing it."""
 import argparse
 import difflib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -8,6 +9,7 @@ import stat
 import subprocess
 import sys
 
+from smk.base import side_files
 from smk.base import platform_compat as PC
 from smk.project import folders
 
@@ -187,7 +189,8 @@ def _check_terms(original, result, terms):
 def _install(target, original, result, sources):
 	"""Compile staged Python files, then install validated changes with rollback on write errors."""
 	changed = [rel for rel in result if original[rel] != result[rel]]
-	folder = folders.temp_folder(target, "merge-patches", dir=str(target))
+	folder = folders.temp_folder(target, "merge-patches", dir=folders.temp_place([target])(target / "new") or str(target))
+	note = side_files.note(target, stage=folder)
 	try:
 		stage, backup = Path(folder) / "new", Path(folder) / "old"
 		for rel, state in result.items():
@@ -238,6 +241,7 @@ def _install(target, original, result, sources):
 			raise
 	finally:
 		shutil.rmtree(folder)
+		os.remove(note)
 	return len(changed)
 
 

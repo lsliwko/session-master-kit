@@ -41,7 +41,7 @@ def check_projects():
 		run("master", "claim", "fixture")
 		run("master", "t-add", "--project", "extra", "--title", "title", "details")
 		run("master", "brief", "work", "--task", "1")
-		assert str(code / "rules.md") in next((kit / "briefs").glob("*.md")).read_text()
+		assert str(code / "rules.md") in next((code / "docs" / "agent-status" / "briefs").glob("*.md")).read_text()
 		run("master", "post", "--from", "test", "--project", "extra", "item")
 		assert json.loads((state / "master-inbox.jsonl").read_text().splitlines()[-1])["project_id"] == "extra"
 		for tool, kind, op, query in (("code-search", "code", "def", "shared_symbol"), ("doc-search", "docs", "q", "SharedWord")):
@@ -49,7 +49,7 @@ def check_projects():
 			assert "[extra]" in run(tool, op, query, cwd=code)
 			out = run(tool, op, query, "--project", "all")
 			assert "[home]" in out and "[extra]" in out, out
-		assert sorted(str(p.relative_to(code).as_posix()) for p in code.rglob("*")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
+		assert sorted(n for n in (p.relative_to(code).as_posix() for p in code.rglob("*")) if not n.startswith("docs/agent-status")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
 		run("master", "t-add", "--title", "Home task", "details")
 		run("master", "q-add", "--title", "Home question", "details")
 		run("master", "t-add", "--title", "Script task", "details")

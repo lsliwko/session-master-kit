@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compiled-code cache of kit_loader.py (any OS, Python 3.8+, stdlib only), temporary projects only: cache folder with its own ignore
-file and no __pycache__, second start from the cache, a changed source of the same size and time takes effect at once (module, part
+"""Compiled-code cache of kit_loader.py (any OS, Python 3.8+, stdlib only), temporary projects only: cache folder outside the project
+and no __pycache__, second start from the cache, a changed source of the same size and time takes effect at once (module, part
 of master.py, plugin), damaged cache files, a folder that cannot be written and a failing write compile silently, plugins/ untouched,
 installer empties the cache, dry runs leave everything else unchanged, copies and the state folder search ignore the cache, the same
 _kit_loader() in every file.
@@ -23,7 +23,9 @@ T = os.path.realpath(tempfile.mkdtemp(prefix="kit266-"))
 atexit.register(shutil.rmtree, T, ignore_errors=True)
 PR = os.path.join(T, "proj")
 KIT = os.path.join(PR, "session-master-kit")
-CACHE = os.path.join(KIT, ".state", "pycache")
+os.environ["HOME"] = os.environ["USERPROFILE"] = os.path.join(T, "home")
+STATE = tkit.kit_state(KIT)
+CACHE = os.path.join(STATE, "pycache")
 MASTER = tkit.kit_path("master", folder=KIT)
 SKIP = shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", ".state", "plugins", "session-master-config.json")
 
@@ -53,10 +55,9 @@ def write(path, data):
 		f.write(data)
 
 
-def snap(root, skip_cache=True):
-	"""{relative path: bytes} of all files below ROOT, without the cache folder when SKIP_CACHE."""
-	return {os.path.relpath(os.path.join(r, f), root): read(os.path.join(r, f)) for r, _, fs in os.walk(root) for f in fs
-	        if not (skip_cache and os.path.join(".state", "pycache") in r)}
+def snap(root):
+	"""{relative path: bytes} of all files below ROOT."""
+	return {os.path.relpath(os.path.join(r, f), root): read(os.path.join(r, f)) for r, _, fs in os.walk(root) for f in fs}
 
 
 def pycaches():
@@ -91,9 +92,9 @@ names = sorted(os.listdir(CACHE)) if os.path.isdir(CACHE) else []
 tag = sys.implementation.cache_tag
 ok(rc1 == 0 and "word-one" in out1 and any(n.startswith("platform_compat.py." + tag) for n in names)
    and any(n.startswith("plugins.demo.py.") for n in names) and any(n.startswith("providers.claude.py.") for n in names),
-   "first start fills .state/pycache (modules, providers, plugin): %d files" % len(names))
-ok(".gitignore" in names and read(os.path.join(CACHE, ".gitignore")) == b"*\n" and not any(n.endswith((".py", ".pyc", ".tmp")) for n in names),
-   "the cache folder has its own ignore file and no source-like or temporary names")
+   "first start fills the cache folder (modules, providers, plugin): %d files" % len(names))
+ok(not CACHE.startswith(PR + os.sep) and not any(n.endswith((".py", ".pyc", ".tmp")) for n in names),
+   "the cache folder lies outside the project and has no source-like or temporary names")
 ok(snap(PR) == before and not pycaches(), "nothing else in the project changed, no __pycache__, plugins/ untouched")
 ids = {n: os.stat(os.path.join(CACHE, n)).st_mtime_ns for n in names}
 rc2, out2, err2 = run(MASTER, "demo-say")
@@ -142,10 +143,10 @@ write(os.path.join(CACHE, os.path.basename(other).replace("platform_compat", "mo
 ok(KL.load("mod_a", M1).VALUE == 2, "a cache file made for another source is not used")
 
 # folder that cannot be written, failing writes
-shutil.rmtree(os.path.join(KIT, ".state"))
-write(os.path.join(KIT, ".state"), b"")	# a file in place of the folder: works for every user and OS
+shutil.rmtree(STATE)
+write(STATE, b"")	# a file in place of the folder: works for every user and OS
 ok(run(MASTER, "demo-say") == good, "no cache folder possible: same output, no message")
-os.unlink(os.path.join(KIT, ".state"))
+os.unlink(STATE)
 if os.name != "nt" and os.geteuid() != 0:
 	os.makedirs(CACHE)
 	os.chmod(CACHE, 0o500)
@@ -185,7 +186,7 @@ KL.open = FullDisk
 full = [KL.load("mod_a", M1).VALUE for _ in range(2)]
 del KL.open
 full += [KL.load("mod_a", M1).VALUE for _ in range(2)]
-ok(full == [2] * 4 and read(os.path.join(CACHE, ".gitignore")) == b"*\n", "full disk: the module loads, the files written in part are not used and are completed later")
+ok(full == [2] * 4, "full disk: the module loads, the files written in part are not used and are completed later")
 shutil.rmtree(CACHE)
 os.makedirs(CACHE)
 run(MASTER, "version", flags=("-I", "-B"))
@@ -200,38 +201,38 @@ ok(KL.load("outside", OUT).VALUE == 3 and not os.listdir(CACHE), "a file outside
 PKG = os.path.join(T, "session_master_kit")
 shutil.copytree(KIT, PKG, ignore=SKIP)
 res = run(os.path.join(PKG, "master.py"), "version")
-ok(res[0] == 0 and not os.path.exists(os.path.join(PKG, ".state")) and snap(PKG) == snap(PKG, False), "a kit folder with another name gets no cache")
+ok(res[0] == 0 and not os.path.exists(tkit.kit_state(PKG)) and not os.path.exists(os.path.join(PKG, ".state")), "a kit folder with another name gets no cache")
 
 # state folder search, copies
 run(MASTER, "version")
-ok(os.listdir(os.path.join(KIT, ".state")) == ["pycache"], "the cache does not turn .state into a state folder")
+ok(os.listdir(STATE) == ["pycache"] and not os.path.exists(os.path.join(KIT, ".state")), "a command leaves only the cache in the side folder and nothing in the kit folder")
 res = run(MASTER, "copy", "job-a", "--dest", os.path.join(T, "copy-a"))
 ok(res[0] == 0 and os.path.isfile(os.path.join(T, "copy-a", "session-master-kit", "kit_loader.py"))
-   and not os.path.exists(os.path.join(T, "copy-a", "session-master-kit", ".state", "pycache")), "copy leaves the cache out: %s" % res[2][:200])
+   and not os.path.exists(os.path.join(T, "copy-a", "session-master-kit", ".state")), "copy leaves the cache out: %s" % res[2][:200])
 
 # installer
 P2 = os.path.join(T, "target")
 os.makedirs(os.path.join(P2, "docs"))
 KM = tkit.kit_path("master", folder=KIT)
-h0 = snap(P2, False)
+h0 = snap(P2)
 res = run(KM, "install", P2, "--dry-run")
-ok(res[0] == 0 and snap(P2, False) == h0, "install --dry-run into a new project writes nothing")
+ok(res[0] == 0 and snap(P2) == h0, "install --dry-run into a new project writes nothing")
 res = run(KM, "install", P2)
 K2 = os.path.join(P2, "session-master-kit")
-C2 = os.path.join(K2, ".state", "pycache")
+C2 = os.path.join(tkit.kit_state(K2), "pycache")
 ok(res[0] == 0 and os.path.isfile(tkit.kit_path("kit_loader", folder=K2)) and not os.path.exists(C2), "install copies the loader and no cache")
 run(tkit.kit_path("master", folder=K2), "version", project=P2)
 write(os.path.join(C2, "old.py.bin"), b"x")
-h1 = snap(P2, False)
+h1, c1 = snap(P2), snap(C2)
 res = run(KM, "install", P2, "--dry-run")
-ok(res[0] == 0 and snap(P2, False) == h1, "install --dry-run over an installed kit changes nothing, the cache included")
+ok(res[0] == 0 and snap(P2) == h1 and snap(C2) == c1, "install --dry-run over an installed kit changes nothing, the cache included")
 res = run(KM, "install", P2)
 ok(res[0] == 0 and not os.path.exists(C2), "an update empties the cache")
 
 # the bootstrap function
 copies, missing = {}, []
 for r, ds, fs in os.walk(os.path.join(SRC, "session-master-kit")):
-	ds[:] = [d for d in ds if d not in ("plugins", ".state", "__pycache__")]
+	ds[:] = [d for d in ds if d not in ("plugins", "__pycache__")]
 	for f in fs:
 		if f.endswith(".py"):
 			text = read(os.path.join(r, f)).decode("utf-8")

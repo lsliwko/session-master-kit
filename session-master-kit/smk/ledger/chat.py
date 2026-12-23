@@ -11,6 +11,7 @@ from smk.ledger import replay
 from smk.ledger import views
 from smk.ledger import archive
 from smk.ledger import append
+from smk.ledger import outcomes
 
 TITLE_MAX = 120
 
@@ -92,11 +93,11 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	return n
 
 
-def question_bookmarks(events):
-	"""Replay question bookmark flags independently of the conversation turns."""
+def question_bookmarks(events, kind="q"):
+	"""Replay bookmark flags independently of the conversation turns."""
 	bookmarked = set()
 	for ev in events:
-		if ev["kind"] == "q" and ev["event"] == "bookmark" and str(ev["id"]).isdigit():
+		if ev["kind"] == kind and ev["event"] == "bookmark" and str(ev["id"]).isdigit():
 			if ev.get("bookmarked") is True:
 				bookmarked.add(int(ev["id"]))
 			else:
@@ -104,13 +105,23 @@ def question_bookmarks(events):
 	return bookmarked
 
 
-def set_question_bookmark(n, bookmarked):
+def task_bookmarks(events):
+	"""Numbers of the bookmarked tasks."""
+	return question_bookmarks(events, "t")
+
+
+def set_question_bookmark(n, bookmarked, kind="q"):
 	"""Set the durable bookmark without changing the revision, views or master inbox."""
 	if not places.ledger_mode():
 		raise KitError("Bookmarks need the ledger. Run master.py ledger-import first.")
 	if type(bookmarked) is not bool:
 		raise KitError("Bookmarked must be true or false.")
-	append.ledger_append([{"kind": "q", "id": n, "event": "bookmark", "bookmarked": bookmarked}])
+	append.ledger_append([{"kind": kind, "id": n, "event": "bookmark", "bookmarked": bookmarked}])
+
+
+def set_task_bookmark(n, bookmarked):
+	"""Set the durable bookmark of a task."""
+	set_question_bookmark(n, bookmarked, "t")
 
 
 def set_question_title(n, title, revision):
@@ -141,11 +152,13 @@ def set_question_read(n, read, revision=None):
 
 
 def _item_event_saved(ev):
-	"""Regenerate the item's view and notify plugins after an item event was appended."""
+	"""Regenerate the item's view, notify plugins and bring the outcome file of a task along after an item event was appended."""
 	kind, n, event = ev["kind"], ev["id"], ev["event"]
 	views.write_view(kind)
 	host.up("plugin_event")("ledger_event", kind=kind, id=n, type=event, fields=json.dumps({k: v for k, v in ev.items() if k not in ("kind", "id", "event")}),
-	             **_qt_paths(places.t_path() if kind == "t" else places.q_path(), "tasks_path" if kind == "t" else "questions_path"))
+	             **_qt_paths(views.list_path(kind, n), "tasks_path" if kind == "t" else "questions_path"))
+	if kind == "t" and "project" in ev:
+		outcomes.moved(n)
 
 
 def _project_arg(value):

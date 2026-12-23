@@ -156,7 +156,7 @@ run("claim", "t253b", env=env2)
 run("t-add", "--title", "From one", "x")
 run("t-add", "--title", "From two", "x", env=env2)
 rc, out, err = run("t-add", "--title", "From one again", "x")
-ok("edited by hand" not in err and not os.path.exists(os.path.join(D, "t.md.hand-edit.bak")),
+ok("edited by hand" not in err and not tkit.kept(os.path.join(D, "t.md")),
    "L3: alternating state folders: no false 'edited by hand' warning: " + err[-160:])
 
 # ---- L4: threads of one process take the ledger lock one at a time

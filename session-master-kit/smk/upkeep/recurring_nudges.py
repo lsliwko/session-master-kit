@@ -11,8 +11,8 @@ Config (project config file):
   preset        start from a built-in entry (see PRESETS); keys of the entry replace the preset's. Preset context-files appends the
                 bytes of every file loaded at session start and of the MCP configurations, with the change since its last run
   text          task text (required); title (default: the id) gets the date appended, e.g. "Weekly review (2026-01-31)"
-  every_hours   at least 1, default 24; or window "HH:MM-HH:MM" (local time, one run per day inside the window; "HH:MM" = from then
-                until the end of the day)
+  every_hours   default 24, at least 0.0833 (5 minutes), 0.5 = every 30 minutes; or window "HH:MM-HH:MM" (local time, one run per day
+                inside the window; "HH:MM" = from then until the end of the day)
   project, priority, kind   optional: ledger project, `[priority: X]` in the text, kind of the allowance reserve rules
   ask_providers "top" (every enabled provider) or a list of provider ids: the task text names the top model of each provider that is
                 usable now (installation, enablement, allowance, reserve rules); the others are listed with the reason
@@ -38,7 +38,7 @@ from smk.base import timefmt
 M = globals().get("M")	# injected by master._submod()
 
 DEFAULT_HOURS = 24.0
-MIN_HOURS = 1.0
+MIN_SECONDS = 300	# the one lower limit of a schedule, also for the dashboard
 WARN_REPEAT_S = 7 * 86400
 RETRY_MIN_S = 60
 RETRY_MAX_S = 3600
@@ -125,8 +125,8 @@ def _entry(raw, index):
 		out["window"] = window
 	else:
 		hours = e.get("every_hours", DEFAULT_HOURS)
-		if _num(hours) is None or hours < MIN_HOURS:
-			return None, "%s: every_hours must be a number of at least %g" % (where, MIN_HOURS)
+		if _num(hours) is None or hours * 3600 < MIN_SECONDS - 0.5:	# in whole seconds, so 0.0833 is 5 minutes
+			return None, "%s: every_hours must be a number of at least %.4f (%d minutes)" % (where, MIN_SECONDS / 3600, MIN_SECONDS // 60)
 		out["every_hours"] = float(hours)
 	for key, default in (("min_age_hours", 24.0), ("stale_days", 7.0)):
 		if key in e and mode != "questions":
@@ -141,6 +141,8 @@ def _entry(raw, index):
 			if not isinstance(e[key], str) or not e[key].strip():
 				return None, "%s: %s must be a non-empty text" % (where, key)
 			out[key] = e[key].strip()
+	if "project" in base and "project" not in raw:
+		out["preset_project"] = True
 	ask = e.get("ask_providers")
 	if ask is not None:
 		if ask != "top" and not (isinstance(ask, list) and ask and all(isinstance(x, str) and x.strip() for x in ask)):
@@ -367,9 +369,13 @@ def add_now(entry, now, owner=None, sizes=None, prev=None):
 	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
 	title, text = compose(entry, now, sizes, prev)
 	led = M._submod("ledger")
+	project = entry.get("project")
+	if entry.get("preset_project"):	# a preset's own label: the home project takes it when the list of names does not have it
+		listed = led.project_names()
+		project = project if not listed or listed.find(project) else None
 	try:
 		with contextlib.redirect_stdout(io.StringIO()):
-			return led.t_add(text, title, source_of(entry), timefmt.format_local(now, "%Y-%m-%d"), project=entry.get("project"), recurring_owner=owner)
+			return led.t_add(text, title, source_of(entry), timefmt.format_local(now, "%Y-%m-%d"), project=project, recurring_owner=owner)
 	except (KitError, SystemExit) as ex:
 		raise RuntimeError(str(ex) if str(ex) and str(ex) not in ("0", "1", "2") else "the ledger refused the task")
 

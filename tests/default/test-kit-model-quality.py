@@ -76,6 +76,7 @@ class TestModelQuality(unittest.TestCase):
         self.assertEqual(len(rec["confidence_note"]), 300)
         self.assertEqual(len(mq.load_records(self.dir)), 1)
         self.assertIsNone(mq.record_task_outcome(self.dir, 3)["quality"])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(mq._store_path(self.dir))) if n.endswith("lock")], [], "no lock in the project")
 
     def test_summary_and_hint(self):
         """Averages, per-complexity data, recommended max complexity, notes and the one-line hint."""

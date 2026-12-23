@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import sqlite_fixture  # noqa: E402
 sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
@@ -179,7 +180,8 @@ class IndexUse(unittest.TestCase):
             self.call(*args, script="installer.py")
         self.assertIn("hooks", json.loads(gemini.read_text()))
         self.assertEqual(json.loads(gemini.read_text())["mcpServers"], {"other": {}})
-        self.assertEqual(len(list(gemini.parent.glob("settings.json.bak*"))), 1)
+        self.assertEqual(sorted(p.name for p in gemini.parent.iterdir()), ["settings.json"])
+        self.assertEqual(len(tkit.kept(gemini, "old", self.env)), 1)
         self.assertFalse((self.project / ".mcp.json").exists())
 
     def test_detection(self):
@@ -216,6 +218,62 @@ class IndexUse(unittest.TestCase):
                 for conn in opened:
                     with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
                         conn.execute("SELECT 1")
+
+
+class ReadOnlyOpen(unittest.TestCase):
+    """query_connection on a database that must not be written."""
+
+    def setUp(self):
+        """One database file, reported as not writable."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name).resolve() / "index.sqlite"
+        sqlite3.connect(self.db).close()
+        patcher = mock.patch.object(sys, "path", [str(KIT)] + sys.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        modules = mock.patch.dict(sys.modules)  # other tests leave the smk package of a temporary copy loaded
+        modules.start()
+        self.addCleanup(modules.stop)
+        for name in [n for n in sys.modules if n.split(".")[0] == "smk"]:
+            del sys.modules[name]
+        from smk.search import index_use
+        self.module = index_use
+
+    def query(self):
+        """Open through the read-only path."""
+        with mock.patch.object(os, "access", lambda *a: False), contextlib.redirect_stdout(io.StringIO()):
+            return self.module.query_connection(self.db, None, None, None)
+
+    def test_failed_open_closes_its_connection(self):
+        """A damaged file or Ctrl-C leaves no open handle and comes out unchanged."""
+        for error in (sqlite3.DatabaseError("planted"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), sqlite_fixture.recorded(0, error) as (opened, _):
+                with self.assertRaises(type(error)) as raised:
+                    self.query()
+                self.assertIs(raised.exception, error)
+                self.assertEqual([sqlite_fixture.is_open(c) for c in opened], [False])
+
+    def test_failed_connect(self):
+        """An error of connect itself comes out unchanged."""
+        error = KeyboardInterrupt()
+        with mock.patch.object(sqlite3, "connect", side_effect=error), self.assertRaises(KeyboardInterrupt) as raised:
+            self.query()
+        self.assertIs(raised.exception, error)
+
+    def test_immutable_fallback(self):
+        """OperationalError closes the first connection and opens an immutable one; with a filled WAL it comes out."""
+        error = sqlite3.OperationalError("planted")
+        with sqlite_fixture.recorded(0, error) as (opened, _):
+            con = self.query()
+        self.assertEqual([sqlite_fixture.is_open(c) for c in opened], [False, True])
+        con.close()
+        Path(str(self.db) + "-wal").write_bytes(b"x")
+        with sqlite_fixture.recorded(0, error) as (opened, _):
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                self.query()
+        self.assertIs(raised.exception, error)
+        self.assertEqual([sqlite_fixture.is_open(c) for c in opened], [False])
 
 
 if __name__ == "__main__":

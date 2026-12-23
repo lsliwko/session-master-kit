@@ -6,6 +6,7 @@ import statistics
 import time
 from smk.base import platform_compat as PC
 from smk.base import timefmt
+from smk.project import folders
 
 M = globals().get("M")
 RESULTS = ("good", "fixed", "partial", "bad")
@@ -128,7 +129,7 @@ def maintain(dry, now):
 	if not os.path.isfile(M.LEDGER) or not isinstance(config, dict) or config.get("enabled") is False:
 		return []
 	mi = M._submod("provider_self_test")
-	path = os.path.join(M.PROJECT, "docs", "master-improvement-ledger.jsonl")
+	path = folders.improvement_ledger(M.PROJECT_RECORD)
 	lock = os.path.join(M.STATE, "plugins", "master_notes", "master-notes-ledgers.lock")
 	stamp = timefmt.format_utc(now)
 	actions = []

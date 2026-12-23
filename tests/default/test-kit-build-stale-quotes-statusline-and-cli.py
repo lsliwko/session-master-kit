@@ -158,10 +158,10 @@ class SmallScripts(unittest.TestCase):
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--stop", "--port", "58123"])
 		self.assertEqual(rc, 1)
 		self.assertIn("no dashboard of this project recorded", o)
-		os.makedirs(os.path.join(KIT, ".state"), exist_ok=True)
+		os.makedirs(tkit.kit_state(KIT), exist_ok=True)
 		gone = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
 		gone.wait()
-		with open(os.path.join(KIT, ".state", "dashboard-58124.pid"), "w") as f:
+		with open(os.path.join(tkit.kit_state(KIT), "dashboard-58124.pid"), "w") as f:
 			f.write(str(gone.pid))
 		rc, o, _ = run("kit_cli.py", ["dashboard", "--stop", "--port", "58124"])
 		self.assertEqual(rc, 1)

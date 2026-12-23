@@ -117,3 +117,36 @@ def __getattr__(name):
 		if name in globals():
 			return globals()[name]
 	raise AttributeError("module %r has no attribute %r" % (__name__, name))
+
+
+def _listed():
+	"""The list of project names of the serving installation, or None."""
+	try:
+		return (globals().get("ledger") or __getattr__("ledger")).project_names()
+	except AttributeError:
+		return None
+
+
+def listed_row(value):
+	"""The list row of a project filter VALUE (key, name, alias or folder name), or None."""
+	lst = _listed() if value and value != "all" else None	# no filter: the list is not loaded
+	return lst.find(value) if lst else None
+
+
+def listed_label(row):
+	"""What the rows of the list ROW are called."""
+	return _listed().label(row)
+
+
+def name_rows(items):
+	"""With a list, give every task or question row its canonical name: the one rule of `--project` (label, else stored ID)."""
+	lst = _listed()
+	if lst:
+		for item in items:
+			item["project"] = lst.read(item.get("project"), item.get("project_id"))
+
+
+def known_projects():
+	"""The end of a refusal: the known names, "" without a list."""
+	lst = _listed()
+	return "; known: " + ", ".join(lst.known()) if lst else ""

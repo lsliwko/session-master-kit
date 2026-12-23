@@ -8,6 +8,7 @@ import sys
 import time
 
 from smk.base import platform_compat as PC
+from smk.base import side_files
 from smk.base.errors import KitError
 from smk.ledger import host, places, revisions, store
 from smk.project import folders
@@ -130,7 +131,7 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 				raise KitError("Only the master of this project can record an assessment")
 			actor = (master.read_lock() or {}).get("name") or actor
 			metadata.update(kit=master.kit_version(), fence=master.current_fence_token())
-		with sf.locked(path, suffix=".flock"):
+		with side_files.lock(path, suffix=".flock", old=store.OLD_SIDE_FILES):
 			state = revisions.load(path, fresh=True)
 			ref = "T" + str(task_id).lstrip("Tt")
 			project = state.values.get(ref, {}).get("project_id", "home")

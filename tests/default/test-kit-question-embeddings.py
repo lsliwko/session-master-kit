@@ -98,10 +98,13 @@ class LocalQuestions(unittest.TestCase):
 
 	def test_switches(self):
 		"""Questions always retain keyword matches, while setup follows whichever source is enabled."""
-		from smk.dashboard import api_panels
-		self.assertTrue(all(api_panels._panel_sqlite({}, [])[key] for key in ("semantic_docs", "semantic_questions")))
+		from smk.dashboard import api_panels, question_search
+		panel = api_panels._panel_sqlite({}, [])
+		self.assertEqual((panel["semantic_docs"], panel["semantic_questions"]), (False, True))
+		self.assertEqual(question_search.embedding_plan()[1:], (True, False))
 		self.save(semantic_questions=False)
 		self.assertEqual([r["id"] for r in self.search()], [1, 3])
+		self.assertIsNone(question_search.embedding_plan()[0])
 		self.transport.assert_not_called()
 		self.assertEqual(self.status()["mode"], "keyword")
 		self.save(semantic_docs=False)
@@ -109,10 +112,23 @@ class LocalQuestions(unittest.TestCase):
 		panel = api_panels._panel_sqlite({"general_settings": self.settings}, [])
 		self.assertFalse(panel["semantic_docs"])
 		self.assertTrue(panel["semantic_questions"])
-		self.save(semantic_questions=False, ollama_embed_model="")
+		self.save(semantic_questions=False, semantic_docs=True, ollama_embed_model="")
 		self.assertTrue(self.status()["needs_setup"])
+		self.save(semantic_questions=False, ollama_embed_model="")
+		self.assertFalse(self.status()["needs_setup"])
 		self.save(semantic_questions=False, semantic_docs=False, ollama_embed_model="")
 		self.assertFalse(self.status()["needs_setup"])
+
+	def test_switch_values(self):
+		"""Only an absent switch takes its default. A saved or configured true or false stays, anything else is off."""
+		from smk.search import semantic_switches
+		for docs, questions in ((True, True), (True, False), (False, True), (False, False)):
+			flags = dict(semantic_docs=docs, semantic_questions=questions)
+			self.assertEqual(semantic_switches(flags), flags)
+		self.assertEqual(semantic_switches({}), dict(semantic_docs=False, semantic_questions=True))
+		for bad in (None, 1, "true"):
+			self.assertEqual(semantic_switches(dict(semantic_docs=bad, semantic_questions=bad)),
+			                 dict(semantic_docs=False, semantic_questions=False))
 
 	def test_semantic_and_cache(self):
 		"""No word overlap, archived answer, project filter, exact match, priority and cache reuse."""

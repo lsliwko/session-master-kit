@@ -32,7 +32,10 @@ def get_meta(ctx, _query):
 	home, rows = machine.catalog()
 	installed = machine.names(home, rows)
 	local = {k: r["name"] for k, r in shared.M.PROJECTS.rows.items()} if getattr(shared.M, "PROJECTS", None) else {}
+	listed = shared.ledger.project_names()
 	return {
+		**({"project_names": [{"name": listed.label(r), "key": listed.key(r["key"]), "folder": bool(r["folder"]), "aliases": r["aliases"]}
+		                     for r in listed.rows]} if listed else {}),
 		"projects": {**local, **installed} if rows else local, "machine_projects": installed, "machine_home": home,
 		"project": shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG), "project_key": api_views._project_key(), "kit_version": ctx["kit_version"],
 		**({"project_name": name, "project_folder": os.path.basename(shared.M.PROJECT),
@@ -55,14 +58,32 @@ def _scope(snap, query, panels=None):
 	key = query.get("project", [""])[0]
 	if not key or key == "all":
 		return snap
+	row = shared.listed_row(key)
+	if row:
+		return snapshot.project_snapshot(snap, _folder_of(row, panels), panels, shared.listed_label(row))
 	if not shared.M.PROJECTS or key not in shared.M.PROJECTS.rows:
-		raise api_core.ApiError(400, "bad_request", "unknown project")
+		raise api_core.ApiError(400, "bad_request", "unknown project" + shared.known_projects())
 	return snapshot.project_snapshot(snap, key, panels)
+
+
+LABEL_PANELS = {"tasks", "questions"}	# their rows carry a project name; every other view only knows folders
+
+
+def _folder_of(row, panels):
+	"""The folder ID behind the list ROW; a name without a folder is refused for a view that cannot tell its rows apart."""
+	if row["folder"]:
+		return row["key"]
+	if panels is None or not set(panels) <= LABEL_PANELS:
+		raise api_core.ApiError(400, "bad_request", "%s has no folder of its own; this view is per folder" % row["name"])
+	return "home"
 
 
 def _panel_snapshot(query, ids, ctx):
 	"""Read database metrics without waiting for unrelated usage statistics."""
 	panels = {spec.partition(":")[0] for spec in ids}
+	row = shared.listed_row(query.get("project", [""])[0])
+	if row:
+		_folder_of(row, panels)
 	if "sqlite" in panels:
 		if len(panels) == 1:
 			base = {"generated_at": timefmt.format_local()}
@@ -175,7 +196,8 @@ def get_task(_ctx, _query, tid):
 		trace = shared.submod("task_trace").trace(int(task.get("id")))
 	except Exception:
 		trace = None
-	return _task_response(dict(task, trace=trace), is_open, api_panels._done_epochs(), view=api_panels._task_view(task))
+	task = {k: v for k, v in task.items() if k != "beyond_recent"}	# a mark of the list
+	return _task_response(dict(task, trace=trace), is_open, api_panels._done_times([task]), view=api_panels._task_view(task))
 
 
 def _task_response(task, is_open, done, *, view):
@@ -183,7 +205,7 @@ def _task_response(task, is_open, done, *, view):
 	times = api_panels._task_times(task, done)
 	if "history" not in task:
 		times["started"] = "See History"
-	return dict(task, open=is_open, view=view, actions=api_panels._task_actions(task) if is_open else ["reopen"],
+	return dict(task, open=is_open, view=view, actions=api_panels._task_actions(task) if is_open else [] if task.get("archived") else ["reopen"],
 	            outstanding=api_panels._outstanding_work(task) if is_open and task.get("state") == "review" else [], times=times,
 	            cli=f'python3 -I session-master-kit/master.py t-est {task.get("id")} --state in_progress --pct 50 --remaining 30m --by agent-name --note "milestone"')
 
@@ -228,6 +250,7 @@ def get_question(_ctx, query, qid):
 	q = questions._question_detail(block, impact)
 	if shared.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
+	shared.name_rows([q])
 	q["master_replied"] = thread.get("master_replied", False)
 	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
 	if "decision_export" in thread:
@@ -342,8 +365,11 @@ def get_question_search(_ctx, query):
 	if not text.strip() or len(text) > 4000:
 		raise api_core.ApiError(400, "bad_request", "enter 1 to 4000 characters to search")
 	project = query.get("project", [""])[0]
-	if project and project != "all" and (not shared.M.PROJECTS or project not in shared.M.PROJECTS.rows):
-		raise api_core.ApiError(400, "bad_request", "unknown project")
+	row = shared.listed_row(project)
+	if row:
+		project = shared.listed_label(row)
+	elif project and project != "all" and (not shared.M.PROJECTS or project not in shared.M.PROJECTS.rows):
+		raise api_core.ApiError(400, "bad_request", "unknown project" + shared.known_projects())
 	return {"items": questions.search_questions(text, project)}
 
 
@@ -365,9 +391,12 @@ def get_inbox(_ctx, query):
 	items = [{"id": p.get("inbox_id", i), "ts": p.get("ts") or "", "from": p.get("from") or "", "to": p.get("to") or "", "text": str(p.get("text") or ""),
 	          "project_id": p.get("project_id", "home"), "unread": i > cur and not p.get("handled"), "corrupt": bool(p.get("corrupt"))} for i, p in enumerate(posts, 1)]
 	key = query.get("project", [""])[0]
+	named = shared.listed_row(key)
+	if named:
+		key = _folder_of(named, {"inbox"})
 	if key and key != "all":
-		if not shared.M.PROJECTS or key not in shared.M.PROJECTS.rows:
-			raise api_core.ApiError(400, "bad_request", "unknown project")
+		if not named and (not shared.M.PROJECTS or key not in shared.M.PROJECTS.rows):
+			raise api_core.ApiError(400, "bad_request", "unknown project" + shared.known_projects())
 		items = [item for item in items if item["project_id"] == key]
 	cur = sum(not item["unread"] for item in items)
 	counts = {"all": len(items), "unread": len(items) - cur, "read": cur}

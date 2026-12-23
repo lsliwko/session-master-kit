@@ -57,7 +57,8 @@ class _Current:
 		refs = set(task.get("after", ()))
 		refs.add("T%d" % n)
 		questions = self.links.get(n, {}).get("q", ())
-		events = [e for e in self.events if e["event"] == "watermark" or e["kind"].upper() + str(e["id"]) in refs
+		source = self.facts if "T%d/bookmark" % n in self.state.values and "archive/T%d" % n in self.state.values else self.events
+		events = [e for e in source if e["event"] == "watermark" or e["kind"].upper() + str(e["id"]) in refs
 		          or (e["kind"] == "q" and e["event"] == "add" and e["id"] in questions)]
 		opened, closed = replay.ledger_replay("t", events, active_waits=waits, dependencies=dependencies)
 		return next(((block, is_open) for is_open, blocks in ((True, opened), (False, closed))
@@ -127,9 +128,9 @@ def _detail(current, n, history):
 	if is_open:
 		workers = []
 		for agent in agents:
-			if agent.get("archived") or agent.get("project_id", "home") != task.get("project_id", "home"):
+			if agent.get("archived") or shared.M.entry_key(agent) != task.get("project_id", "home"):
 				continue
-			facts = state.resolve(agent, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state)
+			facts = state.resolve(agent, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state, locate=shared.M.status_abspath)
 			if facts["active"]:
 				workers.append(dict(agent, execution=facts["state"], wait=facts.get("wait")))
 		priorities = actions_core._load_task_priority_overrides(preferences)
@@ -145,7 +146,10 @@ def _detail(current, n, history):
 	if shared.M.PROJECTS:
 		item["project_id"] = task.get("project_id", "home")
 	current.questions(item)
-	return item, is_open, current.done
+	done = current.done
+	if item.get("archived"):
+		done = {**done, **api_panels._done_epochs(shared.ledger.archived_task_events({n}))}
+	return item, is_open, done
 
 
 def read(n, include_history):

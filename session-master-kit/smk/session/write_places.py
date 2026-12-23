@@ -1,0 +1,802 @@
+"""Where agents may write inside a project: its docs and tools folders, the places of the folder table (smk/project/folders.py), its
+code folders and its temporary folder, so that no stray file or folder appears in a repo. The master and other plain sessions are not checked.
+shell_writes() lists all that a command line writes, for the guard between projects (smk/hooks/before_tool.py).
+
+Setting `write_folders` (home: top level, added project: projects.KEY.write_folders): the code folders and files as names or patterns
+relative to the project, `["src", "lib-*", "README.md"]`; `["*"]` allows everything. Without it every entry that already lies in the
+project's root is allowed and only a new one there is refused. A place the user asked for: `master.py write-allow` (master only, for some
+hours, kept in the state folder). Paths outside every project are not checked. A program that writes files itself is not seen."""
+import collections
+import contextlib
+import fnmatch
+import functools
+import glob
+import itertools
+import os
+import re
+import shlex
+import time
+
+from smk.base import platform_compat as PC
+from smk.base.errors import KitError, UnknownProject
+from smk.project import folders
+from smk.project.registry import canonical, real
+from smk.session import git_gate, home, locking, shell_commands
+
+ALLOWED = "write-allowed.json"	# in the state folder: {"rows": [{project, path, until, reason, at}]}
+_ALL = ("rm", "rmdir", "touch", "mkdir", "tee", "truncate", "unlink", "chmod")	# every operand is written
+_LAST = ("cp", "mv", "install", "ln", "rsync")	# the last operand is written
+_GONE = ("rm", "rmdir", "unlink")
+_VALUE = {"mkdir": "m", "touch": "trdA", "truncate": "sr", "cp": "tS", "mv": "tS", "ln": "tS", "install": "mogtS", "rsync": "ef"}	# short options with a value
+# commands that run the command behind them -> their short options with a value
+_WRAPPERS = {"sudo": "ugCpRhrtUD", "env": "uCPS", "nice": "n", "nohup": "", "command": "", "builtin": "", "exec": "a", "time": "fo",
+             "xargs": "ILnPEsdaJRS", "timeout": "ks"}
+_KEYWORDS = ("if", "then", "elif", "else", "while", "until", "do", "{", "!")
+_SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+_SEARCHES = ("grep", "egrep", "fgrep", "rg")
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n.*?(?:\n[ \t]*\2(?=\s|$)|\Z)", re.S)
+_PLAIN = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.|(?<![^\s;&|()])#[^\n]*", re.S)	# quoted text, escaped characters and comments
+_SIGNS = ";&|()<>\n"
+_SIGN = re.compile(r"&>>?|>>\|?|>&|>\||<>|<&|<<<|<<-?|[;&|()<>\n]")
+_STREAM = re.compile(r"(?<![^\s;&|()<>])\d+(?=[<>])")	# the number of a redirected stream
+_ARITHMETIC = re.compile(r"\$?\(\((?:[^()]|\([^()]*\))*\)\)")
+_QUOTING = re.compile(r"\\\r?\n|[\"'\\]")
+_MARK = 0xF0000	# + number of an inner text: its place in a word
+_HIDDEN = {ord(c): 0xE000 + i for i, c in enumerate(_SIGNS)}	# stand-ins for the shell's signs inside quotes
+_SHOWN = {v: chr(k) for k, v in _HIDDEN.items()}
+
+
+def is_agent(data):
+	"""True when the tool call DATA comes from an agent: named by the host, by its transcript or by the variables of an agent start."""
+	return bool(home.P.hook_agent_id(data) or home.P.transcript_agent_id(str(data.get("transcript_path") or "")) or data.get("agent_id")
+	            or data.get("agentId") or any(os.environ.get(k) for k in git_gate.AGENT_ENV))
+
+
+def _inside(path, root):
+	"""True when the canonical PATH is ROOT or lies below it; letter case counts as on this system."""
+	path, root = PC.path_key(path), PC.path_key(root)
+	return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _owner(path):
+	"""(project key, project folder) of PATH, or (None, None) outside every project."""
+	if home.PROJECTS:
+		key = home.PROJECTS.on_disk(path)
+		return key, key and home.PROJECTS.folder(key)
+	root = canonical(home.PROJECT)
+	return ("home", root) if _inside(canonical(path), root) else (None, None)
+
+
+def _parts(path, root):
+	"""(root, parts of PATH below it); a work copy below .claude/worktrees/NAME counts as the project itself."""
+	full, names = canonical(path), []
+	while not _inside(full, root) and os.path.dirname(full) != full:	# ROOT under another spelling: found by its place on the disk
+		with contextlib.suppress(OSError):
+			if os.path.samefile(full, root):
+				break
+		names.insert(0, os.path.basename(full))
+		full = os.path.dirname(full)
+	parts = _split(os.path.join(full[len(root.rstrip(os.sep)):], *names) if _inside(full, root) else os.path.join("", *names))
+	if parts[:2] == [".claude", "worktrees"] and len(parts) > 3:
+		return os.path.join(root, *parts[:3]), parts[3:]
+	return root, parts
+
+
+def _below(parts, place):
+	"""True when PARTS is PLACE (parts of a path, each may be a pattern) or lies below it."""
+	return len(parts) >= len(place) and all(fnmatch.fnmatchcase(PC.path_key(a), PC.path_key(b)) for a, b in zip(parts, place))
+
+
+def _split(place):
+	"""The parts of a relative path or pattern."""
+	return [p for p in PC.posix_path(place).split("/") if p not in ("", ".")]
+
+
+def _places(key, root):
+	"""The docs and tools folders of project KEY and every place of the folder table, as parts below ROOT."""
+	places = [home.PROJECTS.place(key, n) if home.PROJECTS and key != "home" else os.path.join(root, n) for n in ("docs", "tools")]
+	for kind in (*folders.KINDS, *folders.TOOL_KINDS):
+		with contextlib.suppress(ValueError):	# a link leads out of the project: no place in it, and the other rules stay
+			places.append(folders.folder(key, kind, home.PROJECT_RECORD))
+	return [_parts(p, root)[1] for p in places if _inside(canonical(p), root) and canonical(p) != root]
+
+
+def _setting(key):
+	"""The setting `write_folders` of project KEY, None when it is not set."""
+	value = (home.PROJECTS.rows[key] if home.PROJECTS and key != "home" else home.CONFIG).get("write_folders")
+	return value if isinstance(value, list) else None
+
+
+def permits(now=None):
+	"""The places allowed by the master that are still valid."""
+	rows = locking.read_json(os.path.join(home.STATE, ALLOWED), {})
+	rows = rows.get("rows") if isinstance(rows, dict) else None
+	now = time.time() if now is None else now
+	return [r for r in (rows if isinstance(rows, list) else ()) if isinstance(r, dict) and isinstance(r.get("until"), (int, float)) and r["until"] > now]
+
+
+def refused(path):
+	"""The reason why an agent may not write PATH (absolute), or None. The project's temporary folder is made when PATH lies in it."""
+	key, root = _owner(path)
+	if not key:
+		return None
+	top, parts = _parts(path, root)
+	if not parts or any(_below(parts, p) for p in _places(key, root)):
+		return None
+	if _below(parts, [folders.TEMP]):
+		if _below(parts, [folders.TEMP, folders.DATABASES]):
+			return _databases_text(key)
+		if len(parts) > 2:	# the folder's own .gitignore is there before the first file
+			with contextlib.suppress(OSError):
+				folders.project_temp(top)
+		return None
+	setting = _setting(key)
+	if os.path.lexists(os.path.join(top, parts[0])) if setting is None else any(_below(parts, _split(p)) for p in setting):
+		return None
+	if any(r.get("project") == key and _below(parts, _split(str(r.get("path")))) for r in permits()):
+		return None
+	rel = "/".join(parts)
+	where = "a new entry in the root" if setting is None else "outside its docs, tools and code folders"
+	return ("%s is %s of project %s. Agents write only into docs, tools and the code folders; temporary files go into the job's work folder, or "
+	        "into %s/%s/<job>/ of the project. "
+	        "If the user asked for this place, the master allows it: master.py write-allow \"%s\" \"REASON\"%s" % (
+		        rel, where, key, folders.TEMP, folders.TEMP_FILES, rel, "" if key == "home" else " --project " + key))
+
+
+def _databases_text(key):
+	"""Why no agent writes the databases of project KEY."""
+	return "%s/%s holds the databases of project %s: only the kit writes there." % (folders.TEMP, folders.DATABASES, key)
+
+
+def _bare(words):
+	"""The command in WORDS without what stands before it: keywords of the shell, variables, and commands that run it, such as `sudo`."""
+	while words:
+		name = os.path.basename(words[0]).lower()
+		if words[0] in _KEYWORDS or re.match(r"\w+\+?=", words[0]):
+			words = words[1:]
+		elif words[0] == "function":
+			words = words[2:]
+		elif name in _WRAPPERS:
+			words = words[1:]
+			if name == "command" and words[:1] in (["-v"], ["-V"]):	# it only asks for the names
+				return []
+			while words and words[0].startswith("-"):
+				words = words[2 if not words[0].startswith("--") and words[0][-1] in _WRAPPERS[name] else 1:]
+			words = words[name == "timeout":]
+		else:
+			break
+	return words
+
+
+def _targets(words, cwd):
+	"""The paths that one command (its WORDS without redirects) writes."""
+	name = os.path.basename(words[0]).lower() if words else ""
+	if name not in _ALL and name not in _LAST:
+		return []
+	operands, folder, folders_only, plain, rest = [], None, False, False, iter(words[1:])
+	for word in rest:
+		if plain or not word.startswith("-"):
+			operands.append(word)
+		elif word == "--":
+			plain = True
+		elif word.startswith("--"):
+			option, given, value = word.partition("=")
+			if option == "--target-directory":
+				folder = value if given else next(rest, "")
+			folders_only |= option == "--directory"
+		else:
+			at = next((i for i, c in enumerate(word) if i and c in _VALUE.get(name, "")), len(word))
+			folders_only |= "d" in word[1:at]
+			value = (word[at + 1:] or next(rest, "")) if at < len(word) else ""
+			if word[at:at + 1] == "t" and name in _LAST:
+				folder = value
+	if name in _GONE:	# nothing changes for a name that is not there
+		return [w for w in operands if os.path.lexists(os.path.join(cwd, os.path.expanduser(w)))]
+	if name in _ALL or name == "install" and folders_only:
+		return operands[name == "chmod":]
+	if folder is None:
+		if name == "ln" and len(operands) == 1:
+			folder = "."
+		elif len(operands) < 2 or name == "rsync" and re.match(r"[^/]*:", operands[-1]):	# the target is on another machine
+			return []
+		else:
+			folder = operands.pop()
+			if not os.path.isdir(os.path.join(cwd, os.path.expanduser(folder))):
+				return [folder]
+	return [os.path.join(folder, os.path.basename(s.rstrip("/"))) for s in operands]
+
+
+def _cut(text):
+	"""(TEXT with a mark in place of each `$(...)`, `<(...)` and backquoted text, these inner texts). Calculations `((...))` go away."""
+	inner = []
+
+	def read(at, close):
+		"""Read from AT up to the sign CLOSE -> (the text with marks, the place behind it)."""
+		out, depth, quoted = [], 0, False
+		while at < len(text):
+			char, start = text[at], at
+			if char == "\\":
+				at += 2
+			elif char == "'" and not quoted:
+				at = text.find("'", at + 1) + 1 or len(text)
+			elif char == "#" and not quoted and (not at or text[at - 1] in " \t\n;&|()"):
+				at = text.find("\n", at) if "\n" in text[at:] else len(text)
+			elif (char == "$" or char == "(" and not quoted) and (found := _ARITHMETIC.match(text, at)):
+				out.append("$0" if char == "$" else ":")
+				start = at = found.end()
+			elif text.startswith("$(", at) or char == "`" != close or not quoted and text.startswith(("<(", ">("), at):
+				part, at = read(at + (1 if char == "`" else 2), "`" if char == "`" else ")")
+				out.append("$" + chr(_MARK + len(inner)))
+				inner.append(part)
+				start = at
+			elif char == close and not quoted and not depth:
+				return "".join(out), at + 1
+			else:
+				quoted ^= char == '"'
+				depth += (char == "(") - (char == ")") if not quoted else 0
+				at += 1
+			out.append(text[start:at])
+		return "".join(out), at
+	return read(0, "")[0], inner
+
+
+def _commands(text, cwd, documents=False):
+	"""Yield (words, targets of its output redirects, folder) of every simple command of the shell TEXT started in CWD, also of those in `$(...)`,
+	backquotes, `sh -c` and `eval`. The folder is None when it cannot be known. DOCUMENTS: read here-documents as commands too. A text that
+	cannot be read gives nothing, with DOCUMENTS itself as one word."""
+	yield from _read(*_cut(text if documents else _HEREDOC.sub(r"\3\n", text)), cwd, documents)
+
+
+def _read(text, inner, cwd, documents):
+	"""_commands() for a TEXT with marks for the texts INNER."""
+	plain = _PLAIN.sub(lambda m: "" if m.group()[0] == "#" or m.group() == "\\\n" else m.group().translate(_HIDDEN), text)
+	lexer = shlex.shlex(_STREAM.sub("", plain), posix=True, punctuation_chars=_SIGNS)
+	lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+	try:
+		tokens = [part for token in (*lexer, ";") for part in (_SIGN.findall(token) if token and not token.strip(_SIGNS) else [token])]
+	except ValueError:
+		if documents:
+			yield ["", _QUOTING.sub("", text)], [], cwd
+		return
+	words, targets, stack, pushed, before, pending = [], [], [], [], None, ""
+	for token in tokens:
+		if not token or token.strip(_SIGNS):
+			token = token.translate(_SHOWN)
+			if not pending:
+				words.append(token)
+			elif ">" in pending and not (pending == ">&" and re.fullmatch(r"\d+|-", token)):
+				targets.append(token)
+			pending = ""
+		elif _bare(words)[:1] == ["[["] and "]]" not in words:	# a comparison
+			words.append(token)
+		elif "<" in token or ">" in token:
+			pending = token
+		else:
+			for mark in re.findall("[\U000F0000-\U000FFFFD]", "".join(words + targets)):
+				if ord(mark) - _MARK < len(inner):
+					yield from _read(inner[ord(mark) - _MARK], inner, cwd, documents)
+			bare = _bare(words)
+			if bare or targets:
+				yield bare, targets, cwd
+			name = os.path.basename(bare[0]).lower() if bare else ""
+			if name in _SHELLS or name == "eval":
+				at = next((i for i, w in enumerate(bare) if i and (re.fullmatch(r"-\w*c\w*", w) or w[0:1] not in ("-", "+") and bare[i - 1] not in ("-o", "-O"))), 0)
+				inside = " ".join(bare[1:]) if name == "eval" else bare[at + 1] if bare[at].startswith("-") and at + 1 < len(bare) else ""
+				yield from _commands(inside, cwd, documents)
+			elif name in ("cd", "pushd"):
+				folder = next((w for w in bare[1:] if w == "-" or not w.startswith("-")), "~" if name == "cd" else "$")
+				if name == "pushd":
+					pushed.append(cwd)
+				place = os.path.expanduser(folder)
+				known = not re.search(r"[$`*?]", folder) and (cwd or os.path.isabs(place))
+				before, cwd = cwd, before if folder == "-" else os.path.join(cwd or "", place) if known else None
+			elif name == "popd":
+				cwd = pushed.pop() if pushed else None
+			if token == "(":
+				stack.append(cwd)
+			elif token == ")" and stack:
+				cwd = stack.pop()
+			words, targets, pending = [], [], ""
+
+
+def shell_targets(command, cwd):
+	"""Absolute paths that the shell COMMAND started in CWD writes: redirects, and the operands of cp, mv, mkdir, touch and similar. A word
+	with a variable or pattern, a here-document and a command that cannot be parsed give nothing."""
+	out = []
+	for words, targets, folder in _commands(command, cwd):
+		for name in (*targets, *_targets(words, folder or "")):
+			path = os.path.expanduser(PC.posix_path(name))
+			if name and not re.search(r"[$`*?\[{]", name) and (folder or os.path.isabs(path)):	# else the place cannot be known
+				out.append(os.path.join(folder or "", path))
+	return out
+
+
+# `$(cat <<'END' ... END)`, the usual form of a long commit message: its text is data
+_CAT_TEXT = re.compile(r"""\$\(cat <<(-)?[ \t]*(['"])(\w+)\2\n(?:(?!(?(1)\t*)\3\n).*\n)*(?(1)\t*)\3\n[ \t]*\)""")
+_PIECE = re.compile(r"""(?P<blank>(?:[ \t]|\\\n|\d*>&\d(?![\w-]))+)|(?P<comment>(?<![^ \t\n;&|])#[^\n]*)|(?P<end>\n|&&|\|\||\|&?|;)"""
+                    r"""|(?P<document><<(?!<)-?)|(?P<redirect>&>>?|\d*>>?\|?|<<<|\d*<(?![<(&>]))"""
+                    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\`$]|\$\{\w+\}|\$(?![(\[{]))*"|\\.|\$\{\w+\}(?!\[)|\$\w+(?![\w\[])|\$(?![\w(\[{'"])"""
+                    r"""|[^ \t\n;&|<>()`'"\\$])+)""", re.S)
+# commands that run nothing of their words or input
+_TEXT_ONLY = ("echo", "printf", "cat", "tee", "git", "grep", "egrep", "fgrep", "rg", "cd", "pushd", "popd", "pwd", "ls", "head", "tail", "wc",
+              "mkdir", "touch", "date", "sleep", "true", "false", ":")
+_GIT_READS = ("log", "commit", "show", "diff", "status", "grep", "add")
+
+
+def _simple_commands(text):
+	"""[(words without quotes, targets of redirects, whether a variable is set)] of TEXT when it is made of simple commands, pipes, lists,
+	redirects and here-documents only; None for anything else, such as brackets or `$(...)`."""
+	out, words, targets, documents, at, redirect, assigned = [], [], [], [], 0, "", False
+	while at < len(text):
+		found = _PIECE.match(text, at)
+		if not found:
+			return None
+		at, kind, piece = found.end(), found.lastgroup, found[0]
+		if kind in ("redirect", "document"):
+			if redirect:
+				return None
+			redirect = piece
+		elif kind == "word":
+			word = "".join(shlex.split(piece.replace("\\\n", ""))) if piece.strip("\\\n") else ""
+			if redirect.startswith("<<") and redirect != "<<<":
+				documents.append((word, redirect == "<<-", any(c in piece for c in "'\"\\")))
+			elif redirect:
+				targets += [word] if ">" in redirect else []
+			elif not words and re.match(r"\w+\+?=", piece):
+				assigned = True
+			else:
+				words.append(word)
+			redirect = ""
+		elif kind == "end":
+			if redirect:
+				return None
+			if words or targets:
+				out.append((words, targets, assigned))
+			elif assigned:
+				out.append(([":"], [], True))
+			words, targets, assigned = [], [], False
+			if piece == "\n":
+				for word, tabs, quoted in documents:
+					end = re.compile(r"^%s%s(?:\n|\Z)" % (r"\t*" if tabs else "", re.escape(word)), re.M).search(text, at)
+					if not end or not quoted and re.search(r"`|\$[(\[{](?!\w+\})", text[at:end.start()]):
+						return None
+					at = end.end()
+				documents = []
+	if redirect or documents:
+		return None
+	if words or targets or assigned:
+		out.append((words or [":"], targets, assigned))
+	return out
+
+
+def _only_text(command):
+	"""True when it is sure that the shell COMMAND runs nothing that it holds as text: its commands only print, search or write text."""
+	try:
+		commands = _simple_commands(_CAT_TEXT.sub("TEXT", command) + "\n")
+	except ValueError:
+		return False
+	if commands is None or any(words and words[0] not in _TEXT_ONLY for words, _, _ in commands):
+		return False
+	programs = {words[0] for words, _, _ in commands if words}
+	if programs & {"git", "rg"} and any(assigned for _, _, assigned in commands):	# a variable can name a program that they run
+		return False
+	for words, targets, _ in commands:
+		name, rest = words[0] if words else "", words[1:]
+		if name == "printf" and any(w.startswith("-v") for w in rest):	# it sets a variable, and runs what its index holds
+			return False
+		if name == "rg" and any(w.startswith("--pre") for w in rest):
+			return False
+		if name == "git":
+			while rest[:1] in (["-C"], ["--no-pager"]):
+				rest = rest[2 if rest[0] == "-C" else 1:]
+			if rest[:1] == [] or rest[0] not in _GIT_READS or any(re.match(r"--op|-[A-Za-z]*O", w) for w in rest if rest[0] == "grep"):
+				return False
+		if "git" in programs and any(re.search(r"\.git/|hooks", w) for w in targets + (rest if name == "tee" else [])):	# a hook that git runs
+			return False
+	return True
+
+
+def permits_itself(command):
+	"""True when the shell COMMAND runs `master.py write-allow`, however the words are quoted or spread over lines, or when it cannot be told
+	that it does not; a text that is only printed, searched for or written into a file is allowed."""
+	joined = _QUOTING.sub("", command)
+	if "master.py" not in joined or "write-allow" not in joined:
+		return False
+	if _only_text(command):
+		return False
+	return bool(re.search(r"(?:^|[\s;&|(])\w+=write-allow\b", joined)) or any(
+		re.search(r"(?:^|[^\w-])write-allow$", word) or re.search(r"\bmaster\.py\b.*\bwrite-allow\b", word, re.S)
+		for words, _, _ in _commands(command, None, True) if words and os.path.basename(words[0]).lower() not in _SEARCHES for word in words[1:])
+
+
+Write = collections.namedtuple("Write", "path whole source only packed", defaults=(False, "", (), None))
+Write.__doc__ = """One path that a command line writes. PATH: absolute; quoted special characters as marks of shell_commands, others are wildcards,
+as is an unknown part behind a known beginning. WHOLE: all that lies below it goes too (rm -r, the source of mv). SOURCE: this file or folder
+is copied over it (UNKNOWN: one that is not known). ONLY: WHOLE concerns only files and folders with a name like one of these patterns, and of
+SOURCE only entries with such a name are copied. PACKED: a function that returns the paths in the archive or patch that is unpacked into
+PATH, None when they are not known."""
+_WILD = re.compile(r"[*?\[]")
+_ANY_NAME = re.compile(shell_commands.UNKNOWN + r"+(?:\.\w+)?")	# a name of which at most the extension is known
+
+
+_NAME = r"""\s*[rbuf]*(?P<q>['"])(?P<name>[^'"\n]+)(?P=q)\s*"""	# a file name written as a text in Python code
+_IN_CODE = (	# calls that write the file of this name; compiled when a Python text is checked (re.X)
+	r"\bopen\(\s*(?:file\s*=)?" + _NAME + r""",(?:[^()]*?\bmode\s*=)?\s*['"][rbt]*[wax+]""",
+	r"\bPath\(" + _NAME + r"""\)\s*\.\s*(?:write_\w+|unlink|touch|rename|replace|rmdir|mkdir|symlink_to|hardlink_to|open\((?:[^()]*?\bmode\s*=)?\s*['"][rbt]*[wax+])""",
+	r"\b(?:os|shutil)\.(?:remove|unlink|rmdir|rmtree|removedirs|truncate|mkdir|makedirs|rename|renames|replace|move)\(" + _NAME,
+	r"\b(?:os|shutil)\.(?:rename|renames|replace|move|link|symlink|copy\w*)\([^,()\n]+," + _NAME)
+# command that writes into a folder -> (option that names the folder, short options with a value, options with which it writes nothing)
+_INTO = {"patch": ("d", "dipoFrBDYzgV", {"dry-run", "v", "version", "help"}), "tar": ("C", "CfTXK", {"list"}), "unzip": ("d", "dxP", set("ltpZvh"))}
+_LONG_VALUE = ("target-directory", "directory", "file", "input", "output", "exclude", "include", "filter", "exclude-from", "include-from", "files-from", "rsh")
+_IN_PLACE = {"sed": re.compile(r"-[aEnrsuz]*i|--in-place"), "perl": re.compile(r"-[0acFlnpsStTuUwWX]*i")}
+
+
+def _options(words, values):
+	"""(operands, {option: value}) of the WORDS after a command; VALUES: short options with a value."""
+	operands, options, words = [], {}, iter(words)
+	for word in words:
+		if word == "--":
+			operands += words
+		elif word.startswith("--"):
+			name, given, value = word[2:].partition("=")
+			options[name] = value if given or name not in _LONG_VALUE else next(words, "")
+		elif word.startswith("-") and word != "-":
+			at = next((i for i, c in enumerate(word) if i and c in values), len(word))
+			options.update(dict.fromkeys(word[1:at], ""))
+			if at < len(word):
+				options[word[at]] = word[at + 1:] or next(words, "")
+		else:
+			operands.append(word)
+	return operands, options
+
+
+def _found(pairs, full):
+	"""The writes to the paths of PAIRS, (word, name patterns or None) as in Command.given."""
+	return [Write(full(w), only is not None, only=only or ()) for w, only in pairs]
+
+
+def _printed(words):
+	"""The PAIRS for _found that the commands name whose output stands in WORDS."""
+	return [pair for w in words for pair in getattr(w, "paths", ())]
+
+
+def _copied(command, full):
+	"""The writes of cp, mv, ln, install and rsync."""
+	name, pairs = command.name, list(command.given)
+	operands, options = _options(command.words[1:], _VALUE.get(name, "") + ("" if name == "rsync" else "tS"))
+	if name == "install" and "d" in options:
+		return [Write(full(w)) for w in operands]
+	folder = options.get("t") or options.get("target-directory") or ("." if name == "ln" and len(operands) == 1 else "")
+	sources, last = (operands, folder) if folder else (operands[:-1], operands[-1] if operands else "")
+	if len(found := _printed([last])) == 1:
+		last = found[0][0]
+	pairs += [(w, only) for w, only in _printed(sources) if only is not None]
+	sources = [w for s in sources for w in ([p for p, only in _printed([s]) if only is None] or [s])]
+	place, given = full(last), _found(pairs, full)
+	if not place or ":" in last.split("/")[0] or not (sources or given):	# not known, on another machine, or no copy at all
+		return [Write(full(s), True) for s in sources] + given if name == "mv" and not place else []
+	inside = folder or last.endswith("/") or len(sources) > 1 or os.path.isdir(shell_commands.plain(place)) and not {"T", "no-target-directory"} & set(options)
+	symbolic, second = {"s", "symbolic"} & set(options), {"ln": "", "cp": "l"}.get(name)
+	names = dict.fromkeys(shell_commands.UNKNOWN + os.path.splitext(n)[1] if _WILD.search(n) else n for _, only in pairs for n in only or (shell_commands.UNKNOWN,))
+	out = [Write(os.path.join(place, n) if inside else place) for n in names]
+	for source in sources:
+		base = os.path.basename(source.rstrip("/"))
+		merged = base in ("", ".", "..") or name == "rsync" and source.endswith("/")	# what the source holds goes into the target
+		target = os.path.join(place, base) if inside and not merged else place
+		if name == "ln" and symbolic:
+			out.append(Write(target, source=shell_commands.joined(os.path.dirname(target), source) or ""))
+			continue
+		origin = full(source)
+		if origin and not merged and (_WILD.search(base) or shell_commands.UNKNOWN in base):	# the files of this name that are there
+			out.append(Write(place, source=os.path.dirname(origin.rstrip("/")), only=(shell_commands.plain(base),)))
+		else:
+			out.append(Write(target, source=origin or (shell_commands.UNKNOWN if merged else "")))
+		if name == "mv":
+			out.append(Write(full(source), True))
+		elif name == "ln" or second and {second, "link"} & set(options):	# a second name of the file: it can be written through both
+			out.append(Write(full(source)))
+	if name == "rsync" and any(o == "del" or o.startswith("delete") for o in options):
+		out.append(Write(place, True))
+	moved = name == "rsync" and {"remove-source-files", "remove-sent-files"} & set(options)
+	return out + ([Write(full(s), True) for s in sources] if moved else []) + (given if name == "mv" or moved else [])
+
+
+@functools.lru_cache(maxsize=None)	# one process answers one call
+def _members(name, archive, text):
+	"""The paths in the file ARCHIVE of the command NAME (tar, unzip, patch), for a patch else those in its input TEXT; None when they
+	cannot be known soon."""
+	import tarfile
+	import zipfile
+	try:
+		if archive and (not os.path.isfile(archive) or os.path.getsize(archive) > 20_000_000):
+			return None
+		if name == "patch":
+			if archive:
+				with open(archive, encoding="utf-8", errors="replace") as f:
+					text = f.read()
+			return re.findall(r"^(?:\+\+\+|---|\*\*\*|rename to|copy to) ([^\t\r\n]+)", text, re.M) or None
+		if name == "unzip":
+			with zipfile.ZipFile(archive) as f:
+				return f.namelist()
+		names, end = [], time.monotonic() + 1
+		with tarfile.open(archive) as f:
+			for member in f:
+				names.append(member.name)
+				if time.monotonic() > end:
+					return None
+		return names
+	except Exception:	# no file, or none of this kind
+		return None
+
+
+def _unpacked(command, full):
+	"""The writes of patch, tar and unzip."""
+	name, words = command.name, command.words[1:]
+	letter, values, idle = _INTO[name]
+	if name == "tar" and words and not words[0].startswith("-"):	# `tar xfC ARCHIVE FOLDER`: the values follow in the order of the letters
+		rest = iter(words[1:])
+		words = [w for c in words[0] for w in (("-" + c, next(rest, "")) if c in values else ("-" + c,))] + list(rest)
+	operands, options = _options(words, values)
+	archive = options.get("f") or options.get("file")
+	if name == "tar" and not {"x", "extract", "get"} & set(options):
+		makes = {"c", "create", "r", "append", "u", "update"} & set(options)
+		return ([Write(full(archive))] if makes and archive not in (None, "-") else []) + (
+			[Write(full(w), True) for w in operands] if makes and "remove-files" in options else [])
+	if idle & set(options):
+		return []
+	if name == "patch" and (out := options.get("o") or options.get("output")):
+		return [Write(full(out))]
+	folder = full(options.get(letter) or options.get("directory") or ".")
+	if name != "tar":
+		archive = operands[0] if name == "unzip" and operands else options.get("i") or options.get("input") or "".join(operands[1:2])
+	archive = archive if archive and archive != "-" else command.reads
+	members = functools.partial(_members, name, shell_commands.plain(full(archive) or "") if archive else "", command.text)
+	return [Write(folder, packed=members)] + [Write(os.path.join(folder, w)) for w in operands[:1] if folder and name == "patch"]
+
+
+def _command_writes(command, full):
+	"""The writes of one simple COMMAND; FULL makes a word an absolute path (None when that is not possible)."""
+	name, words, given = command.name, command.words[1:], _found(command.given, full)
+	if name in _ALL:
+		operands, options = _options(words, _VALUE.get(name, ""))
+		if name == "chmod" and "reference" not in options:
+			operands = operands[1:]
+		given += _found(_printed(operands), full)
+		if name == "rm" and {"r", "R", "recursive"} & set(options):
+			given = [w._replace(whole=True) for w in given]
+		out = [Write(full(w), name == "rm") for w in operands] + given
+		return [w for w in out if name != "mkdir" or not os.path.isdir(shell_commands.plain(w.path or ""))]	# `mkdir -p` of a folder that is there changes nothing
+	if name in _LAST:
+		return _copied(command, full)
+	if name in _IN_PLACE:
+		rest = [w for w in words if w and not _IN_PLACE[name].match(w)]
+		if len(rest) == len([w for w in words if w]):
+			return []
+		operands, options = _options(rest, "efl" if name == "sed" else "eEmMI")
+		operands = operands[0 if {"e", "f", "expression", "file"} & set(options) or name == "perl" and "E" in options else 1:]
+		return [Write(full(w)) for w in operands] + given + _found(_printed(operands), full)
+	if name == "dd":
+		return [Write(full(w[3:])) for w in words if w.startswith("of=")]
+	if name == "find" and "-delete" in words:
+		roots, only = shell_commands.roots(command)
+		return [Write(full(w), True, only=only) for w in roots + [w for w, _ in _printed(roots)]]
+	if name in _INTO:
+		return _unpacked(command, full)
+	return [Write(full(m["name"])) for pattern in _IN_CODE for m in re.finditer(pattern, command.code, re.X)]
+
+
+def _choices(word):
+	"""The words that the shell makes of `{a,b}` in WORD; more than 100 are left as they are."""
+	out, todo = [], [word]
+	while todo and len(todo) + len(out) < 100:
+		word = todo.pop()
+		found = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+		if found:
+			todo += [word[:found.start()] + part + word[found.end():] for part in found[1].split(",")]
+		else:
+			out.append(word)
+	paths = getattr(word, "paths", ()) if len(out + todo) == 1 else ()
+	return out + todo if not paths else [shell_commands.from_output((out + todo)[0], paths)]
+
+
+def _through_links(path, whole):
+	"""PATH with wildcards, once for every link that they match: with the place the link leads to. WHOLE: a match of the last part goes away
+	itself, not what it links to. At most 3000 names are compared."""
+	words, out, left = PC.posix_path(path).split("/"), [], 3000
+	at = next((i for i, w in enumerate(words) if _WILD.search(w)), len(words))
+	places = [shell_commands.plain("/".join(words[:at])) or "/"]
+	for i in range(at, len(words)):
+		following = []
+		for place in places:
+			names = [shell_commands.plain(words[i])]
+			if _WILD.search(words[i]):
+				try:
+					with os.scandir(place) as entries:
+						names = [e.name for e in itertools.islice(entries, max(left, 0))]
+				except OSError:
+					continue
+				left -= len(names)
+				names = [n for n in names if fits(PC.path_key(n), _wildcards(words[i]))]
+			for entry in (os.path.join(place, n) for n in names):
+				if os.path.islink(entry):
+					if i + 1 < len(words) or not whole:
+						out.append("/".join([shell_commands.literal(os.path.realpath(entry)), *words[i + 1:]]))
+				elif i + 1 < len(words) and os.path.isdir(entry):
+					following.append(entry)
+		places = following
+	return out
+
+
+def shell_writes(commands):
+	"""Every path on this machine that COMMANDS (shell_commands.read) write, as far as the text tells it: also through wildcards, `{a,b}`,
+	a link made before in the same text, the paths named in a `$(...)` that is an operand, and in the Python text of a call. A path is
+	known by its beginning; one that begins with an unknown value is left out. A program that writes files itself is not seen."""
+	out, links = [], []
+
+	def full(word, cwd):
+		"""The absolute path of WORD, through the links of this text; None when it cannot be known."""
+		path = shell_commands.joined(cwd, word) if word and not word.startswith(shell_commands.UNKNOWN) else None
+		for name, target in reversed(links):
+			if path and _inside(os.path.normpath(path), name):
+				path = target + os.path.normpath(path)[len(name):]
+		return path
+
+	for command in commands:
+		if command.remote:
+			continue
+		words = command.words
+		command.words = [w for word in words for w in _choices(word)]
+		found = _command_writes(command, lambda word: full(word, command.cwd)) if words else []
+		targets = [w for word in command.writes for w in _choices(word)]
+		found += [Write(full(w, command.cwd)) for w in targets] + _found(_printed(targets), lambda word: full(word, command.cwd))
+		command.words = words
+		out += [w for w in found if w.path]
+		out += [w._replace(path=p) for w in found if w.path and _WILD.search(w.path) for p in _through_links(w.path, w.whole)]
+		if command.name == "ln" and any(re.match(r"-[a-zA-Z]*s|--symbolic", w) for w in words):
+			links += [(os.path.normpath(w.path), os.path.normpath(os.path.join(os.path.dirname(w.path), w.source))) for w in found if w.path and w.source]
+	return out
+
+
+def comparable(path):
+	"""The parts of the absolute PATH of a Write for reaches(): links resolved up to the first wildcard, letter case as on this system."""
+	words = PC.posix_path(path).split("/")
+	at = next((i for i, w in enumerate(words) if _WILD.search(w) or shell_commands.UNKNOWN in w), len(words))
+	parts = PC.path_key(real(shell_commands.plain("/".join(words[:at])) or "/")).rstrip("/").split("/")
+	for word in words[at:]:
+		if word == "..":
+			parts = parts[:-1]
+		elif word not in ("", "."):
+			parts.append(_wildcards(word))
+	return parts
+
+
+def _wildcards(word):
+	"""The part WORD of a path as a pattern for fits()."""
+	return PC.path_key(shell_commands.plain(word)).replace("[^", "[!")
+
+
+def fits(name, part):
+	"""True when PART, a part of a path with wildcards or unknown pieces, can stand for NAME. As in a shell a wildcard at its start is no dot."""
+	if name[:1] == "." != part[:1]:
+		return False
+	return part == name or fnmatch.fnmatchcase(name, part.replace(shell_commands.UNKNOWN, "*"))
+
+
+def _existing(path):
+	"""The files and folders that the PATH of a Write stands for, at most 50."""
+	if not _WILD.search(path) and shell_commands.UNKNOWN not in path:
+		return [p for p in (shell_commands.plain(path),) if os.path.lexists(p)]
+	pattern = re.sub("[%s]" % shell_commands.literal("*?["), lambda m: "[%s]" % shell_commands.plain(m[0]), path)
+	return list(itertools.islice(glob.iglob(shell_commands.plain(pattern).replace("[^", "[!").replace(shell_commands.UNKNOWN, "*")), 50))
+
+
+def _copies(write, name):
+	"""True when WRITE copies the entry NAME of its source."""
+	return not write.only or any(fits(PC.path_key(name), PC.path_key(o).replace("[^", "[!")) for o in write.only)
+
+
+def reaches(write, parts, place, folder=False, named=False):
+	"""True when WRITE, whose path has the comparable PARTS, can change PLACE (the comparable parts of an existing path); FOLDER: or anything in
+	it. NAMED: a part that is unknown but for its extension does not count as the last part of PLACE."""
+	at = {0}	# the numbers of parts of PLACE that the parts so far can stand for
+	for part in parts:
+		if folder and len(place) in at:
+			return True
+		if part == "**":
+			at = {j for i in at for j in range(i, len(place) + 1)}
+		else:
+			last = len(place) - (named and bool(_ANY_NAME.fullmatch(part)))
+			at = {i + 1 for i in at if i < last and fits(place[i], part)}
+		if not at:
+			return False
+	if len(place) in at:
+		return True
+	names = [PC.path_key(o) for o in write.only]
+	for rest in (place[i:] for i in at):	# WRITE is a folder above PLACE
+		if write.whole and (not names or any(fnmatch.fnmatchcase(r, n) for r in rest for n in names)):
+			return True
+		if not write.whole and write.source and _copies(write, rest[0]) and any(os.path.lexists(os.path.join(s, *rest)) for s in _existing(write.source)):
+			return True
+	return False
+
+
+def brings(write, parts, place, name, root=()):
+	"""True when what WRITE (its comparable PARTS) copies or unpacks has a file for the folder PLACE (comparable parts) whose name fits the
+	expression NAME, False when it has none, None when that is not known. A patch for the whole project ROOT (comparable parts) that cannot
+	be read counts as one without such a file: often the same command line makes a patch and applies it there."""
+	if not (write.source or write.packed) or len(parts) > len(place) or not all(map(fits, place, parts)):
+		return False
+	rest = place[len(parts):]
+	if write.packed:
+		members = write.packed()
+		found = [PC.path_key(PC.posix_path(m)).strip("/").split("/") for m in members or ()]
+		if members is None:
+			return False if write.packed.args[0] == "patch" and len(parts) <= len(root) else None
+		return any(re.fullmatch(name, m[-1]) and m[:-1][-len(rest):] == rest if rest else re.fullmatch(name, m[-1]) for m in found)
+	if rest and not _copies(write, rest[0]):
+		return False
+	sources = _existing(write.source)
+	for source in sources:
+		with contextlib.suppress(OSError):
+			if any(re.fullmatch(name, PC.path_key(n)) and (rest or _copies(write, n)) for n in os.listdir(os.path.join(source, *rest))):
+				return True
+	return False if sources else None
+
+
+def databases(writes):
+	"""Why an agent may not do one of WRITES: it would change, remove or move the databases in the temporary folder of a project. Else None."""
+	rows = {k: r["folder"] for k, r in home.PROJECTS.rows.items()} if home.PROJECTS else {"home": canonical(home.PROJECT)}
+	places = []
+	for key, root in rows.items():
+		folder = os.path.join(root, folders.TEMP, folders.DATABASES)
+		place = comparable(shell_commands.literal(folder))
+		names = os.listdir(folder) if os.path.isdir(folder) else []
+		places.append((key, place, [place + [PC.path_key(n)] for n in names]))
+	for write in writes:
+		parts = comparable(write.path)
+		for key, place, files in places:
+			if reaches(write, parts, place, True) or any(reaches(write, parts, f) for f in files):
+				return _databases_text(key)
+	return None
+
+
+def allow(path, reason, hours=24.0, project=None):
+	"""Let agents write PATH (relative to the project, or absolute) and what lies below it for HOURS. Master only. Return the row."""
+	key, rel = _named(path, project)
+	if not reason.strip() or not 0 < hours <= 24 * 366:
+		raise KitError("write-allow needs a reason and --hours above 0", code=2)
+	row = {"project": key, "path": rel, "until": time.time() + hours * 3600, "reason": reason.strip(), "at": time.time()}
+	with git_gate.master_only("write-allow"):
+		_save([r for r in permits() if (r.get("project"), r.get("path")) != (key, rel)] + [row])
+	return row
+
+
+def withdraw(path, project=None):
+	"""End the permit of PATH. Master only. Return whether there was one."""
+	key, rel = _named(path, project)
+	with git_gate.master_only("write-allow"):
+		rows = permits()
+		left = [r for r in rows if (r.get("project"), r.get("path")) != (key, rel)]
+		_save(left)
+	return len(left) < len(rows)
+
+
+def _save(rows):
+	"""Write the valid permits; expired ones go away."""
+	locking.write_json(os.path.join(home.STATE, ALLOWED), {"rows": rows})
+
+
+def _named(path, project):
+	"""(project key, path below its folder) of a place named by the master."""
+	if home.PROJECTS:
+		base = home.PROJECTS.folder(project or "home")
+	elif project in (None, "home"):
+		base = canonical(home.PROJECT)
+	else:
+		raise UnknownProject("unknown project: " + project)
+	full = os.path.join(base, os.path.expanduser(path))
+	key, root = _owner(full)
+	parts = _parts(full, root)[1] if key else []
+	if not parts or project and key != project:
+		raise KitError("write-allow needs a path inside %s, not the folder itself: %s" % (project or "a project", path), code=2)
+	return key, "/".join(parts)

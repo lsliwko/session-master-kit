@@ -14,6 +14,8 @@ Without an explicit port, the launcher checks for a running local dashboard, the
 
 For another installation, use `GET /panels?ids=context,tasks,questions&project=ID`, `GET /panels/context?project=ID`, `GET /tasks?project=ID` or `GET /questions?project=ID`. These read-only summaries include the selected lock's `master`, ledger text and status in `open`, up to 20 tasks in `recent_done` and previous or author-started questions in `other`. Detail reads and writes by number stay with the owning installation. An unscoped request uses the serving ledger. The following filters apply within that ledger.
 
+With a list of project names, `GET /meta` includes `project_names` (`[{name, key, folder, aliases}]`, home first): filters and forms use these names. The `project` parameter takes a name, alias or key. Task and question reads filter by the stored label (without one, by the stored project ID); other reads filter by folder, take `key`, and refuse a name whose `folder` is false. A refusal names the known projects.
+
 With a local registry, `GET /meta` includes `projects`, a map of project IDs to
 display names. The existing `project_key` still identifies the dashboard instance.
 With `project_name` configured, `project` uses that name and `default_project`
@@ -85,7 +87,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 |---|---|
 | `GET /meta` | page bootstrap: `project`, `project_key`, `kit_version`, `server_id`, `page_version`, `restart_error`, `repository_url`, `refresh_seconds`, `providers` `[{id, label}]` (provider registry order), `panels` `[{id, title}]`, `usage_ranges` `[{id, label}]`, `task_categories`, `task_priorities`, `task_outcomes`, `quota_windows`, `complexity_levels`, `has_task_progress`, `last_failed_start` (`{log, line}` of the newest failed server start after which none succeeded, else `null`) |
 | `GET /view-settings` | saved project view preferences (`theme`, `layout`), or `{}` if none |
-| `GET /task-loop/nudges` | Effective project reminders as `{rows: [{id, kind, source, text, enabled, seconds, timing, title?}]}`. The kind is `reminder`, `task` or `special`. A fixed trigger or window has `seconds: null`. |
+| `GET /task-loop/nudges` | Effective project reminders as `{rows: [{id, kind, source, text, enabled, seconds, timing, title?, min_seconds?}]}`. The kind is `reminder`, `task` or `special`. A fixed trigger or window has `seconds: null`. `min_seconds` is the lowest interval of a schedule from `task_loop.recurring` (300). |
 | `GET /panels?ids=a,b&known=a=<v>,b=<v>` | aggregate read: `{generated_at, server_id, page_version, restart_error, panels: {spec: {version, data}}}`; a panel whose `known` version is current comes back as `{version, unchanged: true}` without data. Default `ids`: every panel but `usage`. A request for live panels only (`context`, `tasks`, `questions`, `processes`, `locks`) answers without the session statistics: the context token figures are the last recorded ones. A full read within 2 s reuses the live part. The page asks for the live panels first, then for the rest plus `context` |
 | `GET /panels/{spec}` | one panel's data |
 | `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
@@ -168,11 +170,11 @@ For independent refreshes, request live panels such as `GET /panels?ids=tasks,qu
 Group both charts for the same project in one request, for example `GET /panels?ids=usage:24h:all,usage:7d:all`.
 Concurrent statistics requests share a calculation until a write invalidates it. Completed snapshots can be reused for two seconds.
 
-The `sqlite` panel lists the project ledger database `ledger-store/<id>.sqlite`, the shared read of the ledger for the dashboard and question writers. It shows metadata and counts, never ledger contents.
+The `sqlite` panel and `GET /sqlite/databases/{name}` leave out the ledger databases (`ledger-store/<id>.sqlite`), the shared read of the ledger for the dashboard and question writers.
 
-The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`). Send `{"suggest_doc_consolidations":false}` to `PATCH /settings` to turn off daily suggestions without changing search settings. The task loop compares cached local embeddings and sends up to five unseen groups of similar documents per day to the master's inbox for review. Only verified duplicates should be removed. Preserve unique guidance. The scan never edits documents.
+The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`). Send `{"suggest_doc_consolidations":false}` to `PATCH /settings` to turn off daily suggestions without changing search settings. The task loop compares cached local embeddings and sends up to five unseen groups of similar documents per day to the master's inbox for review. It needs `semantic_docs` on and finds nothing otherwise. Only verified duplicates should be removed. Preserve unique guidance. The scan never edits documents.
 
-The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans, both defaulting to `true`. `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
+The `sqlite` panel exposes `semantic_docs` and `semantic_questions` as independent booleans. `semantic_questions` defaults to `true`, `semantic_docs` to `false` for speed (measured on a real project: 0.36 s per docs search with it, 0.10 s without). `PATCH /settings` accepts either or both. Each switch enables hybrid search when available. Keyword search is always on.
 
 **Force rebuild embeddings** queues one pass over all Questions, including archives, then eligible Markdown files. The worker uses the configured local model for both sources even if a search switch is off. It regenerates cached vectors and replaces each batch after successful inference. Search settings stay unchanged. The panel exposes `embedding_rebuild.running` and a completion or failure message in `embedding_rebuild.message`.
 
@@ -203,6 +205,7 @@ For each report, the first occurrence of the selected file among each ranking's 
 The state file `docs-usefulness.json` stores cumulative counts by project, a signing key and a fixed 256-bit duplicate guard. It stores no query, path, rank pairs, tokens or event log. Reports may arrive in any order for the latest 256 eligible searches per project. Duplicate and expired reports fail explicitly.
 
 The live `ledger` panel returns `{files}` with one row per ledger. The serving ledger covers all project labels.
+`warnings` holds one line per problem of the projects' own ledger copies (setting `tooling.project_history`), with absolute paths. The field is absent without problems or with the setting off.
 Each row includes an opaque `id` and a display `name`. Open `GET /ledgers/{id}/file` to read the active JSONL file as plain text.
 The dashboard streams the file up to its size at open. The route accepts no query parameters. Only the configured ledger is
 available, subject to the dashboard's path restrictions. Missing files and unknown IDs return `404`.
@@ -326,10 +329,11 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `POST /questions/{id}/project` | `project`, `revision` | `200` with `question_id`. Saves immediately and posts the new label to the master inbox. |
 | `POST /questions/{id}/topic` | `topic`, `revision` | `200` with `question_id`. An empty topic clears the label. |
 | `PATCH /questions/{id}/bookmark` | boolean `bookmarked` | `200` with `question_id` and `bookmarked`. Saves the bookmark independently of the conversation revision and inbox. |
+| `PATCH /tasks/{id}/bookmark` | boolean `bookmarked` | `200` with `task_id` and `bookmarked`. Works on open, completed and archived tasks, also for the first bookmark of an archived one; same write rules as question bookmarks. The ledger keeps every change; `trace` and `t-trace` leave them out. |
 | `PATCH /questions/{id}/title` | `title`, integer `revision` from the detail or panel row, `server_id` | `200` with `question_id`. Renames an open, answered or closed question when the detail has `can_edit_title: true` (not for archived questions). The title is trimmed, single-line, 1–120 printable characters; otherwise `400`. Requires the dashboard origin; a stale `server_id` or `revision` returns `409`. The number, messages, turn, read receipt and inbox are unaffected, the revision advances and the ledger keeps the earlier title in its history. |
 | `PATCH /questions/{id}/continuous` | boolean `continuous`, integer `revision` from the detail, `server_id`; other keys or types give `400` | `200` with `question_id` and `continuous`. Advances `revision`. A wrong Origin returns `403`; a wrong `server_id`, a stale revision or `can_set_continuous: false` returns `409`. Only the dashboard writes this flag. |
 | `PATCH /questions/{id}/read` | boolean `read`, integer `revision` from the detail or panel row | `200` with `question_id` and `read`. Saves or clears the author's receipt for the current master message. A stale revision or unavailable receipt returns `409`. The question's turn, conversation revision and inbox are unaffected. |
-| `POST /questions/{id}/export` | `revision`, optional `auto` (`on` or `off`) | `200` with `path` (relative to the project root), `decisions` (count) and `message`. Omit `auto` for a new one-off file. Including it sets automatic export and returns `decision_export`. |
+| `POST /questions/{id}/export` | `revision`, optional `auto` (`on` or `off`) | `200` with `path` (with its folder, relative to the project root; absolute when the project's docs folder lies outside the root), `decisions` (count) and `message`. Omit `auto` for a new one-off file. Including it sets automatic export and returns `decision_export`. |
 | `POST /questions/{id}/review` | `action` (`approve` or `redo`), `revision`, `option` (required for individual approval, omitted for `all_pictures`), `note` (required for redo) | `200` with `question_id`. Records the decision and closes the approval question. |
 | `POST /questions/{id}/answer` | `answer`, optional `revision`; other keys give `400` | `200` for ordinary questions. Picture decisions use `/review`. |
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
@@ -357,9 +361,11 @@ A question with `continuous: true` stays open. Every write that would close it i
 
 With `can_bookmark: true`, a bookmark can be set in any turn, including for archived questions. The Questions panel stores its bookmark filter as the boolean `layout.opts.questions.onlyBookmarks` in the view settings. The `exchange_count` includes each initial question or follow-up and counts its reply in the same exchange.
 
+Task lists and `GET /tasks/{id}` carry `bookmarked` and `can_bookmark`. `recent_done` also holds bookmarked completed tasks beyond the latest 50, marked `beyond_recent: true`, including archived ones (`archived: true`, no actions). `GET /tasks/{id}` finds an archived task once it has had a bookmark. The Tasks panel stores its filter as the boolean `layout.opts.tasks.onlyBookmarks`.
+
 The question list returns `preview_lines` from `dashboard.question_preview_lines` (positive integer, default 4). Each open row includes `preview_question`, the first lines of its formatted prompt, and `options`, the available text answer choices. The page also limits wrapped lines to `preview_lines`. The existing `question` and `display_question` fields and the conversation detail retain the full prompt.
 
-Questions with a topic expose `decision_export: {enabled, path, warning}` in the panel and detail responses. `enabled` defaults to false. `path` is the suggested filename before activation and the saved filename after activation. `warning` is an empty string on success and describes the last failed write otherwise. An enabled export is refreshed by the ledger writer even when no Dashboard is open. A failed export keeps the chat change, leaves the checkbox enabled and retries on the next topic change. Disabling export leaves its file in place.
+Questions with a topic expose `decision_export: {enabled, path, warning}` in the panel and detail responses. `enabled` defaults to false. `path` is the suggested file before activation and the saved file after activation, with its folder (`docs/decisions/decisions-Q12.md`), relative to the project root; it is absolute when the project's docs folder lies outside the root. While only the root file of an earlier version exists, `path` names that file. `warning` describes the last failed write, an earlier copy that could not be removed, or export settings of this topic that are stored for another project or name and not used; otherwise it is an empty string. An enabled export is refreshed by the ledger writer even when no Dashboard is open. A failed export keeps the chat change, leaves the checkbox enabled and retries on the next topic change. Disabling export leaves its file in place.
 
 Question numbers are shared. `starter` and message `side` are `author` or `master`. Only `turn: "author"` has `open: true` and accepts an answer. An author question starts at `master`, moves to `answered` after a plain CLI reply and to `closed` on explicit close. A CLI reply with `--ask` or a CLI reopen moves it to `author`, with the master prompt in `question`. An answer from that turn moves it back to `master`. Author-started questions accept follow-ups in any turn, including while waiting for the master. Each follow-up sets the turn to `master`, advances the revision and posts a new inbox notice. Send the integer `revision` from the detail response to reject stale writes with HTTP 409. Message text must be nonblank and at most 4000 characters. Treat messages as plain text. Projects requiring approvals in chat still require them there.
 
@@ -371,7 +377,7 @@ The open-path route reloads the question and checks the reference against its sa
 
 Each Task Loop row has a server-assigned `source`. It is `user` for custom reminders and project-defined schedules, `system` for built-in presets and core services, or `plugin: <name>` for plugin reminders and callbacks. For example, `plugin: task_progress` identifies the task progress plugin. A registered `loop_tick` callback appears as a `special` row with an editable interval in seconds. Use the returned `id` when updating it.
 
-`PATCH /task-loop/nudges` accepts the complete `{rows}` list and returns the saved rows. Omit `source` or return it unchanged. Omit a regular reminder or dated task to remove it. Add a reminder with a unique ID matching `custom_[a-zA-Z0-9_-]{1,73}`, text of 1–3500 characters, a boolean `enabled` and a positive integer `seconds`. Schedules with IDs starting with `task:` require at least 3600 seconds. Keep fixed triggers unchanged. Special rows cannot be removed or rewritten. The `doc_consolidation` switch writes `suggest_doc_consolidations` in the shared settings. Invalid rows return 422 without saving changes.
+`PATCH /task-loop/nudges` accepts the complete `{rows}` list and returns the saved rows. Omit `source` and `min_seconds` or return them unchanged. Omit a regular reminder or dated task to remove it. Add a reminder with a unique ID matching `custom_[a-zA-Z0-9_-]{1,73}`, text of 1–3500 characters, a boolean `enabled` and a positive integer `seconds`. Schedules with IDs starting with `task:` require at least 300 seconds. Keep fixed triggers unchanged. Special rows cannot be removed or rewritten. The `doc_consolidation` switch writes `suggest_doc_consolidations` in the shared settings. Invalid rows return 422 without saving changes.
 
 `PATCH /settings` accepts a partial map such as `{"agent_launch_modes":{"gpt":"native_inherited"}}`.
 The Providers panel returns the project's effective map in `settings.agent_launch_modes`. Until the project saves a
@@ -390,15 +396,17 @@ Submitting the project model and effort removes that tier override. The provider
 
 Used by the hook launchers `hook.sh` and `hook.cmd`; requires `X-SMK-Key` like every `/api/v3` path.
 
-- Request headers: `X-SMK-Hook` (a name of `smk/hooks/served.py` `HOOKS`), `X-SMK-Id` (8-64 letters, digits, `-`, `_`; the same
+- Request headers: `X-SMK-Hook-Name` (a name of `smk/session/hook_calls.py` `HOOKS`), `X-SMK-Id` (8-64 letters, digits, `-`, `_`; the same
   for every try of one call), optional `X-SMK-Pid` (the caller's process id), `X-SMK-Cwd` (URL-encoded folder),
   `X-SMK-Env-Bytes` (hook.cmd), `X-SMK-Part: out|err` (answer only one part).
-- Body: the hook input, byte `0x1e`, then `NAME=VALUE` lines of the environment. With `X-SMK-Env-Bytes: N` the body is the input,
-  one separator byte and the last N bytes as the output of `set` (CRLF lines).
+- Body: the hook input, byte `0x1e`, then the environment as `NAME=VALUE` entries, each ended by a zero byte (the output of `env -0`).
+  With `X-SMK-Env-Bytes: N` the body is the input, one separator byte and the last N bytes as the output of `set` (CRLF lines).
 - Answer `200`: body = stdout then stderr of the hook; headers `X-SMK-Rc`, `X-SMK-Out-Bytes`, `X-SMK-Err-Bytes`, `X-SMK-Ms`
   (hook work), `X-SMK-Total-Ms` (server time), `X-SMK-Repeated` (`1`: answered from the result of an earlier try within 300 s).
-- `400` for an unknown hook, a bad id or body (never retried); `503` when the hook could not run in the server (the launchers retry,
-  then fall back to `hook_client.py`).
+- `400` for an unknown hook, a bad id or body, a missing environment, or an output of `set` in which a line can be the rest of a value
+  (never retried; the launchers go on with `hook_client.py`, which runs a guard itself). A launcher and a server of kit versions
+  before and after the change of the body format use different header names and get this answer too.
+- `503` when the hook could not run in the server (the launchers retry, then fall back to `hook_client.py`).
 
 ## Page (`/v2/dashboard`)
 

@@ -135,9 +135,9 @@ for dp, _dn, fn in os.walk(os.path.join(SRC, "session-master-kit")):
 		if n.endswith(".py"):
 			text = open(os.path.join(dp, n), encoding="utf-8", errors="replace").read()
 			bare += [n + ": " + x for x in re.findall(r".*(?:mkdtemp|TemporaryDirectory)\(.*", text) if "def temp_folder" not in x]
-# platform_compat must stay independent of providers. A case rename needs a sibling on the same filesystem.
+# platform_compat must stay independent of providers. A case rename needs a place on the same filesystem.
 restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:'
-case_call = 'platform_compat.py: \t\t\tfolder = tempfile.mkdtemp(prefix=".smk-case-", dir=root)'
+case_call = 'platform_compat.py: \t\t\tfolder = tempfile.mkdtemp(prefix=CASE_PREFIX, dir=place and place(src) or root)'
 ok(bare.count(restart_call) == bare.count(case_call) == 1 and
    sorted(x.split(":")[0] for x in bare if x not in (restart_call, case_call)) == ["folders.py", "helper_llm.py"],
    "only the standalone helper, restart handoff and case rename use local temporary folders", bare)
@@ -370,7 +370,7 @@ LOG = m.AFTER_LOG
 DATA = [put(os.path.join(ST, n), "x" * 5000) for n in ("token-ledger.jsonl", "inbox.jsonl", "other.log", "session-stats.jsonl")]
 PLOG = put(os.path.join(ST, "plugins", "demo", "plugin.log"), "p" * 5000)
 SMALL = put(os.path.join(ST, "plugins", "demo", "spawn.log"), "small")
-DLOG = put(os.path.join(KIT, ".state", "dashboard-8999.log"), "d" * 5000)
+DLOG = put(os.path.join(tkit.kit_state(KIT), "dashboard-8999.log"), "d" * 5000)
 put(LOG, "old line\n" * 500)
 keep_bytes = {p: open(p, "rb").read() for p in DATA + [SMALL]}
 snap = snapshot(T)
@@ -428,7 +428,7 @@ LOOPLEASE = os.path.join(os.path.dirname(LOOP), "task-loop.lease")
 AWAKE = os.path.join(ST, "plugins", "keep_awake", "keep-awake.json")
 HELPER = os.path.join(ST, "helper-llm.lock")
 INDEX = os.path.join(ST, "rag-index-watch.json")
-DASH = os.path.join(KIT, ".state", "dashboard-8999.pid")
+DASH = os.path.join(tkit.kit_state(KIT), "dashboard-8999.pid")
 FLEASE = m.FILE_LOCKS + ".lease"
 
 
@@ -471,6 +471,16 @@ ok(not names(ALL), "records of an ended process are removed", (names(ALL), acts,
 reg = json.load(open(m.PROCS))
 ok([bool(e.get("ended")) for e in reg] == [True, True, False, False, False, False], "ended processes (also a reused pid) are marked, the live one and agents are not", reg)
 ok(F.part_stale(CONF, False, NOW)[0] == [], "a second run has nothing to do")
+view = m._submod("ledger").t_path()	# the test runner sets another place
+edit, marker = put(view + ".hand-edit.bak", "an edit"), os.path.join(tkit.kit_state(KIT), "install.pending")
+F.part_stale(CONF, True, NOW)
+ok(os.path.exists(edit), "a dry run moves no side file")
+put(marker, "upgrade")
+F.part_stale(CONF, False, NOW)
+ok(os.path.exists(edit), "no side file moves during an install")
+os.remove(marker)
+acts, warns = F.part_stale(CONF, False, NOW)
+ok(not os.path.exists(edit) and [tkit.read(n) for n in tkit.kept(view)] == ["an edit"] and any("side file" in a for a in acts), "side files of an older kit move out of the project", acts)
 records(REUSED, os.getpid())
 put(HELPER, {"pid": gone.pid, "ts": REAL, "max_age": 600, "token": "x"})
 F.part_stale(CONF, False, NOW)

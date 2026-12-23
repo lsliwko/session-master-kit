@@ -47,7 +47,7 @@ class Consistency(unittest.TestCase):
 		self.path = folder / "ledger.jsonl"
 		self.tasks = folder / "tasks.md"
 		self.questions = folder / "questions.md"
-		self.hashes = folder / "ledger.jsonl.views.json"
+		self.hashes = Path(tkit.side(self.path, ".views.json"))
 		env = patch.dict(os.environ, MASTER_LEDGER_FILE=str(self.path), MASTER_TASKS_FILE=str(self.tasks),
 		                 MASTER_QUESTIONS_FILE=str(self.questions))
 		env.start()
@@ -245,7 +245,7 @@ class Consistency(unittest.TestCase):
 		self.assertEqual(json.loads(self.hashes.read_bytes()), before)
 		self.ledger.write_view("q")
 		for path in (self.questions, self.tasks):
-			self.assertEqual(Path(str(path) + ".hand-edit.bak").read_bytes(), b"# Custom\r\n\r\n## Open\r\nEdited\r\n")
+			self.assertEqual([Path(p).read_bytes() for p in tkit.kept(path)], [b"# Custom\r\n\r\n## Open\r\nEdited\r\n"])
 
 	def test_import_reports_before_second_failure(self):
 		"""Keep the first file's comparison and backup even if the second write fails."""
@@ -255,7 +255,7 @@ class Consistency(unittest.TestCase):
 			self.ledger.ledger_import()
 		self.assertEqual(writes, [self.questions, self.tasks, self.hashes])
 		self.assertIn("questions.md differs", warnings.getvalue())
-		self.assertEqual(Path(str(self.questions) + ".pre-ledger.bak").read_bytes(), self.tasks.read_bytes())
+		self.assertEqual([Path(p).read_bytes() for p in tkit.kept(self.questions, "pre-ledger")], [self.tasks.read_bytes()])
 		self.assertEqual(list(json.loads(self.hashes.read_bytes())), [str(self.questions)])
 
 	def test_sealed_move_preserves_attribution(self):

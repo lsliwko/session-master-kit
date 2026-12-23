@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 
+from smk.agents import status_files
 from smk.hooks import common
 from smk.pluginhost import loader
 from smk.session import home
@@ -43,8 +44,8 @@ def _agent_draft_nudge(data, raw):
 	wrote = tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch")
 	if wrote:
 		paths = common._edit_paths(data)
-		status_dir = PC.path_key(os.path.realpath(os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"))))
-		if paths and all(PC.path_key(path).startswith(status_dir.rstrip("/") + "/") for path in paths):
+		folders = tuple(PC.path_key(os.path.realpath(folder)).rstrip("/") + "/" for _, folder in status_files.status_dirs())
+		if paths and all(PC.path_key(path).startswith(folders) for path in paths):
 			return None	# required status check-ins do not count as a draft
 	if not wrote and tool not in ("Read", "Grep", "Glob", "Bash", "WebFetch", "WebSearch"):
 		return None

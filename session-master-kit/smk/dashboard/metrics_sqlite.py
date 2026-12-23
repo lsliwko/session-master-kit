@@ -8,6 +8,7 @@ from collections import deque
 from smk.base import timefmt
 from smk.base.platform_compat import RAG_READ_WINDOW
 from smk.dashboard import shared
+from smk.ledger import store
 from smk.search import paths
 
 
@@ -204,7 +205,7 @@ def _walk_sqlite_dbs(shallow=False):
 		if not root or not os.path.isdir(root):
 			continue
 		for dirpath, dirnames, filenames in os.walk(root):
-			dirnames[:] = [] if shallow else sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d == "agents"))	# agent working copies are not live databases
+			dirnames[:] = [] if shallow else sorted(d for d in dirnames if not d.startswith(".git") and not (dirpath == root and d in ("agents", store.STORE_DIR)))	# agent working copies and ledger indexes are not listed
 			for fn in sorted(filenames):
 				low = fn.lower()
 				if low.endswith(("-wal", "-shm", "-journal")):

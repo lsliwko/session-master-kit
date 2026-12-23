@@ -51,6 +51,23 @@ def service_lines():
 		return []
 
 
+def _session_project(data, protocol):
+	"""Key of the registered project a session belongs to for its whole life: the folder in the host's project variable of this call,
+	else home for the session of the master lock, else the folder of the hook input (it can follow a `cd`)."""
+	if "transcript_path" in data:	# Codex SessionStart has no turn_id and reads as the default protocol; its transcript is a rollout file or null
+		codex, path = P.protocol_owner("codex"), data["transcript_path"]
+		if codex and (path is None or os.path.basename(str(path)).startswith(codex.SESSION_KEY_PREFIX)):
+			protocol = "codex"
+	owner = P.protocol_owner(protocol)
+	folder = next((os.environ[k] for k in (owner.PROJECT_DIR_ENVS if owner else ()) if os.environ.get(k)), None)
+	if not folder:
+		sid = data.get("session_id")
+		if sid and (master_lock.read_lock() or {}).get("session_id") == sid:
+			return "home"
+		folder = common._hook_cwd(data)
+	return home.PROJECTS.on_disk(folder) or "home"
+
+
 def session_hook():
 	"""10.1.0 / 10.4.0: SessionStart hook. Fires session_start plugin event + on_session_start callbacks.
 
@@ -72,8 +89,13 @@ def session_hook():
 			extra.append(_submod("system_optimisations").session_line())	# opt-in, time-limited, fails open
 		except Exception:
 			pass
-	if home.PROJECTS and not data.get("agent_id") and not os.environ.get("SESSION_MASTER_PROJECT_ID"):
-		extra.append(home.PROJECTS.handovers(handover.HANDOVER))
+	agent_of = os.environ.get("SESSION_MASTER_PROJECT_ID")	# set for a launched agent; read per call: a served hook keeps the server's modules
+	if home.PROJECTS and not data.get("agent_id") and agent_of != "home":
+		try:
+			own = agent_of or _session_project(data, proto)
+		except Exception:	# a session never ends up without a handover
+			own = "home"
+		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home"))
 	loader.plugin_hook_event("session_start", data)
 	if source == "compact" and not data.get("agent_id"):
 		try:

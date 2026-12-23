@@ -14,6 +14,7 @@ from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import demos
 from smk.agents import registry
+from smk.project import folders
 from smk.session import home
 from smk.session import inbox
 from smk.session import locking
@@ -203,6 +204,7 @@ class PluginAPI:
 		self.kit_version = home.kit_version()
 		self.kit_dir = home.KIT_DIR
 		self.project_dir = home.PROJECT
+		self.improvement_ledger = folders.improvement_ledger(home.PROJECT_RECORD)
 		self.state_dir = home.STATE
 		self.platform = PC.platform_name()
 		self._rec = rec

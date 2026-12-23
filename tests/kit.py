@@ -22,6 +22,8 @@ Standard library only, Python 3.12+. Plain functions, no framework.
     copy_kit(dest)                  copy of the kit tree; copy_modules(dest, names) copies single modules
     ok(cond, what) / failures()     PASS / FAIL lines, count of failed checks
     run_script(path, args, ...)     run a Python file in isolated mode; free_port(), write(), read()
+    side(file, suffix, env)         place of a side file outside the project; kit_state(kit, env) the folder of a kit's running files
+    kept(file, kind, env)           the backups of a project file, oldest first
     drop_ledger_database(...)       delete the project ledger's database after a test edits or empties the ledger file by hand
 """
 import atexit
@@ -45,6 +47,9 @@ from xml.parsers.expat import ExpatError
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
+# a test never writes into the caller's index folders, nor works as the caller's project (runner and direct runs)
+for _name in ("SESSION_MASTER_RAG_DIR", "CLAUDE_RAG_DIR", "SESSION_MASTER_PROJECT_ID"):
+	os.environ.pop(_name, None)
 os.environ.setdefault("SESSION_MASTER_SERVER", "off")	# writes run in-process; the server checks turn it on for their own copy
 KIT_FOLDER = "session-master-kit"
 KIT = os.path.join(ROOT, KIT_FOLDER)
@@ -511,6 +516,38 @@ def copy_modules(dest, names, root=None):
 	for name in names:
 		shutil.copy2(kit_path(name, root), dest)
 	return dest
+
+
+def _loader_with(env, call, *args):
+	"""Return CALL of the checkout's kit_loader with ARGS, computed for the environment ENV (default: this process)."""
+	loader = load("kit_loader")
+	if env is None:
+		return getattr(loader, call)(*args)
+	saved = dict(os.environ)
+	try:
+		os.environ.clear()
+		os.environ.update(env)
+		return getattr(loader, call)(*args)
+	finally:
+		os.environ.clear()
+		os.environ.update(saved)
+
+
+def kit_state(kit, env=None):
+	"""Return the folder of the running files of the kit folder KIT, as a process with the environment ENV sees it."""
+	return _loader_with(env, "kit_state", str(kit))
+
+
+def side(file, suffix="", env=None):
+	"""Return the place of the side file SUFFIX of the project file FILE, as a process with the environment ENV sees it."""
+	file = os.path.realpath(str(file))
+	return os.path.join(_loader_with(env, "side_folder", os.path.dirname(file)), os.path.basename(file) + suffix)
+
+
+def kept(file, kind="hand-edit", env=None):
+	"""Return the backups of KIND (hand-edit, pre-ledger, old) that the kit keeps of the project file FILE, oldest first."""
+	folder, name = os.path.split(side(file, "." + kind + "-", env))
+	return sorted(os.path.join(folder, n) for n in (os.listdir(folder) if os.path.isdir(folder) else ()) if n.startswith(name) and n.endswith(".bak"))
 
 
 def write(path, data):

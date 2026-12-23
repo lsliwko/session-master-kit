@@ -44,6 +44,16 @@ def patch_task(_ctx, body, tid):
 	return api_core._result(*actions_tasks._edit_task(n, body.get("title"), body.get("description", ""), body))
 
 
+def patch_task_bookmark(_ctx, body, tid):
+	"""Set one task bookmark. The ledger answers for the task: the lists do not hold an archived one without a bookmark."""
+	if set(body) != {"bookmarked"} or type(body["bookmarked"]) is not bool:
+		raise api_core.ApiError(400, "bad_request", "Provide bookmarked as true or false")
+	n = api_core._parse_id(tid, "T")
+	if not shared.ledger.task_exists(n):
+		raise api_core.ApiError(404, "not_found", "task T%d not found" % n)
+	return api_core._result(*actions_questions._question_write("task-bookmark", n, bookmarked=body["bookmarked"]))
+
+
 def post_task_action(_ctx, body, tid, action):
 	"""Start, pause, resume, prioritize, approve, reopen, close or block a task."""
 	if body and action in ("start", "pause", "resume", "prioritize", "reopen"):
@@ -52,6 +62,8 @@ def post_task_action(_ctx, body, tid, action):
 		task, is_open = api_reads._find_task(api_core._live_snapshot(), tid)
 		if is_open:
 			raise api_core.ApiError(409, "conflict", "task T%s is open" % task.get("id"))
+		if task.get("archived"):
+			raise api_core.ApiError(409, "conflict", "task T%s is archived" % task.get("id"))
 		return api_core._result(*actions_tasks._reset_task(task["id"]))
 	n = _open_task_or_404(tid)
 	task = api_reads._find_task(api_core._live_snapshot(), tid)[0]
@@ -354,10 +366,13 @@ def post_context_advice(ctx, body, handler=None):
 def post_search_setup(ctx, body, handler=None):
 	"""Send a local semantic search setup request to the master inbox."""
 	api_core._require_server(ctx, handler, body)
-	search = question_search.status(settings._read_general_settings(search_only=True))
+	saved = settings._read_general_settings(search_only=True)
+	search = question_search.status(saved)
 	if not search["needs_setup"]:
 		raise api_core.ApiError(409, "conflict", "Search setup status changed. Refresh the SQLite panel.")
-	text = ("Please set up semantic search for Questions and docs. " + search["note"]
+	flags = question_search.switches(saved)
+	sources = " and ".join(label for key, label in (("semantic_questions", "Questions"), ("semantic_docs", "docs")) if flags[key])
+	text = (f"Please set up semantic search for {sources}. " + search["note"]
 	        + " Install and start local Ollama and configure a local embedding model as needed. Verify semantic search.")
 	try:
 		number = shared.M.post("dashboard", text, quiet=True)

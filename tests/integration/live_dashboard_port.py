@@ -95,7 +95,7 @@ ENV = dict(os.environ, CLAUDE_PROJECT_DIR=root, SESSION_MASTER_PROJECT_DIR=root,
            SMK_QUOTA_CACHE_ONLY="1", PYTHONIOENCODING="utf-8", SESSION_MASTER_DASHBOARD_START_PORT=str(BASE),
            SESSION_MASTER_DASHBOARD_BIND_WAIT="0.5")
 ENV.pop("MASTER_TASK_PROJECT", None)
-PIDDIR = os.path.join(KIT, ".state")
+PIDDIR = tkit.kit_state(KIT, ENV)
 
 
 def run(script, *args, timeout=90):
@@ -208,7 +208,7 @@ Path(stale).unlink(missing_ok=True)  # The launcher can already have cleared thi
 root2 = os.path.join(T, "other", os.path.basename(root))
 shutil.copytree(root, root2)
 KIT2 = os.path.join(root2, os.path.basename(KIT))
-pid2 = os.path.join(KIT2, ".state", "dashboard-%d.pid" % (BASE + 3))
+pid2 = os.path.join(tkit.kit_state(KIT2, ENV), "dashboard-%d.pid" % (BASE + 3))
 os.makedirs(os.path.dirname(pid2), exist_ok=True)
 for what in ("--stop", "--port"):
 	with open(pid2, "w", encoding="utf-8") as f:

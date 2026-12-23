@@ -1,5 +1,4 @@
 """Agent briefs: skeleton, rules, model and effort lines, launch and continue."""
-import glob
 import json
 import os
 import re
@@ -388,24 +387,33 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	context = _submod("agent_context")
 	manual = context.manual_limit(context_limit)
 	old = next((e for e in reversed(running.read_procs()) if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))), {})
-	if home.PROJECTS and write and home.PROJECTS.of(write) not in (None, "home"):
-		raise KitError("brief file inside added project")
 	job = old.get("agent") or job
-	status = old.get("status") or PC.posix_path(os.path.join(home.TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
-	spath = status_files.status_abspath(status)
+	numbers = list(tasks or old.get("tasks") or registry.infer_tasks(job)[0])
+	known = bool(old or numbers or (home.PROJECTS and home.PROJECTS.selected))
+	key = registry.project_for_tasks(numbers, status_files.entry_key(old) if old else None)
+	named = dict(old, tasks=numbers) if old else {}	# --task also tells the project of an entry without one
+	try:
+		spath = (status_files.status_abspath(named, strict=True) if old.get("status") else
+		         status_files.find_status(job, key if known else None))
+	except KitError as ex:
+		raise KitError(f"brief {job} --continue: {ex}" + ("" if known else ", or for this command the project with --task N"))
+	key = key if known else status_files.file_project(spath) or key	# without an entry and a task the file tells the project
+	if home.PROJECTS and write and home.PROJECTS.of(write) not in (None, "home", key):
+		raise KitError("brief file inside another project")
+	status = old.get("status") if old.get("status") and status_files.file_project(spath) in (None, "home") else status_files.shown(spath)
 	PC.checked_write_path(spath)
 	if not os.path.isfile(spath):
 		raise KitError(f"brief {job} --continue: no status file {status}: nothing to continue (use `brief {job}`)")
 	final = status_files.status_final(status) or ""
 	if final.startswith("STATUS: DONE"):
 		raise KitError(f"brief {job} --continue: the status file ends with `STATUS: DONE`; for follow-up work use `brief NEWJOB --continues {job}`")
-	state = registry.agent_state(old) if old else "HANDOFF" if status_files.status_handoff(status) else "not registered"
+	state = registry.agent_state(named) if old else "HANDOFF" if status_files.status_handoff(status) else "not registered"
 	if state in registry.execution.RESERVED and not old.get("archived"):
 		raise KitError(f"brief {job} --continue: the agent is still RUNNING; wait for `STATUS: HANDOFF` in {status}, or stop it and use "
 		         f"`archive {job} --force --keep-dir` first")
-	bdir = os.path.join(home.REPO, status_files.briefs_dir())
+	bdir = status_files.briefs_folder(key)
 	wdir = old.get("work_dir") if os.path.isdir(old.get("work_dir") or "") else workdirs.make_work_dir(job)
-	paths = [os.path.join(bdir, job + ".md"), os.path.join(home.REPO, "tools", job, "brief.md")]
+	paths = [status_files.find_brief(job, key) or "", os.path.join(status_files.job_tools(job), "brief.md")]
 	if wdir:
 		paths.insert(0, os.path.join(wdir, "brief.md"))
 	if old.get("brief_path"):
@@ -425,7 +433,6 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	kind = kind or next(iter(re.findall(r"rules --kind ([a-z,]+)", first)), None) or old.get("job_kind")
 	kinds = _brief_rule_kinds(kind)
 	tasks = list(tasks or old.get("tasks") or [])
-	key = registry.project_for_tasks(tasks, old.get("project_id"))
 	line = BRIEF_MODEL_LINE.search(first)
 	original_model = line.group(1).split()[0] if line else None
 	source = old.get("provider") or P.infer_provider_from_model(original_model)
@@ -462,7 +469,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 		text = _submod("hard_rules").brief_text(text, kinds, key=key)
 	if key != "home":
 		text = home.PROJECTS.instructions(key) + text
-	if not write and not home.TOOLING.get("brief_write", True):
+	if not write and not home.tooling("brief_write", key):
 		print(text)
 		where = "printed above"
 	else:
@@ -472,7 +479,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 				f.write(text)
 		except FileExistsError:
 			raise KitError(f"{wpath}: file exists, not overwritten")
-		where = write or home.rel_repo_path(wpath)
+		where = write or status_files.shown(wpath)
 		print(f"# master.py brief: brief of the successor written to {where}")
 	_brief_launch_hint(provider)
 	if not original:
@@ -503,10 +510,13 @@ def _brief_parse(a):
 	manual = context.manual_limit(context_limit)
 	label, tasks = _brief_tasks(job, tasks)
 	key = registry.project_for_tasks(tasks) if home.PROJECTS else "home"
-	if home.PROJECTS and write and home.PROJECTS.of(write) not in (None, "home"):
+	target = home.PROJECTS.owner(os.path.expanduser(repo)) if home.PROJECTS and repo else None
+	if target and not tasks and not home.PROJECTS.selected:	# no task names a project: that of the folder
+		key = target
+	if home.PROJECTS and write and home.PROJECTS.of(write) not in (None, "home", key):
 		raise KitError("brief file inside added project")
 	if home.PROJECTS and key != "home":
-		if repo and home.PROJECTS.of(repo) != key:
+		if repo and target != key:
 			raise KitError("--repo conflicts with task project " + key)
 		repo = repo or home.PROJECTS.folder(key)
 	# every exit that depends only on the arguments comes before the first side effect (work folder, ledger event, registry)
@@ -516,12 +526,19 @@ def _brief_parse(a):
 		raise KitError(f"--repo {os.path.abspath(os.path.expanduser(repo))}: no such folder")
 	prior_statuses = []
 	for c in [x for x in (continues or "").split(",") if x]:
-		cp = os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"), c if c.endswith(".md") else c + ".md")
+		cp = status_files.find_status(c)
 		if not os.path.exists(cp):
-			raise KitError(f"--continues {c}: no status file {home.rel_repo_path(cp)}")
-		prior_statuses.append(home.rel_repo_path(cp))
+			raise KitError(f"--continues {c}: no status file {status_files.shown(cp)}")
+		prior_statuses.append(status_files.shown(cp))
 	kinds = _brief_rule_kinds(kind)
 	a.context, a.key, a.kinds, a.label, a.manual, a.prior_statuses, a.repo, a.retry, a.tasks = context, key, kinds, label, manual, prior_statuses, repo, retry, tasks
+
+
+def _template_path(key):
+	"""Brief template of project KEY: `tooling.template` at home; an added project's `brief_template`, else the kit's own, never the home's."""
+	if home.PROJECTS and key in home.PROJECTS.rows and key != "home":
+		return home.PROJECTS.own_file(key, "brief_template") or os.path.join(home.KIT_DIR, "templates", "brief-template.md")
+	return os.path.join(home.REPO, home.TOOLING.get("template") or home.KIT_REL + "/templates/brief-template.md")
 
 
 def _brief_decide(a):
@@ -541,9 +558,7 @@ def _brief_decide(a):
 		kind = category
 	compact = bool(kinds and TEXT_KINDS.issuperset(kinds))
 	provider, model = _recommend_brief(provider, model, tasks, kinds[0] if kinds else kind)
-	tpl_path = os.path.join(home.REPO, home.TOOLING.get("template") or home.KIT_REL + "/templates/brief-template.md")
-	if home.PROJECTS and key != "home":
-		tpl_path = home.PROJECTS.own_file(key, "brief_template") or tpl_path
+	tpl_path = _template_path(key)
 	if compact:
 		template = TEXT_BRIEF
 	else:
@@ -620,7 +635,7 @@ def _brief_fill(a):
 		b = b.replace("<work directory>", wdir or "none")
 		if not repo:
 			b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(home.REPO)} repo {home.REPO}.")
-			b = b.replace("Status file: docs/agent-status/", f"Status file: {home.TOOLING['status_dir'].rstrip('/')}/", 1)
+			b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.dirname(status_files.default_status(job))}/", 1)
 	if re.search(r"-\d{8}$", job):	# job already dated: no doubled date in the status file name
 		b = b.replace("<job>-<yyyymmdd>", job)
 	b = b.replace("<job>", job).replace("<yyyymmdd>", time.strftime("%Y%m%d"))
@@ -633,11 +648,11 @@ def _brief_fill(a):
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
 			raise KitError(f"--repo {repo}: no such folder")
-		held = "status file and registry" if key != "home" and home.PROJECTS.own_file(key, "hard_rules") else "status file, registry and hard rules"
+		held = "status file, registry and hard rules" if key == "home" else "registry" if home.PROJECTS.own_file(key, "hard_rules") else "registry and hard rules"
 		scope = f"coordination project {home.REPO} holds the {held}"
 		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(repo)} repo {repo} ({scope if copy_paths else 'work ONLY there; ' + scope}).")
 		b = b.replace(f"Read {rules} first", f"Read {os.path.join(home.REPO, rules)} first", 1)
-		b = b.replace("Status file: docs/agent-status/", f"Status file: {os.path.join(home.REPO, home.TOOLING.get('status_dir', 'docs/agent-status'))}/", 1)
+		b = b.replace("Status file: docs/agent-status/", f"Status file: {PC.posix_path(status_files.status_dir(key))}/", 1)
 	if copy_paths:
 		b = b.replace("<Project> repo <absolute path>.", f"{os.path.basename(home.REPO)} repo {home.REPO}.")
 		block = _brief_copy_text(job, *copy_paths)
@@ -651,24 +666,24 @@ def _brief_fill(a):
 	limit = context.choose(provider, model, tasks, kinds[0] if kinds else kind, manual)
 	b = _brief_context_text(b, provider, model, limit)
 	# earlier status files of this job / board
-	sdir = os.path.join(home.REPO, home.TOOLING.get("status_dir", "docs/agent-status"))
 	toks = {workdirs._norm(job), workdirs._norm(job.split("-")[0])} | ({workdirs._norm(board)} if board and not compact else set())
 	toks = {t for t in toks if len(t) >= 4}
-	files = sorted((p for p in glob.glob(os.path.join(sdir, "*.md")) if any(t in workdirs._norm(os.path.basename(p)) for t in toks)),
+	files = sorted((p for p in status_files.project_files(key) if any(t in workdirs._norm(os.path.basename(p)) for t in toks)),
 	               key=os.path.getmtime, reverse=True)[:3 if compact else 15]
 	# --continues JOB puts that job's status file first (a plain name match can rank an unrelated job above it)
 	for c in reversed([x for x in (continues or "").split(",") if x]):
-		cp = os.path.join(sdir, c if c.endswith(".md") else c + ".md")
+		cp = status_files.find_status(c)
 		if not os.path.exists(cp):
-			raise KitError(f"--continues {c}: no status file {home.rel_repo_path(cp)}")
+			raise KitError(f"--continues {c}: no status file {status_files.shown(cp)}")
 		files = [cp] + [p for p in files if os.path.normpath(p) != os.path.normpath(cp)]
 	earlier = ("; earlier status files of this job/board (newest first, read the newest 2-3): " +
-	           ", ".join(home.rel_repo_path(p) for p in files)) if files else "; no earlier status file found for this job/board"
+	           ", ".join(status_files.shown(p) for p in files)) if files else "; no earlier status file found for this job/board"
 	if compact:
-		earlier = "; earlier status files: " + ", ".join(home.rel_repo_path(p) for p in files) if files else ""
+		earlier = "; earlier status files: " + ", ".join(status_files.shown(p) for p in files) if files else ""
 	b = re.sub(r"(?m)^(   Then read: .*)$", lambda mm: mm.group(1).rstrip().rstrip(".") + earlier + ".", b, count=1)
-	if board and home.TOOLING.get("install_board_line"):
-		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: home.TOOLING["install_board_line"].format(board=board, job=job), b, count=1)
+	board_line = home.tooling("install_board_line", key) if board else None
+	if board_line:
+		b = re.sub(r"(?m)^5\. INSTALL:.*$", lambda mm: board_line.format(board=board, job=job), b, count=1)
 	pitfalls = home.CONFIG.get("tooling", {}).get("pitfalls", []) if compact else home.TOOLING.get("pitfalls", [])
 	pit = [] if repo else list(pitfalls) + signals.lines("pitfalls", job, model, None if compact else board, prefix=False)
 	if key != "home":
@@ -692,7 +707,7 @@ def _brief_write(a):
 	"""Write or print the skeleton; return the path it was written to (or None)."""
 	b, board, job, left, model, register_only, write = a.text, a.board, a.job, a.left, a.model, a.register_only, a.write
 	# write the skeleton to the briefs dir so the master only edits sections 1-4 in place; an existing brief is never overwritten
-	bdir = os.path.join(home.REPO, status_files.briefs_dir())
+	bdir = status_files.briefs_folder(a.key)
 	bpath = os.path.join(bdir, job + ".md")
 	wpath = None
 	if register_only:	# 10.10.0: register the job, no template output
@@ -706,9 +721,9 @@ def _brief_write(a):
 		except FileExistsError:
 			raise KitError(f"--write {write}: file exists, not overwritten")
 		print(f"# master.py brief: skeleton written to {write}; placeholders left: {len(left)}")
-	elif not home.TOOLING.get("brief_write", True):	# 10.0.0: tooling.brief_write false = print only (the master saves/edits it)
+	elif not home.tooling("brief_write", a.key):	# 10.0.0: tooling.brief_write false = print only (the master saves/edits it)
 		print(b)
-		print(f"\n# master.py brief: {home.msg('brief_fill')}; placeholders left: {len(left)}", file=sys.stderr)
+		print(f"\n# master.py brief: {home.msg('brief_fill', a.key)}; placeholders left: {len(left)}", file=sys.stderr)
 	else:
 		os.makedirs(bdir, exist_ok=True)
 		try:
@@ -716,12 +731,12 @@ def _brief_write(a):
 				f.write(b + "\n")
 		except FileExistsError:
 			print(b)
-			print(f"\n# master.py brief: {home.rel_repo_path(bpath)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
+			print(f"\n# master.py brief: {status_files.shown(bpath)} already exists: NOT overwritten (skeleton printed above)", file=sys.stderr)
 		else:
 			wpath = bpath
-			print(f"# master.py brief: skeleton written to {home.rel_repo_path(bpath)}")
+			print(f"# master.py brief: skeleton written to {status_files.shown(bpath)}")
 			signals.emit("brief_written", job=job, model=model, board=board or "", placeholders=len(left), brief_path=bpath)	# 10.1.0
-		print(f"# master.py brief: {home.msg('brief_fill')} in that file; "
+		print(f"# master.py brief: {home.msg('brief_fill', a.key)} in that file; "
 		      f"placeholders left: {len(left)} (`master.py brief-check {job}` before starting the agent)", file=sys.stderr)
 	a.wpath = wpath
 
@@ -735,7 +750,7 @@ def _brief_register(a):
 	# entry through the same status file)
 	r_named, r_any = status_files.status_res()
 	sm = r_named.search(b) or r_any.search(b)
-	status = sm.group(1) if sm else PC.posix_path(os.path.join(home.TOOLING.get("status_dir", "docs/agent-status"), job + ".md"))
+	status = sm.group(1) if sm else status_files.default_status(job, a.key)
 	owner = owner or (master_lock.read_lock() or {}).get("name") or "master"
 	overview.load_warnings(skip_agent=job)
 	try:
@@ -798,27 +813,34 @@ def _brief_check_warnings(text):
 					print(f"warning: brief line {n} asks for Git blocked for agents: {cmd[1].strip()}", file=sys.stderr)
 
 
+def _brief_file(job, entry):
+	"""The brief of JOB, for a missing one its place in the project of ENTRY (the home when that project is no longer registered)."""
+	key = status_files.entry_key(entry) if entry else None
+	folders = dict(status_files.briefs_dirs())
+	return status_files.find_brief(job, key) or os.path.join(folders.get(key) or folders["home"], job + ".md")
+
+
 def brief_check(job, path=None):
 	"""Read the selected brief and exit 1 if it is missing or still has template placeholders."""
 	workdirs.check_job_name(job)
 	entry = _submod("agent_messages")._entry(job) or {}
-	bpath = os.path.abspath(os.path.expanduser(path)) if path else entry.get("brief_path") or os.path.join(home.REPO, status_files.briefs_dir(), job + ".md")
+	bpath = os.path.abspath(os.path.expanduser(path)) if path else entry.get("brief_path") or _brief_file(job, entry)
 	try:
 		with open(bpath, encoding="utf-8-sig") as f:
 			text = f.read()
 	except (OSError, UnicodeError) as ex:
-		raise KitError(f"cannot read brief {home.rel_repo_path(bpath)} ({ex}): run `master.py brief {job}` first or use --file FILE")
+		raise KitError(f"cannot read brief {status_files.shown(bpath)} ({ex}): run `master.py brief {job}` first or use --file FILE")
 	_brief_check_warnings(text)
 	# T80: only the skeleton's own tokens count (an email in angle brackets in a trailer line is not a placeholder)
 	try:
-		with open(os.path.join(home.REPO, home.TOOLING.get("template") or home.KIT_REL + "/templates/brief-template.md"), encoding="utf-8") as f:
+		with open(_template_path(entry.get("project_id") or "home"), encoding="utf-8") as f:
 			tpl = re.search(r"(?s)```\n(.*?)\n```", f.read())
 		own = set(re.findall(r"<[^<>\n]{2,60}>", tpl[1] + TEXT_BRIEF + CONTINUE_BRIEF)) | {"<job>", "<yyyymmdd>"} if tpl else None
 	except (OSError, UnicodeError):
 		own = None
 	left = sorted(t for t in set(re.findall(r"<[^<>\n]{2,60}>", text)) if own is None or t in own)
 	if left:
-		print(f"{home.rel_repo_path(bpath)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
+		print(f"{status_files.shown(bpath)}: {len(left)} placeholder(s) left: " + ", ".join(left[:10]))
 		raise KitError(code=1)
 	return bpath, text, entry
 

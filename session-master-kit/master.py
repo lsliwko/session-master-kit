@@ -38,7 +38,7 @@ for _name in [n for n in sys.modules if n.startswith(_SERVICE)]:
 		delattr(sys.modules[_parent], _leaf)
 from smk import project as _project  # noqa: E402,F401  (a name of master since 10.9; the record is built by smk.session.home, after the providers registered their hosts)
 from smk.base import flat, signals  # noqa: E402
-from smk.base.errors import KitError  # noqa: E402
+from smk.base.errors import KitError, UnknownProject  # noqa: E402
 
 flat.KL, flat.KIT = _KL, os.path.dirname(os.path.abspath(__file__))
 from smk.pluginhost.facade import attach_facade, resolve as _resolve, stand_in  # noqa: E402
@@ -113,7 +113,21 @@ HOOKS = {"hook": ("before_tool", "pre_tool_hook"), "agent-hook": ("agent", "agen
 def _run_hook(name):
 	"""Run the selected hook with the short lock deadline, without loading the command table."""
 	from importlib import import_module
-	from smk.session import locking
+	project = os.environ.get("SESSION_MASTER_PROJECT_ID") if name == "hook" else None
+	try:
+		from smk.session import home, locking
+		if project and project != "home":
+			from smk.project import config
+			if config.unreadable():
+				raise ValueError("configuration file cannot be read: " + ", ".join(config.unreadable()))
+			if not home.PROJECTS:
+				raise UnknownProject("unknown project: " + project)
+	except Exception as ex:	# UnknownProject, or projects that are not valid (a wrong pattern, a link that now leads into another project)
+		if not project:
+			raise
+		reason = "SESSION_MASTER_PROJECT_ID" if isinstance(ex, UnknownProject) else "the configured projects cannot be used"
+		print("BLOCKED: %s (%s)" % (ex, reason), file=sys.stderr)	# a guard without its project cannot allow anything
+		return 2
 	from smk.hooks import entry
 	sf = import_module("smk.base.platform_compat").state_files()
 	locking.LOCK_WAIT = sf.HOOK_WAIT

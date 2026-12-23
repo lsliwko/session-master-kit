@@ -50,48 +50,19 @@ class InstallOutput(unittest.TestCase):
 		self.assertFalse(self.dest.exists())
 
 	def test_local_files(self):
-		"""Preserve project rules, CRLF and private backup bytes across repeated installs."""
+		"""Leave .gitignore alone and move the private settings backups of an older kit out of the project."""
 		path = self.root / ".gitignore"
 		path.write_bytes(b"# local\r\ndocs/ledger.jsonl.flock")
-		backup = tkit.write(str(self.settings) + ".bak", "private")
-		self.assertIn("Would add to " + str(path), self.install())
+		for name, text in ((".bak", "private"), (".bak.1767225600", "older"), (".bak.1767225601", "private")):
+			tkit.write(str(self.settings) + name, text)
+		self.assertNotIn(str(path), self.install())
+		self.assertEqual(len(list(self.settings.parent.iterdir())), 3)
+		self.assertIn("moved 3 side file(s) of an older kit out of the project", self.install(dry=False))
 		self.assertEqual(path.read_bytes(), b"# local\r\ndocs/ledger.jsonl.flock")
-		self.install(dry=False)
-		expected = (b"# local\r\ndocs/ledger.jsonl.flock\r\n/docs/ledger.jsonl.views.json\r\n"
-		            b"/docs/model-quality.jsonl.flock\r\n/.claude/settings.json.bak\r\n/.claude/settings.json.bak.[0-9]*\r\n")
-		self.assertEqual(path.read_bytes(), expected)
-		self.assertNotIn("Added to " + str(path), self.install(dry=False))
-		self.assertEqual(path.read_bytes(), expected)
-		self.assertEqual(tkit.read(backup), "private")
-
-	def test_custom_ignore(self):
-		"""Escape pattern characters and omit files outside the project."""
-		from smk.install.ledger_upgrade import Upgrade
-		config = {"tooling": {"ledger_file": "local[1]/events"}, "model_quality": {"file": "../outside"}}
-		upgrade = Upgrade(self.root, self.dest, config, self.root / "private")
-		path = self.root / ".gitignore"
-		with contextlib.redirect_stdout(io.StringIO()):
-			installer._ignore_local_files(self.root, True, upgrade)
-			self.assertFalse(path.exists())
-			installer._ignore_local_files(self.root, False, upgrade)
-		rules = tkit.read(path).splitlines()
-		self.assertIn(r"/local\[1]/events.flock", rules)
-		self.assertIn(r"/local\[1]/events.views.json", rules)
-		self.assertNotIn("outside", tkit.read(path))
-
-	def test_linked_ignore(self):
-		"""Do not append project rules through a link."""
-		path = self.root / ".gitignore"
-		other = tkit.write(self.root / "private", "keep")
-		try:
-			path.symlink_to(other)
-		except OSError as ex:
-			self.skipTest(str(ex))
-		with contextlib.redirect_stderr(io.StringIO()) as err:
-			self.install(dry=False)
-		self.assertIn("cannot update " + str(path), err.getvalue())
-		self.assertTrue(path.is_symlink())
-		self.assertEqual(tkit.read(other), "keep")
+		self.assertEqual(sorted(tkit.read(p) for p in tkit.kept(self.settings, "old")), ["older", "private"])
+		self.assertNotIn("moved", self.install(dry=False))
+		left = [str(p.relative_to(self.root)) for p in self.root.rglob("*")]
+		self.assertFalse([p for p in left if ".bak" in p or ".lock" in p or ".flock" in p or ".state" in p or ".tmp." in p], left)
 
 	def test_upgrade(self):
 		"""List each retired path in both passes and discard temporary recovery files."""
@@ -251,6 +222,10 @@ class InstallOutput(unittest.TestCase):
 		self.assertNotIn("Use the new default.", tkit.read(self.dest / "UPGRADE-1.1.0-2.0.0.md"))
 		self.assertIn("CHANGELOG.md in the kit checkout", out.getvalue())
 		self.assertNotIn("smk-upgrade-log.md", out.getvalue())
+		log = tkit.write(self.root / "docs" / "reference" / "smk-upgrade-log.md", "history")
+		with contextlib.redirect_stdout(out):
+			installer._upgrade_notes(str(self.root), "1.2.0", False)
+		self.assertIn("unchanged by the installer): " + str(log), out.getvalue())
 
 	def test_hooks(self):
 		"""Offer a template only when no settings were checked, and leave setup to its own preview."""

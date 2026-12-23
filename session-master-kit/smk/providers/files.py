@@ -65,7 +65,7 @@ def sqlite_ro_uri(path):
 
 
 def write_atomic(path, data, fsync=True):
-	"""Write DATA (str or bytes) to a unique sibling temp file, fsync it, then replace_retry() it into PATH; the temp file is removed on error."""
+	"""Write DATA (str or bytes) to a unique temp file (state_files.temp_folder), fsync it, then replace_retry() it into PATH; the temp file is removed on error."""
 	PC.state_files().write_file(path, data, fsync, replace_retry)
 
 

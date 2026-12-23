@@ -1,6 +1,7 @@
 #!/bin/sh
 # Hook launcher of the kit: the hook settings of every host run `sh "<kit>/hook.sh" NAME` (NAME: see smk/hooks/served.py).
 # Sends the hook input and this environment to the SMK server with curl: 3 tries with the same request id, at most ~5 s.
+# `env -0` ends every variable with a zero byte, so a value of several lines stays one value; the server refuses a call without it.
 # The server key is read from the curl config file of the state folder (owner-only), never from the command line.
 # No curl, no server or no answer: hook_client.py (starts the server, runs guards here, keeps the records of the other hooks
 # in the waiting folder). Errors never fail the host: only a guard can deny (exit 2).
@@ -17,8 +18,19 @@ if ! cat > "$T" 2>/dev/null; then
 fi
 set +C
 I="h$$x${RANDOM:-0}x${RANDOM:-0}"	# request id: pid and two random numbers (the server pairs it with a hash of the body)
-C="$K/.state/server.curl"
-[ -n "${SESSION_MASTER_DIR:-}" ] && C="$SESSION_MASTER_DIR/server.curl"
+if [ -n "${SESSION_MASTER_DIR:-}" ]; then
+	C="$SESSION_MASTER_DIR/server.curl"
+else	# kit_loader.side_folder(): the real path of the kit folder with "+" for "/"; a path with a "+" goes to the Python client
+	O=$PWD C=
+	if CDPATH= cd -P "$K" >/dev/null 2>&1; then	# with CDPATH cd takes another folder and prints it
+		R=${PWD#/} S=
+		cd "$O" >/dev/null 2>&1 || R=+
+		case "$R" in *+*) ;; *)
+			while :; do case "$R" in */*) S="$S${R%%/*}+" R=${R#*/} ;; *) break ;; esac; done
+			C="${SESSION_MASTER_STATE_ROOT:-$HOME/.cache/claude-master}/machine/files/$S$R/server.curl" ;;
+		esac
+	fi
+fi
 Z=
 [ -r "$C" ] && read -r _ _ Z < "$C"	# first line: "# pid N" of the server (a killed server leaves this file behind)
 A=$$ W=
@@ -27,7 +39,7 @@ if [ -r "/proc/$$/winpid" ]; then	# Git Bash, Cygwin: the server and the hooks s
 	W=1
 fi
 if [ -n "$Z" ] && [ "$T" != - ] && { [ -n "$W" ] || kill -0 "$Z" 2>/dev/null; } && command -v curl >/dev/null 2>&1; then
-	{ cat "$T"; printf '\036'; env; } | curl -sS -K "$C" -H "X-SMK-Hook: $N" -H "X-SMK-Id: $I" -H "X-SMK-Pid: $A" \
+	{ cat "$T"; printf '\036'; env -0 2>/dev/null; } | curl -sS -K "$C" -H "X-SMK-Hook-Name: $N" -H "X-SMK-Id: $I" -H "X-SMK-Pid: $A" \
 		-H "Content-Type: application/octet-stream" --data-binary @- -D "$T.h" -o "$T.o" \
 		--retry 2 --retry-connrefused --retry-delay 1 --connect-timeout 1 --max-time 4.5 --retry-max-time 4 2>/dev/null
 	E=$?

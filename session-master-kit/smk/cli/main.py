@@ -147,9 +147,16 @@ def main():
 		_print_help_of(cmd)
 	if c is not None and c.project_option and "--project" in args:
 		key = options._opt(args, "--project")
-		if not home.PROJECTS or key not in home.PROJECTS.rows:
-			sys.exit("unknown project: " + str(key))
-		home.PROJECTS.selected = key
+		lst = None
+		if home.CONFIG.get("projects") or "project_aliases" in home.CONFIG:
+			from smk.project import names
+			lst = names.of(home.CONFIG, home.PROJECT)
+		if lst and lst.find(key):
+			key = lst.key(key)	# a name or alias selects its folder; a name without one selects the home folder
+		if home.PROJECTS and key in home.PROJECTS.rows:
+			home.PROJECTS.selected = key
+		elif not (lst and key == "home"):
+			sys.exit("unknown project: " + str(key) + ("; known: " + ", ".join(lst.known()) if lst else ""))
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
 	if c is not None and not c.hook and server_client.enabled(cmd, args[1:]):	# a write: the server runs it (one writer)

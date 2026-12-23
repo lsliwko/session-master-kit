@@ -84,7 +84,7 @@ def _collect_live():
 		if e.get("archived"):
 			continue
 		agent = e.get("kind") == "agent"
-		facts = (observed.get(id(e)) or state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state)) if agent else {}
+		facts = (observed.get(id(e)) or state.resolve(e, shared.M.REPO, shared.M.STATE, probe=shared.M.owner_state, locate=shared.M.status_abspath)) if agent else {}
 		native = matches.get(index, {})
 		if native and native["state"] != "UNKNOWN" and native_jobs.eligible(e, facts):
 			facts = dict(state=native["state"], active=native["state"] in state.LIVE, source="native")
@@ -95,7 +95,7 @@ def _collect_live():
 			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"), native=bool(native))
 		effort = e.get("launch_effort", e.get("brief_effort"))
 		procs.append({
-			**({"project_id": e.get("project_id", "home")} if shared.M.PROJECTS else {}),
+			**({"project_id": shared.M.entry_key(e) if agent else e.get("project_id", "home")} if shared.M.PROJECTS else {}),
 			"kind": e.get("kind", "proc"),
 			"name": e.get("agent") or str(e.get("pid") or ""),
 			"owner": e.get("owner") or "",
@@ -145,16 +145,20 @@ def _collect_live():
 	ledger = shared.ledger
 	ledger_metrics = ledger_file(ledger.ledger_path())
 	events = ledger.ledger_events(False, metrics=ledger_metrics)
+	warnings = ledger.copies_lines()
+	if warnings:
+		ledger_metrics["warnings"] = warnings
 	questions._add_task_question_links(tasks_detail + recent_done_tasks, questions_detail, other_questions, events)
 	if shared.M.PROJECTS:
 		owners = ledger.project_ids(events)
 		for kind, items in (("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)):
 			for item in items:
 				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
+	shared.name_rows(tasks_detail + recent_done_tasks + questions_detail + other_questions)
 	by_task = {}
 	for name, entry in active_agents.items():
 		for task in shared.ledger.task_ids(entry.get("tasks")):
-			key = entry.get("project_id", "home"), task
+			key = shared.M.entry_key(entry), task
 			by_task.setdefault(key, []).append(dict(agent=name, run_id=entry.get("run_id"), state=entry["execution"],
 			                                        wait=entry.get("wait")))
 	try:

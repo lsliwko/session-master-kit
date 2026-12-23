@@ -134,7 +134,7 @@ Module-level metadata (all optional):
 | `api.state_path(name)` | - | any time | path `<state dir>/plugins/<plugin>/<basename of name>`; the folder is created |
 | `api.log(*parts)` | - | any time | appends a timestamped line to `<state dir>/plugins/<plugin>/plugin.log`; write errors are swallowed |
 
-Attributes: `api.name` (plugin name), `api.version` (plugin API version, `11.0.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.state_dir`, `api.platform` (`sys.platform`).
+Attributes: `api.name` (plugin name), `api.version` (plugin API version, `11.0.0`), `api.kit_version` (the kit `VERSION`), `api.project_dir`, `api.improvement_ledger` (its file of improvement notes), `api.state_dir`, `api.platform` (`sys.platform`).
 
 `on_claim`, `on_status`, `brief_pitfalls`, `hook_check`, `on_prompt`, `on_session_start`, `on_post_tool` may be registered several times per plugin; all callbacks run, in registration order, plugins in name order. A callback that is not callable raises `TypeError` at registration (plugin `FAILED`).
 
@@ -234,7 +234,7 @@ api.on_status(lambda: None)                                        # None or "" 
 - Files whose name starts with `_` are skipped (helper modules).
 - Plugins load in name order, once per process. The first plugin (by name) that registers a command name keeps it.
 - Two files with the same plugin name: the first is loaded, the second is `FAILED` as `duplicate plugin name`.
-- Plugins are imported with `python3 -I` (isolated mode): the plugin folder is not on `sys.path`. A plugin that imports a helper module adds its own folder to `sys.path` first. Nothing is written into the plugins folder: no `__pycache__`; the compiled code of plugins in `session-master-kit/plugins/` is kept in `session-master-kit/.state/pycache/`. A changed plugin file takes effect at the next start.
+- Plugins are imported with `python3 -I` (isolated mode): the plugin folder is not on `sys.path`. A plugin that imports a helper module adds its own folder to `sys.path` first. Nothing is written into the plugins folder: no `__pycache__`; the compiled code of plugins in `session-master-kit/plugins/` is kept in the kit's [side folder](INSTRUCTIONS.md#side-files), outside the project. A changed plugin file takes effect at the next start.
 - `MASTER_NO_PLUGINS=1` in the environment loads no plugin at all (one command to rule plugins out while debugging).
 - Stay stdlib-only and OS-neutral like `master.py`; check `api.platform` for OS-specific paths.
 
@@ -551,7 +551,7 @@ The optional example plugin `examples/plugins/master_notes.py` adds a cross-prov
 
 - A sub-agent submits `master.py q-request --title T --text QUESTION --provider P --from JOB [--model M] [--option X ...] [--default a]`. The request is recorded in shared plugin state and posted to the master inbox. The agent does not call the master-only `q-add`.
 - The master reviews requests with `master.py q-requests`, then promotes one with `master.py q-promote QREQ-ID` or records a dismissal reason with `master.py q-dismiss QREQ-ID --reason TEXT`. Promotion creates the numbered question through `api.ask`; the request stays linked to the resulting Q number. Promotion and dismissal require a verified master; explicit labels alone cannot authorize a write.
-- `master.py improvements add|list|next|show|comment|start|done|block|reopen|task|queue` maintains an append-only ledger at `docs/master-improvement-ledger.jsonl`. Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence and recommendation. Lifecycle events preserve the original note and record the acting master identity.
+- `master.py improvements add|list|next|show|comment|start|done|block|reopen|task|queue` maintains an append-only ledger at `api.improvement_ledger` (`docs/master-improvement-ledger.jsonl`, or the folder of the `tasks` files). Add records include provider, readable provider label, master session, model, fence token, identity-verification state, kind, priority, detailed context, evidence and recommendation. Lifecycle events preserve the original note and record the acting master identity.
 
 Only the verified master writes improvement events; sub-agents can still submit question requests. The live dashboard shows creation times and a **Comment** button on each active note. A comment appends a timestamped instruction without changing the status. The equivalent command is `master.py improvements comment MI-0001 --text "Check the Windows build"`.
 

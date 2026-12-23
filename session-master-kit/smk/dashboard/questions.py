@@ -34,9 +34,15 @@ def question_options(text):
 	        for opt in re.findall(r"\([a-z]\)\s*[^()\n;]+", text, re.I)[:6]]
 
 
+def _home_label():
+	"""The label of an entry without a Project line; None with a list of names, where the stored project ID decides."""
+	return None if shared.ledger.project_names() else shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG)
+
+
 def search_questions(query, project=""):
 	"""Rank saved conversations by distinct matching words, then phrase and title/topic matches."""
 	ledger = shared.ledger
+	names = ledger.project_names()
 	archive_ids = {ev["id"] for ev in ledger.archived_question_events() if ev["event"] in ("add", "ask")}
 	opened, answered, author, threads = ledger.question_snapshot(archive_ids=archive_ids)
 	phrase = " ".join(query.casefold().split())
@@ -49,11 +55,15 @@ def search_questions(query, project=""):
 		n = ledger.q_num(block)
 		thread = threads[n]
 		project_id = thread.get("project_id", "home")
-		if project and project != "all" and project_id != project:
+		if not names and project and project != "all" and project_id != project:
 			continue
 		title = ledger.q_title(block)
 		topic = ledger.q_field(block, "Topic")
 		label = ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG)
+		if names:
+			label = names.read(ledger.q_field(block, "Project"), thread.get("project_id"))
+			if project and project != "all" and label not in (project, ledger.PROJECT_UNDECIDED):
+				continue
 		fields = [title, topic, f"Q{n}", label, ledger.q_field(block, "Tasks")]
 		fields.extend(message["text"] for message in thread["messages"])
 		matched, best, phrase_match, heading_matches = set(), (0, False), False, 0
@@ -167,7 +177,7 @@ def _question_detail(block, impact=(), links="unloaded"):
 	display = question_display(prompt, has_choices(prompt))
 	return {
 		"id": shared.ledger.q_num(block),
-		"project": fields.get("Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
+		"project": fields.get("Project") or _home_label(),
 		"topic": fields.get("Topic", ""),
 		"approval": bool(fields.get("Approval options")),
 		"attachment_count": len(shared.ledger.q_attached_pictures(block)),
@@ -215,7 +225,7 @@ def _collect_questions_detail(dependencies=None):
 		for block in reversed(answered + [author[n] for n in by_reply]):
 			n = shared.ledger.q_num(block)
 			thread = threads[n]
-			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
+			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or _home_label(),
 			              **({"project_id": thread.get("project_id", "home")} if shared.M.PROJECTS else {}),
 			              "tasks": [int(x) for x in re.findall(r"T(\d+)", shared.ledger.q_field(block, "Tasks"))],
 			              "linked_tasks": None if links is None else [dict(row) for row in links.get(n, [])],

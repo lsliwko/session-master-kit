@@ -58,7 +58,7 @@ def newest(root, exts, skip):
 def main():
 	"""Parse the arguments and print OK / STALE / WAIT for the build output; exit 1 when the build is stale."""
 	a = sys.argv[1:]
-	srcs, out, exts, stamp, skip, lst = [], None, (".java",), ".build-stamp", {".git", "node_modules", "bin", "build", "target", "__pycache__"}, 3
+	srcs, out, exts, stamp, skip, lst = [], None, (".java",), ".build-stamp", {".git", ".smk", "node_modules", "bin", "build", "target", "__pycache__"}, 3
 	agents = True
 	while a:
 		k = a.pop(0)
@@ -110,7 +110,7 @@ def who_edits(paths):
 		m = importlib.util.module_from_spec(spec)
 		spec.loader.exec_module(m)
 		m.attach_facade(m)
-		rows = m.code_agents(paths)
+		rows = m.code_agents(paths, m.PROJECTS.current() if m.PROJECTS else None)
 	except Exception:
 		return
 	for a, kind, n in rows:

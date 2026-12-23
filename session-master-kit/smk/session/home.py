@@ -7,6 +7,8 @@ from smk import project as _project
 from smk.base import flat as _flat
 from smk.base.flat import KL as _KL
 from smk.base import platform_compat as PC
+from smk.project import settings
+from smk.project import folders as _folders
 
 
 KIT_DIR = _flat.KIT
@@ -27,13 +29,14 @@ def _load_providers():
 P = _load_providers()
 
 KIT_FOLDER = "session-master-kit"	# 10.0.0: installed folder name, <project>/session-master-kit/
-INSTALL_MARKER = "install.pending"	# in <kit folder>/.state/; holds text while an install changes the kit files
+KIT_STATE = _KL.kit_state(KIT_DIR)	# the running files of this kit, outside the project (kit_loader.side_folder)
+INSTALL_MARKER = "install.pending"	# in kit_loader.kit_state(<kit folder>); holds text while an install changes the kit files
 
 
 def install_pending(kit_dir=None):
 	"""True while the kit files in KIT_DIR (default: this kit) are being replaced, or an install was killed before it was complete."""
 	try:
-		return os.path.getsize(os.path.join(kit_dir or KIT_DIR, ".state", INSTALL_MARKER)) > 0
+		return os.path.getsize(os.path.join(_KL.kit_state(kit_dir or KIT_DIR), INSTALL_MARKER)) > 0
 	except OSError:
 		return False
 
@@ -61,6 +64,7 @@ def load_config():
 PROJECT_RECORD = _project.build(KIT_DIR)
 PROJECT, KIT_REL, CONFIG, STATE, PROJECTS = PROJECT_RECORD.path, PROJECT_RECORD.kit_rel, PROJECT_RECORD.config, PROJECT_RECORD.state, PROJECT_RECORD.registry
 STATE_DIR = STATE
+PC.TEMP_PLACE = _folders.temp_place([r["folder"] for r in PROJECTS.rows.values()] if PROJECTS else [PROJECT], STATE)
 TOOLING = {
 	"busy": [],	# processes that mean "a demo/dev server/long run is open": [{"exe": "java", "regex": "...", "game": true}, {"exe": "bash|sh", "arg": 1, "regex": "run-demos[.]sh$"}]
 	"template": KIT_REL + "/templates/brief-template.md",	# 10.0.0: default = the kit folder's templates/
@@ -70,6 +74,7 @@ TOOLING = {
 	"status_dir": "docs/agent-status",
 	"questions_file": "docs/open-questions.md",
 	"tasks_file": "docs/open-tasks.md",
+	"project_history": False,	# True = every project folder keeps its own copy of its ledger history (ledger-copies)
 	"skip_dirs": [],	# top-level folders never looked into (procs "recent:", the handover check), e.g. ["backup", "assets"]
 	"watchdog_minutes": None,	# watchdog (None = task_loop stall_seconds): a RUNNING agent with a status file quiet for this long (or none this long after registration) is announced
 	"watchdog_live_minutes": 60,	# watchdog: quiet limit while the agent shows live signs (running processes, recently changed work files)
@@ -90,7 +95,60 @@ TOOLING = {
 		"Report exactly the 6 lines below (details in the status file); leave no processes running; tell the master which long processes you registered (master.py proc-add).",
 	],
 }
+TOOLING_DEFAULTS = dict(TOOLING)
 TOOLING.update(CONFIG.get("tooling", {}))
+
+
+def own(name, key):
+	"""Setting NAME (smk/project/settings.py SETTINGS) of the added project KEY; the neutral default without one or for an unregistered KEY."""
+	return settings.own(name, key, PROJECTS.rows.get(key) or {})
+
+
+def tooling(name, key="home"):
+	"""Setting NAME of the `tooling` block of project KEY: the home's from TOOLING (a wrong value: its default), an added project's from its
+	own entry."""
+	full = "tooling." + name
+	if PROJECTS and key != "home":
+		value = own(full, key)
+		if value is not None or full not in settings.INHERITED:
+			return value
+	raw = TOOLING.get(name, TOOLING_DEFAULTS.get(name))
+	value = settings.checked(full, raw)
+	return TOOLING_DEFAULTS.get(name) if value is None and raw is not None else value
+
+
+def asked_project():
+	"""Project that the running command is about: the selected one, else that of the working folder or of the working copy it lies in; None
+	in a folder of no project and without added projects."""
+	return (PROJECTS.selected or PROJECTS.owner(os.getcwd())) if PROJECTS else None
+
+
+def config_stamp():
+	"""Times and sizes of the configuration files."""
+	stamp = []
+	for path in config_paths():
+		try:
+			info = os.stat(path)
+			stamp.append((info.st_mtime_ns, info.st_size))
+		except OSError:
+			stamp.append(None)
+	return stamp
+
+
+def config_changed():
+	"""True when the configuration files hold other settings than this process loaded. A file that cannot be read now (it is being written or
+	has a syntax error) is no change."""
+	now = {}
+	for path in config_paths():
+		try:
+			block = P.json5_load(path)
+		except FileNotFoundError:
+			continue
+		except Exception:
+			return False
+		if isinstance(block, dict):
+			now.update(block)
+	return bool(now) and now != CONFIG
 
 
 # 10.0.0: texts a project may reword (config "messages": {KEY: "text with {fields}"}); a bad template falls back to the default
@@ -107,10 +165,13 @@ MESSAGES = {
 }
 
 
-def msg(key, **fields):
-	"""MESSAGES[key] (or config "messages"[key]) formatted with FIELDS (+ kit = KIT_REL)."""
+def msg(key, project="home", **fields):
+	"""MESSAGES[key] (or config "messages"[key], for an added PROJECT that of its own entry) formatted with FIELDS (+ kit = KIT_REL)."""
 	fields.setdefault("kit", KIT_REL)
-	custom = (CONFIG.get("messages") or {}).get(key) if isinstance(CONFIG.get("messages"), dict) else None
+	if PROJECTS and project != "home":
+		custom = own("messages." + key, project)
+	else:
+		custom = (CONFIG.get("messages") or {}).get(key) if isinstance(CONFIG.get("messages"), dict) else None
 	for t in ([custom] if isinstance(custom, str) else []) + [MESSAGES[key]]:
 		try:
 			return t.format(**fields)

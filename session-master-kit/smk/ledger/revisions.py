@@ -13,6 +13,7 @@ from smk.base.errors import KitError
 
 state_files = platform_compat.state_files()
 database_for = None	# set by the ledger store: PATH -> its SQLite database (the project ledger), None for other files
+with_copies = None	# set by the ledger store: (PATH, database, keys, SAVE) -> SAVE(), then the projects' own copies follow
 
 
 def _database(path):
@@ -431,7 +432,8 @@ def publish(path, row=None, *, base=None, **fields):
 	its sequence number is needed and the restore is not repeated; BASE itself is never changed."""
 	db, where = _database(path)
 	if db:
-		return db.publish(path, where, row, **fields)
+		save = lambda: db.publish(path, where, row, **fields)
+		return with_copies(path, where, (row or fields)["put"], save) if with_copies else save()
 	archives, data = _parts(path)
 	if base is not None and len(data) < SEGMENT_BYTES and _INPUTS.get(base) == (tuple(p.name for p in archives), data):
 		state = State()

@@ -89,7 +89,7 @@ def finish_agent(job, reason, line=None, *, decorated=False, expected=None, forc
 		if mine:
 			send = False
 		for e in mine:
-			final = status_files.status_final(e.get("status"), True) if reason in ("status file", "agent-done") else None
+			final = status_files.status_final(e, True) if reason in ("status file", "agent-done") else None
 			if reason == "status file" and (e.get("done") or e.get("archived") or not final or registry.foreground_launcher_alive(e)
 			                                or registry.agent_state(e, final) in registry.execution.RESERVED):
 				continue
@@ -111,8 +111,8 @@ def finish_agent(job, reason, line=None, *, decorated=False, expected=None, forc
 					e.update(final=final, outcome=registry.agent_state(e, final))
 					if e.get("status_root"):
 						try:
-							status_files.collect_status(e["agent"], e["status_root"], e["status"], force=force)
-						except OSError as ex:
+							status_files.collect_status(e["agent"], e["status_root"], e["status"], key=status_files.entry_key(e), force=force)
+						except (OSError, KitError) as ex:
 							print(f"WARNING: {job} status left in the copy: {ex}", file=sys.stderr)
 				e["done"] = True
 				provider, model_id, kind = _submod("agent_metadata").Sources().resolve(
@@ -322,7 +322,8 @@ def _done_finish(a):
 		except Exception:
 			pass
 	try:
-		hints.build_hint()	# 9.6.0: last code agent done + build stale -> "compile now"
+		for key in dict.fromkeys(e.get("project_id") or "home" for e in reg) or [home.asked_project() or "home"]:	# not registered: project of the command
+			hints.build_hint(key)	# 9.6.0: last code agent done + build stale -> "compile now"
 	except Exception:
 		pass
 	if not handoff and _current_run(name, reg):

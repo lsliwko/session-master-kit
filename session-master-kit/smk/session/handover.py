@@ -7,6 +7,7 @@ import sys
 import time
 
 from smk.base import timefmt
+from smk.project import folders
 from smk.session import guarded
 from smk.session import home
 from smk.base import signals
@@ -18,18 +19,18 @@ open = PC.text_open  # text files are UTF-8 on every OS
 HANDOVER_TEMPLATE = home.TOOLING.get("handover_template") or home.KIT_REL + "/templates/handover-template.md"
 
 
-def skip_dirs():
-	"""Top-level repo folders never looked into (TOOLING["skip_dirs"])."""
-	return tuple(home.TOOLING.get("skip_dirs", ()))
+def skip_dirs(key="home"):
+	"""Top-level folders of project KEY never looked into (`tooling.skip_dirs`)."""
+	return tuple(home.tooling("skip_dirs", key))
 
 
 # ---- handover age (warns when the handover file is stale after big changes) ----
-HANDOVER = home.CONFIG.get("handover_file") or next((f for f in guarded.PROTECTED_FILES if "handover" in os.path.basename(f).lower()), "docs/handover.md")
+HANDOVER = guarded.HANDOVER_FILE or next((f for f in guarded.PROTECTED_FILES if "handover" in os.path.basename(f).lower()), "docs/handover.md")
 STALE_FILES, STALE_HOURS = 25, 3
 
 
 HANDOVER_WALK_SECONDS, HANDOVER_WALK_FILES = 2.0, 200000
-HANDOVER_SKIP_NAMES = (".git", ".state", "node_modules", "__pycache__", ".venv", "venv")
+HANDOVER_SKIP_NAMES = (".git", ".state", folders.TEMP, "node_modules", "__pycache__", ".venv", "venv")
 HANDOVER_CAPPED = False	# True when the last handover_age() walk stopped at its time or file cap (the count is then a lower bound)
 
 

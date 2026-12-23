@@ -13,7 +13,7 @@ from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import format
 from smk.ledger import timing, token_sums
-from smk.ledger import item_facts, replay, views
+from smk.ledger import item_facts, outcomes, replay, views
 from smk.ledger import archive
 from smk.ledger import append
 from smk.ledger import chat
@@ -57,7 +57,7 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 	if not reuse_brief:
 		print(f"added T{n}: {title}")
 	if not reuse_brief or ev.get("id") == n:
-		host.up("plugin_event")("t_add", id=n, title=title, source=source, added=d, project=project, text=task, **({"est": est} if est else {}), **chat._qt_paths(places.t_path(), "tasks_path"))
+		host.up("plugin_event")("t_add", id=n, title=title, source=source, added=d, project=project, text=task, **({"est": est} if est else {}), **chat._qt_paths(views.list_path("t", n), "tasks_path"))
 	if not reuse_brief:
 		_print_similar(n, title, task)
 	return n
@@ -99,7 +99,7 @@ def t_amend(n, text):
 	opn[opn.index(e)] = entries._with_amendment(e, d, text)
 	views.t_save(head, opn, done)
 	print(f"T{n} amended: {entries.q_title(e)}")
-	host.up("plugin_event")("ledger_event", kind="t", id=n, type="amend", fields=json.dumps({"text": text}), **chat._qt_paths(places.t_path(), "tasks_path"))
+	host.up("plugin_event")("ledger_event", kind="t", id=n, type="amend", fields=json.dumps({"text": text}), **chat._qt_paths(views.list_path("t", n), "tasks_path"))
 
 
 def task_block_info(wait, blocked_by_provider=False):
@@ -144,8 +144,8 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		opn = [e for e in opn if field_cmds.is_unassigned(e)]
 		done = [e for e in done if field_cmds.is_unassigned(e)]
 	if project is not None:
-		opn = [e for e in opn if append.entry_project(e) == project]
-		done = [e for e in done if append.entry_project(e) == project]
+		opn = [e for e in opn if append.entry_label(e) == project]
+		done = [e for e in done if append.entry_label(e) == project]
 	if paused_only:
 		opn, show_all = [e for e in opn if replay.is_paused(e)], False
 	if active:
@@ -228,7 +228,7 @@ def t_status(n, text):
 	opn[opn.index(e)] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: {text} ({d})", e)
 	views.t_save(head, opn, done)
 	print(f"T{n}: {text}")
-	host.up("plugin_event")("t_status", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))
+	host.up("plugin_event")("t_status", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(views.list_path("t", n), "tasks_path"))
 
 
 def t_pause(n, reason=""):
@@ -323,14 +323,14 @@ def t_release(project=None, note="", *, numbers=None, all_projects=False, dry_ru
 	name = None if all_projects else field_cmds._project_scope(project)
 	scope = f" of project {name}" if name else ""
 	_, opn, _ = views.t_load()
-	hit = sorted(entries.t_num(e) for e in opn if replay.is_prerelease(e) and (name is None or (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project")) == name))
+	hit = sorted(entries.t_num(e) for e in opn if replay.is_prerelease(e) and (name is None or append.scope_label(e) == name))
 	if numbers is not None:
 		selected = set(numbers)
 		invalid = sorted(selected.difference(hit))
 		if invalid:
 			raise KitError(f"{entries.tasks_text(invalid)} must be open and {replay.PRERELEASE_STATUS} in the release scope{scope}")
 		hit = [n for n in hit if n in selected]
-	post = sorted(entries.t_num(e) for e in opn if replay.is_postrelease(e) and (name is None or (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project")) == name))
+	post = sorted(entries.t_num(e) for e in opn if replay.is_postrelease(e) and (name is None or append.scope_label(e) == name))
 	if not dry_run:
 		host.up("plugin_report")()
 		note = note or "released"
@@ -375,7 +375,7 @@ def t_pause_project(project, reason="", resume=False, unassigned=False):
 	label); print each affected task and return their numbers."""
 	head, opn, done = views.t_load()
 	name = "(unassigned)" if unassigned else field_cmds._project_scope(project)
-	hit = [entries.t_num(e) for e in sorted(opn, key=entries.t_num) if ((field_cmds.is_unassigned(e)) if unassigned else (append.entry_project(e) if host.up("PROJECTS") else entries.q_field(e, "Project") or "") == name) and (replay.is_paused(e) if resume else not replay.is_held(e) or replay.wait_reason(e))]
+	hit = [entries.t_num(e) for e in sorted(opn, key=entries.t_num) if ((field_cmds.is_unassigned(e)) if unassigned else (append.scope_label(e) or "") == name) and (replay.is_paused(e) if resume else not replay.is_held(e) or replay.wait_reason(e))]
 	if hit:
 		changes = _hold_changes(hit, resume, reason)
 		append.ledger_append(changes)
@@ -520,8 +520,9 @@ def _ack_done_notices(numbers, opn, done):
 				host.up("ack_matching")("task-loop", f"T{n}")
 
 
-def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, kept=None, consolidated=(), _release=None, _resumes=()):
+def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=None, auto_size=False, models=None, complexity="", quality=None, confidence="", confidence_note="", *, checks=None, left=None, kept=None, consolidated=(), _release=None, _resumes=()):
 	"""outcome (10.2.0): done|failed|superseded|cancelled|duplicate (stored only when given; --superseded-by / --duplicate-of imply it).
+	checks, left: what was checked and what stays open, stored and written into the outcome file (outcomes.py).
 	auto_size (10.5.0): when True, sums the hook's write log since the task started (files/plus/minus) and records a size event."""
 	numbers = [n] if isinstance(n, int) else list(dict.fromkeys(n))
 	if not numbers:
@@ -563,7 +564,7 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 		ev["model"] = cur_model
 	if cur_prov:
 		ev["provider"] = cur_prov
-	ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of)) if v})
+	ev.update({k: v for k, v in (("outcome", outcome), ("superseded_by", superseded_by), ("duplicate_of", duplicate_of), ("checks", checks), ("left", left)) if v})
 	for n, block in zip(numbers, selected):
 		if auto_size:
 			sz = _write_log_size(n)
@@ -585,8 +586,9 @@ def t_done(n, text, date=None, outcome=None, superseded_by=None, duplicate_of=No
 	views.write_view("t")
 	for n, e in zip(numbers, selected):
 		print(f"T{n} done {d} and moved to Done")
+		outcomes.finished(n, entries.q_title(e), d, text, outcome, checks, left)
 	for line in agent_report_notes(numbers):
 		print(line, file=sys.stderr)
 	question_cmds._print_freed({entries.t_num(x) for x in opn if replay.wait_reason(x)})
 	for n, e in zip(numbers, selected):
-		host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(places.t_path(), "tasks_path"))
+		host.up("plugin_event")("t_done", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(views.list_path("t", n), "tasks_path"))

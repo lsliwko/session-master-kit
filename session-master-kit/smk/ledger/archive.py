@@ -1,6 +1,8 @@
 """Archived questions, task waits released by answers, provider bindings of tasks."""
 import re
 import sys
+from smk.base.errors import KitError
+from smk.ledger import entries
 from smk.ledger import host
 from smk.ledger import places
 from smk.ledger import store, records, revisions
@@ -30,6 +32,43 @@ def archived_questions(ids, threads=None):
 	if threads is not None:
 		threads.update(replay.question_threads(events))
 	return {replay.q_num(block): block for block in replay.ledger_replay("q", events)[1]}
+
+
+def archived_task_events(ids):
+	"""The facts of the requested archived tasks; like those of store.ledger_events they must not be changed."""
+	state, _, facts = store.shared_facts()
+	wanted = {n for n in ids if "archive/T%d" % n in state.values}
+	return [ev for ev in facts if ev["kind"] == "t" and ev["id"] in wanted] if wanted else []
+
+
+def archived_tasks(ids):
+	"""Closed blocks of the requested archived tasks."""
+	events = archived_task_events(ids)
+	return {entries.t_num(block): block for block in replay.ledger_replay("t", events)[1]} if events else {}
+
+
+def task_exists(n):
+	"""True when the ledger holds task N: open, completed or archived."""
+	return "T%d" % n in revisions.load(places.ledger_path()).values
+
+
+def bookmarked_before(n):
+	"""True when task N has a bookmark record, set or removed."""
+	return "T%d/bookmark" % n in revisions.load(places.ledger_path()).values
+
+
+def check_bookmarks(rows, bookmarks, project_of):
+	"""A bookmark needs its item in ROWS or the archive; with several projects (PROJECT_OF names the one of a question entry) a bookmark
+	in the archive takes the project of that item."""
+	for ev in bookmarks:
+		n, kind = ev["id"], ev["kind"]
+		if any(row["kind"] == kind and row["event"] in ("add", "ask") and str(row["id"]) == str(n) for row in rows):
+			continue
+		archived = archived_questions({n}).get(n) if kind == "q" else archived_task_events({n})
+		if not archived:
+			raise KitError(f"{kind.upper()}{n} not found")
+		if project_of:
+			ev["project_id"] = project_of(archived) if kind == "q" else archived[-1]["project_id"]
 
 
 def _question_releases(old, closing):

@@ -388,7 +388,7 @@ def _finished_jobs(jobs):
 	current = {e["agent"]: e for e in host.up("read_procs")() if isinstance(e, dict) and e.get("kind") == "agent"
 	           and isinstance(e.get("agent"), str) and e["agent"] in jobs}
 	finished = {job for job, e in current.items() if e.get("done") or e.get("final") or e.get("archived") or e.get("ended")
-	            or (isinstance(e.get("status"), str) and host.up("status_final")(e["status"], decorated=True))}
+	            or (isinstance(e.get("status"), str) and host.up("status_final")(e, decorated=True))}
 	missing = jobs - current.keys()
 	if missing:
 		for path in (Path(host.up("STATE")) / "archive").glob("procs-*.jsonl"):

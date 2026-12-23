@@ -79,8 +79,9 @@
 		// With Ollama enabled, Questions and docs use this local model over loopback.
 		// Omit the key to use qwen3-embedding:4b-q8_0 or set it to "" to disable embeddings.
 		// Install the model separately. Keyword search always runs. Choose where to add semantic matches.
+		// Docs are off by default for speed (doc-search.py q --hybrid adds the matches to one search).
 		ollama_embed_model: "qwen3-embedding:4b-q8_0",
-		semantic_docs: true,
+		semantic_docs: false,
 		semantic_questions: true,
 		suggest_doc_consolidations: true, // Shared by SQLite and Task Loop
 	},
@@ -140,6 +141,9 @@
 
 	// Suggest an available search index on recursive scans once per session and index. Set false to disable.
 	index_hints: true,
+
+	// Refuse agents to end processes by name or pattern (they end what they started, by process id). Set false to disable.
+	end_by_name_check: true,
 
 	// Re-index code/doc search automatically after file changes (cooldown_seconds between runs). Default: disabled.
 	auto_reindex: { enabled: false, cooldown_seconds: 30 },
@@ -314,7 +318,7 @@
 		// Add recurring schedules here if needed. See examples below.
 	},
 	// Recurring tasks of the task loop (off unless configured): an entry adds one dated task when due, never while the previous one is open.
-	// every_hours (default 24, minimum 1) or window "09:00-11:00" (local time, one per day); text; optional project, priority, kind,
+	// every_hours (default 24, minimum 0.0833 = 5 minutes) or window "09:00-11:00" (local time, one per day); text; optional project, priority, kind,
 	// enabled, ask_providers ("top" or ["claude", "gpt"]: the task text names the top model of each provider usable now).
 	// `preset: "kit-enhancements"` adds a daily round of kit improvements (releases still need the usual approval).
 	// `preset: "question-review"` posts a daily inbox nudge to go through the open questions (mode "questions": no task; min_age_hours 24,
@@ -340,6 +344,9 @@
 
 	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
 
+	// An added project has its own busy, build_check, build_cmd, install_board_line, code_exts, skip_dirs and brief_write in
+	// projects.KEY.tooling (plus projects.KEY.private_marker, .messages, .code_search, .doc_search and .copies). It never takes the
+	// home's values, only brief_write.
 	tooling: {
 		// Processes that mean "a demo or dev server is open": exe (regex on the program name), regex (on the arguments),
 		// optional arg (index of the argument to test), game (true = counts for games-only checks) and scope ("machine" = also

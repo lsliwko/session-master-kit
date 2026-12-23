@@ -89,23 +89,16 @@ class QuestionRead(unittest.TestCase):
 		with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
 			self.assertEqual(db.execute("SELECT max(n) FROM events").fetchone()[0], last)
 
-	def test_sqlite_panel_lists_ledger_database(self):
-		"""The SQLite panel shows the ledger database with counts only; the retired temporary cache is gone."""
+	def test_sqlite_panel_leaves_out_ledger_databases(self):
+		"""The SQLite panel, its summary and the database view leave out the files of the ledger database folder."""
 		self.ledger.q_add("Private ledger payload?", title="Panel")
 		store, = Path(F.STATE, "ledger-store").glob("*.sqlite")
 		name = "ledger-store/" + store.name
 		panel = self.request("/panels/sqlite")
-		names = [db["name"] for db in panel["dbs"]]
-		self.assertIn(name, names)
-		self.assertNotIn("shared_objects_cache.sqlite", names)
-		row, = [db for db in panel["dbs"] if db["name"] == name]
-		self.assertGreater(row["total_rows"], 0)
+		self.assertEqual([db["name"] for db in panel["dbs"] if "ledger-store" in db["name"]], [])
 		summary = self.request("/panels?ids=sqlite&project=home")["panels"]["sqlite"]["data"]
-		self.assertEqual(summary["total_rows"], sum(db["total_rows"] for db in summary["dbs"]))
-		self.assertIn(name, [db["name"] for db in summary["dbs"]])
-		info = self.request("/sqlite/databases/" + name)
-		self.assertIn("events", [t["name"] for t in info["tables"]])
-		self.assertNotIn("private", str((panel, summary, info)).lower())
+		self.assertEqual([db["name"] for db in summary["dbs"] if "ledger-store" in db["name"]], [])
+		self.request("/sqlite/databases/" + name, status=404)
 		self.request("/sqlite/databases/shared_objects_cache.sqlite", status=404)
 
 	def test_ledger_error_text(self):

@@ -4,6 +4,7 @@ from smk.base.errors import KitError
 from smk.base import platform_compat as PC
 from smk.base import timefmt
 from smk.ledger import host
+from smk.project import settings
 from smk.ledger import store
 
 
@@ -98,7 +99,7 @@ _epoch = timefmt.parse_local
 # a `- Ledger:` line (tasks, questions) and a `- Created:` line (questions with explicit provenance flags) after the Status line only
 # when the item has such data; auto-filled fields (batch, kit, asked_at, answered_at, answer_type, session name) are kept in the ledger
 # for history and `report` and never change a view.
-T_CATEGORIES = tuple(host.up("CONFIG").get("task_categories") or ("art", "board", "code", "ui", "story", "voice", "video", "kit", "test", "docs", "ops"))
+T_CATEGORIES = tuple(settings.checked("task_categories", host.up("CONFIG").get("task_categories")) or ("art", "board", "code", "ui", "story", "voice", "video", "kit", "test", "docs", "ops"))
 
 
 if "master" not in T_CATEGORIES:

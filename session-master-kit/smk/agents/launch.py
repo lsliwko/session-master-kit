@@ -70,8 +70,8 @@ def tasks_for(job, requested, entry, follow_up):
 	return tasks
 
 
-def check_copy(text, target, root, work, index, status, job):
-	"""Refuse references back into the original project except the job's permitted outputs."""
+def check_copy(text, target, root, work, index, status, job, key="home"):
+	"""Refuse references back into the original project (TARGET, the folder of project KEY) except the job's permitted outputs."""
 	if os.path.realpath(root) == os.path.realpath(target):
 		return
 	originals = {str(target), os.path.realpath(target)}
@@ -87,6 +87,9 @@ def check_copy(text, target, root, work, index, status, job):
 		text = text.replace(f"coordination project {home.REPO} holds the status file, registry and hard rules", "")
 	text = text.replace("Read " + os.path.join(home.REPO, submod("hard_rules").rules_file()) + " first", "")
 	text = PC.posix_path(text)
+	if key != "home":	# the brief of an added project names its folder, its hard rules and the reports of its jobs by design
+		text = text.replace("%s repo %s (" % (os.path.basename(target), PC.posix_path(str(target))), "").replace(PC.posix_path(submod("hard_rules").rules_name(key)), "")
+		text = re.sub(re.escape(PC.posix_path(status_files.status_dir(key))) + r"/[\w.-]+\.md", "", text, flags=PC.regex_flags())
 	end = r"""(?=$|[\s\x60"',;)\]]|\.(?:\s|$))"""
 	for path in (root, work, index):
 		prefix = re.escape(PC.posix_path(str(path)))

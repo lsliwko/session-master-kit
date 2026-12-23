@@ -120,6 +120,9 @@ ok(PAGE.count('title="Tasks in review"') == 1 and PAGE.count("'In review: '") ==
    and "inReview: tasks ? (tasks.in_review ?? tasks.ready_to_merge) : null" in APP, "overview button and tasks header show the live review count as In review with tooltips; the button opens the tasks in review as a passing filter that the view settings never store")
 
 # --- static: client behaviour that the API alone cannot show
+ok(':checked="q().semantic_docs === true"' in PAGE and "search.semantic_docs === true && 'docs'" in APP
+   and ':checked="q().semantic_questions !== false"' in PAGE and "search.semantic_questions !== false && 'Questions'" in APP,
+   "without a saved switch semantic search shows as off for docs and on for Questions")
 questions = PAGE.split('data-panel="questions"', 1)[1].split('data-panel="notes"', 1)[0]
 ok(""":href="'#' + group.topic" x-show="topicTask(group.topic)" @click.prevent.stop="openTask(topicTask(group.topic))" """ in questions
    and '<span x-show="!topicTask(group.topic)" x-text="group.topic"></span>' in questions
@@ -154,7 +157,7 @@ for what, text, needles in (
 	 ["function quickFilter(text)", "quickFilter(this.taskQuery)", "quickFilter(this.questionQuery)", 'x-model="questionQuery"', 'x-show="questionMatch(q)"',
 	  "x-show=\"group.rows.some(q => questionMatch(q))\"", "@keydown.escape.prevent.stop=\"taskQuery = ''\"", "@keydown.escape.prevent.stop=\"questionQuery = ''\"", "@keydown.enter.prevent"]),
 	("non-closed tasks switch mirrors the saved completed section, visible by default", PAGE,
-	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "opt('tasks','showRecent',true) && recentShown().length"]),
+	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "(opt('tasks','showRecent',true) || onlyTaskBookmarks()) && recentShown().length"]),
 	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
 	 ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.unreadQuestions + o.blocked",
 	  "o().unreadQuestions && 'bg-orange'", "countText(o().questions, 'open question'"]),
@@ -185,6 +188,14 @@ for what, text, needles in (
 	("T273 item 14: equal messages merge with a count, errors stay until closed", APP + PAGE, ["t.count++", "if (kind === 'danger') return;", "dismissToast(t.id)", "' (x' + t.count + ')'", "Server not reachable. The page shows the data of"]),
 	("T273 item 5: Answer button, answer box before the folded details", PAGE,
 	 ["openQuestion(q.id)\" x-text=\"questionHasReply(q) ? 'Answered' : q.turn === 'author' ? 'Answer' : questionState(q)\"", "Details and command line"]),
+	("task rows and the task dialog carry the bookmark star and the Bookmarks only switch", PAGE,
+	 ['@click="toggleTaskBookmark(t)"', '@click="toggleTaskBookmark(modal.task)"', ":aria-label=\"'Bookmark T' + t.id\"", "setOpt('tasks','onlyBookmarks'"]),
+	("task bookmarks save through PATCH and show closed tasks", APP,
+	 ["'/tasks/' + t.id + '/bookmark'", "marked ? t.bookmarked : !t.beyond_recent", "!marked || t.bookmarked"]),
+	("the question dialog bookmarks with the panel's star, not a text button", PAGE,
+	 ['class="btn question-bookmark flex-shrink-0" x-show="modal.question.can_bookmark"',
+	  ":aria-label=\"'Bookmark Q' + modal.question.id\"", ":title=\"modal.question.bookmarked ? 'Remove bookmark' : 'Add bookmark'\"",
+	  "x-text=\"modal.question.bookmarked ? '★' : '☆'\""]),
 	("Question rows and dialogs can toggle bookmarks, and the saved filter includes closed questions", APP + PAGE,
 	 ["toggleQuestionBookmark(q)", "toggleQuestionBookmark(modal.question)", "'/bookmark'", "Bookmarks only",
 	  "setOpt('questions','onlyBookmarks'", "rows.concat(closed).filter(q => q.bookmarked", "Conversations ("]),
@@ -248,7 +259,7 @@ ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["sqlite"]
    and re.search(r"id: 'usage-recent'[^\n]+range: '24h'", panels)
    and re.search(r"id: 'usage-history'[^\n]+range: '14d'", panels),
    "SQLite is full width and usage defaults to 24 hours and 14 days")
-ok("this.opt('tasks', 'recentOpen', true)" in APP and ':open="recentOpen()"' in PAGE
+ok("this.opt('tasks', 'recentOpen', true)" in APP and ':open="onlyTaskBookmarks() || recentOpen()"' in PAGE
    and "this.opt('processes', 'runningOnly', true)" in APP and ':checked="runningOnly()"' in PAGE
    and "id === 'tasks' ? 0 : 25" in APP and "rowLimit(modal.pid)" in PAGE,
    "new panel defaults drive the controls and row rendering")
@@ -328,6 +339,8 @@ ok('class="small text-secondary" :class="!d(p.id) && \'d-none\'" x-text="d(p.id)
 ok(all(re.search(r'class="' + cls + r'" :class="!d\(p\.id\) && \'invisible\'"', PAGE) for cls in ("chart", "chart-heat")),
    "Token Usage hides both previous charts while an uncached selection loads")
 CSS = read("assets", "v2", "app.css")
+ok(".btn.question-bookmark:focus-visible { outline: 2px solid var(--tblr-primary);" in CSS and ".modal-header .btn.question-bookmark { align-self: center; }" in CSS,
+   "the bookmark star shows the keyboard focus and stands in the middle of the dialog header")
 ok(".smk-toasts > .alert { pointer-events: auto; }" in CSS and 'aria-label="Dismiss" @click="dismissToast(t.id)"' in PAGE,
    "Toast alerts accept clicks on Dismiss despite the transparent container")
 ok('x-text="questionProject(q)"' in questions.split('x-for="(q, i) in group.rows"', 1)[1].split('</div></template>', 1)[0]

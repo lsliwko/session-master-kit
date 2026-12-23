@@ -41,9 +41,9 @@ class Iso(unittest.TestCase):
 		with open(path) as handle:
 			return handle.read()
 
-	def run_master(self, *args):
-		"""Return the CompletedProcess of master.py with the given arguments."""
-		return subprocess.run([sys.executable, "-I", MASTER] + list(args), env=self.env, capture_output=True, text=True, cwd=self.proj)
+	def run_master(self, *args, script=MASTER):
+		"""Return the CompletedProcess of master.py (SCRIPT) with the given arguments."""
+		return subprocess.run([sys.executable, "-I", script] + list(args), env=self.env, capture_output=True, text=True, cwd=self.proj)
 
 
 class CliErrors(Iso):
@@ -139,7 +139,8 @@ class MergePatches(Iso):
 				self.assertNotEqual(r.returncode, 0)
 				self.assertIn(error, r.stderr)
 				self.assertEqual(self.contents("unit.py"), b"VALUE = 0\n")
-				self.assertEqual(set(os.listdir(self.proj)), before)
+				self.assertEqual(set(os.listdir(self.proj)) - {".smk"}, before)
+				self.assertEqual(os.listdir(os.path.join(self.proj, ".smk", "tmp")), [])
 
 	def test_malformed_patch_preserves_target(self):
 		"""Invalid paths and missing interior newlines leave the target unchanged."""
@@ -217,15 +218,10 @@ class BriefModes(Iso):
 
 	def test_default_unchanged(self):
 		"""Without the new options the skeleton is written or printed as before."""
-		leaked = os.path.join(os.path.dirname(MASTER), "briefs", "t1-jobd.md")	# the brief goes to the kit's own briefs/ folder
-		existed = os.path.exists(leaked)
-		try:
-			r = self.run_master("brief", "jobd")
-			self.assertEqual(r.returncode, 0, r.stderr)
-			self.assertTrue("skeleton written to" in r.stdout or "STATUS: DONE" in r.stdout)
-		finally:
-			if not existed and os.path.exists(leaked):
-				os.remove(leaked)
+		kit = tkit.copy_kit(os.path.join(self.proj, "session-master-kit"), os.path.dirname(MASTER))	# the brief goes to the kit's own briefs/ folder
+		r = self.run_master("brief", "jobd", script=os.path.join(kit, "master.py"))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertTrue("skeleton written to" in r.stdout or "STATUS: DONE" in r.stdout)
 
 
 class LedgerBatch(Iso):

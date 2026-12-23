@@ -13,12 +13,21 @@ set "_SMKI=c%RANDOM%x%RANDOM%x%RANDOM%x%RANDOM%"
 set "_SMKR="
 set "_SMKO=0"
 set "_SMKX=0"
-set "_SMKC=%_SMKK%.state\server.curl"
+rem kit_loader.side_folder(): the path of the kit folder with "+" for "\", without ":"; a path with a "+" goes to the Python client.
+set "_SMKQ=%_SMKK:~0,-1%"
+set "_SMKQ=%_SMKQ::=%"
+set "_SMKR=%USERPROFILE%\.cache\claude-master"
+if defined SESSION_MASTER_STATE_ROOT set "_SMKR=%SESSION_MASTER_STATE_ROOT%"
+set "_SMKC=%_SMKR%\machine\files\%_SMKQ:\=+%\server.curl"
+if not "%_SMKQ:+=%"=="%_SMKQ%" set "_SMKC="
+set "_SMKR="
 if defined SESSION_MASTER_DIR set "_SMKC=%SESSION_MASTER_DIR%\server.curl"
 set "_SMKU=%_SMKT:\=/%"
 curl.exe -sS -T - "file:///%_SMKU%" 2>nul
 if errorlevel 1 findstr "^" > "%_SMKT%"
 if not exist "%_SMKC%" goto client
+rem A line of a value of several lines can look like a variable: such a name is not defined, and the client sends the call instead.
+for /f "usebackq eol== delims==" %%A in ("%_SMKT%.e") do if not defined %%A goto client
 for %%A in ("%_SMKT%.e") do set "_SMKS=%%~zA"
 call :send ""
 if not "%_SMKE%"=="0" goto failed
@@ -69,7 +78,7 @@ exit /b %_SMKR%
 rem One request (curl repeats it up to 2 times on connection errors and 5xx); %1 = an extra header or "". Sets _SMKE.
 set "_SMKH=%~1"
 if not defined _SMKH set "_SMKH=X-SMK-Part:"
-curl.exe -sS -K "%_SMKC%" -H "X-SMK-Hook: %_SMKN%" -H "X-SMK-Id: %_SMKI%" -H "X-SMK-Env-Bytes: %_SMKS%" -H "X-SMK-Cwd: %CD%" -H "%_SMKH%" ^
+curl.exe -sS -K "%_SMKC%" -H "X-SMK-Hook-Name: %_SMKN%" -H "X-SMK-Id: %_SMKI%" -H "X-SMK-Env-Bytes: %_SMKS%" -H "X-SMK-Cwd: %CD%" -H "%_SMKH%" ^
 	-H "Content-Type: application/octet-stream" --data-binary "@%_SMKT%" --data-binary "@%_SMKT%.e" -D "%_SMKT%.h" -o "%_SMKT%.o" ^
 	--retry 2 --retry-connrefused --retry-delay 1 --connect-timeout 1 --max-time 4.5 --retry-max-time 4 2>nul
 set "_SMKE=%errorlevel%"

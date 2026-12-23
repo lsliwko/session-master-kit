@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The entry file master.py puts its state into the folder named by SESSION_MASTER_DIR or by the variable of any supported provider (MASTER_DIR_ENVS),
-never into the default folder below the home directory, and builds its project record after the providers registered those names.
+never into the default folder below the home directory (only the side files of project files go there), and builds its project record after the providers registered those names.
 Usage: python3 -I tests/default/test-kit-state-env.py [KIT_ROOT]"""
 import os
 import re
@@ -33,7 +33,8 @@ for name in names:
 	ok(code == 0 and out.startswith("MASTER = alpha"), "%s: claim runs" % name, out + err)
 	ok(os.path.isdir(state) and os.listdir(state), "%s: the state is written into the named folder" % name, os.listdir(proj.tmp))
 	default = os.path.join(home, ".cache", "claude-master")
-	ok(not os.path.exists(default), "%s: nothing is written to the default state folder" % name, os.listdir(default) if os.path.isdir(default) else "")
+	found = [os.path.relpath(os.path.join(b, f), default) for b, _, fs in os.walk(default) for f in fs]	# side files of project files have one place for all
+	ok(all(f.startswith(os.path.join("machine", "files", "")) for f in found), "%s: no state is written to the default state folder" % name, found)
 
 outside = tkit.temp_dir("kit-state-parent-")
 with patch.dict(os.environ, HOME=outside, USERPROFILE=outside, SESSION_MASTER_STATE_ROOT=outside,

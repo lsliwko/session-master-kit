@@ -2,6 +2,7 @@
 import re
 
 from smk.base.errors import KitError
+from smk.ledger import host
 from smk.ledger import revisions
 
 
@@ -22,6 +23,9 @@ def _number(body):
 
 def _task(put, current, ref, action, body):
 	"""Dependencies remain in the task until cleared or explicitly exempted."""
+	if action == "bookmark":
+		put[f"{ref}/{action}"] = body
+		return
 	task = dict(current)
 	if action == "add":
 		task.update(body, stage="open", after=body.get("on", []))
@@ -297,8 +301,12 @@ def facts(state):
 			action = data.pop("delivery") if sub else "send"
 		out.append(dict(data, kind=kind, id=n, event=action))
 	out.sort(key=lambda data: data.get("order", [0, 0]))
+	names = host.project_names()
 	for fact in out:
 		fact.pop("order", None)
+		# Stored lines keep their old spelling; every reader gets the listed name.
+		if names and isinstance(fact.get("project"), str):
+			fact["project"] = names.read(fact["project"], fact.get("project_id"))
 		# A prior status or answer must not undo a later project assignment.
 		prefix = KINDS.get(fact["kind"])
 		current = state.values.get(prefix + str(fact["id"]), {}) if prefix in ("T", "Q") else {}

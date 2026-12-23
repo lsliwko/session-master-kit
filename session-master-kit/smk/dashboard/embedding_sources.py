@@ -1,8 +1,10 @@
 """Sources for optional background embedding in the dashboard."""
+import re
 import time
 from pathlib import Path
 
 from smk.dashboard import question_search, shared
+from smk.project.folders import list_excludes
 from smk.search import helper_llm
 
 _BATCH_BUDGET = 15.0
@@ -35,11 +37,13 @@ def doc_texts(progress=None):
 	docs = root / "docs"
 	config = shared.M.CONFIG.get("doc_search") or {}
 	exclude = tuple(config.get("exclude", ["docs/agent-status/", "docs/open-questions.md", "docs/open-tasks.md"]))
+	record = getattr(shared.M, "PROJECT_RECORD", None)
+	lists = list_excludes("home", record) if record else None
 	files = []
 	if not docs.is_symlink() and docs.is_dir():
 		for path in docs.rglob("*.md"):
 			rel = path.relative_to(root).as_posix()
-			if not rel.startswith(exclude) and not path.is_symlink() and path.is_file():
+			if not rel.startswith(exclude) and not (lists and re.search(lists, rel)) and not path.is_symlink() and path.is_file():
 				files.append((path, rel))
 	if progress:
 		progress(0, len(files))

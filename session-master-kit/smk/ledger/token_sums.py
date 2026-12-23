@@ -2,6 +2,7 @@
 from functools import lru_cache
 import os
 from smk.ledger import host
+from smk.project import settings
 from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import format
@@ -88,7 +89,7 @@ def task_token_lines(rows, limit=10):
 	return [f"T{n:<4d} {note:40s} {title}".rstrip() for n, _, note, title in rows[:limit]]
 
 
-Q_CATEGORIES = tuple(host.up("CONFIG").get("question_categories") or ("taste", "story", "technical", "rules", "spend", "release"))
+Q_CATEGORIES = tuple(settings.checked("question_categories", host.up("CONFIG").get("question_categories")) or ("taste", "story", "technical", "rules", "spend", "release"))
 
 
 T_OUTCOMES = ("done", "failed", "superseded", "cancelled", "duplicate")

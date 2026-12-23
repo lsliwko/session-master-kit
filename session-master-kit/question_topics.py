@@ -1,13 +1,16 @@
 """Validate question topics and export their recorded decisions to Markdown."""
+import contextlib
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
-import tempfile
 import uuid
+from smk.base import side_files
 from smk.base.errors import KitError
+from smk.project import names
 
 
 def topic_arg(value):
@@ -22,9 +25,18 @@ def _literal(text):
 	return re.sub(r"([\\`*_{}\[\]<>()#+.!|&~>=-])", r"\\\1", text)
 
 
+def _heading(threads, project):
+	"""The project's name for the head of an export: the one its first question carries, never its ID."""
+	label = threads[min(threads)].get("project") if threads else None
+	listed = names.of(M.CONFIG, M.PROJECT)
+	if listed:
+		return listed.read(None if label == names.UNDECIDED else label, project)
+	return label or (M.P.home_project_name(M.PROJECT, M.CONFIG) if project == "home" else project)
+
+
 def _decisions(threads, topic, project):
 	"""Render answered turns with their prompts, omitting pending turns and supersession notices."""
-	lines = ["# Decisions for " + _literal(topic), "", "Project " + _literal(project)]
+	lines = ["# Decisions for " + _literal(topic), "", "Project " + _literal(_heading(threads, project))]
 	count = 0
 	for n, thread in sorted(threads.items()):
 		prompt = None
@@ -67,17 +79,73 @@ def _root(project):
 		raise OSError(str(ex)) from ex
 
 
-def _threads(events=None):
+def _folder(project):
+	"""The project root and the folder its decision files go to."""
+	root = Path(os.path.normpath(_root(project)))
+	docs = Path(M.PROJECTS.place(project, "docs")) if M.PROJECTS else root / "docs"
+	return root, Path(os.path.normpath(docs / "decisions"))
+
+
+def _prepare(project):
+	"""Create the decision folder of an existing project, never inside another project's folder."""
+	root, folder = _folder(project)
+	if not root.is_dir():
+		raise FileNotFoundError(f"Project folder not found: {root}")
+	owner = M.PROJECTS.on_disk(str(folder)) if M.PROJECTS else None	# links and other spellings resolved
+	if owner not in (None, project):
+		raise PermissionError(f"Decision folder {folder} lies in the project {owner}")
+	folder.mkdir(parents=True, exist_ok=True)
+	return root, folder
+
+
+def _relative(root, path):
+	"""PATH relative to the project root when inside it, else absolute."""
+	return (path.relative_to(root) if path.is_relative_to(root) else path).as_posix()
+
+
+def _target(project, name):
+	"""The path a write of NAME goes to, as shown."""
+	try:
+		root, folder = _folder(project)
+	except OSError:
+		return name
+	return _relative(root, folder / name)
+
+
+def _marker(token):
+	"""The first line that makes a continuous export the kit's own."""
+	return f"<!-- session-master-kit decision export {token} -->\n".encode()
+
+
+def _ours(path, marker):
+	"""True when PATH is a file that carries MARKER; an unreadable file is not ours."""
+	try:
+		owned, current = _existing(path, marker)
+	except OSError:
+		return False
+	return owned and current is not None
+
+
+def _shown(project, record, name):
+	"""The path of an export: the root copy an earlier version wrote while it is the only one, else the decisions folder."""
+	try:
+		root, folder = _folder(project)
+	except OSError:
+		return name
+	path = folder / name
+	if record and not record.get("moved"):
+		marker, old = _marker(record["token"]), root / record.get("old", name)
+		if not _ours(path, marker) and _ours(old, marker):
+			path = old
+	return _relative(root, path)
+
+
+def _threads():
 	"""Merge archive and active threads, preferring active copies during an archive write."""
 	ledger = M._submod("ledger")
 	threads = ledger.question_threads(ledger.archived_question_events())
-	threads.update(ledger.question_threads(ledger.ledger_events(False) if events is None else events))
+	threads.update(ledger.question_threads(ledger.ledger_events(False)))
 	return threads
-
-
-def _group(threads, key):
-	"""Select all conversations sharing a project and topic label."""
-	return {qid: thread for qid, thread in threads.items() if _key(thread) == key}
 
 
 def _select(threads, n, revision):
@@ -120,29 +188,31 @@ def _export(n, revision):
 	"""Render and save a one-off export under the ledger lock."""
 	threads = _threads()
 	project, topic = _select(threads, n, revision)
-	group = _group(threads, (project, topic))
+	group = _groups(threads)[project, topic]
 	markdown, count = _decisions(group, topic, project)
-	root, stem = _root(project), f"decisions-Q{min(group)}"
-	number = 1
-	while True:
-		path = root / _filename(stem, number)
-		try:
-			handle = path.open("x", encoding="utf-8", newline="\n")
-		except FileExistsError:
+	try:
+		root, folder = _prepare(project)
+		_sweep(folder)
+		stem, number = f"decisions-Q{min(group)}", 1
+		while True:
+			path = folder / _filename(stem, number)
+			if not os.path.lexists(path):
+				try:
+					_publish(path, markdown.encode("utf-8"), b"", replace=False, mode=0o666, linkless=True)
+					break
+				except FileExistsError:
+					pass
 			number += 1
-			continue
-		try:
-			with handle:
-				handle.write(markdown)
-		except OSError:
-			path.unlink(missing_ok=True)
-			raise
-		return {"path": path.name, "decisions": count, "message": f"Exported {count} decisions to {path.name}"}
+	except OSError as ex:
+		raise KitError(f"Could not export the decisions: {ex}") from ex
+	shown = _relative(root, path)
+	return {"path": shown, "decisions": count, "message": f"Exported {count} decisions to {shown}"}
 
 
 def state_path():
-	"""Keep export settings beside the ledger shared by its writers."""
-	return M.ledger_path() + ".decision-exports.json"
+	"""Export settings of the ledger, shared by its writers (outside the project; a file of a kit before 15.1.0 is moved there)."""
+	M._submod("ledger").settle_side_files()
+	return side_files.adopt(M.ledger_path(), ".decision-exports.json")
 
 
 def _load():
@@ -156,6 +226,7 @@ def _load():
 		if (not isinstance(record, dict)
 		        or not re.fullmatch(r"decisions-Q[0-9]+", str(record.get("stem")))
 		        or not re.fullmatch(re.escape(record["stem"]) + r"(?:-[0-9]+)?\.md", str(record.get("path")))
+		        or not re.fullmatch(re.escape(record["stem"]) + r"(?:-[0-9]+)?\.md", str(record.get("old", record["path"])))
 		        or not re.fullmatch(r"[0-9a-f]{32}", str(record.get("token")))):
 			raise OSError("Invalid decision export settings")
 	return rows
@@ -171,10 +242,104 @@ def _index(key):
 	return json.dumps(key, ensure_ascii=False)
 
 
-def _status(record, preview="", warning=""):
-	"""Expose the filename and latest warning without exposing the ownership token."""
-	return {"enabled": bool(record.get("enabled")), "path": record.get("path", preview),
-	        "warning": record.get("warning", warning)}
+def _pair(index):
+	"""The project and label of a settings key. A key the kit did not write has none: its row is kept and ignored."""
+	try:
+		pair = json.loads(index)
+	except ValueError:
+		pair = None
+	return tuple(pair) if isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) for x in pair) else (None, None)
+
+
+def _groups(threads):
+	"""The conversations of every topic by project and label."""
+	groups = {}
+	for n, thread in threads.items():
+		if key := _key(thread):
+			groups.setdefault(key, {})[n] = thread
+	return groups
+
+
+def _written(project, record):
+	"""The change times of the files this record wrote in PROJECT. Any of them proves that the export was turned on there."""
+	try:
+		root, folder = _folder(project)
+	except OSError:
+		return []
+	marker, times = _marker(record["token"]), []
+	for path in (folder / record["path"], root / record.get("old", record["path"])):
+		if _ours(path, marker):
+			with contextlib.suppress(OSError):	# removed by a writer in this moment
+				times.append(path.stat().st_mtime_ns)
+	return times
+
+
+def _place(label, topic, record, groups, listed):
+	"""The topic that settings stored under LABEL belong to, and whether they may be used there. No topic when nothing tells which."""
+	if label != "home" and ((label, topic) in groups or M.PROJECTS and label in M.PROJECTS.rows):
+		return (label, topic), True
+	if label in listed.known() and listed.read(label) != label:	# one project's name that is another one's key
+		return None, False
+	if label != "home" and listed.find(label):
+		project = listed.key(label) if M.PROJECTS else listed.read(label)
+	else:	# "home" is a position and an unlisted label names nobody: the export's own file tells the project
+		live, home = {key[0] for key in groups if key[1] == topic}, "home" if M.PROJECTS else listed.known()[0]
+		proven = [project for project in (live | {home} if label == "home" else live) if _written(project, record)] if M.PROJECTS else []
+		if len(proven) == 1:
+			project = proven[0]
+		elif label == "home" and (home in live if M.PROJECTS else live == {home}):
+			project = home
+		else:
+			return None, False
+	if not M.PROJECTS or project != "home" or label == "home":
+		return (project, topic), True
+	# Projects without a folder share the home folder: a name is used there only while every question of the topic is its own.
+	asked = {listed.read(thread["project"] or listed.known()[0]) for thread in groups.get(("home", topic), {}).values()}
+	return ("home", topic), asked == {listed.read(label)}
+
+
+def _find(rows, key, groups):
+	"""The one place that decides which stored settings belong to the topic KEY: their settings keys, the one in use first, and a note.
+
+	Without a list of projects these are the settings under the topic's own key. In doubt none are used, and the note says where they stay."""
+	own = _index(key)
+	same = {index: record for index, record in rows.items() if _pair(index)[1] == key[1]}
+	listed = names.of(M.CONFIG, M.PROJECT) if same else None
+	if not listed:
+		return [own] if own in same else [], ""
+	mine, stay = [], []
+	for index, record in same.items():
+		label = _pair(index)[0]
+		place, sure = _place(label, key[1], record, groups, listed)
+		if place == key and sure:
+			mine.append(index)
+		elif record.get("enabled") and (place in (None, key)
+		                                or place not in groups and int(record["stem"].partition("Q")[2]) in groups.get(key, {})):
+			stay.append(label)	# nobody else's, or the question it is named after has come here
+	mine.sort(key=lambda index: (index == own, bool(rows[index].get("enabled")), max(_written(key[0], rows[index]), default=0), index), reverse=True)
+	left = [index for index in mine[1:] if rows[index].get("enabled")]
+	if left:
+		return mine, (f'An earlier export of this topic, {rows[left[0]]["path"]} (stored under "{_pair(left[0])[0]}"), is no longer updated. '
+		              "Set the export here again to end this note.")
+	if stay and not mine:
+		return mine, f'The automatic export of this topic stays with "{min(stay)}". Turn it on here to write it for this project.'
+	return mine, ""
+
+
+def _put(rows, index, record):
+	"""Store RECORD under INDEX. Settings of another project's topic that are found there are kept under a label of their own."""
+	if index in rows:
+		label, topic = _pair(index)
+		while (other := _index((label, topic))) in rows:
+			label += " (earlier)"
+		rows[other] = rows.pop(index)
+	rows[index] = record
+
+
+def _status(record, project, preview="", warning=""):
+	"""Expose the file path and latest warning without exposing the ownership token."""
+	return {"enabled": bool(record.get("enabled")), "path": _shown(project, record, record.get("path", preview)),
+	        "warning": record.get("warning") or warning}
 
 
 def statuses(threads):
@@ -187,16 +352,20 @@ def statuses(threads):
 	except OSError as ex:
 		rows, warning = {}, f"Could not read decision export settings: {ex}"
 	lowest = {}
-	if any(_index(key) not in rows for key in keys.values()):
+	if any(_index(key) not in rows for key in keys.values()) or names.of(M.CONFIG, M.PROJECT):
 		ledger = M._submod("ledger")
 		archived = ledger.question_threads(ledger.archived_question_events())
 		for n, thread in archived.items():
 			if n not in threads and (key := _key(thread)):
 				lowest[key] = min(n, lowest.get(key, n))
+		threads = {**archived, **threads}
 	for n, key in keys.items():
 		lowest[key] = min(n, lowest.get(key, n))
-	return {n: _status(rows.get(_index(key), {}), _filename(f"decisions-Q{lowest[key]}"), warning)
-	        for n, key in keys.items()}
+	groups, out = _groups(threads), {}
+	for key in set(keys.values()):
+		mine, note = _find(rows, key, groups)
+		out[key] = _status(rows[mine[0]] if mine else {}, key[0], _filename(f"decisions-Q{lowest[key]}"), warning or note)
+	return {n: out[key] for n, key in keys.items()}
 
 
 def show(n):
@@ -205,19 +374,44 @@ def show(n):
 		rows = _load()
 	except OSError as ex:
 		return f"Could not read decision export settings: {ex}"
-	key = _key(_threads().get(n)) if rows else None
-	record = rows.get(_index(key), {}) if key else {}
+	threads = _threads() if rows else {}
+	key = _key(threads.get(n))
+	if not key:
+		return ""
+	mine, note = _find(rows, key, _groups(threads))
+	record = rows[mine[0]] if mine else {}
 	if record.get("enabled"):
-		message = "Export decisions: on · " + record["path"]
-		return message + (" · " + record["warning"] if record.get("warning") else "")
-	return ""
+		message = "Export decisions: on · " + _shown(key[0], record, record["path"])
+		warning = record.get("warning") or note
+		return message + (" · " + warning if warning else "")
+	return note
 
 
-def _publish(path, data, marker, replace):
-	"""Write a synced sibling and replace only an owned file or publish to a free name."""
-	fd, tmp = tempfile.mkstemp(prefix=".decisions-", dir=path.parent)
+def _staging(folder):
+	"""Where a file is built before it is published: the state folder, outside the repos; when that is on another volume the temporary
+	folder of the project that holds FOLDER, and FOLDER itself outside every project."""
 	try:
-		with os.fdopen(fd, "wb") as handle:
+		if os.stat(M.STATE).st_dev == folder.stat().st_dev:
+			return Path(M.STATE)
+	except OSError:
+		pass
+	place = M.PC.TEMP_PLACE and M.PC.TEMP_PLACE(folder / "x")
+	return Path(place) if place else folder
+
+
+def _sweep(folder):
+	"""Remove the unpublished files of writers that were stopped. Writers hold the ledger lock, so none of them is in use."""
+	for place in (folder, _staging(folder)):
+		for left in place.glob(".decisions-export-*.tmp"):
+			with contextlib.suppress(OSError):
+				left.unlink()
+
+
+def _publish(path, data, marker, replace, mode=0o600, linkless=False, place=None):
+	"""Write a synced staging file (in PLACE, else in _staging()) and replace only an owned file or publish to a free name."""
+	tmp = (place or _staging(path.parent)) / f".decisions-export-{uuid.uuid4().hex}.tmp"
+	try:
+		with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as handle:
 			handle.write(data)
 			handle.flush()
 			os.fsync(handle.fileno())
@@ -226,12 +420,26 @@ def _publish(path, data, marker, replace):
 			if not owned:
 				raise FileExistsError(path)
 			if current is not None:
-				M.P.replace_retry(tmp, path)
+				M.P.replace_retry(str(tmp), path)
 				return
-		if not M.PC.move_exclusive(tmp, path, atomic=True):
+		try:
+			moved = M.PC.move_exclusive(str(tmp), path, atomic=True)
+		except OSError:
+			if not linkless:
+				raise
+			# No hard links here: rename the whole file to the name that is still free (kit writers hold the ledger lock).
+			moved = not os.path.lexists(path)
+			if moved:
+				M.P.replace_retry(str(tmp), path)
+		if not moved:
 			raise FileExistsError(path)
+	except OSError as ex:
+		if place or errno.EXDEV not in (ex.errno, getattr(ex.__cause__, "errno", None)):
+			raise
+		# One volume mounted twice: links and renames stop at the mount, so the file is built beside its target.
+		_publish(path, data, marker, replace, mode, linkless, path.parent)
 	finally:
-		Path(tmp).unlink(missing_ok=True)
+		tmp.unlink(missing_ok=True)
 
 
 def _existing(path, marker):
@@ -247,19 +455,54 @@ def _existing(path, marker):
 		return True, None
 
 
-def _sync(rows, key, group):
-	"""Refresh one enabled export, remembering its filename and any recoverable error."""
-	record = rows[_index(key)]
+def _earlier(label, key, root, moved):
+	"""The folders, with their project, that can hold an earlier copy of an export of the topic KEY stored under LABEL."""
+	places = [] if moved else [(root, key[0])]
+	if M.PROJECTS and label not in ("home", key[0]) and names.of(M.CONFIG, M.PROJECT).find(label):
+		# Stored under a name: written while the project had no folder of its own, so into what is another project's folder now.
+		places += [(place, other) for other in M.PROJECTS.rows if other != key[0] for place in _folder(other)]
+	return places
+
+
+def _retire(path, record, places, key, groups):
+	"""Remove the earlier copy the record names from PLACES, once the file at PATH is written. Return a warning when one has to stay."""
+	marker = _marker(record["token"])
+	for place, project in places:
+		old = place / record["old"]
+		try:
+			# samefile: a decision folder that links back to the root must keep its file.
+			if not _ours(old, marker) or old.samefile(path):
+				continue
+			if project != key[0]:
+				read = names.of(M.CONFIG, M.PROJECT).read
+				if any(read(thread["project"]) == read(key[0]) for thread in groups.get((project, key[1]), {}).values()):
+					return f"The old export {old} stays while questions of this topic are stored in the project {project}."
+			old.unlink()
+		except OSError as ex:
+			return f"Could not remove the old export in {place}: {ex}"
+	del record["old"]
+	record["moved"] = True
+	return ""
+
+
+def _sync(rows, index, key, groups):
+	"""Refresh the enabled export stored under INDEX for the topic KEY, remembering its filename and any recoverable error.
+
+	Settings found under another key move to the topic's own key only after the file is written: until then every write tries again."""
+	record, own = rows[index], _index(key)
 	project, topic = key
-	markdown, count = _decisions(group, topic, project)
-	marker = f"<!-- session-master-kit decision export {record['token']} -->\n".encode()
+	markdown, count = _decisions(groups.get(key, {}), topic, project)
+	marker = _marker(record["token"])
 	data = marker + b"> This file is generated by Session Master Kit and will be overwritten.\n\n" + markdown.encode("utf-8")
 	warning = ""
 	try:
-		root = _root(project)
+		root, folder = _prepare(project)
+		_sweep(folder)
+		if index != own or not record.get("moved"):
+			record.setdefault("old", record["path"])	# the name of the earlier copy, kept when the export takes another one
 		number = 2
 		while True:
-			path = root / record["path"]
+			path = folder / record["path"]
 			owned, current = _existing(path, marker)
 			if owned and current == data:
 				break
@@ -272,14 +515,22 @@ def _sync(rows, key, group):
 			while True:
 				name = _filename(record["stem"], number)
 				number += 1
-				if name != record["path"] and not os.path.lexists(root / name):
+				if name != record["path"] and not os.path.lexists(folder / name):
 					break
 			record["path"] = name
 			_save(rows)
+		if "old" in record:
+			warning = _retire(path, record, _earlier(_pair(index)[0], key, root, record.get("moved")), key, groups)
+			if not warning:
+				_save(rows)
 	except OSError as ex:
-		warning = f"Could not write {record['path']}: {ex}"
+		name = _target(project, record["path"])
+		warning = f"Could not write {name}: {ex}"
 	if record.get("warning", "") != warning:
 		record["warning"] = warning
+		_save(rows)
+	if index != own and not warning:
+		_put(rows, own, rows.pop(index))
 		_save(rows)
 	return count
 
@@ -293,20 +544,25 @@ def _set_auto(n, enabled, revision):
 	"""Save the ownership record before publishing the first version of the file."""
 	threads = _threads()
 	key = _select(threads, n, revision)
-	group = _group(threads, key)
+	groups = _groups(threads)
 	rows = _load()
-	index = _index(key)
-	stem = f"decisions-Q{min(group)}"
+	mine, _ = _find(rows, key, groups)
+	for index in mine[1:]:
+		rows[index]["enabled"] = False	# the user decides about this topic here: earlier exports of it end
+	stem = f"decisions-Q{min(groups[key])}"
 	count = 0
+	record = rows[mine[0]] if mine else {}
 	if enabled:
-		record = rows.setdefault(index, {"stem": stem, "path": _filename(stem), "token": uuid.uuid4().hex})
+		if not mine:
+			record, mine = {"stem": stem, "path": _filename(stem), "token": uuid.uuid4().hex}, [_index(key)]
+			_put(rows, mine[0], record)
 		record["enabled"] = True
 		_save(rows)
-		count = _sync(rows, key, group)
-	elif index in rows:
-		rows[index].update(enabled=False, warning="")
+		count = _sync(rows, mine[0], key, groups)
+	elif mine:
+		record.update(enabled=False, warning="")
 		_save(rows)
-	info = _status(rows.get(index, {}), _filename(stem))
+	info = _status(record, key[0], _filename(stem))
 	message = "Export decisions " + (f"enabled · {info['path']}" if enabled else "disabled")
 	return {"path": info["path"], "decisions": count, "decision_export": info,
 	        "message": info["warning"] or message}
@@ -321,19 +577,29 @@ def refresh(events, saved=(), archived=()):
 		rows = _load()
 		if not rows:
 			return
-		after = _threads([*events, *saved])
-		previous = M._submod("ledger").question_threads(events)
-		affected = set()
+		ledger = M._submod("ledger")
+		archive, previous = ledger.question_threads(ledger.archived_question_events()), ledger.question_threads(events)
+		after = {**archive, **ledger.question_threads([*events, *saved])}
+		was, now = _groups({**archive, **previous}), _groups(after)
+		# Settings found under another key first hold what was decided before this write.
+		for key in sorted(was):
+			mine, _ = _find(rows, key, was)
+			if mine and mine[0] != _index(key) and rows[mine[0]].get("enabled"):
+				_sync(rows, mine[0], key, was)
+		affected, renamed = set(), set()
 		for n in sorted(ids):
 			old, new = _key(previous.get(n)), _key(after.get(n))
 			affected.update(key for key in (old, new) if key)
-			# An edit to a new label renames the topic when no other conversation retains it.
-			if (old and new and old != new and old[0] == new[0] and _index(old) in rows and _index(new) not in rows
-			        and not _group(after, old) and len(_group(after, new)) == 1):
-				rows[_index(new)] = rows.pop(_index(old))
-				_save(rows)
-		for key in sorted(affected):
-			if rows.get(_index(key), {}).get("enabled"):
-				_sync(rows, key, _group(after, key))
+			# An edit to a new label renames the topic when no other conversation retains it. Only settings of its own stop that.
+			if old and new and old != new and old[0] == new[0] and old not in now and len(now[new]) == 1:
+				mine, _ = _find(rows, old, was)
+				if mine and old not in renamed and _index(new) not in _find(rows, new, now)[0]:
+					_put(rows, _index((_pair(mine[0])[0], new[1])), rows.pop(mine[0]))
+					_save(rows)
+					renamed.add(old)
+		for key in sorted((now.keys() | affected) - renamed):
+			mine, _ = _find(rows, key, now if key in now else was)
+			if mine and rows[mine[0]].get("enabled") and (key in affected or mine[0] != _index(key)):
+				_sync(rows, mine[0], key, now)
 	except OSError as ex:
 		print(f"WARNING: could not update decision export settings: {ex}", file=sys.stderr)

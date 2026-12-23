@@ -64,9 +64,9 @@ src = src.replace('	"""Reason why the built-in rules block this tool call (prote
                   '	"""Test patch."""\n	if os.path.exists(%r):\n		raise RuntimeError("kit files are being replaced")\n	return "BLOCKED by the patched rule"\n' % flag, 1)
 with open(hooks, "w", encoding="utf-8") as f:
 	f.write(src)
-marker = os.path.join(kit, ".state", "install.pending")
 penv = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER", "CLAUDE", "MASTER_"))}
 penv.update(SESSION_MASTER_DIR=os.path.join(TMP, "hookstate"), MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
+marker = os.path.join(tkit.kit_state(kit, penv), "install.pending")
 payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": os.path.join(TMP, "proj", "x.txt")}, "session_id": "s"})
 
 

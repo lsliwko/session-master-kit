@@ -61,6 +61,14 @@ class Runs(unittest.TestCase):
 		"""Return the token charge facts from the current ledger."""
 		return [e for e in records.facts(revisions.load(ledger)) if e["event"] == "tokens"]
 
+	def test_unknown_tasks(self):
+		"""Name the tasks the ledger does not have; a ledger that cannot be read never stops the registration of an agent."""
+		self.assertEqual([registry.unknown_tasks(tasks) for tasks in (None, [], [3, 1], [1, 9, 4])], [[], [], [], [9, 4]])
+		from smk.ledger import revisions as current	# the module this call uses
+		for problem in (OSError("busy"), registry.KitError("unreadable")):
+			with patch.object(current, "load", side_effect=problem):
+				self.assertEqual(registry.unknown_tasks([9]), [])
+
 	def test_one_revision_and_retry(self):
 		"""Verify run completion records split usage and task size in one idempotent revision."""
 		args = dict(task="2,1,3", tokens=101, seconds=8, files=2, result="good", stats=False)

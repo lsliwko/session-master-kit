@@ -5,6 +5,10 @@ import re
 import time
 
 from smk.base import platform_compat as PC
+try:
+	import smk_kit_loader as _KL
+except ImportError:
+	import kit_loader as _KL
 from smk.providers.environment import env_state_dir, path_inside, state_owner, state_root
 from smk.providers.files import write_atomic
 from smk.providers.registry import PROVIDERS, provider, providers
@@ -27,7 +31,7 @@ def _project_mention_cache_path(project_dir):
 	sd = env_state_dir()
 	if sd and os.path.isdir(sd):
 		return os.path.join(sd, "session-project-cache.json")
-	local_sd = os.path.join(os.path.abspath(project_dir), "session-master-kit", ".state")
+	local_sd = _KL.kit_state(os.path.join(os.path.abspath(project_dir), "session-master-kit"))
 	if os.path.isdir(local_sd) and os.listdir(local_sd) != ["pycache"]:	# a folder with only compiled code (kit_loader.py) is no state folder
 		return os.path.join(local_sd, "session-project-cache.json")
 	return None

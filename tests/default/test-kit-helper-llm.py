@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
+import sqlite_fixture  # noqa: E402
 sys.path.pop(0)
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -210,6 +211,15 @@ class HelperTest(unittest.TestCase):
 			self.assertNotIn("import helper_llm", text, n)
 
 	# ---- integration ----
+
+class EmbedCacheOpenTest(unittest.TestCase):
+	"""The embedding cache connection."""
+
+	def test_failed_open_closes_its_connection(self):
+		"""A failure in any statement of the open, Ctrl-C too, leaves no open handle."""
+		with tempfile.TemporaryDirectory() as tmp:
+			sqlite_fixture.check_open(self, lambda: H._embed_db(tmp, os.path.join(tmp, "e.sqlite")), 4)
+
 
 class ResolverTest(unittest.TestCase):
 	"""T115: host names are resolved IPv4 first, with an AF_UNSPEC fallback unless "ipv4_only" is set (fake resolver, fake server)."""
