@@ -130,6 +130,16 @@ def cmd_inbox(name, a):
 	inbox.inbox(recipient=rec, full="--full" in a)
 
 
+def _batches_due():
+	"""The waiting master is the clock of the batch list; a failure there never ends the wait for posts."""
+	try:
+		from smk.upkeep import batch	# loaded only by a waiting master
+		return batch.pending()
+	except Exception as ex:
+		print("batch: %s" % ex)
+		return []
+
+
 def cmd_inbox_wait(name, a):
 	"""inbox-wait [--pid N] [--hours H] [--other-after S] [--every S]: end when posts wait and the session is idle."""
 	import argparse
@@ -146,7 +156,7 @@ def cmd_inbox_wait(name, a):
 	if not pid:
 		sys.exit("inbox-wait: no master pid found; give --pid N")
 	provider = lock.get("provider") if not args.pid or args.pid == lock.get("pid") else processes.session_provider()
-	sys.exit(inbox.wait_for_posts(pid, provider, args.hours, args.other_after, args.every))
+	sys.exit(inbox.wait_for_posts(pid, provider, args.hours, args.other_after, args.every, due=_batches_due))
 
 
 def cmd_ack(name, a):

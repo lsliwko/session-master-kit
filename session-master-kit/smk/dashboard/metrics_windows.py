@@ -41,6 +41,19 @@ def _with_request_windows(stats_rows, request_windows, now=None):
 	return result
 
 
+def _take_excess(values, own, total):
+	"""Take what the category VALUES have above TOTAL off their OWN parts, in proportion to them."""
+	whole = sum(own.values())
+	excess = min(int(sum(values.values())) - int(total), whole)
+	if excess <= 0:
+		return
+	cuts = {g: excess * n // whole for g, n in own.items()}
+	for g in sorted(own, key=own.get, reverse=True)[:excess - sum(cuts.values())]:	# the rounded-off rest
+		cuts[g] += 1
+	for g, cut in cuts.items():
+		values[g] -= cut
+
+
 def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, events=None, now=None):
 	"""Build daily (24h) and weekly (7d) token usage splits by task group (category) and agent."""
 	now = time.time() if now is None else now
@@ -74,10 +87,13 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		if window == "7d":
 			values["sessions_7d"] = values.get("sessions_7d", 0) + sessions
 
+	own_charges = {}	# window -> category -> tokens charged to tasks without a measured run behind them
+
 	def breakdown(lo, window):
 		"""Credit named jobs first, then master sessions up to the remaining measured usage."""
 		events = metrics_runs._task_events_with_run_tokens(evs, ledger_rows, ledger_matched, stats_rows, stats_label, links, (lo, hi, window))
-		sec, _, totals = shared.M.report_data(lo, hi, overlap=True, events=events, stats_rows=transcripts)
+		sec, _, totals = shared.M.report_data(lo, hi, overlap=True, events=events, stats_rows=transcripts,
+		                                        own=own_charges.setdefault(window, {}))
 		split = sec["provider"]
 		for provider, tokens in split["tokens"].items():
 			provider_usage(provider, window, tokens, split["usd"].get(provider, 0.0), split["count"].get(provider, 0),
@@ -141,6 +157,11 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 			values = section["category"][field]
 			if amount:
 				values["master"] = values.get("master", 0) + min(amount, max(0, limit - sum(values.values())))
+
+	# A task charge without a usage record counts only up to the measured usage of the window (with no usage at all: as charged).
+	for window, section, totals in (("24h", sec_day, ov_day), ("7d", sec_week, ov_week)):
+		if totals["fresh"]:
+			_take_excess(section["category"]["tokens"], own_charges[window], totals["fresh"])
 
 	# Task counts per group (category) from ledger.jsonl so active/done groups always appear
 	group_counts = {}

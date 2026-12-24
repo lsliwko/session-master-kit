@@ -4,7 +4,9 @@ import os
 import re
 import sys
 
+from smk.base import platform_compat as PC
 from smk.providers.detection import env_provider_hint
+from smk.providers.files import keep_damaged, write_atomic
 from smk.providers.registry import DEFAULT_MODEL_TIERS, DEFAULT_PROVIDER, iter_providers, provider, providers
 
 
@@ -21,14 +23,47 @@ def saved_settings(state, config, *, path=None):
 			if isinstance(settings.get("agent_launch_modes"), dict) and isinstance(data.get("agent_launch_modes"), dict):
 				data["agent_launch_modes"] = {**settings["agent_launch_modes"], **data["agent_launch_modes"]}
 			settings.update(data)
-	except (OSError, ValueError):
+		else:
+			settings["self_compaction"] = False
+	except FileNotFoundError:
 		pass
+	except (OSError, ValueError):
+		settings["self_compaction"] = False	# a saved off may stand in a file that cannot be read
 	return settings
 
 
+def read_or_keep(path):
+	"""Return (saved settings, new name of a damaged file or None) of PATH: the read step of every writer, under the file's lock.
+
+	A missing file is {}. A damaged one (bad JSON, no object) is moved aside and replaced at once by the saved off, so that no later
+	write loses it. Raises OSError where the file cannot be read or moved."""
+	try:
+		with open(path, encoding="utf-8") as f:
+			data = json.load(f)
+		if isinstance(data, dict):
+			return data, None
+	except FileNotFoundError:
+		return {}, None
+	except ValueError:
+		pass
+	aside = keep_damaged(path)
+	if not aside:
+		raise OSError("%s is damaged and cannot be moved aside" % path)
+	doc = {"self_compaction": False}
+	write_atomic(path, json.dumps(doc))
+	return doc, aside
+
+
+def update_saved_settings(state, change):
+	"""Locked rewrite of the saved settings of STATE with CHANGE(doc), starting from read_or_keep."""
+	path = os.path.join(state, "general-settings.json")
+	with PC.state_files().locked(path):
+		write_atomic(path, json.dumps(change(read_or_keep(path)[0]), indent=2))
+
+
 def self_compaction_on(settings):
-	"""True only for the saved boolean true of "self_compaction": any other value counts as off."""
-	return settings.get("self_compaction") is True
+	"""True without a saved "self_compaction" and for the boolean true: any other saved value counts as off."""
+	return settings.get("self_compaction", True) is True
 
 
 AGENT_LAUNCH_MODES = ("auto", "native_fresh", "native_inherited", "process")

@@ -209,3 +209,30 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .tour-text { margin: 0 0 .75rem; font-size: .875rem; }
 .tour-buttons { display: flex; align-items: center; gap: .4rem; }
 .tour-count { margin-right: auto; }
+/* Sortable tables: the arrow shows only on the column that was chosen. */
+th[tabindex] { cursor: pointer; }
+th[aria-sort="ascending"]::after { content: "\00a0\25B2"; }
+th[aria-sort="descending"]::after { content: "\00a0\25BC"; }
+/* Markdown in questions: nothing wider than its box, a wide table or code block scrolls in itself. */
+.question-message { max-width: 100%; }
+.md { overflow-wrap: anywhere; min-width: 0; }
+.md > * { margin: 0 0 .75em; }
+.md > :last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { font-size: 1em; line-height: inherit; font-weight: 700; }
+.md ul, .md ol { padding-left: 1.5em; }
+.md ul ul, .md ul ol, .md ol ul, .md ol ol { margin: 0; }
+.md li > p { margin: 0; }
+.md table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.md th, .md td { border: 1px solid var(--tblr-border-color); padding: .1rem .5rem; vertical-align: top; text-align: left; overflow-wrap: normal; word-break: normal; }
+.md th[align="right"], .md td[align="right"] { text-align: right; }
+.md th[align="center"], .md td[align="center"] { text-align: center; }
+.md pre { white-space: pre-wrap; padding: .5rem; }
+.md blockquote { padding-left: .75em; border-left: 3px solid var(--tblr-border-color); }
+/* The narrow-screen rows of the panel and dialog tables do not apply to a table of a text. */
+@media (max-width: 575.98px) {
+	.md.md table thead { display: table-header-group; }
+	.md.md table tr { display: table-row; padding: 0; border: 0; }
+	.md.md table tr :is(th, td) { display: table-cell; padding: .1rem .5rem !important; border: 1px solid var(--tblr-border-color); overflow-wrap: normal; font-weight: inherit; }
+	.md.md table tr th { font-weight: 700; }
+	.md.md table tr td::before { content: none; }
+}

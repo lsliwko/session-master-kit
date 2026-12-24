@@ -335,6 +335,8 @@ class Installed(Case):
 			write(folder / "docs" / "note.md", "# Note of %s\n\nnote %s\n" % (folder.name, folder.name))
 		self.env = dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.home), SESSION_MASTER_DIR=str(self.state), MASTER_NO_CAFFEINE="1",
 		                MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", SESSION_MASTER_SERVER="off", PYTHONDONTWRITEBYTECODE="1")
+		for name in ("MASTER_QUESTIONS_FILE", "MASTER_TASKS_FILE"):	# the runners set them: a ledger the environment names keeps the state folder
+			self.env.pop(name, None)
 
 	def configure(self, **config):
 		"""Write the home configuration."""

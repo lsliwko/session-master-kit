@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Installer self-test primitives. Complete installs run in live-install-transactions."""
 import atexit
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -82,6 +85,61 @@ ok(check.hook_event("agent-brief-hook.py", [], "p")["tool_name"] == "Agent" and 
 ok(check._judge_hook("write-gate-hook.py", "{broken").startswith("invalid JSON") and check._judge_hook("write-gate-hook.py", "text") == ""
    and check._judge_hook("statusline.py", "{broken") == "" and check._judge_hook("write-gate-hook.py", '{"decision": "block"}').startswith("a harmless event"),
    "the output of a hook is judged: broken JSON and a block fail, plain text and the status line pass")
+
+# ---- 10. the .smk/ folder of a first install that fails
+installer = M._submod("installer")
+
+
+def first_install(name, code, data=(), had=False):
+	"""install_kit into a new project whose copy step writes .smk/ and DATA below it, then ends with CODE -> the files below .smk/, or None."""
+	proj = T / name
+	proj.mkdir()
+	temp = proj / ".smk"
+	if had:
+		temp.mkdir()
+
+	def step(dest, action):
+		"""Write data into the folder the installer made, then run the step."""
+		(temp / "tmp").mkdir(parents=True, exist_ok=True)
+		for rel, text in ((".gitignore", "*\n"),) + tuple((r, "x") for r in data):
+			(temp / rel).parent.mkdir(parents=True, exist_ok=True)
+			(temp / rel).write_text(text)
+		return code
+
+	with mock.patch.object(installer, "_with_marker", step), contextlib.redirect_stdout(io.StringIO()):
+		rc = installer.install_kit(str(proj), report_hooks=False)
+	ok(rc == code, "%s: install_kit returns the code of its copy step: %s" % (name, rc))
+	return sorted(p.relative_to(temp).as_posix() for p in temp.rglob("*") if p.is_file()) if temp.is_dir() else None
+
+
+ok(first_install("fail-clean", 1) is None, "failed first install: the .smk/ it made is gone")
+for name, rel in (("fail-file", "note"), ("fail-db", "db/code.sqlite"), ("fail-tmp", "tmp/x/y")):
+	left = first_install(name, 1, (rel,))
+	ok(left == sorted([".gitignore", rel]), "data written during a failed first install stays, with its .gitignore: %s" % left)
+for code in (2, 3):
+	ok(first_install("exit-%d" % code, code) == [".gitignore"], "exit %d (other install, incomplete kit folder) leaves .smk/ as it is" % code)
+ok(first_install("had-smk", 1, had=True) == [".gitignore"], "a .smk/ that was there before stays")
+bare = T / "bare" / ".smk"
+(bare / "tmp").mkdir(parents=True)
+installer._remove_empty_temp(str(bare))
+ok(not bare.exists(), "an empty .smk/ without a .gitignore is removed")
+late = T / "late" / ".smk"
+(late / "tmp").mkdir(parents=True)
+(late / ".gitignore").write_text("*\n")
+real_rmdir = os.rmdir
+
+
+def rmdir_after_a_write(path):
+	"""Another process writes into .smk/ just before the folder itself is removed."""
+	if Path(path) == late:
+		(late / "later").write_text("x")
+	real_rmdir(path)
+
+
+with mock.patch.object(os, "rmdir", rmdir_after_a_write):
+	installer._remove_empty_temp(str(late))
+ok((late / "later").is_file() and (late / ".gitignore").is_file() and (late / ".gitignore").read_text() == "*\n",
+   "a folder that cannot be removed stays hidden from git")
 
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

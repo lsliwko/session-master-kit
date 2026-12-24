@@ -44,7 +44,9 @@ min_context_limit # smallest per-task limit of a provider
 parse_context_limit # value of --context-limit
 requires_context_limit # top and deep jobs name their context limit
 role_limit # one hard context limit per provider and role
+read_or_keep # the read step of every writer of the saved settings
 self_compaction_on # the one reading of the saved switch "self_compaction"
+update_saved_settings # locked rewrite of the saved settings for the limit writers
 [signature]
 probe_ollama_models # report_timeout=True distinguishes a local timeout during embedding setup
 project_registry # new parameter home=None

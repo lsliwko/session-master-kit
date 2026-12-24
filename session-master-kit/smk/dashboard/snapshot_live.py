@@ -136,7 +136,7 @@ def _collect_live():
 	stats_sig = snapshot_cache._file_sig(stats_path)
 	stats_rows = shared.reporting.jsonl(stats_path)
 	progress = task_tokens._load_task_progress_db(agents)
-	task_usage = task_tokens._collect_task_usage_by_id(stats_rows=stats_rows)
+	task_usage = task_tokens.cached_task_usage(stats_rows, stats_sig)
 	dependencies = {}
 	preferences = shared.ledger.progress.tasks()
 	priorities = actions_core._load_task_priority_overrides(preferences)

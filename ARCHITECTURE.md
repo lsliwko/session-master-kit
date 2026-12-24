@@ -60,7 +60,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `unregistered`, `workdirs`, `workflows` |
+| `agents` | `briefs`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `test_changes`, `unregistered`, `workdirs`, `workflows` |
 | `base` | `bounds`, `entry`, `errors`, `facts_cache`, `flat`, `once`, `platform_compat`, `side_files`, `signals`, `state_files`, `task_waits`, `timefmt` |
 | `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
@@ -72,9 +72,9 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 | `project` | `agent_env`, `config`, `folders`, `names`, `record`, `registry`, `settings` |
 | `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
-| `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_feedback`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `moved`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
-| `session` | `disk_guard`, `file_locks`, `git_commit`, `git_gate`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `self_compact`, `server_client`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `write_places` |
-| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `ignored_values`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `side_cleanup`, `work_sweep`, `facts` |
+| `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `moved`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
+| `session` | `disk_guard`, `file_locks`, `git_commit`, `git_gate`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `observations`, `processes`, `running`, `self_compact`, `server_client`, `server_guard`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `write_places` |
+| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `ignored_values`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `side_cleanup`, `work_sweep`, `facts`, `batch`, `batch_check`, `batch_run` |
 | `usage` | `cache_ttl`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_roles`, `session_stats` |
 
 </details>
@@ -93,6 +93,8 @@ transition lock across port selection and readiness. Each launched server report
 process identity, server ID, project and bound port through a private file. Only the lock holder
 publishes the accepted record. A retired server compares its generation before cleanup or restart.
 
+`server` and `dashboard` start the server under `smk/session/server_guard.py`: one guard per state folder starts it as its child and again after a crash (at most 3 in a row; a run of 10 minutes resets the count). A server that restarts itself does so as without a guard (the old one serves until the new one is ready); the guard then watches the new one, and a server that replaced one of an earlier version starts its own guard. On macOS and Linux the guard is started through `launchctl` or `systemd-run --user` so that it does not inherit the caller's niceness; on Windows the server gets the high priority class.
+
 ## Foreground agent jobs
 
 `agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID.
@@ -101,7 +103,7 @@ publishes the accepted record. A retired server compares its generation before c
 
 `providers/base.py` defines the foreground provider contract. Adapters declare the startup protocol, session key and output files, resolve the executable and sandbox, and build the launch and resume arguments. `providers/gpt.py` reads the Codex startup header and command log. `providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
 
-The launcher stages the exit record in the registry before appending it to history. Recovery checks the run ID before retrying an interrupted append. Each invocation appends one row to `agent-runs.jsonl` under the registry lock. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
+The launcher stages the exit record in the registry before appending it to history. Recovery checks the run ID before retrying an interrupted append. Each invocation appends one row to `agent-runs.jsonl` under the registry lock. With the record, `smk/agents/test_changes.py` warns when a `*.patch` of the run deletes an existing test or takes assert lines or test cases out of it and no brief of the job (`brief*.md`, `brief_path`) names it. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
 
 ## Providers and hooks
 

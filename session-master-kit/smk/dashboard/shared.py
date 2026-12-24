@@ -119,6 +119,62 @@ def __getattr__(name):
 	raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
+_SETTINGS_SEEN = [None]	# the settings files as the last refresh_projects() saw them
+
+
+def refresh_projects():
+	"""Take the project list of the settings files again when one of them changed, so a project registered while the server runs
+	is known to filters and statistics. True when the list changed. A file that cannot be read or used keeps the old list."""
+	master = bound("M")
+	record = getattr(master, "PROJECT_RECORD", None)
+	if record is None:
+		return False
+	from smk.project import config as config_mod, folders, record as records
+	paths = config_mod.config_paths(record.path, record.kit_dir)
+	seen = []
+	for path in paths:
+		try:
+			s = os.stat(path)
+			seen.append((path, s.st_ino, s.st_size, s.st_mtime_ns))
+		except OSError:
+			seen.append((path,))
+	if seen == _SETTINGS_SEEN[0]:
+		return False
+	_SETTINGS_SEEN[0] = seen
+	names = ("projects", "project_aliases")
+	try:
+		merged = {}
+		for path in paths:
+			if os.path.exists(path):
+				merged.update(config_mod.json5_load(path))
+		merged = folders.usable(record.path, merged)
+		if all(merged.get(n) == master.CONFIG.get(n) for n in names):
+			return False
+		config = dict(master.CONFIG, **{n: merged.get(n) or {} for n in names})
+		old = master.PROJECTS
+		new = records.registry_of(record.kit_dir, config, master.STATE, record.path)
+		if new is None and old is not None:	# the last project folder is gone
+			new = type(old)(record.path, master.STATE, dict(config, projects={}), folders.env_rag_dir())
+	except Exception as ex:
+		sys.stderr.write("session-master: the changed project list is not used: %s\n" % str(ex)[:200])
+		return False
+	for n in names:
+		for target in (master.CONFIG, record.config):
+			if merged.get(n) is None:
+				target.pop(n, None)
+			else:
+				target[n] = merged[n]
+	if old is None:
+		record._registry, record._registry_built = new, True
+		master.PROJECTS = new
+	else:	# the same object stays: many places hold it
+		new.config = master.CONFIG
+		old.__dict__.update(new.__dict__)
+	from smk.agents import status_files
+	status_files._PLACES.clear()
+	return True
+
+
 def _listed():
 	"""The list of project names of the serving installation, or None."""
 	try:

@@ -7,7 +7,7 @@ Indexing the home directory or one of its ancestors requires --force-root.
 
   doc-search.py index [--root DIR] [--glob PAT ...]      incremental by timestamp, size and content (--default-globs restores the configured globs)
   doc-search.py q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid]   top sections (heading path, file:lines, text)
-  doc-search.py useful TOKEN N                           optionally report one useful result by number (from 1)
+
   doc-search.py section FILE "Heading" [--cap N]          one section (heading substring, case-insensitive)
   doc-search.py toc FILE [-n 100]                         headings with line numbers and sizes
   doc-search.py tool TEXT [-k 8]                          find a tool by purpose
@@ -393,22 +393,16 @@ def cmd_q(a, c=None):
     c = c or ready(a)
     keyword = search(c, a.question, a.k)
     rows = keyword[:a.k]
-    semantic = None
     if a.hybrid is not False:
         from smk.search import doc_hybrid
         home = PROJECTS.folder("home") if PROJECTS else PROJECT
-        semantic, rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE, force=bool(a.hybrid))
+        rows = doc_hybrid.rank(c, a.question, a.k, keyword, project=home, config=_CONF, state=STATE, force=bool(a.hybrid))[1]
     if not rows:
         print("no match (run `index`?)")
     for path, l1, l2, head, txt, s in rows:
         print(f"## {head}  [{path}:{l1}-{l2}]")
         print(cap(txt, a.cap, a.question))
         print()
-    if semantic is not None:
-        from smk.search import doc_feedback
-        hint = doc_feedback.offer(STATE, PROJECTS.current() if PROJECTS else "home", keyword, rows, a.k)
-        if hint:
-            print(hint)
     return len(rows)
 
 
@@ -497,7 +491,6 @@ def parse_args(argv=None):
     for name, default in (("tool", 8), ("usage", 8), ("local", 10)):
         queries.add(sp, name, cmd_catalog, default)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
-    p = sp.add_parser("useful"); p.add_argument("token"); p.add_argument("number", type=int)
     for name in queries.QUERY_OPS["docs"]:
         sp.choices[name].add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
     return ap.parse_args(argv)
@@ -510,11 +503,6 @@ def main():
     except Exception:
         pass
     a = parse_args()
-    if a.cmd == "useful":
-        from smk.search import doc_feedback
-        doc_feedback.report(STATE, PROJECTS.current() if PROJECTS else "home", a.token, a.number)
-        print("Docs report recorded.")
-        return
     t0 = time.perf_counter()
     ok = False
     result_count = None

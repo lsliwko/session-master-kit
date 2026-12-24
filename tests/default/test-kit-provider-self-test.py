@@ -180,8 +180,39 @@ with tempfile.TemporaryDirectory() as tmp:
 	PST.evaluate([entry("claude", remaining=None)], [row("claude")], other, NOW)
 	check([x["note_id"] for x in open_notes(other) if x.get("self_test_key")] == ["MI-0008"], "ids continue after existing notes")
 
+	# first bad readings: kept until the second one, dropped when healthy, stale or damaged
+	gap = [entry("claude", remaining=None)]
+	two = os.path.join(tmp, "docs", "two.jsonl")
+	def read(at, bad, table=gap):
+		"""One evaluation of claude AT seconds after NOW with the first readings BAD; the open notes after it."""
+		PST.evaluate(table, [row("claude")], two, NOW + at, bad=bad)
+		return open_notes(two)
+	bad = {}
+	read(0, bad)
+	read(100, bad, [entry("claude")])
+	check(read(400, bad) == [], "a healthy reading between two bad ones forgets the first")
+	check(read(400 + PST.BAD_AGE + 100, bad) == [], "a stale first reading does not count as one of the two")
+	bad = {"claude:allowance": NOW - 2 * 86400}
+	check(read(0, bad) == [], "a second reading two days after the first opens no note")
+	for value in ("x", None, 1e12):
+		bad = {"claude:allowance": value}
+		check(read(0, bad) == [] and bad == {"claude:allowance": NOW}, "a damaged first reading %r is replaced by now" % (value,))
+	check(read(PST.HEALTHY_STEP - 1, bad) == [], "just under the step: no note")
+	check(len(read(PST.HEALTHY_STEP, bad)) == 1 and bad == {}, "at the step: the note opens and the first reading is used up")
+	at = PST.HEALTHY_STEP + PST.LAST_SEEN_STEP + 1
+	check(read(at, bad)[0]["last_seen_epoch"] == NOW + at and bad == {}, "an open note is refreshed at once")
+
 	# throttle
 	thr = os.path.join(tmp, "docs", "thr.jsonl")
+	# two bad readings open a note: a single one, or a second within the step, does not
+	first = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW - 3 * PST.THROTTLE_SECONDS)
+	PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW - PST.THROTTLE_SECONDS - 1)
+	check(not first["changed"] and first["providers"][0]["status"] == "GAP" and open_notes(thr) == [], "bad then good: no note")
+	PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW - 100, force=True)
+	PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW - 90, force=True)
+	check(open_notes(thr) == [], "two bad readings within the step: no note")
+	os.remove(os.path.join(state, PST.STATE_FILE))
+	PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW - PST.THROTTLE_SECONDS - 1)
 	r1 = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW)
 	r2 = PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW + 60)
 	check(r1["changed"] and not r2["changed"] and r2["providers"][0]["status"] == "GAP" and len(open_notes(thr)) == 1, "throttled run reuses the stored result")
@@ -190,16 +221,21 @@ with tempfile.TemporaryDirectory() as tmp:
 	r3 = PST.run_throttled([entry("claude")], [row("claude")], thr, state, NOW + 2 * PST.THROTTLE_SECONDS + 2)
 	check(open_notes(thr) == [], "the second healthy reading closes the note")
 	r4 = PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW + 3 * PST.THROTTLE_SECONDS, force=True)
-	check(r4["providers"][0]["status"] == "GAP", "force bypasses the throttle")
+	check(r4["providers"][0]["status"] == "GAP" and open_notes(thr) == [], "force bypasses the throttle; one bad reading reopens nothing")
+	PST.run_throttled([entry("claude", remaining=None)], [row("claude")], thr, state, NOW + 4 * PST.THROTTLE_SECONDS)
+	check(len(open_notes(thr)) == 1, "the second bad reading reopens the note")
 
 	# Both writers must retry from the current ledger after a missed lock.
 	project = os.path.join(tmp, "retry")
 	notes = os.path.join(project, "docs", "master-improvement-ledger.jsonl")
-	due = NOW + 4 * PST.THROTTLE_SECONDS
+	due = NOW + 6 * PST.THROTTLE_SECONDS
 	clock = os.path.join(state, PST.STATE_FILE)
 	with open(clock, "rb") as f:
 		before = f.read()
 	gap = [entry("gpt", models=())]
+	PST.run_throttled(gap, [row("gpt")], notes, state, due - PST.THROTTLE_SECONDS)
+	with open(clock, "rb") as f:
+		before = f.read()
 	check_refusal(lambda: PST.run_throttled(gap, [row("gpt")], notes, state, due), "self-test")
 	with open(clock, "rb") as f:
 		check(f.read() == before and not os.path.exists(notes), "lock refusal preserves the success clock and ledger")

@@ -145,7 +145,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	os.makedirs(os.path.dirname(running.PROCS), exist_ok=True)
 	start, inferred = processes.proc_start_time(me), ([], None) if tasks else infer_tasks(name, what)	# before the guard
 	with open(master_lock.GUARD, "a+") as g:
-		locking.lock_ex(g)
+		locking.start_retry(locking.lock_ex, g)
 		_submod("ledger").ledger_mode()
 		if by != "agent-hook":
 			_submod("ledger").master_only_write("agent registration", locked=True, me=caller)
@@ -322,7 +322,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		else:
 			running.write_procs(procs)
 		if not entry.get("done") and not reservation:
-			observe_run(entry, procs, est=est, reasons=reasons, caller=caller)
+			# Safe to repeat: a start that the text ledger already holds adds nothing.
+			locking.start_retry(observe_run, entry, procs, est=est, reasons=reasons, caller=caller)
 	if not quiet:
 		worker = f", worker pid {worker_pid}" if worker_pid is not None else ""
 		print(f"registered agent {name} of {entry['owner']} (session pid {entry['pid']}{worker}): {what}" + (f" (replaced {len(prev)} earlier entry)" if prev else "")

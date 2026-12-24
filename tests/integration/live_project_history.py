@@ -11,6 +11,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
+# the runner's sandbox names list files elsewhere, and copies are only written for the ledger the configuration gives
+for name in ("MASTER_LEDGER_FILE", "MASTER_TASKS_FILE", "MASTER_QUESTIONS_FILE"):
+	os.environ.pop(name, None)
 
 CHILD = sys.argv[2] if sys.argv[1:2] == ["--writer"] else None
 ROOT = Path(sys.argv.pop(1)).resolve() if not CHILD and len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]

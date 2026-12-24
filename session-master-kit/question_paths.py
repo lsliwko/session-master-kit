@@ -63,6 +63,11 @@ def references(text):
 		else:
 			label = reference = match["bare"].rstrip(".!?:")
 			end = start + len(reference)
+			# A path set in bold is the path, not the bold marks around it.
+			bold = re.fullmatch(r"\*\*(?![*/])(.*[^*/])\*\*", reference)
+			if bold:
+				start, end = start + 2, end - 2
+				label = reference = bold[1]
 			# An ordinary word can also be the name of a project file or folder.
 			if not ("." in reference or "/" in reference or "\\" in reference
 			        or reference == "~" or reference.lower().startswith("file:")

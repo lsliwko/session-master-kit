@@ -4,7 +4,8 @@ stderr and the files of the state folder, equal after times, process ids and tem
     SMK_OLD_KIT=<checkout root or kit folder of an older kit> python3 -I tests/integration/check_hook_providers.py
 
 The payloads are made up after the hook formats of Claude Code, Codex, Gemini CLI, Antigravity, Cursor, Copilot and Windsurf. Every payload goes to
-every hook twice: before the state folder exists and after a master has claimed it. The machinery is that of check_old_kit_commands.py."""
+every hook twice: before the state folder exists and after a master has claimed it. The machinery is that of check_old_kit_commands.py.
+Without SMK_OLD_KIT the check prints SKIP."""
 import os
 import sys
 
@@ -78,9 +79,8 @@ def _compare(old, kinds, say=print):
 
 def _check(kinds=KINDS):
 	"""Both layouts: the older kit and this kit answer every provider payload of every hook alike, and write the same state files."""
-	from check_update_package import _old_root
 	lines = []
-	total = _compare(_old_root(), kinds, lines.append)
+	total = _compare(C.L.older_kit(), kinds, lines.append)
 	assert not total, "\n".join(lines)
 	return "%d layouts, %d hook runs each (%d payloads, %d hooks), output and state folders equal to the older kit" % (len(KINDS), len(STEPS), len(PAYLOADS), len(HOOKS))
 

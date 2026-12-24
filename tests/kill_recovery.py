@@ -73,8 +73,14 @@ class Fixture:
 
 	def of(self, target):
 		"""Pids of the running processes of TARGET."""
-		return self.processes(*{"server": ("dashboard.py",), "loop": ("master.py", "task-loop", "run"),
+		pids = self.processes(*{"server": ("dashboard.py",), "loop": ("master.py", "task-loop", "run"),
 		                        "watcher": ("index-watch.py", "run")}[target])
+		guards = self.guards() if target == "server" else []
+		return [pid for pid in pids if pid not in guards]
+
+	def guards(self):
+		"""Pids of the server guards; their command lines name dashboard.py too."""
+		return self.processes("dashboard.py", "server-guard")
 
 	def record(self, *name):
 		"""The JSON file NAME of the state folder, or {}."""
@@ -127,6 +133,10 @@ class Fixture:
 	def kill(self, target):
 		"""SIGKILL the running processes of TARGET; return how many."""
 		sent = 0
+		if target == "server":	# first the guard: it would start the killed server again
+			for pid in self.guards():
+				self.signal(pid)
+			wait(lambda: not self.guards(), 20, "the server guard still runs after the kill")
 		for pid in self.of(target):
 			self.pids.add(pid)
 			sent += self.signal(pid)
@@ -151,6 +161,17 @@ class Fixture:
 		pc = tkit.load("platform_compat")
 		return [r["pid"] for r in pc.list_processes() if pc.names_path(r["cmd"] or "", self.kit) and r["pid"] != os.getpid()]
 
+	def remove_jobs(self):
+		"""macOS: drop the launchd jobs of killed guards; without the kit's files they cannot remove themselves."""
+		if sys.platform != "darwin":
+			return
+		def launchctl(*args):
+			return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, timeout=30).stdout
+		for line in launchctl("list").splitlines():
+			label = line.split()[-1]
+			if label.startswith("smk-server-") and os.path.basename(self.tmp) in launchctl("list", label):
+				launchctl("remove", label)
+
 	def close(self):
 		"""End every process of this run and remove the folder."""
 		try:
@@ -165,6 +186,7 @@ class Fixture:
 		while self.helpers() and time.monotonic() < end:
 			time.sleep(0.2)
 		left = self.helpers()
+		self.remove_jobs()
 		shutil.rmtree(self.tmp, ignore_errors=True)
 		return left
 
@@ -264,10 +286,12 @@ def problems(fx, load):
 				path = os.path.join(folder, name)
 				end = time.monotonic() + 10	# a running service holds its locks for a moment
 				info = sf.lock_info(path)
+				if info and name == "server-guard.lock":
+					end = time.monotonic()	# held as long as its server runs
 				while info and time.monotonic() < end:
 					time.sleep(0.1)
 					info = sf.lock_info(path)
-				if info:
+				if info and not (name == "server-guard.lock" and info.get("owner_state") == "alive" and info["pid"] in fx.guards()):
 					out.append("lock not free: %s %s" % (os.path.relpath(path, fx.tmp), info))
 	return out
 

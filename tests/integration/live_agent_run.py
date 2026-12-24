@@ -133,13 +133,12 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 				_, stderr = running.communicate(timeout=20)
 		self.assertEqual(running.returncode, 0, stderr)
 		self.assertEqual(len(self.stats()), 1)
-		old_index = self.env["SESSION_MASTER_RAG_DIR"]
 		self.env["SESSION_MASTER_RAG_DIR"] = str(self.root / "new index")
 		resumed = self.run_job("--follow-up", "job", self.brief, config={"agent_sandbox": {"gpt": "off"}})
 		self.assertEqual(resumed.returncode, 0, resumed.stderr)
 		args = json.loads(next(line for line in (self.work / "codex.log").read_text().splitlines() if line.startswith("[")))
 		self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
-		self.assertEqual(args[args.index("--add-dir"):args.index("--add-dir") + 4], ["--add-dir", str(self.work), "--add-dir", old_index])
+		self.assertEqual(args[args.index("--add-dir"):args.index("--add-dir") + 4], ["--add-dir", str(self.work), "--add-dir", self.env["SESSION_MASTER_RAG_DIR"]])	# as the master
 		self.assertIn("Follow-up started.", (self.work / "status.md").read_text())
 
 	def test_codex_resume_logs(self):

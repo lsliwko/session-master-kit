@@ -18,8 +18,9 @@ HOOKS = {
 }
 # Guards can deny a tool call: without the server they run here, in the caller's process, so nothing passes unchecked.
 GUARDS = frozenset(("hook", "write-gate", "agent-brief"))
-# Hooks whose records are kept: without the server their input waits in the waiting folder (the others only answer the host).
-QUEUED = frozenset(("agent-hook", "stop-hook", "prompt-hook", "post-hook", "session-hook", "event-hook"))
+# Hooks whose records are kept: without the server their input waits in the waiting folder (the others only answer the host;
+# the answer of a Stop hook is worthless later, so it is not kept).
+QUEUED = frozenset(("agent-hook", "prompt-hook", "post-hook", "session-hook", "event-hook"))
 NAME_HEADER = "X-SMK-Hook-Name"	# renamed with the body format: a launcher and a server of different formats get a 400 and check locally
 SEPARATOR = b"\x1e"	# body of a hook call: stdin bytes, this byte, then the output of `env -0` (JSON input never holds a raw 0x1e)
 

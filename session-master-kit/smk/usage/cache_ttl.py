@@ -137,7 +137,7 @@ def apply(P, state, config, project, provider, choices, compact_config):
 		return doc
 
 	os.makedirs(state, exist_ok=True)
-	PC.state_files().update_json(os.path.join(state, "general-settings.json"), change, indent=2)
+	P.update_saved_settings(state, change)
 	return write_host(P, state, config, project, provider, compact_config, roles=choices)
 
 

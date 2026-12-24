@@ -159,7 +159,8 @@ r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, env=
 ok(r.returncode == 9, f"installer killed after 12 file replacements (exit {r.returncode})")
 payload = [p_ for p_ in (P8 / "session-master-kit").rglob("*") if p_.is_file()]
 ok(0 < len(payload) < len(inst.kit_payload(str(KIT))) + 50, "half-finished install has some files")
-ok(any(".tmp" in q.name for q in payload), "the kill left a temporary file behind")
+temps = [q for q in (P8 / ".smk" / "tmp").rglob("*") if ".tmp." in q.name]
+ok(temps and not any(".tmp" in q.name for q in payload), "the kill left its temporary file in .smk/tmp, none in the kit folder")
 ok(not (P8 / ".claude" / "settings.json").exists(), "killed before the hooks step: no settings.json written")
 rc, out = setup(P8, "--yes")
 ok(rc == 0 and (P8 / ".claude" / "settings.json").is_file(), "rerun after the kill completes: " + out[-150:].strip())

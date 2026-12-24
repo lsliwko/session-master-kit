@@ -267,8 +267,10 @@ class Panel(unittest.TestCase):
 		self.config.chmod(0o640)
 		self.addCleanup(self.config.chmod, 0o644)
 		with mock.patch.object(self.core, "_invalidate") as fresh:
-			self.assertEqual(self.switch("one", True), {"message": "Saved: one commit"})
+			reply = self.switch("one", True)
+			self.assertEqual(reply["message"], "Saved: one commit")
 		fresh.assert_called_once()
+		self.assertEqual(reply["rows"], self.api("GET", "/panels/projects")["rows"])	# the page needs no second read
 		self.assertEqual(self.config.stat().st_mode & 0o777, 0o640)
 
 	def test_protection(self):
@@ -475,8 +477,8 @@ class Page(unittest.TestCase):
 		             "d('projects')?.rows || []", "openModal('panel', { pid: 'projects' })"):
 			self.assertIn(text, page)
 		for text in ("box.checked = row.git === 'commit';", "this.askConfirm('Commit and push', 'SMK will commit and push in ' + row.name + ' (' + row.path + ').'",
-		             "this.act('POST', '/git-setting', { server_id: this.meta.server_id, project: row.key, commit: on, stamp: row.stamp })",
-		             "stamp: row.stamp })) this.refresh();", "'test-timings', 'ledger', 'projects'];",
+		             "server_id: this.meta.server_id, project: row.key, commit: on, stamp",
+		             "this.showProjects(data.rows);", "'test-timings', 'ledger', 'projects'];",
 		             "{ id: 'projects', title: 'Projects' }"):
 			self.assertIn(text, app)
 

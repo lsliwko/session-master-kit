@@ -328,6 +328,31 @@ class TaskFacts(unittest.TestCase):
 			self.assertIsNot(facts[1]["rework"], facts[2]["rework"])
 
 
+class TaskReplay(unittest.TestCase):
+	"""One command replays the ledger once per state; the question threads ask the host once."""
+
+	def test_one_lookup_for_all_question_events(self):
+		"""question_threads asks for PROJECTS once, with and without registered projects, and marks the same threads."""
+		replay = M._submod("ledger").t_load.__globals__["replay"]	# the module that the commands use
+		host = replay.host
+		events = [{"kind": "q", "id": 1, "event": "add", "title": "a", "text": "x", "project_id": "p"},
+		          {"kind": "q", "id": 1, "event": "reply", "text": "y", "project_id": "p"}]
+		real = host.up
+		for projects in (None, {"home": {}}):
+			with patch.object(host, "up", side_effect=lambda name: projects if name == "PROJECTS" else real(name)) as up:
+				threads = replay.question_threads(events)
+			self.assertEqual([c.args[0] for c in up.call_args_list].count("PROJECTS"), 1)
+			self.assertEqual(threads[1].get("project_id"), "p" if projects else None)
+
+	def test_status_all_replays_the_tasks_once(self):
+		"""Its two reads of the tasks share one replay, and the next command replays again."""
+		replay = M._submod("ledger").t_load.__globals__["replay"]
+		for _ in range(2):
+			with counted(replay, "ledger_replay") as made, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+				overview.status_all()
+			self.assertEqual([c.args[0] for c in made.call_args_list].count("t"), 1)
+
+
 class FactsCache(unittest.TestCase):
 	"""Within on(), facts of status files are kept for the next command while the file, the kit's parsers and the time zone are unchanged."""
 

@@ -145,7 +145,7 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # compressionThreshold; `--history [N] [--provider P]` prints the compactions per kind and the trend""",
 	"self-compact": """python3 -I session-master-kit/master.py self-compact --provider NAME --session ID [--tokens N | --done | --failed TEXT]
                                                # used by the Stop hook (Codex), the OpenCode plugin and the Copilot extension""",
-	"self-compaction": """python3 -I session-master-kit/master.py self-compaction   # "on" or "off": the dashboard's "Self-compaction" switch (Context window panel)""",
+	"self-compaction": """python3 -I session-master-kit/master.py self-compaction   # "on" or "off": the dashboard's "Self-compaction" switch (Context window panel), on unless switched off""",
 	"compact-ready": """python3 -I session-master-kit/master.py compact-ready [--json] [--self] [--transcript FILE]   # 10.10.0: READY / DEFERRED + reasons (running agents or processes,
                                                # unread inbox, stale handover, git merge in progress, recent activity) for the hard-limit compaction""",
 	"copy": """python3 -I session-master-kit/master.py copy JOB [--source DIR] [--dest DIR] | copies [--overlap]   # 10.10.0: own local copy per agent (any
@@ -162,9 +162,17 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
 	"merge-copies": """python3 -I session-master-kit/master.py merge-copies JOB... [--target DIR] [--test CMD | --no-test] [--test-end] [--dry-run] [--force] [--keep-both] [--verbose]
                                                # 10.10.0: each copy's changes -> three-way merge into the target, in order (no git);
                                                # tests after each; stops at the first conflict/failure; rerun = resume; no commit""",
-	"merge-patches": """python3 -I session-master-kit/master.py merge-patches TARGET PATCH... [--forbid TERM]...
+	"merge-patches": """python3 -I session-master-kit/master.py merge-patches TARGET PATCH... [--forbid TERM]... [--dry-run]
                                                # apply unified text patches in order, compile touched Python files and check the
-                                               # resulting diff for literal case-insensitive terms before writing the target""",
+                                               # resulting diff for literal case-insensitive terms before writing the target;
+                                               # takes `diff -ruN` patches; copies.keep_both files merge; --dry-run writes nothing""",
+	"batch": """python3 -I session-master-kit/master.py batch [--project KEY] | batch add JOB [--task N[,N]] [--patch FILE] [--test CMD] [--urgent]
+                                               # batch start --now | batch delay MINUTES [REASON] | batch run N [--again] | batch test N [--all]
+                                               # batch review N [--done] | batch fault N JOB PLACE TEXT | batch repair N | batch fixed N FAULT...
+                                               # batch passed N [--full CMD] | batch install N | batch check JOB [--harmless ID REASON]
+                                               # finished changes of a project are joined, tested and reviewed together; a batch starts
+                                               # batch.quiet_minutes (10) after the last change while no coding agent works, at the
+                                               # latest after batch.max_minutes (60). All but `batch` and `batch check`: master only""",
 	"optimize": """python3 -I session-master-kit/master.py optimize [--list|--dry-run|--apply|--undo]  # system optimisations (config "system_optimisations", opt-in; applied at session start)""",
 	"sweep-work": """python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H] [--audit | --disposable | --dedupe]
                                                # removes work folders and project copies of finished agents (also at agent-done and once per

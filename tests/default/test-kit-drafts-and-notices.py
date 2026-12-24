@@ -104,10 +104,13 @@ class BackgroundNotices(unittest.TestCase):
 			                         lease=lambda *args, **kwargs: contextlib.nullcontext(), proc_start_time=lambda pid: "start",
 			                         _submod=modules.__getitem__, INBOX=str(inbox), GUARD=str(root / "guard"),
 			                         lock_ex=lambda file: None, current_fence_token=lambda: 1)
-			with patch.dict(sys.modules, {"__main__": master}), patch.object(plugin, "_loop_snapshot", return_value=(None, [diagnostic, action])), \
+			due = "batch 1 started: run `master.py batch run 1`"
+			(root / "batches.json").write_text("{}", encoding="utf-8")	# something is on a batch list
+			upkeep_package = SimpleNamespace(batch=SimpleNamespace(loop_lines=lambda: [due]))
+			with patch.dict(sys.modules, {"__main__": master, "smk.upkeep": upkeep_package}), patch.object(plugin, "_loop_snapshot", return_value=(None, [diagnostic, action])), \
 			     patch.object(plugin.time, "sleep"):
 				self.assertEqual(cmd(["run"]), 0)
-			self.assertEqual([json.loads(line)["text"] for line in inbox.read_text(encoding="utf-8").splitlines()], [action])
+			self.assertEqual([json.loads(line)["text"] for line in inbox.read_text(encoding="utf-8").splitlines()], [action, due])
 			self.assertEqual([args[0] for args, _ in api.log.call_args_list], [diagnostic, "task loop: " + sweep, "task loop: " + upkeep])
 
 

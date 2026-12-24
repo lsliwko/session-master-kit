@@ -87,6 +87,9 @@
 		semantic_docs: false,
 		semantic_questions: true,
 		suggest_doc_consolidations: true, // Shared by SQLite and Task Loop
+		// The master session may compact itself where its provider can (dashboard, Context window panel).
+		// Omit the key for on; false switches it off.
+		// self_compaction: false,
 	},
 
 	// Model name written on task/agent rows when MASTER_MODEL is not set. Default: none.

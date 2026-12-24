@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import time
+from functools import lru_cache
 
 from smk.base import platform_compat as PC
 from smk.providers.detection import env_provider_hint
@@ -356,6 +357,7 @@ def unlisted(model):
 	return str(model or "").lower().endswith(" [fast]")
 
 
+@lru_cache(maxsize=1024)	# the model id decides alone: the built-in table is fixed for the process
 def _default_price_key(model):
 	"""The DEFAULT_PRICING key of the lower-case model id MODEL, or None."""
 	if unlisted(model):

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import time
 import unittest
 from unittest import mock
@@ -1314,6 +1315,100 @@ class Projects(unittest.TestCase):
 				self.assertEqual({Path(r["path"]): r["avg_query_ms"] for r in rows}, {code: 4, doc: 9, cache: None})
 				other = self.d._collect_sqlite_stats(project_id="extra")["dbs"]
 				self.assertEqual([Path(r["path"]) for r in other], [cache])
+
+	def test_panel_variants_per_project(self):
+		"""`by_project` of a read of all projects equals the `?project=` answer after a write; a failing project leaves the rest."""
+		self.d  # the fixture's kit is loaded
+		from smk.dashboard import api_core, api_reads, api_views, snapshot
+
+		def get(ids, **query):
+			"""Read the panels as the dashboard does."""
+			api_core._retire_snapshots()
+			answer = api_reads.get_panels({"server_id": "x"}, dict({k: [v] for k, v in query.items()}, ids=[ids]))
+			return json.loads(json.dumps(dict(answer), default=str))["panels"]
+
+		def tips():
+			"""Return the savings tip over all projects and of one project."""
+			every = get("savings", projects="all")["savings"]["data"]
+			return (dict(every, **every["by_project"]["extra"])["savings"]["tip"], get("savings", project="extra")["savings"]["data"]["savings"]["tip"])
+
+		ledger = self.state / "guard-savings.jsonl"
+		self.addCleanup(lambda: ledger.unlink(missing_ok=True))
+		for count in (1, 5):
+			ledger.write_text("".join(json.dumps({"guard": "tip", "event_id": str(i), "project_id": "extra"}) + "\n" for i in range(count)))
+			self.assertEqual(tips(), (count, count))
+		ids = "locks,savings,context,usage:24h:*,sqlite"
+		real = snapshot.project_snapshot
+		for name, target, fail in (("view", "project_snapshot", lambda snap, key, *a: key == "extra"),
+		                           ("panel", "panel_data", lambda view, spec: view.get("_project_id") == "extra" and spec == "savings")):
+			with self.subTest(failing=name):
+				owner = snapshot if name == "view" else api_views
+				original = getattr(owner, target)
+
+				def broken(*args):
+					"""Fail for one project, otherwise call the original."""
+					if fail(*args):
+						raise ValueError("broken record of one project")
+					return original(*args)
+				api_core._retire_snapshots()
+				api_views.snapshot_cache._SNAP_CACHE.clear()
+				with mock.patch.object(owner, target, broken):
+					panels = get(ids, projects="all")
+				self.assertEqual([k for k, v in panels.items() if "error" in v], [])
+				self.assertEqual(sorted(panels["savings"]["data"]["by_project"]), ["home"])
+				after = get(ids, projects="all")	# the failure was not remembered
+				for spec in ids.split(",")[1:]:
+					self.assertEqual(sorted(after[spec]["data"]["by_project"]), ["extra", "home"], spec)
+
+		now = [1e9]
+		with mock.patch.object(api_views, "time", SimpleNamespace(time=lambda: now[0])), \
+		     mock.patch.object(snapshot, "project_snapshot", wraps=real) as seen:
+			counts = []
+			for later in (0, 0, 61):
+				now[0] += later
+				get("savings", projects="all")
+				counts.append(seen.call_count)
+		self.assertEqual((counts[1] - counts[0], counts[2] > counts[1]), (0, True))	# kept within a minute, then computed again
+		self.assertNotIn("by_project", get("savings", projects="all", project="extra")["savings"]["data"])
+		self.assertIn("projects_version", api_reads.get_panels({"server_id": "x"}, {"ids": ["locks"]}))
+		series = get("usage:24h:*", projects="all")["usage:24h:*"]["data"]["by_provider"]["all"]["series"]
+		self.assertEqual(type(series["fresh"]), list)	# every provider at once: by column
+		self.assertEqual(api_views.by_project({"x": {"k": {"a": 1, "b": 2, "c": 4}}}, "x", {"a": 1, "c": 3}), {"a": 1, "c": 3, "by_project": {"k": {"b": 2, "c": 4}}})
+		from smk.dashboard import api_panels
+		for rows in ({"1": {"state": "waiting"}}, {}):
+			with mock.patch.object(api_panels, "_joint_review", return_value=rows):
+				self.assertEqual(get("tasks")["tasks"]["data"].get("joint_review"), rows or None)
+
+		from smk.dashboard import shared
+		tasks_ledger = shared.ledger
+		with mock.patch.object(tasks_ledger, "editable_task_ids", side_effect=RuntimeError("broken")):
+			self.assertTrue(get("tasks")["tasks"]["data"].get("incomplete"))	# the list was not built whole
+		self.assertNotIn("incomplete", get("tasks")["tasks"]["data"])
+
+		api_core._retire_snapshots()
+		from smk.dashboard import shared
+		read = {row[0] for part in api_core._snapshot()["_sources"] for row in part}
+		state = {os.path.join(self.m.STATE, n) for n in ("agent-runs.jsonl", "codex-runs.jsonl", "copies.json", "guard-savings.jsonl")}
+		self.assertLessEqual(state | {self.m.LEDGER, shared.ledger.ledger_path(), self.m.PROCS, self.m.LOCK}, read)
+
+	def test_removed_last_project(self):
+		"""A settings file without it: the last project leaves the list and the status-file places are forgotten."""
+		self.d  # the fixture's kit is loaded
+		from smk.agents import status_files
+		from smk.dashboard import shared
+		settings = self.kit / "session-master-config.json"
+		saved = settings.read_text()
+		shared.refresh_projects()
+
+		def put(text):
+			"""Write the settings and reload the projects."""
+			settings.write_text(text)
+			return shared.refresh_projects()
+		self.addCleanup(put, saved)
+		status_files._PLACES["kept"] = 1
+		self.assertTrue(put(json.dumps({"projects": {}})))
+		self.assertNotIn("extra", self.m.PROJECTS.rows)
+		self.assertNotIn("kept", status_files._PLACES)
 
 	def test_project_databases(self):
 		"""Private indexes retain their own query timings and each project sees the shared database."""

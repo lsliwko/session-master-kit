@@ -1,6 +1,9 @@
 """Exclusive file locks with a wait limit, locked JSON updates and atomic JSON writes."""
 import json
 import os
+import random
+import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 
@@ -32,6 +35,23 @@ def lock_ex(f, wait=None, *, record=True):
 	# Callers may also lock ordinary files. Only dedicated guards carry owner records.
 	if record and path.endswith((".lock", ".flock", ".guard")):
 		sf.record_lock(f, identity)
+
+
+START_TRIES, START_PAUSE = 4, (0.5, 3.0)	# tries of one step of an agent start and the random seconds between them
+
+
+def start_retry(fn, *a, **k):
+	"""Run FN(*A, **K), one step of an agent start; a busy lock or ledger database is waited out with a short random pause.
+	A hook (LOCK_WAIT set) never tries again."""
+	for left in range(START_TRIES - 1, -1, -1):
+		try:
+			return fn(*a, **k)
+		except (PC.state_files().LockTimeout, sqlite3.OperationalError) as ex:
+			busy = not isinstance(ex, sqlite3.OperationalError) or "locked" in str(ex)
+			if not left or not busy or LOCK_WAIT is not None:
+				raise
+			print("agent start: %s; trying again" % ex, file=sys.stderr, flush=True)
+			time.sleep(random.uniform(*START_PAUSE))
 
 
 @contextmanager

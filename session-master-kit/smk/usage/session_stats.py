@@ -434,7 +434,9 @@ def upsert(rows):
 		keys = {_transcript_key(r) for r in rows}
 		done = _archived_files()
 		old = [o for o in old if _transcript_key(o) not in keys] + [r for r in rows if _transcript_key(r) not in done]
-		sf.rewrite_jsonl(LEDGER, old + [raw for _, o, raw in lines if o is None])
+		new = old + [raw for _, o, raw in lines if o is None]
+		if new != [raw if o is None else o for _, o, raw in lines]:	# an unchanged ledger keeps its file: readers reuse what they read
+			sf.rewrite_jsonl(LEDGER, new)
 
 
 def _read_rows():

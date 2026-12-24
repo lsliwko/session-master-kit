@@ -95,7 +95,7 @@ async function panel(w, h, theme) {
   await js(`${BOX('one')}.click()`);
   check(name + ' off without a question', await waitFor(`${BOX('one')}.checked === false`, 15000) && saved() === original && await js(`document.getElementById('dlg').classList.contains('show')`) === false, saved());
   check(name + ' no page errors', errors.length === 0, errors.join('; '));
-  writeFileSync(config, original.replace('First project', 'Renamed project'));
+  writeFileSync(config, original.replace('First project', 'Renamed project').replace('"git": "read-only"', '"git": "deny"'));
   await js(`${BOX('one')}.click()`);
   await waitFor(`document.getElementById('dlg').classList.contains('show')`, 5000);
   await sleep(400);

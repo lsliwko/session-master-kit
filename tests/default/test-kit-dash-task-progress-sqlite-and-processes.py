@@ -87,7 +87,8 @@ def test_sqlite_panel_lists_only_sqlite_files():
 
 
 def test_sqlite_totals_skip_agent_copies_and_unlisted():
-	"""agents/ working copies, .git folders and the ledger database folder are not listed; totals use only the timings of listed databases."""
+	"""agents/ working copies, .git folders and unused files of the ledger database folder are not listed (the ledger database in use is);
+	totals use only the timings of listed databases."""
 	state = M.STATE
 	# only the ledger-store/ folder of the state folder itself is left out, not a folder of this name further down
 	nested = os.path.join("other", "ledger-store", "nested.sqlite")
@@ -107,8 +108,10 @@ def test_sqlite_totals_skip_agent_copies_and_unlisted():
 		stats = DM._collect_sqlite_stats()
 		cached = [name for _at, found in cache.values() for name, _path in found]
 	names = sorted(d["name"] for d in stats["dbs"])
-	assert names == ["live.sqlite", "other/ledger-store/nested.sqlite"], names
-	assert "live.sqlite" in cached and not [n for n in cached if n.startswith("ledger-store/")], cached
+	used = [n for n in names if n.startswith("ledger-store/")]
+	assert len(used) == 1 and used != ["ledger-store/left.sqlite"], names
+	assert names == used + ["live.sqlite", "other/ledger-store/nested.sqlite"], names
+	assert "live.sqlite" in cached and "ledger-store/left.sqlite" not in cached, cached
 	assert stats["max_query_ms"] == 20, stats["max_query_ms"]
 	assert stats["total_queries"] == 2 and stats["avg_query_ms"] == 15, stats
 

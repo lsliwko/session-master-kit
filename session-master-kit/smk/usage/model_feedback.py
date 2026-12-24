@@ -81,9 +81,16 @@ def show(kind, as_json):
 
 
 def supported(rows, minimum=3):
-	"""Return rows with enough judged evidence and a known model and kind."""
+	"""Return rows with enough judged evidence and a known model and kind. A row filed under a provider that neither claims
+	its model nor lists it in its tiers is left out: the history keeps it."""
 	known = M._submod("agent_metadata").known
-	return [r for r in rows if r["judged"] >= minimum and all(known(r[k]) for k in ("kind", "model", "provider"))]
+	P = getattr(M, "P", None)	# without the provider registry no model can be told apart
+	tiers = P.model_tiers(M.CONFIG, P.saved_settings(M.STATE, M.CONFIG)) if P else {}
+	def belongs(row):
+		"""False for a model of another provider that the row's provider does not serve."""
+		owner = P.infer_provider_from_model(row["model"]) if P else ""
+		return not owner or owner == row["provider"] or row["model"] in tiers.get(row["provider"], {}).values()
+	return [r for r in rows if r["judged"] >= minimum and all(known(r[k]) for k in ("kind", "model", "provider")) and belongs(r)]
 
 
 def patterns(rows, config):

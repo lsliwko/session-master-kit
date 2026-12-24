@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -519,6 +520,223 @@ class Stats(unittest.TestCase):
 		with patch.object(PQ, "_shared_stats_usage", return_value={}) as shared:
 			PQ.probe_provider_quota("claude", state_dir=folder.name, config={}, now=1.0, _overrides={})
 		self.assertEqual(shared.call_args.args, (folder.name, {}, 1.0))
+
+
+class Server(unittest.TestCase):
+	"""What an idle page asks for again and again is not computed or written again while its inputs are unchanged."""
+
+	def setUp(self):
+		"""A folder of its own."""
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		self.folder = os.path.realpath(folder.name)
+
+	def test_task_usage(self):
+		"""Computed again after other statistics or another run log, else a private copy of the kept result."""
+		from smk.dashboard import shared
+		calls = []
+		runs = os.path.join(shared.M.STATE, "agent-runs.jsonl")
+		os.makedirs(shared.M.STATE, exist_ok=True)
+		with patch.object(task_tokens, "_collect_task_usage_by_id", lambda stats_rows=None: calls.append(1) or {1: {"n": len(calls)}}):
+			first = task_tokens.cached_task_usage([], ("stats", 1))
+			first[1]["n"] = 99
+			self.assertEqual(task_tokens.cached_task_usage([], ("stats", 1)), {1: {"n": 1}})
+			self.assertEqual(task_tokens.cached_task_usage([], ("stats", 2)), {1: {"n": 2}})
+			with open(runs, "a", encoding="utf-8") as file:
+				file.write("{}\n")
+			self.assertEqual(task_tokens.cached_task_usage([], ("stats", 2)), {1: {"n": 3}})
+
+	def test_file_heads(self):
+		"""The head of a settled brief is read once; a changed file is read again."""
+		import agent_metadata
+		path = os.path.join(self.folder, "brief.md")
+		Path(path).write_text("Model: first\n", encoding="utf-8")
+		os.utime(path, (1000, 1000))
+		reads = []
+		with patch.object(agent_metadata, "text_fields", lambda text: reads.append(text) or {"text": text}):
+			self.assertEqual(agent_metadata._header(path), agent_metadata._header(path))
+			self.assertEqual(len(reads), 1)
+			Path(path).write_text("Model: other\n", encoding="utf-8")
+			os.utime(path, (1000, 1000))
+			self.assertEqual(agent_metadata._header(path), {"text": "Model: other\n"})
+
+	def test_statistics_not_rewritten(self):
+		"""Recording the same rows leaves the file as it is; other numbers are written."""
+		from smk.usage import session_stats as S
+		ledger = os.path.join(self.folder, "session-stats.jsonl")
+		row = {"file": os.path.join(self.folder, "a.jsonl"), "fresh": 1}
+		with patch.object(S, "LEDGER", ledger):
+			S.upsert([row])
+			before = os.stat(ledger)
+			S.upsert([dict(row)])
+			self.assertEqual((os.stat(ledger).st_ino, os.stat(ledger).st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+			S.upsert([dict(row, fresh=2)])
+			self.assertEqual(json.loads(Path(ledger).read_text(encoding="utf-8"))["fresh"], 2)
+
+	def test_archive_months(self):
+		"""Listed once per collection; a new month is there in the next one."""
+		from smk.agents import status_files
+		live = os.path.join(self.folder, "job.md")
+		os.makedirs(os.path.join(self.folder, "archive", "2026-11"))
+		with patch.object(status_files, "_months", wraps=status_files._months) as listed:
+			with once.reads():
+				status_files._archive_places(live)
+				self.assertEqual(len(status_files._archive_places(live)), 1)
+			self.assertEqual(listed.call_count, 1)
+			os.makedirs(os.path.join(self.folder, "archive", "2026-12"))
+			with once.reads():
+				self.assertEqual(len(status_files._archive_places(live)), 2)
+
+	def test_text_only_results(self):
+		"""Picture paths and price keys are worked out once: they depend on their words alone."""
+		from smk.dashboard import shared
+		from smk.providers import limits
+		question_pictures = shared.submod("question_pictures")
+		other = os.path.join(self.folder, "other")
+		for project in (self.folder, other):
+			self.assertEqual(question_pictures._scoped_path(project, "a.png"), question_pictures._scoped_path.__wrapped__(project, "a.png"))
+		self.assertTrue(hasattr(limits._default_price_key, "cache_info"))
+		for model in ("claude-sonnet-5-6", "no-such-model"):
+			self.assertEqual(limits._default_price_key(model), limits._default_price_key.__wrapped__(model))
+
+
+class DashboardRules(unittest.TestCase):
+	"""Single rules of the dashboard's reuse, figures, labels and limits."""
+
+	def test_task_usage_is_computed_again_when_a_ledger_state_changes(self):
+		"""Task usage is computed anew after a ledger state changes."""
+		first, other = object(), object()
+		with patch.object(task_tokens, "_usage_inputs", side_effect=[(1, 2, 3, first, first), (1, 2, 3, first, first), (1, 2, 3, other, first),
+		                                                              (1, 2, 3, other, other)]), \
+		     patch.object(task_tokens, "_collect_task_usage_by_id", return_value={}) as built, patch.object(task_tokens, "_USAGE", (None, None)):
+			counts = [(task_tokens.cached_task_usage([], None), built.call_count)[1] for _ in range(4)]
+		self.assertEqual(counts, [1, 1, 2, 3])
+
+	def test_a_header_written_just_now_is_not_kept(self):
+		"""A file header written just now is read again next time."""
+		import agent_metadata
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, "brief.md")
+			Path(path).write_text("x\n")
+			for age, kept in ((0, False), (60, True)):
+				os.utime(path, (time.time() - age,) * 2)
+				agent_metadata._header(path)
+				self.assertEqual(path in agent_metadata._HEADERS, kept, age)
+
+	def test_archive_months_belong_to_their_folder(self):
+		"""Status files of one folder are not reused for another."""
+		from smk.agents import status_files
+		with tempfile.TemporaryDirectory() as folder, once.reads():
+			for name, month in (("a", "2026-01"), ("b", "2026-02")):
+				os.makedirs(os.path.join(folder, name, "archive", month))
+			for name, month in (("a", "2026-01"), ("b", "2026-02")):
+				self.assertEqual(status_files._archive_places(os.path.join(folder, name, "s.md")), [os.path.join(folder, name, "archive", month, "s.md")])
+
+	def test_excess_is_capped_by_the_unmeasured_charges(self):
+		"""The unmeasured charges cap the excess that is taken off."""
+		from smk.dashboard import metrics_windows
+		for total, expected in ((0, 15), (14, 15), (24, 24)):	# never below the measured part
+			values = {"a": 20, "b": 5}
+			metrics_windows._take_excess(values, {"a": 10}, total)
+			self.assertEqual(sum(values.values()), expected, total)
+
+	def test_database_labels(self):
+		"""Databases are labelled by the project and place they belong to."""
+		from smk.dashboard import metrics_sqlite
+		from smk.project import folders
+		with tempfile.TemporaryDirectory() as root:
+			root = os.path.realpath(root)
+			master = type("M", (), {"PROJECT": root, "PROJECTS": None})()
+			inside = os.path.join(root, folders.TEMP, folders.DATABASES, "0123456789abcdef.sqlite")
+			outside = os.path.join(root, "0123456789abcdef.sqlite")
+			with patch.object(metrics_sqlite.shared, "M", master, create=True), patch.object(folders, "main_checkout", return_value=None):
+				for full, used, label, leftover in ((inside, False, "0123456789abcdef.sqlite", False), (outside, False, "0123456789abcdef.sqlite", True),
+				                                    (inside, True, "Ledger", False)):
+					got = metrics_sqlite._describe(os.path.basename(full), full, used)
+					self.assertEqual((got["label"], got["leftover"]), (label, leftover), (full, used))
+
+	def test_answers_over_the_size_limit_are_refused(self):
+		"""Answers over the size limit are refused."""
+		from smk.dashboard import api_core
+		with patch.object(api_core, "MAX_JSON", 40):	# the last one: every part fits, the whole answer does not
+			for made in (lambda: api_core.encode_json({"a": "x" * 40}), lambda: api_core.Panels({"panels": {"a": {"data": "x" * 40}}}, {}).encode(),
+			             lambda: api_core.Panels({"panels": {"a": {"version": "1"}, "b": {"version": "2"}}}, {}).encode()):
+				with self.assertRaises(api_core.ApiError):
+					made()
+
+
+class Sums(unittest.TestCase):
+	"""T1623: the task groups of a window add up to the window."""
+
+	def test_charges_without_a_usage_record(self):
+		"""A task charge that no usage record covers counts only up to the measured usage."""
+		import datetime
+		from smk.dashboard import metrics_windows
+		now = datetime.datetime.now(datetime.timezone.utc)
+		stamp = (now - datetime.timedelta(hours=1)).isoformat(timespec="seconds")
+		events = [{"ts": stamp, "kind": "t", "id": n, "event": "add", "title": "Plain %d" % n, "category": c} for n, c in ((1, "kit"), (2, "art"))]
+		events += [{"ts": stamp, "kind": "t", "id": n, "event": "tokens", "tokens": amount, "agent": "gone-%d" % n} for n, amount in ((1, 700), (2, 301))]
+		rows = [{"time": stamp, "tokens": 1000, "agent": "other", "model": "claude-sonnet-5-6", "provider": "claude"}]
+		result = metrics_windows._collect_window_breakdowns([], ledger_rows=rows, events=events)
+		for name in ("daily", "weekly"):
+			self.assertEqual(sum(g[name + "_tokens"] for g in result["by_task_group"]), result["windows"][name]["fresh"], name)
+
+
+REFRESH = """import json, os, sys
+kit, home = sys.argv[1], sys.argv[2]
+sys.path.insert(0, kit)
+import dashboard
+from smk.dashboard import api_core, api_reads
+settings = os.path.join(kit, "session-master.json")
+
+
+def known(key):
+	try:
+		api_reads._scope(api_core._live_snapshot(), {"project": [key]}, {"tasks"})
+		return True
+	except api_core.ApiError:
+		return False
+
+
+def write(keys):
+	with open(settings, "w") as file:
+		json.dump({"projects": {k: {"folder": os.path.join(os.path.dirname(home), k)} for k in keys}}, file)
+	api_core._invalidate()
+
+
+out = [known("one")]
+for keys in (["one"], ["one", "two"], ["two"]):
+	write(keys)
+	out.append([known("one"), known("two")])
+with open(settings, "w") as file:
+	file.write("{broken")
+api_core._invalidate()
+out.append(known("two"))
+print(json.dumps(out))
+"""
+
+
+class NewProject(unittest.TestCase):
+	"""A project registered while the server runs is known to the filtered statistics without a restart."""
+
+	def test_registry_follows_the_settings(self):
+		"""Added, a second one added, one removed; a file that cannot be read keeps the list."""
+		folder = tempfile.TemporaryDirectory()
+		self.addCleanup(folder.cleanup)
+		root = os.path.realpath(folder.name)
+		home, state = os.path.join(root, "home"), os.path.join(root, "state")
+		for path in (home, state, os.path.join(root, "one"), os.path.join(root, "two")):
+			os.makedirs(path)
+		kit = os.path.join(home, "session-master-kit")
+		tkit.copy_kit(kit)
+		for name in ("session-master.json", "session-master-config.json"):
+			if os.path.exists(os.path.join(kit, name)):
+				os.remove(os.path.join(kit, name))
+		env = {k: v for k, v in os.environ.items() if not any(part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "SMK_"))}
+		env.update(SESSION_MASTER_DIR=state, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
+		done = subprocess.run([sys.executable, "-I", "-c", REFRESH, kit, home], env=env, cwd=home, capture_output=True, text=True, timeout=120)
+		self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+		self.assertEqual(json.loads(done.stdout.splitlines()[-1]), [False, [True, False], [True, True], [False, True], True], done.stderr[-2000:])
 
 
 if __name__ == "__main__":

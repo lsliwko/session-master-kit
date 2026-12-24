@@ -659,7 +659,7 @@ def _agent_entries(procs_path):
 def _status_files(project_dir):
 	"""The kit's module for the status files of all projects when it serves PROJECT_DIR in this process, else None."""
 	home = sys.modules.get("smk.session.home")
-	if home is None or os.path.realpath(home.REPO) != os.path.realpath(project_dir):
+	if home is None or home.REPO != project_dir and os.path.realpath(home.REPO) != os.path.realpath(project_dir):
 		return None
 	from smk.agents import status_files
 	return status_files
@@ -1877,6 +1877,44 @@ def _inbox_line(M, owner):
 		len(unread), ids, ", ".join(senders[:4]) + (", ..." if len(senders) > 4 else ""), unread[-1][0])
 
 
+LINES_FILE = "task-loop-lines.json"	# the lines of the loop's last round, for the Stop hook
+
+
+def _inputs_stamp(master, state_dir):
+	"""Every file the loop's lines are built from (ledger with progress, agent registry, settings, pause), with its size, time
+	and inode: the lines of a round hold only while none of them changes."""
+	master._submod("ledger")
+	from smk.ledger import places, store
+	paths = [places.ledger_path(), *master.config_paths(),
+	         *(os.path.join(state_dir, name) for name in ("procs.json", "general-settings.json", PAUSE_FILE))]
+	return [list(found) for path in paths for found in store._ledger_files(path)]
+
+
+def _save_lines(path, owner, took, stamp, lines):
+	"""Keep the LINES of a loop round that took TOOK seconds and read the files of STAMP, for OWNER's Stop hook (watchdog lines
+	are announced once, by the loop)."""
+	rows = [[str(l), _key(l), getattr(l, "job", None)] for l in lines if not l.startswith("WATCHDOG ")]
+	_write_json(path, {"pid": owner.get("pid"), "lstart": owner.get("lstart"), "fence_token": owner.get("fence_token"),
+	                   "ts": time.time() - took, "took": took, "stamp": stamp, "lines": rows})
+
+
+def _saved_lines(path, master, owner, state_dir):
+	"""The lines saved by the loop when they are OWNER's, at most 2 rounds old and no file they were built from has changed;
+	None when the caller has to observe itself."""
+	try:
+		saved = _read_json(path)
+		if any(saved[key] != owner.get(key) for key in ("pid", "lstart", "fence_token")):
+			return None
+		age, took = time.time() - saved["ts"], saved["took"]
+		if not 0 <= age <= 2 * (_loop_settings(master.CONFIG)["interval_seconds"] + took):
+			return None
+		if saved["stamp"] != _inputs_stamp(master, state_dir):
+			return None
+		return [_Line(text, key, job) for text, key, job in saved["lines"]]
+	except Exception:
+		return None
+
+
 WARNING_PREFIX = "task loop warning: "
 ERROR_PREFIX = "task loop error: "
 REVIEW_PREFIX = "Auto-review: "
@@ -2623,8 +2661,20 @@ def register(api):
 
 		activity = {}
 		from contextlib import nullcontext
+		began = time.monotonic()
+		try:
+			stamp = _inputs_stamp(M, api.state_dir)	# taken before the round: a change during it voids its lines
+		except Exception:
+			stamp = None
 		with M.proc_table_snapshot() if hasattr(M, "proc_table_snapshot") else nullcontext():
 			skip, lines = _loop_snapshot(api, M, lock, activity=activity, repair=repair, phase=phase)
+		try:
+			if skip is None and stamp is not None:
+				_save_lines(api.state_path(LINES_FILE), lock, time.monotonic() - began, stamp, lines)
+			else:	# a skipped round has no lines to give, and older ones no longer hold
+				Path(api.state_path(LINES_FILE)).unlink(missing_ok=True)
+		except (OSError, TypeError, ValueError):
+			pass
 		phase("verification")
 		rules = activity.get("nudges", {})
 		if due and "registry" in activity and not any("unreadable" in line or "repair deferred" in line for line in lines):
@@ -2674,6 +2724,12 @@ def register(api):
 				lines.extend(nudges.values())
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "agent completion check failed (%s)" % _short_error(ex))
+		try:
+			if os.path.exists(os.path.join(api.state_dir, "batches.json")):	# nothing on any batch list: nothing to load
+				from smk.upkeep import batch
+				lines.extend(batch.loop_lines())
+		except Exception as ex:
+			lines.append(WARNING_PREFIX + "batch check failed (%s)" % _short_error(ex))
 		phase("inbox")
 		first = since is None
 		since = {l: (since.get(l, now) if since is not None else float("-inf")) for l in lines}
@@ -3060,10 +3116,12 @@ def register(api):
 			owner = None
 		if not owner:
 			return None
-		try:
-			lines = _loop_snapshot(api, M, owner)[1]
-		except Exception:
-			lines = []
+		lines = _saved_lines(api.state_path(LINES_FILE), M, owner, api.state_dir)
+		if lines is None:
+			try:
+				lines = _loop_snapshot(api, M, owner)[1]
+			except Exception:
+				lines = []
 		gap = _loop_settings(M.CONFIG)["stop_gap_seconds"]
 		cands = [l for l in lines if _loop_blocking(l) and _finished_due(l)]
 		inbox = _inbox_line(M, owner)

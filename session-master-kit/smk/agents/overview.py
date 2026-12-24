@@ -6,6 +6,7 @@ import sys
 import time
 
 from smk.base import facts_cache
+from smk.base import once
 from smk.base import timefmt
 from smk.base import task_waits
 from smk.agents import closing
@@ -124,6 +125,7 @@ def procs_list(show_all=False):
 	handover.handover_stale_line()
 
 
+@once.reads()	# the task replay is shared by the two reads of the command and ends with it
 @facts_cache.on()
 def status_all(full=False):
 	"""Print agents that need attention, or the detailed agent and status-file list."""

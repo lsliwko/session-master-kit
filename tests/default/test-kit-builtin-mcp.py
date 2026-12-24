@@ -131,6 +131,16 @@ class TestBuiltinMcp(unittest.TestCase):
 		self.assertFalse(self.user.exists())
 		self.assertFalse(self.shared.exists())
 
+	def test_read_only_file_is_not_replaced(self):
+		"""A read-only settings file is refused, as for the cache lifetime."""
+		write(self.local, {"other": 1})
+		os.chmod(self.local, 0o444)
+		self.addCleanup(os.chmod, self.local, 0o644)
+		before = self.local.read_bytes()
+		with self.assertRaisesRegex(OSError, "read-only"):
+			CLAUDE.apply_builtin_mcp(str(self.project), self.write_atomic)
+		self.assertEqual(self.local.read_bytes(), before)
+
 	def test_apply_one_server(self):
 		"""SERVERS limits the apply to the named servers; a missing local file is created."""
 		self.assertEqual(CLAUDE.apply_builtin_mcp(str(self.project), self.write_atomic, servers=["claude-artifacts"]), BOTH[1:])

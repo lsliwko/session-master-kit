@@ -75,6 +75,7 @@ def _upgrade(version):
 	os.makedirs(os.path.join(base, "home"))
 	env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "SESSION_MASTER", "MASTER_"))}
 	state = os.path.join(base, "machine-root", "project")
+	os.makedirs(state)	# releases before 15.2.0 queue the first write when the state folder is missing
 	env.update(HOME=os.path.join(base, "home"), USERPROFILE=os.path.join(base, "home"), SESSION_MASTER_DIR=state,
 	           CLAUDE_MASTER_DIR=state, SESSION_MASTER_PROJECT_DIR=proj, CLAUDE_PROJECT_DIR=proj,
 	           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", PYTHONIOENCODING="utf-8")

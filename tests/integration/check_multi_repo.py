@@ -37,7 +37,7 @@ def check_parallel_agents():
 			part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SESSION_ID", "SMK_", "CLAUDE", "FAKE_"))}
 		env.update(HOME=str(user), USERPROFILE=str(user), SESSION_MASTER_DIR=str(state), SESSION_MASTER_PID=str(os.getpid()),
 		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1",
-		           CLAUDE_CODE_OAUTH_TOKEN="subscription", FAKE_KIT=str(kit), FAKE_SYNC=str(sync),
+		           SESSION_MASTER_SERVER="off", CLAUDE_CODE_OAUTH_TOKEN="subscription", FAKE_KIT=str(kit), FAKE_SYNC=str(sync),
 		           FAKE_SESSION_ALPHA="0211a7af-e029-41ed-9da0-61a4cbf524e1", FAKE_SESSION_BETA="0211a7af-e029-41ed-9da0-61a4cbf524e2",
 		           PATH=str(bin_dir) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
 
@@ -95,7 +95,10 @@ def check_parallel_agents():
 			if failed:
 				return "FAIL", "%s: %s; seen %s" % (key, ", ".join(failed), json.dumps(seen)[:1500])
 		for repo, files in before.items():
-			if {n: t for n, t in FIXTURE.tree(repo).items() if "agent-status/" not in n} != files:
+			own = repo / ".smk" / ".gitignore"	# the kit's indexes and temporary files, hidden from git by their own .gitignore
+			if own.parent.exists() and "*" not in own.read_text(encoding="utf-8").split():
+				return "FAIL", ".smk of %s is not hidden from git" % repo.name
+			if {n: t for n, t in FIXTURE.tree(repo).items() if "agent-status/" not in n and not (n in (".smk", ".smk/.gitignore", ".smk/db", ".smk/tmp") or n.startswith((".smk/db/", ".smk/tmp/")))} != files:
 				return "FAIL", "files changed in " + repo.name
 	return "PASS", "two agent-run jobs in parallel, 11 isolation checks each, both repositories unchanged except their status folders"
 

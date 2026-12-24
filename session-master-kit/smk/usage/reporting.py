@@ -165,11 +165,12 @@ def _master_close(e):
 	return e.get("event") == "close" and _master_closure(e)
 
 
-def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
+def report_data(lo, hi, overlap=False, events=None, stats_rows=None, own=None):
 	"""All report numbers of the window [lo, hi) (epoch seconds) as {section: {metric: {label: value}}} + rates + overview.
 
 	With overlap, count the whole transcript run when it overlaps the window.
-	The dashboard can supply task events with reconciled tokens and its current stats rows."""
+	The dashboard can supply task events with reconciled tokens and its current stats rows. OWN collects, per category, the tokens
+	of the task events that no run produced."""
 	inw = lambda t: t is not None and lo <= t < hi
 	num = M._num	# one facade lookup instead of one per number
 	evs = events if events is not None else (M.ledger_events(False) if os.path.exists(M.ledger_path()) else [])
@@ -221,6 +222,8 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None):
 				add("task", m, label(n), v)
 				add("category", m, cat(n), v)
 				add("kit", m, e.get("kit") or "before 10.2.0", v)
+			if own is not None and not e.get("_run_source") and int(num(e.get("tokens"))) > 0:
+				own[cat(n)] = own.get(cat(n), 0) + int(num(e.get("tokens")))
 			est = e.get("_run_usd")	# dashboard transcript or native message cost, including cache and output
 			names = e.get("_run_unpriced")
 			if est is None:

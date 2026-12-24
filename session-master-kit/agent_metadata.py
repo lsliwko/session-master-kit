@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import cached_property
 import os
 import re
+import time
 
 M = globals().get("M")
 NOT_RECORDED = "not recorded"
@@ -31,13 +32,25 @@ def text_fields(text):
 	return fields
 
 
+_HEADERS = {}	# path -> (inode, size, mtime_ns, ctime_ns) and the fields read from the file then
+_SETTLE = 2.0	# a file written just now could change again within the timestamp granularity: not kept
+
+
 def _header(path):
-	"""Read the metadata fields from the beginning of a brief or status file."""
+	"""Read the metadata fields from the beginning of a brief or status file; an unchanged file is not read again."""
 	try:
+		st = os.stat(path)
+		stamp = st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+		hit = _HEADERS.get(path)
+		if hit is not None and hit[0] == stamp:
+			return dict(hit[1])
 		with open(path, encoding="utf-8-sig", errors="replace") as f:
-			return text_fields(f.read(16384))
+			fields = text_fields(f.read(16384))
 	except OSError:
 		return {}
+	if time.time() - st.st_mtime > _SETTLE:
+		_HEADERS[path] = stamp, fields
+	return dict(fields)
 
 
 def _key(value):

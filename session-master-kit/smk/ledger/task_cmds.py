@@ -128,7 +128,7 @@ def list_task_waits():
 
 
 @facts_cache.on()
-def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False):
+def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False, joint={}):	# joint: {task number: state of its joint review}, read only
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
 	project keeps only that project's entries; paused_only lists just the paused open tasks; unassigned (10.10.0) keeps only
@@ -174,7 +174,8 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 		if not (full or flat) and (replay.is_paused(e) or replay.is_prerelease(e) or replay.is_postrelease(e)):
 			reason = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", entries.q_field(e, "Status"))
 			extra = f" (+{entries.amendment_count(e)} extra)" if entries.amendment_count(e) else ""
-			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}{summary}")
+			tag = f" ({joint[entries.t_num(e)]})" if entries.t_num(e) in joint else ""
+			groups.setdefault(reason, []).append(f"T{entries.t_num(e)} {entries.q_title(e)[:40]}{extra}{summary}{tag}")
 			continue
 		tid = entries.t_num(e)
 		status = entries.q_field(e, "Status")
@@ -209,12 +210,12 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 			hint += f" | {hold['reason']}{labels.get(tid, '')} — {hold['retry_when']}"
 		if full:
 			print(display + (f"- BLOCKED: {block}\n" if block else "") + (f"- waits: {refs}\n" if refs else "")
-			      + (f"- {hint}\n" if hint else ""))
+			      + (f"- {hint}\n" if hint else "") + (f"- {joint[tid]}\n" if tid in joint else ""))
 		else:
 			print(f"T{entries.t_num(e)} [{'blocked' if block else state}] {entries.q_title(e)} | {entries.q_field(e, 'Task')[:110]}"
 			      + (f" | +{entries.amendment_count(e)} extra instructions (t-show {entries.t_num(e)})" if entries.amendment_count(e) else "")
 			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e) + summary
-			      + (" | " + hint if hint else ""))
+			      + (" | " + hint if hint else "") + (" | " + joint[tid] if tid in joint else ""))
 	for reason, items in groups.items():
 		print(f"[{reason[:100]}] {len(items)}: " + "; ".join(items))
 	if show_all:

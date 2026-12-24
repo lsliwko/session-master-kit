@@ -664,7 +664,7 @@ def apply_role_limits(state, project, config, provider, limits, P):
 		return doc
 
 	os.makedirs(state, exist_ok=True)
-	PC.state_files().update_json(os.path.join(state, "general-settings.json"), change, indent=2)
+	P.update_saved_settings(state, change)
 	if "master" not in limits:
 		return None
 	return move_host_window(project, config, provider, P.role_limit(provider, "master", config, P.saved_settings(state, config))["tokens"], P)

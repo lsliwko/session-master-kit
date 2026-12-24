@@ -57,6 +57,11 @@ def _alive(pid):
 		done, _ = os.waitpid(pid, os.WNOHANG)
 		return done == 0
 	except ChildProcessError:
+		pass
+	try:	# nor is a zombie of another parent (Linux): nobody may reap it for a long time
+		with open("/proc/%d/stat" % pid, "rb") as f:
+			return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+	except OSError:
 		return True
 
 
@@ -156,8 +161,8 @@ class Services(unittest.TestCase):
 			self.kill(pid)
 
 	def kill(self, pid):
-		"""Kill PID from a helper process and wait (at most 10 s) until it is gone: the fixture's programs are detached
-		grandchildren, which the test runner's signal guard does not let this process signal."""
+		"""Kill PID from a helper process and wait (at most 60 s) until it has ended, gone or a zombie: the fixture's programs are
+		detached grandchildren, which the test runner's signal guard does not let this process signal."""
 		if os.name == "nt":	# signal 0 is Ctrl+C for the whole console there
 			subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=30)
 			subprocess.run([sys.executable, "-I", "-c", "import sys, time\nsys.path.insert(0, sys.argv[2])\nfrom smk.base import platform_compat as PC\n"
@@ -165,9 +170,10 @@ class Services(unittest.TestCase):
 			                str(pid), self.K], timeout=30)
 			return
 		subprocess.run([sys.executable, "-I", "-c", "import os, sys, time\npid = int(sys.argv[1])\ntry:\n\tos.kill(pid, int(sys.argv[2]))\n"
-		                "except OSError:\n\tpass\nend = time.time() + 10\nwhile time.time() < end:\n\ttry:\n\t\tos.kill(pid, 0)\n"
-		                "\texcept OSError:\n\t\tbreak\n\ttime.sleep(0.02)",
-		                str(pid), str(int(getattr(signal, "SIGKILL", 9)))], timeout=30)
+		                "except OSError:\n\tpass\nend = time.time() + 60\nwhile time.time() < end:\n\ttry:\n\t\tos.kill(pid, 0)\n"
+		                "\texcept OSError:\n\t\tbreak\n\ttry:\n\t\twith open('/proc/%d/stat' % pid, 'rb') as f:\n"
+		                "\t\t\tif f.read().rsplit(b')', 1)[1].split()[0] == b'Z':\n\t\t\t\tbreak\n\texcept OSError:\n\t\tpass\n\ttime.sleep(0.02)",
+		                str(pid), str(int(getattr(signal, "SIGKILL", 9)))], timeout=90)
 
 	def run_k(self, *args, stdin=None, env=None):
 		"""Run master.py ARGS; return (exit code, output)."""

@@ -2,7 +2,7 @@
 
     SMK_OLD_KIT=<folder of an older kit> python3 -I tests/integration/check_ledger_equal.py
 
-Without SMK_OLD_KIT the check uses the released kit of the update check (SKIP when it is missing). Two projects get the same generated
+Without SMK_OLD_KIT the check prints SKIP. Two projects get the same generated
 sequence of write commands (tasks, questions, answers, tokens, pauses, blocks, releases) until the ledger holds at least MIN_EVENTS events;
 then read commands (lists, shows, histories, statistics, reports) run on isolated copies of the final state. The comparison uses
 the original command order and the state trees (ledger, views, chats) captured before any reads.
@@ -202,8 +202,7 @@ def _differences(res, say):
 
 def _shard(label):
 	"""Return the normalized replay for the parent comparison."""
-	from check_update_package import _old_root
-	old = L.kit_folder(_old_root())
+	old = L.kit_folder(L.older_kit())
 	return json.dumps(_side(old if label == "old" else NEW))
 
 
@@ -215,10 +214,9 @@ def _merge(parts):
 
 
 def _check():
-	"""Integration check: the released flat kit and this kit give the same results and the same ledger files."""
-	from check_update_package import _old_root
+	"""Integration check: the older kit and this kit give the same results and the same ledger files."""
 	lines = []
-	total = compare(L.kit_folder(_old_root()), lines.append)
+	total = compare(L.kit_folder(L.older_kit()), lines.append)
 	assert not total, "\n".join(lines)
 	return "%s" % lines[0]
 

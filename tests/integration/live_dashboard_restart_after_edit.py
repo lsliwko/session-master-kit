@@ -62,6 +62,22 @@ def stop_restarted(project, origin):
 	raise AssertionError("replacement dashboard still listening after shutdown")
 
 
+def wait_for_guard(kit):
+	"""Wait until the guard of the replaced server has ended: it writes into the project until then."""
+	sys.path.insert(0, str(kit))
+	try:
+		from smk.base import platform_compat
+	finally:
+		sys.path.pop(0)
+	path = os.path.realpath(kit / "dashboard.py")
+	for _ in range(300):
+		if not any("server-guard" in (row["cmd"] or "") and platform_compat.names_path(row["cmd"], path)
+		           for row in platform_compat.list_processes()):
+			return
+		time.sleep(.1)
+	raise AssertionError("the server guard still runs")
+
+
 with tempfile.TemporaryDirectory() as project:
 	os.environ["SESSION_MASTER_STATE_ROOT"] = os.path.join(project, "state-root")	# the dashboard creates its state folder here
 	kit = Path(project) / "session-master-kit"
@@ -104,3 +120,4 @@ with tempfile.TemporaryDirectory() as project:
 			server.terminate()
 			server.wait(timeout=10)
 			stop_restarted(project, origin)
+			wait_for_guard(kit)

@@ -27,7 +27,8 @@ def check_projects():
 		config_path.write_text(json.dumps(config))
 		env = {k: v for k, v in os.environ.items() if not any(x in k for x in ("MASTER", "PROJECT_DIR", "RAG_DIR", "CODE_SEARCH", "SMK_", "SESSION_ID"))}
 		env.update(HOME=str(base), USERPROFILE=str(base), SESSION_MASTER_DIR=str(state), SESSION_MASTER_PID=str(os.getpid()),
-		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1")
+		           MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1", MASTER_NO_BUILD_CHECK="1",
+		           SESSION_MASTER_SERVER="off")
 
 		def run(tool, *args, cwd=home, options=None):
 			"""Use only the copied kit and synthetic fixture directories."""
@@ -49,11 +50,16 @@ def check_projects():
 			assert "[extra]" in run(tool, op, query, cwd=code)
 			out = run(tool, op, query, "--project", "all")
 			assert "[home]" in out and "[extra]" in out, out
-		assert sorted(n for n in (p.relative_to(code).as_posix() for p in code.rglob("*")) if not n.startswith("docs/agent-status")) == ["docs", "docs/guide.md", "src", "src/sample.py"]
+		assert "*" in (code / ".smk" / ".gitignore").read_text(encoding="utf-8").split(), ".smk is not hidden from git"
+		assert sorted(n for n in (p.relative_to(code).as_posix() for p in code.rglob("*")) if not n.startswith("docs/agent-status") and not (n in (".smk", ".smk/.gitignore", ".smk/db", ".smk/tmp") or n.startswith((".smk/db/", ".smk/tmp/")))) == ["docs", "docs/guide.md", "src", "src/sample.py"]
 		run("master", "t-add", "--title", "Home task", "details")
 		run("master", "q-add", "--title", "Home question", "details")
 		run("master", "t-add", "--title", "Script task", "details")
-		env["MASTER_TASK_PROJECT"] = "Explicit label"
+		env["MASTER_TASK_PROJECT"] = "Explicit label"	# with a project list an unknown label is refused
+		refused = subprocess.run([sys.executable, "-I", str(kit / "master.py"), "t-add", "--title", "Refused task", "details"], cwd=home, env=env,
+		                         text=True, capture_output=True, timeout=15)
+		assert refused.returncode and "unknown project 'Explicit label'" in refused.stderr, (refused.returncode, refused.stderr)
+		env["MASTER_TASK_PROJECT"] = "extra"
 		run("master", "t-add", "--title", "Override task", "details")
 		run("master", "q-add", "--title", "Override question", "details")
 		del env["MASTER_TASK_PROJECT"]
@@ -63,17 +69,19 @@ def check_projects():
 		snap = json.loads(run("dashboard", "--json"))
 		assert snap["project"] == "Fixture Home", snap["project"]
 		tasks = {row["title"]: row["project"] for row in snap["tasks_detail"]}
+		assert "Refused task" not in tasks, tasks
 		questions = {row["title"]: row["project"] for row in snap["questions_detail"]}
 		assert [tasks[name] for name in ("Home task", "Script task", "Override task", "Standalone task")] == [
-			"Fixture Home", "Fixture Home", "Explicit label", "Fixture Home"], tasks
+			"Fixture Home", "Fixture Home", "extra", "Fixture Home"], tasks
 		assert [questions[name] for name in ("Home question", "Override question", "Standalone question")] == [
-			"Fixture Home", "Explicit label", "Fixture Home"], questions
+			"Fixture Home", "extra", "Fixture Home"], questions
 		config_path.write_text(json.dumps({"project_name": "extra", "projects": config["projects"]}))
 		run("master", "t-add", "--title", "Named home", "details")
 		run("master", "t-add", "--project", "extra", "--title", "Registered target", "details")
 		snap = json.loads(run("dashboard", "--json"))
 		tasks = {row["title"]: (row["project"], row["project_id"]) for row in snap["tasks_detail"]}
-		assert tasks["Named home"] == ("extra", "home") and tasks["Registered target"] == ("extra", "extra"), tasks
+		# "extra" is another project's key: it stays with that project, and the home of that name is listed as "home"
+		assert tasks["Named home"] == ("home", "home") and tasks["Registered target"] == ("extra", "extra"), tasks
 		config_path.write_text("{}")
 		run("master", "t-add", "--title", "Unnamed home", "details")
 		snap = json.loads(run("dashboard", "--json"))

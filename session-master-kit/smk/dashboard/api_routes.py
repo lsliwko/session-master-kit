@@ -182,10 +182,8 @@ def _send(handler, status, body, content_type, headers=None):
 
 
 def _send_json(handler, status, payload, headers=None):
-	"""Write PAYLOAD as compact JSON."""
-	body = bytearray()
-	for chunk in api_core.json_chunks(payload):
-		body.extend(chunk)
+	"""Write PAYLOAD (a value, or the bytes of one that is encoded already) as compact JSON."""
+	body = payload if isinstance(payload, bytes) else api_core.encode_json(payload)
 	_send(handler, status, body, "application/json; charset=utf-8", headers)
 
 
@@ -271,7 +269,9 @@ def _project_read(fn, ctx, query, args):
 		return fn(ctx, query, *args)
 	row = rows[selected]
 	if fn is api_reads.get_panels:
-		return dict(machine.aggregate(ctx, query, row), machine_projects=machine.names(home, rows))
+		answer = machine.aggregate(ctx, query, row)
+		answer["machine_projects"] = machine.names(home, rows)
+		return answer
 	if fn in (api_reads.get_tasks, api_reads.get_questions, api_reads.get_panel):
 		spec = args[0] if args else "tasks" if fn is api_reads.get_tasks else "questions"
 		return machine.panels(row, [spec])[spec]
@@ -318,11 +318,14 @@ def handle(handler, method, ctx):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
 				return
-			ver = api_core.version_of(data)
+			body = data.encode() if isinstance(data, api_core.Panels) else api_core.encode_json(data)	# once, for the tag and the answer
+			ver = api_core.version_tag(body)
 			if handler.headers.get("If-None-Match") == ver:
 				_send(handler, 304, b"", "application/json; charset=utf-8", {"ETag": ver})
 				return
-			_send_json(handler, 200, {"ok": True, "data": data, "version": ver}, {"ETag": ver})
+			answer = b'{"ok":true,"data":%s,"version":%s}' % (body, api_core.encode_json(ver))
+			api_core._check_size(len(answer))
+			_send_json(handler, 200, answer, {"ETag": ver})
 			return
 		origin = handler.headers.get("Origin") or ""
 		port = handler.server.server_port

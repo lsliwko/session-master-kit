@@ -12,8 +12,8 @@ import tempfile
 import time
 from smk.base import signals, timefmt
 from smk.project import agent_env
-from smk.session import identity, observations, processes, running
-from smk.agents import launch, registry, results, status_files, workdirs
+from smk.session import identity, locking, observations, processes, running
+from smk.agents import launch, registry, results, status_files, test_changes, workdirs
 from smk.project import folders
 
 
@@ -58,7 +58,10 @@ def _environment(root, work, index):
 def _record(job, fields, reopen=False, new_run=None, expected_run=None):
 	"""Update the same run under the registry lock and reopen its status for a successor."""
 	with open(M.GUARD, "a+") as guard:
-		M.lock_ex(guard)
+		if new_run:	# a start waits out a busy lock
+			locking.start_retry(M.lock_ex, guard)
+		else:
+			M.lock_ex(guard)
 		rows = M.read_procs()
 		entry = next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("agent") == job), None)
 		if entry is None or (expected_run is not None and entry.get("run_id") != expected_run):
@@ -90,7 +93,7 @@ def _record(job, fields, reopen=False, new_run=None, expected_run=None):
 			                       lambda match: match[1] + model + ")", entry["what"])
 		M.write_procs(rows)
 		if new_run or fields.get("worker_pid"):
-			registry.observe_run(entry, rows)
+			locking.start_retry(registry.observe_run, entry, rows)
 		return entry
 
 
@@ -123,6 +126,7 @@ def _publish(entry, mirror=None, recovering=False):
 			M.PC.state_files().append_jsonl(history, [row], fsync=True)
 		if mirror and mirror.resolve() != history.resolve():
 			M.PC.state_files().append_jsonl(mirror, [row], fsync=True)
+	test_changes.report(current, row)
 	if saved.get("tokens"):
 		from smk.ledger import field_cmds
 		charge = saved["tokens"][0]
@@ -467,6 +471,7 @@ def _run(opts, queued=()):
 			os.unlink(saved_log)
 			raise
 	M.P.write_atomic(str(prompt), rules + brief)
+	test_changes.keep_brief(work, brief.decode("utf-8-sig", errors="replace"))
 	if provider.AGENT_REQUIRES_STATUS:
 		if report.is_file():
 			report.replace(work / ("report-" + os.urandom(6).hex() + ".md"))

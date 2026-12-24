@@ -36,6 +36,13 @@ class Routes(unittest.TestCase):
 		self.assertEqual(reply["ok"], expected < 400)
 		return reply["data" if reply["ok"] else "error"]
 
+	def test_the_whole_answer_has_the_size_limit(self):
+		"""Data under the limit, the envelope around it over it: refused."""
+		from unittest import mock
+		_, _, raw = self.client.request("GET", "/api/v2/questions", {}, b"")
+		with mock.patch.object(sys.modules["smk.dashboard.api_core"], "MAX_JSON", len(raw) - 3):
+			self.call("GET", "/questions", expected=503)
+
 	def test_cli_write(self):
 		"""A cached list, CLI block, and direct detail agree before the lifetime expires."""
 		self.call("GET", "/questions")

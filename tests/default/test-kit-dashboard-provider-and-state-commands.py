@@ -50,6 +50,12 @@ class DashboardCommands(unittest.TestCase):
 
 	def setUp(self):
 		"""Capture console output and replace the command runner and dashboard master environment."""
+		def unguarded(cli, argv, state, project, port, env, log):
+			"""Start the server without its guard (test-kit-server-guard.py covers the guard)."""
+			return CLI.ownership.launch(argv, state, project, port, timeout=15, env=env), ""
+		guard = patch.object(CLI.server_guard, "launch", unguarded)
+		guard.start()
+		self.addCleanup(guard.stop)
 		self.out = io.StringIO()
 		redirect = contextlib.redirect_stdout(self.out)
 		redirect.__enter__()

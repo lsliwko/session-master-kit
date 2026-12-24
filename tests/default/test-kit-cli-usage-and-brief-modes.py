@@ -172,6 +172,65 @@ class MergePatches(Iso):
 		self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "outside.txt")))
 
 
+	def recursive(self, name, rel, old, new, body):
+		"""A patch as `diff -ruN base kit` writes it; OLD/NEW False = the file does not exist on that side (epoch date)."""
+		date = lambda exists: "2026-05-01 10:00:00" if exists else "1970-01-01 01:00:00"
+		head = "diff -ruN -x __pycache__ base/%s kit/%s\n--- base/%s\t%s\n+++ kit/%s\t%s\n" % (rel, rel, rel, date(old), rel, date(new))
+		return self.patch(name, head.encode() + body)
+
+	def test_recursive_diff_patches(self):
+		"""Recursive diffs are merged, with added, removed and empty files."""
+		self.put(self.proj, "unit.py", b"A = 1\n")
+		self.put(self.proj, "old.txt", b"old\n")
+		self.put(self.proj, "empty.txt", b"")
+		patches = [self.recursive("change", "unit.py", True, True, b"@@ -1 +1 @@\n-A = 1\n+A = 2\n"),
+		           self.recursive("add", "new.txt", False, True, b"@@ -0,0 +1 @@\n+new\n"),
+		           self.recursive("drop", "old.txt", True, False, b"@@ -1 +0,0 @@\n-old\n"),
+		           self.recursive("fill", "empty.txt", True, True, b"@@ -0,0 +1 @@\n+full\n"),
+		           self.patch("zero", b"--- a/zero.txt\n+++ b/zero.txt\n@@ -0,0 +1 @@\n+zero\n")]
+		r = self.run_master("merge-patches", self.proj, *patches, "--dry-run")
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn("would merge 5 patch(es), 5 changed file(s)", r.stdout)
+		self.assertEqual((self.contents("unit.py"), self.contents("old.txt")), (b"A = 1\n", b"old\n"))
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "new.txt")))
+		r = self.run_master("merge-patches", self.proj, *patches)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual([self.contents(n) for n in ("unit.py", "new.txt", "empty.txt", "zero.txt")], [b"A = 2\n", b"new\n", b"full\n", b"zero\n"])
+		self.assertFalse(os.path.exists(os.path.join(self.proj, "old.txt")))
+		bad = self.recursive("bad", "unit.py", True, True, b"@@ -1 +1 @@\n-A = 2\n+A = (\n")
+		r = self.run_master("merge-patches", self.proj, bad, "--dry-run")
+		self.assertIn("py_compile failed for unit.py", r.stderr)
+
+	def test_keep_both_files_merge(self):
+		"""Files that both sides extend keep both additions."""
+		log = b"# Log\n\n## 2\n\n- base\n\n## 1\n\n- first\n"
+		for name in ("CHANGELOG.md", "notes.txt"):
+			self.put(self.proj, name, log)
+		def entry(name, rel, line):
+			"""Build one change that adds a line under the same heading."""
+			return self.recursive(name, rel, True, True, b"@@ -3,4 +3,5 @@\n ## 2\n \n - base\n+" + line + b"\n \n")
+		r = self.run_master("merge-patches", self.proj, entry("one", "CHANGELOG.md", b"- one"), entry("two", "CHANGELOG.md", b"- two"))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.contents("CHANGELOG.md"), log.replace(b"- base\n", b"- base\n- one\n- two\n"))
+		# a file that is not in copies.keep_both still stops
+		r = self.run_master("merge-patches", self.proj, entry("three", "notes.txt", b"- one"), entry("four", "notes.txt", b"- two"))
+		self.assertIn("notes.txt: conflict", r.stderr)
+		self.assertEqual(self.contents("notes.txt"), log)
+		# two different texts for one line of a keep_both file are a conflict, not a merge
+		def text(name, line):
+			"""Build one change that replaces a changelog line."""
+			return self.recursive(name, "CHANGELOG.md", True, True, b"@@ -5 +5 @@\n-- base\n+" + line + b"\n")
+		before = self.contents("CHANGELOG.md")
+		r = self.run_master("merge-patches", self.proj, text("five", b"- five"), text("six", b"- six"))
+		self.assertIn("CHANGELOG.md", r.stderr)
+		self.assertNotEqual(r.returncode, 0)
+		self.assertEqual(self.contents("CHANGELOG.md"), before)
+		# the epoch date says the file is new: an existing one is refused, its text is not put in front
+		r = self.run_master("merge-patches", self.proj, self.recursive("again", "CHANGELOG.md", False, True, b"@@ -0,0 +1 @@\n+new\n"))
+		self.assertIn("expected a new file", r.stderr)
+		self.assertEqual(self.contents("CHANGELOG.md"), before)
+
+
 class BriefModes(Iso):
 	"""T96: --register-only and --write."""
 

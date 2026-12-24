@@ -170,4 +170,12 @@ r = server()
 time.sleep(3)
 ok(r.returncode == 0 and [t for t in titles() if t[0] == "waits"], "after the repair the waiting write is saved: %s" % (r.stdout + r.stderr)[-300:])
 ok(len(logs) <= 20, "start logs kept: %d" % len(logs))
+# a state folder nothing has made yet: the first write makes it and runs, it does not wait
+server("--stop")
+FRESH = dict(ENV, SESSION_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"), CLAUDE_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"))
+r = subprocess.run([sys.executable, "-I", MASTER, "t-add", "--title", "first write", "details"], env=FRESH, cwd=PROJ, capture_output=True,
+                   text=True, timeout=180, stdin=subprocess.DEVNULL)
+ok(r.returncode == 0 and [t for t in titles() if t[0] == "first write"], "first write without a state folder: rc %d %s" % (r.returncode, r.stderr[-300:]))
+subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, "--stop"], env=FRESH, cwd=PROJ, capture_output=True, timeout=120,
+               stdin=subprocess.DEVNULL)
 sys.exit(1 if tkit.failures() else 0)

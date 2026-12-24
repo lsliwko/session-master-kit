@@ -304,7 +304,7 @@ def inbox(recipient=None, full=False):
 		print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
-def wait_for_posts(pid, provider=None, hours=2.0, other_after=600.0, every=5.0):
+def wait_for_posts(pid, provider=None, hours=2.0, other_after=600.0, every=5.0, due=None):
 	"""inbox-wait: wait until unread posts are there while the session PID is idle (a busy session sees them through its hooks);
 	dashboard posts count at once, others after OTHER_AFTER seconds. A host without activity data counts as idle.
 	Return 0 (posts printed), 3 (nothing within HOURS) or 4 (the session ended)."""
@@ -314,6 +314,10 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=600.0, every=5.0):
 		if not processes.alive(pid):
 			print(f"session {pid} ended")
 			return 4
+		started = due() if due else []
+		if started:
+			print("started: batch %s (master.py batch)" % ", ".join(map(str, started)))
+			return 0
 		if P.session_activity(pid, provider) != "busy":
 			posts, cur = read_inbox()
 			lock, now = master_lock.read_lock(), time.monotonic()

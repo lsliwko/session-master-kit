@@ -25,21 +25,30 @@ from smk.ledger import records, revisions
 from smk.session import server_client
 
 
-def get_meta(ctx, _query):
-	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
-	the page frame appears at once while the first data collection after a start is still running."""
+def _project_lists():
+	"""The project names that the selectors and labels of the page use. The page reads /meta again when they change."""
 	name = api_panels._configured_name()
-	home, rows = machine.catalog()
-	installed = machine.names(home, rows)
-	local = {k: r["name"] for k, r in shared.M.PROJECTS.rows.items()} if getattr(shared.M, "PROJECTS", None) else {}
 	listed = shared.ledger.project_names()
 	return {
 		**({"project_names": [{"name": listed.label(r), "key": listed.key(r["key"]), "folder": bool(r["folder"]), "aliases": r["aliases"]}
 		                     for r in listed.rows]} if listed else {}),
-		"projects": {**local, **installed} if rows else local, "machine_projects": installed, "machine_home": home,
-		"project": shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG), "project_key": api_views._project_key(), "kit_version": ctx["kit_version"],
+		"projects": {k: r["name"] for k, r in shared.M.PROJECTS.rows.items()} if getattr(shared.M, "PROJECTS", None) else {},
+		"project": shared.P.home_project_name(shared.M.PROJECT, shared.M.CONFIG),
 		**({"project_name": name, "project_folder": os.path.basename(shared.M.PROJECT),
 		    "default_project": shared.ledger.dashboard_task_project()} if name else {}),
+	}
+
+
+def get_meta(ctx, _query):
+	"""Page bootstrap data: project, versions, server id, providers, panels and the option lists of every form. Reads no snapshot, so
+	the page frame appears at once while the first data collection after a start is still running."""
+	lists = _project_lists()
+	home, rows = machine.catalog()
+	installed = machine.names(home, rows)
+	return {
+		**lists, "projects_version": api_core.version_of(lists),
+		"projects": {**lists["projects"], **installed} if rows else lists["projects"], "machine_projects": installed, "machine_home": home,
+		"project_key": api_views._project_key(), "kit_version": ctx["kit_version"],
 		"server_id": ctx["server_id"], "page_version": api_core._page_assets()[0], "restart_error": ctx.get("restart_error", ""),
 		"repository_url": render.REPOSITORY_URL,
 		"refresh_seconds": provider_limits.REFRESH_SECONDS, "providers": api_core._provider_list(),
@@ -100,13 +109,20 @@ def _panel_snapshot(query, ids, ctx):
 			probes = {}
 			if source is not None:
 				ctx["sqlite_probes"] = (source, probes)
-		if project not in probes:
-			probes.setdefault(project, metrics_sqlite._collect_sqlite_stats(project_id=project))
-		sqlite = probes[project]
+		sqlite = api_views.sqlite_probe(probes, project)
 		if "general_settings" not in snap:
 			snap = dict(snap, general_settings=settings._read_general_settings(search_only=True))
 		return dict(snap, sqlite=sqlite)
 	return _scope(api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot(), query, panels)
+
+
+def _projects_version():
+	"""The version entry of the project lists for a panel read; none when the lists cannot be built (the panels still answer)."""
+	try:
+		return {"projects_version": api_core.version_of(_project_lists())}
+	except Exception as ex:	# the next GET /meta reports the fault
+		api_core.internal_error("project lists", ex)
+		return {}
 
 
 def get_panels(ctx, query):
@@ -125,12 +141,17 @@ def get_panels(ctx, query):
 		raise
 	except Exception as ex:	# a failed collector: each requested panel gets the error entry and the page keeps its last data
 		snap, failure = None, ex
-	panels = {}
+	every = query.get("projects", [""])[0] == "all" and "project" not in query
+	panels, ready, found = {}, {}, None
 	for spec in ids:
 		try:
 			if snap is None:
 				raise failure
 			data = api_views.panel_data(snap, spec)
+			if every:
+				if found is None:
+					found = api_views.project_data(snap, ids, ctx) if shared.M.PROJECTS else {}
+				data = api_views.by_project(found, spec, data)
 		except api_core.ApiError as ex:
 			if spec != "projects":
 				raise
@@ -139,11 +160,16 @@ def get_panels(ctx, query):
 		except Exception as ex:	# one broken panel gets its own error entry; the others still answer
 			panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}
 			continue
-		ver = api_core.version_of(data)
-		panels[spec] = {"version": ver, "unchanged": True} if known.get(spec) == ver else {"version": ver, "data": data}
-	return {"generated_at": (snap or {}).get("generated_at"), "server_id": ctx.get("server_id"), "page_version": api_core._page_assets()[0],
+		body = api_core.encode_json(data)
+		ver = api_core.version_tag(body)
+		if known.get(spec) == ver:
+			panels[spec] = {"version": ver, "unchanged": True}
+		else:
+			panels[spec], ready[spec] = {"version": ver, "data": data}, body
+	return api_core.Panels({"generated_at": (snap or {}).get("generated_at"), "server_id": ctx.get("server_id"), "page_version": api_core._page_assets()[0],
 	        **({"machine_projects": machine.names(*machine.catalog())} if "tasks" in ids else {}),
-	        "restart_error": ctx.get("restart_error", ""), "panels": panels}
+	        **_projects_version(),
+	        "restart_error": ctx.get("restart_error", ""), "panels": panels}, ready)
 
 
 def get_panel(_ctx, _query, spec):

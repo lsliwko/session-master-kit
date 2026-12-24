@@ -117,6 +117,13 @@ def _git(value):
 	return None, 'expected "read-only", "deny" or "commit"; read-only applies'
 
 
+def _wait_minutes(value):
+	"""(VALUE, None) for minutes a batch waits, else (None, problem)."""
+	if type(value) in (int, float) and 0 <= value <= 525600:
+		return value, None
+	return None, "expected a number of minutes; the default applies"
+
+
 # name -> (value of an added project without it, check)
 SETTINGS = {
 	"tooling.busy": ((), _busy),
@@ -142,6 +149,13 @@ SETTINGS = {
 	"copies.ignore": (None, _names),
 	"copies.keep_both": (None, _names),
 	"copies.hardlink_readonly": (None, _names),
+	"batch.quiet_minutes": (10, _wait_minutes),
+	"batch.max_minutes": (60, _wait_minutes),
+	"batch.max_lines": (2000, _wait_minutes),
+	"batch.review": (False, _switch),
+	"batch.auto_check": (True, _switch),
+	"batch.check_test": (None, _command),
+	"batch.check_minutes": (10, _wait_minutes),
 }
 # settings of the home only that the guards read; checked like those above
 HOME_CHECKS = {"handover_file": (None, _text), "task_categories": (None, _texts), "question_categories": (None, _texts)}

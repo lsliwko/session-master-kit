@@ -9,8 +9,10 @@ import stat
 import subprocess
 import sys
 
+from smk.base import flat
 from smk.base import side_files
 from smk.base import platform_compat as PC
+from smk.copies.merge import _lines as _merge_lines, _too_costly, merge_file
 from smk.project import folders
 
 
@@ -52,14 +54,21 @@ def _hunk(lines, i):
 	return (start - bool(count), old, new), i
 
 
+def _epoch(line):
+	"""Whether the date of a ---/+++ line is the Unix epoch in any time zone: `diff -N` writes it for a file that does not exist."""
+	return bool(re.search(rb"\t(1969-12-31|1970-01-01) ", line))
+
+
 def _file_patches(data):
 	"""Yield paths, regular-file modes and hunks from plain or prefixed unified diffs."""
 	lines, i = _lines(data), 0
 	while i < len(lines):
-		if not lines[i].strip():
+		# The command line that `diff -r` puts before each file says nothing that the two headers do not say.
+		if not lines[i].strip() or (lines[i].startswith(b"diff ") and not lines[i].startswith(b"diff --git ")):
 			i += 1
 			continue
 		old = new = None
+		epochs = False, False
 		modes = {}
 		git_path = None
 		if lines[i].startswith(b"diff --git "):
@@ -80,26 +89,36 @@ def _file_patches(data):
 			if i + 1 >= len(lines) or not lines[i + 1].startswith(b"+++ "):
 				raise PatchError("missing +++ file header")
 			old, new = _header(lines[i]), _header(lines[i + 1])
+			epochs = _epoch(lines[i]), _epoch(lines[i + 1])
 			i += 2
 			if (old.startswith("a/") or old == "/dev/null") and (new.startswith("b/") or new == "/dev/null"):
 				old = old[2:] if old != "/dev/null" else None
 				new = new[2:] if new != "/dev/null" else None
 			else:
 				old, new = (None if p == "/dev/null" else p for p in (old, new))
+				# `diff -r base kit`: two folder names before one and the same path.
+				if old and new and old != new and old.partition("/")[2] and old.partition("/")[2] == new.partition("/")[2]:
+					old = new = old.partition("/")[2]
 		elif git_path and modes:
 			old = None if b"new file mode" in modes else git_path
 			new = None if b"deleted file mode" in modes else git_path
 		else:
 			raise PatchError("expected unified file header, got %r" % lines[i:i + 1])
-		# Only /dev/null may denote a missing side of a patch.
+		# Only /dev/null or an epoch date (below) may denote a missing side of a patch.
 		if old == "" or new == "":
 			raise PatchError("empty file path")
 		if (old and new and old != new) or (git_path is not None and (old or new) != git_path) or not (old or new):
 			raise PatchError("unsupported or inconsistent file paths")
 		hunks = []
+		first = i
 		while i < len(lines) and lines[i].startswith(b"@@ "):
 			hunk, i = _hunk(lines, i)
 			hunks.append(hunk)
+		if hunks and old and new:
+			if epochs[0] and re.match(rb"@@ -0,0 ", lines[first]):
+				old = None
+			elif epochs[1] and re.match(rb"@@ -\S+ \+0,0 ", lines[first]):
+				new = None
 		if not hunks and not modes:
 			raise PatchError("missing hunks for %s" % (old or new))
 		mode = modes.get(b"new file mode", modes.get(b"new mode"))
@@ -147,6 +166,19 @@ def _apply(data, hunks):
 	return b"".join(lines)
 
 
+def _keep_both(base, ours, hunks, style):
+	"""Three-way merge for a file of config copies.keep_both that an earlier patch already changed: BASE is the file in the target, OURS
+	the result so far, theirs BASE with HUNKS. None when the patch was not made from BASE or the two sides really conflict."""
+	try:
+		theirs = _apply(base, hunks)
+	except PatchError:
+		return None
+	if _too_costly(base, ours, theirs):
+		return None
+	merged, conflicts, _kept = merge_file(_merge_lines(base), _merge_lines(ours), _merge_lines(theirs), style=style)
+	return None if conflicts else b"".join(merged)
+
+
 def _plan(target, patches):
 	"""Build the original and resulting file states without modifying the target."""
 	original, result, sources = {}, {}, {}
@@ -158,10 +190,18 @@ def _plan(target, patches):
 				if rel not in original:
 					original[rel] = result[rel] = _read(path)
 				current = result[rel]
+				if current is None and new and hunks and hunks[0][0] == 0 and not hunks[0][1]:
+					old = None	# `@@ -0,0` for a file that does not exist
 				if (current is None) != (old is None):
 					raise PatchError("%s: expected %s file" % (rel, "a new" if old is None else "an existing"))
 				try:
-					data = _apply(current[0] if current else b"", hunks)
+					data = None
+					if old and new and current != original[rel] and original[rel]:
+						style = flat.submod("copies")._keep_both_style(rel, str(target))
+						if style:
+							data = _keep_both(original[rel][0], current[0], hunks, style)
+					if data is None:
+						data = _apply(current[0] if current else b"", hunks)
 					if new is None and data:
 						raise PatchError("deletion leaves content")
 				except PatchError as ex:
@@ -245,11 +285,23 @@ def _install(target, original, result, sources):
 	return len(changed)
 
 
+def _compile_check(result, sources, original):
+	"""The compile check of _install without a file: for --dry-run, which writes nothing."""
+	for rel, state in result.items():
+		if state is not None and rel.endswith(".py") and state != original[rel]:
+			try:
+				compile(state[0], rel, "exec", dont_inherit=True)
+			except (SyntaxError, ValueError) as ex:
+				raise PatchError("%s: py_compile failed for %s\n%s" % (sources[rel], rel, ex)) from ex
+
+
 def cli(_name, args):
+	"""Entry of `master.py merge-patches`: parse the arguments and merge the patches into the target."""
 	parser = argparse.ArgumentParser(prog="master.py merge-patches")
 	parser.add_argument("target", type=Path)
 	parser.add_argument("patches", nargs="+")
 	parser.add_argument("--forbid", action="append", default=[])
+	parser.add_argument("--dry-run", action="store_true")
 	options = parser.parse_args(args)
 	target = options.target.resolve()
 	try:
@@ -257,7 +309,12 @@ def cli(_name, args):
 			raise PatchError("target is not a directory: %s" % target)
 		original, result, sources = _plan(target, options.patches)
 		_check_terms(original, result, options.forbid)
-		count = _install(target, original, result, sources)
+		if options.dry_run:
+			_compile_check(result, sources, original)
+			count = sum(original[rel] != result[rel] for rel in result)
+		else:
+			count = _install(target, original, result, sources)
 	except (OSError, ValueError) as ex:
 		parser.exit(1, "merge-patches: %s\n" % ex)
-	print("merged %d patch(es), %d changed file(s); Python compile and forbidden-term checks passed" % (len(options.patches), count))
+	print("%s %d patch(es), %d changed file(s); Python compile and forbidden-term checks passed" % (
+		"dry run, nothing written: would merge" if options.dry_run else "merged", len(options.patches), count))

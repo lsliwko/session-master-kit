@@ -169,8 +169,9 @@ class Edge(base.Edge):
 		self.assertEqual(rc, 0)
 		self.assertIn("no doc index", out)
 		self.assertIn("no code index", out)
-		rag = os.path.join(self.state, "rag")
-		os.makedirs(rag)
+		from smk.project import folders
+		rag = folders.index_folder(proj, self.state)	# the folder the kit reads: .smk/db of the project
+		os.makedirs(rag, exist_ok=True)
 		c = sqlite3.connect(os.path.join(rag, "docs.sqlite"))
 		c.execute("create table chunks(path text, l1 int, heading text, text text)")
 		c.executemany("insert into chunks values(?,?,?,?)", [("a.md", 1, "H1", "alpha"), ("a.md", 5, "H2", "beta")])

@@ -84,7 +84,7 @@ from smk.providers.environment import (  # noqa: F401
 )
 from smk.providers.models import (  # noqa: F401
 	family_tier, FAMILY_WORDS, infer_provider_from_model, known_models, KNOWN_PROVIDER_MODELS, MODEL_FAMILIES, model_family, MODEL_SUFFIX_RE,
-	model_tier_efforts, model_tiers, parse_model_tier, premium_tier, _REPORTED_TIER_EFFORTS, resolve_model_tier, saved_settings, self_compaction_on, _tier_entries,
+	model_tier_efforts, model_tiers, parse_model_tier, premium_tier, _REPORTED_TIER_EFFORTS, resolve_model_tier, read_or_keep, saved_settings, self_compaction_on, update_saved_settings, _tier_entries,
 	tier_gaps, tier_model_warnings, validate_effort,
 )
 from smk.providers.protocol import (  # noqa: F401

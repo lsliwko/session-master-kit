@@ -40,5 +40,15 @@ if _me is not None and vars(_me) is globals():
 
 if __name__ == "__main__":
 	from smk.cli import command_errors
+	if "--generation" in sys.argv:	# a server started for a record: one without a guard gets one
+		from smk.session import server_guard
+		_env = {k: v for k, v in os.environ.items() if k != "SESSION_MASTER_REPLACEMENT_READY"}
+		_state = _KL.kit_state(_KIT)
+		server_guard.adopt(os.path.join(_KIT, "kit_cli.py"), [sys.executable, "-I", os.path.join(_KIT, "dashboard.py")], _state,
+		                   os.path.dirname(_KIT), _env, os.path.join(_state, "dashboard-auto.log"))
 	with command_errors():
-		sys.exit(forward.main())
+		code = forward.main()
+		if not code and "--generation" in sys.argv:	# a normal end (page, Ctrl-C, replaced): its guard does not start it again
+			from smk.session import server_guard
+			server_guard.ended(_KL.kit_state(_KIT))
+		sys.exit(code)

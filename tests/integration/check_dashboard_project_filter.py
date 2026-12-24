@@ -116,10 +116,10 @@ const cache = await js(`(() => { const v = ${VIEW}, was = v.panels.tasks, out = 
   v.panels.tasks = { ...was, data: { ...v.loaded('tasks'), open: v.loaded('tasks').open.map(t => ({ ...t, title: t.title + ' new' })) } }; out.fresh = titles();
   v.panels.tasks = was;
   const context = v.loaded('context'); v.layout.opts.context = { ...v.layout.opts.context, project: 'Alpha Game' };
-  v.panels['context' + v.projectParam('context')] = { data: context }; out.other = v.d('context') === context;
+  const own = v.d('context'); out.other = own.context.subagents.every(a => a.project_id === 'alpha') && own.master.name === context.master.name;
   delete v.layout.opts.context.project; return out; })()`);
 check('one result per loaded data and choice', cache.same && same(cache.choice.sort(), ['alpha review', 'alpha task']) && same(cache.back, ['beta task']) && same(cache.fresh, ['beta task new']), cache);
-check('a panel without rows of projects gets its data as loaded', cache.other === true, cache);
+check('another panel narrows its loaded rows', cache.other === true, cache);
 await js(`(() => { const q = ${VIEW}.loaded('questions').other.find(x => x.title === 'alpha done'); q.was = [q.turn, q.read]; q.turn = 'answered'; q.read = false; })()`);
 // The other fields of the loaded data stay under a choice.
 const kept = await js(`(() => { const v = ${VIEW}, was = [v.panels.tasks, v.panels.questions];
@@ -178,14 +178,13 @@ s = await state();
 check('bookmarks of another project are hidden', same(s.questions, []) && s.qhead === 'Questions · 0', s);
 await js(`${VIEW}.setOpt('questions', 'onlyBookmarks', false)`);
 
-// The page-wide list still asks every other panel for the project, never the tasks or questions.
+// The page-wide list and a panel's own choice work on the loaded data.
 requests = []; await pick(GSEL, 'Alpha Game'); await sleep(2500);
 s = await state();
 check('page-wide list filters both panels', same(s.questions, expected['Alpha Game']) && s.thead === 'Open tasks (2)' && s.tsel === 'Alpha Game', s);
-check('page-wide list reads other panels for the project', panelReads().some(r => /ids=[^&]*context/.test(r) && r.includes('project=alpha')) && !forProject().length, panelReads());
-// Another panel's own choice is still a request.
+check('page-wide list sends no panel request', !panelReads().length, panelReads());
 requests = []; await js(`${VIEW}.setOpt('context', 'project', 'Beta Search')`); await sleep(1500);
-check('another panel still asks for its project', panelReads().some(r => r.includes('project=beta')), panelReads());
+check('another panel\'s choice sends no panel request', !panelReads().length, panelReads());
 
 // Reload keeps the choice; a timer refresh keeps it too; also with only the digest the server saved.
 for (const forget of [false, true]) {

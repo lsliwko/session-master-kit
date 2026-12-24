@@ -119,6 +119,16 @@ class TestOutputStyle(unittest.TestCase):
 		self.assertEqual(len(self.written), 1)
 		self.assertFalse(self.user.exists())
 
+	def test_read_only_file_is_not_replaced(self):
+		"""A read-only settings file is refused, as for the cache lifetime."""
+		write(self.local, {"other": 1})
+		os.chmod(self.local, 0o444)
+		self.addCleanup(os.chmod, self.local, 0o644)
+		before = self.local.read_bytes()
+		with self.assertRaisesRegex(OSError, "read-only"):
+			CLAUDE.apply_output_style(str(self.project), self.write_atomic)
+		self.assertEqual(self.local.read_bytes(), before)
+
 	def test_apply_creates_missing_file(self):
 		"""A missing local settings file is created with the style only."""
 		self.assertEqual(CLAUDE.apply_output_style(str(self.project), self.write_atomic), [(None, "Concise")])

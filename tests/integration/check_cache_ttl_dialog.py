@@ -62,6 +62,42 @@ answer = async (m, u, body) => { if (m === 'POST') posts.push(body); return {mes
         self.assertEqual(got["calls"], [{"limits": {"master_cache": None}}] + 4 * [{"limits": {"master_cache": "1h"}}])
         self.assertEqual(got["after"], ["1h", "1h", "1h", "ok", False])
 
+    def test_reopened_at_once(self):
+        """A dialog reopened before the refresh ended shows what was saved."""
+        script = """
+const p = page();
+const rows = (master, agent) => [['master', master], ['agent', agent]].map(([role, chosen]) =>
+  ({role: role, value: 1, label: role, cache: {offered: true, chosen: chosen}}));
+const settings = {settings: {}, providers: [{id: 'x', limits: rows(null, null), instructions: '', low_below_pct: 20, low_below_saved: 20}]};
+p.d = () => settings;
+p.openModal = function (kind, data) { this.modal = Object.assign({kind: kind}, data); };
+p.closeModal = () => {}; p.refresh = () => {}; p.toast = () => {}; p.isDirty = () => true; p.percentError = () => ''; p.$nextTick = f => f();
+let server = [null, null];
+answer = async (m, u, body) => {
+  if (m === 'POST') { const l = body.limits; if ('master_cache' in l) server[0] = l.master_cache; if ('agent_cache' in l) server[1] = l.agent_cache; }
+  return {message: 'ok', limits: rows(server[0], server[1])};
+};
+const open = () => { p.openRules(p.d('providers').providers[0]); return p.modal.limits.map(r => r.cacheValue); };
+(async () => {
+  const seen = [];
+  for (const [master, agent] of [['1h', ''], ['1h', '5m'], ['5m', '1h'], ['', '']]) {
+    open();
+    p.modal.limits[0].cacheValue = master; p.modal.limits[1].cacheValue = agent;
+    await p.submitRules(false);
+    seen.push(open());
+  }
+  p.modal.rule.instructions = 'x'; p.modal.rule.low_below_pct = '';
+  await p.submitRules(false);
+  open();
+  seen.push([p.modal.rule.instructions, p.modal.rule.low_below_pct]);
+  await p.applyCache(Object.assign(p.modal.limits[0], {cache: {recommended: '1h'}}));
+  seen.push(open());
+  print(seen);
+})();"""
+        out = subprocess.run(["node", "-", APP], input=HARNESS + script, capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), [["1h", ""], ["1h", "5m"], ["5m", "1h"], ["", ""], ["x", ""], ["1h", ""]])
+
 
 def check_dialog():
     """The dialog test as one check of tests/integration/run.py."""

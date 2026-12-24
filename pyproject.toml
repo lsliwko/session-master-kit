@@ -26,4 +26,4 @@ version = { file = "session-master-kit/VERSION" }
 "share/session-master-kit" = ["VERSION", "CHANGELOG.md"]
 
 [tool.setuptools.package-data]
-session_master_kit = ["*.py", "*.sh", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "templates/smk-self-compact/opencode/*.js", "templates/smk-self-compact/copilot/*.mjs", "templates/compact-on-request/*.md", "templates/compact-on-request/.claude-plugin/*.json", "templates/compact-on-request/hooks/*", "templates/compact-on-request/tests/*", "providers/*.py", "smk/**/*.py", "assets/v2/*.js", "assets/v2/*.css", "assets/v2/*.html"]
+session_master_kit = ["*.py", "*.sh", "*.cmd", "*.bat", "VERSION", "favicon.png", "templates/*.md", "templates/*.json", "templates/smk-self-compact/opencode/*.js", "templates/smk-self-compact/copilot/*.mjs", "templates/compact-on-request/*.md", "templates/compact-on-request/.claude-plugin/*.json", "templates/compact-on-request/hooks/*", "templates/compact-on-request/tests/*", "providers/*.py", "smk/**/*.py", "assets/v2/*.js", "assets/v2/*.css", "assets/v2/*.html"]

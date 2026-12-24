@@ -3,6 +3,8 @@ this kit, give the same exit codes, outputs and state files as in a project of t
 `NOTE` lines that name the uses of the old master.py; those lines are dropped before the comparison and checked on their own.
 
     SMK_OLD_KIT=<checkout root or kit folder of an older kit> python3 -I tests/integration/check_old_plugins.py
+
+Without SMK_OLD_KIT the check prints SKIP.
 """
 import os
 import re
@@ -96,9 +98,8 @@ def _compare(old_root, say=print):
 
 def _check():
 	"""Old plugins in this kit: equal results, and `plugins --check` names the old uses of master.py."""
-	from check_update_package import _old_root
 	lines = []
-	total = _compare(_old_root(), lines.append)
+	total = _compare(L.older_kit(), lines.append)
 	assert not total, "\n".join(lines)
 	return "%d steps with %d unchanged plugins of the older kit, output and state folders equal" % (len(STEPS), len(PLUGINS))
 

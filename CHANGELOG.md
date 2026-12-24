@@ -8,6 +8,66 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.3.0 - 2026-12-24
+
+### Added
+
+- At the end of a foreground agent job a one-line warning names the existing test files from which a patch of the run (`*.patch` in its work folder) takes assert lines or test cases, or which it deletes, when no brief of the job names the file. Lines the patch adds again, also in another test file, are not counted. `agent-run` keeps the brief of every run in `brief-runs.md` of the work folder. The warning blocks nothing.
+- Server guard: `server` and `dashboard` run the SMK server as the child of a small guard process. After a crash (exit code other than 0, or a signal) it is started again on the same port, at most 3 times in a row; then the guard stops, writes the reason into the start log and posts it to the master. A run of 10 minutes resets the count. `--stop`, a restart and an update are no crash; `--foreground` runs without the guard. A restart or update keeps the old server until the new one is ready. A server that restarts itself after an update from an earlier version gets a guard; its niceness stays until it is stopped and started again.
+- Server priority: high priority class on Windows; on macOS and Linux the server runs at niceness 0 also when the caller is niced, where `launchctl` or `systemd-run --user` can start it (otherwise the start says which niceness it has).
+- `master.py batch`: a batch list per project for finished changes (`batch add`), a waiting time (`batch.quiet_minutes`, `batch.max_minutes`), `batch start --now`, `batch delay`; `inbox-wait` and the task loop name a started batch; `t-list` shows the joint review state of a task.
+- `batch run` joins the changes of a batch on one fresh copy and runs each test command once; a change that does not fit is named with file and line, a change that alone makes a test fail is set aside into the next batch, and a batch over `batch.max_lines` (2000) is split by files.
+- `batch review` (setting `batch.review`), `batch fault`, `batch repair` and `batch fixed` keep one fault list for one repair agent; a change still faulty after its second repair is taken out.
+- `batch passed` and `batch install` install exactly the files that passed; after any later change the batch counts as untested and `batch run N --again` joins it on the present project.
+- `batch add` tries the merge at once and starts `batch check`, which breaks the changed lines one at a time and lists the breaks no test notices (`batch.auto_check`, `batch.check_test`, `batch.check_minutes`).
+- `merge-patches --dry-run`.
+- **Tasks** panel and task window: a tag for tasks of a joint review (waiting with the planned start, running, repair, passed) that lists the tasks of its batch, and a switch **Joined review only**.
+- Dashboard: project, provider and loaded time ranges are filtered in the page without a request (`projects=all`, `usage:<range>:*` on `GET /panels`).
+- Dashboard: every table sorts by its column headers, in the page only, with one shared piece of code; the choice is kept per table in the browser.
+- Dashboard: the question window opens at once with a loading message, and offers **Retry** when the conversation cannot be read.
+- Dashboard: the name of a running worker on a task row opens its messages and recent output.
+- **Tasks** panel: a message says when a part of the task list could not be built; the fault is logged once (`incomplete` in the panel data).
+- Longer ranges of the token heat map name the total of each day.
+- **SQLite** panel: a **Project** column, plain names (Code search, Docs search, Embeddings, Ledger) with the relative path as tooltip, the ledger database, and a **Leftover** mark for a database that the kit does not use outside the `.smk/db/` folders.
+
+### Changed
+
+- `status-all` replays the task ledger once for its two reads of the tasks (again when the ledger changed between them), and the question threads ask for the registered projects once instead of once per event.
+- A provider rated `very_low` is named after all others for general work; helper backends keep their order.
+- The provider self-test opens or reopens an improvement note only after two bad readings at least five minutes apart.
+- A Stop hook call that the server does not answer is not kept in the waiting folder.
+- A running server takes in waiting `agent-hook` and `event-hook` calls once a minute instead of only at its next start.
+- Self-compaction is on by default: with no saved `self_compaction` value the switch "Self-compaction" (dashboard, Context window panel) reads as on, for new installs and upgrades. A saved `false` stays off, a saved value that is no boolean counts as off, as does a `general-settings.json` that cannot be read, and a provider that cannot compact its session stays off with its reason. Claude Code now counts as unable without the kit's mod (`plugin.json`, `hooks/hooks.json`, `hooks/register.ts`) in `.claude/skills/compact-on-request/`: the master is then asked for `/compact`.
+  - Upgrade: an installation that never set the switch had it off and now has it on. The master session is then told at 75 % of its hard limit and at the limit to save the handover and end an answer with `[[compact now]]`, in place of being asked for `/compact` or a new session.
+  - To switch it off: untick "Self-compaction", or set `general_settings.self_compaction` to `false` in `session-master-config.json` (a value saved in the dashboard wins).
+- Dashboard: a project that is registered, renamed or removed while the page is open shows in every project selector without a reload; a chosen filter and an open form keep their values.
+- **Questions** panel: only unread replies stand above the topics; **Answered** is green until read, then blue; opening a question marks it as read; a new question starts as **Master decides**.
+- **Tasks** panel: one **Blocked by** label names the open dependencies.
+- **Projects** panel: the saved setting shows at once (the write returns the new rows), and a click with an old settings-file stamp is sent again when the project's own values did not change.
+- Token charts write "500k" in cells and tooltips; empty token tables show **No data.**; test durations are right-aligned.
+- Dashboard API: every answer is encoded once, by the C encoder. Version tags (`ETag`, panel versions) are taken from the sent bytes, so they differ from earlier ones once. `GET /meta` and `GET /panels` add `projects_version`; SQLite entries add `label`, `rel_path` and `leftover`.
+- Dashboard server: an open page costs less CPU. The usage per task is computed again only when one of its inputs changes, unchanged brief and status file heads, picture paths, price keys and archive month lists are reused, the collector runs less often, and recording statistics leaves an unchanged `session-stats.jsonl` as it is.
+
+### Fixed
+
+- The master's Stop hook uses the lines of the task loop's last round while nothing they were built from has changed, instead of observing all tasks again within its time limit.
+- Judged runs filed under a provider that does not serve their model count neither for `brief` nor for the model notes.
+- `context-tune --apply-claude` does not replace a read-only settings file when it sets the output style or switches off built-in MCP servers.
+- An agent start is tried again after a short random wait when a lock times out or the ledger database is locked or busy (4 tries; not inside hooks).
+- `merge-patches` takes `diff -ruN` patches (command lines, two different top folders, epoch dates and `@@ -0,0` for new and deleted files) and merges files of `copies.keep_both` that two patches change.
+- Dashboard: the **Limits** dialog of a provider, reopened right after **Save**, shows the saved values (before: the old ones, such as a cache lifetime of **(no choice)**, until the panel was read again).
+- Dashboard: the task groups of the daily and weekly windows add up to the window totals; task charges without a usage record count only up to the measured usage.
+- Dashboard: a project registered or removed while the server runs is known to filtered statistics without a restart.
+- A wheel install contains `hook.cmd` and `smk-server.bat`.
+- A first install that fails leaves no `.smk/` folder in the project.
+- The first write into a state folder that does not exist yet runs; before, the server could not start and the write was left queued.
+- A follow-up of an agent job uses the current index folder of its project (below `.smk/db/`), not the one stored at the first run.
+- An upgrade from a release before 15.0.0 moves every unchanged file that left the kit; several released versions were taken for changed files and stayed.
+
+### Removed
+
+- Live Docs usefulness: the hint after a hybrid search, `doc-search.py useful`, the block in the **SQLite** panel and the `docs_usefulness` field. An existing `docs-usefulness.json` in the state folder is ignored.
+
 ## 15.2.0 - 2026-12-23
 
 ### Added

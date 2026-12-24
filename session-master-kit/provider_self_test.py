@@ -3,7 +3,8 @@
 A provider is "in use" when a session-ledger row shows activity within the last seven days. For each such
 provider the dashboard catalog entry must hold (a) a non-empty model list and (b) a remaining allowance
 (`quota.remaining_pct` is not None, which also covers a tokens/requests budget converted from a plan limit).
-Each gap opens exactly one improvement note in the append-only master improvement ledger. A gap seen again only
+A gap seen by two readings at least
+five minutes apart opens exactly one improvement note in the append-only master improvement ledger. A gap seen again only
 refreshes the note's last-seen time (or reopens the note it closed earlier); the note is closed with a `done` event after two
 healthy readings in a row. A provider without a catalogue entry is reported as unknown and its notes stay untouched; providers
 not in use stay quiet. Notes carry `self_test_key` ("<provider>:<gap>") for
@@ -41,6 +42,7 @@ STATE_FILE = "provider-self-test.json"
 LAST_SEEN_STEP = 3600	# a gap that is seen again refreshes last_seen of its note at most this often
 HEALTHY_TO_CLOSE = 2	# healthy readings in a row before a note is closed
 HEALTHY_STEP = 300	# readings closer together than this count as one
+BAD_AGE = 86400	# a first bad reading older than this is forgotten
 OPEN_STATUSES = ("open", "doing", "blocked", "tasked")
 
 _DEFAULT_HINT = (	# a catalog entry's "quota_hint" (Provider.QUOTA_HINT) replaces this generic advice
@@ -144,9 +146,11 @@ def _locked(path, lock_path=None):
 	return PC.state_files().locked(lock_path, suffix="") if lock_path else side_files.lock(path, suffix=".self-test.lock")
 
 
-def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
+def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None, bad=None):
 	"""Run the self-test: keep one note per provider and gap, close it after two healthy readings.
 
+	BAD = {"provider:gap": epoch of the first bad reading}, kept by the caller and changed here: a note is added or reopened only at
+	a bad reading at least HEALTHY_STEP after the first one. Without BAD a gap counts at once.
 	A gap that is seen again only refreshes `last_seen` of its note (at most once per LAST_SEEN_STEP seconds) or reopens the
 	note it closed earlier. A used provider without a catalogue entry is UNKNOWN: its notes stay as they are. A provider that is
 	not in use stays quiet: no note is opened and its open notes are closed.
@@ -187,6 +191,19 @@ def evaluate(catalog, stats_rows, notes_path, now=None, lock_path=None):
 			for gap in GAPS:
 				key = "%s:%s" % (pid, gap)
 				note = open_notes.get(key)
+				waiting = False
+				if bad is not None:
+					if gap not in gaps or note is not None:
+						bad.pop(key, None)
+					else:
+						first = _num(bad.get(key))
+						if not 0 < first <= now or now - first > BAD_AGE:	# none, damaged or stale: this is the first one
+							first = bad[key] = now
+						waiting = now - first < HEALTHY_STEP
+						if not waiting:
+							del bad[key]
+				if waiting:
+					continue
 				if gap in gaps:
 					if note is None and key in closed_notes:
 						ident = closed_notes[key]["note_id"]
@@ -260,18 +277,23 @@ def run_throttled(catalog, stats_rows, notes_path, state_dir, now=None, interval
 	"""Run `evaluate` at most once per INTERVAL seconds; in between return the stored result (changed=False)."""
 	now = time.time() if now is None else now
 	path = os.path.join(state_dir, STATE_FILE)
+	bad = {}
+	try:
+		with open(path, encoding="utf-8") as f:
+			last = json.load(f)
+		bad = dict(last.get("bad") or {})
+	except (OSError, ValueError, TypeError, AttributeError):
+		last = None
 	if not force:
 		try:
-			with open(path, encoding="utf-8") as f:
-				last = json.load(f)
 			if now - float(last.get("ts", 0)) < interval and isinstance(last.get("result"), dict):
 				return dict(last["result"], changed=False)
-		except (OSError, ValueError, TypeError):
+		except (ValueError, TypeError, KeyError, AttributeError):
 			pass
 	# the improvement-notes plugin appends under this lock file: one lock for both writers of the ledger
-	result = evaluate(catalog, stats_rows, notes_path, now, os.path.join(state_dir, "plugins", "master_notes", "master-notes-ledgers.lock"))
+	result = evaluate(catalog, stats_rows, notes_path, now, os.path.join(state_dir, "plugins", "master_notes", "master-notes-ledgers.lock"), bad=bad)
 	try:
-		PC.state_files().write_json(path, {"ts": now, "result": result})
+		PC.state_files().write_json(path, {"ts": now, "result": result, "bad": bad})
 	except OSError:
 		pass
 	return result

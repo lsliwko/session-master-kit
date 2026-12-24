@@ -42,6 +42,18 @@ def put(path, data):
 		f.write(data)
 
 
+REGISTER = os.path.join(".claude", "skills", "compact-on-request", "hooks", "register.ts")
+
+
+def put_mod(project, name="compact-on-request"):
+	"""Write the files the provider looks for into PROJECT, the manifest under NAME; return the hook file."""
+	root = os.path.join(project, ".claude", "skills", "compact-on-request")
+	for rel, data in ((".claude-plugin/plugin.json", '{ "name": "%s" }' % name), ("hooks/hooks.json", "{}"), ("hooks/register.ts", "")):
+		os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+		put(os.path.join(root, rel), data)
+	return os.path.join(project, REGISTER)
+
+
 class Providers(unittest.TestCase):
 	"""The provider fields and the mod files of the package."""
 
@@ -90,6 +102,7 @@ class Hook(unittest.TestCase):
 		                SESSION_MASTER_SERVER="off", SMK_QUOTA_CACHE_ONLY="1", MAIN_CONTEXT_HARD="200000")
 		self.lock(name="boss", session_id="s1", fence_token=1)
 		self.setting(True)
+		self.mod = put_mod(self.proj)
 
 	def lock(self, **fields):
 		"""Write the master lock."""
@@ -145,13 +158,63 @@ class Hook(unittest.TestCase):
 		self.assertEqual(len(self.hints(160000)), 1)
 
 	def test_only_with_the_setting(self):
-		"""Off, or never saved: no hint; switched on later: the hint comes."""
-		os.remove(os.path.join(self.state, "general-settings.json"))
-		self.assertEqual(self.hints(160000), [])
+		"""Off: no hint; switched on later: the hint comes."""
 		self.setting(False)
 		self.assertEqual(self.hints(160000), [])
 		self.setting(True)
 		self.assertEqual(len(self.hints(160000)), 1)
+
+	def test_no_saved_value_is_on(self):
+		"""No saved value: the command says "on" and the hint comes; not for a provider that cannot compact itself."""
+		os.remove(os.path.join(self.state, "general-settings.json"))
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "on")
+		self.env.update(CODEX_HOME=os.path.join(self.tmp, "no-codex"), CODEX_APP_SERVER="")	# no app server of the user
+		self.assertEqual(self.hints(190000, codex=True), [])
+		self.assertEqual(len(self.hints(190000)), 1)
+
+	def test_only_with_the_mod(self):
+		"""Claude Code without the mod's file: no marker, the reminder asks for /compact; with it, the marker."""
+		config = os.path.join(self.proj, "session-master-kit", "session-master-config.json")
+		put(config, json.dumps({"main_context": {"auto_compact": {"mode": "compact", "require_idle": False}}}))
+		os.remove(self.mod)
+		got = self.context(205000)
+		self.assertIn("to type `/compact`", got)
+		self.assertNotIn("[[compact now]]", got)
+		put(self.mod, "")
+		self.assertIn("end the answer with [[compact now]]", self.context(205000))
+
+	def test_damaged_settings_file_is_off(self):
+		"""A settings file that exists but cannot be read keeps self-compaction off, also over the configuration."""
+		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), '{"general_settings": {"self_compaction": true}}')
+		for raw in ('{"self_compaction": false}}', "[]"):
+			put(os.path.join(self.state, "general-settings.json"), raw)
+			self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off", raw)
+			self.assertEqual(self.hints(160000), [], raw)
+		os.remove(os.path.join(self.state, "general-settings.json"))
+		os.mkdir(os.path.join(self.state, "general-settings.json"))	# cannot be opened
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
+
+	def test_mod_of_the_project(self):
+		"""Looked up in the project, not the working folder; the reason names the whole path; a foreign mod does not count."""
+		sub = os.path.join(self.proj, "docs")
+		check = "import sys; sys.path.insert(0, sys.argv[1]); import master; from smk.session import home; print(home.P.get_provider('claude').self_compaction_problem())"
+		def problem():
+			"""Run the check in the test project and return its output."""
+			rc, out, err = tkit.run_script("-c", check, os.path.join(self.proj, "session-master-kit"), env=self.env, cwd=sub)
+			self.assertEqual(rc, 0, err)
+			return out.strip()
+		self.assertEqual(problem(), "")
+		os.remove(self.mod)
+		self.assertIn("(.claude/skills/compact-on-request/hooks/register.ts is missing)", problem())
+		put_mod(self.proj)
+		os.remove(os.path.join(os.path.dirname(self.mod), "hooks.json"))
+		self.assertIn("hooks/hooks.json is missing", problem())
+		put_mod(self.proj)
+		with open(os.path.join(os.path.dirname(os.path.dirname(self.mod)), ".claude-plugin", "plugin.json"), "wb") as f:
+			f.write(b'{ "name": "compact-on-request", "x": "\xff" }')	# not UTF-8
+		self.assertIn("plugin.json is not the kit's", problem())
+		put_mod(self.proj, "my-own-mod")
+		self.assertIn("(.claude/skills/compact-on-request/.claude-plugin/plugin.json is not the kit's)", problem())
 
 	def test_floor(self):
 		"""The hint is not due under 100k, although the share of a low limit is reached."""
@@ -301,9 +364,9 @@ class Hook(unittest.TestCase):
 		self.setting(False)
 		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
 		os.remove(os.path.join(self.state, "general-settings.json"))
-		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
-		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), '{"general_settings": {"self_compaction": true}}')
 		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "on")
+		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), '{"general_settings": {"self_compaction": false}}')
+		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
 		self.assertIn('"on" or "off"', self.run_kit("master.py", "help", "self-compaction"))
 
 
@@ -316,6 +379,7 @@ class Dashboard(unittest.TestCase):
 		F.build()
 		os.environ.update(F.ENV)
 		cls.client = Client(F.KIT)
+		cls.mod = put_mod(F.PROJ)
 		cls.client.api.SNAPSHOT_MAX_AGE_S = 0
 
 	def call(self, method, path, body=None):
@@ -330,11 +394,14 @@ class Dashboard(unittest.TestCase):
 		return F.api("/panels/context")["context"]["self_compaction"]
 
 	def test_save_and_show(self):
-		"""Off by default; saved as a boolean; a provider without a call is reported with its reason."""
+		"""On by default; saved as a boolean; a provider without a call is reported with its reason."""
+		os.remove(self.mod)
+		self.assertIn("hooks/register.ts is missing", self.panel()["reason"])
+		put(self.mod, "")
 		codex = mock.patch.dict(os.environ, {"CODEX_HOME": os.path.join(F.STATE, "no-codex"), "CODEX_APP_SERVER": ""})
 		codex.start()	# no app server of the user
 		self.addCleanup(codex.stop)
-		self.assertEqual(self.panel(), {"enabled": False, "supported": True, "reason": ""})
+		self.assertEqual(self.panel(), {"enabled": True, "supported": True, "reason": ""})
 		status, data = self.call("PATCH", "/settings", {"self_compaction": True})
 		self.assertEqual((status, data["self_compaction"]), (200, True))
 		self.assertEqual(self.panel(), {"enabled": True, "supported": True, "reason": ""})
@@ -350,6 +417,71 @@ class Dashboard(unittest.TestCase):
 		self.assertIn("shared daemon", got["reason"])
 		status, data = self.call("PATCH", "/settings", {"self_compaction": False})
 		self.assertEqual((status, data["self_compaction"]), (200, False))
+
+	def test_damaged_file_stays_off_after_a_save(self):
+		"""The file written after a damaged one keeps the off, also after a refused save; a submitted value wins."""
+		saved = os.path.join(F.STATE, "general-settings.json")
+		self.file(saved, "{}")
+		for raw, body, on in (('{"self_compaction": false}}', {"semantic_docs": False}, False), ("[]", {"semantic_docs": False}, False),
+		                      ('{"self_compaction": false}}', {"semantic_docs": "no"}, False), ('{"self_compaction": false}}', {"self_compaction": True}, True)):
+			put(saved, raw)
+			self.call("PATCH", "/settings", body)
+			self.assertIs(self.panel()["enabled"], on, (raw, body))
+		for name in glob.glob(glob.escape(saved) + ".damaged-*"):
+			os.remove(name)
+
+	def test_every_writer_keeps_the_off(self):
+		"""A damaged or non-object file holding a saved off: the file each writer leaves, or does not touch, still reads off."""
+		saved = os.path.join(F.STATE, "general-settings.json")
+		self.file(saved, "{}")
+		setup = ("import sys; sys.path.insert(0, sys.argv[1]); import master; from smk.session import home; from pathlib import Path\n"
+		         "from types import SimpleNamespace as N; from smk.usage import context_tuning as T, cache_ttl; from smk.install import installer\n")
+		writers = {
+			"context limits": "T.apply_role_limits(home.STATE, home.PROJECT, home.CONFIG, 'claude', {'agent': %s}, home.P)",
+			"cache lifetime": "cache_ttl.apply(home.P, home.STATE, home.CONFIG, home.PROJECT, 'claude', {'agent': %s}, T.compact_config)",
+			"install seed": "installer._seed_provider_settings(N(state=Path(home.STATE), root=Path(home.PROJECT), config={}))"}
+		values = {"context limits": ("200000", "-1"), "cache lifetime": ("'1h'", "'2d'")}
+		for name in ("route",) + tuple(writers):
+			for case, raw in (("damaged", '{"self_compaction": false}}'), ("no object", "[]"), ("refused save", '{"self_compaction": false}}'), ("no file", None)):
+				with self.subTest(writer=name, case=case):
+					refused = case == "refused save"
+					if raw is None:
+						os.remove(saved)
+					else:
+						put(saved, raw)
+					if name == "route":
+						self.call("PATCH", "/settings", {"semantic_docs": "no" if refused else False})
+					elif not (refused and name == "install seed"):	# the seed takes no value
+						code = writers[name] % values[name][refused] if name in values else writers[name]
+						rc, _, err = tkit.run_script("-c", setup + code, F.KIT, env=F.ENV, cwd=F.PROJ)
+						self.assertEqual(rc != 0, refused, err)
+					self.assertIs(self.panel()["enabled"], raw is None)
+		for old in glob.glob(glob.escape(saved) + ".damaged-*"):
+			os.remove(old)
+
+	def test_save_is_locked_and_never_overwrites_an_unmovable_damaged_file(self):
+		"""The write happens under the file's lock; a damaged file that cannot be moved aside refuses the save and stays as it is."""
+		saved = os.path.join(F.STATE, "general-settings.json")
+		self.file(saved, "{}")
+		code = ("import sys, contextlib; sys.path.insert(0, sys.argv[1]); import master; from smk.session import home\n"
+		        "from smk.providers import models as M; from smk.base import platform_compat as PC\n"
+		        "files, held, seen = PC.state_files(), [], []; locked, write = files.locked, M.write_atomic\n"
+		        "keep = M.keep_damaged\n"
+		        "@contextlib.contextmanager\n"
+		        "def lock(path, *a, **k):\n"
+		        "\twith locked(path, *a, **k) as got:\n\t\theld.append(path); yield got; held.remove(path)\n"
+		        "files.locked, M.write_atomic = lock, lambda path, data: (seen.append(path in held), write(path, data))\n"
+		        "M.update_saved_settings(home.STATE, lambda d: d); assert seen == [True], seen\n"
+		        "path = %r; open(path, 'w').write('{broken'); M.keep_damaged = lambda p: None\n"
+		        "try:\n\tM.update_saved_settings(home.STATE, lambda d: d)\n"
+		        "except OSError as ex:\n\tassert 'cannot be moved aside' in str(ex), ex\n"
+		        "else:\n\traise AssertionError('saved over a damaged file')\n"
+		        "assert open(path).read() == '{broken'\n"
+		        "from smk.dashboard import settings as S\n"
+		        "M.keep_damaged = keep; ok, out = S._save_general_settings(semantic_docs=False)\n"
+		        "assert ok and 'kept as general-settings.json.damaged-' in out['warning'], out") % saved
+		rc, _, err = tkit.run_script("-c", code, F.KIT, env=F.ENV, cwd=F.PROJ)
+		self.assertEqual(rc, 0, err)
 
 	def file(self, path, data):
 		"""Replace PATH for this test; the old content (or no file) comes back after it."""

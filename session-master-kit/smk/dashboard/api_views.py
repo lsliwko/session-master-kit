@@ -2,11 +2,15 @@
 import json
 import os
 import re
+import time
 
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
+from smk.dashboard import metrics_sqlite
 from smk.dashboard import projects_panel
 from smk.dashboard import shared
+from smk.dashboard import snapshot
+from smk.dashboard import snapshot_cache
 from smk.upkeep import facts
 
 
@@ -48,7 +52,8 @@ _PANEL_VIEW_OPTIONS = {
 	"usage-recent": _USAGE_VIEW_OPTIONS, "usage-history": _USAGE_VIEW_OPTIONS,
 	"activities": {"range": ("24h", "7d", "30d", "all"), "model": "digest"},
 	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"),
-	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool, "onlyBookmarks": bool},
+	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool, "onlyBookmarks": bool,
+	          "onlyJoint": bool},
 	"questions": {"onlyBookmarks": bool},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
 }
@@ -173,6 +178,75 @@ def panel_data(snap, spec):
 	if fn is None:
 		raise api_core.ApiError(404, "not_found", "unknown panel " + parts[0])
 	return fn(snap, parts[1:])
+
+
+def sqlite_probe(probes, project):
+	"""Return the database statistics of one project, collected once per request."""
+	if project not in probes:
+		probes.setdefault(project, metrics_sqlite._collect_sqlite_stats(project_id=project))
+	return probes[project]
+
+
+# Their numbers cannot be told apart in the page: the answer carries one variant per project. The other panels' rows carry `project_id`.
+PER_PROJECT_PANELS = {"efficiency", "savings", "usage", "task-groups", "agents", "activities", "models", "sqlite"}
+
+
+def project_data(snap, ids, ctx):
+	"""{spec: {project: that panel's data}} for the panels of IDS that need the server to tell the projects apart.
+
+	A project whose variant fails is left out of that panel; the other projects and panels stay."""
+	specs = tuple(sorted(spec for spec in ids if spec.partition(":")[0] in PER_PROJECT_PANELS))
+	keys = tuple(shared.M.PROJECTS.rows)
+	found, failed = {}, []
+
+	def each(result, spec, key, compute):
+		"""Put one computed panel into the result; a failure is noted and the other panels go on."""
+		try:
+			result[spec][key] = compute()
+		except Exception as ex:
+			failed.append(api_core.internal_error("panel", ex))
+
+	def collect(wanted_specs, sqlite=False):
+		"""Build the wanted panels for every selected project."""
+		wanted = {spec.partition(":")[0] for spec in wanted_specs}
+		result = {spec: {} for spec in wanted_specs}
+
+		def one(key):
+			"""Build the wanted panels of one project."""
+			view = snapshot.project_snapshot(snap, key, wanted - {"sqlite"})
+			return dict(view, sqlite=sqlite_probe(ctx.get("sqlite_probes", (None, {}))[1], key)) if sqlite else view
+		for key in keys:
+			views = {"view": {}}
+			each(views, "view", key, lambda: one(key))
+			if key in views["view"]:
+				for spec in wanted_specs:
+					each(result, spec, key, lambda: panel_data(views["view"][key], spec))
+		return result
+
+	if "sqlite" in specs:	# probed anew like the panel of all projects
+		found.update(collect(("sqlite",), True))
+	specs = tuple(spec for spec in specs if spec != "sqlite")
+	if specs:
+		# The variants are computed again when a source of the snapshot changes, else each minute.
+		key = (snap.get("_sources"), hash(snap.get("_usage_events", ())), int(time.time() // 60), json.dumps([shared.M.PROJECTS.rows,
+		       shared.M.CONFIG.get("pricing"), shared.M.CONFIG.get("task_category_hints")], sort_keys=True, default=str))
+		name = "project_panels " + " ".join(specs)
+		found.update(snapshot_cache._cached_part(name, key, lambda: collect(specs)))
+		if failed:	# a failure is not remembered: the next read tries again
+			snapshot_cache._SNAP_CACHE.pop(name, None)
+	if "context" in ids:	# its sub-agents carry `project_id`; only the unread count needs the server
+		found["context"] = {}
+		for key in keys:
+			each(found, "context", key, lambda: {"inbox_unread": (snapshot.project_snapshot(snap, key, {"context"}).get("master") or {}).get("inbox_unread")})
+	return found
+
+
+def by_project(found, spec, data):
+	"""`by_project` of the panel SPEC: for each project only the fields that differ from DATA, the answer of all projects."""
+	if spec not in found:
+		return data
+	return dict(data, by_project={key: own if spec == "context" else {f: v for f, v in own.items() if f not in data or data[f] != v}
+	                              for key, own in found[spec].items()})
 
 
 def _project_key():

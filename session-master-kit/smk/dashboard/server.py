@@ -1,5 +1,6 @@
 """HTTP server, port choice, the request handler and the command line entry point."""
 import contextlib
+import gc
 import json
 import os
 import socket
@@ -454,6 +455,7 @@ def main(argv=None):
 		if running:
 			print(f"dashboard already running (pid {running[1]}): http://127.0.0.1:{running[0]}/v2/dashboard")
 			return 0
+	gc.set_threshold(50000, *gc.get_threshold()[1:])	# a collection builds many short-lived records: collect young objects less often
 	snapshot_parts._FAST_COPIES_STATE["async"] = True
 	metrics_sqlite._DISCOVER_ASYNC = True
 	try:

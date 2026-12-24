@@ -1317,6 +1317,7 @@ def exec_replace(argv):
 
 
 _REPLACEMENT_READY = "SESSION_MASTER_REPLACEMENT_READY"
+LAST_REPLACEMENT = None	# the process of the last replacement that became ready
 
 
 def replacement_ready_file():
@@ -1327,14 +1328,16 @@ def replacement_ready_file():
 def start_replacement(argv, state, version, timeout=10, *, accept=None, **launch):
 	"""Start ARGV with inherited log handles and wait for VERSION to report readiness.
 
-	The caller releases the listener before calling. On a failed handoff the child is reaped so the caller can bind again.
-	"""
+	The caller releases the listener before calling. On a failed handoff the child is reaped so the caller can bind again.	"""
+	global LAST_REPLACEMENT
 	import tempfile
 	with tempfile.TemporaryDirectory(prefix="dashboard-restart-", dir=state) as tmp:
 		ready = os.path.join(tmp, "ready")
 		launch.setdefault("stdout", sys.stdout)
 		launch.setdefault("stderr", sys.stderr)
 		launch["env"] = dict(launch.get("env", os.environ), **{_REPLACEMENT_READY: ready})
+		if is_windows():	# the server's priority: a child does not inherit it
+			launch["creationflags"] = launch.get("creationflags", 0) | subprocess.HIGH_PRIORITY_CLASS
 		proc = subprocess.Popen(argv, **launch)
 		started = False
 		try:
@@ -1348,7 +1351,7 @@ def start_replacement(argv, state, version, timeout=10, *, accept=None, **launch
 						data = f.read()
 					if accept:
 						result = accept(proc, data)
-						started = True
+						started, LAST_REPLACEMENT = True, proc
 						return result
 					started = data == version
 				except FileNotFoundError:

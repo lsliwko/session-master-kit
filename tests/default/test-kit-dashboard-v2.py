@@ -139,11 +139,11 @@ ok(':class="questionActionClass(q)"' in questions
    and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
    and "questionUnreadReply(q) ? 'Read the master reply'" in questions,
    "A master reply is offered for reading and keeps its tooltip")
-ok("const answered = this.questionPinned(q)" in APP and "questionPinned(q) { return this.questionHasReply(q) && !(q.continuous && q.read !== false); }" in APP
+ok("const answered = this.questionPinned(q)" in APP and "questionPinned(q) { return this.questionHasReply(q) && (q.continuous ? q.read === false : q.read !== true); }" in APP
    and "topic: answered ? '' : q.topic" in APP
    and "answered.concat(n ? others.slice(0, n) : others)" in APP
    and "this.limited(rows, id, key, dflt).length" in APP,
-   "All green replies, except read replies of continuous questions, appear before topic groups and the row limit applies only to remaining questions")
+   "Unread replies appear before topic groups and the row limit applies only to remaining questions")
 ok("modal.question.open || modal.question.turn === 'answered'" in PAGE and "o === 'OK' ? 'OK (default)'" in PAGE
    and "modal.question.answer_handled === false" in PAGE,
    "The dialog offers quick responses on master replies and marks pending user messages")
@@ -166,7 +166,7 @@ for what, text, needles in (
 	 ["label: DEPENDENCY_BLOCK_LABEL", "goToTasks('blocked')", "t.blocked_by", "modal.task.blocked_by", "openDependency(ref)",
 	  "this.openQuestion(id) : this.openTask(id)", "openDependency(location.hash.slice(1))", "x-model=\"modal.form.after\""]),
 	("task badges show open dependencies and the detail dialog keeps every dependency", PAGE,
-	 ["(t.dependencies || []).filter(dep => dep.state === 'open')", 'x-for="dep in (modal.task.dependencies || [])"', "dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'"]),
+	 ['x-for="(dep, i) in openDependencies(t)"', 'x-for="dep in (modal.task.dependencies || [])"', "dep.state === 'open' ? 'bg-purple-lt' : 'bg-green-lt'"]),
 	("question rows and dialogs link to blocked tasks, with a preview of what answering will release", PAGE,
 	 ["q.blocking_tasks", "modal.question.blocking_tasks", "openTask(n)", "modal.question.answer_impact", "' still waits for '", "'Frees T'"]),
 	("task row: progress bar for started tasks, other actions in a menu that is not clipped", PAGE, ['class="task-progress" x-show="t.started || taskPct(t) > 0"', """data-bs-popper-config='{"strategy":"fixed"}'"""]),

@@ -356,9 +356,9 @@ async function checkView() {
     const search = view.limited(view.questionsShown(), 'questions').map(q => q.id).join();
     return {limited, count, all, bookmarks, closed, search};
   })()`);
-  check('view pins green replies newest first regardless of read state and preserves search ranking',
-    pinned.limited === ':2,5,4|A:1' && pinned.count === 'Showing 4 of 5 questions' &&
-    pinned.all === ':2,5,4|A:1,3' && pinned.bookmarks === ':2' && pinned.closed === 'B:7' &&
+  check('view pins unread replies newest first and preserves search ranking',
+    pinned.limited === ':5,4|A:1' && pinned.count === 'Showing 3 of 5 questions' &&
+    pinned.all === ':5,4|A:1,3|B:2' && pinned.bookmarks === 'B:2' && pinned.closed === 'B:7' &&
     pinned.search === '4,1,2,5', JSON.stringify(pinned));
   await loadView();
   const beyond = await js(`(() => {
@@ -752,9 +752,18 @@ async function checkDecisionExport(size, theme) {
   // A topic whose questions are all green has no group header: its export switch is only in the dialog.
   const green = JSON.stringify('Export green topic');
   const greenLink = `[...document.querySelectorAll('[data-panel="questions"] a.fw-bold')].find(e => e.textContent.endsWith(${green}))`;
+  // Opening it at an earlier size marked it as read, which puts it back into its topic group.
+  await js(`(async () => {
+    const v = Alpine.$data(document.body), q = v.panels[v.panelKey({id: 'questions'})].data.other.concat(v.panels[v.panelKey({id: 'questions'})].data.open).find(q => q.title === ${green});
+    if (!q?.read) return;
+    await api('PATCH', '/questions/' + q.id + '/read', {read: false, revision: q.revision});
+    await v.refresh();
+  })()`);
+  await waitFor(`(() => { const v = Alpine.$data(document.body); return v.panels[v.panelKey({id: 'questions'})].data.other.concat(v.panels[v.panelKey({id: 'questions'})].data.open).find(q => q.title === ${green})?.read !== true; })()`, 6000);
+  // Asked before the click: opening marks the question as read, and its topic then has a heading.
+  const noHeader = await js(`!Alpine.$data(document.body).questionGroups().some(g => g.topic === ${green})`);
   await js(`(${greenLink})?.click()`);
   const greenOpen = await waitFor(`(${dialog})?.checked === false && !(${dialog})?.disabled`, 5000);
-  const noHeader = await js(`![...document.querySelectorAll('[data-panel="questions"] label')].some(e => e.innerText.trim() === 'Export decisions' && e.title === (${dialog})?.closest('label').title)`);
   await js(`(${dialog})?.click()`);
   const greenOn = await waitFor(`(${dialog})?.checked === true && !(${dialog})?.disabled`, 5000);
   await js(`(${dialog})?.click()`);
@@ -1517,7 +1526,7 @@ async function checkReadReceipt(width, size, theme) {
   const tab = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
   const started = await js(`(() => {
     const state = ${state};
-    if (!state?.classList.contains('btn-outline-primary') || state.innerText !== 'Read reply' || !(${first})) return false;
+    if (!state?.classList.contains('btn-success') || state.innerText !== 'Answered' || !(${first})) return false;
     ${panel}.scrollIntoView({block: 'start'});
     state.scrollIntoView({block: 'nearest'});
     state.focus();
@@ -1529,9 +1538,9 @@ async function checkReadReceipt(width, size, theme) {
   if (!nameOK) return;
   await key('Enter', 13);
   const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
-    (${state})?.classList.contains('btn-outline-secondary') && (${state})?.innerText === 'Answered' && (${first}) &&
+    (${state})?.classList.contains('btn-primary') && (${state})?.innerText === 'Answered' && !(${first}) &&
     ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
-  check(name + ' Enter keeps the read reply in the first group and clears its counts', marked,
+  check(name + ' Enter moves the read reply to its topic group and clears its counts', marked,
     marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
       expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
   if (!marked) return;
@@ -1584,7 +1593,7 @@ async function checkReadReceipt(width, size, theme) {
       pending && looks.focused && looks.aria === 'true' && looks.opacity < 1 && writes === 1, JSON.stringify({pending, ...looks, writes}));
     await waitFor(`!Alpine.$data(document.body).busy`, 30000);	// a slow write on a loaded machine: the page's own end of the request
     const undone = await waitFor(`(${control})?.innerText === 'Mark as Read' && document.activeElement === (${control}) &&
-      (${state})?.classList.contains('btn-outline-primary') && (${state})?.innerText === 'Read reply' && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
+      (${state})?.classList.contains('btn-success') && (${state})?.innerText === 'Answered' && (${first}) && ${counts} === '${JSON.stringify([answers, open, needs])}'`, 6000);
     check(name + ' Space marks unread in the dialog and restores row and counts', undone,
       undone ? '' : await js(`JSON.stringify({atKey: ${JSON.stringify(keyState)}, text: (${control})?.innerText, focused: document.activeElement === (${control}),
         focus: document.activeElement?.id || document.activeElement?.innerText?.slice(0, 30) || document.activeElement?.tagName,
@@ -1951,9 +1960,18 @@ async function checkReplyAsks(width, size, theme) {
   const title = JSON.stringify(`Decision for ${width} ${theme}`);
   const row = `[...document.querySelectorAll('[data-panel="questions"] .list-group-item')].find(e => e.querySelector('a.fw-bold')?.textContent.endsWith(${title}))`;
   const counter = `document.querySelector('[title="Questions that wait for your answer"]')`;
+  // An earlier check may have opened this question, which marks it as read: the receipt checks below start unread.
+  await js(`(async () => {
+    const v = Alpine.$data(document.body), q = v.panels[v.panelKey({id: 'questions'})].data.open.find(q => q.title === ${title});
+    if (!q?.read) return;
+    await api('PATCH', '/questions/' + q.id + '/read', {read: false, revision: q.revision});
+    await v.refresh();
+  })()`);
+  await waitFor(`(() => { const v = Alpine.$data(document.body); return v.panels[v.panelKey({id: 'questions'})].data.open.find(q => q.title === ${title})?.read !== true; })()`, 6000);
   const openCount = await js(`parseInt(${counter}.innerText, 10)`);
   const tabCount = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
   const tabBefore = await js(tabCount);
+  const unreadOpen = await js(`Alpine.$data(document.body).overview().unreadQuestions`);
   const ready = await js(`(() => {
     const row = ${row};
     const answer = row?.querySelector('.question-state button.btn-primary');
@@ -1964,7 +1982,7 @@ async function checkReplyAsks(width, size, theme) {
     answer.click();
     return true;
   })()`);
-  check(name + ' shows the Answer button alongside the active prompt', ready && openCount > 2 && tabBefore >= openCount, String(openCount));
+  check(name + ' shows the Answer button alongside the active prompt', ready && openCount > 2 && tabBefore > 0, `${openCount} ${tabBefore}`);
   if (!ready) return;
   const dialog = '#dlg.show';
   const shown = await waitFor(`window.replyDialogShown === true &&
@@ -1986,8 +2004,6 @@ async function checkReplyAsks(width, size, theme) {
     return;
   }
   const readButton = `[...document.querySelectorAll('${dialog} .modal-header button')].find(b => b.innerText.startsWith('Mark as '))`;
-  const unreadOpen = await js(`Alpine.$data(document.body).overview().unreadQuestions`);
-  await js(`(${readButton})?.click()`);
   const quiet = await waitFor(`(${readButton})?.innerText === 'Mark as Unread' &&
     (${row})?.querySelector('.question-state button.btn-primary')?.innerText === 'Answer' && parseInt(${counter}.innerText, 10) === ${openCount} &&
     ${tabCount} === ${tabBefore - 1} && Alpine.$data(document.body).overview().unreadQuestions === ${unreadOpen - 1}`, 6000);
@@ -2043,7 +2059,7 @@ async function checkProjects() {
     models: ['claude-sonnet-5-5', 'claude-opus-5-5'],
     processes: ['t9-running-job', 'other-running-job'],
     locks: ['home.txt', 'other.txt'],
-    sqlite: ['[Fixture Home] rag/code.sqlite', '[other] rag/projects/other/code.sqlite'],
+    sqlite: ['Code search\tFixture Home', 'Code search\tother'],
     refusals: ['home-refusal', 'other-refusal'],
     'test-timings': ['home-pack', 'other-pack'],
   };
@@ -2136,7 +2152,7 @@ async function checkHomeName() {
     homepage.task.includes('Fixture Home') && homepage.question.includes('Fixture Home'), JSON.stringify(homepage).slice(0, 350));
   for (const [panel, button] of [['tasks', '+ Add task'], ['questions', '+ Add question']]) {
     await js(`[...document.querySelectorAll('[data-panel="${panel}"] button')].find(e => e.textContent.trim() === '${button}').click()`);
-    const selected = await waitFor(`[...document.querySelectorAll('.modal.show select')].some(e => e.selectedOptions[0]?.textContent === 'Fixture Home')`, 2500);
+    const selected = await waitFor(`[...document.querySelectorAll('.modal.show select')].some(e => e.selectedOptions[0]?.textContent === '${panel === 'tasks' ? 'Fixture Home' : 'Master decides'}')`, 2500);
     check('home name defaults in ' + button + ' dialog', selected);
     await js(`document.querySelector('.modal.show .btn-close').click()`);
     await waitFor(`!document.querySelector('.modal.show, .modal-backdrop')`, 4000);

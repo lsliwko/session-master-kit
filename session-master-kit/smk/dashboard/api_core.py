@@ -131,7 +131,7 @@ def _check_ledger():
 	                               shared.submod("question_topics").state_path(), shared.M.PROCS,
 	                               os.path.join(plugin, "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
 	                               os.path.join(shared.M.STATE, "recurring-nudges.json"))
-	if stamp != _MEMO.get("ledger"):
+	if shared.refresh_projects() or stamp != _MEMO.get("ledger"):	# a changed project list counts like a write
 		_MEMO["ledger"] = stamp
 		_retire_snapshots()
 
@@ -192,23 +192,48 @@ def _invalidate():
 		_retire_snapshots()
 
 
-def json_chunks(data, *, sort_keys=False):
-	"""Limit encoded JSON before sending headers or building an entire response."""
-	encoder = json.JSONEncoder(sort_keys=sort_keys, separators=(",", ":"), default=str)
-	remaining = MAX_JSON
-	for part in encoder.iterencode(data):
-		remaining -= len(part)  # ensure_ascii is on
-		if remaining < 0:
-			raise ApiError(503, "unavailable", "JSON response too large. Request fewer items.")
-		yield part.encode("ascii")
+def encode_json(data):
+	"""DATA as compact ASCII JSON bytes, made in one pass by the C encoder; 503 above MAX_JSON."""
+	text = json.JSONEncoder(separators=(",", ":"), default=str).encode(data)
+	_check_size(len(text))	# ensure_ascii is on: characters are bytes
+	return text.encode("ascii")
+
+
+def _check_size(length):
+	"""Refuse an answer of LENGTH bytes above MAX_JSON."""
+	if length > MAX_JSON:
+		raise ApiError(503, "unavailable", "JSON response too large. Request fewer items.")
+
+
+def version_tag(body):
+	"""Version tag (quoted, ETag form) of the encoded value BODY."""
+	return '"' + hashlib.sha256(body).hexdigest()[:20] + '"'
 
 
 def version_of(data):
-	"""Stable version tag (quoted, ETag form) of a JSON-serialisable value."""
-	digest = hashlib.sha256()
-	for chunk in json_chunks(data, sort_keys=True):
-		digest.update(chunk)
-	return '"' + digest.hexdigest()[:20] + '"'
+	"""Version tag of a JSON-serialisable value."""
+	return version_tag(encode_json(data))
+
+
+class Panels(dict):
+	"""A /panels answer that keeps the encoded data of its panels (ready: spec -> bytes), so that they are not encoded again."""
+
+	def __init__(self, fields, ready):
+		"""Keep the panel fields together with READY, the flag for a complete answer."""
+		super().__init__(fields)
+		self.ready = ready
+
+	def encode(self):
+		"""The bytes encode_json(self) would give."""
+		parts = []
+		for spec, entry in self["panels"].items():
+			data = self.ready.get(spec)
+			value = encode_json(entry) if data is None else b'{"version":%s,"data":%s}' % (encode_json(entry["version"]), data)
+			parts.append(encode_json(spec) + b":" + value)
+		body = b"{%s}" % b",".join(encode_json(key) + b":" + (b"{%s}" % b",".join(parts) if key == "panels" else encode_json(value))
+		                           for key, value in self.items())
+		_check_size(len(body))
+		return body
 
 
 def _page_assets():

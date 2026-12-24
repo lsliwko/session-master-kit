@@ -149,6 +149,26 @@ class AgentRun(unittest.TestCase):
 			self.check_job(r, "workspace-write", self.root)
 			self.assertIn("final answer", r.stdout)
 
+	def test_weakened_test_warning(self):
+		"""The run keeps each brief, names a test its patch weakens and prints nothing without a loss."""
+		self.work = self.root / "cache" / "job"
+		config = {"tooling": {"agent_cache_dir": "cache"}}
+		r = self.run_job("job", self.brief, config=config)
+		self.assertNotIn("weakens", r.stderr)
+		self.assertFalse([line for line in r.stderr.splitlines() if not line.strip()], r.stderr)
+		self.assertIn("Do the job.", (self.work / "brief-runs.md").read_text(encoding="utf-8"))
+		patch = self.work / "job.patch"
+		patch.write_text("--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +0,0 @@\n-assert a\n", encoding="utf-8")
+		os.utime(patch, (time.time() - 3600,) * 2)
+		text = self.root / "next.md"
+		text.write_text("Go on.\n", encoding="utf-8")
+		r = self.run_job("--follow-up", "job", text, config=config)
+		self.assertNotIn("weakens", r.stderr)	# the patch is older than the run
+		self.assertIn("Go on.", (self.work / "brief-runs.md").read_text(encoding="utf-8"))
+		os.utime(patch, (time.time() + 60,) * 2)
+		r = self.run_job("--follow-up", "job", text, config=config)
+		self.assertIn("WARNING: job weakens existing tests", r.stderr)
+
 	def test_off(self):
 		"""Off retains the guard, a custom work dir and the report even on failure."""
 		self.work = self.root / "registered work"

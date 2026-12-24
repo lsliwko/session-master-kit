@@ -240,17 +240,7 @@ def _save_general_settings_locked(
 	if mp not in shared.P.PROVIDERS:
 		mp = shared.P.DEFAULT_PROVIDER
 
-	existing = {}
-	damaged = None
-	try:
-		with open(provider_limits._general_settings_path(), encoding="utf-8") as f:
-			d = json.load(f)
-		if isinstance(d, dict):
-			existing = d
-	except ValueError:
-		damaged = shared.P.keep_damaged(provider_limits._general_settings_path())	# never overwrite an unreadable file with defaults
-	except FileNotFoundError:
-		pass
+	existing, damaged = shared.P.read_or_keep(provider_limits._general_settings_path())
 
 	doc = dict(existing)
 	if agent_launch_modes is not _UNSET:

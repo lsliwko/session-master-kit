@@ -15,6 +15,7 @@ import sys
 import time
 
 from provider_base import Provider
+from smk import project
 from smk.base import side_files
 from smk.session import identity
 from smk.providers.compact_advice import compact_advice as _compact_advice
@@ -116,6 +117,21 @@ class ClaudeProvider(Provider):
 	SELF_COMPACT_FILES = (("templates/compact-on-request", ".claude/skills/compact-on-request",
 	                       (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.ts", "tests/register.test.ts", "README.md")),)
 	MODEL_SWITCH_COMMAND = "/model"
+
+	def self_compaction_problem(self):
+		"""The mod makes the call: without the kit's mod in the project's skill folder nothing reads the marker."""
+		_, folder, files = self.SELF_COMPACT_FILES[0]
+		root = os.path.join(project.current.path, folder)
+		reason = "not possible: the self-compaction mod is not installed (%s/%s %s)"
+		for rel in files[:3]:	# manifest, hook list, hook
+			if not os.path.isfile(os.path.join(root, rel)):
+				return reason % (folder, rel, "is missing")
+		try:
+			with open(os.path.join(root, files[0]), encoding="utf-8") as f:
+				ours = '"name": "%s"' % os.path.basename(folder) in f.read()	# the installer's test
+		except (OSError, ValueError):
+			ours = False
+		return "" if ours else reason % (folder, files[0], "is not the kit's")
 	COMPACT_SETTING = "top-level autoCompactWindow = <hard + 34000> in .claude/settings.local.json (all models; `context-tune --apply-host`); sub-agents: `claude --autocompact` per run"
 	AGENT_COMPACT_FLAG = ("--autocompact", "{window}")
 	CACHE_TTL_KEYS = {"master": "promptCacheTtl", "agent": "subagentPromptCacheTtl"}
@@ -607,6 +623,8 @@ class ClaudeProvider(Provider):
 				changes = self.builtin_mcp_changes(project_dir, servers)
 				if not changes:
 					return []
+				if self.read_only(path):
+					raise OSError("%s is read-only; not written" % path)
 				for name, _ in changes:
 					key = dict(self.BUILTIN_MCP_OFF)[name]
 					if key == "enableArtifact":
@@ -667,6 +685,8 @@ class ClaudeProvider(Provider):
 				change = self.output_style_change(project_dir)
 				if not change:
 					return []
+				if self.read_only(path):
+					raise OSError("%s is read-only; not written" % path)
 				doc[self.OUTPUT_STYLE_KEY] = self.OUTPUT_STYLE
 				os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 				if self._settings_bytes(path) == before:

@@ -80,6 +80,24 @@ class Reserve(unittest.TestCase):
 		self.quota(10, 90)
 		self.assertIn("recommend gpt", self.brief("plain2", "code"))
 
+	def test_very_low_goes_last(self):
+		"""A very_low provider is named after all others for general work, alone when nothing else is usable; helpers keep their order."""
+		with patch.dict(os.environ, self.env):
+			m = tkit.kit_loader(Path(tkit.kit_path("kit_loader", root=ROOT))).load("very_low_master", str(self.kit / "master.py"), shared=True)
+		pq = m._submod("provider_quota")
+		def order(rule, enabled=("ollama", "claude", "gpt"), **kwargs):
+			"""The order with ollama rated RULE."""
+			settings = dict(follow_master_only=False, enabled_providers=list(enabled), provider_rules={"ollama": {"complexity": rule}})
+			with patch.dict(os.environ, self.env), patch.object(pq, "provider_usable", lambda *a, **k: (True, "")):
+				return pq.cached_order(str(self.state), {}, settings, "claude", now=self.now, **kwargs)[0]
+		self.assertEqual(order("very_low")[-1], "ollama")
+		self.assertEqual(order("medium")[0], "ollama")
+		self.assertEqual(order("very_low", enabled=["ollama"]), ["ollama"])
+		self.assertEqual(order("very_low", backends=["ollama", "claude"])[0], "ollama")
+		with patch.dict(os.environ, self.env), patch.object(pq, "provider_usable", lambda *a, **k: (True, "")):
+			shipped = dict(follow_master_only=False, enabled_providers=["ollama", "claude"])	# no saved rating: ollama's own
+			self.assertEqual(pq.cached_order(str(self.state), {}, shipped, "claude", now=self.now)[0], ["claude", "ollama"])
+
 	def test_route_and_designated_kind(self):
 		"""Code goes elsewhere at 13 percent; art may still use the reserved provider; the note says why."""
 		self.quota(10, 13)

@@ -100,6 +100,9 @@ def _collect_snapshot(live=None):
 	elif snapshot_cache._file_sig(os.path.join(shared.M.STATE, "session-stats.jsonl")) != live["_stats_sig"]:
 		live = snapshot_live._with_proc_table(snapshot_live._collect_live)	# refresh task tokens along with the stats
 	stats_rows = live["_stats_rows"]
+	# What the figures of this snapshot are read from, taken before the reads: the key of its per-project variants.
+	sources = (live["_stats_sig"], snapshot_cache._file_sig(shared.M.LEDGER, shared.ledger.ledger_path(), shared.M.PROCS, shared.M.LOCK,
+	           *(os.path.join(shared.M.STATE, name) for name in ("agent-runs.jsonl", "codex-runs.jsonl", "copies.json", "guard-savings.jsonl"))))
 	lock = live["_lock"]
 	# Keep improvement notes in the snapshot so the dashboard panel shares the same consistent render data.
 	improvement_notes_detail = snapshot_parts._collect_improvement_notes_detail()
@@ -171,7 +174,7 @@ def _collect_snapshot(live=None):
 	if self_test.get("changed"):
 		improvement_notes_detail = snapshot_parts._collect_improvement_notes_detail()	# the self-test opened or closed notes
 	result = {
-		**({"_stats_rows": stats_rows, "_usage_events": usage_events, "_unread": unread} if shared.M.PROJECTS else {}),
+		**({"_stats_rows": stats_rows, "_usage_events": usage_events, "_unread": unread, "_sources": sources} if shared.M.PROJECTS else {}),
 		**{k: v for k, v in live.items() if not k.startswith("_")},
 		"generated_at": timefmt.format_local(),
 		"general_settings": general_settings,

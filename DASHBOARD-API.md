@@ -26,9 +26,8 @@ does not move the cursor. Task and question writes accept the key in the existin
 `project` field. Use `project_id` for routing. Legacy coordination records default to
 `home`. Runs without an identifiable project appear only in All projects. Usage
 and model outcomes are filtered before grouping, including both usage charts.
-The dashboard page itself reads the tasks and questions panels without `project` and
-filters those rows by project name; it sends `project` for every other panel and for
-a question search.
+The dashboard page itself reads panels without `project` and filters them (see below);
+it sends `project` for a question search and for the dialogs that read on a click (inbox, SQLite database detail and consolidations).
 SQLite summary and database detail reads include shared databases and the selected
 project's code and documentation indexes. For each RAG tool and route, the SQLite
 panel computes read counts, yield and timing over the latest 1,024 successful
@@ -118,7 +117,7 @@ Question summaries and details retain `tasks`, the task numbers recorded on the 
 
 When the current closure was recorded by `q-done`, the question carries `"closure": "master"`. Earlier records may omit this field. Absence alone does not establish a user decision.
 
-Question detail and panel rows include `master_replied`. It is true while the latest message is the master's: a reply, a reopen with new text or the opening `q-add` message of a master-opened question. A master message can leave `turn` set to `author` when it includes a decision. The dashboard offers the reply as Read reply (Answered once read), or Answer while a decision is yours, and keeps the author's choices available. When `master_replied` is true, panel rows include `reply_at`, the timestamp of the latest master reply. Outside search, Answered rows appear first, newest reply first, regardless of read status.
+Question detail and panel rows include `master_replied`. It is true while the latest message is the master's: a reply, a reopen with new text or the opening `q-add` message of a master-opened question. A master message can leave `turn` set to `author` when it includes a decision. The dashboard offers the reply as Answered (green while unread, blue once read), or Answer while a decision is yours, and keeps the author's choices available. When `master_replied` is true, panel rows include `reply_at`, the timestamp of the latest master reply. Outside search, unread replies appear first, newest reply first; read rows follow the unread ones.
 
 Question detail and panel rows include `read`. It is `true` when the author has marked the latest master message as read, `false` when it is unread, and `null` when read receipts are unavailable.
 
@@ -169,12 +168,16 @@ Panel specs: `context`, `efficiency`, `providers`, `task-groups`, `agents`, `mod
 `processes`, `locks`, `savings`, `sqlite`, `refusals`, `test-timings`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed.
 
+The `tasks` panel adds `incomplete: true` when a part of the task list could not be built; the dashboard log names the fault.
+
 For independent refreshes, request live panels such as `GET /panels?ids=tasks,questions,context,ledger` and
 `GET /panels?ids=sqlite` separately from the usage charts. These reads can finish while statistics are still loading.
 Group both charts for the same project in one request, for example `GET /panels?ids=usage:24h:all,usage:7d:all`.
 Concurrent statistics requests share a calculation until a write invalidates it. Completed snapshots can be reused for two seconds.
 
-The `sqlite` panel and `GET /sqlite/databases/{name}` list the code and document indexes in `.smk/db/` of the home and of every registered project (or the places that a setting or the environment names) with the project of each, and the embedding cache. Other databases are listed from the state folder and the index folder when the name ends in `.sqlite` and the file has the SQLite header; `agents/` and `copies/` of the state folder are not searched. They leave out the ledger databases (`<id>.sqlite` in `.smk/db/` of the home, or `ledger-store/`), the shared read of the ledger for the dashboard and question writers. `missing_projects` in the `sqlite` panel lists the keys of registered projects whose folder does not exist; this is no error.
+The `sqlite` panel and `GET /sqlite/databases/{name}` list the code and document indexes in `.smk/db/` of the home and of every registered project (or the places that a setting or the environment names) with the project of each, and the embedding cache. Other databases are listed from the state folder and the index folder when the name ends in `.sqlite` and the file has the SQLite header; `agents/` and `copies/` of the state folder are not searched. Of the ledger databases (`<id>.sqlite`), the shared read of the ledger for the dashboard and question writers, they list only the one in use. Each database has `label` (`Code search`, `Docs search`, `Embeddings`, `Ledger`, else the file name), `rel_path` (relative to the project it lies in, else `name`) and `leftover` (`true` for a file that the kit does not use and that lies outside the `.smk/db/` folder of every project). `missing_projects` in the `sqlite` panel lists the keys of registered projects whose folder does not exist; this is no error.
+
+`GET /meta` and `GET /panels` return `projects_version`, a tag of the project names that the selectors offer. A page that sees another tag on `/panels` reads `/meta` again, so that a project registered, renamed or removed while it is open shows without a reload.
 
 The `sqlite` panel returns `suggest_doc_consolidations` (boolean, default `true`). Send `{"suggest_doc_consolidations":false}` to `PATCH /settings` to turn off daily suggestions without changing search settings. The task loop compares cached local embeddings and sends up to five unseen groups of similar documents per day to the master's inbox for review. It needs `semantic_docs` on and finds nothing otherwise. Only verified duplicates should be removed. Preserve unique guidance. The scan never edits documents.
 
@@ -197,16 +200,6 @@ Equal-weight reciprocal rank fusion adds `1 / (60 + rank)` for each list contain
 When `PATCH /settings` changes the active embedding model, it wakes the background worker without waiting for indexing to finish. After any current batch, the worker scans Questions (including archives) if `semantic_questions` is enabled and eligible Markdown files in the docs folder if `semantic_docs` is enabled. It reuses cached embeddings when the text, installed model name and digest match. Each background batch has a 15-second budget. Interactive Docs and Questions searches allow five seconds for semantic ranking before falling back to keyword results. Clearing the model stops further batches.
 
 During a scan, the `sqlite` panel returns `docs_scan` with `processed` and `total` file counts. The total is `null` while gathering files. Progress updates on normal panel refreshes. When idle or disabled, `docs_scan` is `null`.
-
-### Optional live Docs reports
-
-When a result helps, use the command printed after the search. In `python3 -I session-master-kit/doc-search.py useful TOKEN N`, replace `N` with the section number counting from 1 in the displayed order. Submit at most one report per search. The command uses the original ranks and makes no model request. Skip it if nothing helped or you are unsure.
-
-The SQLite panel's `docs_usefulness` field counts successful hybrid searches offering feedback (`eligible`), accepted `reports` and `coverage_pct` (reports divided by eligible searches). The field is `null` until an eligible search runs. CLI Docs queries qualify when the requested limit is at least three and both rankings are available. Keyword-only searches and fallback results are excluded.
-
-For each report, the first occurrence of the selected file among each ranking's first three sections determines the outcome. Hybrid alone earns a `wins` count, BM25 alone a `losses` count and both or neither a `ties` count. Unanswered searches remain unmeasured. Agents can only rate displayed documents. With three results, a hybrid miss cannot be reported. Request more results (for example `-k 6`) to include lower-ranked sections. These voluntary reports describe the reported sample and do not estimate overall accuracy.
-
-The state file `docs-usefulness.json` stores cumulative counts by project, a signing key and a fixed 256-bit duplicate guard. It stores no query, path, rank pairs, tokens or event log. Reports may arrive in any order for the latest 256 eligible searches per project. Duplicate and expired reports fail explicitly.
 
 The live `ledger` panel returns `{files}` with one row per ledger. The serving ledger covers all project labels.
 `warnings` holds one line per problem of the projects' own ledger copies (setting `tooling.project_history`), with absolute paths. The field is absent without problems or with the setting off.
@@ -263,7 +256,7 @@ per file and up to 16 MiB of additional reads shared across files. Older session
 
 The Context panel returns `{master, context}`. Native rows omit gauges and compaction history.
 
-`context.self_compaction` is `{enabled, supported, reason}`: the saved switch "Self-compaction" (default off, changed with `PATCH /settings` `{"self_compaction": true}`), whether the master's provider can compact itself here (for Codex, OpenCode and Copilot CLI this depends on how the host runs), and why not.
+`context.self_compaction` is `{enabled, supported, reason}`: the saved switch "Self-compaction" (default on, changed with `PATCH /settings` `{"self_compaction": false}`), whether the master's provider can compact itself here (for Codex, OpenCode and Copilot CLI this depends on how the host runs), and why not.
 Each other row of `context.subagents` has its context (`last_tokens`, `peak_tokens`, `cap`, and `cap_note`, `task override` for a job with its own limit), `tokens_total` /
 `tokens_fresh` (null when unknown), `effort` (observed or selected reasoning effort when known), `work_dir` with `work_dir_size`, and `tasks` `[{id, title}]` (the tasks it was registered for; the title is empty
 when the task is no longer open).
@@ -353,7 +346,7 @@ with quarter-hour data), 1 hour or 1 day. Heatmap: `rows` (day labels, newest fi
 | `DELETE /providers/{id}/quota` | none | `200` |
 | `POST /notes/{note_id}/comments` | `text`, `fence` (from the `notes` panel), `server_id` | `201` |
 | `POST /kit/upgrade` | `server_id` | `200` |
-| `POST /git-setting` | `server_id`, `project` (a key of the `projects` panel), `commit` (boolean), `stamp` of that row | `200` with `message`: sets that project's `git` value to `commit` or `read-only` and leaves the rest of the settings file byte for byte. `403` from a dashboard that an agent started; `404` for a project without a folder; `409` when the settings file changed since the row was read; `422` for a `deny` value or when there is no settings file |
+| `POST /git-setting` | `server_id`, `project` (a key of the `projects` panel), `commit` (boolean), `stamp` of that row | `200` with `message` and `rows` (the `projects` panel after the write): sets that project's `git` value to `commit` or `read-only` and leaves the rest of the settings file byte for byte. `403` from a dashboard that an agent started; `404` for a project without a folder; `409` when the settings file changed since the row was read; `422` for a `deny` value or when there is no settings file |
 | `POST /context/ask-master` | `server_id`, `fence_token` from `context.session_optimization` | `201` with `inbox_post` and `message`, or `409` if the claim cannot be verified or advice no longer applies |
 | `POST /sqlite/ask-master` | `server_id` | `201` with `inbox_post` and `message`, or `409` if setup is no longer needed |
 | `POST /sqlite/embeddings/rebuild` | `server_id` | `202` with a queue confirmation in `message`, `409` if the worker is unavailable or already rebuilding, or `503` if Ollama or its embedding model is disabled. |
@@ -422,8 +415,23 @@ Used by the hook launchers `hook.sh` and `hook.cmd`; requires `X-SMK-Key` like e
 
 ## Page (`/v2/dashboard`)
 
-The page loads Tabler (Bootstrap 5), Alpine.js, ECharts and SortableJS from `cdn.jsdelivr.net`, each pinned to an exact version
-with a `sha384` integrity hash. When a library does not load, the page shows a notice and nothing else. Panel order, hidden
+**Filters work in the page.** Selectors, filters, sorting and switches of every panel act on data the page already has, without a request.
+A request is made only where that is not possible (search by meaning needs the model, a time range not loaded yet, a longer list than was
+read); name the reason in the change. A new panel filter sends rows that carry what it filters on, or one variant per value.
+
+With a project registry the page reads `GET /panels?...&projects=all`. Rows of `context` sub-agents, `processes`, `locks`, `refusals` and
+`test-timings` carry `project_id` and are filtered in the page. The panels that are sums (`efficiency`, `savings`, `usage`, `task-groups`,
+`agents`, `activities`, `models`, `sqlite`) carry `by_project`: `{project: fields that differ from the answer of all projects}`, equal to the
+answer for `project=KEY`. `context` carries `by_project: {project: {inbox_unread}}`. These variants are computed again when their sources
+change, else once a minute. `usage:<range>:*` answers every provider at once: `{range, providers, by_provider}`, each entry as
+`GET /usage/tokens` with `series` by column (`{name: [values]}`).
+
+The `tasks` panel has `joint_review` (`{task: {batch, state, start}}`, state `waiting`, `running`, `repair` or `passed`) when the batch list of
+joint reviews has tasks. The page shows it as a tag and filters by it with **Joined review only**.
+
+The page loads Tabler (Bootstrap 5), Alpine.js, ECharts, SortableJS and marked from `cdn.jsdelivr.net`, each pinned to an exact version
+with a `sha384` integrity hash. When a library does not load, the page shows a notice and nothing else; without marked alone, question texts show as plain text. Question messages and previews are Markdown
+(`mdRender`): raw HTML shows as text, only `http(s)` and the message's file links are links, and an image becomes its link. Panel order, hidden
 panels, panel options and the refresh interval are stored in the browser (`localStorage` key `smk-v2-layout-<project_key>`).
 In Tasks, **Show non-closed only** hides **Recently completed**. It is off by default and is the inverse of
 **Show recently completed** in panel options (`layout.opts.tasks.showRecent`, default `true`).

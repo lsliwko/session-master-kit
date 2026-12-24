@@ -201,87 +201,18 @@ class HybridDocs(unittest.TestCase):
 		self.assertNotIn("Transport", [row[3] for row in self.rank()[1]])
 		self.assertEqual(self.api.sent, [self.query, self.query])
 
-	def test_report(self):
-		"""Use the printed command once. Unanswered, failed and keyword-only searches cannot create a rating."""
-		from smk.base.errors import KitError
-		from smk.dashboard import api_panels
-		from smk.search import doc_feedback
-		state = Path(self.cli.STATE, "docs-usefulness.json")
-		state.unlink(missing_ok=True)
-		self.addCleanup(state.unlink, missing_ok=True)
-
-		def query(*flags):
-			"""Return the actual CLI output from the stub provider."""
-			args = self.cli.parse_args(["q", self.query, *flags])
-			with redirect_stdout(io.StringIO()) as output:
-				args.f(args, c=self.db)
-			return output.getvalue()
-
-		self.assertNotIn(" useful ", query("--no-hybrid"))
-		self.assertNotIn(" useful ", query("-k", "2"))
-		with patch.object(self.hybrid, "_BUDGET", 0):
-			self.assertNotIn(" useful ", query())
-		with patch.dict(os.environ, SMK_SEARCH_NO_METRICS="1"):
-			self.assertNotIn(" useful ", query())
-		with patch.object(doc_feedback.PC.state_files(), "update_json", side_effect=OSError):
-			self.assertIn("Transport", query())
-		self.assertFalse(state.exists())
-		self.api.sent.clear()
-		token = query().split()[-2]
-		query()
-		self.assertEqual(doc_feedback.summary(self.cli.STATE)["reports"], 0)
-		for code, rank in [(token, 0), (token, 4), (token + "a", 1), ("invalid", 1)]:
-			with self.assertRaises(KitError):
-				doc_feedback.report(self.cli.STATE, "home", code, rank)
-		with patch.object(sys, "argv", ["doc-search.py", "useful", token, "3"]), redirect_stdout(io.StringIO()), \
-		     patch.object(self.cli, "ready", side_effect=AssertionError):
-			self.cli.main()
-		with self.assertRaisesRegex(KitError, "already"):
-			doc_feedback.report(self.cli.STATE, "home", token, 1)
-		self.assertEqual(self.api.sent, [self.query] * 2)
-		result = api_panels._panel_sqlite({"_project_id": "home"}, [])["docs_usefulness"]
-		self.assertEqual(result, dict(eligible=2, reports=1, coverage_pct=50, wins=1, ties=0, losses=0))
-		self.assertIsNone(doc_feedback.summary(self.cli.STATE, "other"))
-		saved = state.read_text(encoding="utf-8")
-		self.assertEqual(set(json.loads(saved)["home"]), {"eligible", "wins", "losses", "ties", "used", "key"})
-		for text in (self.query, "docs/", "Transport", token):
-			self.assertNotIn(text, saved)
-
-	def test_six_results(self):
-		"""A keyword hit at hybrid rank five can be reported from the CLI output."""
-		from smk.search import doc_feedback
-		state = Path(self.cli.STATE, "docs-usefulness.json")
-		state.unlink(missing_ok=True)
-		self.addCleanup(state.unlink, missing_ok=True)
-		self.addCleanup(self.db.rollback)
-		self.addCleanup(setattr, self.db, "row_factory", self.db.row_factory)
-		for i in range(5, 8):
-			self.db.execute("insert into chunks values(?,?,1,2,'Garage','Workshop')", (i, "docs/%d.md" % i))
-			self.db.execute("insert into fts(rowid,heading,text) values(?,'Garage','Workshop')", (i,))
-		third = self.cli.search(self.db, "garage", 6)[2][0]
-		args = self.cli.parse_args(["q", "garage", "-k", "6"])
+	def test_no_usefulness(self):
+		"""A hybrid search prints only its sections; the report command and its state file do not exist."""
+		args = self.cli.parse_args(["q", self.query])
 		with redirect_stdout(io.StringIO()) as output:
-			self.assertEqual(args.f(args, c=self.db), 6)
-		text = output.getvalue()
-		self.assertIn(third, text.split("## ")[5])
-		doc_feedback.report(self.cli.STATE, "home", text.split()[-2], 5)
-		self.assertEqual(doc_feedback.summary(self.cli.STATE)["losses"], 1)
-
-	def test_paired_documents(self):
-		"""Handle duplicate sections, both kinds of tie, loss, reordered reports and expiration."""
-		from smk.base.errors import KitError
-		from smk.search import doc_feedback as feedback
-		state = Path(fixture["F"].TMP, "feedback")
-		state.mkdir()
-		bm = [("a", 1), ("b", 2), ("c", 1)]
-		mixed = [("b", 3), ("d", 1), ("e", 1), ("a", 1), ("d", 2), ("f", 1)]
-		with patch.object(feedback, "_WINDOW", 4):
-			tokens = [feedback.offer(state, "other", bm, mixed, 6).split()[-2] for _ in range(5)]
-			with self.assertRaisesRegex(KitError, "expired"):
-				feedback.report(state, "other", tokens[0], 1)
-			for i, result in [(3, 1), (4, 4), (2, 5), (1, 6)]:
-				feedback.report(state, "other", tokens[i], result)
-		self.assertEqual(feedback.summary(state, "all"), dict(eligible=5, reports=4, coverage_pct=80, wins=1, ties=2, losses=1))
+			args.f(args, c=self.db)
+		self.assertIn("Transport", output.getvalue())
+		self.assertNotIn("useful", output.getvalue())
+		self.assertFalse(Path(self.cli.STATE, "docs-usefulness.json").exists())
+		with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+			self.cli.parse_args(["useful", "token", "1"])
+		from smk.dashboard import api_panels
+		self.assertNotIn("docs_usefulness", api_panels._panel_sqlite({"_project_id": "home"}, []))
 
 	def test_disabled(self):
 		"""No model, missing cache and disabled providers result in ordinary keyword output."""

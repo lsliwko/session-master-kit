@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.2.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.3.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -159,7 +159,6 @@ Open the printed URL (default [http://localhost:8765](http://localhost:8765)). T
 - For a false positive, the master can run `master.py doc-exclude docs/a.md docs/b.md`. Future scans keep these paths out of the same group. Both documents can still match other guides. Use `master.py doc-exclude --undo docs/a.md docs/b.md` to restore the comparison.
 - Choose **Run consolidation check now** in the **SQLite** panel to check cached embeddings once without waiting for the daily scan. Matches reach the inbox like scheduled ones, and daily settings stay unchanged.
 - Open **SQLite → Consolidation history** to see completed consolidations, newest first. Each entry identifies the master, task, time, document kept, sources of duplicate material and result.
-- **Compare search results** in the **SQLite** panel. Agents can flag a useful result through optional Docs feedback, and the panel compares the top three hybrid and keyword results for those live reports.
 - **Rebuild embeddings** with **Force rebuild embeddings** in the **SQLite** panel (under **Search and maintenance**) to regenerate vectors with the local model. The progress bar tracks Questions first, including archived conversations, then Docs. Search settings stay unchanged.
 - **See native agents** in **Context** and **Processes**. Native agents on Codex, Claude and Antigravity are matched to their registered jobs, so each agent is counted once.
 - **Ask and answer** via numbered threads. The master asks with `q-add`, you ask in the dashboard, `q-list` shows pending items, and `q-reply` or `q-reopen` continue the same thread.
@@ -226,6 +225,7 @@ Run each as `python3 -I session-master-kit/master.py COMMAND`. Use `help COMMAND
 | `brief JOB --task N` | Write a brief template and register its `tN-` agent name |
 | `agent-done AGENT --result good` | Close an agent run and record a verdict |
 | `copy JOB`, `merge-copies JOB...` | [Parallel working copies](INSTRUCTIONS.md#parallel-working-copies) and three-way merge |
+| `batch add JOB`, `batch run N`, `batch install N` | Finished changes of a project are [joined, tested and reviewed together](INSTRUCTIONS.md#commands) |
 | `t-trace N`, `t-history N` | Print task events, agents, decisions, and token usage |
 | `post`, `inbox` | Send and read durable messages across sessions and providers |
 | `report --weekly --by model`, `t-tokens` | Summarize tokens, duration, and estimated cost |

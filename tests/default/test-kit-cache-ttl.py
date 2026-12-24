@@ -144,6 +144,18 @@ class Host(Folder):
             with self.assertRaises(ValueError):
                 check(provider, choice)
 
+    def test_check_read_only(self):
+        """A read-only file is refused when one of the choices changes it, also after one that does not; nothing is saved."""
+        self.write(self.settings, {"promptCacheTtl": "1h"})
+        os.chmod(self.settings, 0o444)
+        self.addCleanup(os.chmod, self.settings, 0o644)
+        before = self.read(self.settings)
+        cache_ttl.check(P, {}, self.folder, "claude", {"master": "1h"}, context_tuning.compact_config)
+        with self.assertRaises(OSError):
+            cache_ttl.apply(P, self.state, {}, self.folder, "claude", {"master": "1h", "agent": "1h"}, context_tuning.compact_config)
+        self.assertEqual(self.read(self.settings), before)
+        self.assertEqual(os.listdir(self.state), [])
+
     def test_host_value_read_back(self):
         """A held setting is read back only when the file has a usable value and the provider supports it."""
         owner = P.get_provider("claude")

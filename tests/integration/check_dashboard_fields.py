@@ -9,7 +9,6 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-os.environ["DASHFIX_PLUGINS"] = "task_progress"
 import dash_lib as D  # noqa: E402
 
 
@@ -19,6 +18,7 @@ def main():
 	if not node:
 		print("SKIP node not installed")
 		return 0
+	os.environ["DASHFIX_PLUGINS"] = "task_progress"
 	F = D.fixture()
 	F.CONFIG["task_loop"] = {"recurring": [{"id": "review", "title": "Weekly review", "text": "review it", "every_hours": 168}]}
 	with open(os.path.join(F.KIT, "session-master-config.json"), "w", encoding="utf-8") as f:
@@ -36,6 +36,21 @@ def main():
 	if "NOCHROME" in done.stdout:
 		return 0
 	return 1 if done.returncode or "FAIL " in done.stdout else 0
+
+
+def check():
+	"""Run this file as its own process, as main() sets the fixture's environment."""
+	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], timeout=450, capture_output=True, text=True)
+	out = done.stdout + done.stderr
+	if done.returncode:
+		return "FAIL", "\n".join([line for line in out.splitlines() if "FAIL " in line][:8]) or out[-600:]
+	if "NOCHROME" in out or "SKIP node" in out:
+		return "SKIP", "needs node and Chrome"
+	return "PASS", "%d browser results" % sum(line.lstrip().startswith("PASS") for line in out.splitlines())
+
+
+check.time_limit = 460
+CHECKS = [("check_dashboard_fields", check)]
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ def _roots(project, home):
 	return roots
 
 
+@lru_cache(maxsize=8192)	# text only, no file is looked at: the anchors of _roots are kept for the process as well
 def _scoped_path(project, reference):
 	"""Resolve a literal path under the project or Desktop before opening any of its components."""
 	if not reference or any(ord(c) < 32 for c in reference) or "://" in reference:

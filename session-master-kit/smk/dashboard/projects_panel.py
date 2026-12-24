@@ -230,4 +230,4 @@ def post_git_setting(ctx, body, handler=None):
 		raise api_core.ApiError(503, "busy", "Not saved. The settings are busy. Try again shortly.")
 	except OSError as ex:
 		raise api_core.ApiError(500, "not_saved", "Not saved: " + (ex.strerror or type(ex).__name__))
-	return 200, {"message": "Saved: %s %s" % (key, value)}
+	return 200, {"message": "Saved: %s %s" % (key, value), "rows": panel(None, None)["rows"]}	# the page shows them at once, with their new stamps

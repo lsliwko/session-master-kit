@@ -983,7 +983,11 @@ def cached_order(state, config, settings, master=None, backends=None, now=None, 
 				          [P.infer_provider_from_model(t) for t in rules[pid]["use"] if t not in P.PROVIDERS]
 		usable = kept
 	ranked = rank_providers_by_quota(usable, quotas)
-	return [p for p in dict.fromkeys(prefer) if p in ranked] + [p for p in ranked if p not in prefer], quotas
+	order = [p for p in dict.fromkeys(prefer) if p in ranked] + [p for p in ranked if p not in prefer]
+	if backends is None:	# general work: a provider rated very_low is for tests, it is named after all others
+		saved = settings.get("provider_rules") or {}
+		order.sort(key=lambda p: (saved.get(p) or {}).get("complexity", P.provider(p).DEFAULT_RULE.get("complexity")) == "very_low")
+	return order, quotas
 
 
 def quota_label(pid, quotas):

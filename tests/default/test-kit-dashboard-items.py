@@ -201,8 +201,8 @@ class Page(unittest.TestCase):
 		self.assertIn(':title="q.turn === \'author\' ? \'Answer this question\' : questionUnreadReply(q) ? \'Read the master reply\' : \'Open conversation\'"', PAGE)
 		self.assertIn('@click="openQuestion(q.id)" x-text="questionAction(q)"></button>', PAGE)
 		self.assertIn("questionUnreadReply(q) { return this.questionHasReply(q) && !q.read; },", APP)
-		self.assertIn("questionAction(q) { return q.turn === 'author' ? 'Answer' : this.questionUnreadReply(q) ? 'Read reply' : this.questionState(q); },", APP)
-		self.assertIn("questionActionClass(q) { return q.turn === 'author' ? 'btn-primary' : this.questionUnreadReply(q) ? 'btn-outline-primary' : 'btn-outline-secondary'; },", APP)
+		self.assertIn("questionAction(q) { return q.turn === 'author' ? 'Answer' : this.questionHasReply(q) ? 'Answered' : this.questionState(q); },", APP)
+		self.assertIn("questionActionClass(q) { return q.turn === 'author' ? 'btn-primary' : !this.questionHasReply(q) ? 'btn-outline-secondary' : q.read ? 'btn-primary' : 'btn-success'; },", APP)
 
 	def test_04_model_and_token_tags_are_neutral(self):
 		"""Model and token tags in the task list use the neutral color."""
@@ -256,8 +256,8 @@ class Page(unittest.TestCase):
 		"""The half-width model panel has its own narrow table with all the data."""
 		models = panel("models", 'data-panel="processes"')
 		narrow, wide = models.split("</table>")[:2]
-		self.assertIn("x-show=\"!isWide(PANELS.find(x => x.id === 'models'))\"", narrow)
-		self.assertIn("x-show=\"isWide(PANELS.find(x => x.id === 'models'))\"", wide)
+		self.assertIn("!isWide(PANELS.find(x => x.id === 'models'))\"", narrow)
+		self.assertIn("&& isWide(PANELS.find(x => x.id === 'models'))\"", wide)
 		self.assertIn("<th>Model / kind</th><th>Runs / judged</th><th>Outcome</th><th>Median / notes</th>", narrow)
 		for piece in ('x-text="modelName(r.provider, r.model)"', 'x-text="r.kind"', "x-text=\"r.runs + ' / ' + r.judged\"",
 		              "x-for=\"k in ['good','fixed','partial','bad']\"", "cap(k) + ' ' + (r.judged ? Math.round(100 * r.shares[k]) + '%' : '–')",
@@ -313,7 +313,7 @@ class Page(unittest.TestCase):
 		shown = restore[restore.index("addEventListener('shown.bs.modal'"):restore.index("{ once: true });")]
 		self.assertIn("if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;", shown)
 		self.assertIn("document.querySelector('#dlg .modal-body').scrollTop = s.scroll;", shown)
-		self.assertIn("await this.openQuestion(s.id);\n            if (s.showEarlier) this.modal.showEarlier = true;", restore)
+		self.assertIn("await this.openQuestion(s.id, '', false);\n            if (s.showEarlier) this.modal.showEarlier = true;", restore)
 		self.assertEqual(restore.count("scrollTop"), 1)
 
 	def test_state_buttons_stay_on_one_row(self):

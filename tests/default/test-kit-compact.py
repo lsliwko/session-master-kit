@@ -793,6 +793,7 @@ class ApplyCommandAndHook(Project):
 			self.assertEqual(rc, 0, err)
 			if "other" in doc:
 				doc["autoCompactWindow"] = self.rule()["master_context"] + P.HOST_MARGIN
+				self.assertIn("apply: host window 300,000 -> %s in " % format(doc["autoCompactWindow"], ","), out)
 			self.assertEqual(jload(path), doc)
 
 	def test_apply_names_a_read_only_window(self):

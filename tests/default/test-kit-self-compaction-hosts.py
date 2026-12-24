@@ -186,11 +186,12 @@ class Marker(unittest.TestCase):
 class Reasons(unittest.TestCase):
 	"""Tests for the reason a provider cannot compact itself."""
 	def test_provider_without_a_call_says_why(self):
-		"""A provider without the call names its reason, and Claude reports no problem."""
+		"""A provider without the call names its reason, and Claude without its mod names a missing file."""
 		aider = P.get_provider("aider")
 		self.assertEqual(aider.self_compaction_problem(), aider.SELF_COMPACT_REASON)
 		self.assertTrue(aider.self_compaction_problem())
-		self.assertEqual(P.get_provider("claude").self_compaction_problem(), "")
+		with mock.patch("smk.project.current", SimpleNamespace(path=os.path.join(os.sep, "no-such-project"))):
+			self.assertRegex(P.get_provider("claude").self_compaction_problem(), "^not possible: .*plugin.json is missing")
 
 
 class Stop(HostCase):

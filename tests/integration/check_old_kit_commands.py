@@ -3,7 +3,7 @@ folder, byte for byte after times, process ids and temporary names are replaced.
 
     SMK_OLD_KIT=<checkout root or kit folder of an older kit> python3 -I tests/integration/check_old_kit_commands.py [LAYOUT ...]
 
-The older kit comes from SMK_OLD_KIT, or from the release commit as for the update check; without both the check prints SKIP. The machinery
+The older kit comes from SMK_OLD_KIT; without it the check prints SKIP. The machinery
 (layouts, normalisation, state folder trees) is that of check_project_layouts.py; only the list of steps differs. A step list entry is
 (script, arguments, payload): payload is the JSON document on standard input, or None for an empty one.
 """
@@ -110,9 +110,8 @@ def _compare(old, kinds, say=print):
 
 def _check():
 	"""Both layouts: the older kit and this kit give equal exit codes, outputs and state folders on all STEPS."""
-	from check_update_package import _old_root
 	lines = []
-	total = _compare(_old_root(), KINDS, lines.append)
+	total = _compare(L.older_kit(), KINDS, lines.append)
 	assert not total, "\n".join(lines)
 	return "%d layouts, %d commands and %d hook events each, output and state folders equal to the older kit" % (len(KINDS), len(COMMANDS), len(HOOKS))
 

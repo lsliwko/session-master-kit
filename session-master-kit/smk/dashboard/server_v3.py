@@ -14,6 +14,10 @@ RUN_TIMEOUT = 600	# seconds one forwarded command may take
 _OUT_CAP = 4 << 20	# bytes of stdout/stderr kept per command
 _WRITER = threading.Lock()	# one forwarded command at a time: two masters never write at once
 _READY = threading.Event()	# set once the waiting folder is taken in: new requests run after the waiting ones
+SWEEP_SECONDS = 60	# how often a running server looks for hook calls in the waiting folder
+_STOP = threading.Event()	# set when the server stops
+# the hooks that only record; a replay of the others marks notices as given, so they wait for the next server start
+SWEPT = ("agent-hook", "event-hook")
 _STATE = {"port": None, "started": None, "waiting_done": 0, "waiting_failed": 0}
 
 
@@ -106,7 +110,37 @@ def drain_waiting():
 	return len(names)
 
 
-def _take_in(folder, names):
+def take_in_waiting():
+	"""Take in the waiting folder at the start, then once a minute the SWEPT hooks that a running server did not answer."""
+	drain_waiting()
+	while not _STOP.wait(SWEEP_SECONDS):
+		try:
+			_sweep_hooks(server_client.waiting_dir(shared.M.STATE))
+		except Exception as ex:	# the next minute tries again
+			print("SMK server: waiting hooks not taken in: %s" % ex, file=sys.stderr)
+
+
+def _sweep_hooks(folder):
+	"""Run the waiting SWEPT calls of FOLDER one at a time;a file with a result is only removed, so no call runs twice."""
+	try:
+		names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+	except OSError:
+		return
+	for name in names:
+		path = os.path.join(folder, name)
+		if os.path.exists(os.path.join(folder, "done", name)):
+			os.remove(path)
+			continue
+		try:
+			with open(path, encoding="utf-8") as f:
+				req = json.load(f)
+		except (OSError, ValueError):
+			continue
+		if isinstance(req, dict) and req.get("hook") in SWEPT:
+			_take_in(folder, [name], "while the server was running")
+
+
+def _take_in(folder, names, when="when the server started"):
 	"""Run the waiting requests NAMES of FOLDER; the failed ones are reported in one inbox post."""
 	failed = []
 	for name in names:
@@ -136,13 +170,13 @@ def _take_in(folder, names):
 		except OSError:
 			pass
 	if failed:
-		_post_failures(folder, failed)
+		_post_failures(folder, failed, when)
 
 
-def _post_failures(folder, failed):
-	"""One inbox post for the waiting writes in FAILED that did not succeed at the server start."""
-	text = "SMK server: %d waiting write%s failed when the server started:\n%s%s\nResults: %s" % (
-		len(failed), "" if len(failed) == 1 else "s", "\n".join("- " + f for f in failed[:10]),
+def _post_failures(folder, failed, when):
+	"""One inbox post for the waiting writes in FAILED that did not succeed; WHEN says when they ran."""
+	text = "SMK server: %d waiting write%s failed %s:\n%s%s\nResults: %s" % (
+		len(failed), "" if len(failed) == 1 else "s", when, "\n".join("- " + f for f in failed[:10]),
 		"\n- ... %d more" % (len(failed) - 10) if len(failed) > 10 else "", os.path.join(folder, "done"))
 	try:
 		shared.M.post("smk-server", text, quiet=True)
@@ -158,12 +192,14 @@ def started(port, server_id):
 	                                            "kit_version": shared.M.kit_version(), "started": int(time.time())})
 	from smk.dashboard import hook_api
 	hook_api.publish(port)
-	threading.Thread(target=drain_waiting, name="smk-waiting", daemon=True).start()
+	_STOP.clear()
+	threading.Thread(target=take_in_waiting, name="smk-waiting", daemon=True).start()
 
 
 def stopped(server_id):
 	"""Remove the server record when it is still ours; stop the hook process."""
 	from smk.dashboard import hook_api
+	_STOP.set()
 	if _STATE["port"]:
 		hook_api.unpublish(_STATE["port"])
 	hook_api.stop()
@@ -210,6 +246,10 @@ def startup_report():
 	import shutil
 	import sqlite3
 	state = shared.M.STATE
+	try:
+		os.makedirs(state, exist_ok=True)	# the first write of a project can come before anything made its state folder
+	except OSError:
+		pass	# reported as not writable
 	rep = {"state": state, "project": shared.M.PROJECT, "kit_version": shared.M.kit_version(), "python": sys.version.split()[0],
 	       "executable": sys.executable, "state_writable": os.access(state, os.W_OK)}
 	try:

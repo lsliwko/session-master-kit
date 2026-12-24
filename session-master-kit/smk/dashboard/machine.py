@@ -89,5 +89,9 @@ def panels(row, ids):
 def aggregate(ctx, query, row):
 	"""Use the standard panel envelope for one machine project."""
 	ids = (query.get("ids", [""])[0] or "tasks,questions,context").split(",")
-	return {"generated_at": timefmt.format_local(), "server_id": ctx["server_id"], "page_version": api_core._page_assets()[0],
-	        "panels": {key: {"version": api_core.version_of(value), "data": value} for key, value in panels(row, ids).items()}}
+	found, ready = {}, {}
+	for key, value in panels(row, ids).items():
+		ready[key] = api_core.encode_json(value)
+		found[key] = {"version": api_core.version_tag(ready[key]), "data": value}
+	return api_core.Panels({"generated_at": timefmt.format_local(), "server_id": ctx["server_id"],
+	                        "page_version": api_core._page_assets()[0], "panels": found}, ready)

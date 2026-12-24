@@ -282,6 +282,22 @@ class Feedback(unittest.TestCase):
 		group, = json.loads(self.cmd("models", "--json"))
 		self.assertEqual((group["runs"], group["judged"], group["median_tokens"]), (2, 2, 51))
 
+	def test_foreign_model(self):
+		"""A model of another provider counts for neither the recommendation nor the note, unless the tiers serve it."""
+		with patch.dict(os.environ, self.env):
+			m = _kit_loader().load("feedback_master", str(self.kit / "master.py"), shared=True)
+			feedback = m._submod("model_feedback")
+			def row(provider, model):
+				"""One judged group."""
+				return dict(provider=provider, model=model, kind="code", judged=3)
+			rows = [row("gpt", "claude-sonnet-5-5"), row("claude", "claude-sonnet-5-5"), row("gpt", "my-model"), row("claude", "gpt-test")]
+			self.assertEqual(feedback.supported(rows), rows[1:3])
+			m.CONFIG["model_tiers"] = {"gpt": {"mid": "claude-sonnet-5-5"}}
+			self.assertEqual(feedback.supported(rows[:1]), rows[:1])
+			del m.CONFIG["model_tiers"]
+			(self.state / "general-settings.json").write_text(json.dumps({"model_tiers": {"gpt": {"mid": "claude-sonnet-5-5"}}}))
+			self.assertEqual(feedback.supported(rows[:1]), rows[:1])	# tiers saved in the dashboard count too
+
 	def test_patterns(self):
 		"""Maintenance previews, adds, updates, closes and reopens one MI id, including a stronger alternative."""
 		with patch.dict(os.environ, self.env):

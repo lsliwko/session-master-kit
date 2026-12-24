@@ -11,6 +11,28 @@ from smk.dashboard import shared
 from smk.dashboard import task_tokens
 
 
+_INCOMPLETE = set()	# parts of the task list that the latest build could not complete
+_LOGGED = set()	# (part, fault) already written to the log
+
+
+def list_incomplete():
+	"""Tell whether a part of the task list could not be built."""
+	return bool(_INCOMPLETE)
+
+
+def _note(part, error):
+	# Record whether PART of the task list was built whole (ERROR None); each fault is logged once.
+	"""Record whether this part of the task list was built whole; log each fault once."""
+	if error is None:
+		_INCOMPLETE.discard(part)
+		return
+	_INCOMPLETE.add(part)
+	if (part, repr(error)) not in _LOGGED:
+		_LOGGED.add((part, repr(error)))
+		from smk.dashboard import api_core	# not at the top: api_core reaches this module
+		api_core.internal_error("task list (%s)" % part, error)
+
+
 def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progress=None, prio_overrides=None, model_overrides=None,
                           *, current=None, block=None, active_waits=None):
 	"""Merge open tasks from ledger/open-tasks.md with live progress, status, ETA, and history from the project ledger."""
@@ -40,6 +62,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 	open_tasks = []
 	tasks_detail = []
 	block_reasons = {}
+	failed = None
 	try:
 		active_waits = {} if active_waits is None else active_waits
 		dependencies = {} if dependencies is None else dependencies
@@ -176,9 +199,12 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 		tasks_detail.sort(key=lambda t: (bool(t.get("paused")), -int(t.get("importance_rank") or 2), int(t.get("id") or 0)))
 	except OSError:	# an unreadable ledger is a failed panel, not an empty one
 		raise
-	except Exception:
+	except Exception as ex:
 		if current is not None:
 			raise
+		failed = ex
+	if current is None:
+		_note("open tasks", failed)
 	return open_tasks, tasks_detail
 
 
@@ -192,6 +218,7 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 	done_events = {}
 	ledger = shared.ledger
 	bookmarks, archived = set(), {}
+	failed = None
 	try:
 		events = ledger.ledger_events(False) if current is None else current.events
 		bookmarks = ledger.task_bookmarks(events)
@@ -204,9 +231,10 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			if ev.get("kind") == "t" and ev.get("event") == "done": done_events[str(ev.get("id"))] = ev
 	except OSError:
 		raise
-	except Exception:
+	except Exception as ex:
 		if only is not None:
 			raise
+		failed = ex
 	done_detail = []
 	try:
 		done_t = shared.ledger.t_load()[2] if current is None else [block]
@@ -262,7 +290,10 @@ def _collect_recent_done_tasks(limit=50, task_usage=None, progress=None, only=No
 			done_detail.append(item)
 	except OSError:
 		raise
-	except Exception:
+	except Exception as ex:
 		if only is not None:
 			raise
+		failed = ex
+	if only is None:
+		_note("completed tasks", failed)
 	return done_detail

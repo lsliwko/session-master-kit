@@ -17,6 +17,7 @@ def question_threads(events):
 	"""Return messages, topic and turn by Q number. Edits advance the revision without adding a message."""
 	threads, raw_answers = {}, {}
 	answers = _answer_records(events)
+	projects = host.up("PROJECTS")	# once: the lookup through the host is too slow for every event
 	for order, ev in enumerate(events):
 		if ev.get("kind") != "q" or not str(ev.get("id")).isdigit():
 			continue
@@ -31,7 +32,7 @@ def question_threads(events):
 		elif action not in ("set", "edit", "reply", "followup", "answer", "superseded", "reopen", "close", "continuous"):
 			continue
 		thread = threads[n]
-		if host.up("PROJECTS"):
+		if projects:
 			thread["project_id"] = ev.get("project_id", "home")
 		if action in ("reply", "set", "edit") and ev.get("project"):
 			thread["project"] = ev["project"]

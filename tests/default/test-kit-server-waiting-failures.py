@@ -49,6 +49,18 @@ class WaitingFailures(unittest.TestCase):
             server_v3._take_in(self.folder, names)
         return names
 
+    def test_state_folder_cannot_be_made(self):
+        """A file where the state folder's parent should be: the start report says not writable instead of failing."""
+        from smk.ledger import places, store
+        Path(self.folder, "file").write_text("x")
+        state = os.path.join(self.folder, "file", "state")
+        master = types.SimpleNamespace(STATE=state, PROJECT=self.folder, kit_version=lambda: "0", read_lock=lambda: None)
+        with patch.object(server_v3, "shared", types.SimpleNamespace(M=master)), \
+                patch.object(places, "ledger_path", return_value=os.path.join(self.folder, "no-ledger")), \
+                patch.object(store, "_database_for", return_value=None):
+            report = server_v3.startup_report()
+        self.assertFalse(report["state_writable"])
+
     def test_one_post_for_all_failures(self):
         """Several failures give one post."""
         names = self.take_in([0, 1, 0, 2])

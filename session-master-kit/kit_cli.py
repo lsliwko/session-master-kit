@@ -43,6 +43,7 @@ _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 from smk.dashboard import ownership  # noqa: E402
+from smk.session import server_guard  # noqa: E402
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKOUT = os.path.dirname(KIT_DIR)
@@ -92,6 +93,19 @@ def _running_dashboard(kit, project, states):
 	return ownership.find(kit, project, states=states)
 
 
+def _disarm_guard(rec, pidfile, project):
+	"""Ask the guard to stop when the server of REC is the one it watches, or no other server of the kit lives; True when it asked."""
+	folder, script = os.path.dirname(pidfile), os.path.join(project, "session-master-kit", "dashboard.py")
+	if not rec or not server_guard.between_starts(folder):
+		return False
+	if rec.get("pid") != server_guard.served(folder) and any(
+			path != pidfile and ownership.state_of(ownership.read(path), number, project, script) != "dead"
+			for number, path in ownership.records(*ownership.folders(os.path.dirname(script)))):
+		return False
+	server_guard.want_stop(folder)
+	return True
+
+
 def _stop_dashboard(port, pidfile, project):
 	"""Stop only the recorded incarnation, under the dashboard transition lock."""
 	rec = ownership.read(pidfile)
@@ -99,11 +113,15 @@ def _stop_dashboard(port, pidfile, project):
 	state = ownership.state_of(rec, port, project, script)
 	if state == "dead":
 		ownership.clear(pidfile, rec)
+		if _disarm_guard(rec, pidfile, project):	# crashed, and its guard is about to start it again
+			print("server guard stopped")
+			return 0
 		print("no dashboard of this project recorded for port %d" % port)
 		return 1
 	if state != "alive" or not ownership.serving(port, project, rec):
 		print("dashboard ownership unconfirmed for port %d; nothing stopped" % port)
 		return 1
+	_disarm_guard(rec, pidfile, project)
 	rec["stopping"] = True
 	ownership.publish(pidfile, rec)
 
@@ -174,6 +192,10 @@ def cmd_dashboard(args):
 			if opts.get("--stop"):
 				found = [r for r in ownership.records(*ownership.folders(kit)) if port in (None, r[0])] or ([(port, ownership.marker(state, port))] if port else [])
 				if not found:
+					if server_guard.alive(state):	# between a crash and the next start, when no server is recorded
+						server_guard.want_stop(state)
+						print("server guard stopped")
+						return 0
 					print("no dashboard of this project recorded")
 					return 1
 				code = max(_stop_dashboard(p, f, project) for p, f in found)
@@ -183,25 +205,62 @@ def cmd_dashboard(args):
 			running = ownership.find(kit, project, port, starting=True)
 			if not running and port is None and not opts.get("--own"):	# --own: the project's server, the one writer of its ledger
 				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
-			if running:
-				print("dashboard already running (pid %d): http://127.0.0.1:%d/v2/dashboard" % (running[1], running[0]))
+			if not running and not server_guard.between_starts(state):
+				if port is not None and _port_open(port):
+					print("port %d is already in use" % port)
+					return 1
+				logpath = os.path.join(state, "dashboard-%s.log" % (port or "auto"))
+				rec, note = server_guard.launch(os.path.abspath(__file__), argv, state, project, port, env, logpath)
+				try:
+					os.remove(stopped_marker(state))
+				except OSError:
+					pass
+				print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (rec["pid"], rec["port"]))
+				if note:
+					print(note)
 				return 0
-			if port is not None and _port_open(port):
-				print("port %d is already in use" % port)
-				return 1
-			logpath = os.path.join(state, "dashboard-%s.log" % (port or "auto"))
-			with open(logpath, "ab") as log:
-				rec = ownership.launch(argv, state, project, port, timeout=15, env=env, stdin=subprocess.DEVNULL,
-				                       stdout=log, stderr=log, **PC.detach_kwargs_visible())
-			try:
-				os.remove(stopped_marker(state))
-			except OSError:
-				pass
-			print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (rec["pid"], rec["port"]))
+		# A guard that is between two starts of its server: wait for it instead of starting a second one.
+		until = time.monotonic() + server_guard.START_WAIT
+		while not running and time.monotonic() < until:
+			time.sleep(0.2)
+			running = ownership.find(kit, project)
+		if running and port not in (None, running[0]):
+			print("dashboard: the server of this project runs on port %d under its guard; stop it first (--stop) to move it" % running[0])
+			return 1
+		if running:
+			print("dashboard already running (pid %d): http://127.0.0.1:%d/v2/dashboard" % (running[1], running[0]))
 			return 0
+		print("dashboard: the server guard runs but its server does not answer")
+		return 1
 	except (OSError, subprocess.TimeoutExpired) as ex:
 		print("dashboard: %s" % ex)
 		return 1
+
+
+def cmd_server_guard(args):
+	"""Internal: the process that runs the SMK server and starts it again after a crash (smk.session.server_guard)."""
+	if len(args) != 2:
+		sys.exit("usage: server-guard SPEC SERVER (started by `server`)")
+	return server_guard.run(args[0], _guard_gave_up, ownership)
+
+
+def _guard_gave_up(spec, what):
+	"""Write the reason into a start log and post it to the master."""
+	project, kit = spec["project"], os.path.dirname(spec["argv"][2])
+	log = _StartLog(project, "server guard")
+	try:
+		r = subprocess.run([sys.executable, "-I", spec["argv"][2], "--startup-check", "--report"], cwd=project, stdin=subprocess.DEVNULL,
+		                   capture_output=True, text=True, timeout=60)
+		log.state = json.loads(r.stdout.strip().splitlines()[-1]).get("state")
+	except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError):
+		pass
+	todo = "see the dashboard log in %s, then start it with smk-server.sh" % spec["state"]
+	path = log.finish(False, what, todo)
+	try:	# the server is down: the command must not be forwarded to it (that would start another one)
+		subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py"), "post", "--from", "smk-server", "%s. Start log: %s" % (what, path)],
+		               cwd=project, env=dict(spec["env"], SESSION_MASTER_SERVER="off"), stdin=subprocess.DEVNULL, timeout=60)
+	except (OSError, subprocess.TimeoutExpired) as ex:
+		print("server guard: not posted to the master: %s" % ex, file=sys.stderr)
 
 
 START_LOGS, START_LOG_CAP = 20, 256 << 10
@@ -549,7 +608,7 @@ def _kit_version_text():
 def main(argv=None):
 	"""Dispatch the sub-command named by the first argument and return its exit code."""
 	a = list(sys.argv[1:] if argv is None else argv)
-	cmds = {"dashboard": cmd_dashboard, "server": cmd_server, "update": cmd_update}
+	cmds = {"dashboard": cmd_dashboard, "server": cmd_server, "server-guard": cmd_server_guard, "update": cmd_update}
 	if not a or a[0] in ("-h", "--help") or a[0] not in cmds:
 		print("Session Master Kit " + _kit_version_text())
 		print(__doc__)

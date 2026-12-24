@@ -274,7 +274,7 @@ class Dependencies(unittest.TestCase):
 		"""The read-only task rows keep the ordered chips, independent holds and active worker exclusions."""
 		from smk.dashboard import tasks
 		page = (ROOT / "session-master-kit/assets/v2/index.html").read_text(encoding="utf-8")
-		for binding in ("t.dependencies", "dep.state", "t.ready", "t.untracked_block", "openDependency(dep.ref)",
+		for binding in ("openDependencies(t)", "dep.state", "t.ready", "t.untracked_block", "openDependency(dep.ref)",
 		                "t.blockers", 'x-text="b.reason"', 'x-text="b.retry_when"'):
 			self.assertIn(binding, page)
 

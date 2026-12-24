@@ -6,6 +6,7 @@ import re
 import sys
 import time
 
+from smk.base import once
 from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
@@ -282,8 +283,14 @@ def _in_project(key, p, archive):
 def _archive_places(live):
 	"""Paths that the status file LIVE can have in the archive of its folder, the newest month first."""
 	folder, name = os.path.split(live)
+	archive = os.path.join(folder, "archive")
+	return [os.path.join(archive, month, name) for month in once.once(("archive-months", archive), None, lambda: _months(archive))]
+
+
+def _months(archive):
+	"""The month folders of the ARCHIVE folder, the newest first; listed once per dashboard collection."""
 	try:
-		return [os.path.join(folder, "archive", month, name) for month in sorted(os.listdir(os.path.join(folder, "archive")), reverse=True)]
+		return sorted(os.listdir(archive), reverse=True)
 	except OSError:
 		return []
 

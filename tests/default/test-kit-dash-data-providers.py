@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
@@ -133,6 +134,10 @@ def test_api_kimi_quota_windows():
 	assert view["details"] == [w["detail"] for w in windows] + ["kimi-code-usage"], view
 
 
+# a gap is noted at its second bad reading: the first one is in the self-test state
+EARLIER_GAP = json.dumps({"ts": 0, "bad": {"claude:allowance": time.time() - 3600}})
+
+
 def test_self_test_ok_with_budget():
 	"""With a budget the self-test finds models and allowance for Claude: status OK, no gaps."""
 	r = F.fresh_snapshot({"MASTER_NO_SELF_TEST": ""})["provider_self_test"]
@@ -142,7 +147,7 @@ def test_self_test_ok_with_budget():
 def test_self_test_gap_without_budget_and_api_line():
 	"""Without a budget the allowance gap is reported (with a note id) and /api/v2/panels/notes carries the self-test result."""
 	ledger = os.path.join(F.PROJ, "docs", "master-improvement-ledger.jsonl")
-	with _with_budget(None), F.changed_files({os.path.join(F.STATE, "provider-self-test.json"): None, ledger: None}):
+	with _with_budget(None), F.changed_files({os.path.join(F.STATE, "provider-self-test.json"): EARLIER_GAP, ledger: None}):
 		env = {"MASTER_NO_SELF_TEST": ""}
 		r = F.fresh_snapshot(env)["provider_self_test"]
 		assert [(p["id"], p["status"], p["gaps"]) for p in r["providers"]] == [("claude", "GAP", ["allowance"])], r
@@ -160,7 +165,7 @@ def test_self_test_notes_in_the_folder_of_the_table():
 	old, new = (os.path.join(F.PROJ, "docs", *place, "master-improvement-ledger.jsonl") for place in ((), ("tasks",)))
 	config = {k: v for k, v in F.CONFIG.items() if k != "provider_quotas"}	# no budget: one gap to note
 	with F.changed_files({CFG: json.dumps(dict(config, folders={"tasks": "docs/tasks"})), old: None, new: None,
-	                      os.path.join(F.STATE, "provider-self-test.json"): None}):
+	                      os.path.join(F.STATE, "provider-self-test.json"): EARLIER_GAP}):
 		notes = F.fresh_snapshot({"MASTER_NO_SELF_TEST": ""})["improvement_notes_detail"]
 		assert os.path.isfile(new) and not os.path.exists(old)
 		assert "allowance" in json.dumps(notes), notes

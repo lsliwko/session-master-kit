@@ -343,10 +343,11 @@ def cmd_t_list(name, args):
 		sys.exit("t-list: --active and --paused exclude each other")
 	if project and "--unassigned" in args:
 		sys.exit("usage: master.py t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider PROVIDER]")
+	from smk.upkeep import batch
 	_submod("ledger").t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
 	       paused_only="--paused" in args, unassigned="--unassigned" in args,
 	       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args,
-	       active="--active" in args, no_prerelease="--no-prerelease" in args)
+	       active="--active" in args, no_prerelease="--no-prerelease" in args, joint=batch.task_notes())
 
 
 def cmd_t_provider_check(name, args):

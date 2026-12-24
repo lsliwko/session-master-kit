@@ -1,5 +1,6 @@
 """Dashboard REST API v2: the panels (data of one block of the page)."""
 import html
+import importlib
 import os
 import re
 import time
@@ -11,6 +12,7 @@ from smk.dashboard import questions
 from smk.dashboard import question_search
 from smk.dashboard import render
 from smk.dashboard import shared
+from smk.dashboard import tasks as task_list
 
 
 def _session_optimization(fence, master=None):
@@ -367,6 +369,14 @@ def _done_times(rows):
 	return {**_done_epochs(), **(_done_epochs(shared.ledger.archived_task_events(archived)) if archived else {})}
 
 
+def _joint_review():
+	"""{task: {"batch", "state", "start"}} from the batch list of the joint reviews; {} without the batch module or its file."""
+	try:
+		return importlib.import_module("smk.upkeep.batch").task_states()
+	except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
+		return {}
+
+
 def _panel_tasks(snap, _args):
 	"""Open tasks and recently completed tasks (list form) plus the projects they belong to."""
 	done_at = _done_times(snap.get("recent_done_tasks") or [])
@@ -377,6 +387,11 @@ def _panel_tasks(snap, _args):
 	panel = {"open": open_, "recent_done": done, "projects": projects,
 	         "in_review": sum(t.get("state") == "review" for t in open_)}
 	panel["ready_to_merge"] = sum(t.get("state") == "review" and not t["outstanding"] for t in open_)	# review rows with no open question, worker, pause or wait
+	joint = _joint_review()
+	if joint:
+		panel["joint_review"] = joint
+	if task_list.list_incomplete():
+		panel["incomplete"] = True
 	if "verification" in snap:
 		panel["verification"] = snap["verification"]
 	if snap.get("task_loop") is not None:
@@ -445,9 +460,7 @@ def _sqlite_in_memory(db):
 def _panel_sqlite(snap, _args):
 	"""SQLite summary; per-database tables, indexes and recent queries are served by GET /sqlite/databases/{name}."""
 	from smk.dashboard import embedding_queue
-	from smk.search import doc_feedback
 	sq = dict(snap.get("sqlite") or {})
-	sq["docs_usefulness"] = doc_feedback.summary(shared.M.STATE, snap.get("_project_id"))
 	settings = snap.get("general_settings") or {}
 	sq.update(question_search.switches(settings))
 	sq["suggest_doc_consolidations"] = settings.get("suggest_doc_consolidations", True) is True
@@ -472,6 +485,11 @@ def _usage(snap, args):
 	order = ["all"] + api_core.registered_providers()
 	available = [p for p in order if p in hourly_all] + sorted(p for p in hourly_all if p not in order)
 	provider = args[1] if len(args) > 1 else "all"
+	if provider == "*":	# every provider at once: the page switches between them without a request
+		found = {p: _usage(snap, [rng, p]) for p in available}
+		for usage in found.values():	# by column: the names of the values are not repeated in every bucket
+			usage["series"] = {k: [row[k] for row in usage["series"]] for k in (usage["series"] or [{}])[0]}
+		return {"range": rng, "providers": available, "by_provider": found}
 	if provider not in hourly_all:
 		raise api_core.ApiError(404, "not_found", "no token usage for provider " + provider)
 	hourly = hourly_all[provider] or []

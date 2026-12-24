@@ -1,11 +1,14 @@
 """Token usage and progress per task for the task rows."""
+import json
 import os
+import pickle
 from collections import deque
 import time
 
 from smk.base import timefmt
 from smk.dashboard import metrics_runs
 from smk.dashboard import shared
+from smk.dashboard import snapshot_cache
 
 
 FINISHED_PROCS_MAX = 50	# finished process/agent rows shown in the Processes panel
@@ -97,6 +100,36 @@ def _charge_origin(ev):
 	if ev.get("_run_source") == "measured" or "_run_usd" in ev:
 		return "measured"
 	return "replaced" if ev.get("_run_replaced") else "ledger"
+
+
+_USAGE = (None, b"")	# (what the task usage was computed from, the pickled result)
+
+
+def _usage_inputs(stats_sig):
+	"""Everything _collect_task_usage_by_id reads: the signature of the statistics file STATS_SIG, the ledger states (another object
+	after any change), the run logs, the registry, the master lock, the saved settings and the price and model tables."""
+	from smk.ledger import places, revisions
+	state = shared.M.STATE
+	files = snapshot_cache._file_sig(os.path.join(state, "codex-runs.jsonl"), os.path.join(state, "agent-runs.jsonl"), shared.M.PROCS,
+	                                 shared.M.LOCK, os.path.join(state, "general-settings.json"))
+	config = json.dumps([shared.M.CONFIG.get("pricing"), shared.M.CONFIG.get("model_tiers")], sort_keys=True, default=str)
+	return stats_sig, files, config, revisions.load(places.ledger_path()), revisions.load(shared.M.LEDGER)
+
+
+def cached_task_usage(stats_rows, stats_sig):
+	"""_collect_task_usage_by_id of the statistics file, computed again only when one of its inputs changed; each caller gets its
+	own copy. STATS_SIG is the signature taken before STATS_ROWS was read."""
+	global _USAGE
+	try:
+		inputs = _usage_inputs(stats_sig)
+	except Exception:
+		return _collect_task_usage_by_id(stats_rows=stats_rows)
+	seen, blob = _USAGE
+	if seen is not None and seen[:3] == inputs[:3] and seen[3] is inputs[3] and seen[4] is inputs[4]:
+		return pickle.loads(blob)
+	usage = _collect_task_usage_by_id(stats_rows=stats_rows)
+	_USAGE = inputs, pickle.dumps(usage, pickle.HIGHEST_PROTOCOL)
+	return usage
 
 
 def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):

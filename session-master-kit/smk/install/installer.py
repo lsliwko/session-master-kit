@@ -1065,6 +1065,27 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 	return 1
 
 
+def _remove_empty_temp(top):
+	"""Remove the folder TOP (.smk of a project) when it holds nothing but its .gitignore and empty folders."""
+	try:
+		for folder in [f for f, _, _ in os.walk(top, topdown=False)][:-1]:	# the subfolders; TOP itself is the last one
+			os.rmdir(folder)	# fails for one with a file in it: then everything left stays
+		ignore, names = os.path.join(top, ".gitignore"), os.listdir(top)
+		if names == [".gitignore"]:
+			with open(ignore, "rb") as f:
+				text = f.read()
+			os.remove(ignore)
+			try:
+				os.rmdir(top)
+			except OSError:	# something came in meanwhile: the folder stays hidden from git
+				with open(ignore, "wb") as f:
+					f.write(text)
+		elif not names:
+			os.rmdir(top)
+	except OSError:
+		pass	# in use: it stays, hidden from git
+
+
 def _with_marker(dest, action):
 	"""Run ACTION(marker file) while this process alone may change the kit folder DEST -> its exit code, 2 when another install runs."""
 	state, old = _KL.kit_state(dest), os.path.join(dest, ".state")
@@ -1267,6 +1288,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		_remove_stale_temp_files(dest, True)
 		_copy_kit(dest, True, prune)
 	else:
+		had_temp = os.path.lexists(os.path.join(target, folders.TEMP))
 		PC.TEMP_PLACE = folders.temp_place([target])	# from now on this process writes into TARGET
 		folder = None
 		if not M.P.env_state_dir():	# such a folder belongs to the calling session, not to TARGET
@@ -1277,6 +1299,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 			except OSError as ex:	# the next `claim` records it
 				print("WARNING: the owner of the state folder was not recorded (%s)" % ex, file=sys.stderr)
 		code = _with_marker(dest, lambda marker: _install_checked(target, dest, prune, self_test, marker))
+		if code == 1 and not had_temp:	# the project is as before again, so without the folder this run made
+			_remove_empty_temp(os.path.join(target, folders.TEMP))
 		if code:
 			return code
 		if folder:

@@ -247,6 +247,15 @@ class InstallOutput(unittest.TestCase):
 		self.assertIn("hooks: complete", out)
 		self.assertNotIn("Claude example", out)
 
+	def test_released_hashes(self):
+		"""Every released hash of a retired file stays listed (no git here): a lost one leaves that release's unchanged file behind."""
+		import hashlib
+		from smk.install import retired
+		rows = ["%s %s" % (rel, value) for rel in sorted(retired.RETIRED) for value in sorted(retired.RETIRED[rel])]
+		self.assertEqual((len(rows), hashlib.sha256("\n".join(rows).encode()).hexdigest()),
+		                 (165, "4687b76f06f7748f380bc2af398c569f9ba26604dbcbd036784d8191e52b7637"),
+		                 "smk/install/retired.py changed: when a released file was added, put the new count and digest here; never drop a hash")
+
 	def test_failed_removal(self):
 		"""A failed removal must not also be reported as a successful move."""
 		out, err = io.StringIO(), io.StringIO()

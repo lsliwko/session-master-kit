@@ -1,11 +1,13 @@
 """Metrics: SQLite databases of the project, guard savings and their statistics."""
 import os
+import re
 import sqlite3
 import threading
 import time
 from collections import deque
 
 from smk.base import timefmt
+from smk.base.errors import KitError
 from smk.base.platform_compat import RAG_READ_WINDOW
 from smk.dashboard import shared
 from smk.ledger import store
@@ -143,7 +145,43 @@ def _configured_sqlite_files():
 			files[os.path.normcase(os.path.realpath(path))] = (name, path, key)
 	cache = paths.embedding(m.PROJECT, m.CONFIG, m.STATE)
 	files[os.path.normcase(os.path.realpath(cache))] = (paths.metric_name(cache, m.STATE, "helper"), cache, None)
+	ledger = _ledger_database()
+	if ledger:
+		name = paths.metric_name(ledger, m.STATE, "helper")
+		files[os.path.normcase(os.path.realpath(ledger))] = (name.replace("helper/", "ledger/", 1), ledger, None)
 	return files
+
+
+def _ledger_database():
+	"""The database of the ledger (smk/ledger/store.py), or None without one."""
+	try:
+		return store.revisions.database_for(shared.ledger.ledger_path())
+	except (KitError, OSError, AttributeError):
+		return None
+
+
+def _describe(rel, full, used):
+	"""The plain name of the database file FULL (panel name REL), its path relative to the project it lies in, and whether it is a
+	leftover: a file the kit does not use (USED False) outside the .smk/db folder of every project."""
+	m = shared.M
+	projects = getattr(m, "PROJECTS", None)
+	roots = [r["folder"] for r in projects.rows.values() if r.get("folder")] if projects else [m.PROJECT]
+	places = [p for root in roots for p in (root, folders.main_checkout(root)) if p]
+	real = os.path.normcase(os.path.realpath(full))
+	base = os.path.basename(full)
+	label = {"code.sqlite": "Code search", "docs.sqlite": "Docs search", "helper-embed.sqlite": "Embeddings"}.get(base, base)
+	if used and re.fullmatch(r"(?:.*/)?[0-9a-f]{16}\.sqlite", rel):
+		label = "Ledger"
+	elif used and rel.startswith("helper/"):
+		label = "Embeddings"
+	shown, inside_db = rel, False
+	for root in places:
+		top = os.path.normcase(os.path.realpath(root))
+		if not real.startswith(top + os.sep):
+			continue
+		shown = os.path.relpath(os.path.realpath(full), os.path.realpath(root)).replace(os.sep, "/")
+		inside_db = inside_db or real.startswith(os.path.join(top, folders.TEMP, folders.DATABASES) + os.sep)
+	return {"label": label, "rel_path": shown, "leftover": not (used or inside_db)}
 
 
 class _DatabaseFiles(list):
@@ -502,6 +540,7 @@ def _collect_sqlite_stats(project_id=None):
 			d["query_source"] = "probe"
 			d["recent_queries"] = []
 		d["status"], d["status_reasons"] = _sqlite_status(d)
+		d.update(_describe(rel, full, os.path.normcase(os.path.realpath(full)) in configured))
 		if getattr(shared.M, "PROJECTS", None):
 			d["project_id"] = owner
 			d["shared"] = owner is None

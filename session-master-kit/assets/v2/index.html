@@ -326,8 +326,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div role="progressbar" aria-label="Cache hit share" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="t().cache_hit_pct || 0" class="progress progress-sm mt-2" title="Cache hit share"><div class="progress-bar bg-teal" :style="'width:' + (t().cache_hit_pct || 0) + '%'"></div></div>
       <div class="small text-secondary mt-2" x-text="(t().transcripts || 0) + ' transcripts · ' + fmtK(t().total_in) + ' input incl. cache'"></div>
       <div class="small text-secondary" x-show="opt('efficiency','showColdCache',true)" title="Cold-cache spikes: requests that sent a large context in full because none of it was in the cache, for example after a long break" x-text="'Large requests without cache: ' + (t().cold_cache_spikes || 0) + ' (' + fmtK(t().cold_cache_tokens) + ' tokens)'"></div>
-      <table class="table table-sm mt-2 mb-0 nums-from-2"><thead><tr><th title="Last 24 h / 7 d; a session counts with all its tokens when its run overlaps the window">Window</th><th>Fresh</th><th>All input</th><th>Cost</th><th>Sessions</th></tr></thead>
-        <tbody><template x-for="k in ['daily','weekly']" :key="k"><tr x-show="w()[k]"><td x-text="cap(k)"></td><td x-text="fmtK((w()[k]||{}).fresh)"></td>
+      <table class="table table-sm mt-2 mb-0 nums-from-2"><thead x-sorting="'windows'"><tr><th title="Last 24 h / 7 d; a session counts with all its tokens when its run overlaps the window">Window</th><th>Fresh</th><th>All input</th><th>Cost</th><th>Sessions</th></tr></thead>
+        <tbody><template x-for="k in sorted(['daily','weekly'], 'windows', w())" :key="k"><tr x-show="w()[k]"><td x-text="cap(k)"></td><td x-text="fmtK((w()[k]||{}).fresh)"></td>
           <td x-text="fmtK((w()[k]||{}).total_in)"></td><td x-text="fmtUsd((w()[k]||{}).est_usd, (w()[k]||{}).unpriced)"></td><td x-text="(w()[k]||{}).sessions"></td></tr></template></tbody></table>
     </div></template>
     <template x-if="opt('efficiency','showSavings',true) && extra('savings') && (!projectChoice('efficiency') || extra('savings').savings.estimated)"><div class="mt-3" x-data="{ s: () => (extra('savings') || {}).savings || {} }">
@@ -407,7 +407,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </details>
       <div class="alert mt-2 mb-2" :class="(s().quota_warnings||[]).length ? 'alert-warning' : 'alert-info'"
            x-text="(s().cross_provider_allowed ? 'Multi-provider: the master can use models from ' + (s().enabled_providers||[]).join(', ') : 'Master provider only: ' + (s().master_provider || 'master')) + '. ' + (s().quota_warnings||[]).join(' ')"></div>
-      <table class="table table-sm mb-0 nums-from-2" x-show="opt('providers','showUsage',true)"><thead><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
+      <table class="table table-sm mb-0 nums-from-2" x-show="opt('providers','showUsage',true)"><thead x-sorting="'providers'"><tr><th>Provider</th><th>Sessions</th><th>Fresh</th><th>All input</th><th>Cost</th></tr></thead>
         <tbody><template x-for="u in sorted(usageRows(), 'providers')" :key="u.id"><tr>
           <td x-text="u.label"></td><td x-text="u.sessions"></td><td x-text="fmtK(u.fresh)"></td><td x-text="fmtK(u.total_in)"></td><td x-text="fmtUsd(u.est_usd, u.unpriced)"></td></tr></template></tbody></table>
     </div></template>
@@ -442,7 +442,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('task-groups')" x-effect="syncProjectSelect($el, 'task-groups')" @change="setOpt('task-groups','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'task-groups' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <table class="table table-sm table-striped card-table mb-0 nums-from-2"><thead class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
+    <div class="small text-secondary px-3 py-2" x-show="d('task-groups') && !d('task-groups').rows.length">No data.</div>
+    <table class="table table-sm table-striped card-table mb-0 nums-from-2" x-show="d('task-groups')?.rows.length !== 0"><thead x-sorting="'task-groups'" class="sticky-top"><tr><th>Group</th><th>Open</th><th>Done</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>24 h $</th><th>7 d $</th></tr></thead>
       <tbody><template x-for="r in limited(sorted(d('task-groups') ? d('task-groups').rows : [], 'task-groups'), 'task-groups')" :key="r.group"><tr>
         <td x-text="r.group"></td><td x-text="r.open"></td><td x-text="r.done"></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="fmtUsd(r.daily_usd, r.daily_unpriced)"></td><td x-text="fmtUsd(r.weekly_usd, r.weekly_unpriced)"></td></tr></template></tbody></table>
     <div class="small text-secondary token-totals"><template x-for="l in tokenTotals()" :key="l.label"><div x-text="l.text" :title="l.title"></div></template></div>
@@ -456,11 +457,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('agents')" x-effect="syncProjectSelect($el, 'agents')" @change="setOpt('agents','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'agents' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <table class="table table-sm table-striped card-table mb-0 nums-from-3"><thead class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
+    <div class="small text-secondary px-3 py-2" x-show="d('agents') && !d('agents').rows.length">No data.</div>
+    <table class="table table-sm table-striped card-table mb-0 nums-from-3" x-show="d('agents')?.rows.length !== 0"><thead x-sorting="'agents'" class="sticky-top"><tr><th>Agent</th><th>Model</th><th title="Tokens of runs that overlap the last 24 h; a run counts with all its tokens">24 h</th><th title="Tokens of runs that overlap the last 7 d; a run counts with all its tokens">7 d</th><th>Runs 24 h / 7 d</th></tr></thead>
       <tbody><template x-for="(r, i) in limited(sorted(d('agents') ? d('agents').rows : [], 'agents'), 'agents')" :key="i"><tr>
         <td x-text="projectTag(r) + r.agent"></td><td><span x-text="r.model"></span><small class="d-block text-secondary" x-show.important="r.efforts" x-text="r.efforts && ('Effort ' + r.efforts.join(', '))"></small></td><td x-text="fmtK(r.daily_tokens)"></td><td x-text="fmtK(r.weekly_tokens)"></td><td x-text="r.daily_runs + ' / ' + r.weekly_runs"></td></tr></template></tbody></table>
     <div class="small text-secondary px-3 py-2" x-show="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"><span x-text="limitText((d('agents') ? d('agents').rows : []), 'agents', 'agents')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'agents' })">⚙ settings</a></div>
-    <div class="small text-secondary px-3 py-2" x-show="d('agents')" x-text="d('agents') && ('All agents: ' + fmtK(total(d('agents').rows, 'daily_tokens')) + ' in 24 h, ' + fmtK(total(d('agents').rows, 'weekly_tokens')) + ' in 7 d')"></div>
+    <div class="small text-secondary px-3 py-2" x-show="d('agents')?.rows.length" x-text="d('agents') && ('All agents: ' + fmtK(total(d('agents').rows, 'daily_tokens')) + ' in 24 h, ' + fmtK(total(d('agents').rows, 'weekly_tokens')) + ' in 7 d')"></div>
   </div></div>
 </div>
 
@@ -500,6 +502,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'tasks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="px-3 pt-2 small text-secondary" role="status" x-show="!taskError && (!d('tasks') || tasksRefreshing)"
        x-text="d('tasks') ? 'Refreshing tasks…' : 'Loading tasks…'"></div>
+  <div class="px-3 pt-2 small text-danger" role="alert" x-show="d('tasks')?.incomplete">The task list is incomplete: a part of it could not be built. The dashboard log names the fault.</div>
   <div class="px-3 pt-2 small text-danger" role="alert" x-show="taskError">
     <span x-text="(d('tasks') ? 'Showing the last task list. ' : 'Could not load tasks. ') + taskError"></span>
     <button type="button" class="btn btn-sm" @click="refresh()">Retry</button>
@@ -519,6 +522,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       @change="setOpt('tasks','showRecent',!$event.target.checked)"><span class="form-check-label">Show non-closed only</span></label>
     <label class="form-check form-switch mb-0" title="Show bookmarked tasks only"><input type="checkbox" role="switch" class="form-check-input" :checked="onlyTaskBookmarks()"
       @change="setOpt('tasks','onlyBookmarks',$event.target.checked)"><span class="form-check-label">Bookmarks only</span></label>
+    <label class="form-check form-switch mb-0" title="Show tasks of a joint review only"><input type="checkbox" role="switch" class="form-check-input" :checked="opt('tasks','onlyJoint',false)"
+      @change="setOpt('tasks','onlyJoint',$event.target.checked)"><span class="form-check-label">Joined review only</span></label>
     <div class="input-group input-group-sm quick-filter"><input type="search" class="form-control" placeholder="Filter (a, b, *x*)" x-model="taskQuery" @keydown.enter.prevent @keydown.escape.prevent.stop="taskQuery = ''"
       aria-label="Filter tasks by number, title, project, category, note or agent. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text"
       title="Number, title, project, category, note or agent. Commas: any of the terms. A term matches the start of a word; with * (any letters) or ? (one letter) the whole text, *x* anywhere. Escape clears">
@@ -534,24 +539,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             :aria-label="'Bookmark T' + t.id" :aria-pressed="t.bookmarked" :class="t.bookmarked && 'is-set'"
             :title="t.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleTaskBookmark(t)" x-text="t.bookmarked ? '★' : '☆'"></button>
           <a href="#" class="fw-bold" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a></div>
-          <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" :title="t.block_reason || t.waits_for || hint('state', t.state)">
+          <span class="badge" :class="'bg-' + taskStateColor(t) + '-lt'" x-show="!(t.blocked_by?.length && openDependencies(t).length)" :title="t.block_reason || t.waits_for || hint('state', t.state)">
             <span x-text="t.untracked_block && !(t.linked_questions || []).some(q => q.state === 'open') ? 'Blocked: no dependency, no agent' : t.blocked_by?.length ? 'Blocked' : taskStateLabel(t)"></span>
           </span>
-          <template x-for="dep in (t.dependencies || []).filter(dep => dep.state === 'open')" :key="dep.ref">
-            <span class="badge text-wrap bg-purple-lt task-wait" title="This dependency blocks the task">
-              <span>Waiting for </span>
-              <a x-show="dependencyId(dep.ref)" :href="'#' + dep.ref" :title="dep.ref[0] === 'Q' ? questionRef(dependencyId(dep.ref)) : dep.ref" @click.prevent="openDependency(dep.ref)" x-text="dep.ref"></a>
-              <span x-show="!dependencyId(dep.ref)" x-text="dep.ref"></span>
-              <span x-text="' (' + dep.state + ')'"></span>
-            </span>
-          </template>
+          <span class="badge text-wrap bg-purple-lt task-wait" x-show="openDependencies(t).length" :title="t.block_reason || t.waits_for || 'These dependencies block the task'">
+            <span>Blocked by </span><template x-for="(dep, i) in openDependencies(t)" :key="dep.ref"><span><span x-text="i ? ', ' : ''"></span><a x-show="dependencyId(dep.ref)" :href="'#' + dep.ref" :title="dep.ref[0] === 'Q' ? questionRef(dependencyId(dep.ref)) : dep.ref" @click.prevent="openDependency(dep.ref)" x-text="dep.ref"></a><span x-show="!dependencyId(dep.ref)" x-text="dep.ref"></span></span></template>
+          </span>
           <span class="badge bg-green-lt" x-show="t.ready" title="No dependencies block this task">Ready</span>
+          <template x-if="joint(t.id)"><a href="#" class="badge bg-azure-lt" :title="jointTitle(t.id)" @click.prevent="openBatch(t.id)" x-text="jointText(t.id)"></a></template>
           <span class="badge" :class="'bg-' + prioColor(t.importance) + '-lt'" :title="hint('priority', t.importance)" x-text="cap(t.importance)"></span>
           <span class="badge bg-secondary-lt" x-show="t.override_provider || t.override_model" title="Preferred provider and model" x-text="[t.override_provider, t.override_model].filter(Boolean).join(' · ')"></span>
           <span class="badge" :class="t.only_provider_blocked ? 'bg-red-lt' : 'bg-purple-lt'" x-show="t.only_provider" :title="t.only_provider_blocked ? 'Blocked: ' + t.only_provider_blocked : 'Only this provider may run the task'" x-text="'Only ' + providerLabel(t.only_provider)"></span>
           <span class="badge bg-secondary-lt" x-show="showCategory(t)" title="Category of the task" x-text="catLabel(t.category)"></span>
           <template x-for="m in t.view.models" :key="m.label"><span class="badge bg-secondary-lt" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
-          <template x-for="w in (t.live_workers || [])" :key="w.agent"><span class="badge device-chip" :title="w.run_id || w.agent" x-text="w.agent + ' · ' + cap(w.state) + (w.wait ? ' · ' + w.wait.resource : '')"></span></template>
+          <template x-for="w in (t.live_workers || [])" :key="w.agent"><span class="badge device-chip" :title="w.run_id || w.agent"><span><a href="#" class="text-reset text-decoration-underline" title="Show messages and recent output" x-show="workerAgent(t, w)" @click.prevent.stop="openAgent(workerAgent(t, w))" x-text="w.agent"></a><span x-show="!workerAgent(t, w)" x-text="w.agent"></span><span x-text="' · ' + cap(w.state) + (w.wait ? ' · ' + w.wait.resource : '')"></span></span></span></template>
           <template x-for="device in (t.devices || [])" :key="device"><span class="badge device-chip" title="Device used by a running agent" x-text="'Device: ' + device"></span></template>
           <template x-for="c in t.view.chips" :key="c"><span class="badge bg-secondary-lt" :title="chipHint(c)" x-text="cap(c)"></span></template>
           <div class="ms-auto btn-list flex-nowrap">
@@ -596,6 +597,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             :title="t.bookmarked ? 'Remove bookmark' : 'Add bookmark'" @click="toggleTaskBookmark(t)" x-text="t.bookmarked ? '★' : '☆'"></button>
           <a href="#" @click.prevent="openTask(t.id)" x-text="'T' + t.id + ' ' + t.title"></a></div>
           <span class="badge bg-green-lt" :title="hint('state', t.state)" x-text="cap(t.state)"></span>
+          <template x-if="joint(t.id)"><a href="#" class="badge bg-azure-lt" :title="jointTitle(t.id)" @click.prevent="openBatch(t.id)" x-text="jointText(t.id)"></a></template>
           <template x-for="m in t.view.models" :key="m.label"><span class="badge bg-secondary-lt" :title="m.title || 'Model that worked on the task'" x-text="m.label"></span></template>
           <span class="badge bg-secondary-lt" x-show="t.view.tokens" :title="t.view.tokens && t.view.tokens.title" x-text="t.view.tokens && t.view.tokens.label"></span>
           <div class="small w-100" x-data="{ links: () => taskQuestionLinks(t) }" x-show="links().length">Questions
@@ -612,7 +614,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('questions')" x-effect="syncProjectSelect($el, 'questions')" @change="setOpt('questions','project',$event.target.value)"></select>
       <button class="btn btn-sm" @click="openQuestionSearch()">Search</button>
-      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: defaultProjectChoice(), topic: '', bookmarked: false, continuous: false })">+ Add question</button>
+      <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: UNDECIDED, topic: '', bookmarked: false, continuous: false })">+ Add question</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <div class="d-flex flex-wrap gap-3 mb-1 question-filter">
@@ -655,7 +657,10 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <div class="small text-secondary"><span x-text="[q.starter === 'author' ? 'From you' : 'From master', (q.asked || '').replace(/^(.+) \(last: \1\)$/, '$1'), q.default ? 'default: ' + q.default : ''].filter(Boolean).join(' · ')"></span><template x-for="(n, i) in (q.tasks || [])" :key="n"><span><span x-text="i ? ' ' : ' · '"></span><a :href="'#T' + n" @click.prevent.stop="openTask(n)" x-text="'T' + n"></a></span></template></div>
           <template x-if="q.turn === 'author'"><div x-data="questionPreview" x-effect="setPreviewLines(d('questions')?.preview_lines || 4)">
             <div class="small question-preview" :id="'question-preview-' + q.id" :class="{ 'question-preview-collapsed': !expanded }" :style="{ '--question-preview-lines': lines }">
-              <div class="pre-wrap" x-ref="previewText" x-text="expanded ? (q.display_question ?? q.question) : (q.preview_question ?? q.display_question ?? q.question)"></div>
+              <div x-ref="previewText">
+                <div class="pre-wrap" x-show="!markdownReady()" x-text="expanded ? (q.display_question ?? q.question) : (q.preview_question ?? q.display_question ?? q.question)"></div>
+                <div class="md" x-show="markdownReady()" x-effect="markdownReady() && showMarkdown($el, expanded ? q.question : (q.preview_question ?? q.question))"></div>
+              </div>
             </div>
             <button type="button" class="btn btn-link btn-sm px-0 py-0" x-show="isTruncated(q)"
                     :aria-expanded="expanded" :aria-controls="'question-preview-' + q.id" @click="expanded = !expanded" x-text="expanded ? 'Show less' : 'Show more'"></button>
@@ -706,18 +711,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('models')" x-effect="syncProjectSelect($el, 'models')" @change="setOpt('models','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click.prevent="openModal('panel', { pid: 'models' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
-  <div class="card-body panel-body p-0"><table class="table table-sm table-striped card-table mb-0" x-show="!isWide(PANELS.find(x => x.id === 'models'))">
-    <thead class="sticky-top"><tr><th>Model / kind</th><th>Runs / judged</th><th>Outcome</th><th>Median / notes</th></tr></thead>
-    <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
+  <div class="card-body panel-body p-0">
+    <div class="small text-secondary px-3 py-2" x-show="d('models') && !d('models').rows.length">No data.</div>
+    <table class="table table-sm table-striped card-table mb-0" x-show="d('models')?.rows.length !== 0 && !isWide(PANELS.find(x => x.id === 'models'))">
+    <thead x-sorting="'models'" class="sticky-top"><tr><th>Model / kind</th><th>Runs / judged</th><th>Outcome</th><th>Median / notes</th></tr></thead>
+    <tbody><template x-for="r in sorted(d('models') ? d('models').rows : [], 'models')" :key="r.provider + ' / ' + r.model + ' / ' + r.kind"><tr>
       <td :title="r.provider + ' / ' + r.model"><div class="fw-bold" x-text="modelName(r.provider, r.model)"></div><div class="small text-secondary" x-text="r.kind"></div></td>
       <td x-text="r.runs + ' / ' + r.judged"></td>
       <td><div class="models-outcome small"><template x-for="k in ['good','fixed','partial','bad']" :key="k"><span x-text="cap(k) + ' ' + (r.judged ? Math.round(100 * r.shares[k]) + '%' : '–')"></span></template></div></td>
       <td class="small"><span :title="r.median_tokens == null ? '' : Number(r.median_tokens).toLocaleString()" x-text="(r.median_tokens == null ? '–' : fmtK(r.median_tokens) + ' tok') + ' · ' + (r.median_seconds == null ? '–' : fmtSeconds(r.median_seconds, false) + ' s')"></span>
         <template x-if="r.notes.length"><details><summary class="text-secondary">Notes</summary><div x-text="r.notes.join(' · ')"></div></details></template></td>
     </tr></template></tbody></table>
-    <table class="table table-sm table-striped card-table mb-0 nums-from-3 nums-text-last names-nowrap" x-show="isWide(PANELS.find(x => x.id === 'models'))">
-    <thead class="sticky-top"><tr><th>Provider / model</th><th>Kind</th><th>Runs</th><th>Judged</th><th>Good</th><th>Fixed</th><th>Partial</th><th>Bad</th><th>Median tokens</th><th>Median s</th><th>Recent notes</th></tr></thead>
-    <tbody><template x-for="(r, i) in (d('models') ? d('models').rows : [])" :key="i"><tr>
+    <table class="table table-sm table-striped card-table mb-0 nums-from-3 nums-text-last names-nowrap" x-show="d('models')?.rows.length !== 0 && isWide(PANELS.find(x => x.id === 'models'))">
+    <thead x-sorting="'models-wide'" class="sticky-top"><tr><th>Provider / model</th><th>Kind</th><th>Runs</th><th>Judged</th><th>Good</th><th>Fixed</th><th>Partial</th><th>Bad</th><th>Median tokens</th><th>Median s</th><th>Recent notes</th></tr></thead>
+    <tbody><template x-for="r in sorted(d('models') ? d('models').rows : [], 'models-wide')" :key="r.provider + ' / ' + r.model + ' / ' + r.kind"><tr>
       <td :title="r.provider + ' / ' + r.model" x-text="modelName(r.provider, r.model)"></td><td x-text="r.kind"></td><td x-text="r.runs"></td><td x-text="r.judged"></td>
       <template x-for="k in ['good','fixed','partial','bad']" :key="k"><td x-text="r.judged ? Math.round(100 * r.shares[k]) + '%' : '–'"></td></template>
       <td :title="r.median_tokens == null ? '' : Number(r.median_tokens).toLocaleString()" x-text="r.median_tokens == null ? '–' : fmtK(r.median_tokens)"></td><td x-text="fmtSeconds(r.median_seconds, false)"></td><td x-text="r.notes.join(' · ')"></td>
@@ -736,8 +743,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <template x-for="item in (d('processes')?.busy_devices || [])" :key="item.device"><div class="d-flex flex-wrap align-items-center gap-2 px-3 py-1">
       <span class="badge device-chip" title="Device in use" x-text="'Busy: ' + item.device"></span><span class="small text-break" x-text="item.agents.join(', ')"></span>
     </div></template>
-    <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
-      <tbody><template x-for="(r, i) in limited(processesShown(), 'processes')" :key="i"><tr>
+    <table class="table table-sm table-striped card-table mb-0"><thead x-sorting="'processes'" class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
+      <tbody><template x-for="(r, i) in limited(sorted(processesShown(), 'processes'), 'processes')" :key="i"><tr>
         <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
           <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div>
           <div class="small text-break" x-show="r.run_id" x-text="[(r.tasks || []).map(n => 'T' + n).join(', '), r.run_id].filter(Boolean).join(' · ')"></div>
@@ -751,8 +758,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     <div class="small text-secondary px-3 py-2" x-show="limitText(processesShown(), 'processes', 'processes')"><span x-text="limitText(processesShown(), 'processes', 'processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
     <details x-show="processesDone().length" :open="opt('processes','doneOpen',false)" @toggle="setOpt('processes','doneOpen',$event.target.open)">
       <summary class="text-secondary px-3 py-2" x-text="'Finished (' + processesDone().length + ')'"></summary>
-      <table class="table table-sm table-striped card-table mb-0"><thead class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
-        <tbody><template x-for="(r, i) in limited(processesDone(), 'processes')" :key="i"><tr>
+      <table class="table table-sm table-striped card-table mb-0"><thead x-sorting="'processes-done'" class="sticky-top"><tr><th>Kind</th><th>Name</th><th>State</th><th>What</th></tr></thead>
+        <tbody><template x-for="(r, i) in limited(sorted(processesDone(), 'processes-done'), 'processes')" :key="i"><tr>
           <td x-text="r.kind"></td><td><span x-text="projectTag(r) + r.name"></span>
             <div class="small text-break" x-text="r.native_id ? nativeMeta(r) : ''"></div></td><td><span class="badge bg-secondary-lt" :title="hint('process', r.state)" x-text="cap(r.state)"></span></td><td><span x-text="r.what"></span><span class="small text-secondary" x-show="r.effort" x-text="' · effort ' + r.effort"></span></td></tr></template></tbody></table>
       <div class="small text-secondary px-3 py-2" x-show="limitText(processesDone(), 'processes', 'finished processes')"><span x-text="limitText(processesDone(), 'processes', 'finished processes')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'processes' })">⚙ settings</a></div>
@@ -766,8 +773,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('locks')" x-effect="syncProjectSelect($el, 'locks')" @change="setOpt('locks','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'locks' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
-    <table class="table table-sm card-table mb-0" x-show="!d('locks') || d('locks').rows.length"><thead><tr><th>Path</th><th>Owner</th><th>PID</th></tr></thead>
-      <tbody><template x-for="r in limited(d('locks') ? d('locks').rows : [], 'locks')" :key="r.path"><tr><td x-text="projectTag(r) + r.path"></td><td x-text="r.owner"></td><td x-text="r.pid"></td></tr></template></tbody></table>
+    <table class="table table-sm card-table mb-0" x-show="!d('locks') || d('locks').rows.length"><thead x-sorting="'locks'"><tr><th>Path</th><th>Owner</th><th>PID</th></tr></thead>
+      <tbody><template x-for="r in limited(sorted(d('locks') ? d('locks').rows : [], 'locks'), 'locks')" :key="r.path"><tr><td x-text="projectTag(r) + r.path"></td><td x-text="r.owner"></td><td x-text="r.pid"></td></tr></template></tbody></table>
     <div class="text-center px-3 py-4" role="status" x-show="d('locks') && !d('locks').rows.length"><div class="fw-bold">No file locks.</div>
       <div class="small text-secondary">A lock appears here while a session holds a file.</div></div>
     <div class="small text-secondary px-3 py-2" x-show="limitText((d('locks') ? d('locks').rows : []), 'locks', 'locks')"><span x-text="limitText((d('locks') ? d('locks').rows : []), 'locks', 'locks')"></span> · <a href="#" @click.prevent="openModal('panel', { pid: 'locks' })">⚙ settings</a></div>
@@ -800,12 +807,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="card-body panel-body">
     <template x-if="d('test-timings')"><div>
       <p class="text-secondary mb-0" x-show="!d('test-timings').rows.length">No test or CI timings recorded.</p>
-      <table class="table table-sm" x-show="d('test-timings').rows.length"><thead><tr><th>Started</th><th>Source</th><th>Pack or job</th><th>Duration</th><th>Result</th></tr></thead>
-        <tbody><template x-for="(r, i) in d('test-timings').rows" :key="i"><tr>
+      <table class="table table-sm" x-show="d('test-timings').rows.length"><thead x-sorting="'test-timings'"><tr><th>Started</th><th>Source</th><th>Pack or job</th><th class="text-end">Duration</th><th>Result</th></tr></thead>
+        <tbody><template x-for="(r, i) in sorted(d('test-timings').rows, 'test-timings')" :key="i"><tr>
           <td class="text-nowrap" x-text="fmtStart(r.time)"></td>
           <td x-text="({local_pack: 'Local pack', ci_pack: 'CI pack', ci_job: 'CI job'})[r.source]"></td>
           <td class="text-break"><span x-text="projectTag(r) + r.name"></span><span class="small text-secondary ms-1" x-text="r.workflow || [r.platform, r.python && 'Python ' + r.python].filter(Boolean).join(' · ')"></span></td>
-          <td class="text-nowrap" x-text="fmtSeconds(r.duration_s)"></td>
+          <td class="text-nowrap text-end" x-text="fmtSeconds(r.duration_s)"></td>
           <td><span x-text="r.result"></span><span class="small text-secondary ms-1" x-show="r.counts" x-text="r.counts ? r.counts.pass + ' pass · ' + r.counts.fail + ' fail · ' + r.counts.skip + ' skip' : ''"></span></td>
         </tr></template></tbody></table>
     </div></template>
@@ -834,9 +841,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <dt class="col-6">Average lines/s</dt><dd class="col-6"><span x-text="stats.lines_per_second == null ? '—' : Number(stats.lines_per_second.toPrecision(4))"></span>
           <div class="small text-secondary" x-show="stats.interval_s != null" x-text="(stats.since_snapshot == null ? 'Since first revision' : 'Since snapshot') + ' · ' + fmtDur(stats.interval_s)"></div></dd>
       </dl>
-      <table class="table table-sm mb-2 nums-from-2"><thead><tr><th>Ledger lock</th><th>Average</th><th>p95</th></tr></thead><tbody>
-        <tr><td>Wait</td><td x-text="fmtMs(stats.wait_avg_ms)"></td><td x-text="fmtMs(stats.wait_p95_ms)"></td></tr>
-        <tr><td>Hold</td><td x-text="fmtMs(stats.hold_avg_ms)"></td><td x-text="fmtMs(stats.hold_p95_ms)"></td></tr>
+      <table class="table table-sm mb-2 nums-from-2"><thead x-sorting="'ledger'"><tr><th>Ledger lock</th><th>Average</th><th>p95</th></tr></thead><tbody>
+        <template x-for="r in sorted([{ name: 'Wait', avg: stats.wait_avg_ms, p95: stats.wait_p95_ms }, { name: 'Hold', avg: stats.hold_avg_ms, p95: stats.hold_p95_ms }], 'ledger')" :key="r.name">
+          <tr><td x-text="r.name"></td><td x-text="fmtMs(r.avg)"></td><td x-text="fmtMs(r.p95)"></td></tr></template>
       </tbody></table>
       <div class="small text-secondary" x-text="stats.samples ? stats.samples + ' local samples (latest ' + stats.sample_limit + ' retained)' : 'No local lock samples.'"></div>
       <div class="small text-secondary">Sampled outer ledger file locks only. Excludes timeouts and other guards.</div>
@@ -872,12 +879,13 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <div class="card-body panel-body">
     <template x-if="d('sqlite')"><div x-data="{ q: () => d('sqlite') }">
       <div class="small text-secondary" x-text="'SQLite ' + (q().sqlite_version || '') + ' · ' + (q().db_count || 0) + ' databases · ' + fmtBytes(q().total_bytes) + ' (WAL ' + fmtBytes(q().total_wal_bytes) + ') · ' + fmtK(q().total_rows) + ' rows · wasted ' + (q().wasted_pct || 0) + '% · queries ' + (q().total_queries || 0) + ' (errors ' + (q().total_errors || 0) + ') · avg ' + fmtMs(q().avg_query_ms || 0) + ' · p95 ' + fmtMs(q().p95_query_ms || 0)"></div>
-      <table class="table table-sm table-hover mt-2 nums-from-2 nums-text-last"><thead><tr><th>Database</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
+      <table class="table table-sm table-hover mt-2 nums-from-3 nums-text-last"><thead x-sorting="'sqlite'"><tr><th>Database</th><th>Project</th><th>Size</th><th>Rows</th><th>Wasted</th><th>Queries</th><th>Avg</th><th>p95</th><th>Status</th></tr></thead>
         <tbody><template x-for="db in sorted(q().dbs, 'sqlite')" :key="db.name"><tr class="cursor-pointer" @click="openDb(db.name)">
-          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="(db.shared ? '[Shared] ' : projectTag(db)) + db.name"></a>
-            <span class="badge bg-blue-lt" title="SQLite stores this database in RAM." x-show="db.in_memory === true">Memory</span></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
+          <td><a href="#" @click.prevent.stop="openDb(db.name)" x-text="db.label || db.name" :title="db.rel_path || db.name"></a>
+            <span class="badge bg-blue-lt" title="SQLite stores this database in RAM." x-show="db.in_memory === true">Memory</span>
+            <span class="badge bg-yellow-lt" title="Outside the .smk/db folder of every project and not used by the kit." x-show="db.leftover === true">Leftover</span></td><td x-text="dbProject(db)"></td><td x-text="fmtBytes(db.total_bytes)"></td><td x-text="fmtK(db.total_rows)"></td><td x-text="(db.wasted_pct || 0) + '%'"></td>
           <td x-text="db.query_count || 0"></td><td x-text="fmtMs(db.avg_query_ms)"></td><td x-text="fmtMs(db.p95_query_ms)"></td><td><span class="badge" :class="'bg-' + dbColor(db.status) + '-lt'" :title="dbReasons(db).join('\n') || hint('database', db.status)" x-text="cap(db.status)"></span></td></tr></template></tbody></table>
-      <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="db.name + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
+      <template x-for="db in sorted(q().dbs, 'sqlite').filter(x => dbReasons(x).length)" :key="'why-' + db.name"><div class="small text-secondary mb-2"><b x-text="(db.label || db.name) + ' · ' + dbProject(db) + ' · ' + cap(db.status) + ': '"></b><span x-text="dbReasons(db).join(' ')"></span></div></template>
       <div class="small text-secondary mb-2" x-show="q().discovery_pending">Checking for more databases…</div>
       <div class="small text-secondary mb-2" x-show="(q().missing_projects || []).length" x-text="'Project folder missing: ' + (q().missing_projects || []).join(', ')"></div>
       <div class="small text-secondary mb-2" x-show="!q().discovery_pending && !(q().dbs || []).length">No databases.</div>
@@ -938,15 +946,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div>
       </div></template>
       </div></details>
-      <table class="table table-sm mb-0 nums-from-2 nums-text-last" x-show="Object.keys(q().rag_reads || {}).length"><thead><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
-        <tbody><template x-for="(r, tool) in (q().rag_reads || {})" :key="tool"><tr><td x-text="tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
+      <table class="table table-sm mb-0 nums-from-2 nums-text-last" x-show="Object.keys(q().rag_reads || {}).length"><thead x-sorting="'rag'"><tr><th>RAG tool</th><th>Reads</th><th>Yield</th><th>Index reuse</th><th>Avg</th><th>Last refresh</th></tr></thead>
+        <tbody><template x-for="r in sorted(Object.entries(q().rag_reads || {}).map(([tool, v]) => ({ ...v, tool })), 'rag')" :key="r.tool"><tr><td x-text="r.tool"></td><td x-text="r.read_count"></td><td x-text="fmtPct(r.yield_pct)"></td>
           <td x-text="fmtPct(r.reuse_pct)"></td><td x-text="fmtMs(r.avg_command_ms)"></td><td x-text="r.last_refresh || '—'"></td></tr></template></tbody></table>
-      <template x-if="q().docs_usefulness"><div class="small mt-2 text-break" x-data="{ live: () => q().docs_usefulness }">
-        <strong>Live Docs usefulness · Hybrid vs BM25 in the top 3</strong>
-        <div x-text="live().reports + ' reports from ' + live().eligible + ' paired searches · ' + fmtPct(live().coverage_pct) + ' coverage'"></div>
-        <strong x-text="live().reports ? 'Wins ' + live().wins + ' · Ties ' + live().ties + ' · Losses ' + live().losses : 'No results rated yet'"></strong>
-        <div class="text-secondary">Only reported documents count. With just three results shown, agents cannot report a hybrid miss.</div>
-      </div></template>
     </div></template>
   </div></div>
 </div>
@@ -988,8 +990,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <template x-for="n in [10, 25, 50, 0]" :key="n"><option :value="n" :selected="rowLimit(modal.pid) === n" x-text="n || 'All'"></option></template></select></div>
       <div class="col-12"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="isWide(PANELS.find(x => x.id === modal.pid))"
         @change="setOpt(modal.pid,'wide',$event.target.checked)"><span class="form-check-label">Full width</span></label></div>
-      <div class="col-md-6" x-show="SORTS[modal.pid]"><label class="form-label" x-text="SORTS[modal.pid] && SORTS[modal.pid].label"></label><select class="form-select" @change="setOpt(modal.pid,'sortBy',$event.target.value)">
-        <template x-for="o in (SORTS[modal.pid] ? SORTS[modal.pid].opts : [])" :key="o[0]"><option :value="o[0]" :selected="opt(modal.pid,'sortBy',SORTS[modal.pid].def) === o[0]" x-text="o[1]"></option></template></select></div>
+      <div class="col-md-6" x-show="SORTS[modal.pid]"><label class="form-label" x-text="SORTS[modal.pid] && SORTS[modal.pid].label"></label><select class="form-select" @change="setSortOption(modal.pid, $event.target.value)">
+        <template x-for="o in (SORTS[modal.pid] ? SORTS[modal.pid].opts : [])" :key="o[0]"><option :value="o[0]" :selected="sortOption(modal.pid) === o[0]" x-text="o[1]"></option></template>
+        <template x-if="SORTS[modal.pid] && !sortOption(modal.pid)"><option value="" selected disabled>Column header</option></template></select></div>
       <div class="col-md-6" x-show="modal.pid === 'context'"><label class="form-label">Sub-agents shown</label><select class="form-select" @change="setOpt('context','subagentsLimit',Number($event.target.value))">
         <template x-for="n in [3, 5, 10, 0]" :key="n"><option :value="n" :selected="opt('context','subagentsLimit',5) === n" x-text="n || 'All'"></option></template></select></div>
       <div class="col-md-6" x-show="modal.pid === 'context'"><label class="form-label">Inbox messages shown</label><select class="form-select" @change="setOpt('context','inboxLimit',Number($event.target.value))">
@@ -1024,7 +1027,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <span><span x-text="i ? ', ' : ' '"></span><a x-show="dependencyId(ref)" :href="'#' + ref" :title="ref[0] === 'Q' ? questionRef(dependencyId(ref)) : ref" @click.prevent="openDependency(ref)" x-text="ref"></a><span x-show="!dependencyId(ref)" x-text="ref"></span></span>
         </template>
       </span>
-        <span class="badge" :class="'bg-' + prioColor(modal.task.importance) + '-lt'" :title="hint('priority', modal.task.importance)" x-text="cap(modal.task.importance)"></span></div>
+        <span class="badge" :class="'bg-' + prioColor(modal.task.importance) + '-lt'" :title="hint('priority', modal.task.importance)" x-text="cap(modal.task.importance)"></span>
+        <template x-if="joint(modal.task.id)"><a href="#" class="badge bg-azure-lt" :title="jointTitle(modal.task.id)" @click.prevent="openBatch(modal.task.id)" x-text="jointText(modal.task.id)"></a></template></div>
       <div class="small mb-2" x-show="!modal.task.blocked_by?.length && (modal.task.waiting_questions || []).length">Waiting for
         <template x-for="(n, i) in (modal.task.waiting_questions || [])" :key="n"><span><span x-text="i ? ', ' : ''"></span><a href="#" class="question-project" @click.prevent="openQuestion(n)" x-text="questionRef(n)"></a></span></template>
       </div>
@@ -1045,8 +1049,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <details class="mb-2" @toggle="if ($event.target.open) loadTaskHistory()"><summary class="small text-secondary">Ledger fields, progress reports and command line</summary>
       <div class="small" role="status" x-show="modal.loadingHistory">Loading progress reports…</div>
       <dl class="row g-0 small"><template x-for="f in (modal.task.fields || []).filter(f => !['Task', 'Extra instructions'].includes(f.key))" :key="f.key"><div class="d-contents"><dt class="col-3" x-text="f.key"></dt><dd class="col-9" x-text="f.value"></dd></div></template></dl>
-      <table class="table table-sm" x-show="(modal.task.history || []).length"><thead><tr><th>Time</th><th>By</th><th>State</th><th>%</th><th>Est</th><th>Rem</th><th>Note</th></tr></thead>
-        <tbody><template x-for="(h, i) in (modal.task.history || [])" :key="i"><tr><td x-text="h.time"></td><td x-text="h.actor"></td><td x-text="h.state"></td><td x-text="h.progress_pct != null ? h.progress_pct + '%' : '—'"></td>
+      <table class="table table-sm" x-show="(modal.task.history || []).length"><thead x-sorting="'history'"><tr><th>Time</th><th>By</th><th>State</th><th>%</th><th>Est</th><th>Rem</th><th>Note</th></tr></thead>
+        <tbody><template x-for="(h, i) in sorted(modal.task.history || [], 'history')" :key="i"><tr><td x-text="h.time"></td><td x-text="h.actor"></td><td x-text="h.state"></td><td x-text="h.progress_pct != null ? h.progress_pct + '%' : '—'"></td>
           <td x-text="fmtDur(h.est_seconds)"></td><td x-text="fmtDur(h.remaining_seconds)"></td><td x-text="h.note"></td></tr></template></tbody></table>
       <div class="small text-secondary">Report progress from the command line:</div><pre class="pre-wrap" x-text="modal.task.cli"></pre>
       </details>
@@ -1069,6 +1073,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <button class="btn btn-outline-danger" @click="openClose('task', modal.task.id, modal.task.title)">Close task</button></div></template>
       <template x-if="!modal.task.open"><button class="btn" @click="reopenTask(modal.task)" :disabled="busy">Reopen</button></template>
     </div></div></template>
+
+  <template x-if="modal.kind === 'batch'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title" x-text="'Joint review: batch ' + modal.batch"></h5>
+    <button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body"><template x-for="n in modal.tasks" :key="n"><div><a href="#" @click.prevent="openTask(n)" x-text="batchTaskText(n)"></a></div></template></div></div></template>
 
   <template x-if="modal.kind === 'taskBlock'"><form class="d-contents" @submit.prevent="submitTaskBlock()">
     <div class="modal-header"><h5 class="modal-title" x-text="'Block T' + modal.id + ' on question'"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
@@ -1147,6 +1156,15 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-primary" :disabled="busy || !modal.answer.trim()">Ask master</button></div>
   </form></template>
 
+  <template x-if="modal.kind === 'questionLoading'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title me-auto text-break" x-text="'Q' + modal.id + ' ' + modal.title"></h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="small text-secondary" role="status" x-show="!modal.error">Loading conversation…</div>
+      <div class="alert alert-danger" role="alert" x-show="modal.error" x-text="modal.error"></div>
+      <button type="button" class="btn" x-show="modal.error" @click="loadQuestion(modal)">Retry</button>
+    </div>
+  </div></template>
+
   <template x-if="modal.kind === 'question'"><div class="d-contents">
     <div class="modal-header question-header gap-2" :class="{ 'question-title-editing': modal.titleEdit }"><div class="question-row flex-fill"><h5 class="modal-title" x-show="!modal.titleEdit"><span x-text="'Q' + modal.question.id + ' '"></span><span :class="modal.question.can_edit_title ? 'question-title-edit' : ''" :tabindex="modal.question.can_edit_title ? 0 : -1" :role="modal.question.can_edit_title ? 'button' : null" :title="modal.question.can_edit_title ? 'Edit title' : null" @click="startTitleEdit()" @keydown.enter.prevent="startTitleEdit()" x-text="modal.question.title"></span>
         <button type="button" class="btn btn-sm ms-1 py-0 px-1" x-show="modal.question.can_edit_title" :disabled="busy" aria-label="Edit title" title="Edit title" @click="startTitleEdit()">&#9998;</button></h5>
@@ -1201,7 +1219,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           :class="msg.side === 'author' ? 'align-self-end bg-blue-lt' : 'align-self-start bg-secondary-lt'">
           <div class="d-flex gap-2 flex-wrap small mb-1"><strong x-text="msg.side === 'author' ? 'Author' : 'Master'"></strong>
             <time :datetime="msg.time" :title="msg.time" x-text="fmtWhen(msg.time)"></time></div>
-          <div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.url"><a :href="part.url" target="_blank" rel="noopener" x-text="part.text"></a></template><template x-if="part.reference"><a :href="questionFileUrl(part.reference)" target="_blank" rel="noopener" @click="openQuestionPath($event, part.reference)" x-text="part.text"></a></template><template x-if="!part.reference && !part.url"><span x-text="part.text"></span></template></span></template></div>
+          <template x-if="!markdownReady()"><div class="pre-wrap text-body"><template x-for="(part,j) in (msg.parts || [{ text: msg.text }])" :key="j"><span><template x-if="part.url"><a :href="part.url" target="_blank" rel="noopener" x-text="part.text"></a></template><template x-if="part.reference"><a :href="questionFileUrl(part.reference)" target="_blank" rel="noopener" @click="openQuestionPath($event, part.reference)" x-text="part.text"></a></template><template x-if="!part.reference && !part.url"><span x-text="part.text"></span></template></span></template></div></template>
+          <template x-if="markdownReady()"><div class="md text-body" x-effect="showMarkdown($el, msg.text, msg.parts)" @click="markdownClick($event)"></div></template>
         </div></template>
       </div>
       <div class="small mb-2" x-show="(modal.question.blocking_tasks || []).length">Blocks
@@ -1456,8 +1475,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="g in compactionGroups(modal.data)" :key="g.kind"><section :data-kind="g.kind">
             <h6 class="mt-2 mb-1" x-text="g.title"></h6>
             <div class="small text-secondary mb-2" x-show="!g.entries.length" x-text="g.empty"></div>
-            <template x-if="g.entries.length"><table class="table table-sm table-vcenter mb-0"><thead><tr><th>Time</th><th class="text-end">Before</th><th class="text-end">After</th><th class="text-end">Dropped</th><th class="text-end">%</th><th x-show="g.kind === 'unknown'">Trigger</th><th class="text-end">Duration</th></tr></thead>
-          <tbody><template x-for="(e, i) in g.entries" :key="i"><tr x-data="{ r: compactionRow(e) }">
+            <template x-if="g.entries.length"><table class="table table-sm table-vcenter mb-0"><thead x-sorting="'compactions:' + g.kind"><tr><th>Time</th><th class="text-end">Before</th><th class="text-end">After</th><th class="text-end">Dropped</th><th class="text-end">%</th><th x-show="g.kind === 'unknown'">Trigger</th><th class="text-end">Duration</th></tr></thead>
+          <tbody><template x-for="e in sorted(g.entries, 'compactions:' + g.kind)" :key="rowKey(e)"><tr x-data="{ r: compactionRow(e) }">
             <td class="text-nowrap" x-text="r.time"></td><td class="text-end" x-text="r.before"></td><td class="text-end" x-text="r.after"></td><td class="text-end" x-text="r.drop"></td><td class="text-end" x-text="r.pct"></td><td x-show="g.kind === 'unknown'" x-text="r.trigger"></td><td class="text-end text-nowrap" x-text="r.duration"></td></tr></template></tbody></table></template>
           </section></template>
         </div>
@@ -1491,11 +1510,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <template x-for="why in dbReasons(modal.db)" :key="why"><div class="small mb-2" x-text="why"></div></template>
       <div class="mb-2" x-show="modal.db.description" x-text="modal.db.description"></div>
       <dl class="row g-0 small"><template x-for="r in dbRows(modal.db)" :key="r[0]"><div class="d-contents"><dt class="col-3" x-text="r[0]"></dt><dd class="col-9" :class="r[0] === 'Error' && 'text-danger'" x-text="r[1]"></dd></div></template></dl>
-      <div class="row"><div class="col-md-6"><table class="table table-sm"><thead><tr><th>Table</th><th>Rows</th></tr></thead>
-        <tbody><template x-for="t in (modal.db.tables || [])" :key="t.name"><tr><td x-text="t.name"></td><td x-text="t.rows == null ? 'unknown' : fmtK(t.rows)"></td></tr></template></tbody></table></div>
+      <div class="row"><div class="col-md-6"><table class="table table-sm"><thead x-sorting="'db-tables'"><tr><th>Table</th><th>Rows</th></tr></thead>
+        <tbody><template x-for="t in sorted(modal.db.tables || [], 'db-tables')" :key="t.name"><tr><td x-text="t.name"></td><td x-text="t.rows == null ? 'unknown' : fmtK(t.rows)"></td></tr></template></tbody></table></div>
         <div class="col-md-6"><div class="fw-bold">Indexes</div><div class="small" x-text="(modal.db.indexes || []).join(', ') || '—'"></div></div></div>
-      <table class="table table-sm" x-show="(modal.db.recent_queries || []).length"><thead><tr><th>Time</th><th>Tool</th><th>Operation</th><th>ms</th><th>OK</th></tr></thead>
-        <tbody><template x-for="(r, i) in (modal.db.recent_queries || [])" :key="i"><tr><td x-text="r.time"></td><td x-text="r.tool"></td><td x-text="r.op"></td><td x-text="r.ms"></td><td x-text="r.ok ? 'yes' : 'no'"></td></tr></template></tbody></table>
+      <table class="table table-sm" x-show="(modal.db.recent_queries || []).length"><thead x-sorting="'db-queries'"><tr><th>Time</th><th>Tool</th><th>Operation</th><th>ms</th><th>OK</th></tr></thead>
+        <tbody><template x-for="(r, i) in sorted(modal.db.recent_queries || [], 'db-queries')" :key="i"><tr><td x-text="r.time"></td><td x-text="r.tool"></td><td x-text="r.op"></td><td x-text="r.ms"></td><td x-text="r.ok ? 'yes' : 'no'"></td></tr></template></tbody></table>
     </div>
   </div></template>
 
@@ -1510,6 +1529,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 </div>
 
 <script defer src="https://cdn.jsdelivr.net/npm/@tabler/core@1.8.3/dist/js/tabler.min.js" integrity="sha384-T+cps7+HKrOfVSYGLzl/GFtTy/qWStIkUpJJDGQJaUQ6/YfPxxRcLFkKp8FrHbuO" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/marked@18.4.4/lib/marked.umd.js" integrity="sha384-jNEnTuqSGgoM4cVRjeXME34uTqvv20hwdAqBzDjqmbTZwzOIJeKLFnuBpgC8yIYU" crossorigin="anonymous"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js" integrity="sha384-C2iskrW/uPW46KzOjrvJIQo4YkV8lkD+QS0CrDN18IIPIpT/g2USu8bTP3nvmIAD" crossorigin="anonymous"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.7/Sortable.min.js" integrity="sha384-DgmC6Xe2bSN2WjTDXzWYbUbxyhNP+NNkGDR/g78pCXV7E7rcVTGxVg0uIVCUUcBc" crossorigin="anonymous"></script>
 <script defer src="/v2/assets/app.js"></script>
