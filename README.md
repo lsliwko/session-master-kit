@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.3.0** · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.4.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -190,13 +190,15 @@ In **Providers**, open **Model tiers** for a provider to choose how its agents s
 |---|---|---|
 | **Claude Code** | `hooks.claude.example.json`, `hooks.claude.windows.example.json` | `.claude/settings.json` |
 | **OpenAI Codex** | `hooks.codex.example.json` | `.codex/hooks.json` |
-| **Gemini CLI** | `hooks.gemini-cli.example.json` | `.gemini/settings.json` |
-| **Antigravity** | `hooks.antigravity.example.json` | `.agents/hooks.json` |
+| **Antigravity** (`agy`) | `hooks.antigravity.example.json` | `.agents/hooks.json` |
+| **Gemini CLI** (older installs) | `hooks.gemini-cli.example.json` | `.gemini/settings.json` |
 | **Cursor** | `hooks.cursor.example.json` | `.cursor/hooks.json` |
 | **Devin Local in Devin Desktop** | `hooks.devin-desktop.example.json` | `.devin/hooks.v1.json` |
 | **Windsurf / Cascade** | `hooks.windsurf.example.json` | `.windsurf/hooks.json` |
 | **GitHub Copilot CLI** | `hooks.copilot.example.json` | `.github/hooks/session-master.json` |
 | **Kimi Code**, **Cline / Roo Code**, **OpenCode**, **Kiro / Amazon Q**, **Aider**, **Ollama** | None (CLI workflow) | |
+
+For Gemini models install Antigravity CLI, program `agy` (macOS: `brew install --cask antigravity-cli`). The Gemini CLI [no longer serves](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/) Google AI Pro, Ultra and free individual accounts (since 2026-06-18); Gemini Code Assist Standard or Enterprise licences and paid API keys keep it ([upstream README](https://github.com/google-gemini/gemini-cli#readme)). Homebrew [disabled its `gemini-cli` formula](https://formulae.brew.sh/formula/gemini-cli) on 2026-12-18.
 
 Setup (`installer.py setup`) configures project hooks for hosts with templates. Features such as enforcement checks, context banners, and compaction recovery depend on the hook events each host exposes, and CLI-only hosts run `master.py` directly. Measurement depends on the transcripts or local databases each host writes. `install` creates `handover-session-master` takeover skills (in Aider, load `.aider/handover-session-master.md` with `/read`). See [Hooks](INSTRUCTIONS.md#hooks) and [Providers and quotas](INSTRUCTIONS.md#providers-and-quotas).
 

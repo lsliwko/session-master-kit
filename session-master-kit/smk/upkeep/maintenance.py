@@ -349,6 +349,11 @@ def part_health(conf, dry, now):
 			warnings.append("%s failed: %s" % (what, " ".join(str(ex).split()) or type(ex).__name__))
 	if ledger_ok:
 		actions += M._submod("model_feedback").maintain(dry, now)
+		try:
+			from smk.upkeep import findings
+			warnings += [line for line in [findings.open_line()] if line]
+		except Exception as ex:	# the warnings above stay
+			warnings.append("findings check failed: %s" % (" ".join(str(ex).split()) or type(ex).__name__))
 	return actions, warnings
 
 
@@ -413,6 +418,19 @@ def _facts_step(now):
 		print("facts: not collected (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
 
 
+def _close_idle_step(now):
+	"""Once a day close the questions which are finished; return a line naming them, or None. A failure never stops the round."""
+	try:
+		path = _state_path() + ".close-idle"
+		if 0 <= now - _num(M._read_state_json(path, dict).get("last")) < 86400:
+			return None
+		M._write_state_json(path, {"last": now})
+		closed = M._submod("ledger").q_close_idle(now)
+	except Exception as ex:
+		return f"close-idle failed: {ex}"
+	return "closed without a message: " + ", ".join(f"Q{n}" for n in closed) if closed else None
+
+
 def loop_step(now=None):
 	"""One round of the master's task loop: run the enabled parts when the interval is over or the master fence is new.
 
@@ -428,13 +446,14 @@ def loop_step(now=None):
 	except Exception:
 		pass
 	_facts_step(now)
+	closed = _close_idle_step(now)
 	conf = settings()
 	if not conf["enabled"]:
-		return None
+		return closed
 	fence = M.current_fence_token()
 	state = M._read_state_json(_state_path(), dict)
 	if state.get("fence") == fence and 0 <= now - _num(state.get("last")) < conf["interval_hours"] * 3600:
-		return None
+		return closed
 	warned = state.get("warned") if isinstance(state.get("warned"), dict) else {}
 	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": warned})
 	res = run_parts([p for p in PARTS if conf["parts"][p]], conf, False, now)
@@ -449,8 +468,8 @@ def loop_step(now=None):
 			keep.setdefault(key, warned[key])
 	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": keep})
 	if not actions and not fresh:
-		return None
-	return "maintenance: " + " | ".join((["; ".join(actions)] if actions else []) + ["WARNING: " + w for w in fresh])
+		return closed
+	return (closed + " | " if closed else "") + "maintenance: " + " | ".join((["; ".join(actions)] if actions else []) + ["WARNING: " + w for w in fresh])
 
 
 def cli(args, out=print):

@@ -30,7 +30,7 @@ import time
 from smk.base.errors import KitError
 from smk.base import platform_compat as PC
 from smk.ledger import database, host, places, revisions, store
-from smk.ledger.project_lines import _alone, _cut, _facts, _filled, _next_ids, _note_moved, _root, _row, _rows, _together, owners
+from smk.ledger.project_lines import BY_TASKS, _alone, _cut, _facts, _filled, _next_ids, _note_moved, _root, _row, _rows, _together, owners
 from smk.project import folders
 
 FOLDER = folders.HISTORY
@@ -148,7 +148,7 @@ class _Ledger:
 			changed = {root for key in put if (root := _root(key)) == key or root not in now}
 			self.values.update((key, put[key]) for key in changed if key in put)
 			for run in changed:
-				for task in self.values.get(run, {}).get("tasks") or [] if run.startswith("R:") else []:
+				for task in self.values.get(run, {}).get("tasks") or [] if run.startswith(BY_TASKS) else []:
 					runs["T%s" % task].add(run)
 			for root in changed.union(*(runs[root] for root in changed if root in runs)):
 				before, now[root] = now.get(root, set()), owners(root, self.values)
@@ -217,7 +217,7 @@ def _missing(copy, held, ledger):
 	"""The lines COPY lacks: (number, key) pairs of its project, and a "moved" line for entries that belong elsewhere now or came back."""
 	have, moved, _ = held
 	out = [_cut(ledger.lines[n - 1], keys - have.get(n, set())) for n, keys in ledger.needs[copy.key].items() if keys - have.get(n, set())]
-	refs = {root for keys in have.values() for key in keys if (root := _root(key)) and not root.startswith("R:")} | set(moved)
+	refs = {root for keys in have.values() for key in keys if (root := _root(key)) and not root.startswith(BY_TASKS)} | set(moved)
 	change = {}
 	for ref in sorted(refs):
 		now = next(iter(owners(ref, ledger.values)))
@@ -333,10 +333,10 @@ def _before(db, put):
 				return {key: json.loads(hit[0]) for key, hit in found if hit}
 			old = read({root for key in put if (root := _root(key))})
 			new = {key for key in put if re.fullmatch(r"T\d+", key) and key not in old and owners(key, put) != {"home"}}
-			for key, text in con.execute("SELECT key, value FROM vals WHERE key > 'R:' AND key < 'R;'") if new else ():
+			for key, text in con.execute("SELECT key, value FROM vals WHERE key > 'R:' AND key < 'R;' OR key > 'V:' AND key < 'V;'") if new else ():
 				if _root(key) == key and any("T%s" % n in new for n in json.loads(text).get("tasks") or []):
 					old[key] = json.loads(text)
-			runs = [value for rows in (old, put) for key, value in rows.items() if key.startswith("R:") and _root(key) == key]
+			runs = [value for rows in (old, put) for key, value in rows.items() if key.startswith(BY_TASKS) and _root(key) == key]
 			old.update(read({"T%s" % n for run in runs for n in run.get("tasks") or []} - set(old)))
 			early = "SELECT 1 FROM vals WHERE key > ? || '/' AND key < ? || '0' OR key = 'archive/' || ?"	# T7/..., '0' follows '/'
 			old.update((key, {}) for key in put if _root(key) == key and key not in old and con.execute(early, (key,) * 3).fetchone())

@@ -107,7 +107,7 @@ class PageSource(unittest.TestCase):
 
 	def test_timeout_warning_uses_last_data_time(self):
 		"""An aborted refresh has a separate warning from a disconnected server."""
-		self.assertIn('x-show="timedOut && generatedAt"', PAGE)
+		self.assertIn('x-show="timedOut && generatedAt && !timeoutClosed"', PAGE)
 		self.assertIn("'Refresh timed out. Some panels may still show data from ' + generatedAt", PAGE)
 		self.assertIn('x-show="!online && generatedAt"', PAGE)
 

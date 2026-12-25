@@ -146,13 +146,13 @@ def cmd_inbox_wait(name, a):
 	parser = argparse.ArgumentParser(prog="master.py inbox-wait", allow_abbrev=False)
 	parser.add_argument("--pid", type=int)
 	parser.add_argument("--hours", type=float, default=2.0)
-	parser.add_argument("--other-after", type=float, default=600.0)
+	parser.add_argument("--other-after", type=float)
 	parser.add_argument("--every", type=float, default=5.0)
 	args = parser.parse_args(a)
 	lock = master_lock.read_lock() or {}
 	pid = args.pid or lock.get("pid")
-	if min(args.hours, args.other_after) < 0 or args.every <= 0:
-		sys.exit("usage: master.py inbox-wait [--pid N] [--hours 2] [--other-after 600] [--every 5] (--every above 0, no negative times)")
+	if min(args.hours, args.other_after or 0) < 0 or args.every <= 0:
+		sys.exit("usage: master.py inbox-wait [--pid N] [--hours 2] [--other-after S] [--every 5] (--every above 0, no negative times)")
 	if not pid:
 		sys.exit("inbox-wait: no master pid found; give --pid N")
 	provider = lock.get("provider") if not args.pid or args.pid == lock.get("pid") else processes.session_provider()

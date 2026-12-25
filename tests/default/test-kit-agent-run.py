@@ -103,7 +103,7 @@ class AgentRun(unittest.TestCase):
 
 	def command(self, *args, config=None):
 		"""Build the test CLI invocation with the requested configuration."""
-		(self.kit / "session-master-config.json").write_text(json.dumps(config or {}), encoding="utf-8")
+		(self.kit / "session-master-config.json").write_text(json.dumps(dict({"task_loop": {"wake_batch_seconds": 0}}, **(config or {}))), encoding="utf-8")
 		return [sys.executable, "-I", self.kit / "master.py", "agent-run", *args]
 
 	def run_job(self, *args, config=None):
@@ -140,6 +140,19 @@ class AgentRun(unittest.TestCase):
 		self.assertEqual(args, expected + ["--color", "never", "-o", str(self.work / "report.md"), "-"])
 		tokens = "unknown" if self.env.get("OMIT") else "1234"
 		self.assertIn(f'codex exit {result.returncode}, {tokens} tokens', result.stdout)
+
+	def test_a_chain_prints_one_line_per_job(self):
+		"""The report of a job of a chain stays in its file."""
+		for name in ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SESSION_MASTER_PROJECT_ID"):
+			self.env.pop(name, None)
+		self.env.update(CLAUDE_SESSION_PID=str(os.getpid()), SESSION_MASTER_PROVIDER="gpt", SESSION_MASTER_SERVER="off")
+		self.command()
+		claim = subprocess.run([sys.executable, "-I", self.kit / "master.py", "claim", "boss"], cwd=self.root, capture_output=True,
+		                       env=self.env, timeout=30, encoding="utf-8")
+		self.assertEqual(claim.returncode, 0, claim.stdout + claim.stderr)
+		result = self.run_job("job", self.brief, "--then", "two", self.brief, "code")
+		self.assertIn("chain:", result.stdout, result.stderr)
+		self.assertNotIn("final answer", result.stdout)
 
 	def test_workspace(self):
 		"""Default and explicit workspace jobs use the configured work and index folders."""

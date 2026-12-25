@@ -80,7 +80,7 @@ class Projects(unittest.TestCase):
 		shutil.copytree(KIT, cls.kit, ignore=SKIP)
 		write(cls.home / "docs" / "hard-rules.md", "# Rules\n\n1. HOME RULE.\n")
 		write(cls.beta / "handbook" / "hard-rules.md", "# Rules\n\n1. BETA RULE.\n")
-		cls.config = {"project_name": "Home", "providers": {"codex": {"sandbox": "off"}}, "projects": {
+		cls.config = {"project_name": "Home", "task_loop": {"wake_batch_seconds": 0}, "providers": {"codex": {"sandbox": "off"}}, "projects": {
 			"alpha": {"folder": str(cls.alpha)},
 			"beta": {"folder": str(cls.beta), "docs": "handbook", "hard_rules": "handbook/hard-rules.md", "folders": {"briefs": "work/briefs"}}}}
 		write(cls.kit / "session-master-config.json", json.dumps(cls.config))

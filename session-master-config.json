@@ -299,6 +299,7 @@
 	// Task loop starts ready work in isolated copies or on separate file sets. 0 (or omitted) means no project cap.
 	// completion_nudges: false disables the inbox check for quiet agents that may have finished.
 	// completion_quiet_seconds: how long output and process activity must be quiet before a nudge (default 300).
+	// questions: { close_after_days: 7 },   // a finished question closes this many days after the last message of the master; 0 = off
 	// task_review_nudges: false disables the recurring reminder to review open and pre-release tasks (default true).
 	// task_review_seconds: time between task review reminders (default 3600 seconds).
 	// Empty fields inherit the timing keys above. Dashboard edits override these defaults.

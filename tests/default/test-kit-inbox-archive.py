@@ -311,6 +311,9 @@ class InboxArchive(unittest.TestCase):
 			self.assertEqual([(p["id"], p["unread"]) for p in result["items"]], [(5, False), (4, False), (3, True), (2, False), (1, False)])
 		with contextlib.redirect_stdout(io.StringIO()):
 			self.m.ack(3)
+		self.assertEqual(self.m.read_inbox()[1], 3)	# not over posts above the number, also handled ones
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.m.ack(5)
 		self.assertEqual(self.m.read_inbox()[1], 5)
 		self.assertIsNone(main_context.unread_inbox_notice())
 		self.assertIsNone(tp._inbox_line(self.m, {}))

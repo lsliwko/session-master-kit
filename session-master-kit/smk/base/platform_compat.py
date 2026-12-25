@@ -1014,6 +1014,22 @@ def kill_tree(proc, grace=0):
 		pass
 
 
+def end_group(pgid, grace=0.0):
+	"""End what is left of the process group PGID after its leader: TERM, then KILL after GRACE seconds. Only for a group whose leader
+	was verifiably alive a moment ago: its members keep the number reserved. Windows: nothing (the tree is ended with the leader)."""
+	if is_windows():
+		return
+	try:
+		os.killpg(pgid, signal.SIGTERM)
+		end = time.monotonic() + grace
+		while time.monotonic() < end:
+			time.sleep(0.05)
+			os.killpg(pgid, 0)
+		os.killpg(pgid, signal.SIGKILL)
+	except OSError:	# nothing left
+		pass
+
+
 def descendant_rows(rows, roots):
 	"""Return (depth, row) for each live root and its descendants."""
 	children = {}

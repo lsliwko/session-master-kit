@@ -425,6 +425,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Done Q", "Yes or no?").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-answer", "1", "Yes").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-handled", "1").returncode, 0)
+		self.assertEqual(self.run_kit("master.py", "q-done", "1", "Finished").returncode, 0)
 		self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Open Q", "Still open?").returncode, 0)
 
 		# 3. Seed stats: 2 old rows

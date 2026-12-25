@@ -196,7 +196,7 @@ TEXT_BRIEF = """<Project> repo <absolute path>.
 <task details>
 3. CHECKS
    Read the changed text in context and verify it follows the task and the writing guide. Run the text checks called for by the task.
-7. REPORT: Six lines headed DONE, CHECKS, JUDGEMENT CALLS, RULES, QUESTIONS and COST. List the changed files and checks run in the status file."""
+7. REPORT: Six lines headed DONE, CHECKS, JUDGEMENT CALLS, RULES, QUESTIONS and COST; with no question write exactly `QUESTIONS: none`. List the changed files and checks run in the status file."""
 
 
 def _text_brief_tasks(ledger, tasks, label):

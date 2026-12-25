@@ -13,6 +13,7 @@ from smk.ledger import timing
 from smk.ledger import token_sums
 from smk.ledger import item_facts
 from smk.ledger import replay
+from smk.ledger import seen
 from smk.ledger import views
 from smk.ledger import archive
 from smk.ledger import append
@@ -86,6 +87,7 @@ def item_show(kind, n, full=False):
 	of its conversation unless FULL."""
 	active_waits = {}
 	dependencies = {}
+	before = replay.question_threads(store.ledger_events(False)).get(int(n), {}).get("revision") if kind == "q" else None
 	head, opn, done = (views.t_load(active_waits, dependencies) if kind == "t" else views.q_load())
 	num = entries.t_num if kind == "t" else replay.q_num
 	found = [e for e in list(opn) + list(done) if num(e) == int(n)]
@@ -98,23 +100,28 @@ def item_show(kind, n, full=False):
 	block = _display_task_block(found[0], active_waits.get(int(n))) if kind == "t" else found[0]
 	if kind == "q" and not full:
 		block = _trim_conversation(block, int(n))
-	print(block.rstrip("\n"))
+	printed = []	# size of each printed part: the host cuts the whole output, not the question block alone
+
+	def say(line):
+		printed.append(len(line) + 1)
+		print(line)
+	say(block.rstrip("\n"))
 	wait = dependencies.get(int(n))
 	if wait:
-		print("- waits: " + ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait["on"]))
+		say("- waits: " + ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait["on"]))
 	if kind == "q":
 		names = _picture_names(found[0])
 		if names:
-			print("  Pictures: " + names)
+			say("  Pictures: " + names)
 		if places.ledger_mode():
 			thread = chat.question_snapshot(archive_ids=(int(n),))[3][int(n)]
-			print("  Read status: " + {True: "Read", False: "Unread", None: "No master message"}[thread["read"]])
+			say("  Read status: " + {True: "Read", False: "Unread", None: "No master message"}[thread["read"]])
 			if thread.get("closure"):
-				print("  Closure: " + thread["closure"] + " (closed without an answer)")
+				say("  Closure: " + thread["closure"] + " (closed without an answer)")
 		if places.ledger_mode() and entries.q_field(block, "Topic"):
 			export = host.submod("question_topics").show(int(n))
 			if export:
-				print("  " + export)
+				say("  " + export)
 	if kind == "t":	# 10.10.0: open questions that come from or block this task
 		qids = set(item_facts.task_facts(store.ledger_events(False)).get(int(n), {}).get("q", [])) if places.ledger_mode() else set()
 		_h, qopen, _a = views.q_load()
@@ -123,14 +130,23 @@ def item_show(kind, n, full=False):
 				qids.add(replay.q_num(e))
 		openq = sorted(replay.q_num(e) for e in qopen if replay.q_num(e) in qids)
 		if openq:
-			print("  Open questions: " + ", ".join("Q%d" % x for x in openq))
+			say("  Open questions: " + ", ".join("Q%d" % x for x in openq))
 	if places.ledger_mode():
 		evs = [e for e in store.ledger_events(False) if e.get("kind") == kind and str(e.get("id")) == str(n)]
 		for e in evs[-3:]:
 			rest = " ".join(f"{k}={str(v)[:80]}" for k, v in e.items() if k not in ("ts", "session", "kind", "id", "event"))
 			if kind == "q":
 				rest = " ".join(rest.splitlines())
-			print(f"  {e.get('ts')} {e.get('event')} {rest}".rstrip())
+			say(f"  {e.get('ts')} {e.get('event')} {rest}".rstrip())
+	if kind == "q":
+		if places.ledger_mode() and thread["starter"] == "master" and thread["turn"] == "closed" and thread.get("closure") == "master":
+			reason = thread.get("closing_text", "")
+			if reason != "closed":	# q-done without a reason
+				reason = re.sub(r"(?i)^closed by the master:?", "", reason)
+				say("Closed: " + PC.terminal_text(" ".join(reason.split())))
+		threads = replay.question_threads(store.ledger_events(False))
+		if threads.get(int(n), {}).get("revision") == before:	# else saved meanwhile: what was printed is unknown, count nothing
+			seen.shown_block(int(n), None if full else SHOW_MESSAGES, sum(printed), threads)
 
 
 def conversations(events=None):

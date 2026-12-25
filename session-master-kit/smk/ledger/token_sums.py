@@ -1,6 +1,7 @@
 """Token and time totals per task and the rows of the token tables; value lists of the ledger fields."""
 from functools import lru_cache
 import os
+from smk.base import once
 from smk.ledger import host
 from smk.project import settings
 from smk.ledger import places
@@ -10,6 +11,12 @@ from smk.ledger import timing
 
 
 def task_token_summary(events, cut=None):
+	"""_token_summary(), computed once for equal EVENTS within once.reads()."""
+	events = list(events)
+	return once.once(("token_summary", cut), events, lambda: _token_summary(events, cut))
+
+
+def _token_summary(events, cut):
 	"""{task number: {"tokens", "seconds", "agents" (set of names), "manual" (entries without an agent)}} from the "tokens" events of
 	kind "t". cut: 'YYYY-MM-DD HH:MM:SS', only events from then on. "tokens" stays the sum of the recorded counts (an explicit 0
 	counts); "tokens_known" / "tokens_missing" count the events with and without a count, so a total with a gap is not shown as

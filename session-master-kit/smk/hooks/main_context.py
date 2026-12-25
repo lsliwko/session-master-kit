@@ -434,7 +434,7 @@ def provider_policy_notice():
 				qtag = ", local"
 			else:
 				qtag = ""
-			cli = (P.PROVIDER_METADATA.get(pid, {}) or {}).get("subagent_cli") or ""
+			cli = getattr(P.get_provider(pid), "SUBAGENT_CLI", "")
 			clitag = f", cli: `{cli}`" if (cli and pid != master_prov) else ""
 			parts.append(f"{pid} ({models}{qtag}{clitag})" if models else pid)
 			effective_usable.append(pid)
@@ -503,6 +503,16 @@ def _is_master_session(session_id):
 	except Exception:
 		return True
 	return not owner or not session_id or owner == str(session_id)
+
+
+def _lock_names(session_id):
+	"""True when the master lock names SESSION_ID; unlike _is_master_session, False when unknown."""
+	try:
+		with open(os.path.join(STATE, "master.json"), encoding="utf-8") as f:
+			lock = json.load(f)
+		return str(lock.get("session_id") or lock.get("thread_id") or "") == str(session_id)
+	except (OSError, ValueError, AttributeError):
+		return False
 
 
 def unread_inbox_notice(session_id=None):
@@ -637,8 +647,9 @@ def main():
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
 		return
 	rag_msg = shared_rag_notice()
-	if data.get("agent_id"):
-		rag_msg = provider_block("%s#%s" % (tier_sid or sid, data["agent_id"]), rag_msg, "search") if rag_msg else None
+	agent_id = data.get("agent_id") or P.hook_agent_id(data)	# inside a sub-agent
+	if agent_id:
+		rag_msg = provider_block("%s#%s" % (tier_sid or sid, agent_id), rag_msg, "search") if rag_msg else None
 		sub_combined = "\n".join([x for x in ([rag_msg] + nudges) if x])
 		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", sub_combined or None)
 		return
@@ -667,7 +678,11 @@ def main():
 	if is_subagent:
 		inbox_msg = policy_msg = None
 	else:
-		inbox_msg = changed_only(tier_sid, "inbox", unread_inbox_notice(data.get("session_id")))
+		# the inbox is the master's: not for the process of a started agent, unless the lock names this very session
+		agent_process = os.environ.get("SMK_AGENT_JOB")
+		if agent_process and data.get("session_id"):
+			agent_process = not _lock_names(data["session_id"])
+		inbox_msg = None if agent_process else changed_only(tier_sid, "inbox", unread_inbox_notice(data.get("session_id")))
 		policy_msg = _time_boxed(provider_policy_notice, _policy_budget())
 		if policy_msg is not None:	# None = no policy or over its time budget: the recorded block stays as it is
 			lines = policy_msg.splitlines()

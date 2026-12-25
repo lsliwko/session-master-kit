@@ -520,6 +520,36 @@ class Hooks(unittest.TestCase):
 				self.assertFalse(any(line.startswith(tp.REVIEW_PREFIX) for line in lines))
 				self.assertTrue(any("job-f finished, T120 open" in line for line in lines), lines)
 
+	def test_a_blocked_stop_takes_the_held_inbox_line_with_it(self):
+		"""A stop that is blocked anyway does not wait for the wake window of the inbox line."""
+		self.master.read_inbox = lambda: ([{"inbox_id": 1, "from": "agent", "text": "x"}], 0)
+		with patch("smk.session.batching.stop_due", return_value=False):
+			lines = self.call(self.stop, {})
+		self.assertTrue(any("Start T" in l for l in lines) and any(l.startswith("inbox:") for l in lines), lines)
+
+	def test_no_state_post_for_a_task_whose_agent_just_ended(self):
+		"""A loop round holds back the lines that only repeat the state of a task with a recent agent."""
+		def nested(fn, name, seen):
+			for cell in getattr(fn, "__closure__", None) or ():
+				inner = cell.cell_contents
+				if callable(inner) and id(inner) not in seen and hasattr(inner, "__code__"):
+					seen.add(id(inner))
+					if inner.__name__ == name:
+						return inner
+					found = nested(inner, name, seen)
+					if found:
+						return found
+		hooks = [a for c in self.api.mock_calls for a in c.args if hasattr(a, "__closure__")]
+		tick = next(filter(None, (nested(f, "_loop_tick", set()) for f in hooks)))
+		inbox = self.root / "inbox.jsonl"
+		self.master.INBOX, self.master.GUARD = str(inbox), str(self.root / "guard")
+		self.master.lock_ex = lambda f: None
+		for recent, posted in (({5}, False), (set(), True)):
+			with self.subTest(recent=recent), patch.object(tp, "_loop_snapshot", return_value=(None, ["T5: agents done (a1): close or next step."])), \
+			     patch("smk.session.batching.recent_tasks", return_value=recent):
+				self.call(tick, self.master, self.owner, None, None, lambda name: None)
+				self.assertEqual(inbox.exists() and "agents done" in inbox.read_text(), posted)
+
 	def test_stop_chain_blocks_only_on_new_lines(self):
 		"""stop_hook_active: block again only with a line not blocked yet in this chain (new inbox post); repeats never block."""
 		posts = [{"from": "dashboard"}]

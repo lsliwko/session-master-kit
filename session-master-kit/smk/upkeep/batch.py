@@ -26,7 +26,7 @@ from smk.session import running
 
 USAGE = ("usage: master.py batch [--project KEY] | batch add JOB [--task N[,N]] [--patch FILE] [--urgent] | "
          "batch start --now | batch delay MINUTES [REASON] | batch run N [--again] | batch test N [--all] | batch review N | "
-         "batch review N --done | batch fault N JOB PLACE TEXT | batch repair N | batch fixed N FAULT... | batch passed N [--full CMD] | batch install N | "
+         "batch review N --done JOB=PLANTED/CAUGHT... | batch fault N JOB PLACE TEXT | batch fault N --file FILE | batch drop N FAULT REASON | batch repair N | batch fixed N FAULT... | batch passed N [--full CMD] | batch install N | "
          "batch add JOB ... [--test CMD] | batch check JOB [--harmless ID REASON]")
 LOCK_WAIT = 10
 # job kinds of agents that only read: nothing of theirs is waited for

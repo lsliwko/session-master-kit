@@ -57,7 +57,7 @@ def event_hook():
 		except Exception:
 			pass
 	if name == "PreCompact" and P.protocol_has(proto, "precompact") and not data.get("agent_id"):
-		reasons = common.guard_reasons(data)	# 10.10.0: no compaction before the handover is rewritten
+		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: no compaction before the handover is rewritten
 		if reasons:
 			print(json.dumps({"decision": "block", "reason": _submod("precompact_guard").critical_text(reasons)}))
 			return 0

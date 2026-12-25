@@ -147,7 +147,7 @@ def _read_hook_json():
 def question_reminders(data):
 	"""Return pending reply commands only to a verified master, never to a sub-agent."""
 	try:
-		if not data.get("agent_id") and (master_lock.read_lock() or {}).get("name") and not master_lock.master_blocks(processes.session_pid()):
+		if not (data.get("agent_id") or P.hook_agent_id(data)) and (master_lock.read_lock() or {}).get("name") and not master_lock.master_blocks(processes.session_pid()):
 			return _submod("ledger").pending_questions()
 	except Exception:
 		pass
@@ -164,7 +164,7 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	lines = []
 	if kind in ("prompt", "session"):
 		lines.extend(question_reminders(data))
-	if kind == "prompt":	# T80: stalled-agent watchdog, only for the verified master session
+	if kind == "prompt" and not P.hook_agent_id(data):	# T80: stalled-agent watchdog, only for the verified master session
 		try:
 			if not master_lock.master_blocks(processes.session_pid()):
 				lines.extend(overview.watchdog_lines())
@@ -177,6 +177,11 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 			if t:
 				lines.append(t)
 	texts.extend(changed_lines(data, lines) if kind == "prompt" else lines)
+	if texts and not data.get("agent_id"):
+		try:
+			_submod("ledger").note_printed("\n".join(texts))	# the reminder line holds the author's message
+		except Exception:
+			pass
 	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
 
 
@@ -278,8 +283,9 @@ def compaction_reinject_text(data):
 	return text
 
 
-def guard_reasons(data):
-	"""10.10.0: why the master's handover/memory is stale while the context is over the hard limit (list, [] = fine, fails open)."""
+def guard_reasons(data, blocking=False):
+	"""10.10.0: why the master's handover/memory is stale while the context is over the hard limit (list, [] = fine, fails open).
+	BLOCKING: the caller blocks on a reason."""
 	try:
 		G = _submod("precompact_guard")
 		tp = os.path.expanduser(str(data.get("transcript_path") or ""))
@@ -287,9 +293,16 @@ def guard_reasons(data):
 			return []
 		hard = P.role_limit(P.provider_of_transcript(tp), "master", home.CONFIG, P.saved_settings(home.STATE, home.CONFIG), model=P.last_model(tp) or None)["tokens"]
 		return G.stale_reasons(home.PROJECT, home.STATE, home.CONFIG, handover.HANDOVER, data, hard,
-		                       lambda path: P.last_context_tokens(path, main_only=True), since_of=P.context_over_since)
+		                       lambda path: P.last_context_tokens(path, main_only=True), since_of=P.context_over_since,
+		                       note_of=lambda note, state: _note_reasons(note, state, blocking))
 	except Exception:
 		return []
+
+
+def _note_reasons(note, state, blocking):
+	"""Which running agents and tasks in progress the handover NOTE does not name (smk.session.note_check)."""
+	from smk.session import note_check
+	return note_check.reasons(note, state, blocking, _running_agents)
 
 
 def _record_native_stop(data):

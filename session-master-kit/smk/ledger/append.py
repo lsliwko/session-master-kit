@@ -16,6 +16,7 @@ from smk.ledger import entries
 from smk.ledger import format
 from smk.ledger import item_facts
 from smk.ledger import replay
+from smk.ledger import seen
 from smk.ledger import archive
 open = PC.text_open  # text files are UTF-8 on every OS
 question_published = ContextVar("question_published", default=None)
@@ -30,6 +31,8 @@ class _Write:
 		self.automatic_receipt, self.reuse_brief_task, self.dashboard_answer, self.before_add = automatic_receipt, reuse_brief_task, dashboard_answer, before_add
 		self.author_read = len(evs) == 1 and (evs[0]["kind"], evs[0]["event"]) == ("q", "read")
 		self.author_write = dashboard_answer or self.author_read
+		# The line at the end of a script run comes from its supervisor, which holds no master identity.
+		self.author_write = self.author_write or len(evs) == 1 and (evs[0]["kind"], evs[0]["event"]) == ("q", "script_result")
 		self.recurring_owner = recurring_owner
 		self.me = None if automatic_receipt or self.author_write or recurring_owner is not None else store.master_only_write(places.rel_repo(places.ledger_path()))
 		self.lp = places.ledger_path()
@@ -41,7 +44,7 @@ class _Write:
 		self.outcome = None
 
 
-def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None, _read=None, bookmark_new=False, continuous_new=False):
+def ledger_append(evs, new_kind=None, question_block=None, require_question=None, automatic_receipt=False, reuse_brief_task=False, dashboard_answer=False, before_add=None, recurring_owner=None, outcome=None, *, operation=None, _read=None, bookmark_new=False):
 	"""OUTCOME (a dict, optional) receives {"handled": [Q numbers newly receipted], "already": [Q numbers that had nothing to receipt]} for q handled
 	events, worked out under the lock. Atomically append events under GUARD + co-located ledger flock (temp file + fsync + os.replace).
 	With new_kind the first event gets the next free id of that kind, which is returned. QUESTION_BLOCK is a task block event
@@ -63,7 +66,6 @@ def ledger_append(evs, new_kind=None, question_block=None, require_question=None
 	w.outcome = outcome
 	w.read = _read
 	w.bookmark_new = bookmark_new
-	w.continuous_new = continuous_new
 	os.makedirs(os.path.dirname(w.lp) or ".", exist_ok=True)
 	if not _read:
 		_warm()
@@ -141,7 +143,7 @@ def _do_append(w, operation=None):
 		_check_task_wait(ev, w.old)
 	archive.check_bookmarks(w.old, w.bookmarks, entry_project if host.up("PROJECTS") else None)
 	_check_author_read(w)
-	_check_continuous(w)
+	seen.check_write(w.evs, w.me)
 	if w.reuse_brief_task:
 		match = _brief_task_number(replay.ledger_replay("t", w.old)[0], w.evs[0]["title"], w.evs[0]["project"])
 		if match is not None:
@@ -185,6 +187,7 @@ def _do_append(w, operation=None):
 			reservation.update(run_id=os.urandom(12).hex(), tasks=[w.nid], project_id=row["project"])
 			row["put"]["R:" + reservation["run_id"]] = reservation
 	revisions.publish(w.lp, row, base=state)
+	seen.answers_recorded(changes, w.me)
 	# Acknowledge the assigned number before any secondary work can fail or block.
 	notify = question_published.get()
 	if notify and (first["kind"] == "q" or first["event"] == "bookmark"):
@@ -192,6 +195,8 @@ def _do_append(w, operation=None):
 	if w.me and host.has("ack_matching"):
 		for ev in w.evs:
 			if not ev.get("imported") and (ev["kind"], ev["event"]) in (("q", "reply"), ("t", "done"), ("t", "prerelease")):
+				if ev["kind"] == "q" and not seen.current(int(ev["id"]), w.me, w.old):
+					continue	# the reply was written without the latest author message: its post stays unread
 				host.up("ack_matching")("dashboard" if ev["kind"] == "q" else "task-loop", ev["kind"].upper() + str(ev["id"]), locked=True)
 	if saved_questions:
 		host.submod("question_topics").refresh(w.old[:w.prior_count], saved_questions)
@@ -211,7 +216,7 @@ def _check_owner(w):
 	elif not w.automatic_receipt:
 		store.master_only_write(places.rel_repo(w.lp), locked=True, me=w.me)
 	lock = host.up("read_lock")() or {}
-	w.session = "dashboard" if w.dashboard_answer else "author" if w.author_read else lock.get("name") or "master"
+	w.session = "dashboard" if w.dashboard_answer else "author" if w.author_read else "script" if w.author_write else lock.get("name") or "master"
 	w.actor = (lock.get("name") if w.me and w.me == lock.get("pid") and not os.environ.get("SESSION_MASTER_DASHBOARD_WRITE")
 	           and host.up("owner_state")(lock) == "alive" else None)
 
@@ -236,7 +241,7 @@ def _collect(w):
 	evs = w.evs
 	w.cur_fence = host.up("current_fence_token")() if host.has("current_fence_token") else 0
 	w.turns = [ev for ev in evs if ev["kind"] == "q" and not ev.get("imported") and
-	           ev["event"] in ("reply", "close", "followup", "reopen", "answer", "set", "continuous")]
+	           ev["event"] in ("reply", "close", "followup", "reopen", "answer", "set")]
 	w.wait_changes = [ev for ev in evs if ev.get("kind") == "t" and "on" in ev and not ev.get("imported")]
 	w.bookmarks = [ev for ev in evs if ev["kind"] in ("q", "t") and ev["event"] == "bookmark"]
 	w.edits = [ev for ev in evs if ev["kind"] == "q" and ev["event"] == "edit"]
@@ -267,27 +272,6 @@ def _check_author_read(w):
 	ev["master_revision"] = thread["master_revision"] if ev.pop("_read") else None
 	if host.up("PROJECTS"):
 		ev["project_id"] = thread["project_id"]
-
-
-def _check_continuous(w):
-	"""Only the user changes the Continuous flag, in the dashboard. While it is set, no event may close the question:
-	a close, a supersession or an answer without an answer ID (a close without an answer) is refused for every writer."""
-	flags = [ev for ev in w.evs if ev["kind"] == "q" and ev["event"] == "continuous"]
-	if (flags or w.continuous_new) and not os.environ.get("SESSION_MASTER_DASHBOARD_WRITE"):
-		raise KitError("Only the user can change Continuous, in the dashboard.")
-	if any(type(ev.get("continuous")) is not bool for ev in flags):
-		raise KitError("Continuous must be true or false.")
-	closing = [ev for ev in w.evs if ev["kind"] == "q" and not ev.get("imported") and (
-		ev["event"] in ("close", "superseded") or (ev["event"] == "answer" and not ev.get("answer_id")))]
-	flagged = replay.continuous_questions(w.old) if closing else ()
-	for ev in closing:
-		if int(ev["id"]) in flagged:
-			raise KitError(continuous_refusal(ev["id"]))
-
-
-def continuous_refusal(n):
-	"""The one line every refused close of a continuous question prints."""
-	return f"Q{n} is continuous: only the user can untick it in the dashboard"
 
 
 def _check_blocks(w):
@@ -338,6 +322,8 @@ def _check_turns(w):
 	threads = replay.question_threads(w.old)
 	for ev in w.turns:
 		_check_turn(ev, threads)
+		if ev.get("closure") == "master" and ev["event"] == "close":
+			_check_answered(ev["id"], threads[ev["id"]])
 		if item_facts._asks_author(ev):
 			# Snapshot exceptions once. Later progress must not change the result of replay.
 			waits = {}
@@ -383,13 +369,12 @@ def _compose(w):
 	extra = [w.question_block] if w.question_block is not None else []
 	if w.bookmark_new:
 		extra.append({"kind": "q", "id": w.nid, "event": "bookmark", "bookmarked": True})
-	if w.continuous_new:
-		extra.append({"kind": "q", "id": w.nid, "event": "continuous", "continuous": True})
 	if w.new_kind == "q" and w.evs[0]["event"] == "add":
 		question = w.evs[0]
 		extra.extend({"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": w.nid, "date": question["asked"]}
 		             for t in question.get("blocks") or ())
 	extra.extend({"kind": "t", "id": n, "event": "wait_release"} for n, wait in w.releases.items() if wait["announce"])
+	extra.extend(replay.topic_copies(w.old, w.evs))
 	owners = store.project_ids(w.old)
 	saved_questions = []
 	for i, ev in enumerate([*(ev for ev in w.evs if ev["event"] != "handled"), *extra, *w.receipts]):
@@ -420,21 +405,30 @@ def _compose(w):
 	return changes, saved_questions
 
 
+def _check_answered(n, thread):
+	"""The master does not close a question over a message of the author which is neither handled nor replied to."""
+	last = thread["messages"][-1]
+	if last["side"] == "author" and not last.get("handled"):
+		raise KitError(f"Q{n}: the author wrote last and it is not handled. Read master.py q-show {n}, then q-reply {n}, "
+		               f"or q-handled {n} for an answer you acted on.")
+
+
 def _check_turn(ev, threads):
 	"""Validate a write against the ledger read inside the append lock, including stale browser submissions."""
 	n = ev["id"]
 	thread = threads.get(n)
 	action = ev["event"]
-	author_started = thread and thread["starter"] == "author"
-	# A master question reads as answered instead of closed while it is continuous, so it can be reopened from both turns.
-	allowed = {"reply": ("master",), "followup": ("master", "author", "answered", "closed"), "close": ("author", "answered"),
-	           "reopen": ("answered", "closed"), "answer": ("author",)}
+	chat = thread and thread["chat"]	# started by the author, or with a follow-up of the author
+	# A master question takes a close by itself once it is no longer the plain open prompt (that one closes by an answer without an ID).
+	allowed = {"reply": ("master",), "followup": ("master", "author", "answered", "closed"), "close": ("author", "answered", "master"),
+	           "reopen": ("answered", "closed", "master"), "answer": ("author",)}
 	if (not thread or ev.pop("_revision", thread["revision"]) != thread["revision"]
-	        or (action not in ("set", "continuous") and (thread["turn"] not in allowed[action]
-	                                 or (not author_started and action in ("reply", "followup", "close"))))):
+	        or (action != "set" and (thread["turn"] not in allowed[action]
+	                                 or (not chat and (action == "reply"	# a master question takes a follow-up once it is answered
+	                                                   or action in ("close", "followup") and thread["turn"] == "author"))))):
 		raise KitError(f"Q{n} changed or cannot accept {action} now. Read the latest conversation with master.py q-show {n}; "
 		               f"master.py q-write {n} \"TEXT\" picks the action the question allows.")
-	if action == "reply" or (action == "reopen" and author_started):
+	if action == "reply" or (action == "reopen" and chat):
 		if ev.get("project", thread["project"]) == entries.PROJECT_UNDECIDED:
 			raise KitError(f"Choose a project with q-reply {n} --project NAME first.")
 		if "project" in ev and thread["project"] not in (None, entries.PROJECT_UNDECIDED, ev["project"]):

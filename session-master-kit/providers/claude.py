@@ -456,7 +456,8 @@ class ClaudeProvider(Provider):
 	def _agent_files(self, folder, sid):
 		"""Return [(path, kind)] of the sub-agent transcripts of the session SID in FOLDER; kind is "agent[:description:model]"."""
 		out = []
-		for path in sorted(glob.glob(os.path.join(folder, sid, "subagents", "*.jsonl"))):
+		sub = os.path.join(folder, sid, "subagents")	# the agents of a workflow run lie one folder per run below it
+		for path in sorted(glob.glob(os.path.join(sub, "*.jsonl")) + glob.glob(os.path.join(sub, "workflows", "*", "agent-*.jsonl"))):
 			kind = "agent"
 			try:
 				with open(path[:-6] + ".meta.json", encoding="utf-8") as f:
@@ -1521,8 +1522,10 @@ class ClaudeProvider(Provider):
 		return args + ["--disable-slash-commands", "--strict-mcp-config", "--mcp-config", mcp, "--tools", ",".join(start["tools"])]
 
 	def agent_environment(self, env, config):
-		"""Return ENV for a child agent: no session identity of the parent, and no API key unless config agent_api_keys.claude is true."""
+		"""Return ENV for a child agent: no session identity of the parent, and no API key unless config agent_api_keys.claude is true.
+		Command output is cut at BASH_MAX_OUTPUT_LENGTH characters (10000 unless a value is set)."""
 		env = {k: v for k, v in env.items() if k not in self._AGENT_ENV_IDENTITY and not k.startswith(self._AGENT_ENV_IDENTITY_PREFIXES)}
+		env.setdefault("BASH_MAX_OUTPUT_LENGTH", "10000")
 		keys = config.get("agent_api_keys") if isinstance(config, dict) else None
 		if not (isinstance(keys, dict) and keys.get(self.NAME) is True):
 			env = {k: v for k, v in env.items() if k not in self._AGENT_ENV_KEYS}

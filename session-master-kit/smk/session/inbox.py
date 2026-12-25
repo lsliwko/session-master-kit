@@ -8,7 +8,9 @@ import re
 import sys
 
 from smk.base.errors import KitError
+from smk.base.flat import submod
 from smk.base import timefmt
+from smk.session import batching
 from smk.session import home
 from smk.session import locking
 from smk.session import master_lock
@@ -257,7 +259,7 @@ def _inbox_own(e, lock, me=-1):
 	return lock.get("pid") == (processes.session_pid() if me == -1 else me) and processes.owner_state(lock) == "alive"	# process lookups last
 
 
-def inbox_collapse(unread, full=False, lock=None):
+def inbox_collapse(unread, full=False, lock=None, merge=None):
 	"""T80: (own posts skipped, display lines). Repetitive posts (same text apart from task numbers, from the same sender) fold into one line."""
 	me = -1 if full or not unread else processes.session_pid()	# one process lookup for all posts
 	own = [] if full else [i for i, e in unread if _inbox_own(e, lock, me)]
@@ -268,8 +270,13 @@ def inbox_collapse(unread, full=False, lock=None):
 	for i, e in rest:
 		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		groups.setdefault(key, []).append((i, e))
+	merged = batching.merge_state_posts(rest) if (not full if merge is None else merge) else {}
 	lines, done = [], set()
 	for i, e in rest:
+		if i in merged:
+			if merged[i]:
+				lines.append(merged[i])
+			continue
 		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		g = groups[key]
 		tag = "[" + key[3] + "] " if home.PROJECTS else ""
@@ -281,6 +288,14 @@ def inbox_collapse(unread, full=False, lock=None):
 			ids = ",".join(re.findall(r"\bT\d+\b", " ".join(x["text"] for _, x in g))[:12])
 			lines.append(f"{tag}#{g[0][0]}-#{g[-1][0]} {g[-1][1]['ts']} {e['from']}: \"{key[2][:80]}\" x{len(g)}" + (f" ({ids}{',...' if len(g) > 12 else ''})" if ids else ""))
 	return len(own), [PC.terminal_text(line) for line in lines]
+
+
+def _note_printed(lines):
+	"""Tell the ledger which author messages LINES showed this session (smk.ledger.seen)."""
+	try:
+		submod("ledger").note_printed("\n".join(lines))
+	except (OSError, KitError):
+		pass
 
 
 def inbox(recipient=None, full=False):
@@ -296,6 +311,7 @@ def inbox(recipient=None, full=False):
 		return
 	for l in lines:
 		print(l)
+	_note_printed(lines)
 	if own:
 		print(f"({own} own post(s) skipped; inbox --full shows all)")
 	if recipient:
@@ -304,34 +320,72 @@ def inbox(recipient=None, full=False):
 		print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
-def wait_for_posts(pid, provider=None, hours=2.0, other_after=600.0, every=5.0, due=None):
-	"""inbox-wait: wait until unread posts are there while the session PID is idle (a busy session sees them through its hooks);
-	dashboard posts count at once, others after OTHER_AFTER seconds. A host without activity data counts as idle.
+def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, due=None):
+	"""inbox-wait: wait until unread posts are there while the session PID is idle (a busy session sees them through its hooks).
+	Urgent posts (smk.session.batching) count at once, others OTHER_AFTER seconds (default: the wake window; off: 600) after the
+	first unread post. A post already delivered and still unread comes again 600 s after this waiter saw it. All unread posts are
+	printed together. A host without activity data counts as idle.
 	Return 0 (posts printed), 3 (nothing within HOURS) or 4 (the session ended)."""
 	import time
 	end, seen = time.monotonic() + hours * 3600, {}
-	while time.monotonic() < end:
-		if not processes.alive(pid):
-			print(f"session {pid} ended")
-			return 4
-		started = due() if due else []
-		if started:
-			print("started: batch %s (master.py batch)" % ", ".join(map(str, started)))
-			return 0
-		if P.session_activity(pid, provider) != "busy":
-			posts, cur = read_inbox()
-			lock, now = master_lock.read_lock(), time.monotonic()
-			unread = [(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled") and not _inbox_own(p, lock, pid)]
-			for i, _p in unread:
-				seen.setdefault(i, now)
-			if any(p.get("from") == "dashboard" or now - seen[i] >= other_after for i, p in unread) and P.session_activity(pid, provider) != "busy":
-				print(f"{len(unread)} unread post(s), session {pid} was idle:")
-				for line in inbox_collapse(unread, full=True, lock=lock)[1]:
-					print(line[:300])
+	delay = (batching.window() or 600.0) if other_after is None else other_after
+	again = 600.0 if other_after is None else other_after
+	first = batching.delivered((master_lock.read_lock() or {}).get("fence_token"))[0]
+	aged = batching.window() > 0	# the window off: counted from first sight only
+	try:
+		expired, ends = False, None
+		while not expired:
+			expired = time.monotonic() >= end	# one last look: the limit may end inside a window
+			if not processes.alive(pid):
+				print(f"session {pid} ended")
+				return 4
+			batching.beat(pid, every)
+			started = due() if due else []
+			if started:
+				print("started: batch %s (master.py batch)" % ", ".join(map(str, started)))
+				if (master_lock.read_lock() or {}).get("pid") == pid:
+					batching.count("inbox-wait")
 				return 0
-		time.sleep(every)
-	print("nothing new; start inbox-wait again")
-	return 3
+			if P.session_activity(pid, provider) != "busy":
+				posts, cur = read_inbox()
+				lock, now = master_lock.read_lock() or {}, time.monotonic()
+				unread = [(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled") and not _inbox_own(p, lock, pid)]
+				done = batching.delivered(lock.get("fence_token"))[1]
+				unread = [(i, p) for i, p in unread if done.get(str(i), 0) <= first]	# another waiter delivered it meanwhile
+				for i, _p in unread:
+					seen.setdefault(i, now)
+				fresh = [(i, p) for i, p in unread if str(i) not in done]
+				waited = [max(batching.age(p) if aged else 0, now - seen[i]) for i, p in fresh]
+				hurry = any(batching.urgent(p) for _i, p in fresh)
+				ends, released = None, False
+				if fresh and aged and not hurry and other_after is None and lock.get("pid") == pid:
+					try:	# one window with the ended agents
+						ends, released = batching.posts_window(lock.get("fence_token"), time.time() - max(waited))
+					except Exception as ex:
+						print("wake window skipped: %s" % ex, file=sys.stderr)
+				ready = (hurry or expired and bool(fresh)
+				       or (released or time.time() >= ends if ends else any(w >= delay for w in waited))
+				       or any(now - seen[i] >= again for i, p in unread if str(i) in done))
+				if unread and ready and P.session_activity(pid, provider) != "busy":
+					print(f"{len(unread)} unread post(s), session {pid} was idle:")
+					printed = [line[:300] for line in inbox_collapse(unread, full=True, lock=lock, merge=True)[1]]
+					for line in printed:
+						print(line)
+					sys.stdout.flush()	# recorded only once it is out
+					_note_printed(printed)
+					if lock.get("pid") == pid:
+						batching.mark_delivered(lock.get("fence_token"), [i for i, _p in unread])
+						batching.close_window(lock.get("fence_token"))
+						batching.count("inbox-wait")
+					return 0
+			if not expired:
+				time.sleep(min(every, max(0.05, ends - time.time())) if ends and ends > time.time() else every)
+		print("nothing new; start inbox-wait again")
+		if (master_lock.read_lock() or {}).get("pid") == pid:
+			batching.count("inbox-wait", nothing=True)
+		return 3
+	finally:
+		batching.beat_end()
 
 
 def _advance_handled(posts, cur):
@@ -393,6 +447,6 @@ def ack(n):
 			raise KitError(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}.")
 		posts, cur = read_inbox(locked=True)
 		offset = _offset()
-		cur = _advance_handled(posts, max(cur, min(n - offset, len(posts))))
+		cur = max(cur, min(n - offset, len(posts)))	# never over posts above N, also handled ones
 		P.write_atomic(master_lock.CURSOR, str(cur))	# 10.8.1: fsync + replace_retry
-	print(f"handled up to #{cur + offset}; unread {sum(not p.get('handled') for p in posts[cur:])}")
+	print(f"handled up to #{min(n, cur + offset)}; unread {sum(not p.get('handled') for p in posts[cur:])}")

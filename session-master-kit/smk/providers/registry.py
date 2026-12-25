@@ -155,10 +155,14 @@ def memory_indexes(project_dir):
 
 
 def _metadata(prov):
-	"""Return the PROVIDER_METADATA entry of one provider."""
+	"""Return the PROVIDER_METADATA entry of one provider.
+
+	A sub-agent command the provider looks up (a property) is left out: the table is filled at import and the lookup reads PATH.
+	Callers read SUBAGENT_CLI from the provider.
+	"""
 	meta = {"label": prov.LABEL or prov.NAME, "hooks_file": prov.HOOKS_FILE, "bins": tuple(prov.BINS), "bin_dirs": tuple(prov.BIN_DIRS), "dirs": tuple(prov.DIRS),
 	        "envs": tuple(prov.ENVS)}
-	if prov.SUBAGENT_CLI:
+	if not isinstance(getattr(type(prov), "SUBAGENT_CLI", None), property) and prov.SUBAGENT_CLI:
 		meta["subagent_cli"] = prov.SUBAGENT_CLI
 	return meta
 

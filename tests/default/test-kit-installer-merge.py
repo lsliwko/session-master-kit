@@ -167,6 +167,13 @@ installed = ag.read_bytes()
 inst._sync_gemini_compaction_hooks(str(root))
 ok(ag.read_bytes() == installed and [b.read_bytes() for b in backups(ag)] == [raw],
    "Antigravity sync backs up the original once and is idempotent")
+stop = tmpl["session-master"]["Stop"]
+ok(merged["session-master"].get("Stop") == stop, "Antigravity sync adds the Stop hook once")
+ag.write_bytes(json.dumps({"session-master": {"Stop": [{"type": "command", "command": "my-stop"}]}}).encode())
+for _ in range(2):
+	inst._sync_gemini_compaction_hooks(str(root))
+ok([h["command"] for h in json.loads(ag.read_bytes())["session-master"]["Stop"]] == ["my-stop", stop[0]["command"]],
+   "Antigravity sync keeps a Stop hook of the user and adds the kit's once")
 
 # ---- 12. migrate: repath, invalid old config, --update-settings
 P12 = project("migrate me")

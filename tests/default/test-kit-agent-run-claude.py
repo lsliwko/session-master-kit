@@ -179,7 +179,7 @@ class AgentRunClaude(unittest.TestCase):
 			sys.path.remove(str(KIT))
 		base = dict(PATH="p", CLAUDE_SESSION_PID="1", SESSION_MASTER_PID="1", SESSION_MASTER_FENCE_TOKEN="2", SESSION_MASTER_SESSION_ID="3",
 		            SESSION_MASTER_PROVIDER="claude", SESSION_MASTER_DIR="d", CLAUDE_PROJECT_DIR="r", ANTHROPIC_API_KEY="k", ANTHROPIC_AUTH_TOKEN="t")
-		self.assertEqual(provider.agent_environment(base, {}), dict(PATH="p", SESSION_MASTER_DIR="d", CLAUDE_PROJECT_DIR="r"))
+		self.assertEqual(provider.agent_environment(base, {}), dict(PATH="p", SESSION_MASTER_DIR="d", CLAUDE_PROJECT_DIR="r", BASH_MAX_OUTPUT_LENGTH="10000"))
 		self.assertEqual(provider.agent_environment(base, {"agent_api_keys": {"claude": False}}).get("ANTHROPIC_API_KEY"), None)
 		kept = provider.agent_environment(base, {"agent_api_keys": {"claude": True}})
 		self.assertEqual((kept.get("ANTHROPIC_API_KEY"), kept.get("ANTHROPIC_AUTH_TOKEN"), "SESSION_MASTER_PID" in kept), ("k", "t", False))

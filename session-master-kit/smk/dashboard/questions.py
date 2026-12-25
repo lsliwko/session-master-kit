@@ -198,6 +198,33 @@ def _question_detail(block, impact=(), links="unloaded"):
 	}
 
 
+def question_rank(row, read):
+	"""The class of a list ROW with the read receipt READ; the page sorts by it, then by `status_at`, newest first.
+	1 an unread master reply (green button), 2 to be answered by the user (blue button), 3 unread, 4 read,
+	5 the user wrote or answered and the master has not handled it, 6 closed."""
+	turn = row["turn"]
+	# The row shows "Waiting for master" unless the user is asked again or the master has replied.
+	if row["answer_handled"] is False and not (turn in ("answered", "closed") and row["master_replied"]):
+		return 5
+	reply = turn == "answered" or (turn == "author" and row["master_replied"] and not row.get("approval"))
+	if reply and read is not True and (turn == "answered" or row["author_wrote"]):
+		return 1
+	if turn == "author":
+		return 2
+	if turn == "closed":
+		return 6
+	if turn == "master" and row["answer_handled"] is None:
+		return 5
+	return 3 if read is False else 4
+
+
+def _ranked(row):
+	"""ROW with its class while unread and once read: the page flips `read` itself and sorts again at once."""
+	unread = None if row["read"] is None else False
+	row["rank"] = [question_rank(row, unread), question_rank(row, True if row["read"] is not None else None)]
+	return row
+
+
 def _collect_questions_detail(dependencies=None):
 	"""Collect question rows with their exchanges and bookmark state, including bookmarked archives."""
 	open_questions = []
@@ -213,19 +240,20 @@ def _collect_questions_detail(dependencies=None):
 			first = block.splitlines()[0] if block else ""
 			open_questions.append(first.replace("### ", "", 1))
 			thread = threads[shared.ledger.q_num(block)]
-			questions_detail.append(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
+			questions_detail.append(_ranked(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
 			                             starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
+			                             author_wrote=thread["author_wrote"], status_at=thread["status_at"],
 			                             **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),
 			                             revision=thread["revision"], can_bookmark=can_bookmark,
 			                             answer_handled=thread["answer_handled"], read=thread["read"],
-			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"], continuous=thread.get("continuous", False),
+			                             bookmarked=thread["bookmarked"], exchange_count=thread["exchange_count"],
 			                             **({"decision_export": thread["decision_export"]} if "decision_export" in thread else {}),
-			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None))
+			                             has_pictures=next(ledger.q_picture_entries(block), None) is not None)))
 		by_reply = sorted(author, key=lambda n: threads[n].get("reply_order", -1) if threads[n]["turn"] == "answered" else -1)
 		for block in reversed(answered + [author[n] for n in by_reply]):
 			n = shared.ledger.q_num(block)
 			thread = threads[n]
-			other.append({"id": n, "project": shared.ledger.q_field(block, "Project") or _home_label(),
+			other.append(_ranked({"id": n, "project": shared.ledger.q_field(block, "Project") or _home_label(),
 			              **({"project_id": thread.get("project_id", "home")} if shared.M.PROJECTS else {}),
 			              "tasks": [int(x) for x in re.findall(r"T(\d+)", shared.ledger.q_field(block, "Tasks"))],
 			              "linked_tasks": None if links is None else [dict(row) for row in links.get(n, [])],
@@ -234,10 +262,11 @@ def _collect_questions_detail(dependencies=None):
 			              **({"closure": thread["closure"]} if "closure" in thread else {}),
 			              "title": shared.ledger.q_title(block), "starter": thread["starter"], "turn": thread["turn"],
 			              "answer_handled": thread["answer_handled"], "read": thread["read"], "master_replied": thread.get("master_replied", False),
-			              **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),
+			              "author_wrote": thread["author_wrote"],
+			              **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") and thread["turn"] != "closed" else {}),
 			              "can_bookmark": can_bookmark, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
-			              "continuous": thread.get("continuous", False),
-			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]})
+			              "status_at": thread["status_at"],
+			              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]}))
 	except OSError:
 		raise
 	except Exception:
@@ -262,7 +291,7 @@ def _add_task_question_links(tasks, opened, other, events):
 	states, archive_links = snapshot_cache._cached_part("task_question_archives", snapshot_cache._file_sig(*paths), archived_links) if paths else ({}, {})
 	links = {}
 	for q in opened + other:
-		states[q["id"]] = "open" if q["turn"] in ("author", "master") else "answered"
+		states[q["id"]] = "open" if q["turn"] == "author" or q["turn"] == "master" and q["starter"] == "author" else "answered"
 		for n in q.get("tasks", []):
 			links.setdefault(n, set()).add(q["id"])
 	facts = ledger.task_facts(events)

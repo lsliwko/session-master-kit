@@ -37,11 +37,15 @@ class Hook(unittest.TestCase):
 			path = "session-master-kit/smk/" + name
 			for command in ("sed -n 1,20p " + path, "sed -n '5p' " + path, "sed -n '5,$p' %s | head" % path, "diff -u a/%s b/%s" % (path, path),
 			                "python3 -I session-master-kit/code-search.py outline " + path, "python3 session-master-kit/doc-search.py q " + path,
-			                "python3 -m py_compile " + path, "python -B -I -m py_compile " + path):
+			                "python3 -I -m py_compile " + path, "python -B -I -m py_compile " + path):
 				self.assertFalse(self.reason(command, agent_id="a1"), command)
 			for command in ("sed -i 1d " + path, "sed -n 1e " + path, "sed -n 1p -i " + path, "sed -n 1p " + path + " | sh", "python3 " + path,
 			                "python3 -m runpy " + path, "python3 /tmp/x.py " + path, "perl -n -e x " + path,
-			                "PYTHONPATH=. python3 -m py_compile " + path, "diff a %s; python3 %s" % (path, path)):
+			                "PYTHONPATH=. python3 -m py_compile " + path, "diff a %s; python3 %s" % (path, path),
+			                # without -I a module of the folder is run; a file outside the installed kit is not the kit's own
+			                "PYTHONPATH=. python3 -I -m py_compile " + path, "python3 -m py_compile " + path, "python -B -m py_compile " + path,
+			                "python3 -I -m py_compile /tmp/x/" + path, "cd /tmp && python3 -I -m py_compile " + path,
+			                "python3 -I -m py_compile %s /tmp/x.py" % path):
 				self.assertTrue(self.reason(command, agent_id="a1"), command)
 
 	def test_agents_edit_the_settings_file(self):
@@ -122,12 +126,13 @@ class Hook(unittest.TestCase):
 		                "python3 -c \"import json; p='%s'; d=json.load(open(p)); json.dump(d, open(p,'w'))\"" % f,
 		                "python3 -c \"open(__import__('pathlib').Path('%s')/'%s','w')\"" % (d, name),
 		                "find %s -name '*config.json' -exec sed -i s/a/b/ {} +" % d, "find . -name '*config.json' -delete",
+		                "python3 -m json.tool " + f,	# without -I a module of the folder is run
 		                "cat $(echo %s)" % f, "X=1 cat " + f, "rg --pre sh x " + f, "python3 -m json.tool x.json " + f,
 		                "python3 -m json.tool %s out" % f, "python3 x.py " + f, "perl -m json.tool " + f, "cat %s; rm x" % f,
 		                "sed -i s/a/b/ $PWD/" + f, "cat a > " + f):
 			self.assertIn("git setting", str(self.reason(command, agent_id="a1")), command)
 		for command in ("sed -n 1p " + f, "cat " + f, "head -3 %s | tail -1" % f, "grep git %s 2>/dev/null" % f, "jq .git " + f, "wc -l %s; ls %s" % (f, f),
-		                "stat " + f, "diff %s /tmp/x" % f, "python3 -m json.tool " + f, "python3 -I -m json.tool %s" % f,
+		                "stat " + f, "diff %s /tmp/x" % f, "python3 -I -m json.tool " + f, "python3 -B -I -m json.tool %s" % f,
 		                "cd %s && cat %s" % (d, name), "python3 -I session-master-kit/code-search.py q " + name,
 		                "sed -i s/a/b/ /nowhere/copy/session-master-kit/%s" % name, "cd /nowhere && sed -i s/a/b/ " + name,
 		                "find /nowhere -name '*.json' -delete", "rm *.txt"):
@@ -136,10 +141,11 @@ class Hook(unittest.TestCase):
 	def test_reads_as_agents_are_told_to_run_them(self):
 		"""A compile check behind nice and sed with addresses are reads; -i and -e forms, and other programs, are not."""
 		path = "session-master-kit/smk/dashboard/projects_panel.py"
-		for command in ("nice -n 20 python3 -m py_compile " + path, "sed -n '/def panel/,+20p' " + path, "sed -n '/a/,/b/p' " + path,
+		for command in ("nice -n 20 python3 -I -m py_compile " + path, "sed -n '/def panel/,+20p' " + path, "sed -n '/a/,/b/p' " + path,
 		                "sed -n '/a\\/b/p' " + path):
 			self.assertIsNone(self.reason(command, agent_id="a1"), command)
 		for command in ("sed -i 1p " + path, "sed -e 1p " + path, "sed -n '/a/e id' " + path, "nice -n 20 python3 " + path,
+		                "nice -n 20 python3 -m py_compile " + path,
 		                "bash -m py_compile " + path, "ruby session-master-kit/code-search.py " + path):
 			self.assertIsNotNone(self.reason(command, agent_id="a1"), command)
 

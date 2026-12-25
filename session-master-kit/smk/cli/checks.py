@@ -140,9 +140,42 @@ def _check_ack(a):
 
 
 def _check_proc_wait(a):
-	"""proc-wait: only numeric PIDs."""
-	bad = [x for x in a if not _has_int(x)]
-	return "PIDs must be numbers, got " + bad[0] if bad else None
+	"""proc-wait: numeric PIDs; for one wait also --file F with --match REGEX and --timeout SECONDS."""
+	try:
+		_one_wait_args(a)
+	except ValueError as exc:
+		return str(exc)
+	return None
+
+
+def _one_wait_args(a):
+	"""-> (pids, file or None, compiled pattern or None, seconds) of the proc-wait arguments; ValueError says what is wrong.
+	The default of 540 s ends before the 10-minute limit of a foreground command."""
+	pids, values, rest = [], {}, list(a)
+	while rest:
+		x = rest.pop(0)
+		if x in ("--file", "--match", "--timeout"):
+			if not rest:
+				raise ValueError("a value after " + x)
+			values[x] = rest.pop(0)
+		elif _has_int(x):
+			pids.append(int(x))
+		else:
+			raise ValueError("PIDs must be numbers, got " + x)
+	if ("--file" in values) != ("--match" in values):
+		raise ValueError("--file and --match belong together")
+	if values and not pids and "--file" not in values:
+		raise ValueError("a PID or --file with --match to wait for")
+	if any(p <= 0 for p in pids) and values:
+		raise ValueError("PIDs must be positive")
+	try:
+		limit = float(values.get("--timeout", 540))
+		pattern = re.compile(values["--match"]) if "--match" in values else None
+	except (ValueError, re.error):
+		raise ValueError("--timeout takes seconds and --match a regular expression") from None
+	if not 0 <= limit < float("inf"):
+		raise ValueError("--timeout takes seconds")
+	return pids, values.get("--file"), pattern, limit
 
 
 def _check_caffeine(a):

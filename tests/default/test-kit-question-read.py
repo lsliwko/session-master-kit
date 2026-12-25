@@ -261,6 +261,7 @@ locking.lock_ex = busy
 
 		def with_new_reply(*args, **kwargs):
 			"""Add a reply to the question, then perform the original write, so the write meets a changed revision."""
+			self.ledger.item_show("q", n)	# the follow-up is read before the reply
 			self.ledger.chat_write("reply", n, "Second reply")
 			return write(*args, **kwargs)
 
@@ -275,6 +276,7 @@ locking.lock_ex = busy
 		self.assertFalse(open_q["read"])
 		self.ledger.set_question_read(n, True, open_q["revision"])
 		self.request(path + "/answer", {"answer": "Friday", "revision": open_q["revision"]}, method="POST")
+		self.ledger.item_show("q", n)
 		self.ledger.chat_write("reply", n, "Which time?", ask=True)
 		self.assertEqual((self.request(path)["turn"], self.request(path)["read"]), ("author", False))
 

@@ -19,8 +19,9 @@ TITLE_MAX = 120
 def reply_hint(n, thread):
 	"""Keep message and project text out of hook commands, including when the master must choose a project."""
 	choose = " --project NAME" if thread["project"] == entries.PROJECT_UNDECIDED else ""
+	topic = "" if thread.get("topic") else ' No topic: master.py q-topic lists them, q-topic N "LABEL" sets one.'
 	return (f"Author question Q{n} (revision {thread['revision']}): read master.py q-show {n}, "
-	        f'reply with python3 -I {host.up("KIT_REL")}/master.py q-reply {n}{choose} "response"')
+	        f'reply with python3 -I {host.up("KIT_REL")}/master.py q-reply {n}{choose} "response"{topic}')
 
 
 def pending_questions():
@@ -38,10 +39,9 @@ def pending_questions():
 	return hints + host.message_reminders(events)
 
 
-def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None, bookmark=False,
-               continuous=False):
+def chat_write(action, n=None, text="", project=None, revision=None, topic=None, *, ask=False, default=None, pictures=(), closure=None, bookmark=False):
 	"""Write a message, close or change a project or topic. Notify the master of conversation and project updates.
-	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`). CONTINUOUS sets the flag of a new question."""
+	CLOSURE "master" marks a close written by q-done (stored as the event key `closure`)."""
 	if not places.ledger_mode():
 		raise KitError("Conversations need the ledger. Run master.py ledger-import first.")
 	ev = {"kind": "q", "event": action, "id": n}
@@ -65,13 +65,15 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	if action == "ask":
 		ev.update(entries._named_home_owner(project))
 		ev.update(title=text.strip().splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
-		n = append.ledger_append([ev], new_kind="q", bookmark_new=bookmark, continuous_new=continuous)
+		n = append.ledger_append([ev], new_kind="q", bookmark_new=bookmark)
 		ev["id"] = n
 	else:
 		if (action == "set" and topic is None) or (action == "reply" and project is not None):
 			ev["project"] = _project_arg(project)
 		append.ledger_append([ev])
 	_item_event_saved(ev)
+	if topic is not None and action == "set":	# linked tasks may have taken the new topic
+		views.write_view("t")
 	if action in ("ask", "followup") or (action == "set" and "project" in ev):
 		try:
 			if action == "set":
@@ -194,6 +196,8 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 		if thread["turn"] == "master" and len(thread["messages"]) > 1 and "handled" not in thread["messages"][-1]:
 			handled.append(False)
 		thread["answer_handled"] = all(handled) if handled else None
+		# The user wrote in this conversation; a close by the master is no message of the user.
+		thread["author_wrote"] = any(m["side"] == "author" and "closure" not in m for m in thread["messages"])
 		thread["exchange_count"] = sum(m["side"] == thread["starter"] and not m.get("superseded")
 		                               for m in thread["messages"])
 	return opened, answered, author, threads

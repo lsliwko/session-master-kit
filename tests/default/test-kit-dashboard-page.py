@@ -108,21 +108,21 @@ print(out);
 		self.assertEqual(out["failed"], ["questionLoading", "busy"])
 
 	def test_replies(self):
-		"""Only unread replies stand on top, above every topic; "Answered" is green until read; a new question starts as "Master decides"."""
+		"""Unread replies stand on top; "Answered" is green until read; a new question starts as "Master decides"."""
 		page = (ASSETS / "index.html").read_text(encoding="utf-8")
 		click = page[:page.index(">+ Add question<")].rsplit('@click="', 1)[1].split('"')[0]
 		out = self.node("""
 const p = view();
-const q = (id, read, turn = 'answered') => ({id, read, turn, topic: 'T1', title: 'x'});
+const q = (id, read, turn = 'answered') => ({id, read, turn, topic: 'T1', title: 'x', rank: turn === 'author' ? [2, 2] : [1, 4]});
 p.panels.questions = {version: '1', data: {open: [q(1, false, 'author')], other: [q(2, true), q(3, false)]}};
-const out = {groups: p.questionGroups().map(g => [g.topic, g.rows.map(r => r.id)]),
+const out = {order: p.questionsShown().map(r => r.id),
   buttons: [q(3, false), q(2, true), q(1, false, 'author')].map(x => [p.questionAction(x), p.questionActionClass(x)])};
 p.meta = {...META, default_project: 'Alpha App'};
 vm.runInContext('(function (p) { with (p) { ' + %s + '; } })', stub)(p);
 out.preset = p.modal.project;
 print(out);
 """ % json.dumps(click))
-		self.assertEqual(out["groups"], [["", [3]], ["T1", [1, 2]]])
+		self.assertEqual(out["order"], [3, 1, 2])
 		self.assertEqual(out["buttons"], [["Answered", "btn-success"], ["Answered", "btn-primary"], ["Answer", "btn-primary"]])
 		self.assertEqual(out["preset"], "(master decides)")
 
@@ -257,15 +257,6 @@ p.markdownClick({target: {closest: () => null}});
 print(out);
 """)
 		self.assertEqual(out, {"again": 0, "read": False, "writes": 1, "opened": ["docs/a.py"]})
-
-	def test_answered_group_first(self):
-		"""The unread replies are the first group also when the rows come in another order, as search results do."""
-		out = self.node("""
-const p = view();
-p.questionRows = () => [{id: 1, topic: 'T1', turn: 'author'}, {id: 2, topic: '', turn: 'answered', read: false}];
-print(p.questionGroups().map(g => g.rows.map(r => r.id)));
-""")
-		self.assertEqual(out, [[2], [1]])
 
 	def test_joint_review(self):
 		"""The tag names state, batch and planned start from the batch list; the switch keeps the tagged tasks only; no list without the file."""

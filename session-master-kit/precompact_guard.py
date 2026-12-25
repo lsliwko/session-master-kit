@@ -7,7 +7,9 @@ moment. Until it has, the guard
   - adds a `CRITICAL: write handover, reference docs, memory BEFORE compaction` line to every prompt (UserPromptSubmit),
   - blocks the end of a turn once (Stop hook; `stop_hook_active` ends the chain),
   - blocks the compaction itself (PreCompact hook, `{"decision": "block"}`; auto and manual).
-Config (session-master.json): "precompact_guard": {"enabled": true, "handover": "docs/handover.md", "memory_dir": null}
+With a ledger the handover must also name every running agent and every task in progress (smk/session/note_check.py); that check
+blocks a few times per crossing and then only warns.
+Config (session-master.json): "precompact_guard": {"enabled": true, "handover": "docs/handover.md", "memory_dir": null, "check_note": true}
 The limit is the master's hard context limit (providers.role_limit); `memory_dir` (optional) must hold a file newer than the crossing too.
 Env PRECOMPACT_GUARD_OFF=1 disables. Every error fails open (no block, no line).
 """
@@ -42,7 +44,7 @@ def config(cfg):
 	c = cfg.get("precompact_guard") if isinstance(cfg, dict) else None
 	c = c if isinstance(c, dict) else {}
 	return {"enabled": c.get("enabled", True) is not False and os.environ.get("PRECOMPACT_GUARD_OFF") != "1",
-	        "handover": c.get("handover"), "memory_dir": c.get("memory_dir")}
+	        "handover": c.get("handover"), "memory_dir": c.get("memory_dir"), "check_note": c.get("check_note", True) is not False}
 
 
 def _mtime(path):
@@ -100,11 +102,12 @@ def _crossing(state, sid, ctx, limit, now, write, since=None):
 	return now
 
 
-def stale_reasons(project, state, cfg, handover, data, limit, ctx_of, now=None, write=True, since_of=None):
+def stale_reasons(project, state, cfg, handover, data, limit, ctx_of, now=None, write=True, since_of=None, note_of=None):
 	"""Reasons the handover/memory is not fresh yet (list of short phrases); [] = fine, compaction may go on.
 
 	DATA is the hook payload (session_id, transcript_path); LIMIT the hard limit in tokens; CTX_OF(path) the context of a transcript;
-	SINCE_OF(path, limit) the time of the request that passed LIMIT (None = unknown).
+	SINCE_OF(path, limit) the time of the request that passed LIMIT (None = unknown); NOTE_OF(note path, STATE) what the note leaves
+	out, asked only when nothing else is stale.
 	Fails open (returns []): disabled, sub-agent, other session is master, unreadable transcript, no handover file, any error.
 	"""
 	try:
@@ -134,6 +137,8 @@ def stale_reasons(project, state, cfg, handover, data, limit, ctx_of, now=None, 
 			mm = _mtime(mem) if os.path.isdir(mem) else None
 			if mm is not None and mm < crossed:
 				reasons.append("memory %s not updated since the context passed %dk" % (g["memory_dir"], limit // 1000))
+		if not reasons and note_of and g["check_note"]:
+			reasons = note_of(path, state)
 		return reasons
 	except Exception:
 		return []
@@ -142,6 +147,8 @@ def stale_reasons(project, state, cfg, handover, data, limit, ctx_of, now=None, 
 def critical_text(reasons, event="compaction"):
 	"""The line shown to the session for REASONS (EVENT: prompt line, `stop`, or `compaction`)."""
 	why = "; ".join(reasons)
+	if reasons and all(type(r).__name__ == "Released" for r in reasons):
+		return "WARNING: " + why
 	if event == "stop":
 		return "%s (%s). Write them now, then end the turn." % (CRITICAL, why)
 	return "%s (%s). Rewrite the handover, update the docs HOW TOs and the memory index first; no compaction before that." % (CRITICAL, why)

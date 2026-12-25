@@ -211,11 +211,12 @@ def command_rows():
 		return []
 
 
-_WALK = {"unreadable": False}	# the last parent walk ended at a live process whose table row could not be read
+_WALK = {"unreadable": False}	# the last parent walk ended at a process, not proven dead, whose table row could not be read
 
 
 def walk_unreadable():
-	"""True when the last session_pid walk of this process stopped at a live process whose ps row stayed unreadable."""
+	"""True when the last session_pid walk of this process stopped at a process, not proven dead, whose ps row stayed unreadable.
+	It only picks the text of a refusal; it never makes a process the master."""
 	return _WALK["unreadable"]
 
 
@@ -238,7 +239,7 @@ def session_pid_and_provider(start=None):
 	for _ in range(30):
 		info = _ps_retry(pid)
 		if not info:
-			_WALK["unreadable"] = PC.pid_alive(pid) is True
+			_WALK["unreadable"] = PC.pid_alive(pid) is not False	# None: a sandbox refuses kill(pid, 0) too
 			break
 		ppid, cmd = info
 		prov = detect_provider_cmd(cmd)

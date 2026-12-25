@@ -19,6 +19,7 @@ from smk.dashboard import question_search
 from smk.dashboard import restart
 from smk.dashboard import settings
 from smk.dashboard import shared
+from smk.session import script_runs
 
 
 def _open_task_or_404(tid):
@@ -109,23 +110,26 @@ def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
 	if set(body) - {"text", "project", "topic", "bookmarked", "continuous"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
 	        or any(key in body and type(body[key]) is not bool for key in ("bookmarked", "continuous")):
-		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic, bookmarked and continuous")
+		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic and bookmarked")
 	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic"),
-	                                                          bookmark_new=body.get("bookmarked") is True,
-	                                                          continuous_new=body.get("continuous") is True), status=201)
+	                                                          bookmark_new=body.get("bookmarked") is True), status=201)	# "continuous" of an older page is ignored
 
 
-def patch_question_continuous(ctx, body, qid, handler=None):
-	"""Set or clear the Continuous flag for the displayed revision; only this dashboard can change it."""
+def post_question_script(ctx, body, qid, action_id, verb, handler=None):
+	"""Start or stop a script button. The request names the question and the button only: no command, path or argument."""
 	api_core._require_server(ctx, handler, body)
-	if set(body) != {"continuous", "revision", "server_id"} or type(body["continuous"]) is not bool or type(body["revision"]) is not int:
-		raise api_core.ApiError(400, "bad_request", "Provide continuous as true or false, the current revision and server_id")
-	q = api_reads.get_question(None, None, qid)
-	if not q["can_set_continuous"]:
-		raise api_core.ApiError(409, "conflict", "An archived question cannot be made continuous.")
-	if body["revision"] != q["revision"]:
-		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before changing it.")
-	return api_core._result(*actions_questions._question_write("continuous", q["id"], revision=body["revision"], continuous=body["continuous"]))
+	if set(body) != {"server_id"}:
+		raise api_core.ApiError(400, "bad_request", "expected only server_id")
+	block, _ = api_reads._find_question(qid)
+	n = shared.ledger.q_num(block)
+	try:
+		if verb == "start":
+			script_runs.start(shared.ledger.ledger_events(False), n, action_id)
+		else:
+			script_runs.stop(n, action_id)
+	except (KitError, OSError) as ex:
+		raise api_core.ApiError(409, "conflict", str(ex)) from ex
+	return 200, {"message": "Script started" if verb == "start" else "Stopping"}
 
 
 def patch_question_bookmark(_ctx, body, qid):
@@ -184,13 +188,14 @@ def post_question_action(_ctx, body, qid, action):
 		if "revision" not in body or set(body) - {"revision", "auto"} or ("auto" in body and body["auto"] not in ("on", "off")):
 			raise api_core.ApiError(400, "bad_request", "Provide the current revision and optionally auto as on or off")
 		return api_core._result(*actions_questions._question_write("export", q["id"], revision=rev, auto=body.get("auto")))
-	if action == "followup" and q["starter"] == "author" and (set(body) - {"text", "revision"} or body.get("text") is not None and not isinstance(body["text"], str)):
+	chat = q["chat"] or action == "followup" and not q["open"]	# an answered master question takes a follow-up
+	if action == "followup" and chat and (set(body) - {"text", "revision"} or body.get("text") is not None and not isinstance(body["text"], str)):
 		raise api_core.ApiError(400, "bad_request", "Provide text as a string and optionally the current revision")
-	if q["starter"] == "author":
+	if chat:
 		if action == "followup" and not set(body) - {"text", "revision"}:
 			return api_core._result(*actions_questions._question_write(action, q["id"], body.get("text"), revision=rev))
-		if action == "close" and q["turn"] == "answered" and not set(body) - {"revision"}:
-			return api_core._result(*actions_questions._question_write(action, q["id"], revision=rev))
+	if action == "close" and not q["open"] and not set(body) - {"revision"}:
+		return api_core._result(*actions_questions._question_write(action, q["id"], revision=rev))
 	if q["open"]:
 		if action == "review" and q["approval"]:
 			if not {"action", "revision"} <= body.keys() or set(body) - {"action", "revision", "option", "note"}:

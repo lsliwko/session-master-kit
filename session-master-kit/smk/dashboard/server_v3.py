@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+from smk.base import platform_compat
 from smk.dashboard import shared
 from smk.session import server_client
 
@@ -18,7 +19,9 @@ SWEEP_SECONDS = 60	# how often a running server looks for hook calls in the wait
 _STOP = threading.Event()	# set when the server stops
 # the hooks that only record; a replay of the others marks notices as given, so they wait for the next server start
 SWEPT = ("agent-hook", "event-hook")
-_STATE = {"port": None, "started": None, "waiting_done": 0, "waiting_failed": 0}
+_STATE = {"port": None, "server_id": None, "started": None, "waiting_done": 0, "waiting_failed": 0, "intake": False}
+REPUBLISH_SECONDS = 10	# how often the running server checks its record and hook config
+_RECORD = threading.Lock()	# no record is written while or after the server stops
 
 
 def _read_fd(fd, sink):
@@ -88,6 +91,7 @@ def run_request(req, waiting=False):
 			return 200, dict(res, ok=True, repeated=True)
 		env = _child_env(req.get("env"))
 		env[server_client.REQUEST_ENV] = rid
+		env["SMK_REQUEST_WAITING"] = "1" if waiting else ""	# smk.ledger.seen
 		t0 = time.monotonic()
 		rc, out, err = _run_child(argv, cwd, env)
 		res = {"rc": rc, "out": out, "err": err, "ms": int((time.monotonic() - t0) * 1000)}
@@ -95,24 +99,28 @@ def run_request(req, waiting=False):
 	return 200, dict(res, ok=True)
 
 
-def drain_waiting():
+def drain_waiting(repaired=False):
 	"""Run the requests of the waiting folder in name order (written while the server was down); called before the writer
-	takes new requests. Each result goes to waiting/done/NAME.json; the waiting file is removed after that."""
+	takes new requests. Each result goes to waiting/done/NAME.json; the waiting file is removed after that. REPAIRED: the
+	server runs and has repaired its record; as in a running server, only the SWEPT hooks are run."""
 	folder = server_client.waiting_dir(shared.M.STATE)
 	try:
 		names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
 	except OSError:
 		names = []
 	try:
-		_take_in(folder, names)
+		if repaired:
+			_sweep_hooks(folder, commands=True)
+		else:
+			_take_in(folder, names)
 	finally:
 		_READY.set()
 	return len(names)
 
 
-def take_in_waiting():
+def take_in_waiting(repaired=False):
 	"""Take in the waiting folder at the start, then once a minute the SWEPT hooks that a running server did not answer."""
-	drain_waiting()
+	drain_waiting(repaired)
 	while not _STOP.wait(SWEEP_SECONDS):
 		try:
 			_sweep_hooks(server_client.waiting_dir(shared.M.STATE))
@@ -120,8 +128,8 @@ def take_in_waiting():
 			print("SMK server: waiting hooks not taken in: %s" % ex, file=sys.stderr)
 
 
-def _sweep_hooks(folder):
-	"""Run the waiting SWEPT calls of FOLDER one at a time;a file with a result is only removed, so no call runs twice."""
+def _sweep_hooks(folder, commands=False):
+	"""Run the waiting SWEPT calls of FOLDER one at a time; with COMMANDS also the waiting master.py commands."""
 	try:
 		names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
 	except OSError:
@@ -129,46 +137,53 @@ def _sweep_hooks(folder):
 	for name in names:
 		path = os.path.join(folder, name)
 		if os.path.exists(os.path.join(folder, "done", name)):
-			os.remove(path)
+			_take_in(folder, [name])	# only removes it
 			continue
 		try:
 			with open(path, encoding="utf-8") as f:
 				req = json.load(f)
 		except (OSError, ValueError):
 			continue
-		if isinstance(req, dict) and req.get("hook") in SWEPT:
-			_take_in(folder, [name], "while the server was running")
+		if isinstance(req, dict) and (req.get("hook") in SWEPT or commands and not req.get("hook")):
+			_take_in(folder, [name], "after the server record was repaired" if commands else "while the server was running")
 
 
 def _take_in(folder, names, when="when the server started"):
 	"""Run the waiting requests NAMES of FOLDER; the failed ones are reported in one inbox post."""
 	failed = []
 	for name in names:
-		path = os.path.join(folder, name)
-		try:
-			with open(path, encoding="utf-8") as f:
-				req = json.load(f)
-		except (OSError, ValueError) as ex:
-			req, res = None, {"rc": 2, "out": "", "err": "unreadable waiting request: %s\n" % ex}
-		if req is not None and req.get("hook"):	# a hook call of hook_client.py while the server was down
-			from smk.dashboard import hook_api
-			code, res = hook_api.run_waiting(req)
-			req = dict(req, env=None, stdin=None)	# no environment or tool input in the done folder
-		elif req is not None:
-			code, res = run_request(req, waiting=True)
-			if code != 200:
-				res = {"rc": 2, "out": "", "err": res.get("error", "") + "\n"}
-		shared.PC.state_files().write_file(os.path.join(folder, "done", name), json.dumps(dict(res, request=req)) + "\n")
-		_STATE["waiting_done" if not res.get("rc") else "waiting_failed"] += 1
-		if res.get("rc"):
-			argv = " ".join((req or {}).get("argv") or []) if isinstance((req or {}).get("argv"), list) else ""
-			argv = argv or ("hook %s" % req["hook"] if (req or {}).get("hook") else "")
-			last = (str(res.get("err") or "").strip().splitlines() or [""])[-1]
-			failed.append("master.py %s -> exit %s: %s" % (argv[:200] or "(unreadable)", res.get("rc"), last[:200]))
-		try:
-			os.remove(path)
-		except OSError:
-			pass
+		with open(folder + ".lock", "a+") as lock:	# one take-in at a time, also beside another server: no request runs twice
+			platform_compat.lock_ex(lock)
+			path, done = os.path.join(folder, name), os.path.join(folder, "done", name)
+			if not os.path.exists(path):
+				continue
+			if os.path.exists(done):
+				os.remove(path)
+				continue
+			try:
+				with open(path, encoding="utf-8") as f:
+					req = json.load(f)
+			except (OSError, ValueError) as ex:
+				req, res = None, {"rc": 2, "out": "", "err": "unreadable waiting request: %s\n" % ex}
+			if req is not None and req.get("hook"):	# a hook call of hook_client.py while the server was down
+				from smk.dashboard import hook_api
+				code, res = hook_api.run_waiting(req)
+				req = dict(req, env=None, stdin=None)	# no environment or tool input in the done folder
+			elif req is not None:
+				code, res = run_request(req, waiting=True)
+				if code != 200:
+					res = {"rc": 2, "out": "", "err": res.get("error", "") + "\n"}
+			shared.PC.state_files().write_file(os.path.join(folder, "done", name), json.dumps(dict(res, request=req)) + "\n")
+			_STATE["waiting_done" if not res.get("rc") else "waiting_failed"] += 1
+			if res.get("rc"):
+				argv = " ".join((req or {}).get("argv") or []) if isinstance((req or {}).get("argv"), list) else ""
+				argv = argv or ("hook %s" % req["hook"] if (req or {}).get("hook") else "")
+				last = (str(res.get("err") or "").strip().splitlines() or [""])[-1]
+				failed.append("master.py %s -> exit %s: %s" % (argv[:200] or "(unreadable)", res.get("rc"), last[:200]))
+			try:
+				os.remove(path)
+			except OSError:
+				pass
 	if failed:
 		_post_failures(folder, failed, when)
 
@@ -184,22 +199,106 @@ def _post_failures(folder, failed, when):
 		print("SMK server: inbox post of the failed waiting writes failed: %s" % ex, file=sys.stderr)
 
 
-def started(port, server_id):
-	"""Publish the server record and key once the server listens on PORT, then take in the waiting folder."""
-	_STATE.update(port=port, started=time.time())
-	server_client.ensure_key(shared.M.STATE)
-	server_client.write_record(shared.M.STATE, {"pid": os.getpid(), "port": port, "server_id": server_id, "project": shared.M.PROJECT,
-	                                            "kit_version": shared.M.kit_version(), "started": int(time.time())})
+def _same_folder(a, b):
+	"""True when the paths A and B are one folder."""
+	return shared.PC.path_key(os.path.realpath(a)) == shared.PC.path_key(os.path.realpath(b))
+
+
+def _holder():
+	"""The record this server must not write now (without a record: one naming the owner of the state folder), else None.
+
+	Who may write the server record of a state folder. The owner is the project in the folder's owner file; a project that is gone owns
+	nothing.
+	- A record whose server runs and answers is taken only by a server of the owner from a server of another project. Two servers of one
+	  project: the one that holds the record keeps it.
+	- Any other record (missing, its process gone, not answering, or naming the port of this server) is written by a server of the owner,
+	  or by any server while nobody owns the folder.
+	A server that may not write asks again every REPUBLISH_SECONDS, so it takes the record as soon as the rule allows it."""
+	from smk.project import folders
+	owner = folders.state_owner(shared.M.STATE)
+	if owner and folders._project_gone(owner):
+		owner = None
+	mine = bool(owner) and _same_folder(owner, shared.M.PROJECT)
+	rec = server_client.read_record(shared.M.STATE)
+	if rec and rec.get("pid") == os.getpid():
+		return None
+	if (rec and isinstance(rec.get("project"), str) and rec["port"] != _STATE["port"] and shared.PC.pid_running(rec.get("pid"))
+	    and server_client.ping(shared.M.STATE, rec["project"], attempts=3)):
+		return None if mine and not _same_folder(rec["project"], owner) else rec
+	return None if mine or not owner else {"project": owner}
+
+
+def _write_record():
+	"""Write the record of this server."""
+	server_client.write_record(shared.M.STATE, {"pid": os.getpid(), "port": _STATE["port"], "server_id": _STATE["server_id"],
+	                                            "project": shared.M.PROJECT, "kit_version": shared.M.kit_version(), "started": int(_STATE["started"])})
+
+
+def republish():
+	"""Write the record and the hook config again where they are missing or name a server that is gone, as far as `_holder` allows.
+	-> the record of another project (then nothing is written), else None."""
 	from smk.dashboard import hook_api
-	hook_api.publish(port)
+	with _RECORD:
+		if _STOP.is_set():
+			return None
+		held = _holder()
+		if held:	# another running server of this project is no other project
+			return None if _same_folder(str(held.get("project")), shared.M.PROJECT) else held
+		rec = server_client.read_record(shared.M.STATE)
+		write = not rec or rec.get("pid") != os.getpid()
+		if not write and not hook_api.stale():
+			return None
+		ready, drain = _READY.is_set(), False
+		try:
+			if write:
+				_READY.clear()	# new requests run after the waiting ones
+				_write_record()
+			drain = True
+			hook_api.publish(_STATE["port"])	# a config that still names another live server is replaced too
+		finally:
+			if drain:	# what was queued meanwhile is taken in now, not at the next start
+				target = drain_waiting if _STATE["intake"] else take_in_waiting
+				_STATE["intake"] = True
+				threading.Thread(target=target, args=(True,), name="smk-waiting", daemon=True).start()
+			elif ready:
+				_READY.set()
+	return None
+
+
+def _keep_published():
+	"""Check the record and the hook config until the server stops."""
+	while not _STOP.wait(REPUBLISH_SECONDS):
+		try:
+			republish()
+		except Exception as ex:	# the next round tries again
+			print("SMK server: record not published: %s" % ex, file=sys.stderr, flush=True)
+
+
+def started(port, server_id):
+	"""Publish the server record and key once the server listens on PORT, then take in the waiting folder. Where `_holder` does not
+	allow the record, nothing is published or taken in."""
+	_STATE.update(port=port, server_id=server_id, started=time.time(), intake=False)
+	server_client.ensure_key(shared.M.STATE)
 	_STOP.clear()
-	threading.Thread(target=take_in_waiting, name="smk-waiting", daemon=True).start()
+	held = _holder()
+	if held:
+		print("SMK server: the server record of %s is left to %s%s; running without the server record"
+		      % (shared.M.STATE, held["project"], " (port %d)" % held["port"] if "port" in held else ""), file=sys.stderr, flush=True)
+		_READY.set()	# nothing is taken in here: new requests do not wait
+	else:
+		_write_record()
+		from smk.dashboard import hook_api
+		hook_api.publish(port)
+		_STATE["intake"] = True
+		threading.Thread(target=take_in_waiting, name="smk-waiting", daemon=True).start()
+	threading.Thread(target=_keep_published, name="smk-record", daemon=True).start()
 
 
 def stopped(server_id):
 	"""Remove the server record when it is still ours; stop the hook process."""
 	from smk.dashboard import hook_api
-	_STOP.set()
+	with _RECORD:
+		_STOP.set()
 	if _STATE["port"]:
 		hook_api.unpublish(_STATE["port"])
 	hook_api.stop()
@@ -225,6 +324,10 @@ def handle(handler, method):
 		handler._send_json(200, {"ok": True, "pid": os.getpid(), "port": _STATE["port"], "project": shared.M.PROJECT,
 		                         "kit_version": shared.M.kit_version(), "waiting_done": _STATE["waiting_done"],
 		                         "waiting_failed": _STATE["waiting_failed"], "last_failed_start": server_client.last_failed_start(shared.M.STATE)})
+		return
+	if method == "POST" and path == "/api/v3/record":
+		other = republish()
+		handler._send_json(200, {"ok": True, "other": other and other["project"]})
 		return
 	if method == "POST" and path == "/api/v3/run":
 		try:

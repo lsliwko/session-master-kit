@@ -103,7 +103,7 @@ class Check(BatchCase):
 		self.config(auto_check=True)
 		self.assertIn("check of the new lines runs", self.change("a", "calc.py", "return 'x'", "return 'y'"))
 		log = os.path.join(STATE, "batch-check", "a.log")
-		self.assertTrue(os.path.exists(log))	# the background run is not waited for: default tests have no real timing
+		self.ok("proc-wait", "--file", log, "--match", "not noticed", "--timeout", "300")	# it writes into the state of this test
 		self.ok("batch", "check", "a")
 		self.assertIn("check: 1 break(s) not noticed", self.ok("batch"))
 

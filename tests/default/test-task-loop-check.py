@@ -532,6 +532,10 @@ class Hardening(unittest.TestCase):
 			                          [child, dict(child, agent_id="second")], [child, dict(child, state="DONE")], [])):
 				probe.return_value = jobs
 				start = 1000 + 3600 * i
+				waits = self.root / "task-loop-dependencies.json"
+				if waits.exists():	# the growing pause of an unchanged reminder is tested on its own: keep it at one hour here
+					saved = json.loads(waits.read_text())
+					waits.write_text(json.dumps({k: v[0] if isinstance(v, list) else v for k, v in saved.items()}))
 				self.run_clock(["run"], start=start, interval=30, until=start + 60)
 				self.assertEqual(probe.call_count, i + 1)
 				hourly = [p["text"].split()[0] for p in self.inbox() if "no owner, update" in p["text"]]
@@ -979,6 +983,77 @@ class Hardening(unittest.TestCase):
 			self.run_clock(["run"], until=1300, interval=5, events={1050: set_t7("idle"), 1100: set_t7("done")})
 		unclosed = [p for p in self.inbox() if p["text"].startswith("T7 done/failed")]
 		self.assertEqual(len(unclosed), 2, "posted at 1000, gone at 1050, back at 1100, reposted 120 s after the first post")
+	def test_start_line_of_a_task_once_per_repeat(self):
+		"""A "Start" line that was away for a while is not posted again; a task not named yet is, at once."""
+		def set_task(tid, state):
+			"""Return an event that sets the progress state of a task."""
+			return lambda: self.book.update(tid, state=state)
+		self.book.update(1, state="in_progress")
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		with self.clock_stamps():
+			self.run_clock(["run"], until=1600, interval=5,
+			               events={1100: set_task(6, "in_progress"), 1300: set_task(6, "idle"), 1400: set_task(1, "idle")})
+		starts = [p["text"] for p in self.inbox() if p["text"].startswith("Start T")]
+		self.assertEqual(starts, ["Start T6.", "Start T1."])
+
+	def starts(self):
+		return [p["text"] for p in self.inbox() if p["text"].startswith("Start T")]
+
+	def set_state(self, tid, state):
+		"""Return an event that sets the progress state of a task."""
+		return lambda: self.book.update(tid, state=state)
+
+	def test_every_task_of_a_start_line_is_read(self):
+		"""Three tasks were named: none of them is named again when the first one is taken."""
+		lf.append(self.book.path, [dict(kind="t", event="status", id=3, text="idle")])
+		self.book.update(3, state="idle")
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		with self.clock_stamps():
+			self.run_clock(["run"], until=1300, interval=5, events={1100: self.set_state(6, "in_progress")})
+		self.assertEqual(len(self.starts()), 1, self.starts())
+		self.assertEqual(self.starts()[0].count("T"), 3, self.starts())
+
+	def test_a_task_that_is_not_due_keeps_its_time(self):
+		"""T6 is said at 1100 and T1 at 1200; T6 is due again at 2900, however often T1 was said in between."""
+		self.book.update(1, state="in_progress")
+		self.book.update(6, state="in_progress")
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		with self.clock_stamps():
+			self.run_clock(["run"], until=2990, interval=5, events={1100: self.set_state(6, "idle"), 1200: self.set_state(1, "idle")})
+		self.assertEqual(self.starts()[:3], ["Start T6.", "Start T1.", "Start T6."])
+
+	def test_the_dependency_reminder_and_the_start_line_share_the_receipt(self):
+		ready = ("dependency:1:ready", "Start T1: dependencies closed.", "home", 0)
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		for since, expected in ((1000, ["Start T1: dependencies closed.", "Start T6."]), (1100, ["Start T6, T1."])):
+			with self.subTest(since=since):
+				for name in ("inbox.jsonl", "task-loop-notified.json", "task-loop-dependencies.json"):
+					(self.root / name).unlink(missing_ok=True)
+				with self.clock_stamps(), patch.object(tp, "_nudge_dependencies", self.nudge_dependencies), \
+				     patch.object(tp, "_dependency_messages", lambda *a: [ready] if tp.time.time() >= since else []):
+					self.run_clock(["run"], until=1300, interval=5)
+				self.assertEqual(self.starts(), expected)
+
+	def test_a_start_reminder_of_a_dependency(self):
+		"""Named lately: held back, and the tick goes on. It is due after the seconds of the `ready` rule, and a failed post is tried again."""
+		self.master.read_inbox = lambda: (self.inbox(), 0)
+		self.master.CONFIG["task_loop"]["nudges"] = dict(ready=dict(seconds=100))
+		results = []
+
+		def nudge(path, activity, ledger, now, told, rules=None):
+			first = told("Start T12: dependencies closed.", "home")
+			lock = self.master.read_lock
+			if not results:	# the lock is another one: this post fails
+				self.master.read_lock = lambda: {"fence_token": -1}
+			results.append([first, told("Start T13: dependencies closed.", "home")])
+			self.master.read_lock = lock
+			tp._write_json(path, {"tick": len(results)})	# as the real one: the record changes after a post
+		with self.clock_stamps(), patch.object(tp, "_nudge_dependencies", nudge):
+			self.run_clock(["run"], until=1150, interval=5)
+		self.assertEqual(results[:2], [[True, False], [True, True]])
+		posted = [p["text"][:9] for p in self.inbox()]
+		self.assertEqual([posted.count("Start T12"), posted.count("Start T13")], [2, 2], posted)
+
 	def test_loop11_lease_lost_ends_the_loop(self):
 		"""LOOP-11: the loop exits when its lease was taken over (its heartbeat thread stops silently then)."""
 		(self.root / "task-loop.lease").write_text(json.dumps({"token": "other"}))

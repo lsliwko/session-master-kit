@@ -272,10 +272,10 @@ class AnswerHandling(unittest.TestCase):
 		tick(900, 3)
 		self.assertIn(f"Q{missing} Missing post: Persisted", self.master.read_inbox()[0][-1]["text"])
 
-	def test_badge_uses_tabler_theme_class(self):
-		"""Check that explicitly unhandled answers display the themed warning badge."""
+	def test_page_has_no_second_label_for_an_unhandled_answer(self):
+		"""Check that the page shows no badge beside the state of a question."""
 		page = (ROOT / "session-master-kit/assets/v2/index.html").read_text(encoding="utf-8")
-		self.assertRegex(page, r'x-show="q.answer_handled === false" class="badge bg-yellow-lt" title="[^"]+">not handled yet')
+		self.assertNotIn("not handled yet", page)
 
 
 if __name__ == "__main__":

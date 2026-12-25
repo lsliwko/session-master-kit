@@ -169,7 +169,7 @@ check('the list holds the filter after a search', same(s.questions, expected['Be
 // Closed, answered and bookmarked rows.
 await js(`${VIEW}.showClosed = true`); await pick(QSEL, 'Alpha Game'); await sleep(500);
 s = await state();
-check('closed questions hold the filter', same(s.questions, ['alpha closed', 'alpha done']), s.questions);
+check('closed questions hold the filter', same(s.questions, ['alpha closed']), s.questions);	// the answered one is open until it is closed
 await js(`${VIEW}.showClosed = false, ${VIEW}.setOpt('questions', 'onlyBookmarks', true)`); await sleep(500);
 s = await state();
 check('bookmarked questions hold the filter', same(s.questions, ['alpha open']), s.questions);

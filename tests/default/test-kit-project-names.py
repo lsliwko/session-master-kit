@@ -458,7 +458,6 @@ class Commands(Base):
 		self.chat("Old talk?", "aa")	# Q2
 		self.ok("q-add", "--title", "answered one", "--project", "aa", "why?")	# Q3
 		self.ok("q-add", "--title", "always open", "--project", "aa-2026", "when?")	# Q4
-		self.python("import os\nos.environ['SESSION_MASTER_DASHBOARD_WRITE'] = '1'\nfrom smk.ledger import question_cmds as q\nq.set_question_continuous(2, True, L.question_snapshot()[3][2]['revision'])")
 		self.ok("q-answer", "3", "yes")
 		self.ok("t-done", "1", "ok")
 		self.configure(LIST)
@@ -469,7 +468,7 @@ class Commands(Base):
 		self.assertIn("Alpha App", self.ok("q-list", "--master", "--project", "Alpha App") + out)
 		out = self.ok("q-list", "--project", "Alpha App")
 		self.assertIn("Q1", out)
-		self.assertIn("Q2 [continuous", out)
+		self.assertIn("Q2", self.ok("q-list", "--master", "--project", "Alpha App"))	# the author wrote: it waits for the master
 		self.assertIn("NOT HANDLED: Q3", out)
 		self.assertIn("T1", self.ok("t-list", "--all", "--project", "Alpha App"))
 
@@ -535,6 +534,7 @@ class Commands(Base):
 		self.assertEqual(shown(), ["old.png"])
 		self.ok("q-answer", "1", "yes")
 		self.ok("q-handled", "1")
+		self.ok("q-done", "1", "finished")
 		self.ok("archive-state", "--older-than", "0", "--only", "ledger")
 		self.assertIn("archive/Q1", tkit.read(self.ledger))
 		self.assertEqual(shown(), ["old.png"])

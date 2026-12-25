@@ -16,10 +16,12 @@ from smk.ledger import format
 from smk.ledger import timing
 from smk.ledger import token_sums
 from smk.ledger import replay
+from smk.ledger import revisions
 from smk.ledger import views
 from smk.ledger import archive
 from smk.ledger import append
 from smk.ledger import chat
+from smk.ledger import seen
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
@@ -317,11 +319,13 @@ def item_reopen(kind, n, reason=None, note=None, text=None, default=None, pictur
 	"""Reopen an item, optionally recording a new question and default or a task rework reason and note."""
 	if not places.ledger_mode():
 		raise KitError("reopen needs the ledger: run `master.py ledger-import` first")
+	if kind == "q":
+		seen.refuse([int(n)])	# before the turn refuses: a newer author message is shown first
 	evs = store.ledger_events()
 	opn, closed = replay.ledger_replay(kind, evs)
 	pat = "### %s%d " % (kind.upper(), n)
 	thread = replay.question_threads(evs).get(n) if kind == "q" else None
-	author_chat = thread and thread["starter"] == "author" and thread["turn"] in ("answered", "closed")
+	author_chat = thread and thread["chat"] and thread["turn"] in ("answered", "closed")
 	if not author_chat and not any(b.startswith(pat) for b in closed):
 		raise KitError(f"{kind.upper()}{n} is not closed (nothing to reopen)" + (f"; master.py q-write {n} \"TEXT\" picks the action the question allows" if kind == "q" else ""))
 	ev = {"kind": kind, "id": n, "event": "reopen", "date": timefmt.format_local(fmt="%Y-%m-%d")}
@@ -345,6 +349,47 @@ def item_reopen(kind, n, reason=None, note=None, text=None, default=None, pictur
 	print(f"{kind.upper()}{n} reopened")
 	if kind == "t":
 		outcomes.reopened(n, ": ".join(v for v in (reason, note) if v))
+
+
+def task_question(number, task, key):
+	"""(number, topic) of the question a new task of project KEY comes from, or None. NUMBER names it; without one the task
+	text has to name exactly one existing question of the project."""
+	state = revisions.load(places.ledger_path()).values
+	if number is not None:
+		row = state.get("Q%d" % number)
+		if not row:
+			raise KitError(f"--question: no such question Q{number} (see q-list --all); nothing added")
+		return number, row.get("topic", "")
+	found = [(int(n), state["Q" + n]) for n in set(re.findall(r"\bQ([1-9][0-9]{0,8})\b", task)) if "Q" + n in state]
+	found = [(n, row) for n, row in found if row.get("project_id", "home") == key]
+	return (found[0][0], found[0][1].get("topic", "")) if len(found) == 1 else None
+
+
+def t_topic(n, label):
+	"""Set or clear (empty LABEL) the topic of task N."""
+	if not places.ledger_mode():
+		raise KitError("Topics need the ledger. Run master.py ledger-import first.")
+	label = host.submod("question_topics").topic_arg(label)
+	opened, done = views.t_load()[1:]
+	if not any(entries.t_num(e) == n for e in opened + done):
+		raise KitError(f"T{n} not found (see t-list --all)")
+	ev = {"kind": "t", "id": n, "event": "set", "topic": label}
+	append.ledger_append([ev])
+	chat._item_event_saved(ev)
+	print(f"T{n} topic: {label or '(none)'}")
+
+
+def complete_new_task(ev, after, question):
+	"""Add the dependencies AFTER and the question link with its topic to the add event EV of a new task."""
+	if after is not None:
+		ev["on"] = _task_wait_refs(after)
+	if places.ledger_mode():
+		key = ev.get("project_id") or (entries.label_key(ev["project"]) if host.up("PROJECTS") else "home")
+		linked = task_question(question, ev["text"], key)
+		if linked:
+			ev.update(q=[linked[0]], **({"topic": linked[1]} if linked[1] else {}))
+	elif question is not None:
+		raise KitError("--question needs the ledger. Run master.py ledger-import first.")
 
 
 def is_unassigned(e):

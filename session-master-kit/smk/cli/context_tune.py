@@ -283,6 +283,9 @@ def context_tune_cmd(args):
 		if rc:
 			return rc
 	if "--apply-gemini" in args:
+		if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") and not gemini_target:
+			print("apply-gemini: Gemini CLI only; Antigravity ignores compressionThreshold, nothing written (--settings FILE writes a Gemini CLI file)")
+			return 0
 		target = os.path.expanduser(gemini_target or T.compact_config(main_cfg)["gemini_settings"] or P.provider("gemini").COMPACT_SETTINGS_FILE)
 		path = target if os.path.isabs(target) else os.path.join(home.PROJECT, target)
 		hard = P.role_limit("gemini", "master", home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))["tokens"]

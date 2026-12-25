@@ -159,6 +159,10 @@ def take_lock(name, session_id=None):
 	"""
 	me, prov = processes.session_pid_and_provider()
 	if not me or me == os.getpid():
+		if processes.walk_unreadable():
+			raise KitError("cannot find this session's agent process: the process table cannot be read here. A restricted or sandboxed "
+			               "terminal does not permit `ps`. Run the claim in a terminal without restrictions (in an agent: approve running "
+			               "the command outside its sandbox).")
 		raise KitError("cannot find this session's agent process. Retry with host process access or a verified SESSION_MASTER_PID. Session IDs alone do not prove ownership.")
 	_claim_state()
 	main = P.main_checkout(home.PROJECT)
@@ -208,12 +212,27 @@ def take_lock(name, session_id=None):
 	return me, start, prov, prev
 
 
+_AGENT_MARK = re.compile(r"(?:^|[\s\0])SMK_AGENT_(JOB|RUN)=([^\s\0]*)")
+
+
+def _agent_process(row, finished=frozenset()):
+	"""True when the environment of the process of ROW marks a started agent: it holds also when no record names it (any more).
+	A job name alone does not count once the registry holds that job as finished (FINISHED): a session started from such a shell
+	is a session again."""
+	text = PC.process_environment(row["pid"], row["cmd"])
+	marks = _AGENT_MARK.findall(text[len(row["cmd"]):] if text.startswith(row["cmd"]) else text)
+	return any(kind == "RUN" or value not in finished for kind, value in marks)
+
+
 def repo_sessions():
 	"""Live agent sessions (Claude, Gemini/Antigravity, GPT/Codex) working in this repo: [(age_seconds, pid)], youngest first. A session
-	in a nested project with its own kit belongs to that project. Workers of running agent-run jobs (and their children) are no sessions."""
+	in a nested project with its own kit belongs to that project. Processes of started agents (and their children) are no sessions."""
 	found, rows = [], processes.proc_rows()
+	entries = running.read_procs()
 	by_pid = {r["pid"]: r for r in rows}
-	launched = {pid for e in running.read_procs() if not e.get("done")
+	ended = {e.get("agent"): bool(e.get("done") or e.get("ended")) for e in entries if e.get("kind") == "agent"}	# the last run counts
+	finished = {job for job, over in ended.items() if over}
+	launched = {pid for e in entries if not e.get("done")
 	            for pid, start in ((e.get("launcher_pid"), e.get("launcher_lstart")), (e.get("worker_pid"), e.get("worker_lstart")))
 	            if type(pid) is int and pid > 1 and pid in by_pid and (not start or processes.same_start(start, by_pid[pid]["start"]))}
 	for r in rows:
@@ -226,6 +245,8 @@ def repo_sessions():
 			continue
 		cwd = processes.proc_cwd(r["pid"])
 		if (cwd and home.under(cwd, home.REPO) and not home._in_nested_project(cwd)) or P.cmd_mentions_repo(r["cmd"], home.REPO):
+			if _agent_process(r, finished):
+				continue
 			found.append((r["age"], r["pid"]))
 	return sorted(found)
 
@@ -245,8 +266,12 @@ def live_lock(locked=False, record=True):
 		sessions = repo_sessions()
 		if not sessions:
 			return None
-		pid = sessions[0][1]
-		start = processes.proc_start_time(pid)
+		for _age, pid in sessions:
+			start = processes.proc_start_time(pid)
+			if (start and start != "0") or PC.pid_alive(pid) is not False:
+				break
+		else:
+			return None	# every candidate ended meanwhile
 		if not start or start == "0":
 			return {"name": "unverified election candidate", "pid": None}
 		if not record:

@@ -250,7 +250,7 @@ class Stop(HostCase):
 	def test_stop_hook_ends_without_reminder(self):
 		"""A started compaction ends the hook before the reminders; else they come as before."""
 		emit = self.patch(mock.patch.object(P, "emit_stop_reminder"))
-		self.patch(mock.patch.object(stop.common, "guard_reasons", lambda data: []))
+		self.patch(mock.patch.object(stop.common, "guard_reasons", lambda data, **_: []))
 		for started, calls in ((True, 0), (False, 1)):
 			emit.reset_mock()
 			with mock.patch.object(SC, "on_stop", return_value=started) as on_stop, \

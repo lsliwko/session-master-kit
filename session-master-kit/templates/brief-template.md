@@ -82,7 +82,7 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    CHECKS: <acceptance results with numbers>
    JUDGEMENT CALLS: <every decision the user did not make (feedback ignored, things moved, rules interpreted, defaults kept) + reason>
    RULES: <hard rules read; any rule broken: which, why>
-   QUESTIONS: <for the user, numbered; or none>
+   QUESTIONS: <for the user, numbered; with no question write exactly `QUESTIONS: none`, nothing else on the line>
    Give labelled options (a)/(b), the default for a bare "OK" and any picture paths. With master_notes enabled use
    `master.py q-request --title TITLE --text TEXT --from JOB --provider P` with `--option TEXT` per choice and `--default a` for option (a).
    Otherwise include the structured request here and post it to the master. Never write the question ledger.
@@ -102,6 +102,7 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
 ## Reviewer agent (big or risky jobs only, e.g. whole regenerations)
 ```
 Read docs/hard-rules.md first (whole). You review, you change nothing. Job: <job>, status file <path>.
+For a review of code, read session-master-kit/templates/review-strict.md and follow it.
 User's words: "<quote>". Check the installed result against them and against the hard rules: look at the output closely (zoomed crops /
 diffs / test runs), read the status file's steps for forbidden steps, rerun the acceptance checks. Report 5-10 lines: PASS/FAIL per
 point with evidence (coordinates, numbers, file:line).

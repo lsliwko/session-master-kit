@@ -1704,7 +1704,7 @@ def _sync_gemini_compaction_hooks(target, dry=False):
 	from pathlib import Path
 	prov = _PM.provider("gemini")
 	for host, key, names in (("gemini-cli", "hooks", ("SessionStart", "BeforeAgent", "PreCompress")),
-	                         ("antigravity", "session-master", ("SessionStart", "PreInvocation"))):
+	                         ("antigravity", "session-master", ("SessionStart", "PreInvocation", "Stop"))):
 		path = Path(target).resolve() / prov.hook_file(host)
 		if not path.exists():
 			continue

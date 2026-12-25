@@ -107,11 +107,12 @@ ROUTES = (
 	("POST", r"/tasks/" + _SEG + r"/(start|pause|resume|prioritize|reopen|close|approve-close|block-on-question)", api_actions.post_task_action),
 	("GET", r"/questions", api_reads.get_questions),
 	("POST", r"/questions", api_actions.post_question),
-	("PATCH", r"/questions/" + _SEG + r"/continuous", api_actions.patch_question_continuous),
 	("GET", r"/questions/search", api_reads.get_question_search),
 	("GET", r"/questions/" + _SEG, api_reads.get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, api_reads.get_question_picture),
 	("GET", r"/questions/" + _SEG + r"/file", api_reads.get_question_file),
+	("GET", r"/questions/" + _SEG + r"/scripts", api_reads.get_question_scripts),
+	("POST", r"/questions/" + _SEG + r"/scripts/([a-f0-9]+)/(start|stop)", api_actions.post_question_script),
 	("POST", r"/questions/" + _SEG + r"/open-path", api_reads.post_question_open_path),
 	("PATCH", r"/questions/" + _SEG + r"/bookmark", api_actions.patch_question_bookmark),
 	("PATCH", r"/tasks/" + _SEG + r"/bookmark", api_actions.patch_task_bookmark),
@@ -144,7 +145,7 @@ ROUTES = (
 )
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup,
                   api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
-                  api_actions.patch_question_title, api_actions.post_context_advice, post_ledger_snapshot, api_actions.patch_question_continuous,
+                  api_actions.patch_question_title, api_actions.post_context_advice, api_actions.post_question_script, post_ledger_snapshot,
                   projects_panel.post_git_setting)
 
 
@@ -337,7 +338,7 @@ def handle(handler, method, ctx):
 		call_ctx = dict(ctx)
 		lock = _index_write() if fn is api_actions.post_consolidation_check else ctx["write_lock"]
 		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_task_bookmark, api_actions.patch_question_read,
-		          api_actions.patch_question_continuous, api_actions.patch_question_title):
+		          api_actions.patch_question_title):
 			lock = _question_lock(lock)
 		with lock:
 			if ctx["restarting"].is_set():

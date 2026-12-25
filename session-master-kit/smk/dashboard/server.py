@@ -27,6 +27,7 @@ from smk.dashboard import snapshot_cache
 from smk.dashboard import snapshot_live
 from smk.dashboard import snapshot_parts
 from smk.session import home
+from smk.session import script_runs
 
 
 DEFAULT_PORT = 8765
@@ -357,6 +358,7 @@ def serve(port=None, args=()):
 			ignored_values.show(shared.M.CONFIG, shared.M.STATE)
 			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
 				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
+			threading.Thread(target=lambda: script_runs.watch(shutting_down), daemon=True).start()
 			with embedding_queue.running():
 				srv.serve_forever()
 		except KeyboardInterrupt:

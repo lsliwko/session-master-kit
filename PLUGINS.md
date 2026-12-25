@@ -282,6 +282,7 @@ Points: the state is one flag file under `api.state_path`, so every `master.py` 
 | `max_parallel` | 0 | no project cap when zero or omitted. A positive number limits running agents in this project |
 | `stop_gap_seconds` | 30 | the same Stop-hook text is not repeated within this time (`stop_hook_active` still ends the chain) |
 | `inbox_gap_seconds` | 120 | the same background-loop inbox post is not repeated within this time |
+| `wake_batch_seconds` | 300 | wake-ups of the master are collected for this time, 0 = off (INSTRUCTIONS.md, Collected wake-ups) |
 | `interval_seconds` | 30 | background-loop cycle |
 | `stall_seconds` | 1200 | an active task without update for this long is reported as stalled |
 | `unhandled_answer_seconds` | 600 | age at which an unhandled answer gets an inbox reminder. An unread original post suppresses reminders. A reminder can repeat after six hours |

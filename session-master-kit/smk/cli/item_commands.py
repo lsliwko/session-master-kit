@@ -27,11 +27,49 @@ def _check_lengths(*checks):
 		sys.exit(str(ex))
 
 
+_Q_ADD = ("--title", "--board", "--where", "--asked", "--default", "--supersedes", "--topic", "--approval", "--all-pictures", "--task",
+          "--agent", "--session", "--model", "--source", "--category", "--blocks", "--batch", "--project", "--picture", "--newlines")
+_Q_WRITE = ("--newlines", "--ask", "--default", "--picture", "--project")
+
+
+def _actions(args, options_of_command):
+	"""Remove the `--action LABEL SCRIPT [ARGS...]` groups, which end the command line: each runs to the next `--action`, or to
+	`--end-action`, after which other options may follow. None without a group, else (groups, the check of the session layer)."""
+	from smk.session import script_runs
+	specs = []
+	while "--action" in args:
+		start = args.index("--action")
+		end = next((i for i in range(start + 1, len(args)) if args[i] in ("--action", "--end-action")), len(args))
+		if args[end:end + 1] != ["--end-action"]:
+			held = next((word for word in args[start + 3:end] if word in options_of_command), None)
+			if held:
+				sys.exit(f"{held} stands inside an --action group and would be an argument of its script. "
+				         "Put it before --action, or close the group with --end-action. Nothing was changed.")
+		specs.append(args[start + 1:end])
+		del args[start:end + (args[end:end + 1] == ["--end-action"])]
+	return (specs, script_runs.validate) if specs else None
+
+
+def cmd_q_action(name, args):
+	"""q-action N (--clear | --action LABEL SCRIPT [ARGS...] ...): attach, replace or remove the script buttons of a question."""
+	specs = _actions(args, ("--clear",))
+	clear = "--clear" in args
+	if clear:
+		args.remove("--clear")
+	if len(args) != 1 or clear == bool(specs):
+		sys.exit("usage: master.py q-action N (--clear | --action 'LABEL' SCRIPT [ARGS...] [--action ...])")
+	from smk.session import script_runs
+	n = checks.item_number(args[0])
+	script_runs.refuse_running(n)
+	_submod("ledger").q_scripts(n, specs[0] if specs else [], script_runs.validate)
+
+
 def cmd_q_add(name, args):
 	"""q-add --title T [options] "QUESTION": add an open question to the questions file."""
 	usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
 	         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--topic LABEL] [--approval [--all-pictures]] [--picture PATH ...] "question"\n'
 	         '(--title is required; nothing was added)')
+	actions = _actions(args, _Q_ADD)
 	pictures = options._picture_args(args, usage)
 	kw = {k: options._opt(args, "--" + k, usage=usage) for k in ("board", "where", "title", "asked", "default", "supersedes", "topic")}
 	if "--approval" in args:
@@ -58,7 +96,7 @@ def cmd_q_add(name, args):
 	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 	kw["pictures"] = pictures
 	_check_lengths(("question title", kw["title"], bounds.QUESTION_TITLE_MAX), ("question text", question, bounds.TEXT_MAX))
-	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, **{k: v for k, v in kw.items() if v})
+	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, scripts=actions, **{k: v for k, v in kw.items() if v})
 
 
 def cmd_q_picture(name, args):
@@ -113,6 +151,10 @@ def cmd_q_write(name, args):
 	"""q-write N [--ask] [--default D] [--picture PATH ...] [--project NAME] "TEXT": reply, reopen or edit, as the question's turn allows."""
 	usage = 'usage: master.py q-write N [--newlines] [--ask] [--default a|TEXT] [--picture PATH ...] [--project NAME] [--] "TEXT"'
 	n = checks.item_number(args.pop(0))
+	actions = _actions(args, _Q_WRITE)
+	if actions:
+		from smk.session import script_runs
+		script_runs.refuse_running(n)
 	literal = []
 	if "--" in args:
 		cut = args.index("--")
@@ -128,7 +170,7 @@ def cmd_q_write(name, args):
 	text = _message_text(args, literal)
 	if not text.strip() or any(x.startswith("--") for x in args):
 		sys.exit(usage)
-	_submod("ledger").q_write(n, text, ask=ask, default=default, pictures=pictures, project=project)
+	_submod("ledger").q_write(n, text, ask=ask, default=default, pictures=pictures, project=project, scripts=actions)
 
 
 def cmd_q_read(name, args):
@@ -138,6 +180,21 @@ def cmd_q_read(name, args):
 	n, read = checks.item_number(args[0]), len(args) == 1
 	_submod("ledger").set_question_read(n, read)
 	print(f"Q{n} marked as {'read' if read else 'unread'}")
+
+
+def cmd_q_topic(name, args):
+	"""q-topic [--project NAME] | q-topic N "LABEL": list every topic ever used, or set the topic of a question."""
+	project = options._opt(args, "--project")
+	if not args:
+		print(_submod("question_topics").listing(_submod("ledger")._project_arg(project) if project else None))
+	elif project or len(args) != 2 or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]):
+		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL"')
+	else:
+		ledger, n = _submod("ledger"), checks.item_number(args[0])
+		if ledger.ledger_mode() and n not in ledger.question_threads(ledger.ledger_events(False)):
+			archived = n in ledger.question_threads(ledger.archived_question_events())
+			sys.exit(f"Q{n} is archived: its topic cannot be changed" if archived else f"Q{n} not found")
+		ledger.chat_write("set", n, topic=args[1])
 
 
 def cmd_q_list(name, args):
@@ -296,7 +353,7 @@ def cmd_q_note(name, args):
 
 def cmd_t_add(name, args):
 	"""t-add --title T [options] "TASK": add an open task."""
-	usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--on DEPENDENCIES | --after DEPENDENCIES] [--est DURATION] "task"'
+	usage = 'usage: master.py t-add --title "short title" [--source S] [--added YYYY-MM-DD] [--category C] [--batch ID] [--project NAME] [--only-provider PROVIDER] [--on DEPENDENCIES | --after DEPENDENCIES] [--est DURATION] [--question N] "task"'
 	literal = None
 	if "--" in args:	# everything after a bare "--" is task text, even if it starts with "-"
 		k = args.index("--")
@@ -309,6 +366,11 @@ def cmd_t_add(name, args):
 	if "--on" in args and "--after" in args:
 		sys.exit(usage)
 	after = options._opt(args, "--on" if "--on" in args else "--after", usage=usage)
+	question = options._opt(args, "--question", usage=usage)
+	if question is not None:
+		if not re.fullmatch(r"[Qq]?[1-9][0-9]*", question):
+			sys.exit("usage: --question needs one question number")
+		question = checks.item_number(question)
 	_submod("ledger")
 	from smk.ledger import progress
 	settings = progress.preferences(options._opt(args, "--pref-provider", usage=usage), options._opt(args, "--pref-model", usage=usage))
@@ -329,7 +391,14 @@ def cmd_t_add(name, args):
 		sys.exit(options.missing_args_text(usage, title, args, "task text"))
 	_check_lengths(("title", title, bounds.TITLE_MAX), ("task text", " ".join(args), bounds.TEXT_MAX))
 	with progress.command(**settings):
-		_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est)
+		_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est, question=question)
+
+
+def cmd_t_topic(name, args):
+	"""t-topic N "LABEL": set the topic of a task; "" removes it."""
+	if len(args) != 2 or not re.fullmatch(r"[Tt]?[1-9][0-9]*", args[0]):
+		sys.exit('usage: master.py t-topic N "LABEL"')
+	_submod("ledger").t_topic(checks.item_number(args[0]), args[1])
 
 
 def cmd_t_list(name, args):

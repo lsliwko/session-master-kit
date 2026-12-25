@@ -38,7 +38,8 @@ import time
 
 from smk.base.errors import KitError
 from smk.base import platform_compat as PC
-from smk.ledger import revisions as R
+from smk.ledger import busy, revisions as R
+from smk.ledger.busy import transaction as _transaction
 
 SCHEMA = "3"
 PAST = 1 << 40
@@ -64,18 +65,6 @@ def _connect(db, readonly=False):
 	return con
 
 
-@contextmanager
-def _transaction(con):
-	"""BEGIN IMMEDIATE ... COMMIT; any error rolls back."""
-	con.execute("BEGIN IMMEDIATE")
-	try:
-		yield con
-	except BaseException:
-		con.execute("ROLLBACK")
-		raise
-	con.execute("COMMIT")
-
-
 def _create(con):
 	"""Tables of the schema."""
 	con.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
@@ -90,7 +79,9 @@ def _meta(con):
 	"""The meta table as a dict; {} for a database without it."""
 	try:
 		return {k: json.loads(v) for k, v in con.execute("SELECT k, v FROM meta")}
-	except sqlite3.OperationalError:
+	except sqlite3.OperationalError as ex:
+		if busy.is_busy(ex):
+			raise
 		return {}
 
 
@@ -262,7 +253,8 @@ def claims_transaction(db, wait):
 
 def ensure(path, db):
 	"""Create or rebuild the database when it is not usable; the caller holds the ledger lock."""
-	_open_writer(path, db).close()
+	with busy.refusal(path, db, BUSY_MS / 1000):
+		_open_writer(path, db).close()
 
 
 def _restore_order(path):
@@ -480,7 +472,9 @@ def _usable(db, path):
 		with closing(_connect(db, readonly=True)) as con:
 			meta = _meta(con)
 		return meta.get("schema") == SCHEMA and meta.get("ledger") == os.path.abspath(path)
-	except sqlite3.Error:
+	except sqlite3.Error as ex:
+		if busy.is_busy(ex):
+			raise	# a locked database is not a damaged one: it must not be moved aside or rebuilt
 		return None
 
 
@@ -505,9 +499,9 @@ def _open_writer(path, db):
 
 def publish(path, db, row=None, **fields):
 	"""revisions.publish with the database: sync, seal when due, append the line and flush it, then one transaction for the event
-	and its state."""
+	and its state. A database that stays busy: KitError and nothing is saved (smk.ledger.busy)."""
 	path = str(path)
-	with closing(_open_writer(path, db)) as con:
+	with busy.refusal(path, db, BUSY_MS / 1000) as write, closing(_open_writer(path, db)) as con:
 		data = sync(con, path, db)
 		if data == b"":
 			_finish_seal(con, path)
@@ -525,6 +519,7 @@ def publish(path, db, row=None, **fields):
 				_reorder(con, path)
 				_record(con, path, top)
 		raw = R.encode(row)
+		write.size = os.path.getsize(path) if os.path.exists(path) else 0
 		_append(path, data, raw)
 		with _transaction(con):
 			_apply(con, [(row, raw)])
@@ -548,7 +543,7 @@ def _finish_seal(con, path):
 def create_snapshot(path, db):
 	"""revisions.create_snapshot with the database brought along (under the caller's lock)."""
 	path = str(path)
-	with closing(_open_writer(path, db)) as con:
+	with busy.refusal(path, db, BUSY_MS / 1000, "run the command again"), closing(_open_writer(path, db)) as con:
 		sync(con, path, db)
 		if _finish_seal(con, path):
 			return True

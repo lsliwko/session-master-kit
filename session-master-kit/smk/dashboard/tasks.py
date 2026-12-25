@@ -178,6 +178,7 @@ def _collect_tasks_detail(task_usage=None, dependencies=None, workers=(), progre
 			item["answered_questions"] = wait.get("answered", [])
 			category = re.search(r"(?:^|; )category ([^;]+)", item["ledger"])
 			item["category"] = category.group(1) if category else ""
+			item["topic"] = fields.get("Topic", "")
 			item["fields"] = [{"key": k, "value": fields[k]} for k in field_order]
 			item["history"] = history_by_id.get(tid, [])
 			item["excerpt"] = task_tokens._task_excerpt(item)

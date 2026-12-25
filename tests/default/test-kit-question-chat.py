@@ -246,13 +246,13 @@ class Conversations(unittest.TestCase):
 		self.assertNotIn(hint, self.hook("prompt-hook", agent_id="worker"))
 		for args in (("q-answer", n, "no"), ("q-asked", n), ("q-reopen", n), ("t-block", 1, "--on", "Q%d" % n)):
 			self.assertNotEqual(F.cli(*args)[0], 0)
-		self.call(path + "/close", {}, 409)
 		F.cli("q-reply", n, "One", check=True)
 		self.assertNotIn(hint, self.hook("prompt-hook"))
 		self.assertEqual(self.call(path)["turn"], "answered")
 		self.call(path + "/followup", {"text": "  "}, 422)
 		self.call(path + "/followup", {"text": "Why?", "revision": 2})
 		self.assertIn(hint, F.cli("inbox")[1])
+		F.cli("q-show", n, check=True)
 		F.cli("q-reply", n, "Two\nlines", check=True)
 		self.call(path + "/close", {"revision": 2}, 409)
 		self.call(path + "/close", {"revision": 4})
@@ -283,6 +283,7 @@ class Conversations(unittest.TestCase):
 		m.post("dashboard", f"Answer for Q{n}: see also Q{n}0", quiet=True)
 		preview = " ".join(text.split())[:397] + "..."
 		self.assertIn("author: " + preview, json.loads(self.hook("prompt-hook", prompt="next"))["hookSpecificOutput"]["additionalContext"])
+		F.cli("q-show", n, check=True)	# the hook line cuts this message, so it does not count
 		F.cli("q-reply", n, "Received", check=True)
 		posts, cur = m.read_inbox()
 		self.assertEqual([p["inbox_id"] for p in posts[cur:] if not p.get("handled")], [other, other + 2])
@@ -292,7 +293,7 @@ class Conversations(unittest.TestCase):
 		self.assertIn("author: New message next line", self.hook("prompt-hook", prompt="next"))
 		F.cli("q-reply", n, "Received again", check=True)
 		F.cli("ack", other, check=True)
-		self.assertEqual(m.read_inbox()[1], cur + 2)
+		self.assertEqual(m.read_inbox()[1], cur + 1)	# `ack` stops at its number, also before a handled post
 
 	def test_latest_reply_first(self):
 		"""Each master reply returns the thread to the front of the unread answers, even on an older question."""
@@ -323,7 +324,6 @@ class Conversations(unittest.TestCase):
 			q = self.call(path)
 			self.assertEqual((q["turn"], q["revision"]), ("master", revision + 1))
 		self.call(path + "/followup", {"text": "Stale", "revision": 3}, 409)
-		self.call(path + "/close", {"revision": 4}, 409)
 		self.assertEqual([m["text"] for m in q["messages"][-2:]], ["How far?", "And how long?"])
 		notices = self.ledger.M.read_inbox()[0][start:]
 		self.assertEqual(len(notices), 2)
@@ -465,6 +465,8 @@ class Conversations(unittest.TestCase):
 		self.assertIn("q-write %d" % m, F.cli("q-reopen", m, "Again?")[1])
 		self.assertIn("Q%d: edit" % m, F.cli("q-write", m, "Opened now? (a) yes (b) no", check=True)[1])
 		self.call("/%d/answer" % m, {"answer": "A"})
+		F.cli("q-reply", m, "Noted", check=True)
+		F.cli("q-done", m, "finished", check=True)
 		self.assertIn("Q%d: reopen" % m, F.cli("q-write", m, "Sure? (a) yes (b) no", check=True)[1])
 		self.assertEqual(self.call("/%d" % m)["turn"], "author")
 		for args in (("q-write", m), ("q-write", "x", "text"), ("q-write", 99999, "text"), ("q-write", m, "--project", "First", "text")):

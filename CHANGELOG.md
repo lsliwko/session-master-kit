@@ -8,6 +8,88 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.4.0 - 2026-12-25
+
+### Added
+
+- `t-add --question N` links a task to a question and copies its topic; a task text that names exactly one question of the same project is linked the same way. `t-topic N "LABEL"` sets the topic of a task. Tasks show their topic, the filter finds it, and a topic change of a question reaches its linked tasks.
+- A topic selector beside the project selector of the **Questions** panel, saved with the view.
+- A finished question closes by itself after `questions.close_after_days` days (default 7, 0 = off).
+- UI tests of the dashboard decisions.
+- Collected wake-ups of the master (`task_loop.wake_batch_seconds`, default 300, 0 = off): ended agents and inbox posts share one window, opened by whichever comes first; at its end `inbox-wait` delivers all unread posts and the held agent launchers of the master exit (records are written at the real end). Author posts, STOP, live service failures, allowance or disk alarms and failed agents do not wait.
+- `agent-run --then JOB BRIEF_FILE KIND` (at most 4 jobs): the launcher starts the next job when the one before ended with `STATUS: DONE`, after checking master lock, no post with the word `stop` (any case), provider, allowance and disk again. A job ends well only when its report holds the line `QUESTIONS: none` and no other question line (agent briefs of the kit ask for it); a check that fails or cannot run ends the chain, and the master wakes once at the end of the chain. Only the master session starts a chain; a stop signal ends it.
+- `agent-run --group NAME`: the jobs of a group wake the master once, when the last one ends, or at once when one fails (the same rule as in a chain).
+- Task-loop posts that repeat the state of one task are shown as one line, and none is posted for a task whose agent was just started or ended.
+- Wake-ups of the master per hour, and those that brought nothing, are counted in `wake-hours.json` of the state folder.
+- `master.py q-topic` lists every topic used and sets the topic of a question.
+- `master.py proc-wait` takes `--file F --match REGEX` and `--timeout SECONDS`: one wait inside a command, which prints one line and ends with 0 when a PID ends or a line of the file matches, else with 3 after the time limit (default 540 s). The agent ground rules name it and ask for long output in a log file.
+- Claude agents started by the kit cut command output at 10,000 characters (`BASH_MAX_OUTPUT_LENGTH`, unless already set); a longer result shows only its first 2 KB, and the full output of a successful command stays in a file of the session.
+- `git_write_repos` (default empty): further repositories in which the claimed master may run single direct `git -C REPO add`, `commit -m`/`-F` (also `-q`) and `push origin HEAD:refs/heads/main` (or `push origin main`) calls while home has `"git": "commit"`. The repository's own config may hold only harmless keys and no hooks. Everything else stays refused; sub-agents cannot edit the settings files that hold the list.
+- Script buttons of questions: the master attaches them with `--action 'LABEL' SCRIPT [ARGS]` on `q-add` and `q-write`, or with `q-action`. The question dialog shows them in the row **Runs a script** with a Stop button. One run at a time; at its end one inbox post from `script-button` and one line in the question's chat.
+
+- Review findings in the ledger with a verdict: `master.py finding add|verdict|list`; `batch fault --file` and `batch drop`; the maintenance health part names closed reviews with findings that have no verdict.
+- Joint reviews cover at most `batch.review_group` (4) changes, one review order per group with the strict text of `templates/review-strict.md`; `batch review N --done` records the faults planted and caught per change, and `batch passed` needs them for every change.
+- The pre-compaction guard also checks that the handover names every running agent and task in progress (`precompact_guard.check_note`).
+
+### Changed
+
+- One button **Send** in the question dialog for every message.
+- An answer or a reply never closes a question; **Close question** is offered on every open one, and an answered question waits for the master. It stays in the open list, not the closed one, until it is closed.
+- The **Continuous** flag is gone from the dashboard; older ledgers read as before.
+- `q-done` is refused while the author wrote last and the message is neither handled (`q-handled`) nor replied to.
+- A plain read of a script named in `master_only_commands` (also of an added project) is no longer refused; running it stays refused, as is a read that writes a file.
+- `cut` counts as a plain read.
+- The **Questions** panel is one list without topic groups, sorted by status (Answered, Answer, unread, read, waiting for the master, closed), newest status change first. Search results keep their order.
+- A question you never wrote in shows **Answer**, not a green **Answered**.
+- A question keeps its "reply is there" mark when the master writes a second message after a reply.
+- A topic cannot hold control characters.
+- Every answered or closed question has a write box, whoever started it. After a follow-up on a question of the master it goes on as a conversation: the master replies with `q-write`, and **Close question** shows again.
+- The **Compactions** window has one table of all compactions, newest first, with a **Trigger** column and the count of each trigger in the headline; nothing is cut at 200, and `GET /compactions` without `limit` returns every entry.
+- After a follow-up on a reviewed approval, a new question of the master without new pictures is a plain one with its choices, not an approval.
+- Follow-ups on a question of the master are not exported as decisions.
+- An archived question shows no write box.
+- A question shows one label: a yellow **Waiting for master** while the master has the turn, or closed the question without a reply and without a handling record for your answer. The badge **not handled yet** is gone.
+- The question dialog shows the current exchange and the 4 before it, opens at its end, and keeps the place on a refresh and on **Show earlier messages**.
+- The "Review active tasks" reminder leaves blocked tasks out.
+- The reminder for a task without owner, update or block repeats with doubling pauses, up to 8 hours; a change of its progress state, of its progress update time or of its ledger status brings the first pause back, other changes of the task do not.
+- A `Start T...` post names only the tasks that are due: each task at most once per repeat time, also when the line was away in between. A `Start T...: dependencies closed.` reminder counts as that post.
+- `t-list` computes the token summary once.
+- The refusal of an unclear shell command that names a settings file says that it is not a plain read.
+- A shell command that names a settings file of the kit is refused when a word may turn into an option or into more than one word (also the zsh forms `$=x`, `$~x`, `$^x` and a quoted `"$@"`), when `python3 -m json.tool` gets a variable or pattern, and when it runs `code-search.py`, `doc-search.py`, `master.py` or `py_compile` on anything but the files of the installed kit. In such a command a kit script must be written as a plain path without links, a folder change must have one literal folder without `..` (and `popd` makes the folder unknown), `python3 -m json.tool` and `-m py_compile` need `-I` (`json.tool` at most one file name), a `printf` with anything but literal numbers behind its first word needs a literal format whose only conversions are `%s`, `%b`, `%q` and `%%`, an unquoted `$~name` is refused, an unquoted pattern in a `printf` is refused, a parameter with an index is refused also inside double quotes and here-documents, and a variable is the folder of git `-C` only before the subcommand. The same holds for `py_compile` in a command of an agent that names a module of the git setting or of commits: it needs `-I` and files of the installed kit.
+- After a `cd`, `pushd` or `popd` whose folder cannot be told (not one plain folder), a relative path counts as naming a settings file of the kit when it ends like that file. `..` behind a link is also followed as the shell takes it.
+- A command of the master that an assignment or `read <<<` keeps inside `$(...)`, backquotes or a glob qualifier counts as run.
+- `printf` with an option from a variable, or with a numeric format over a computed argument, does not count as a command that only prints text.
+- README links the technical report on arXiv first after the version; the smoke test checks that link.
+- A server no longer takes over the record or hook config of another project's running server and restores its own when lost, then taking in the waiting folder at once without running a request twice; `server --stop` ends only the recorded dashboard (`--all` for every one).
+- An agent process is never elected master.
+- Token records: the copy of the parent's records at the start of a forked Codex rollout is not counted again. Rows already recorded from such rollouts change only when the rollout still exists and is recorded again.
+- Token records: the transcripts of Claude Code workflow agents are recorded.
+- `report --by` names the reason when a table cannot be shown, and a spend report by task or task category says what its amounts count.
+
+### Fixed
+
+- A question the master replied to no longer shows as waiting after it closes; `q-show` of a master question closed by `q-done` ends with `Closed: REASON`.
+- `q-reply`, `q-write`, `q-reopen`, `q-handled`, `q-done` and `q-edit --text` no longer pass over an author message the session was not shown, also one saved between the command's read and its write: they print it and exit 1. `ack N` no longer moves the inbox cursor above N.
+- A ledger write on a database that stays locked past the busy timeout ends with one line and exit code 1 instead of a traceback, and the revision line it had appended is removed, so the command can be repeated without saving the change twice. A locked database is no longer taken for a missing or damaged one and rebuilt.
+- The token heat map labels its days with the one date format, and the dynamic notices of the Task Loop are marked as special conditions.
+- Antigravity CLI (`agy`) comes first in the README and instructions, with its install command; the Gemini CLI settings are marked as for older installs. The one-shot sub-agent command is `agy -p`, or `gemini -p` where only the Gemini CLI is installed (was always `gemini -p`). Setup also finds `agy` in `~/.gemini/bin`, and no longer takes `~/.gemini` alone as a Gemini CLI on a machine with Antigravity.
+- Antigravity: a native sub-agent (`conversationId` other than `rootConversationId`) is treated as an agent, not as the master: the agent guards apply to it, it gets no `MASTER INBOX`, reply reminders, watchdog lines or handovers at its start, and its `Stop` asks for nothing and leaves the master's stop chain alone. A payload without `rootConversationId` is read as before.
+- Antigravity: native sub-agents are listed with id, role, model and state (the transcripts carry no `cwd`; the launch result names the project), and a launch whose brief names a status file is registered with its id and model.
+- Antigravity: the compaction count and history come from the `CHECKPOINT` rows of the transcript (sizes approximate).
+- The Antigravity hook template has the `Stop` entry; an install or upgrade adds it to an existing `.agents/hooks.json`, a `Stop` entry of the user stays.
+- `context-tune --apply-gemini` and its texts say Gemini CLI only; inside an Antigravity session it writes only with `--settings FILE`.
+- `master.py claim` in a terminal that does not permit `ps` names that cause, also in a sandbox that refuses to probe a process.
+- The process of a started agent (`SMK_AGENT_JOB`) gets no `MASTER INBOX` from the context hook, unless the master lock names its session.
+- Antigravity: the message of an agent's first run and of a follow-up names the status file and its closing line; a follow-up that only asks a question could run three extra calls and end unfinished.
+- **Tasks** panel: a title does not share its row with the tags.
+- Server record: who writes it follows the owner file of the state folder, not the `state_dir` setting. A server that answers keeps its record except against the owner's server; another project's server leaves a missing, dead or silent record of an owned folder alone.
+- **Agent results** shows short numbers without a trailing `.0` (`35k`).
+- The "Refresh timed out" notice has a close button.
+
+### Upgrade notes
+
+- Going back to 15.3.0: the `finding` commands are not there, and findings and batch counts are ignored but kept (an upgrade shows them again). The Antigravity `Stop` entry stays in `.agents/hooks.json`, and the 15.3.0 stop hook treats the stop of a sub-agent as the master's: remove the entry there if sub-agents run. One notice that a list file was edited by hand can appear.
+
 ## 15.3.0 - 2026-12-24
 
 ### Added

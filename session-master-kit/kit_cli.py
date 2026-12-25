@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Command-line helper of the kit checkout: dashboard and update (Python 3.12+, standard library only).
 
-  python3 -I session-master-kit/kit_cli.py dashboard  [--dir PROJECT] [--port N] [--stop] [--foreground]
+  python3 -I session-master-kit/kit_cli.py dashboard  [--dir PROJECT] [--port N] [--stop [--all]] [--foreground]
   python3 -I session-master-kit/kit_cli.py update     [--dir PROJECT] [--sha256 HEX] [--no-pull] [--dry-run] [--no-self-test]
 
 PROJECT is the project the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory). dashboard runs the kit installed in PROJECT/session-master-kit/. update works from the kit checkout that contains this file: it
@@ -43,7 +43,7 @@ _KL = _kit_loader()
 PC = _KL.load("smk_platform_compat", os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py"), shared=True)
 
 from smk.dashboard import ownership  # noqa: E402
-from smk.session import server_guard  # noqa: E402
+from smk.session import server_client, server_guard  # noqa: E402
 
 KIT_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKOUT = os.path.dirname(KIT_DIR)
@@ -168,11 +168,34 @@ def stopped_marker(state):
 	return os.path.join(state, "dashboard.stopped")
 
 
+def _project_state(kit_dir, project, env):
+	"""The state folder of PROJECT as its kit reports it, or None."""
+	try:
+		out = subprocess.run([sys.executable, "-I", os.path.join(kit_dir, "dashboard.py"), "--startup-check", "--report"], env=env, cwd=project,
+		                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
+		return str(json.loads(out.strip().splitlines()[-1])["state"])
+	except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError):
+		return None
+
+
+def _recorded_only(found, kit_dir, project, env):
+	"""-> (the dashboards of FOUND that a plain --stop ends, the ports of the others). With several running ones only the one that
+	the server record names."""
+	script = os.path.join(kit_dir, "dashboard.py")
+	live = [(p, f) for p, f in found if ownership.state_of(ownership.read(f), p, project, script) != "dead"]
+	if len(live) < 2:
+		return found, []
+	state = _project_state(kit_dir, project, env)
+	rec = server_client.read_record(state) if state else None
+	port = rec["port"] if rec and os.path.realpath(str(rec.get("project"))) == os.path.realpath(project) else None
+	return [r for r in live if r[0] == port], [p for p, _ in live if p != port]
+
+
 def cmd_dashboard(args):
 	"""Start the dashboard detached (or stop it with --stop, or run it in this terminal with --foreground) and print its URL."""
-	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--foreground", "--takeover", "--own"))
+	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--all", "--foreground", "--takeover", "--own"))
 	if rest:
-		sys.exit("usage: dashboard [--dir PROJECT] [--port N] [--stop] [--foreground]")
+		sys.exit("usage: dashboard [--dir PROJECT] [--port N] [--stop [--all]] [--foreground]")
 	project = project_dir(opts.get("--dir"))
 	master = installed_master(project)
 	try:
@@ -198,7 +221,14 @@ def cmd_dashboard(args):
 						return 0
 					print("no dashboard of this project recorded")
 					return 1
-				code = max(_stop_dashboard(p, f, project) for p, f in found)
+				others = []
+				if port is None and not opts.get("--all"):
+					found, others = _recorded_only(found, kit, project, env)
+				code = max([_stop_dashboard(p, f, project) for p, f in found], default=1)
+				if others:
+					print("%s of this project on port %s not stopped; --stop --all stops every one, --port N one"
+					      % ("other dashboards" if found else "no dashboard is in the server record: dashboards",
+					         ", ".join(map(str, others))))
 				if not code and not opts.get("--takeover"):	# a stop by hand: the master services leave it stopped
 					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
 				return code
@@ -312,11 +342,11 @@ class _StartLog:
 
 
 def cmd_server(args):
-	"""Start the SMK server of a project (dashboard + API) or say that it runs; --stop stops it; --status only reports (exit 0 running,
+	"""Start the SMK server of a project (dashboard + API) or say that it runs; --stop stops the recorded one (--all: every one of the project); --status only reports (exit 0 running,
 	1 not running) and never starts one; every start attempt writes a start log."""
-	opts, rest = split_opts(args, ("--dir", "--port", "--reason"), ("--stop", "--start", "--quiet", "--status"))
+	opts, rest = split_opts(args, ("--dir", "--port", "--reason"), ("--stop", "--all", "--start", "--quiet", "--status"))
 	if rest or (opts.get("--status") and (opts.get("--stop") or opts.get("--start"))):
-		sys.exit("usage: server [--dir PROJECT] [--port N] [--stop | --status]")
+		sys.exit("usage: server [--dir PROJECT] [--port N] [--stop [--all] | --status]")
 	project = project_dir(opts.get("--dir"))
 	if opts.get("--status"):
 		try:
@@ -332,7 +362,7 @@ def cmd_server(args):
 		print("SMK server not running for %s" % project)
 		return 1
 	if opts.get("--stop"):
-		return cmd_dashboard(["--dir", project, "--stop"] + (["--port", opts["--port"]] if opts.get("--port") else []))
+		return cmd_dashboard(["--dir", project, "--stop"] + (["--port", opts["--port"]] if opts.get("--port") else []) + (["--all"] if opts.get("--all") else []))
 	log, quiet = _StartLog(project, opts.get("--reason")), bool(opts.get("--quiet"))
 
 	def fail(what, todo):
@@ -389,6 +419,8 @@ def cmd_server(args):
 	running = ownership.find(kit, project)
 	if running:
 		log.add("already running: pid %d port %d" % (running[1], running[0]))
+		if report.get("state"):	# its record and hook config may be gone or overwritten
+			log.add("server record: %s" % (server_client.republish(report["state"], running[0]),))
 		log.finish(True, "already running at http://127.0.0.1:%d (pid %d)" % (running[0], running[1]))
 		print("SMK server running at http://127.0.0.1:%d/v2/dashboard (pid %d)" % (running[0], running[1]))
 		return 0

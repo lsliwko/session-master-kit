@@ -2,6 +2,7 @@
 
 SETTINGS is the one list. An added project has them in its entry `projects.KEY`; without one it gets the neutral default, never the value
 of the home (INHERITED names the exceptions). A wrong value costs one warning line per process, never an error."""
+import os
 import re
 import sys
 
@@ -117,11 +118,25 @@ def _git(value):
 	return None, 'expected "read-only", "deny" or "commit"; read-only applies'
 
 
+def _folders(value):
+	"""(VALUE, None) for a list of absolute folder paths, else (None, problem); one wrong entry drops the whole list."""
+	if isinstance(value, (list, tuple)) and all(isinstance(v, str) and os.path.isabs(os.path.expanduser(v)) for v in value):
+		return value, None
+	return None, "expected a list of absolute folder paths; no repository is allowed"
+
+
 def _wait_minutes(value):
 	"""(VALUE, None) for minutes a batch waits, else (None, problem)."""
 	if type(value) in (int, float) and 0 <= value <= 525600:
 		return value, None
 	return None, "expected a number of minutes; the default applies"
+
+
+def _review_group(value):
+	"""(VALUE, None) for the number of changes one review covers, else (None, problem)."""
+	if type(value) is int and value > 0:
+		return value, None
+	return None, "expected a whole number above 0; the default applies"
 
 
 # name -> (value of an added project without it, check)
@@ -153,6 +168,7 @@ SETTINGS = {
 	"batch.max_minutes": (60, _wait_minutes),
 	"batch.max_lines": (2000, _wait_minutes),
 	"batch.review": (False, _switch),
+	"batch.review_group": (4, _review_group),
 	"batch.auto_check": (True, _switch),
 	"batch.check_test": (None, _command),
 	"batch.check_minutes": (10, _wait_minutes),
@@ -160,12 +176,13 @@ SETTINGS = {
 # settings of the home only that the guards read; checked like those above
 HOME_CHECKS = {"handover_file": (None, _text), "task_categories": (None, _texts), "question_categories": (None, _texts)}
 HOME_CHECKS["git"] = ("read-only", _git)	# the home and projects.KEY
+HOME_CHECKS["git_write_repos"] = ((), _folders)
 INHERITED = ("tooling.brief_write",)	# a habit of the one master, no path or tool of the home: without an own value the home's applies
 LISTS = ("master_only_commands", "protected_files", "pitfalls", "agent_env")	# read from the registry row
 OTHER_NAME = {"tooling.pitfalls": "pitfalls", "tooling.template": "brief_template"}	# older fields of projects.KEY
 # Settings that exist once, for the home, the machine or all agents. In projects.KEY they have no effect, so they are named.
 HOME_ONLY = (
-	"project_name", "devices", "state_dir", "hard_rules_file", "handover_file", "start_load", "todo_file", "brief", "brief_hook",
+	"git_write_repos", "project_name", "devices", "state_dir", "hard_rules_file", "handover_file", "start_load", "todo_file", "brief", "brief_hook",
 	"brief_hook_exempt_types", "agent_ground_rules", "agent_sandbox", "agent_lean_start", "agent_kind_tiers", "agent_api_keys", "general_settings",
 	"master_model", "model_tiers", "gate_dirs", "gate_install_command", "gate_flag", "context_cap", "context_cap_hook", "main_context",
 	"context_tuning", "end_by_name_check", "large_output_guard", "precompact_guard", "index_hints", "auto_reindex", "antigravity_shell_default", "feedback_ledger",

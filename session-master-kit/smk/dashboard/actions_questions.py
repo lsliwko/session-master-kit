@@ -53,17 +53,14 @@ def _question_writer(ticket, *, auto_export=False):
 		raise KitError(f"\n{ticket}:busy") from ex
 
 
-def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None, bookmark_new=False,
-                    continuous=None, continuous_new=False):
+def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None, bookmark_new=False):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
 	from smk.dashboard import api_core
 	env, _ = actions_core._master_env()
 	ticket = os.urandom(16).hex()
 	payload = [ticket, action, n, text, project, revision]
-	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None or bookmark_new \
-	        or continuous is not None or continuous_new:
-		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto, "bookmark_new": bookmark_new,
-		                "continuous": continuous, "continuous_new": continuous_new})
+	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None or bookmark_new:
+		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto, "bookmark_new": bookmark_new})
 	script = (
 		"import json, sys\n"
 		"sys.path.insert(0, sys.argv[1])\n"
@@ -91,14 +88,11 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"    elif action == 'read':\n"
 		"        ledger.set_question_read(n, options['read'], revision)\n"
 		"        print(json.dumps({'question_id': n, 'read': options['read']}))\n"
-		"    elif action == 'continuous':\n"
-		"        ledger.set_question_continuous(n, options['continuous'], revision)\n"
-		"        print(json.dumps({'question_id': n, 'continuous': options['continuous']}))\n"
 		"    elif action == 'export':\n"
 		"        topics, auto = submod('question_topics'), options.get('auto')\n"
 		"        try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
 		"        except OSError as ex: raise master.KitError('Could not export decisions: ' + str(ex))\n"
-		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')), continuous=bool(options.get('continuous_new')))}))\n"
+		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')))}))\n"
 	)
 	try:
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
@@ -124,8 +118,6 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 				data["read"] = read
 			if action == "bookmark":
 				data["bookmarked"] = bookmarked
-			if action == "continuous":
-				data["continuous"] = continuous
 			return True, data
 		if f"Q{n} saved. Inbox unavailable:" in err:
 			return True, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."}
@@ -141,7 +133,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		return True, {"question_id": n, "message": f"Q{n} closed."}
 	if action in ("answer", "review"):
 		return True, {"question_id": n, "message": proc.stdout.strip()}
-	if action in ("export", "bookmark", "task-bookmark", "read", "continuous"):
+	if action in ("export", "bookmark", "task-bookmark", "read"):
 		return True, json.loads(proc.stdout.splitlines()[-1])
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 

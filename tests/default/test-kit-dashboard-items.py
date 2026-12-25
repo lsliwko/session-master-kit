@@ -178,6 +178,8 @@ class Reopen(unittest.TestCase):
 		out = F.cli("q-write", number, "Another text (a) yes", check=True)[1]
 		self.assertNotIn("WARNING", out)	# it waits for the author: an edit
 		F.cli("q-answer", number, "a", check=True)
+		F.cli("q-reply", number, "Done", check=True)
+		F.cli("q-done", number, "finished", check=True)
 		out = F.cli("q-write", number, "Again? (a) yes", check=True)[1]
 		warning = "WARNING: Q%s is closed: this message reopens it and asks the author again." % number
 		self.assertIn(warning, out)
@@ -185,6 +187,7 @@ class Reopen(unittest.TestCase):
 		F.cli("q-answer", number, "a", check=True)
 		lf.append(F.ENV["MASTER_LEDGER_FILE"], {"kind": "q", "id": int(number), "event": "followup", "text": "One more"},
 		          {"kind": "q", "id": int(number), "event": "reply", "text": "Done."})
+		F.cli("q-show", number, check=True)	# the follow-up must have been shown before the next message
 		out = F.cli("q-write", number, "And again? (a) yes", check=True)[1]
 		self.assertIn("WARNING: Q%s is answered: this message reopens it and asks the author again." % number, out)
 
@@ -198,11 +201,12 @@ class Page(unittest.TestCase):
 	def test_03_question_row_button(self):
 		"""A question row has one button labeled and styled by whose turn it is."""
 		self.assertIn(':class="questionActionClass(q)"', PAGE)
-		self.assertIn(':title="q.turn === \'author\' ? \'Answer this question\' : questionUnreadReply(q) ? \'Read the master reply\' : \'Open conversation\'"', PAGE)
+		self.assertIn(':title="questionWantsAnswer(q) ? \'Answer this question\' : questionUnreadReply(q) ? \'Read the master reply\' : \'Open conversation\'"', PAGE)
 		self.assertIn('@click="openQuestion(q.id)" x-text="questionAction(q)"></button>', PAGE)
 		self.assertIn("questionUnreadReply(q) { return this.questionHasReply(q) && !q.read; },", APP)
-		self.assertIn("questionAction(q) { return q.turn === 'author' ? 'Answer' : this.questionHasReply(q) ? 'Answered' : this.questionState(q); },", APP)
-		self.assertIn("questionActionClass(q) { return q.turn === 'author' ? 'btn-primary' : !this.questionHasReply(q) ? 'btn-outline-secondary' : q.read ? 'btn-primary' : 'btn-success'; },", APP)
+		self.assertIn("questionWantsAnswer(q) { return q.turn === 'author' && !(q.author_wrote && this.questionUnreadReply(q)); },", APP)
+		self.assertIn("questionAction(q) { return this.questionWantsAnswer(q) ? 'Answer' : this.questionHasReply(q) ? 'Answered' : this.questionState(q); },", APP)
+		self.assertIn("questionActionClass(q) { return this.questionWaits(q) ? 'btn-yellow' : this.questionWantsAnswer(q) ? 'btn-primary' : !this.questionHasReply(q) ? 'btn-outline-secondary' : q.read ? 'btn-primary' : 'btn-success'; },", APP)
 
 	def test_04_model_and_token_tags_are_neutral(self):
 		"""Model and token tags in the task list use the neutral color."""
@@ -225,13 +229,11 @@ class Page(unittest.TestCase):
 		self.assertIn("A lock appears here while a session holds a file.", locks)
 		self.assertEqual(locks.count("No file locks."), 1)
 
-	def test_09_conversation_opens_at_the_latest_exchange(self):
-		"""A conversation opens at the latest exchange with earlier messages and details folded."""
-		self.assertIn("const all = this.modal.question.messages, last = all.map((m) => m.side).lastIndexOf('author');", APP)
-		self.assertIn("if (this.modal.showEarlier) return 0;", APP)
-		self.assertIn("return Math.max(0, last < 0 ? all.length - 1 : Math.min(last, all.length - 2));", APP)
-		self.assertIn("titleDraft: '', showEarlier: false });", APP)
-		self.assertIn('x-show="earlierMessages()" @click="modal.showEarlier = true"', PAGE)
+	def test_09_conversation_opens_at_the_latest_exchanges(self):
+		"""A conversation opens at its latest exchanges with earlier messages and details folded."""
+		self.assertIn("return starts[Math.max(0, starts.length - 5)];", APP)
+		self.assertIn("showEarlier: false, from: firstShownMessage(question.messages) });", APP)
+		self.assertIn('x-show="earlierMessages()" @click="showEarlierMessages()"', PAGE)
 		self.assertIn("x-text=\"'Show earlier messages (' + earlierMessages() + ')'\"", PAGE)
 		self.assertIn('x-for="(msg,i) in modal.question.messages.slice(earlierMessages())" :key="earlierMessages() + i"', PAGE)
 		folded = PAGE[PAGE.index("'Project and topic · ' + questionProject(modal.question)"):PAGE.index('role="log" aria-label="Conversation"')]
@@ -261,7 +263,7 @@ class Page(unittest.TestCase):
 		self.assertIn("<th>Model / kind</th><th>Runs / judged</th><th>Outcome</th><th>Median / notes</th>", narrow)
 		for piece in ('x-text="modelName(r.provider, r.model)"', 'x-text="r.kind"', "x-text=\"r.runs + ' / ' + r.judged\"",
 		              "x-for=\"k in ['good','fixed','partial','bad']\"", "cap(k) + ' ' + (r.judged ? Math.round(100 * r.shares[k]) + '%' : '–')",
-		              "(r.median_tokens == null ? '–' : fmtK(r.median_tokens) + ' tok') + ' · ' + (r.median_seconds == null ? '–' : fmtSeconds(r.median_seconds, false) + ' s')",
+		              "(r.median_tokens == null ? '–' : fmtAxisK(r.median_tokens) + ' tok') + ' · ' + (r.median_seconds == null ? '–' : fmtSeconds(r.median_seconds, false) + ' s')",
 		              ':title="r.median_tokens == null ? \'\' : Number(r.median_tokens).toLocaleString()"', 'x-if="r.notes.length"',
 		              ">Notes</summary><div x-text=\"r.notes.join(' · ')\">", 'class="models-outcome small"'):
 			self.assertIn(piece, narrow)
@@ -313,7 +315,7 @@ class Page(unittest.TestCase):
 		shown = restore[restore.index("addEventListener('shown.bs.modal'"):restore.index("{ once: true });")]
 		self.assertIn("if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;", shown)
 		self.assertIn("document.querySelector('#dlg .modal-body').scrollTop = s.scroll;", shown)
-		self.assertIn("await this.openQuestion(s.id, '', false);\n            if (s.showEarlier) this.modal.showEarlier = true;", restore)
+		self.assertIn("await this.openQuestion(s.id, '', false);\n            if (s.from != null) this.modal.from = s.from;\n            if (s.showEarlier) this.modal.showEarlier = true;", restore)
 		self.assertEqual(restore.count("scrollTop"), 1)
 
 	def test_state_buttons_stay_on_one_row(self):
@@ -321,8 +323,8 @@ class Page(unittest.TestCase):
 		self.assertIn("  .task-filter .btn-list { gap: 0; flex-wrap: nowrap; }\n  .task-filter .btn-list > .btn { padding-left: .5rem; padding-right: .5rem; }", CSS)
 
 	def test_tags_are_capitalised(self):
-		"""The Continuous and read state tags start with a capital letter."""
-		self.assertIn('title="Stays open until you untick Continuous">Continuous</span>', PAGE)
+		"""The read state tags start with a capital letter and no Continuous tag is left."""
+		self.assertNotIn(">Continuous<", PAGE)
 		self.assertIn("x-text=\"p.unread ? 'Unread' : 'Read'\"", PAGE)
 
 

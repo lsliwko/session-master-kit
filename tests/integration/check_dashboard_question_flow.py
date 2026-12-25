@@ -1,0 +1,416 @@
+"""One question through every state in the real Questions panel: its button and place after each step, then search order,
+last search order and bookmarks only.
+
+Headless Chrome is driven by a small Node script that evaluates the JavaScript sent to it; the steps are in Python.
+Skips without Node, Chrome or the CDN libraries of the page."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dash_lib as D  # noqa: E402
+
+DRIVER = r"""
+// Usage: node driver.mjs URL. Reads one JSON string of JavaScript per line, prints one JSON line with its value.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const chromePath = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
+if (!chromePath) { console.log('NOCHROME'); process.exit(0); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const profile = mkdtempSync(join(tmpdir(), 'smk-browser-'));
+const chrome = spawn(chromePath, ['--headless=new', '--use-mock-keychain', '--password-store=basic', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-background-networking', '--disable-gpu', '--window-size=1280,900', 'about:blank'], { stdio: 'ignore', detached: true });
+console.log(`CHROME ${chrome.pid} ${profile}`);
+const cleanup = () => {
+  try { process.kill(-chrome.pid, 'SIGKILL'); } catch (_) {}
+  try { rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); } catch (_) {}
+};
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { cleanup(); process.exit(1); });
+let ws, seq = 0;
+const pending = new Map();
+const send = (method, params = {}) => new Promise(r => { pending.set(++seq, r); ws.send(JSON.stringify({ id: seq, method, params })); });
+try {
+  let target;
+  for (const end = Date.now() + 90000; !target && chrome.exitCode === null && Date.now() < end;) {
+    await sleep(200);
+    try {
+      const port = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+      if (port) target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page');
+    } catch (_) {}
+  }
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise(r => ws.addEventListener('open', r));
+  ws.addEventListener('message', ev => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+  });
+  await send('Page.enable');
+  await send('Page.navigate', { url: process.argv[2] });
+  for await (const line of createInterface({ input: process.stdin })) {
+    const out = await send('Runtime.evaluate', { expression: JSON.parse(line), awaitPromise: true, returnByValue: true });
+    const failed = out.result?.exceptionDetails;
+    console.log(JSON.stringify(failed ? { error: failed.exception?.description || failed.text } : { value: out.result?.result?.value ?? null }));
+  }
+} finally {
+  try { process.kill(-chrome.pid, 'SIGKILL'); } catch (_) {}
+  await sleep(500);
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  process.exit(0);
+}
+"""
+
+VIEW = "Alpine.$data(document.body)"
+PANEL = """document.querySelector('[data-panel="questions"]')"""
+# The listed rows as the user sees them: number, button text and colour, and whether "Needs your choice" shows.
+ROWS = f"""[...{PANEL}.querySelectorAll('.list-group-item')].filter(e => e.offsetParent !== null && e.querySelector('a.fw-bold')).map(e => {{
+  const b = e.querySelector('.question-state button');
+  return [Number(e.querySelector('a.fw-bold').textContent.trim().split(' ')[0].slice(1)), b?.innerText.trim(),
+    ['btn-success', 'btn-primary', 'btn-yellow', 'btn-outline-secondary'].find(c => b?.classList.contains(c)), e.innerText.includes('Needs your choice')];
+}})"""
+
+GREEN = ["Answered", "btn-success", False]
+BLUE_READ = ["Answered", "btn-primary", False]
+WAITING = ["Waiting for master", "btn-yellow", False]
+
+
+class Page:
+	def __init__(self, process):
+		self.process = process
+
+	def js(self, expression):
+		self.process.stdin.write((json.dumps(expression) + "\n").encode())
+		self.process.stdin.flush()
+		answer = json.loads(self.process.stdout.readline())
+		assert "error" not in answer, answer["error"]
+		return answer["value"]
+
+	def wait(self, what, expression, expected, seconds=10):
+		"""Poll EXPRESSION until it gives EXPECTED."""
+		end = time.time() + seconds
+		while True:
+			value = self.js(expression)
+			if value == expected:
+				return
+			assert time.time() < end, "%s: expected %s, got %s" % (what, expected, value)
+			time.sleep(0.2)
+
+
+def _walk(page, f):
+	page.wait("page ready", f"!!window.Alpine && !!{VIEW}.panels && !!{PANEL}", True, 30)
+
+	def ask(text):
+		return int(f.ask(text, "home")[1].splitlines()[-1].split()[0].lstrip("Q"))
+
+	def master(*args):
+		time.sleep(1.1)	# status times have whole seconds
+		code, out = f.cli(*args)
+		assert code == 0, out
+
+	def user(n, action, body):
+		time.sleep(1.1)
+		page.js(f"api('POST', '/questions/{n}/{action}', {json.dumps(body)}).then(() => true)")
+
+	before = ask("Walk neighbour read")
+	time.sleep(1.1)
+	walked = ask("Walk question")
+	time.sleep(1.1)
+	waiting = ask("Walk neighbour waiting")
+	ids = [before, walked, waiting]
+
+	def neighbour_replies():
+		master("q-reply", str(before), "Done.")
+		master("q-read", str(before))
+
+	def check(step, order, button):
+		"""The three rows in ORDER, the walked one with BUTTON."""
+		page.js(f"{VIEW}.refresh()")
+		mine = f"{ROWS}.filter(r => {json.dumps(ids)}.includes(r[0]))"
+		page.wait(step + " place", f"{mine}.map(r => r[0])", order)
+		if walked in order:
+			page.wait(step + " button", f"{mine}.find(r => r[0] === {walked}).slice(1)", button)
+
+	def close_window(step):	# a click during the fade-in is ignored: click until the window is gone
+		page.wait(step + " closed", "(document.querySelector('.modal.show .btn-close')?.click(), !document.querySelector('.modal.show, .modal-backdrop'))", True)
+
+	def open_it(step, order=None):
+		time.sleep(1.1)
+		if order:	# with every later read of the lists held back, the page alone moves the row
+			page.js("(() => { const held = window.heldApi = window.api, gate = new Promise(go => { window.openGate = go; }); window.api = (m, path, ...rest) => m === 'GET' && !(path.startsWith('/questions/') && path.split('/').length === 3) "
+			        "? gate.then(() => held(m, path, ...rest)) : held(m, path, ...rest); return true; })()")
+		page.js(f"[...{PANEL}.querySelectorAll('a.fw-bold')].find(a => a.textContent.trim().startsWith('Q{walked} ')).click()")
+		page.wait(step + " window", f"{VIEW}.modal.kind", "question")
+		page.wait(step + " receipt", f"{VIEW}.questionRow({walked})?.read", True)
+		if order:
+			page.wait(step + " place at once", f"{ROWS}.filter(r => {json.dumps(ids)}.includes(r[0])).map(r => r[0])", order)
+			page.js("(() => { window.api = window.heldApi; window.openGate(); return true; })()")
+		close_window(step)
+
+	neighbour_replies()
+	check("start", [before, waiting, walked], WAITING)
+	master("q-reply", str(walked), "Here it is.")
+	check("reply", [walked, before, waiting], GREEN)
+	user(before, "followup", {"text": "Again"})	# the master can reply only after it
+	neighbour_replies()
+	check("neighbour replied again", [walked, before, waiting], GREEN)
+	open_it("open", [before, walked, waiting])
+	check("open", [before, walked, waiting], BLUE_READ)
+	user(walked, "followup", {"text": "More"})
+	check("user writes", [before, walked, waiting], WAITING)
+	master("q-reply", str(walked), "--ask", "Which? (a) one (b) two")
+	check("asked to choose", [walked, before, waiting], ["Answered", "btn-success", True])
+	open_it("open the choice")
+	check("choice read", [walked, before, waiting], ["Answer", "btn-primary", True])
+	user(walked, "answer", {"answer": "a"})
+	check("answer", [before, walked, waiting], WAITING)
+	master("q-handled", str(walked))
+	check("handled", [walked, before, waiting], WAITING)
+	master("q-reply", str(walked), "Noted.")
+	check("reply again", [walked, before, waiting], GREEN)
+	user(walked, "close", {})
+	check("close", [before, waiting], None)
+	page.js(f"{VIEW}.showClosed = true")
+	page.wait("closed only", f"{ROWS}.filter(r => r[0] === {walked}).map(r => r[1])", ["Closed"])
+	page.js(f"{VIEW}.showClosed = false")
+	master("q-reopen", str(walked))
+	check("reopen", [walked, before, waiting], ["Answer", "btn-primary", False])
+
+	numbers = f"{ROWS}.map(r => r[0])"
+	page.js(f"(async () => {{ const v = {VIEW}; v.openQuestionSearch(); v.modal.query = 'Walk neighbour waiting question read'; await v.searchQuestions(); return true; }})()")
+	found = page.js(f"{VIEW}.questionSearch.items.map(q => q.id)")
+	assert set(ids) <= set(found), "search finds %s" % found
+	close_window("search")
+	page.wait("search order", numbers, found)
+	last = f"""[...{PANEL}.querySelectorAll('label')].find(e => e.innerText.trim() === 'Last search').querySelector('input')"""
+	page.js(f"{last}.click()")
+	page.wait("normal list again", f"{numbers}.filter(n => {json.dumps(ids)}.includes(n))", [walked, before, waiting])
+	page.js(f"{last}.click()")
+	page.wait("last search order", numbers, found)
+	page.js(f"{last}.click()")
+	page.js(f"api('PATCH', '/questions/{before}/bookmark', {{bookmarked: true}}).then(() => {VIEW}.refresh())")
+	page.js(f"""[...{PANEL}.querySelectorAll('label')].find(e => e.innerText.trim() === 'Bookmarks only').querySelector('input').click()""")
+	page.wait("bookmarks only", numbers, [before])
+
+
+BODY = "document.querySelector('#dlg.show .question-body')"
+SHOWN = f"[...document.querySelectorAll('#dlg.show .question-message .md')].map(e => e.textContent.trim().split(' ')[0])"
+AT_END = f"(b => b.scrollHeight > b.clientHeight && b.scrollHeight - b.scrollTop - b.clientHeight < 3)({BODY})"
+EARLIER = f"[...{BODY}.querySelectorAll('[role=log] > button')].filter(b => b.offsetParent).map(b => b.textContent.trim())"
+# the dialog header: its state label and whether it is the yellow one
+STATE = """(h => [h.querySelector('.question-row > span.small').textContent.trim(), h.querySelector('.question-row > span.small').classList.contains('bg-yellow-lt'),
+  h.innerText.includes('not handled')])(document.querySelector('#dlg.show .question-header'))"""
+BUTTONS = """[...document.querySelectorAll('#dlg.show .modal-footer button')].filter(b => b.offsetParent).map(b => b.textContent.trim())"""
+
+
+def _open(page, n):
+	page.js(f"{VIEW}.openQuestion({n}).then(() => true)")
+	page.wait("Q%d window" % n, f"!!document.querySelector('#dlg.show .question-message') && {VIEW}.modal.question.id", n)
+	time.sleep(0.5)
+
+
+def _close(page):
+	page.wait("window closed", "(document.querySelector('.modal.show .btn-close')?.click(), !document.querySelector('.modal.show, .modal-backdrop'))", True)
+
+
+def _send(page, text):
+	"""Type TEXT into the write box of the open dialog and press its send button."""
+	page.js(f"(t => {{ t.value = {json.dumps(text)}; t.dispatchEvent(new Event('input')); return true; }})(document.querySelector('#dlg.show textarea[aria-label=Message]'))")
+	page.wait("send ready", "!document.querySelector('#dlg.show .modal-footer .btn-primary').disabled", True)
+	page.js("(document.querySelector('#dlg.show .modal-footer .btn-primary').click(), true)")
+
+
+def _master_question(page, f):
+	"""A question of the master: answered, followed up from the dialog, replied to."""
+	def cli(*args):
+		code, out = f.cli(*args)
+		assert code == 0, out
+		return out
+
+	def row(n):
+		return f"{ROWS}.filter(r => r[0] === {n}).map(r => r.slice(1, 3))"
+
+	def refresh():
+		page.js(f"{VIEW}.refresh()")
+
+	n = int(cli("q-add", "Walk own question (a) left (b) right", "--title", "Walk own", "--default", "a", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
+	page.js(f"api('POST', '/questions/{n}/answer', {{answer: 'a'}}).then(() => true)")
+	refresh()
+	page.wait("answered, not handled", row(n), [WAITING[:2]])
+	page.wait("no badge in the list", f"{PANEL}.innerText.includes('not handled')", False)
+	_open(page, n)
+	page.wait("yellow in the dialog", STATE, ["Waiting for master", True, False])
+	_close(page)
+	cli("q-handled", str(n))
+	refresh()
+	page.wait("handled, no reply yet: still with the master", row(n), [WAITING[:2]])
+	cli("q-done", str(n), "noted")
+	refresh()
+	page.wait("closed by the master", row(n), [])
+	_open(page, n)
+	page.wait("write box of a closed master question", "!!document.querySelector('#dlg.show textarea[aria-label=Message]')?.offsetParent", True)
+	_send(page, "Why that?")
+	page.wait("dialog stays with the follow-up", SHOWN + ".slice(-1)[0]", "Why")
+	page.wait("waiting after the follow-up", STATE, ["Waiting for master", True, False])
+	_close(page)
+	cli("q-reply", str(n), "Because it is shorter.")
+	refresh()
+	page.wait("replied", row(n), [GREEN[:2]])
+	page.js(f"{VIEW}.openQuestion({n}).then(() => true)")
+	page.wait("close offered", BUTTONS, ["Close question", "Send"])
+	_close(page)
+	replied = int(cli("q-add", "Walk replied question", "--title", "Walk replied", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
+	page.js(f"api('POST', '/questions/{replied}/answer', {{answer: 'yes'}}).then(() => true)")
+	cli("q-write", str(replied), "Done.")
+	refresh()
+	page.wait("replied without a handling record", row(replied), [GREEN[:2]])
+	_open(page, replied)
+	page.wait("answered in the dialog", STATE, ["Answered", False, False])
+	_close(page)
+	cli("q-done", str(replied), "finished")	# replied, the answer not handled: closed, not waiting
+	refresh()
+	page.wait("closed after a reply leaves the list", row(replied), [])
+	page.js(f"{VIEW}.showClosed = true")
+	page.wait("closed after a reply reads Closed", f"{ROWS}.filter(r => r[0] === {replied}).map(r => r[1])", ["Closed"])
+	page.js(f"{VIEW}.showClosed = false")
+	_open(page, replied)
+	page.wait("closed after a reply, in the dialog", STATE, ["Closed", False, False])
+	_close(page)
+	unreplied = int(cli("q-add", "Walk unreplied question", "--title", "Walk unreplied", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
+	page.js(f"api('POST', '/questions/{unreplied}/answer', {{answer: 'yes'}}).then(() => true)")
+	page.js(f"api('POST', '/questions/{unreplied}/close', {{}}).then(() => true)")
+	refresh()
+	page.wait("closed by the user without a reply: still waiting", row(unreplied), [WAITING[:2]])
+	cli("q-handled", str(replied))
+	cli("q-read", str(replied))
+	assert "archived 0 closed" not in cli("archive-state", "--older-than", "0")
+	refresh()
+	_open(page, replied)
+	page.wait("an archived question has no write box", "!!document.querySelector('#dlg.show textarea[aria-label=Message]')?.offsetParent", False)
+	page.wait("and no Send", BUTTONS, [])
+	_close(page)
+
+
+def _long_question(page, f):
+	"""Seven exchanges: the last five show, the dialog opens at its end, keeps the place on a refresh and on unfolding."""
+	def cli(*args):
+		code, out = f.cli(*args)
+		assert code == 0, out
+
+	def text(word):
+		return word + " says\n\n" + "\n\n".join("line %d of the message" % i for i in range(6)) + "\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+
+	n = int(f.ask(text("q0"), "home")[1].splitlines()[-1].split()[0].lstrip("Q"))
+	def script_line(number, word):
+		code = "import sys; sys.path.insert(0, %r); import master; master._submod('ledger').ledger_append([%r])" % (
+			f.KIT, {"kind": "q", "id": number, "event": "script_result", "script_run": word, "text": word})
+		subprocess.run([sys.executable, "-I", "-c", code], env=f.ENV, cwd=f.PROJ, check=True)
+
+	def follow(word):
+		page.js(f"api('POST', '/questions/{n}/followup', {{text: {json.dumps(text(word))}}}).then(() => true)")
+
+	for i in range(7):
+		if i:
+			follow("q%d" % i)
+		if i == 4:	# a script ends between two messages of the user: both stay one exchange
+			time.sleep(1.1)
+			script_line(n, "s4 says")
+			time.sleep(1.1)
+			follow("q4b")
+		cli("q-reply", str(n), text("r%d" % i))
+	page.js(f"{VIEW}.refresh()")
+	_open(page, n)
+	five = ["%s%d" % (side, i) for i in range(2, 7) for side in "qr"]
+	five[five.index("r4"):five.index("r4")] = ["s4", "q4b"]
+	page.wait("current exchange and four before it", SHOWN, five)
+	page.wait("earlier messages counted", EARLIER, ["Show earlier messages (4)"])
+	page.wait("opens at the end", AT_END, True)
+	grow = f"({BODY}.querySelector('[role=log]').insertAdjacentHTML('beforeend', '<div style=\"height:300px\"></div>'), true)"
+	page.js(grow)	# what a late picture or text does
+	page.wait("still at the end after late drawing", AT_END, True)
+	_close(page)
+	_open(page, n)
+	page.wait("opens at the end once more", AT_END, True)
+	page.js(f"(b => {{ b.dispatchEvent(new WheelEvent('wheel')); b.scrollTop = 120; return true; }})({BODY})")
+	page.js(grow)
+	time.sleep(0.5)
+	assert page.js(BODY + ".scrollTop") == 120, "after the user scrolled, drawing moves nothing"
+	_close(page)
+	_open(page, n)
+	page.wait("untouched dialog at its end", AT_END, True)
+	top = page.js(BODY + ".scrollTop")
+	cli("q-reopen", str(n), text("again"))
+	page.js(f"{VIEW}.refresh()")
+	page.wait("refresh shows the new message", SHOWN, five + ["again"])
+	time.sleep(0.5)
+	assert page.js(BODY + ".scrollTop") == top, "a refresh keeps the place, also before the user did anything"
+	_send(page, "more from me")
+	page.wait("a new exchange under an open dialog folds nothing away", SHOWN, five + ["again", "more"])
+	page.wait("same earlier messages", EARLIER, ["Show earlier messages (4)"])
+	first = f"Math.round([...document.querySelectorAll('#dlg.show .question-message')].find(e => e.textContent.includes('q2 says')).getBoundingClientRect().top)"
+	page.js(f"({BODY}.scrollTop = 40, true)")
+	before = page.js(first)
+	page.js(f"({BODY}.querySelector('[role=log] > button').click(), true)")
+	page.wait("all messages", SHOWN, ["q0", "r0", "q1", "r1"] + five + ["again", "more"])
+	time.sleep(0.5)
+	assert abs(page.js(first) - before) <= 2, "unfolding keeps the reader at the same message: %s, was %s" % (page.js(first), before)
+	_close(page)
+	_open(page, n)	# a second opening starts folded and at the end again
+	page.wait("folded again", EARLIER, ["Show earlier messages (6)"])
+	page.wait("at the end again", AT_END, True)
+	_close(page)
+
+
+def check_question_flow():
+	"""Button and place of one question after each change, search order, last search order, bookmarks only."""
+	node = shutil.which("node")
+	if not node:
+		return "SKIP", "node not installed"
+	import itlib
+	f = D.fixture()
+	D.stop_server()
+	path = os.path.join(itlib.TMP, "question_flow_browser.mjs")
+	with open(path, "w", encoding="utf-8") as stream:
+		stream.write(DRIVER)
+	process = timer = profile = None
+	try:
+		process = itlib.spawn([node, path, D.server() + "/"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+		timer = threading.Timer(240, itlib.kill, (process,))
+		timer.start()
+		line = process.stdout.readline().decode("utf-8", "replace").split()
+		if line[:1] == ["NOCHROME"]:
+			return "SKIP", "Chrome not installed"
+		pid, profile = int(line[1]), line[2]
+		page = Page(process)
+		loaded = "new Promise(r => { const end = Date.now() + 20000; const look = () => window.Alpine ? r(true) : Date.now() > end ? r(false) : setTimeout(look, 200); look(); })"
+		time.sleep(1)
+		if not page.js(loaded):
+			return "SKIP", "CDN libraries not loaded"
+		_walk(page, f)
+		page.js(f"""(() => {{ for (const t of ['Bookmarks only', 'Last search']) {{ const box = [...{PANEL}.querySelectorAll('label')].find(e => e.innerText.trim() === t)?.querySelector('input'); if (box?.checked) box.click(); }} return true; }})()""")
+		_master_question(page, f)
+		_long_question(page, f)
+		process.stdin.close()
+		process.wait(15)
+		return "PASS", "every step, search order, last search order, bookmarks only, a followed-up master question, a long conversation"
+	except (AssertionError, ValueError) as ex:
+		return "FAIL", str(ex)[:600]
+	finally:
+		if timer:
+			timer.cancel()
+		if process and process.poll() is None:
+			itlib.kill(process)
+			if profile:
+				D.tkit.signal_fixture(pid, 9, profile, group=True)
+				shutil.rmtree(profile, ignore_errors=True)
+		D.stop_server()
+
+
+check_question_flow.time_limit = 300
+
+CHECKS = [("dashboard_browser_question_flow", check_question_flow)]

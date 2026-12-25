@@ -115,6 +115,7 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	# Determine open vs closed state & closing timestamps for each (kind, id)
 	state = {}
 	closed_ts = {}
+	staying = set()
 	for ev in events:
 		k = ev.get("kind")
 		if ev.get("event") == "watermark":
@@ -131,15 +132,17 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 			state[key] = "conversation"  # author conversations stay available for follow-ups
 		elif state.get(key) == "conversation":
 			continue
-		elif e in ("add", "reopen"):
-			state[key] = "open"
+		elif e in ("add", "reopen") or e == "answer" and ev.get("stays") or e == "followup" and key in staying:
+			state[key] = "open"	# an answered question stays until it is closed
 			closed_ts.pop(key, None)
-		elif e in ("done", "answer", "superseded"):
+			if e == "answer":
+				staying.add(key)
+		elif e in ("done", "answer", "superseded") or e == "close" and key in staying:
 			state[key] = "closed"
 			closed_ts[key] = ev.get("date") or ev.get("ts") or ""
 
 	arch_keys = set()
-	pending = {ev["id"] for ev in L.unhandled_answers(events)} | L.continuous_questions(events)	# continuous questions stay in the ledger
+	pending = {ev["id"] for ev in L.unhandled_answers(events)} | L.continuous_questions(events)	# flagged questions of older ledgers stay
 	for key, st in state.items():
 		if st != "closed" or (key[0] == "q" and key[1] in pending):
 			continue

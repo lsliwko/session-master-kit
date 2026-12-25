@@ -65,6 +65,8 @@ def _agent_tags(entry, state, cache):
 		if entry.get("worker_pid"):
 			tags += f" [worker pid {entry['worker_pid']}]"
 		tags += "".join(f" [device: {name}]" for name in devices.devices_for_agent(entry, cache))
+	if entry.get("wake"):
+		tags += f" [{entry['wake']}]"
 	return tags
 
 

@@ -5,9 +5,8 @@ import re
 import sys
 from smk.base import bounds
 from smk.base.errors import KitError
-from smk.base import facts_cache
+from smk.base import facts_cache, once, task_waits
 from smk.base import timefmt
-from smk.base import task_waits
 from smk.base import platform_compat as PC
 from smk.ledger import host
 from smk.ledger import places
@@ -38,7 +37,7 @@ def _load_model_quality(path):
 		sys.dont_write_bytecode = prev
 
 
-def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None, after=None, reuse_brief=False, before_add=None, est=None, recurring_owner=None):
+def t_add(task, title, source="user", added=None, category=None, batch=None, project=None, only_provider=None, after=None, reuse_brief=False, before_add=None, est=None, recurring_owner=None, question=None):
 	"""category, batch (10.2.0): optional ledger fields (ledger mode). project (10.9.0): target project label; default
 	MASTER_TASK_PROJECT, then the configured home name for home tasks. only_provider: the provider that may run the task (ledger mode).
 	AFTER is a dependency list stored atomically with the new task.
@@ -53,8 +52,7 @@ def t_add(task, title, source="user", added=None, category=None, batch=None, pro
 	if est:
 		ev["_est"] = est
 	ev.update({k: v for k, v in (("category", category), ("batch", batch), ("only_provider", only_provider)) if v})
-	if after is not None:
-		ev["on"] = field_cmds._task_wait_refs(after)
+	field_cmds.complete_new_task(ev, after, question)
 	n = append.ledger_append([ev], new_kind="t", reuse_brief_task=reuse_brief, before_add=before_add, recurring_owner=recurring_owner)
 	views.write_view("t")
 	if not reuse_brief:
@@ -128,6 +126,7 @@ def list_task_waits():
 
 
 @facts_cache.on()
+@once.reads()	# one token summary for the view check, the replay and the list
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False, joint={}):	# joint: {task number: state of its joint review}, read only
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 
@@ -213,6 +212,7 @@ def t_list(show_all=False, full=False, project=None, paused_only=False, unassign
 			      + (f"- {hint}\n" if hint else "") + (f"- {joint[tid]}\n" if tid in joint else ""))
 		else:
 			print(f"T{entries.t_num(e)} [{'blocked' if block else state}] {entries.q_title(e)} | {entries.q_field(e, 'Task')[:110]}"
+			      + (f" | topic: {entries.q_field(e, 'Topic')}" if entries.q_field(e, "Topic") else "")
 			      + (f" | +{entries.amendment_count(e)} extra instructions (t-show {entries.t_num(e)})" if entries.amendment_count(e) else "")
 			      + (f" | only provider {bound[entries.t_num(e)]}" + (f", BLOCKED: {block}" if block else "") if bound.get(entries.t_num(e)) else "") + tok(e) + summary
 			      + (" | " + hint if hint else "") + (" | " + joint[tid] if tid in joint else ""))

@@ -31,7 +31,9 @@ def archived_questions(ids, threads=None):
 	events = archived_question_events(ids)
 	if threads is not None:
 		threads.update(replay.question_threads(events))
-	return {replay.q_num(block): block for block in replay.ledger_replay("q", events)[1]}
+	conversations = {}
+	closed = replay.ledger_replay("q", events, author=conversations)[1]
+	return {**conversations, **{replay.q_num(block): block for block in closed}}
 
 
 def archived_task_events(ids):

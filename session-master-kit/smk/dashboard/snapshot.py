@@ -258,9 +258,9 @@ def agent_output(name):
 	return dict(metrics_output.agent_output_tail(src["transcript"], src["status"]), name=name, generated_at=timefmt.format_local())
 
 
-def compaction_history(key, limit=100):
+def compaction_history(key, limit=None):
 	"""Compactions of the session KEY ("master" or "agent:<name>") of the context panel, newest first, with a summary; None when
-	the session is unknown or its provider keeps no history. LIMIT caps the entries listed (the summary covers all of them)."""
+	the session is unknown or its provider keeps no history. LIMIT, when given, caps the entries listed (the summary covers all of them)."""
 	src = snapshot_cache.source("compaction", key)
 	if not src:
 		shared_snapshot()
@@ -283,4 +283,4 @@ def compaction_history(key, limit=100):
 	           "approximate": any(e["approximate"] for e in pairs),
 	           "kinds": {kind: sum(e["kind"] == kind for e in entries) for kind in ("auto", "self", "manual", "unknown")}}
 	entries.reverse()
-	return {"session": key, "provider": src[0], "summary": summary, "entries": entries[:limit], "truncated": len(entries) > limit}
+	return {"session": key, "provider": src[0], "summary": summary, "entries": entries[:limit], "truncated": limit is not None and len(entries) > limit}

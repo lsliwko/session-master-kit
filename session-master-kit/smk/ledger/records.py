@@ -31,7 +31,7 @@ def _task(put, current, ref, action, body):
 		task.update(body, stage="open", after=body.get("on", []))
 		task.pop("on", None)
 	elif action in ("set", "block"):
-		for key in ("title", "text", "project", "only_provider", "project_id", "category", "pref_provider", "pref_model", "importance"):
+		for key in ("title", "text", "project", "only_provider", "project_id", "category", "pref_provider", "pref_model", "importance", "topic"):
 			if key in body:
 				task[key] = body[key]
 	elif action in STAGES:
@@ -112,8 +112,9 @@ def _question(state, put, get, ref, action, body):
 				old = get(task)
 				if old and ref in old.get("after", []):
 					put[task] = dict(old, after=[r for r in old["after"] if r != ref])
-		elif action in ("ask", "followup") or (action == "answer" and q.get("starter") == "author"):
+		elif action in ("ask", "followup") or (action == "answer" and (q.get("starter") == "author" or q.get("chat") or body.get("stays"))):
 			q["turn"] = "master"
+			q["chat"] = True
 		else:
 			q["turn"] = "answered" if action == "reply" else "closed"
 		if action == "answer" and q.get("last"):

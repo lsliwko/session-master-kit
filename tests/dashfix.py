@@ -66,6 +66,9 @@ def cli(*args, check=False):
 				entry.pop("worker_lstart", None)
 		scope = changed_files({path: json.dumps(entries)})
 	with scope:
+		if args and args[0] in ("q-reply", "q-write", "q-reopen", "q-handled", "q-done"):	# a master reads a question before it writes
+			for number in str(args[1]).split(","):
+				fixture_cli.run([sys.executable, "-I", MASTER, "q-show", number], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
 		r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
 	out = (r.stdout + r.stderr).decode("utf-8", "replace").replace("\r\n", "\n")	# Windows consoles end lines with CR LF
 	if check and r.returncode:

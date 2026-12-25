@@ -38,6 +38,25 @@ def _asks_author(ev):
 	return bool(ev.get("text") and (ev["event"] == "reopen" or (ev["event"] == "reply" and ev.get("ask"))))
 
 
+def plain_approvals(events):
+	"""Numbers of the approvals whose current prompt is a plain one: after a follow-up of the user the master asked without new pictures."""
+	talked, plain = set(), set()	# TALKED: a follow-up and no picture since
+	for ev in events:
+		if ev.get("kind") != "q" or not str(ev.get("id")).isdigit():
+			continue
+		n = int(ev["id"])
+		if ev.get("event") == "followup":
+			talked.add(n)
+		if ev.get("pictures"):
+			talked.discard(n)
+		if _asks_author(ev):
+			if n in talked:
+				plain.add(n)
+			else:
+				plain.discard(n)
+	return plain
+
+
 def task_facts(events, now=None):
 	"""{task number: dict} of the optional task fields: project, category, outcome (+ by/of), rework [reasons], spend {provider: [usd, requests,
 	redos]}, waits (closed seconds per reason), waiting (open reasons), links (Q ids, demos, reviews), size [files, plus, minus, assets],
@@ -77,6 +96,10 @@ def task_facts(events, now=None):
 			for k in keys:
 				if ev.get(k):
 					f[k] = ev[k]
+			if "topic" in ev:
+				f["topic"] = ev["topic"]
+			if e == "add":	# a task added with the question it comes from
+				f["q"].extend(q for q in ev.get("q") or () if q not in f["q"])
 			if ev.get("only_provider"):	# a task bound to one provider; the value "none" clears the binding
 				if ev["only_provider"] == "none":
 					f.pop("only_provider", None)
@@ -167,7 +190,7 @@ def q_facts(events):
 	reasks [reasons of q-asked repeats], asks (count), answer_type, cost [tokens, usd], rules [docs], asked_at, answered_at, batch, kit."""
 	out = {}
 	for ev in events:
-		if ev.get("kind") != "q" or ev.get("event") in ("bookmark", "read"):
+		if ev.get("kind") != "q" or ev.get("event") in ("bookmark", "read", "script", "script_result"):
 			continue
 		try:
 			n, e = int(ev["id"]), ev["event"]

@@ -81,7 +81,7 @@ def tokens_report(days=None, project_id=None):
 
 # ---- report (10.2.0) ----
 # `report [--days D] [--by SECTION] [--metric tokens|time|usd] [--top N] [--md]`: what consumes tokens / time / spend. Sources: the
-# token ledger (token-ledger.jsonl: agents, kind, model, seconds), the tasks/questions ledger (task tokens/time/spend/waits/rework,
+# agent runs of the tasks ledger (agents, kind, model, seconds), the tasks/questions ledger (task tokens/time/spend/waits/rework,
 # question provenance and answer types) and the stats ledger (session-stats.jsonl: per transcript tools, activities, targets with
 # cost weight = result tokens x later requests, and tool-call seconds). With --days D every table compares with the D days before.
 REPORT_SECTIONS = ("task", "category", "kind", "model", "provider", "kit", "activity", "tool", "file", "questions", "estimates")
@@ -539,16 +539,25 @@ def report(days=None, by=None, metric="tokens", top=10, md=False):
 			           "`master.py stats record --all` re-reads the transcripts that still exist")
 	elif by in ("task", "questions"):
 		out.extend(_outcome_lines(rates, by))
+	if metric == "usd" and by in (None, "task", "category"):
+		out.append("note: spend by task and task category counts only agent runs linked to a task, their fresh tokens at the input price; "
+		           "all recorded transcripts with cache reads and output: --by provider")
 	n_head = len(out)	# overview lines (all go into the markdown file)
 	tables = []
 	for s in sections:
 		m = "count" if s == "questions" else metric
 		if m == "usd" and s not in ("task", "category", "provider"):
+			if by:	# asked for by name: say why there is no table
+				out.append(f"no table: spend is not recorded by {s}; use --metric tokens or time")
+				n_head = len(out)
 			continue
 		vals = cur[s][m] if m in cur[s] else {}
 		names = cur[s].get("unpriced", {}) if m == "usd" else {}
 		vals = {**dict.fromkeys(names, 0), **vals}	# a row whose whole usage has no price has no amount, but is listed
 		if not vals and m != "count":	# a section without data for this metric: try the call counts (tools, activities)
+			if by:
+				out.append(f"no table: no {METRIC_NOTE[m]} recorded by {s} in this window")
+				n_head = len(out)
 			continue
 		tot = sum(vals.values()) or 1
 		if s == "questions":	# the rows overlap (all, task, agent, source ...): the share and the total are of the distinct questions asked

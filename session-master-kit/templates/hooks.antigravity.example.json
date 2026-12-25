@@ -87,6 +87,13 @@
         "command": "sh ../session-master-kit/hook.sh main-context",
         "timeout": 8
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ../session-master-kit/hook.sh stop-hook",
+        "timeout": 8
+      }
     ]
   }
 }

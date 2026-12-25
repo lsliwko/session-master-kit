@@ -600,6 +600,10 @@ class Served(unittest.TestCase):
 		                      "MASTER_QUESTIONS_FILE", "WRITE_GATE_FLAG", "MAIN_CONTEXT_HARD", "REREAD_GUARD_THRESHOLD"}, set(read))
 		self.assertIsNone(read["WRITE_GATE_FLAG"])
 		self.assertNotIn("PATH", read)	# a variable of the whole environment would give nearly every caller a process of its own
+		# every variable read at import, by name: one that differs between callers gives each of them a hook process of its own
+		self.assertLessEqual(set(read), {"AFTER_DEMO_BUSY", "CLAUDE_RAG_DIR", "CODEX_HOME", "HOME", "MAIN_CONTEXT_HARD", "MASTER_LEDGER_FILE",
+		                                 "MASTER_QUESTIONS_FILE", "REREAD_GUARD_LARGE_LINES", "REREAD_GUARD_THRESHOLD", "SESSION_MASTER_DIR",
+		                                 "SESSION_MASTER_PROJECT_ID", "SESSION_MASTER_RAG_DIR", "SESSION_MASTER_STATE_ROOT", "WRITE_GATE_FLAG"})
 
 	@FORK
 	def test_variable_of_the_server_only(self):

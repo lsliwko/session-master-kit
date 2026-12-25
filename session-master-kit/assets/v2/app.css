@@ -57,6 +57,8 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 @media (min-width: 577px) { [data-panel="tasks"] .card-actions { flex: 1 0 100%; flex-wrap: nowrap; } [data-panel="tasks"] .card-actions .gear { margin-left: auto; } }
 [data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
 .question-message { max-width: 92%; }
+/* Buttons that run a script: an outline colour used nowhere else, so they do not read as answer buttons. */
+.question-script { border: 2px solid var(--tblr-pink, #d6336c); white-space: normal; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
 /* The message box of a conversation stays at the bottom edge of the dialog while the text above scrolls. */
 /* Not on phones or low screens: there it would cover the answer buttons and the end of the last message. */
 @media (min-width: 576px) and (min-height: 760px) { .question-composer { position: sticky; bottom: -1rem; z-index: 2; padding-bottom: .5rem; background: var(--tblr-bg-surface); } }
@@ -236,3 +238,4 @@ th[aria-sort="descending"]::after { content: "\00a0\25BC"; }
 	.md.md table tr th { font-weight: 700; }
 	.md.md table tr td::before { content: none; }
 }
+@media (max-width: 576px) { .topic-select { flex-basis: 100%; max-width: 100%; } }

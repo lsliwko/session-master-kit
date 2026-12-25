@@ -1,6 +1,7 @@
 """Handlers of the commands about agents and processes: registry, briefs, results, closing, archive, copies."""
 import os
 import sys
+import time
 
 from smk.agents import briefs
 from smk.agents import closing
@@ -12,6 +13,7 @@ from smk.agents import results
 from smk.agents import status_files
 from smk.agents import workdirs
 from smk.agents import workflows
+from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
 from smk.cli import checks
 from smk.cli import options
@@ -125,8 +127,45 @@ def cmd_procs(name, a):
 
 
 def cmd_proc_wait(name, a):
-	"""proc-wait [PID ...]: block until one (default: any registered live) process ends."""
+	"""proc-wait [PID ...]: block until one (default: any registered live) process ends.
+	With --file / --match / --timeout: one wait that fits a foreground command (see one_wait)."""
+	if any(x.startswith("--") for x in a):
+		sys.exit(one_wait(*checks._one_wait_args(a)))
 	overview.proc_wait([int(x) for x in a])
+
+
+def one_wait(pids, path, pattern, limit, every=1.0):
+	"""Block until one of PIDS ends, a line of the file PATH matches PATTERN, or LIMIT seconds pass; print one line.
+	-> 0 ended or matched, 3 time limit. Reads only: the registry is not touched. The file may appear later or be rewritten."""
+	started = time.monotonic()
+	offset, identity = 0, None
+	while True:
+		# The process first, the file second: a last line written just before the end is still seen.
+		ended = next((p for p in pids if PC.pid_alive(p) is False or PC.pid_zombie(p)), None)
+		if path:
+			try:
+				with open(path, "rb") as f:
+					st = os.fstat(f.fileno())
+					if (st.st_dev, st.st_ino) != identity or st.st_size < offset:
+						offset, identity = 0, (st.st_dev, st.st_ino)
+					f.seek(offset)
+					for raw in f:
+						line = raw.decode("utf-8", "replace").rstrip("\r\n")
+						if pattern.search(line):
+							print("WAIT: match in %s: %s" % (path, line[:300]))
+							return 0
+						if raw.endswith(b"\n"):
+							offset += len(raw)	# an unfinished line is read again
+			except OSError:
+				pass
+		waited = time.monotonic() - started
+		if ended is not None:
+			print("WAIT: pid %d ended after %d s" % (ended, waited))
+			return 0
+		if waited >= limit:
+			print("WAIT: time limit of %g s reached, nothing happened yet" % limit)
+			return 3
+		time.sleep(min(every, limit - waited))
 
 
 def cmd_close_status(name, args):

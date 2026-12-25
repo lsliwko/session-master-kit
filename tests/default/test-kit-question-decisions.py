@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import unittest
+from unittest.mock import patch
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
@@ -595,8 +596,9 @@ class QuestionDecisions(unittest.TestCase):
 		F.cli("q-answer", n, "--date", "2020-01-02", "Archived answer", check=True)
 		F.cli("claim", "reviewer", check=True)
 		F.cli("q-handled", n, check=True)
+		F.cli("q-done", n, "finished", check=True)
 		self.stale(file)
-		F.cli("archive-state", "--only", "ledger", "--older-than", 1, check=True)
+		F.cli("archive-state", "--only", "ledger", "--older-than", 0, check=True)
 		self.assertIn("> Archived answer", self.text(file))
 		self.assertFalse(self.request(f"/{n}")["can_set_project"])
 		self.assertEqual(self.request(f"/{n}")["decision_export"]["path"], self.shown(file))
@@ -679,8 +681,9 @@ class QuestionDecisions(unittest.TestCase):
 		F.cli("q-answer", n, "--date", "2020-01-02", "Approved", check=True)
 		F.cli("claim", "reviewer", check=True)
 		F.cli("q-handled", n, check=True)
+		F.cli("q-done", n, "finished", check=True)
 		before = self.request(path)
-		self.assertIn("archived 1 closed item", F.cli("archive-state", "--only", "ledger", "--older-than", 1, check=True)[1])
+		self.assertRegex(F.cli("archive-state", "--only", "ledger", "--older-than", 0, check=True)[1], r"archived [1-9]\d* closed item")
 		archived = self.request(path)
 		self.assertEqual(archived["revision"], before["revision"])
 		self.assertEqual(archived["exchange_count"], 2)

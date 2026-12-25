@@ -39,6 +39,7 @@ class Commands(unittest.TestCase):
 		"""Reset the ledger and mock valid master ownership for each case."""
 		from smk.ledger import store
 		self.path.write_bytes(b"")
+		(Path(self.master.STATE) / "author-shown.json").unlink(missing_ok=True)	# the question numbers start again
 		Path(store._database_for(self.path)).unlink(missing_ok=True)	# accept the emptied file
 		output = redirect_stdout(StringIO())
 		output.__enter__()
@@ -73,6 +74,7 @@ class Commands(unittest.TestCase):
 		with self.assertRaises(self.master.KitError):
 			l.q_answer(1, "Yes", dashboard=True, revision=1)
 		l.q_answer(1, "Yes", dashboard=True, revision=2)
+		l.item_show("q", 1)	# the answer of the page is read before its receipt
 		l.q_handled([1])
 		l.item_reopen("q", 1, text="Use whole numbers?")
 		self.assertIn("waits for Q1", l.t_load()[1][0])
@@ -159,11 +161,13 @@ class Commands(unittest.TestCase):
 		archiver = self.master._submod("archiver")
 		self.assertEqual(archiver._archive_ledger(None)["archived_items"], 0)
 		l.q_handled([1])
+		self.assertEqual(archiver._archive_ledger(None)["archived_items"], 0)	# answered, not closed: it stays
+		l.q_answer(1, "Finished", track=False, closure="master")
 		self.assertEqual(archiver._archive_ledger(None)["archived_items"], 1)
 		l.q_add("Second?", title="Second")
 		self.assertIn(1, l.archived_questions({1}))
 		self.assertIn("Q2", self.store.load(self.path).values)
-		self.assertEqual([r["op"] for r in self.store.history(self.path)], ["add", "answer", "handled", "archive", "add"])
+		self.assertEqual([r["op"] for r in self.store.history(self.path)], ["add", "answer", "handled", "close", "archive", "add"])
 
 
 if __name__ == "__main__":

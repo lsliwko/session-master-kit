@@ -9,7 +9,7 @@ from smk.ledger.host import progress_plugin
 from smk.ledger import progress
 from smk.ledger.item_facts import task_facts
 from smk.ledger.places import ledger_mode, ledger_path, q_path, t_path
-from smk.ledger.question_cmds import q_answer, q_picture_split, q_review, set_question_continuous
+from smk.ledger.question_cmds import q_answer, q_close_idle, q_picture_split, q_review
 from smk.ledger.replay import continuous_questions, is_held, is_postrelease, is_prerelease, q_attached_pictures, q_num, wait_reason
 from smk.ledger.store import copies_lines, create_snapshot, ledger_events, project_ids
 from smk.ledger.task_cmds import t_block, task_block_info

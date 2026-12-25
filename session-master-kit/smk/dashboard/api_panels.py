@@ -513,7 +513,7 @@ def _heatmap(hourly, days):
 		by_day = {}
 		for b in rows:
 			by_day.setdefault(timefmt.format_local(b["epoch"], "%Y-%m-%d"), []).append(b)
-		groups = [(time.strftime("%b %d", time.localtime(by_day[k][0]["epoch"])), by_day[k]) for k in sorted(by_day)[-int(days):][::-1]]
+		groups = [(time.strftime("%Y-%m-%d", time.localtime(by_day[k][0]["epoch"])), by_day[k]) for k in sorted(by_day)[-int(days):][::-1]]
 	labels, cells = [], []
 	for row_index, (label, group) in enumerate(groups):
 		labels.append(label)

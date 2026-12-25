@@ -185,6 +185,7 @@ class Projects(unittest.TestCase):
 			self.assertEqual(post.call_args.kwargs["project_id"], "extra")
 			self.assertEqual(m.project_for_tasks([t]), "extra")
 			ledger.q_handled([n])
+			ledger.q_answer(n, "Finished", track=False, closure="master")
 			m._submod("archiver")._archive_ledger(None)
 			ledger.set_question_bookmark(n, True)
 			bookmark, = [e for e in m.ledger_events() if e["event"] == "bookmark" and e["id"] == n]
@@ -1024,6 +1025,7 @@ class Projects(unittest.TestCase):
 		"""Answer Q<n> and move it to the archive."""
 		ledger.q_answer(n, "Archived answer")
 		ledger.q_handled([n])
+		ledger.q_answer(n, "Finished", track=False, closure="master")
 		with mock.patch.object(self.m, "post"):
 			self.m._submod("archiver")._archive_ledger(None)
 		self.assertNotIn(n, ledger.question_snapshot()[3])

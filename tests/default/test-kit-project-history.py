@@ -131,6 +131,25 @@ class Writing(Case):
 		self.assertEqual((self.folders["one"] / ".gitattributes").read_bytes(), b"*.jsonl -text merge=union\n")
 		self.assertIn("all copies together: the same as the ledger, byte for byte (7 revisions)", self.check())
 
+	def test_findings_go_by_their_tasks(self):
+		"""A finding and its verdicts are in the copies of its tasks' projects and follow a task that moves."""
+		self.fill()
+		self.write({"V:1": {"id": 1, "tasks": [2], "claim": "secret one"}})
+		self.write({"V:1/1": {"verdict": "accepted", "reason": "secret verdict"}})
+		self.assertEqual([self.holders(text) for text in (b"secret one", b"secret verdict")], [["one"], ["one"]])
+		self.check()
+		self.write({"T2": task("two", "text of two, moved")})
+		self.assertEqual([self.holders(text) for text in (b"secret one", b"secret verdict")], [["one", "two"], ["one", "two"]])
+		self.check()
+		moved = [line for key in self.folders for line in self.lines(key) if line.startswith(b'{"moved"')]
+		self.assertFalse([line for line in moved if b'"V:' in line], moved)	# a finding follows its tasks and is never moved itself
+		self.write({"V:2": {"id": 2, "tasks": [70], "claim": "early finding"}})
+		self.write({"T70": task("one", "70")})
+		self.assertEqual(self.holders(b"early finding"), ["home", "one"])	# recorded before its task was
+		self.check()
+		rows = [(None, None, {"put": {"V:7": {}, "V:7/1": {}}})]
+		self.assertEqual(self.module("project_lines")._next_ids(rows), self.revisions.State().next_ids)
+
 	def test_owners(self):
 		"""A memory entry belongs to its own project, a run to the projects of all its tasks, and a task that names no project to the home."""
 		self.fill()

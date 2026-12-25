@@ -120,7 +120,7 @@ class HistoryTests(unittest.TestCase):
 			self.assertEqual(api.get_compactions(None, {'limit': ['5'], 'session': ['agent:x']}), {'entries': []})
 			history.assert_called_with('agent:x', 5)
 			self.assertEqual(api.get_compactions(None, {}), {'entries': []})
-			history.assert_called_with('master', 100)
+			history.assert_called_with('master', None)
 		for query in ({'session': ['other']}, {'session': ['agent:']}, {'limit': ['0']}, {'limit': ['x']}, {'limit': ['5000']}):
 			with self.assertRaises(api.ApiError) as raised:
 				api.get_compactions(None, query)

@@ -15,7 +15,7 @@ from smk.project import names
 
 def topic_arg(value):
 	"""Return a single-line topic label. An empty label removes the topic."""
-	if not isinstance(value, str) or len(value.strip()) > 120 or len(value.splitlines()) > 1 or "\0" in value:
+	if not isinstance(value, str) or len(value.strip()) > 120 or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value.strip()):
 		raise KitError("Topic must be a single line of up to 120 characters.")
 	return value.strip()
 
@@ -42,7 +42,7 @@ def _decisions(threads, topic, project):
 		prompt = None
 		titled = False
 		for message in thread["messages"]:
-			if message.get("superseded"):
+			if message.get("superseded") or message.get("followup"):
 				continue
 			if message["side"] == thread["starter"]:
 				prompt = message
@@ -146,6 +146,29 @@ def _threads():
 	threads = ledger.question_threads(ledger.archived_question_events())
 	threads.update(ledger.question_threads(ledger.ledger_events(False)))
 	return threads
+
+
+def listing(project=None):
+	"""Every topic ever used, per project: number of questions, last status change, two newest titles."""
+	threads = _threads()
+	groups = {}
+	for n, thread in threads.items():
+		if thread.get("topic"):
+			groups.setdefault(_key(thread), {})[n] = thread
+	blocks = {}
+	for (key, topic), group in groups.items():
+		name = _heading(group, key)
+		if project and name != project:
+			continue
+		rows = sorted(group.items(), key=lambda row: (row[1].get("status_at", ""), row[0]), reverse=True)
+		titles = " | ".join(f'"{thread["title"][:50]}"' for _, thread in rows[:2])
+		last = rows[0][1].get("status_at", "")
+		blocks.setdefault(name, []).append((last, f"  {topic} · {len(group)} · {last[:10]} · {titles}"))
+	lines = []
+	for name, found in sorted(blocks.items()):
+		lines.append(f"{name}: topic · questions · last use · titles")
+		lines.extend(line for _, line in sorted(found, reverse=True))
+	return "\n".join(lines) or "No topics yet."
 
 
 def _select(threads, n, revision):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gemini CLI and Antigravity (agy): every Gemini-specific constant and function of the kit (interface and defaults: Provider in providers/base.py).
+"""Antigravity (agy) and the older Gemini CLI: every Gemini-specific constant and function of the kit (interface and defaults: Provider in providers/base.py).
 
 Python 3.8+ standard library only. Shared helpers are reached as `self.P.<name>` (the live view of providers/__init__.py),
 so test patches on providers/__init__.py still apply.
@@ -17,6 +17,7 @@ import sys
 import time
 import contextlib
 import pathlib
+import urllib.parse
 
 from provider_base import Provider
 from smk.base import side_files
@@ -24,7 +25,7 @@ from smk.providers.compact_advice import compact_advice as _compact_advice
 
 
 class GeminiProvider(Provider):
-	"""The Gemini CLI and Antigravity (agy) provider."""
+	"""The Antigravity (agy) provider; also reads the older Gemini CLI."""
 
 	NAME = "gemini"
 	LABEL = "Gemini / Antigravity"
@@ -38,7 +39,6 @@ class GeminiProvider(Provider):
 	PID_ENVS = ("GEMINI_SESSION_PID",)
 	PROJECT_DIR_ENVS = ("GEMINI_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("GEMINI_MASTER_DIR",)
-	SUBAGENT_CLI = "gemini -p"
 	EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 	EFFORT_FLAG = "--effort"
 	EFFORT_CLI = "agy"
@@ -58,12 +58,12 @@ class GeminiProvider(Provider):
 	SKILL_PATH = ".gemini/skills/handover-session-master/SKILL.md"
 	PROJECT_DIRS = (".agents", ".gemini")	# Antigravity, Gemini CLI
 	INSTRUCTION_FILES = ("GEMINI.md",)
-	SKILL_LABEL = "Gemini CLI / Antigravity"
+	SKILL_LABEL = "Antigravity / Gemini CLI"
 	COMPACT_COMMAND = "/compress"
 	COMPACT_COMMANDS = {"antigravity": "/compact", "gemini-cli": "/compress"}
 	SELF_COMPACT_REASON = "not possible: neither Gemini CLI nor Antigravity lets a program start a compaction"
 	CACHE_TTL_NOTE = "no setting: implicit caching has no lifetime choice"
-	COMPACT_SETTING = "model.compressionThreshold = <(hard + 34000) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed; no per-run setting)"
+	COMPACT_SETTING = "Gemini CLI only (Antigravity ignores it): model.compressionThreshold = <(hard + 34000) / model window> in .gemini/settings.json (`context-tune --apply-gemini`; restart needed; no per-run setting)"
 	COMPACT_SETTINGS_FILE = os.path.join(".gemini", "settings.json")
 	MODEL_WINDOWS = {"gemini": 1000000}
 	HELPER_CLI = {"bins": ("gemini",), "model": "", "model_flag": ["-m"], "argv": ["-p", "{prompt}"]}
@@ -121,8 +121,19 @@ class GeminiProvider(Provider):
 	def host_detected(self, host):
 		"""True when the Antigravity / Gemini CLI host named HOST ("antigravity" | "gemini-cli") is installed (installer --provider detection)."""
 		if host == "antigravity":
-			return shutil.which("agy") or shutil.which("antigravity")
-		return shutil.which("gemini") or os.path.isdir(os.path.join(os.path.expanduser("~"), ".gemini"))
+			return self._find_agy_bin() or shutil.which("antigravity")
+		if shutil.which("gemini"):
+			return True
+		# agy keeps its data in ~/.gemini too: with agy installed that folder alone is no sign of the Gemini CLI
+		return not self.host_detected("antigravity") and os.path.isdir(os.path.join(os.path.expanduser("~"), ".gemini"))
+
+	@property
+	def SUBAGENT_CLI(self):
+		"""The one-shot sub-agent command of the program that is there: agy (by path when PATH does not give it), else gemini, else ""."""
+		agy = self._find_agy_bin()
+		if agy:
+			return ("agy" if agy == shutil.which("agy") else self.P.PC.quote_arg(agy)) + " -p"
+		return "gemini -p" if shutil.which("gemini") else ""
 
 	def hook_file(self, host):
 		"""Return the hook settings file of HOST: .gemini/settings.json for the Gemini CLI, HOOKS_FILE for Antigravity."""
@@ -273,7 +284,9 @@ class GeminiProvider(Provider):
 		pc = self.P.PC
 		stats = dict(tokens=None, commands=0, index_searches=0, greps=0, continued=0, status="UNFINISHED")
 		observed = {}
-		message = "Read the instructions in %s and carry them out. The job status file is %s." % (prompt, status)
+		message = ("Read the instructions in %s and carry them out. The job status file is %s. "
+		           "End it with a new line STATUS: DONE, BLOCKED or HANDOFF, also when the task is only a question; "
+		           "an earlier STATUS line does not count.") % (prompt, status)
 		if not pc.path_under(pc.path_key(status), pc.path_key(str(root))) and os.path.isdir(os.path.dirname(status)):
 			args += ["--add-dir", os.path.dirname(status)]
 		with log.open("ab") as output:
@@ -695,36 +708,49 @@ class GeminiProvider(Provider):
 						files.append((info.st_mtime, path, root, cid))
 				except OSError:
 					continue
-		states, parents = {}, {}
+		states, parents, logs = {}, {}, {}
 		for modified, path, root, cid in sorted(files, reverse=True)[:64]:
 			try:
 				with open(path, "rb") as stream:
 					first = json.loads(stream.readline(65536))
-					cwd = first["cwd"]
-					if not os.path.isabs(cwd) or os.path.realpath(cwd) != project or first.get("conversationId", cid) != cid:
+					cwd = first.get("cwd")	# agy 1.6.4 writes none: the launch result then names the project
+					if (cwd is not None and (not os.path.isabs(cwd) or os.path.realpath(cwd) != project)
+					        or first.get("conversationId", cid) != cid):
 						continue
 					start = max(0, stream.seek(0, 2) - 131072)
 					stream.seek(start)
 					lines = stream.read(131072).split(b"\n")
 				if start:
 					lines.pop(0)  # possibly partial record
-				children, stamp = self._native_agy_records(lines, cid, cwd)
+				children, stamp, model = self._native_agy_records(lines, cid, cwd)
 				active = (isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)", stamp)
 				          and self._native_activity(stamp, modified, now))
 				states[root, cid] = "RUNNING" if active else "UNKNOWN"
-				for child in children:
+				logs[root, cid] = (cwd, model)
+				for child, (role, spaces) in children.items():
 					if child != cid:
-						parents.setdefault((root, child), set()).add(cid)
+						here = project in spaces
+						parents.setdefault((root, child), {})[cid] = (here, role)
 			except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
 				continue
-		return [dict(provider=self.NAME, agent_id=key[1], parent=next(iter(ids)), state=states[key])
-		        for key, ids in parents.items() if key in states and len(ids) == 1]
+		jobs = []
+		for key, found in parents.items():
+			if key not in states or len(found) != 1:
+				continue
+			parent, (here, role) = next(iter(found.items()))
+			cwd, model = logs[key]
+			if not here and (cwd is None or logs[key[0], parent][0] is None):
+				continue	# neither the logs nor the launch result place both in this project
+			job = dict(provider=self.NAME, agent_id=key[1], parent=parent, state=states[key])
+			job.update((k, v) for k, v in (("description", role), ("model", model)) if v)
+			jobs.append(job)
+		return jobs
 
 	def _native_agy_records(self, lines, cid, cwd):
 		"""Only consecutive results of unambiguous launch calls can identify children."""
-		children = set()
-		pending = 0
-		stamp = None
+		children = {}	# conversation id -> (role of the launch call, project folders of the launch result)
+		pending = []	# the roles of the launch calls without a result yet
+		stamp = model = None
 		for line in lines:
 			if not line.strip():
 				continue
@@ -732,32 +758,58 @@ class GeminiProvider(Provider):
 			try:
 				row = json.loads(line)
 				if row.get("conversationId", cid) != cid or row.get("cwd", cwd) != cwd:
-					pending = 0
+					pending = []
 					continue
 				if row.get("type") == "GENERIC" and pending:
-					pending -= 1
-					result = row.get("content")
-					if isinstance(result, str):
-						prefix = "Created the following subagent:"
-						if result.startswith(prefix):
-							result = result[len(prefix):]
-						result = json.loads(result)
-					child = result.get("conversationId")
-					if isinstance(child, str) and re.fullmatch(r"[0-9a-f-]{8,128}", child):
-						children.add(child)
+					role = pending.pop(0)
+					child, spaces = self._native_agy_launch(row.get("content"))
+					if child:
+						children[child] = (role, spaces)
 					continue
-				pending = 0
+				pending = []
 				if row.get("type") != "PLANNER_RESPONSE":
 					continue
+				if isinstance(row.get("model"), str):
+					model = row["model"]
 				calls = row.get("tool_calls")
 				if not isinstance(calls, list) or not calls or not all(isinstance(c.get("name"), str) and c["name"].strip() for c in calls):
 					continue
 				if all(c["name"] == "invoke_subagent" for c in calls):
-					pending = len(calls)
+					pending = [self._native_agy_role(c) for c in calls]
 				stamp = row.get("created_at") or row.get("timestamp")
 			except (ValueError, TypeError, AttributeError, RecursionError):
-				pending = 0
-		return children, stamp
+				pending = []
+		return children, stamp, model
+
+	def _native_agy_role(self, call):
+		"""The short role of a launch call, "" without one. agy writes each argument of a transcript as JSON text."""
+		args = call.get("args")
+		role = args.get("Role") if isinstance(args, dict) else None
+		if isinstance(role, str) and role.startswith('"'):
+			try:
+				role = json.loads(role)
+			except ValueError:
+				pass
+		return " ".join(role.split())[:120] if isinstance(role, str) else ""
+
+	def _native_agy_launch(self, result):
+		"""(conversation id, real project folders) of the result of one launch call, a hook payload's or a transcript's; raises for
+		another text."""
+		if isinstance(result, str):
+			text = re.sub(r"\A(?:(?:Created|Completed) At: [^\n]*\n)+", "", result)
+			prefix = "Created the following subagent:"
+			if text.startswith(prefix):	# agy adds a sentence after the object
+				result = json.JSONDecoder().raw_decode(text[len(prefix):].lstrip())[0]
+			else:
+				result = json.loads(text)
+		child = result.get("conversationId")
+		if not (isinstance(child, str) and re.fullmatch(r"[0-9a-f-]{8,128}", child)):
+			child = None
+		import urllib.request	# loaded here: a provider loads without the network modules
+		uris = result.get("workspaceUris")
+		spaces = {os.path.realpath(urllib.request.url2pathname(urllib.parse.urlsplit(u).path)) for u in (uris if isinstance(uris, list) else ())
+		          if isinstance(u, str) and u.startswith("file:")}
+		return child, spaces
 
 	def _subagent_ids(self, path):
 		"""Find subagent conversationIds launched via invoke_subagent in an Antigravity transcript."""
@@ -851,6 +903,14 @@ class GeminiProvider(Provider):
 			inp.setdefault("subagent_type", raw_args.get("TypeName") or "")
 			inp.setdefault("prompt", raw_args.get("Prompt") or "")
 			inp.setdefault("description", raw_args.get("Role") or "")
+			if "result" in data:	# after the call only: the brief check before it keeps the arguments as before
+				inp.setdefault("model", raw_args.get("Model") or "")
+				try:
+					child = self._native_agy_launch(data.get("result"))[0]
+				except (ValueError, TypeError, AttributeError, RecursionError):
+					child = None
+				if child:
+					norm.setdefault("tool_response", {"agentId": child})
 		if canon:
 			norm["tool_name"] = canon
 			norm["raw_tool_name"] = raw_tool
@@ -873,6 +933,12 @@ class GeminiProvider(Provider):
 		if "hookEventName" in data:
 			norm.setdefault("hook_event_name", data.get("hookEventName"))
 		return norm
+
+	def hook_agent_id(self, data):
+		"""The conversation id of an Antigravity sub-agent: its payloads name another conversation as the root one. "" for the root
+		conversation and for a payload without rootConversationId (older agy)."""
+		cid, root = data.get("conversationId"), data.get("rootConversationId")
+		return cid if isinstance(cid, str) and isinstance(root, str) and root and cid != root else ""
 
 	def emit_pre_tool(self, protocol, denied_reason=None, allow_reason=None, default_decision="allow"):
 		"""Answer a PreToolUse hook in the Antigravity / Gemini CLI format; returns the exit code (0)."""
@@ -1040,6 +1106,47 @@ class GeminiProvider(Provider):
 		if r.get("type") == "PLANNER_RESPONSE" and (r.get("input_tokens") or r.get("cache_read_tokens")):
 			return (self.P._iso_to_epoch(r.get("created_at") or r.get("timestamp")),)
 		return None
+
+	def _compaction_row(self, r):
+		"""A CHECKPOINT row (agy compacted) as (True, detail), a model request as (False, its context tokens), else None."""
+		if r.get("type") == "CHECKPOINT":
+			return True, self._compaction_detail(r.get("created_at"))
+		tokens = self.ctx_from_record("antigravity", r, False)
+		return (False, tokens[0]) if tokens else None
+
+	def compaction_events(self, project_dir, session_id, path=None, log_path=None):
+		"""List the CHECKPOINT rows of the Antigravity transcript; sizes come from the requests around them and are approximate."""
+		if not (path and os.path.isabs(path)):
+			path = self._agy_transcript(session_id)
+		agy = path and os.path.normpath(path).split(os.sep)[-3:-1] == [".system_generated", "logs"]	# not another host's file
+		rows = self._compaction_records(path, self._compaction_row) if agy else None
+		if rows is None:
+			return super().compaction_events(project_dir, session_id, log_path=log_path)
+		events, last, waiting = [], None, []
+		for boundary, value in rows:
+			if boundary:
+				events.append(dict(value, pre_tokens=last))
+				waiting.append(events[-1])
+			else:
+				last = value
+				for event in waiting:
+					event["post_tokens"] = last
+				waiting = []
+		for event in events:
+			event["approximate"] = event["pre_tokens"] is not None or event["post_tokens"] is not None
+		return self.mark_self_compactions(events, log_path, session_id)
+
+	def _agy_transcript(self, session_id):
+		"""The Antigravity transcript of SESSION_ID in one of the brain folders, or None."""
+		if not session_id or os.path.basename(session_id) != session_id or session_id in (".", ".."):
+			return None
+		paths = (os.path.join(brain, session_id, ".system_generated", "logs", "transcript.jsonl") for brain in self._brain_dirs())
+		return next((p for p in paths if os.path.isfile(p)), None)
+
+	def compaction_transcript(self, project_dirs, session_id):
+		"""The Antigravity transcript of the session, when it names one of the project folders."""
+		path = self._agy_transcript(session_id)
+		return path if path and any(self.P._file_mentions_project(path, d) for d in project_dirs) else None
 
 	def text_from_record(self, fmt, r, main_only=False):
 		"""Assistant text of the record R: a 1-tuple, or None."""

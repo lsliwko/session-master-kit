@@ -40,8 +40,11 @@ def stop_hook():
 	proto, data = P.normalize_hook_payload(raw)
 	if isinstance(data, dict):
 		loader.plugin_hook_event("stop", data)	# 10.1.0: observe-only plugin event, before the built-in reminder
+	if P.hook_agent_id(data):	# an Antigravity sub-agent: handover, questions and the stop chain are the master's
+		P.emit_stop_reminder(proto, None)
+		return
 	if not data.get("stop_hook_active"):
-		reasons = common.guard_reasons(data)	# 10.10.0: block the end of the turn once until the handover is rewritten
+		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: block the end of the turn once until the handover is rewritten
 		if reasons:
 			P.emit_stop_reminder(proto, _submod("precompact_guard").critical_text(reasons, "stop"), block=True)
 			return

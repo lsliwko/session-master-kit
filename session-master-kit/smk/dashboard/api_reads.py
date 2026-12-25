@@ -270,6 +270,24 @@ def _question_paths(thread):
 	return shared.submod("question_paths").QuestionPaths(project)
 
 
+def _scripts(n):
+	"""The script buttons of question N with their state, and whether they may be started."""
+	if not shared.ledger.ledger_mode():
+		return [], False
+	from smk.session import script_runs	# here: the module needs the kit's loader, which a reader of the panels may lack
+	try:
+		return script_runs.view(shared.ledger.ledger_events(False), n)
+	except (KitError, OSError) as ex:
+		raise api_core.ApiError(503, "unavailable", str(ex)) from ex
+
+
+def get_question_scripts(_ctx, _query, qid):
+	"""The script buttons of one question: what the open dialog asks for while a run is on."""
+	block, _ = _find_question(qid)
+	scripts, active = _scripts(shared.ledger.q_num(block))
+	return {"scripts": scripts, "scripts_active": active}
+
+
 def get_question(_ctx, query, qid):
 	"""One question, its linked message text, picture metadata and available answer controls."""
 	thread = {}
@@ -281,12 +299,12 @@ def get_question(_ctx, query, qid):
 		q["project_id"] = thread.get("project_id", "home")
 	shared.name_rows([q])
 	q["master_replied"] = thread.get("master_replied", False)
-	q.update({key: thread[key] for key in ("starter", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read")})
+	q.update({key: thread[key] for key in ("starter", "chat", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read", "author_wrote")})
 	if "decision_export" in thread:
 		q["decision_export"] = thread["decision_export"]
-	q.update(continuous=thread.get("continuous", False), can_set_continuous=ledger.ledger_mode() and not thread.get("archived"))
-	if "closure" in thread:	# explicit marker of a q-done close; absent on older and on answered questions
-		q["closure"] = thread["closure"]
+	for key in ("closure", "closure_days"):	# explicit marker of a q-done or automatic close; absent otherwise
+		if key in thread:
+			q[key] = thread[key]
 	if query is not None:
 		paths, cache = _question_paths(thread), {}
 		for msg in q["messages"]:
@@ -297,6 +315,7 @@ def get_question(_ctx, query, qid):
 					part["text"] = questions.question_display(part["text"], choices, after_link=i > 0)
 			msg["parts"] = parts
 	q["fields"] = [f for f in q["fields"] if f["key"] != "Conversation"]
+	q["scripts"], q["scripts_active"] = _scripts(q["id"])
 	found = list(ledger.q_picture_entries(block, dimensions=True))
 	pictures, earlier = [row for row, _ in found], []
 	if q["approval"]:
@@ -306,7 +325,7 @@ def get_question(_ctx, query, qid):
 	elif found:
 		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
 	options = []
-	if not q["approval"] and (is_open or (q["turn"] == "answered" and q["starter"] == "author")):	# a continuous master question reads as answered
+	if not q["approval"] and (is_open or (q["turn"] == "answered" and q["chat"])):
 		prompt = q["question"] if is_open else q["messages"][-1]["text"]
 		options = questions.question_options(prompt)
 		if not options and not q["default"]:
@@ -315,7 +334,13 @@ def get_question(_ctx, query, qid):
 	if is_open and not q["approval"]:	# picture approvals are answered in the dashboard
 		cli = f'python3 -I session-master-kit/master.py q-answer {q["id"]} "answer text"'
 	can_bookmark = ledger.ledger_mode()
-	return dict(q, open=is_open, can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
+	if thread.get("script_lines"):	# after the answer choices: those come from the last message of a person
+		merged = list(q["messages"])
+		for line in thread["script_lines"]:
+			at = next((i for i, m in enumerate(merged) if str(m["time"]) > line["time"]), len(merged))
+			merged.insert(at, dict(line, parts=[{"text": line["text"]}]))
+		q["messages"] = merged
+	return dict(q, open=is_open, archived=bool(thread.get("archived")), can_bookmark=can_bookmark, can_set_project=can_bookmark and not thread.get("archived"),
 	            can_edit_title=can_bookmark and not thread.get("archived"),
 	            has_pictures=bool(found), pictures=pictures, earlier_pictures=earlier, earlier_picture_count=len(earlier),
 	            options=options, cli=cli)
@@ -479,10 +504,10 @@ def get_compactions(_ctx, query):
 	session = (query.get("session") or ["master"])[0]
 	if session != "master" and not (session.startswith("agent:") and 6 < len(session) <= 200):
 		raise api_core.ApiError(400, "bad_request", "session must be master or agent:<name>")
-	limit = (query.get("limit") or ["100"])[0]
-	if not re.fullmatch(r"[0-9]{1,4}", limit) or not 1 <= int(limit) <= 1000:
+	limit = (query.get("limit") or [None])[0]
+	if limit is not None and (not re.fullmatch(r"[0-9]{1,4}", limit) or not 1 <= int(limit) <= 1000):
 		raise api_core.ApiError(400, "bad_request", "limit must be a number from 1 to 1000")
-	payload = snapshot.compaction_history(session, int(limit))
+	payload = snapshot.compaction_history(session, limit and int(limit))
 	if payload is None:
 		raise api_core.ApiError(404, "not_found", "no compaction history for this session")
 	return payload

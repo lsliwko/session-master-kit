@@ -94,7 +94,7 @@ class Basics(Env):
 		self.assertFalse(G.detect_cmd("bash", ["gemini"], "gemini"))
 
 	def test_host_detected(self):
-		"""Antigravity needs agy or antigravity on PATH; the Gemini CLI also counts a ~/.gemini folder."""
+		"""Antigravity needs agy or antigravity on PATH; the Gemini CLI its program, or without agy a ~/.gemini folder."""
 		self.assertFalse(G.host_detected("antigravity"))
 		self.assertFalse(G.host_detected("gemini-cli"))
 		os.makedirs(os.path.join(HOME, ".gemini"))
@@ -102,6 +102,58 @@ class Basics(Env):
 		self.assertFalse(G.host_detected("antigravity"))
 		with mock.patch.object(shutil, "which", lambda n: "/x/antigravity" if n == "antigravity" else None):
 			self.assertTrue(G.host_detected("antigravity"))
+		with mock.patch.object(shutil, "which", lambda n: "/x/agy" if n == "agy" else None):
+			self.assertFalse(G.host_detected("gemini-cli"), "agy keeps its data in ~/.gemini")
+		with mock.patch.object(shutil, "which", lambda n: "/x/" + n if n in ("agy", "gemini") else None):
+			self.assertTrue(G.host_detected("gemini-cli"))
+
+	def test_installed_program(self):
+		"""Host detection, the agy lookup and the one-shot sub-agent command agree on which program is there."""
+		suffix = ".cmd" if os.name == "nt" else ""
+		inside = os.path.join(".gemini", "bin", "agy")
+		for n, (on_path, in_home, antigravity, cli, command) in enumerate((
+				(("agy",), False, True, False, "agy -p"),
+				(("gemini",), False, False, True, "gemini -p"),
+				(("agy", "gemini"), False, True, True, "agy -p"),
+				(("antigravity",), False, True, False, ""),
+				((), False, False, True, ""),
+				((), True, True, False, "home"),
+				(("gemini",), True, True, True, "home"))):
+			base = os.path.join(TMP, "machine-%d" % n)
+			home, path = os.path.join(base, "home"), os.path.join(base, "bin")
+			os.makedirs(os.path.join(home, ".gemini"))
+			os.makedirs(path)
+			files = [os.path.join(path, name + suffix) for name in on_path]
+			if in_home:
+				files.append(os.path.join(home, inside + suffix))
+			for file in files:
+				write(file, "x")
+				os.chmod(file, 0o755)
+			with mock.patch.dict(os.environ, {"PATH": path, "HOME": home, "USERPROFILE": home}):
+				case = (on_path, in_home)
+				self.assertEqual(bool(G.host_detected("antigravity")), antigravity, case)
+				self.assertEqual(bool(G.host_detected("gemini-cli")), cli, case)
+				if command == "home":
+					found = G._find_agy_bin()
+					self.assertTrue(found.startswith(home), case)
+					command = Q.P.PC.quote_arg(found) + " -p"
+				self.assertEqual(G.SUBAGENT_CLI, command, case)
+				self.assertNotIn("subagent_cli", Q.P._metadata(G), case)	# looked up when asked, never kept from the import
+
+	def test_the_provider_policy_names_the_subagent_command(self):
+		"""The command is looked up when the notice is made: PROVIDER_METADATA, filled at import, does not hold it."""
+		from smk.hooks import main_context
+		agy = write(os.path.join(TMP, "policy", "agy"), "x")
+		os.chmod(agy, 0o755)
+		settings = {"general_settings": {"follow_master_only": False, "enabled_providers": ["gemini", "claude"]}}
+		with mock.patch.dict(os.environ, AGY_BIN=agy), mock.patch.object(main_context, "_FULL_CFG", settings), \
+		     mock.patch.object(main_context, "STATE", STATE), mock.patch.object(main_context, "_load_provider_quota", return_value=None):
+			notice = main_context.provider_policy_notice()
+		self.assertIn("cli: `%s -p`" % Q.P.PC.quote_arg(agy), notice)
+
+	def test_skill_label(self):
+		"""The takeover skill names Antigravity first."""
+		self.assertEqual(G.SKILL_LABEL, "Antigravity / Gemini CLI")
 
 	def test_hook_file(self):
 		"""The Gemini CLI has its own settings file; every other host uses the default hooks file."""

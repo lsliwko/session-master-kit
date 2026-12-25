@@ -25,9 +25,15 @@ def question_threads(events):
 		if action in ("add", "ask") and n not in threads:
 			if ev.get("raw_closed") and ev.get("raw"):
 				raw_answers[n] = entries._question_text(ev["raw"], "Answer")
-			threads[n] = {"starter": "author" if action == "ask" else "master", "messages": [],
+			threads[n] = {"starter": "author" if action == "ask" else "master", "chat": action == "ask", "messages": [], "approval": bool(ev.get("approval")),
 			              "title": ev.get("title", ""), "project": ev.get("project"), "topic": ev.get("topic", ""), "revision": 0}
 		elif n not in threads:
+			continue
+		elif action == "script_result":	# a line of its own: no turn, no revision
+			threads[n].setdefault("script_lines", []).append({"side": "script", "time": ev.get("ts", ""), "text": ev.get("text", "")})
+			continue
+		elif action == "handled":	# no turn, no revision: only the status changes
+			threads[n]["status_at"] = ev.get("ts") or threads[n].get("status_at", "")
 			continue
 		elif action not in ("set", "edit", "reply", "followup", "answer", "superseded", "reopen", "close", "continuous"):
 			continue
@@ -55,15 +61,23 @@ def question_threads(events):
 			thread["continuous"] = ev.get("continuous") is True
 			continue
 		# A master response can also ask the author to choose, and a question the master opened is a master message too.
-		# Reopening the old prompt alone isn't a new reply.
-		thread["master_replied"] = action in ("reply", "add") or (
-			action == "reopen" and bool(ev.get("text")) and not thread.get("closure")
-			and thread["messages"][-1]["side"] == "author")
+		# Reopening the old prompt alone isn't a new reply. A master message after a master message doesn't take an earlier reply away.
+		if not _closes(ev):	# a close is no message: a question the master replied to stays replied to
+			thread["master_replied"] = action in ("reply", "add") or (
+				action == "reopen" and bool(ev.get("text")) and not thread.get("closure")
+				and (thread["messages"][-1]["side"] == "author" or thread["turn"] != "closed" and thread.get("master_replied", False)))
+		stamp = ev.get("ts") if not ev.get("imported") else None
+		thread["status_at"] = stamp or ev.get("asked") or ev.get("date") or thread.get("status_at", "")	# the last status change
 		thread.pop("closure", None)	# a later event ends an earlier closure; only an explicit `closure` key on a close or answer event sets it (never read from text)
+		thread.pop("closure_days", None)
+		if _closes(ev):
+			thread.pop("continuous", None)	# the flag of an older ledger ends with a close
 		if action == "close":
 			thread["turn"] = "closed"
 			if ev.get("closure"):
-				thread["closure"] = ev["closure"]
+				thread["closure"], thread["closing_text"] = ev["closure"], ev.get("text", "")
+			if ev.get("days"):
+				thread["closure_days"] = ev["days"]
 			continue
 		side = "master" if action in ("add", "reply", "reopen", "superseded") else "author"
 		text = ev.get("text", "")
@@ -77,7 +91,6 @@ def question_threads(events):
 			for old in thread["messages"]:
 				if "handled" in old:
 					old["reopened"] = True
-		stamp = ev.get("ts") if not ev.get("imported") else None
 		message = {"side": side, "time": stamp or ev.get("asked") or ev.get("date") or "", "text": text}
 		if action == "answer" and ev.get("answer_id") in answers:
 			state = answers[ev["answer_id"]]
@@ -88,32 +101,70 @@ def question_threads(events):
 			message["decision"] = ev["decision"]
 		if action == "answer" and ev.get("closure"):
 			message["closure"] = thread["closure"] = ev["closure"]
+			thread["closing_text"] = text  # read by q-show
 		if action == "superseded":
 			message["superseded"] = True
+		if action == "followup" and thread["starter"] == "master":
+			message["followup"] = True	# talk about the question, not a decision
 		thread["messages"].append(message)
+		if side == "author" and not ev.get("closure"):	# smk.ledger.seen
+			thread.setdefault("author_marks", []).append((ev.get("revision", thread["revision"]), len(thread["messages"]) - 1))
 		if side == "master" and action != "superseded":
 			thread["master_revision"] = ev.get("revision", thread["revision"])
+		if action == "reopen" and thread.pop("by_answer", False):
+			thread["chat"] = False	# the answer alone had made it a conversation: a new prompt is a plain one again
+		if action == "followup" or action == "reply" and ev.get("ask"):
+			thread.pop("by_answer", None)
+		if action == "answer" and ev.get("stays") and not thread["chat"]:
+			thread["by_answer"] = True
 		if item_facts._asks_author(ev) or action in ("add", "reopen"):
 			thread["turn"] = "author"
-		elif action in ("ask", "followup") or (action == "answer" and thread["starter"] == "author"):
+		elif action in ("ask", "followup") or (action == "answer" and (thread["chat"] or ev.get("stays"))):
 			thread["turn"] = "master"
+			thread["chat"] = True	# the author wrote a follow-up: from here the master replies, as on a question of the author
 		elif action == "reply":
 			thread["turn"] = "answered"
 			thread["reply_order"] = order
 		else:
 			thread["turn"] = "closed"
-	for thread in threads.values():	# a continuous question is never closed: it reads as answered until the user clears the flag
+	for thread in threads.values():	# older ledgers: a closed question that was flagged continuous reads as answered until it is closed again
 		if thread.get("continuous") and thread.get("turn") == "closed":
 			thread["turn"] = "answered"
+	for n in item_facts.plain_approvals(events) & threads.keys():
+		threads[n]["approval"] = False
 	return threads
 
 
+def _closes(ev):
+	"""True for an event that closes a question: a close, a supersession or an answer that records no answer."""
+	return ev.get("event") in ("close", "superseded") or ev.get("event") == "answer" and not ev.get("answer_id")
+
+
+def topic_copies(old_events, new_events):
+	"""A new topic of a question goes to the linked tasks which still carry the old one."""
+	changed = [ev for ev in new_events if ev["kind"] == "q" and ev["event"] == "set" and "topic" in ev and not ev.get("imported")]
+	if not changed:
+		return []
+	threads, facts = question_threads(old_events), item_facts.task_facts(old_events)
+	tasks = {int(e["id"]) for e in old_events if e.get("kind") == "t" and e.get("event") == "add"}
+	copies = []
+	for ev in changed:
+		old = threads[ev["id"]]["topic"]
+		if old != ev["topic"]:
+			copies.extend({"kind": "t", "id": t, "event": "set", "topic": ev["topic"]} for t, f in sorted(facts.items())
+			              if t in tasks and f.get("topic", "") == old and str(ev["id"]) in map(str, f["q"]))
+	return copies
+
+
 def continuous_questions(events):
-	"""Numbers of the questions whose latest Continuous flag is set; nothing can close them until the user clears it."""
+	"""Numbers of the questions an older ledger still holds as continuous (flag set and not closed since)."""
 	flags = {}
 	for ev in events:
-		if ev.get("kind") == "q" and ev.get("event") == "continuous" and str(ev.get("id")).isdigit():
-			flags[int(ev["id"])] = ev.get("continuous") is True
+		if ev.get("kind") == "q" and str(ev.get("id")).isdigit():
+			if ev.get("event") == "continuous":
+				flags[int(ev["id"])] = ev.get("continuous") is True
+			elif _closes(ev):
+				flags.pop(int(ev["id"]), None)
 	return {n for n, on in flags.items() if on}
 
 
@@ -181,6 +232,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 	"""A paired refresh can supply its own question replay for task dependency checks."""
 	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
 	author_ids = set()
+	waiting = set()	# answered questions which are not closed yet
 	actions_done = {}
 	waits = {} if waits is None else waits
 	for ev in events:
@@ -199,6 +251,8 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 		except Exception:
 			continue
 		d = ev.get("date") or str(ev.get("ts", ""))[:10]
+		if kind == "q" and e == "answer" and ev.get("stays"):
+			waiting.add(n)
 		if kind == "t" and "on" in ev:
 			actions_done.pop(n, None)
 		if kind == "q" and e == "ask" and n not in blocks:
@@ -219,6 +273,13 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 				blocks[n] = ev["raw"]
 				if ev.get("raw_closed"):
 					rawc.add(n)
+		elif kind == "q" and e == "reply" and n in waiting and n not in author_ids and item_facts._asks_author(ev):
+			author_ids.add(n)	# the master asks again about an answered question: it goes on as a conversation
+			if n in closed:
+				closed.remove(n)
+				blocks[n] = _raw_open_form(kind, base[n])
+			blocks[n] = _new_prompt(blocks[n], ev, d)
+			state[n] = "open"
 		elif n not in blocks or e == "tokens":	# 10.2.0: tokens events are summed below (open and closed tasks)
 			continue
 		elif kind == "q" and e == "set":
@@ -237,6 +298,12 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 			if item_facts._asks_author(ev):
 				blocks[n] = _new_prompt(blocks[n], ev, d)
 				state[n] = "open"
+		elif kind == "q" and n not in author_ids and e == "followup":	# a master question becomes a chat
+			author_ids.add(n)
+			if n in closed:
+				closed.remove(n)
+				blocks[n] = _raw_open_form(kind, base[n])
+			state[n] = "chat"
 		elif n in author_ids and e in ("followup", "answer", "close", "superseded"):
 			state[n] = "chat"
 		elif state[n] == "open":
@@ -340,13 +407,15 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 				lines.append("- Only provider: " + facts[n]["only_provider"])
 			ft = item_facts.task_facts_text(facts[n]) if n in facts else ""
 			blocks[n] = item_facts._insert_after_status(blocks[n], lines + (["- Ledger: " + ft] if ft else []))
+			if facts.get(n, {}).get("topic"):
+				blocks[n] = _with_topic(blocks[n], facts[n]["topic"])
 	else:
 		for ev in events:	# pictures named by a reply, reopen, edit or follow-up belong to the question like q-picture ones
 			if ev.get("kind") == "q" and ev.get("event") in ("reply", "reopen", "edit", "followup") and ev.get("pictures"):
 				n = int(ev["id"]) if str(ev.get("id")).isdigit() else None
 				if n in blocks:
 					blocks[n] = _with_pictures(blocks[n], ev["pictures"], ev.get("replace_pictures"))
-		facts, flagged = item_facts.q_facts(events), continuous_questions(events)
+		facts = item_facts.q_facts(events)
 		if threads is None:
 			threads = question_threads(events) if author is not None or any(
 				ev.get("kind") == "q" and (ev["event"] == "reopen" or item_facts._asks_author(ev)) for ev in events) else {}
@@ -367,14 +436,15 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 			if n in facts:
 				ct, ft = item_facts.q_created_text(facts[n]), item_facts.q_facts_text(facts[n])
 				blocks[n] = item_facts._insert_after_status(blocks[n], (["- Created: " + ct] if ct else []) + (["- Ledger: " + ft] if ft else []))
-			if n in flagged:
-				blocks[n] = item_facts._insert_after_status(blocks[n], ["- Continuous: yes"])
 	if host.up("PROJECTS"):
 		owners = store.project_ids(events)
 		for n in blocks:
 			blocks[n] = _with_project_id(blocks[n], owners.get((kind, str(n)), "home"))
 	if author is not None:
 		author.update({n: block for n, block in blocks.items() if state[n] == "chat"})
+	if kind == "q":
+		for n in item_facts.plain_approvals(events) & blocks.keys():
+			blocks[n] = re.sub(r"(?m)^- Approval options: \d+\n", "", blocks[n])
 	return [blocks[n] for n in sorted(blocks) if state[n] == "open"], [blocks[n] for n in closed]
 
 
@@ -404,7 +474,7 @@ def _open_numbers(events, blocks, state, waits, opened=None):
 	A number without events counts as closed when it was archived (watermark), else as open."""
 	if opened is None:
 		opened = ledger_replay("q", events)[0]
-	questions = {"Q%d" % q_num(b) for b in opened} | {"Q%d" % q for q in continuous_questions(events)}	# Q681 4: settled = not continuous
+	questions = {"Q%d" % q_num(b) for b in opened}
 	known = {"%s%s" % (str(ev.get("kind")).upper(), ev.get("id")) for ev in events if ev.get("event") in ("add", "ask")}
 	marks = {str(ev.get("kind")).upper(): int(format._num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
 	version = _release_version(host.up("kit_version")()) if any(ref.startswith("version ") for refs, _, _ in waits.values() for ref in refs) else None

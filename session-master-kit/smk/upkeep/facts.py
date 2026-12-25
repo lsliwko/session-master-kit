@@ -393,16 +393,17 @@ def _catch_up(path, seen):
 def _round(path, state, owner, now):
 	"""Under the ledger lock: write up to CHUNK facts that the ledger does not hold. -> (written, True when some are left, the
 	time at which to look again although no source changed)."""
-	from smk.ledger import database, host, revisions as R, store
+	from smk.ledger import busy, database, host, revisions as R, store
 	sf = PC.state_files()
 	db = R.database_for(path)
 	if db:	# a last line cut off by a crash is completed from the database before it is looked for
 		database.ensure(path, db)
-		con = database._connect(db)
-		try:
-			database.sync(con, path, db)
-		finally:
-			con.close()
+		with busy.refusal(path, db, database.BUSY_MS / 1000):
+			con = database._connect(db)
+			try:
+				database.sync(con, path, db)
+			finally:
+				con.close()
 	record = os.path.join(state, SEEN)
 	seen = sf.read_json(record, default=None, kind=dict)
 	if not seen or seen.get("ledger") != os.path.abspath(path):

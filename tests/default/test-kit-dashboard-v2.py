@@ -124,28 +124,21 @@ ok(':checked="q().semantic_docs === true"' in PAGE and "search.semantic_docs ===
    and ':checked="q().semantic_questions !== false"' in PAGE and "search.semantic_questions !== false && 'Questions'" in APP,
    "without a saved switch semantic search shows as off for docs and on for Questions")
 questions = PAGE.split('data-panel="questions"', 1)[1].split('data-panel="notes"', 1)[0]
-ok(""":href="'#' + group.topic" x-show="topicTask(group.topic)" @click.prevent.stop="openTask(topicTask(group.topic))" """ in questions
-   and '<span x-show="!topicTask(group.topic)" x-text="group.topic"></span>' in questions
-   and "topic?.startsWith('T') ? this.dependencyId(topic) : 0" in APP,
-   "Question topic headings link task references and keep other labels as text")
 ok(re.search(r"""<template x-for="\(n, i\) in \(q.tasks \|\| \[\]\)"[^\n]*<a :href="'#T' \+ n" @click.prevent.stop="openTask\(n\)" """, questions),
    "Question info links each task without propagating the click to the row")
-ok('pt-2 pb-0 border-bottom-0' in questions and "group.topic && i === 0 ? 'pt-0' : 'pt-2'" in questions,
-   "Topic headings have no bottom padding or divider and the first question has no top padding")
-ok("other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false))" in APP
+ok("other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && this.questionWaits(q)))" in APP
    and "concat(d.open, other.filter(q => q.turn === 'master'))" in APP,
    "Questions waiting for master appear once, including conversations with an unhandled answer")
 ok(':class="questionActionClass(q)"' in questions
    and "q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval)" in APP
    and "questionUnreadReply(q) ? 'Read the master reply'" in questions,
    "A master reply is offered for reading and keeps its tooltip")
-ok("const answered = this.questionPinned(q)" in APP and "questionPinned(q) { return this.questionHasReply(q) && (q.continuous ? q.read === false : q.read !== true); }" in APP
-   and "topic: answered ? '' : q.topic" in APP
-   and "answered.concat(n ? others.slice(0, n) : others)" in APP
-   and "this.limited(rows, id, key, dflt).length" in APP,
-   "Unread replies appear before topic groups and the row limit applies only to remaining questions")
+ok(".sort((a, b) => this.questionRank(a) - this.questionRank(b) || at(b) - at(a) || b.id - a.id)" in APP
+   and "first.concat(rows.filter(q => this.questionRank(q) > 2).slice(0, n))" in APP
+   and "this.limited(rows, id, key, dflt).length" in APP and "questionGroups" not in APP + PAGE,
+   "Questions are one list by class and status time; the row limit never cuts the first two classes")
 ok("modal.question.open || modal.question.turn === 'answered'" in PAGE and "o === 'OK' ? 'OK (default)'" in PAGE
-   and "modal.question.answer_handled === false" in PAGE,
+   and "questionWaits(modal.question)" in PAGE,
    "The dialog offers quick responses on master replies and marks pending user messages")
 
 for what, text, needles in (
@@ -155,7 +148,7 @@ for what, text, needles in (
 	("task filter bar: buttons with counts, search box, number of hidden tasks", PAGE, ["setOpt('tasks','group',g.id)", 'x-model="taskQuery"', "tasksHiddenText()", "showAllTasks()"]),
 	("quick filter: one page-side matcher for the Tasks and Questions lists, Escape clears, Enter does nothing", APP + PAGE,
 	 ["function quickFilter(text)", "quickFilter(this.taskQuery)", "quickFilter(this.questionQuery)", 'x-model="questionQuery"', 'x-show="questionMatch(q)"',
-	  "x-show=\"group.rows.some(q => questionMatch(q))\"", "@keydown.escape.prevent.stop=\"taskQuery = ''\"", "@keydown.escape.prevent.stop=\"questionQuery = ''\"", "@keydown.enter.prevent"]),
+	  'x-show="questionsMatching().length"', "@keydown.escape.prevent.stop=\"taskQuery = ''\"", "@keydown.escape.prevent.stop=\"questionQuery = ''\"", "@keydown.enter.prevent"]),
 	("non-closed tasks switch mirrors the saved completed section, visible by default", PAGE,
 	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "(opt('tasks','showRecent',true) || onlyTaskBookmarks()) && recentShown().length"]),
 	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
@@ -343,7 +336,7 @@ ok(".btn.question-bookmark:focus-visible { outline: 2px solid var(--tblr-primary
    "the bookmark star shows the keyboard focus and stands in the middle of the dialog header")
 ok(".smk-toasts > .alert { pointer-events: auto; }" in CSS and 'aria-label="Dismiss" @click="dismissToast(t.id)"' in PAGE,
    "Toast alerts accept clicks on Dismiss despite the transparent container")
-ok('x-text="questionProject(q)"' in questions.split('x-for="(q, i) in group.rows"', 1)[1].split('</div></template>', 1)[0]
+ok('x-text="questionProject(q)"' in questions.split('x-for="q in questionRows()"')[-1].split('</div></template>', 1)[0]
    and 'x-text="[questionProject(q), q.topic, questionState(q)]' in questions
    and 'questionProject(modal.question)' in PAGE and "const project = this.projectOf(q)" in APP
    and "this.meta.project + ' (Master decides)'" in APP and re.search(r"\.question-project\s*\{[^}]*overflow-wrap: anywhere", CSS),

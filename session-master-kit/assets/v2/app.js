@@ -14,7 +14,7 @@ const narrowed = new WeakMap();	// loaded panel data -> filter choice -> what it
 const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger', 'projects'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
 const LABEL_PANELS = ['tasks', 'questions'];	// their rows carry a project name
-const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['activities', 'model', 'all']];
+const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['questions', 'topic', ''], ['activities', 'model', 'all']];
 let viewPatch = {}, viewTimer, viewWrite = Promise.resolve();
 let opener = null;	// element that had the focus before the dialog opened; gets it back when the dialog closes
 if (!window.bootstrap && window.tabler) window.bootstrap = window.tabler.bootstrap;	// Tabler's bundle exports Bootstrap as tabler.bootstrap
@@ -355,20 +355,27 @@ function compactionRow(e) {
   const k = function (n) { return n == null ? '—' : (e.approximate ? '~' : '') + n.toLocaleString(); };
   return { time: fmtStart(e.timestamp) || '—', before: k(e.pre_tokens), after: k(e.post_tokens),
            drop: e.reduction_tokens == null ? '—' : (e.approximate ? '~' : '') + e.reduction_tokens.toLocaleString(),
-           pct: e.reduction_pct == null ? '—' : e.reduction_pct + '%', trigger: e.trigger || '—',
+           pct: e.reduction_pct == null ? '—' : e.reduction_pct + '%', trigger: compactionTrigger(e) || '—',
            duration: e.duration_ms == null ? '—' : fmtDur(e.duration_ms / 1000) };
 }
-// The history per kind, each with its own list and count (of all entries); "unknown" only when there is one.
-function compactionGroups(d) {
-  const titles = { auto: 'Auto-compaction', self: 'Self-compaction', manual: 'Manual', unknown: 'Unknown' };
-  return Object.keys(titles).map(function (kind) {
-    const count = d.summary.kinds[kind];
-    return { kind: kind, count: count, title: titles[kind] + ' · ' + count, empty: count ? 'Older than the entries listed.' : 'None.',
-             entries: d.entries.filter(function (e) { return e.kind === kind; }) };
-  }).filter(function (g) { return g.kind !== 'unknown' || g.count; });
+// The trigger of one history row in words; null when it is unknown.
+function compactionTrigger(e) { return { auto: 'Auto-compaction', manual: 'Manual', self: 'Self-compaction' }[e.kind] || null; }
+// The first message shown when a question opens: the start of the fifth exchange from the end. An exchange is the messages of the
+// user and the answers of the master to them; a script line belongs to the exchange it stands in.
+function firstShownMessage(messages) {
+  const starts = [0];
+  let side = null;
+  messages.forEach(function (m, i) {
+    if (m.side === 'script') return;
+    if (m.side === 'author' && side && side !== 'author') starts.push(i);
+    side = m.side;
+  });
+  return starts[Math.max(0, starts.length - 5)];
 }
 function compactionHeadline(d) {
-  const s = d.summary, head = s.count + (s.count === 1 ? ' compaction' : ' compactions');
+  const s = d.summary, names = { auto: 'auto-compaction', manual: 'manual', self: 'self-compaction', unknown: 'unknown' };
+  const kinds = Object.keys(names).filter(function (k) { return s.kinds[k]; }).map(function (k) { return s.kinds[k] + ' ' + names[k]; });
+  const head = s.count + (s.count === 1 ? ' compaction' : ' compactions') + (kinds.length ? ' (' + kinds.join(', ') + ')' : '');
   if (!s.measured) return head + ' · sizes unknown';
   return head + ' · average ' + fmtK(s.avg_pre_tokens) + ' → ' + fmtK(s.avg_post_tokens) + ' · ' + fmtK(s.total_reduction_tokens) + ' tokens dropped in total'
     + (s.measured < s.count ? ' (' + s.measured + ' with known sizes)' : '') + (s.approximate ? ' · sizes estimated from token counts' : '');
@@ -494,7 +501,7 @@ const TABLE_COLUMNS = {
   rag: [r => r.tool, r => r.read_count, r => r.yield_pct, r => r.reuse_pct, r => r.avg_command_ms, r => r.last_refresh && sortTime(r.last_refresh)],
   history: [h => sortTime(h.time), h => h.actor, h => h.state, h => h.progress_pct, h => h.est_seconds, h => h.remaining_seconds, h => h.note],
   compactions: [e => e.timestamp && sortTime(e.timestamp), e => e.pre_tokens, e => e.post_tokens, e => e.reduction_tokens, e => e.reduction_pct,
-    e => e.trigger, e => e.duration_ms],
+    compactionTrigger, e => e.duration_ms],
   'db-tables': [t => t.name, t => t.rows],
   'db-queries': [r => sortTime(r.time), r => r.tool, r => r.op, r => r.ms, r => r.ok ? 1 : 0],
 };
@@ -764,7 +771,7 @@ document.addEventListener('alpine:init', function () {
       PANELS: PANELS, LOOP_SECTIONS: LOOP_SECTIONS, fmtGap: fmtGap, SORTS: SORTS, cap: cap, hint: hint, DRIFT_TEXT: DRIFT_TEXT, HEARTBEAT_STALE_SECONDS: HEARTBEAT_STALE_SECONDS, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, total: total, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
-      panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
+      panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, timeoutClosed: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
       tableSort: {}, rowCount: 0,	// header sorting per table; the counter numbers rows without an identity of their own
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
@@ -786,7 +793,7 @@ document.addEventListener('alpine:init', function () {
         this.loadSorting();
         await this.restoreViewFilters().catch(function () {});
         this.$nextTick(() => this.mountGrid());
-        setInterval(() => { this.now = Date.now(); this.checkVersion(); }, 1000);
+        setInterval(() => { this.now = Date.now(); this.checkVersion(); this.pollScripts(); }, 1000);
         window.addEventListener('resize', function () { charts.forEach(function (c) { c.resize(); }); });
         document.addEventListener('visibilitychange', () => {
           if (document.hidden) return;
@@ -914,6 +921,7 @@ document.addEventListener('alpine:init', function () {
         if (!isViewObject(this.layout.opts)) this.layout.opts = {};
         const opts = this.layout.opts[id];
         this.layout.opts[id] = { ...(isViewObject(opts) ? opts : {}), [key]: value };
+        if (id === 'questions' && key === 'project') delete this.layout.opts[id].topic;	// another project has other topics
         this.saveLayout();
         this.$nextTick(() => this.drawCharts());
         if (key === 'range' && !this.loaded(id)) this.refresh();	// a range not loaded yet; every other filter works on the loaded data
@@ -935,7 +943,7 @@ document.addEventListener('alpine:init', function () {
           if (!stored?.sha256) continue;
           // 15.0.0 saved the folder key; with a list of names it stands for its name.
           const keys = key === 'project' && this.meta.project_names ? ['home', ...this.meta.project_names.filter(p => p.folder).map(p => p.key)] : [];
-          const labels = key === 'project' ? this.projectOptions().map((p) => p.id).concat(keys) : this.d(panel)?.models || [];
+          const labels = key === 'project' ? this.projectOptions().map((p) => p.id).concat(keys) : key === 'topic' ? this.questionTopics() : this.d(panel)?.models || [];
           if (!labels.length) continue;
           const digests = await Promise.all(labels.map(viewDigest));
           const index = digests.indexOf(stored.sha256);
@@ -1483,8 +1491,8 @@ document.addEventListener('alpine:init', function () {
           if (m.kind === 'task') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'task', id: m.task.id }));
           else if (m.kind === 'question' || m.kind === 'addQuestion') {
             sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
-              topic: m.topic, bookmarked: m.bookmarked, continuous: m.continuous, option: m.option, revision: m.question?.revision,
-              showEarlier: m.showEarlier,
+              topic: m.topic, bookmarked: m.bookmarked, option: m.option, revision: m.question?.revision,
+              showEarlier: m.showEarlier, from: m.from,
               scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
           }
         } catch (e) { /* storage disabled: the unsaved-input warning still applies */ }
@@ -1502,15 +1510,15 @@ document.addEventListener('alpine:init', function () {
           }, { once: true });
           if (s.kind === 'question') {
             await this.openQuestion(s.id, '', false);
+            if (s.from != null) this.modal.from = s.from;
             if (s.showEarlier) this.modal.showEarlier = true;	// before the dialog shows: the position counts from the first message
-          } else this.openModal('addQuestion', { answer: '', project: s.project ?? this.UNDECIDED, topic: '', bookmarked: false, continuous: false });
+          } else this.openModal('addQuestion', { answer: '', project: s.project ?? this.UNDECIDED, topic: '', bookmarked: false });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
             this.modal.answer = s.answer;
             if (s.topic !== undefined && (!s.id || s.revision === this.modal.question.revision)) this.modal.topic = s.topic;
             if (s.option && s.revision === this.modal.question?.revision) this.modal.option = s.option;
             if (s.bookmarked === true && !s.id) this.modal.bookmarked = true;
-            if (s.continuous === true && !s.id) this.modal.continuous = true;
           }, 100);	// after the snapshot: counts as typed
         }
       },
@@ -1540,6 +1548,7 @@ document.addEventListener('alpine:init', function () {
         if (!isViewObject(this.layout.opts)) this.layout.opts = {};
         for (const id of this.projectPanels()) {
           this.layout.opts[id] = { ...this.layout.opts[id], project: value };
+          if (id === 'questions') delete this.layout.opts[id].topic;
         }
         this.saveLayout();
         this.$nextTick(() => this.drawCharts());
@@ -1560,6 +1569,25 @@ document.addEventListener('alpine:init', function () {
         }
         if (value === null) select.selectedIndex = select.options.length - 1;
         else select.value = value;
+      },
+      // The topics of the questions the project selector shows, by name, each once.
+      questionTopics() {
+        const d = this.d('questions');
+        if (!d) return [];
+        const rows = d.open.concat(d.other || []).filter(q => q.topic && this.inProject(q, 'questions'));
+        return [...new Set(rows.map(q => q.topic))].sort((a, b) => a.localeCompare(b));
+      },
+      topicChoice() { const value = this.opt('questions', 'topic', ''); return typeof value === 'string' ? value : ''; },
+      inTopic(q) { const topic = this.topicChoice(); return !topic || q.topic === topic; },
+      syncTopicSelect(select) {
+        const topics = this.questionTopics(), signature = JSON.stringify(topics);
+        if (select.dataset.choices !== signature) {
+          select.replaceChildren(new Option('(All topics)', ''), ...topics.map(t => new Option(t, t)));
+          select.dataset.choices = signature;
+        }
+        const value = this.topicChoice();
+        if (value && this.d('questions') && !topics.includes(value)) this.setOpt('questions', 'topic', '');	// the topic is gone
+        select.value = this.topicChoice();
       },
       UNDECIDED: '(master decides)',	// ledger.PROJECT_UNDECIDED
       // The server is asked for one project only where the page cannot filter the rows itself (`server`: a search, too).
@@ -1618,7 +1646,7 @@ document.addEventListener('alpine:init', function () {
       },
       // The quick filter (quickFilter) on the number, title, project, category, note or last updater.
       inSearch(t) {
-        return quickFilter(this.taskQuery)(['T' + t.id, t.id, t.title, this.projectOf(t), this.displayProject(this.projectOf(t)), t.category && this.catLabel(t.category), t.note, t.updated_by]);
+        return quickFilter(this.taskQuery)(['T' + t.id, t.id, t.title, this.projectOf(t), this.displayProject(this.projectOf(t)), t.category && this.catLabel(t.category), t.topic, t.note, t.updated_by]);
       },
       // The quick filter on a row already in the Questions list: number, title, topic or project. It hides rows only; counts stay.
       questionMatch(q) {
@@ -1703,29 +1731,22 @@ document.addEventListener('alpine:init', function () {
       recentRows() { return this.onlyTaskBookmarks() ? this.recentShown() : this.limited(this.recentShown(), 'tasks', 'recentLimit', 5); },
       recentOpen() { return this.opt('tasks', 'recentOpen', true); },
       questionsShown() {
-        if (this.inQuestionSearch()) return this.questionSearch.items.filter(q => this.inProject(q, 'questions'));
+        if (this.inQuestionSearch()) return this.questionSearch.items.filter(q => this.inProject(q, 'questions') && this.inTopic(q));
         const d = this.d('questions');
         if (!d) return [];
         const other = d.other || [], onlyBookmarks = this.opt('questions', 'onlyBookmarks', false);
-        const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed').sort((a, b) => b.id - a.id) : [];
+        const closed = this.showClosed || onlyBookmarks ? other.filter(q => q.turn === 'closed') : [];
         const rows = this.showClosed && !onlyBookmarks ? closed
-          : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && q.answer_handled === false)).concat(d.open, other.filter(q => q.turn === 'master'));
+          : other.filter(q => q.turn === 'answered' || (!onlyBookmarks && q.turn === 'closed' && this.questionWaits(q))).concat(d.open, other.filter(q => q.turn === 'master'));
         const visible = onlyBookmarks ? rows.concat(closed).filter(q => q.bookmarked) : rows;
-        return visible.filter(q => this.inProject(q, 'questions')).sort((a, b) => (a.read === true) - (b.read === true));
+        const at = q => Date.parse(q.status_at) || 0;
+        return visible.filter(q => this.inProject(q, 'questions') && this.inTopic(q))
+          .sort((a, b) => this.questionRank(a) - this.questionRank(b) || at(b) - at(a) || b.id - a.id);
       },
-      topicTask(topic) { return topic?.startsWith('T') ? this.dependencyId(topic) : 0; },
+      // The server decides the class of a row (`rank`: while unread, once read).
+      questionRank(q) { return q.rank?.[q.read === true ? 1 : 0] ?? 6; },
       // Match question_topics._key even when two stored project labels have the same display name.
       questionTopicKey(q) { return q?.topic ? JSON.stringify([this.meta.project_names ? this.projectOf(q) : q.project_id || q.project || this.meta.project, q.topic]) : ''; },
-      questionGroups() {
-        const groups = new Map();
-        for (const q of this.questionRows()) {
-          const answered = this.questionPinned(q);
-          const key = answered ? 'answered' : this.questionTopicKey(q);
-          if (!groups.has(key)) groups.set(key, { key, topic: answered ? '' : q.topic, rows: [] });
-          groups.get(key).rows.push(q);
-        }
-        return Array.from(groups.values()).sort((a, b) => (b.key === 'answered') - (a.key === 'answered'));
-      },
       countTitle(label, shown, all) { return label + ' (' + (shown < all ? shown + ' of ' + all : all) + ')'; },
       // Progress derived from the clock (time estimate or similar tasks) of a task that is in progress.
       timeDerived(t) { return ['time', 'similar'].indexOf(t.progress_source) >= 0 && t.state === 'in_progress' && Number(t.est_seconds) > 0; },
@@ -1940,25 +1961,79 @@ document.addEventListener('alpine:init', function () {
       },
       // Task rows: the number only (the project is on the row already); the full reference is the link's tooltip.
       taskQuestionShort(q) { return 'Q' + q.id + (q.state === 'open' ? ' (open)' : ''); },
-      questionHasReply(q) {
-        return q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval);
+      // The user wrote and the master has not replied to it or handled it.
+      questionWaits(q) {
+        if ((q.turn === 'answered' || q.turn === 'closed') && q.master_replied) return false;
+        return q.turn === 'master' || q.answer_handled === false;
       },
-      // Only unread replies stand on top; a read one joins its topic group.
-      questionPinned(q) { return this.questionHasReply(q) && (q.continuous ? q.read === false : q.read !== true); },
+      questionHasReply(q) {
+        return !this.questionWaits(q) && (q.turn === 'answered' || (q.turn === 'author' && q.master_replied && !q.approval));
+      },
       questionState(q) {
         if (q.turn === 'author' && this.questionHasReply(q)) return 'Needs your choice';
-        return { master: 'Waiting for master', answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
+        if (this.questionWaits(q)) return 'Waiting for master';
+        return { answered: 'Answered', author: 'Your turn', closed: 'Closed' }[q.turn];
       },
-      // Messages hidden above the latest exchange: it starts at the last author message, and holds two messages when that one is the newest.
-      earlierMessages() {
-        const all = this.modal.question.messages, last = all.map((m) => m.side).lastIndexOf('author');
-        if (this.modal.showEarlier) return 0;
-        return Math.max(0, last < 0 ? all.length - 1 : Math.min(last, all.length - 2));
+      earlierMessages() { return this.modal.showEarlier ? 0 : this.modal.from; },
+      // Unfolding keeps the reader at the same message: the first one shown before stays where it was.
+      showEarlierMessages() {
+        const body = document.querySelector('#dlg .question-body'), first = body.querySelector('.question-message');
+        const top = first.getBoundingClientRect().top, from = this.modal.from;
+        this.modal.stopFollowing?.();
+        this.modal.showEarlier = true;
+        this.$nextTick(() => { body.scrollTop += body.querySelectorAll('.question-message')[from].getBoundingClientRect().top - top; });
       },
+      // The dialog stays at its end while texts and pictures are drawn, until the user does something in it.
+      followEnd(m) {
+        this.$nextTick(() => {
+          const body = document.querySelector('#dlg .question-body');
+          if (this.modal !== m || !body) return;
+          const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+          const sizes = new ResizeObserver(() => { if (this.modal === m) body.scrollTop = body.scrollHeight; });
+          m.stopFollowing = () => { sizes.disconnect(); events.forEach((e) => body.removeEventListener(e, m.stopFollowing)); };
+          events.forEach((e) => body.addEventListener(e, m.stopFollowing, { passive: true }));
+          for (const part of body.children) sizes.observe(part);
+        });
+      },
+      // Script buttons of the question dialog: their state is asked again every few seconds while the dialog is open.
+      scriptHint(s) { return 'Runs ' + s.script + '. When it ends, the master gets a message with the result.'; },
+      scriptStopNote: 'Stops the script. A program it opened in its own session, such as a game window, stays open.',
+      scriptState(s) {
+        if (s.status === 'running') return 'Running since ' + fmtWhen(s.since);
+        if (s.status === 'done') return 'Done ' + fmtWhen(s.ended);
+        if (s.status === 'failed' && s.note === 'stopped') return 'Stopped ' + fmtWhen(s.ended) + '. ' + this.scriptStopNote;
+        if (s.status === 'failed') return 'Failed ' + fmtWhen(s.ended) + (s.note ? ' · ' + s.note : s.exit == null ? '' : ' · exit ' + s.exit);
+        return 'Start';
+      },
+      async runScript(s, verb) {
+        const m = this.modal, q = m.question;
+        if (this.busy || this.hiding) return;
+        m.error = '';
+        const body = { server_id: this.meta.server_id };
+        if (verb === 'stop') await this.act('POST', '/questions/' + q.id + '/scripts/' + s.id + '/stop', body);
+        else await this.act('POST', '/questions/' + q.id + '/scripts/' + s.id + '/start', body);
+        await this.pollScripts(true);
+      },
+      async pollScripts(now = false) {
+        const m = this.modal;
+        if (m.kind !== 'question' || !(m.question.scripts || []).length || m.scriptsPolling || this.hiding || document.hidden) return;
+        if (!now && Date.now() - (m.scriptsAsked || 0) < 3000) return;
+        m.scriptsPolling = true;
+        m.scriptsAsked = Date.now();
+        try {
+          const next = await api('GET', '/questions/' + m.question.id + '/scripts');
+          if (this.modal !== m) return;
+          const ran = m.question.scripts.some((s) => s.status === 'running' && !next.scripts.some((n) => n.id === s.id && n.status === 'running'));
+          Object.assign(m.question, next);
+          if (ran) await this.refreshQuestion(true);	// the line of the run in the chat
+        } catch (e) { /* the next round asks again */ } finally { m.scriptsPolling = false; }
+      },
+
       // The row button: a decision of the author comes before a reply that only waits to be read.
       questionUnreadReply(q) { return this.questionHasReply(q) && !q.read; },
-      questionAction(q) { return q.turn === 'author' ? 'Answer' : this.questionHasReply(q) ? 'Answered' : this.questionState(q); },
-      questionActionClass(q) { return q.turn === 'author' ? 'btn-primary' : !this.questionHasReply(q) ? 'btn-outline-secondary' : q.read ? 'btn-primary' : 'btn-success'; },
+      questionWantsAnswer(q) { return q.turn === 'author' && !(q.author_wrote && this.questionUnreadReply(q)); },	// the one rule of the blue "Answer" button
+      questionAction(q) { return this.questionWantsAnswer(q) ? 'Answer' : this.questionHasReply(q) ? 'Answered' : this.questionState(q); },
+      questionActionClass(q) { return this.questionWaits(q) ? 'btn-yellow' : this.questionWantsAnswer(q) ? 'btn-primary' : !this.questionHasReply(q) ? 'btn-outline-secondary' : q.read ? 'btn-primary' : 'btn-success'; },
       questionReadLabel(q) { return q.read ? 'Mark as Unread' : 'Mark as Read'; },
       async toggleQuestionRead(q, button) {
         if (this.busy || q.read == null) return;
@@ -1977,7 +2052,8 @@ document.addEventListener('alpine:init', function () {
           if (document.activeElement === document.body) button.focus({ preventScroll: true });
         });
       },
-      canWrite(q) { return q.open ? !q.approval : q.starter === 'author'; },
+      // An open approval takes its review buttons only; an archived question takes nothing.
+      canWrite(q) { return !q.archived && !(q.open && q.approval); },
       /** Share a saved bookmark between the list and any open dialog without touching its draft. */
       async toggleQuestionBookmark(q) {
         if (this.busy || !q.can_bookmark) return;
@@ -2008,15 +2084,6 @@ document.addEventListener('alpine:init', function () {
           if (item?.id === t.id) item.bookmarked = saved.bookmarked;
         }
       },
-      /** Save the Continuous flag at once; ticking it keeps the question open, also a closed one. */
-      async toggleQuestionContinuous(q, box) {
-        const continuous = box.checked;
-        box.checked = q.continuous;	// the saved flag decides
-        if (this.busy || !q.can_set_continuous) return;
-        const saved = await this.act('PATCH', '/questions/' + q.id + '/continuous', { continuous, revision: q.revision, server_id: this.meta.server_id },
-                                     continuous ? 'Continuous: stays open' : 'Continuous cleared');
-        if (saved && this.modal.question?.id === q.id) await this.refreshQuestion(true);
-      },
       async refreshQuestion(force = false) {
         const m = this.modal;
         if (m.kind !== 'question' || this.hiding) return;
@@ -2032,6 +2099,7 @@ document.addEventListener('alpine:init', function () {
           const next = await api('GET', '/questions/' + q.id);
           if (this.modal !== m || next.revision < m.question.revision) return;
           const body = document.querySelector('#dlg .question-body'), top = body?.scrollTop;
+          if (next.revision !== m.question.revision) m.stopFollowing?.();	// new messages: keep the place
           if (m.topic.trim() === m.question.topic) m.topic = next.topic;
           if (next.messages.length !== m.question.messages.length) m.option = '';
           m.question = next;
@@ -2109,10 +2177,11 @@ document.addEventListener('alpine:init', function () {
         const m = this.modal, q = m.question, text = m.answer;
         if (this.busy || this.hiding || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
-          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined, continuous: m.continuous || undefined })) {
+          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined })) {
             this.showClosed = false;
             this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
+            if (this.topicChoice() && (m.topic || '').trim() !== this.topicChoice()) this.setOpt('questions', 'topic', '');
             this.closeModal();
           }
           return;
@@ -2126,7 +2195,7 @@ document.addEventListener('alpine:init', function () {
           ? await this.act('POST', '/questions/' + q.id + '/answer', { answer: text, revision })
           : await this.act('POST', '/questions/' + q.id + '/followup', { text, revision });
         if (!saved || this.modal !== m) return;
-        if (q.starter !== 'author') return this.closeModal();
+        if (!q.chat && q.open) return this.closeModal();	// the first answer to a question of the master ends the dialog
         if (m.answer === text) m.answer = '';
         this.busy = true;
         try { await this.refreshQuestion(true); }
@@ -2175,7 +2244,8 @@ document.addEventListener('alpine:init', function () {
         try {
           const question = await api('GET', '/questions/' + m.id);
           if (waiting && (this.modal !== m || this.hiding)) return;	// closed, or another dialog is open now
-          this.openModal('question', { question, answer: question.options.includes(m.answer) ? m.answer : '', topic: question.topic, option: '', titleEdit: false, titleDraft: '', showEarlier: false });
+          this.openModal('question', { question, answer: question.options.includes(m.answer) ? m.answer : '', topic: question.topic, option: '', titleEdit: false, titleDraft: '', showEarlier: false, from: firstShownMessage(question.messages) });
+          if (waiting) this.followEnd(this.modal);
           this.markOpenedRead(question);
         } catch (e) { if (!waiting) this.toast(e.message, 'danger'); else if (this.modal === m) m.error = e.message; }
       },
@@ -2450,12 +2520,11 @@ document.addEventListener('alpine:init', function () {
       compactionTitle,
       compactionRow,
       compactionHeadline,
-      compactionGroups,
       // Opens the compaction history of the master ("master") or of a sub-agent ("agent:NAME"); the list is fetched only now.
       async openCompactions(key, label) {
         this.openModal('compactions', { label: label, data: null, loading: true });
         const m = this.modal;
-        try { m.data = await api('GET', '/compactions?limit=200&session=' + encodeURIComponent(key)); }
+        try { m.data = await api('GET', '/compactions?session=' + encodeURIComponent(key)); }
         catch (e) { m.error = e.message; }
         m.loading = false;
         if (m.data) this.drawCompactionChart(m, 0);
@@ -2683,18 +2752,11 @@ document.addEventListener('alpine:init', function () {
       rowLimit(id, key = 'limit', dflt = key === 'limit' && id === 'tasks' ? 0 : 25) { return this.opt(id, key, dflt); },
       limited(rows, id, key, dflt) {
         const n = this.rowLimit(id, key, dflt);
-        if (id === 'questions' && rows && !this.inQuestionSearch()) {
-          const [answered, others] = this.questionOrder(rows);
-          return answered.concat(n ? others.slice(0, n) : others);
+        if (id === 'questions' && rows && n && !this.inQuestionSearch()) {	// the answered and the to-answer rows are never cut
+          const first = rows.filter(q => this.questionRank(q) <= 2);
+          return first.concat(rows.filter(q => this.questionRank(q) > 2).slice(0, n));
         }
         return n ? (rows || []).slice(0, n) : rows || [];
-      },
-      // Every master reply stays above the topic groups, newest reply first, outside the ordinary row limit: [pinned, others].
-      questionOrder(rows) {
-        const answered = [], others = [];
-        for (const q of rows) (this.questionPinned(q) ? answered : others).push(q);
-        answered.sort((a, b) => (Date.parse(b.reply_at) || 0) - (Date.parse(a.reply_at) || 0));
-        return [answered, others];
       },
       // The rows the Questions list renders. The quick filter searches every loaded question and limits the matches; the rows of
       // the unfiltered list stay rendered (hidden by x-show), so a half-written answer or open details survive the filter.
@@ -2702,7 +2764,7 @@ document.addEventListener('alpine:init', function () {
         const all = this.questionsShown(), shown = this.limited(all, 'questions');
         if (!this.questionQuery) return shown;
         const keep = new Set(shown.concat(this.limited(all.filter(q => this.questionMatch(q)), 'questions')));
-        return (this.inQuestionSearch() ? all : [].concat(...this.questionOrder(all))).filter(q => keep.has(q));
+        return all.filter(q => keep.has(q));
       },
       // "Showing N of M noun" when the row limit hides rows ("" otherwise).
       // One line per window that says where the token total comes from; the title lists why rows were not counted again.
@@ -2789,7 +2851,6 @@ document.addEventListener('alpine:init', function () {
       // Said in the header titles of a table for which the page does not have all rows.
       partialNote(id) {
         const short = id === 'agents' ? (this.d('agents')?.rows || []).some(restRow)
-          : id.startsWith('compactions:') ? !!this.modal.data?.truncated
           : id === 'db-queries' ? !!this.modal.db?.recent_queries?.length : false;
         return short ? 'Sorting covers only the rows listed here' : '';
       },

@@ -67,9 +67,9 @@ class HourTable(unittest.TestCase):
 		b = make_buckets(30, vals)
 		got, rows = cells(b, 7)
 		self.assertEqual(len(rows), 7)
-		self.assertEqual(rows[:3], ["Dec 14", "Dec 13", "Dec 12"])
-		self.assertEqual(got[("Dec 14", 0)][0], 9000)	# 00:00 today
-		self.assertEqual(got[("Dec 13", 23)][0], 7000)	# 23:00 yesterday
+		self.assertEqual(rows[:3], ["2026-12-14", "2026-12-13", "2026-12-12"])
+		self.assertEqual(got[("2026-12-14", 0)][0], 9000)	# 00:00 today
+		self.assertEqual(got[("2026-12-13", 23)][0], 7000)	# 23:00 yesterday
 		self.assertEqual(len(cells(b, 30)[1]), 30)
 		self.assertEqual(len(cells(b, 14)[1]), 14)
 

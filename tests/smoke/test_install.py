@@ -2,6 +2,7 @@
 import ast
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,15 @@ class Install(unittest.TestCase):
 		first = next((line for line in lines if line.strip()), None)
 		url = "https://github.com/lsliwko/session-master-kit"
 		self.assertEqual(first, f"Ask your agent to install from [{url}]({url})", "The installation link must come first under ## Quick start")
+
+	def test_report_link(self):
+		"""Keep the arXiv report as the first link after the version in the README."""
+		lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+		found = [match for match in (re.match(r"\*\*Version \d+\.\d+\.\d+\*\*", line) for line in lines) if match]
+		self.assertEqual(len(found), 1, "README.md needs one line that starts with **Version X.Y.Z**")
+		link = re.search(r"\[([^\]]*)\]\(([^)]*)\)", found[0].string[found[0].end():])
+		self.assertEqual(link and link.groups(), ("Technical Report (arXiv)", "https://arxiv.org/abs/2612.39690"),
+		                 "The arXiv report must be the first link after the version in README.md")
 
 	def test_syntax(self):
 		"""Compile without importing modules or writing bytecode into the checkout."""

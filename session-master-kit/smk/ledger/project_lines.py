@@ -7,18 +7,21 @@ from smk.base.errors import KitError
 from smk.ledger import records, revisions
 
 
+BY_TASKS = ("R:", "V:")	# owned by the projects of their tasks, not by an id of their own
+
+
 def _root(key):
-	"""The entry or agent run that decides who owns KEY (`T7`, `R:...`), None for the keys of the home project."""
+	"""The entry, agent run or review finding that decides who owns KEY (`T7`, `R:...`, `V:3`), None for the keys of the home project."""
 	entry = re.match(r"(?:archive/)?([TQM]\d+)(?:/|$)", key)
-	return entry[1] if entry else key.split("/")[0] if key.startswith("R:") else None
+	return entry[1] if entry else key.split("/")[0] if key.startswith(BY_TASKS) else None
 
 
 def owners(key, values):
-	"""The projects KEY belongs to under VALUES (key -> value): an entry to its own project, an agent run to the projects of its tasks
-	or, without a task, to its own, everything else to the home."""
+	"""The projects KEY belongs to under VALUES (key -> value): an entry to its own project, an agent run or finding to the projects of
+	its tasks or, without a task, to its own, everything else to the home."""
 	root = _root(key)
 	value = values.get(root) or {}
-	tasks = value.get("tasks") or [] if (root or "").startswith("R:") else []
+	tasks = value.get("tasks") or [] if (root or "").startswith(BY_TASKS) else []
 	return {(values.get("T%s" % n) or {}).get("project_id") or "home" for n in tasks} or {value.get("project_id") or "home"}
 
 
@@ -143,7 +146,7 @@ def _next_ids(rows):
 	for _, _, row in rows:
 		for key, value in row.get("put", row.get("moved")).items():
 			root = _root(key) or "R:"
-			if not root.startswith("R:"):
+			if not root.startswith(BY_TASKS):
 				top[root[0]] = max(top[root[0]], int(root[1:]) + 1)
 			elif key in ("next/T", "next/Q", "next/M"):
 				top[key[-1]] = max(top[key[-1]], value)

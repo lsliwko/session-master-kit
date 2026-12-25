@@ -53,6 +53,19 @@ def publish(port):
 			hook_calls.log(shared.M.STATE, "publish", "%s: %s" % (path, ex))
 
 
+def stale():
+	"""True when a curl config of the launchers is missing or names a process that is gone."""
+	for path in conf_paths():
+		try:
+			with open(path, encoding="ascii") as f:
+				pid = int(f.readline().split()[2])
+		except (OSError, ValueError, IndexError):
+			return True
+		if not PC.pid_running(pid):
+			return True
+	return False
+
+
 def unpublish(port):
 	"""Remove the curl configs that still name PORT."""
 	for path in conf_paths():

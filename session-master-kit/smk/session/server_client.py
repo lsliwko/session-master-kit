@@ -24,9 +24,9 @@ _SECRET_OK = {"SESSION_MASTER_FENCE_TOKEN"}
 
 # Built-in commands that write the ledger, the questions/tasks views or the inbox through the ledger: they run in the server.
 WRITES = frozenset((
-	"q-add", "q-picture", "q-edit", "q-answer", "q-asked", "q-done", "q-handled", "q-reply", "q-reopen", "q-read", "q-write",
+	"q-add", "q-picture", "q-edit", "q-answer", "q-asked", "q-done", "q-handled", "q-reply", "q-reopen", "q-read", "q-write", "q-topic",
 	"q-note", "ledger-import", "t-reopen", "t-add", "t-done", "t-status", "t-amend", "t-pause", "t-resume", "t-dep-done", "t-block",
-	"t-postrelease", "t-prerelease", "t-project", "t-set", "t-spend", "t-link", "archive"))
+	"t-postrelease", "t-prerelease", "t-project", "t-set", "t-spend", "t-link", "t-topic", "archive"))
 _DRY = ("--dry-run", "--check", "-h", "--help")
 
 
@@ -193,9 +193,14 @@ def call(state, method, path, payload=None, timeout=5.0, attempts=3):
 	return r
 
 
-def _call_once(state, method, path, payload, timeout):
+def republish(state, port):
+	"""Ask the server on PORT, which the record of STATE may not name, to publish its record and hook config again; answer as call()."""
+	return _call_once(state, "POST", "/api/v3/record", {}, BUDGET, port)[0]
+
+
+def _call_once(state, method, path, payload, timeout, port=None):
 	"""(answer or None, True when it timed out) of one try of call()."""
-	rec, key = read_record(state), read_key(state)
+	rec, key = {"port": port} if port else read_record(state), read_key(state)
 	if not rec or not key:
 		return None, False
 	data = None if payload is None else json.dumps(payload).encode("utf-8")

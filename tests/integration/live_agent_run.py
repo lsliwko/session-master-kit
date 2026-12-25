@@ -265,6 +265,9 @@ if mode in ("empty", "broken", "array", "wrong"):
 	sys.exit()
 if mode == "delay":
 	time.sleep(0.3)
+if mode == "ASK":	# a short question: the status file gets a line only when the message of this call asks for it
+	asked = "The job status file is %s. End it with a new line STATUS: DONE, BLOCKED or HANDOFF" % row["status"]
+	mode = "DONE" if asked in args[args.index("-p") + 1] else "quiet"
 if mode in ("DONE", "BLOCKED", "FAILED", "HANDOFF"):
 	path = pathlib.Path(row["status"])
 	path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,6 +309,16 @@ class Launcher(base.AgentRun):
 			self.assertEqual(row["owner"], self.stats()[-1]["owner"])
 		self.assertEqual(self.agy("--model", "explicit").returncode, 0)
 		self.assertEqual(self.stats()[-1]["model"], "explicit")
+
+	def test_follow_up_question(self):
+		"""A follow-up names the status file and its closing line, so a short question takes one call."""
+		self.assertEqual(self.agy().returncode, 0)
+		calls = self.work / "args.jsonl"
+		calls.unlink()
+		self.env["STEPS"] = "ASK"
+		result = self.agy("--follow-up")
+		self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+		self.assertEqual((len(calls.read_text().splitlines()), self.stats()[-1]["continued"]), (1, 0))
 
 	def test_quota_and_flags(self):
 		"""Reject permission changes and low quota before writing any job files."""

@@ -21,8 +21,9 @@ from smk.project import folders
 from smk.session import home
 from smk.session import processes
 from smk.upkeep import batch
+from smk.upkeep import findings
 
-VERBS = ("run", "test", "review", "fault", "repair", "fixed", "passed", "install")
+VERBS = ("run", "test", "review", "fault", "repair", "fixed", "drop", "passed", "install")
 SKIP = (".git", ".smk", "__pycache__")
 MARKERS = (b"<<<<<<< ours", b">>>>>>> theirs")
 
@@ -226,14 +227,21 @@ def _open(record):
 	return [f for f in record.get("faults", []) if f["open"]]
 
 
-def _fault(record, job, place, text, source):
+def _known(faults, job, place, text):
+	"""True when this fault is open already."""
+	return any(f["open"] and (f["job"], f["place"]) == (job, place) and f["text"] == text for f in faults)
+
+
+def _fault(record, job, place, text, source, finding=None):
 	"""Add a fault; `again` says that the same place of the same change failed before."""
 	faults = record.setdefault("faults", [])
-	if any(f["open"] and (f["job"], f["place"]) == (job, place) and f["text"] == text for f in faults):
+	if _known(faults, job, place, text):
 		return
 	again = any((f["job"], f["place"]) == (job, place) and f.get("round", 0) < record.get("round", 0) for f in faults)
 	faults.append({"id": len(faults) + 1, "job": job, "place": place, "text": text, "source": source, "open": True,
 	               "again": again, "round": record.get("round", 0)})
+	if finding:
+		faults[-1]["finding"] = finding
 
 
 def _set_aside(key, change, why):
@@ -397,7 +405,7 @@ def run(number, again=False):
 			break
 	if not results:
 		print("no test command: set copies.test or give --test with `batch add`")
-	_change(number, lambda r: r.update(changes=record["changes"], faults=found["faults"], tests=results, round=0, reviewed=False))
+	_change(number, lambda r: r.update(changes=record["changes"], faults=found["faults"], tests=results, round=0, reviewed=False, counts={}))
 	_settle(number)
 	print("batch %s joined in %s: %d fault(s)" % (number, joint, len(_open(batch.read()["batches"][number]))))
 
@@ -425,27 +433,6 @@ def test(number, every=False):
 	_settle(number)
 
 
-def review(number, done=False):
-	"""Handle `batch review`: print the review brief or record that the review was done."""
-	record = _batch(number, ("joined", "repair"))
-	key = record["project"]
-	if done:
-		_change(number, lambda r: r.update(reviewed=True))
-		return
-	if not batch.setting("review", key):
-		print("batch %s: no review for this project (setting batch.review is off)" % number)
-		return
-	source, joint = source_of(key), _folder("batch-" + number)
-	lines = ["# Joint review of batch %s" % number, "", "Joint copy: %s (project: %s). Read only; change nothing in the project." % (joint, source),
-	         "Review all changes together, one row per change. Report each fault with:",
-	         "`master.py batch fault %s JOB FILE \"what and where\"`" % number,
-	         "When the review is done, faults or none: `master.py batch review %s --done`." % number, "", "| Change | Tasks | Files | Test |", "|---|---|---|---|"]
-	for c in record["changes"]:
-		if c.get("applied"):
-			lines.append("| %s | %s | %s | %s |" % (c["job"], " ".join("T%d" % t for t in c["tasks"]), ", ".join(files_of(c)), c.get("test") or "-"))
-	print(_write(number, "review.md", lines))
-
-
 def _write(number, name, lines):
 	"""Write a text file into the batch's state folder and return its path."""
 	folder = os.path.join(home.STATE, "batch-%s" % number)
@@ -455,17 +442,31 @@ def _write(number, name, lines):
 	return path
 
 
-def fault(number, job, place, text):
-	"""Handle `batch fault`: record a review fault against a change."""
+def fault(number, found):
+	"""Handle `batch fault`: record the review findings FOUND [(change, kind, place, text)] as findings and as faults to repair."""
 	record = _batch(number, ("joined", "repair", "passed"))
-	if job != "?" and job not in [c["job"] for c in record["changes"]]:
-		raise KitError("batch fault: %s is not a change of batch %s" % (job, number))
+	changes = {c["job"]: c["tasks"] for c in record["changes"]}
+	for job, _, _, _ in found:
+		if job != "?" and job not in changes:
+			raise KitError("batch fault: %s is not a change of batch %s" % (job, number))
 
 	def put(r):
-		"""Add the review fault and send the batch to repair."""
-		_fault(r, job, place, text, "review")
+		"""Record the new faults as findings and add them, both while no other command can write the batch list."""
+		new = []
+		for job, kind, place, text in found:
+			if not _known(r.get("faults", []), job, place, text) and not any((job, place, text) == (n["change"], n["place"], n["claim"]) for n in new):
+				new.append({"tasks": changes.get(job, []), "change": job, "place": place, "claim": text, "kind": kind})
+		if not new:
+			return []
+		# reuse: a run that stopped after this write and before the batch list was saved left its findings behind
+		ids = findings.add("batch-" + number, new, "batch-" + number, reuse=True)
+		for row, ident in zip(new, ids):
+			_fault(r, row["change"], row["place"], row["claim"], "review", ident)
 		r["state"] = "repair"
-	_change(number, put)
+		return ids
+	ids = _change(number, put)
+	if ids:
+		print("recorded finding(s) %s" % ",".join(map(str, ids)))
 
 
 def _take_out(number, record, change, joint, source):
@@ -534,13 +535,20 @@ def repair(number):
 
 def fixed(number, ids):
 	"""Handle `batch fixed`: close the named faults."""
-	_batch(number, ("repair",))
+	record = _batch(number, ("repair",))
+	known = {str(f["id"]): f for f in record.get("faults", [])}
+	if not ids or any(i not in known for i in ids):
+		raise KitError("batch fixed: faults of batch %s: %s" % (number, ", ".join(known) or "none"))
+	dropped = [i for i in ids if known[i].get("dropped")]
+	if dropped:	# its finding stays rejected
+		raise KitError("batch fixed: %s was dropped, not repaired; leave it out" % ", ".join(dropped))
+	accepted = [known[i]["finding"] for i in ids if "finding" in known[i]]
+	if accepted:	# first: a ledger that refuses must leave the faults open
+		findings.verdict(accepted, "accepted", "repaired in batch " + number, findings._master_name())
 
 	def put(record):
 		"""Close the named faults of the record."""
 		known = {str(f["id"]): f for f in record.get("faults", [])}
-		if not ids or any(i not in known for i in ids):
-			raise KitError("batch fixed: faults of batch %s: %s" % (number, ", ".join(known) or "none"))
 		for i in ids:
 			known[i]["open"] = False
 			for change in record["changes"]:
@@ -550,8 +558,27 @@ def fixed(number, ids):
 	_settle(number)
 
 
+def drop(number, ident, reason):
+	"""Handle `batch drop`: close a review fault that the check did not confirm; its finding is rejected for REASON."""
+	record = _batch(number, ("repair",))
+	found = next((f for f in record.get("faults", []) if str(f["id"]) == ident and f["source"] == "review" and f["open"]), None)
+	if found is None:
+		raise KitError("batch drop: %s is not an open review fault of batch %s" % (ident, number))
+	if "finding" in found:
+		findings.verdict([found["finding"]], "rejected", reason, findings._master_name())
+
+	def put(r):
+		"""Close the fault."""
+		for f in r["faults"]:
+			if str(f["id"]) == ident:
+				f.update(open=False, dropped=True)
+	_change(number, put)
+	_settle(number)
+
+
 def passed(number, full=None):
 	"""Handle `batch passed`: mark the batch as ready to install when nothing is open."""
+	from smk.upkeep import batch_review
 	_batch(number, ("joined", "repair"))
 	_settle(number)
 	record = _batch(number, ("joined", "repair"))
@@ -562,8 +589,11 @@ def passed(number, full=None):
 	failed = [c for c in _commands(record, source) if record.get("tests", {}).get(c) != [True, sha]]
 	if failed:
 		raise KitError("batch passed: tests not passed on the present files: %s (run `batch test %s`)" % (", ".join(failed), number))
-	if batch.setting("review", record["project"]) and not record.get("reviewed"):
-		raise KitError("batch passed: no review recorded (`batch review %s`, then `batch review %s --done`)" % (number, number))
+	if batch.setting("review", record["project"]):
+		missing = batch_review.unreviewed(record)
+		if missing or not record.get("reviewed") and "counts" not in record:
+			raise KitError("batch passed: no review recorded%s (`batch review %s`, then `batch review %s --done JOB=PLANTED/CAUGHT ...`)"
+			               % (" for " + ", ".join(missing) if missing else "", number, number))
 	if full:
 		ok, tail = _test(source, _folder(job), full, job)
 		if not ok:
@@ -608,13 +638,21 @@ def install(number):
 
 def cli(verb, args):
 	"""Dispatch the batch subcommands that work on one numbered batch."""
+	from smk.upkeep import batch_review
 	if not args or not args[0].isdigit():
 		raise KitError(batch.USAGE)
 	number, rest = args[0], args[1:]
-	if verb == "review" and rest in ([], ["--done"]):
-		return review(number, bool(rest))
+	if verb == "review" and not rest:
+		return batch_review.review(number, _batch(number, ("joined", "repair")))
+	if verb == "review" and rest[0] == "--done":
+		return batch_review.done(number, _batch(number, ("joined", "repair")), rest[1:])
+	if verb == "fault" and len(rest) == 2 and rest[0] == "--file":
+		return fault(number, findings.parse(rest[1]))
 	if verb == "fault" and len(rest) >= 3:
-		return fault(number, rest[0], rest[1], " ".join(rest[2:]))
+		return fault(number, [(rest[0], "fault", rest[1], " ".join(rest[2:]))])
+	if verb == "drop" and len(rest) >= 2:
+		with _busy_known(number):
+			return drop(number, rest[0], " ".join(rest[1:]))
 	actions = {("run", 0): lambda: run(number), ("repair", 0): lambda: repair(number), ("install", 0): lambda: install(number),
 	           ("test", 0): lambda: test(number), ("passed", 0): lambda: passed(number)}
 	if verb == "run" and rest == ["--again"]:
@@ -629,6 +667,13 @@ def cli(verb, args):
 		action = actions.get((verb, len(rest)))
 	if action is None:
 		raise KitError(batch.USAGE)
+	with _busy_known(number):
+		return action()
+
+
+@contextlib.contextmanager
+def _busy_known(number):
+	"""_busy() of a batch that exists."""
 	_batch(number, ("waiting", "started", "joined", "repair", "passed", "installed"))
 	with _busy(number):
-		return action()
+		yield

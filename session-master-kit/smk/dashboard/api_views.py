@@ -54,7 +54,7 @@ _PANEL_VIEW_OPTIONS = {
 	"tasks": {"group": ("active", "blocked", "question", "waiting", "paused", "prerelease", "all"),
 	          "onlyProvider": "providers", "showRecent": bool, "recentOpen": bool, "recentLimit": int, "hidePaused": bool, "onlyBookmarks": bool,
 	          "onlyJoint": bool},
-	"questions": {"onlyBookmarks": bool},
+	"questions": {"onlyBookmarks": bool, "topic": "digest"},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
 }
 

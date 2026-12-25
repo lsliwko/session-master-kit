@@ -316,20 +316,44 @@ def shell_targets(command, cwd):
 
 # `$(cat <<'END' ... END)`, the usual form of a long commit message: its text is data
 _CAT_TEXT = re.compile(r"""\$\(cat <<(-)?[ \t]*(['"])(\w+)\2\n(?:(?!(?(1)\t*)\3\n).*\n)*(?(1)\t*)\3\n[ \t]*\)""")
-_PIECE = re.compile(r"""(?P<blank>(?:[ \t]|\\\n|\d*>&\d(?![\w-]))+)|(?P<comment>(?<![^ \t\n;&|])#[^\n]*)|(?P<end>\n|&&|\|\||\|&?|;)"""
+# what zsh reads as a parameter with an index, also inside double quotes; the index is computed, and runs what it holds
+_INDEXED = r"[#+=~^]*(?:\w+|[@*#?!$-])\["
+_PIECE = re.compile(r"""(?P<blank>(?:[ \t]|\\\n|\d*>&\d(?![^ \t\n;&|<>()]))+)|(?P<comment>(?<![^ \t\n;&|])#[^\n]*)|(?P<end>\n|&&|\|\||\|&?|;)"""
                     r"""|(?P<document><<(?!<)-?)|(?P<redirect>&>>?|\d*>>?\|?|<<<|\d*<(?![<(&>]))"""
-                    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\`$]|\$\{\w+\}|\$(?![(\[{]))*"|\\.|\$\{\w+\}(?!\[)|\$\w+(?![\w\[])|\$(?![\w(\[{'"])"""
+                    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\`$]|\$\{\w+\}|\$(?![(\[{]|""" + _INDEXED + r"""))*"|\\.|\$\{\w+\}(?!\[)|\$\w+(?![\w\[])|\$(?![\w(\[{'"]|""" + _INDEXED + r""")"""
                     r"""|[^ \t\n;&|<>()`'"\\$])+)""", re.S)
 # commands that run nothing of their words or input
 _TEXT_ONLY = ("echo", "printf", "cat", "tee", "git", "grep", "egrep", "fgrep", "rg", "cd", "pushd", "popd", "pwd", "ls", "head", "tail", "wc",
               "mkdir", "touch", "date", "sleep", "true", "false", ":")
 _GIT_READS = ("log", "commit", "show", "diff", "status", "grep", "add")
+_OPTION_RUNNERS = ("find", "rg", "git", "sed", "nice", "printf")	# an option of these writes or runs, so no word may turn into one unseen
+_PARTS = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|\$\{\w+\}|[^'"\\$]+|\$""", re.S)	# the quoted and bare parts of a word
+_VARIABLE = r"\$[\w{@*#?!$=~^+-]"
+
+_ONE_WORD = re.compile(r'''"\$(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)[^"$\[\\]*"''')	# a quoted variable that gives exactly one word
+
+
+def _expansions(piece, word):
+	"""(brace list or `$~`, variable or pattern that can become an option, unquoted pattern or folder sign) of the shell word PIECE, which reads WORD
+	without quotes."""
+	parts = _PARTS.findall(piece.replace("\\\n", ""))
+	bare = "".join("$" if p.startswith("${") else "q" if p[0] in "'\"\\" else p for p in parts)	# quoted text is one plain letter
+	brace = re.search(r"\{-|\{.*(?:,|\.\.).*\}", re.sub(r"\$(?!\{)", "q", bare))
+	brace = brace or re.search(r"\$[#+=^]*~", bare)	# zsh reads the value as a pattern, and a pattern can run code
+	quoted = any(p[0] == '"' and re.search(_VARIABLE, p) for p in parts)
+	split = any(p[0] == '"' and re.search(r"\$[=@]", p) for p in parts)	# more than one word, although quoted
+	variable = re.search(_VARIABLE, bare) or "$" in [p[0] for p in parts if p.startswith("${")] or quoted and word.startswith(("-", "$")) or split
+	pattern = re.search(r"[*?\[]", bare) and word.startswith(("-", "*", "?", "["))
+	return bool(brace), bool(variable or pattern), bool(re.search(r"[*?\[]|^[~=]", bare))
 
 
 def _simple_commands(text):
 	"""[(words without quotes, targets of redirects, whether a variable is set)] of TEXT when it is made of simple commands, pipes, lists,
-	redirects and here-documents only; None for anything else, such as brackets or `$(...)`."""
-	out, words, targets, documents, at, redirect, assigned = [], [], [], [], 0, "", False
+	redirects and here-documents only; None for anything else, such as brackets, `$(...)`, a brace list, `$~name`, a `$` or an unquoted here-document
+	line that goes on in the next line, or a variable or pattern that can become an option of find, rg, git, sed or nice."""
+	if re.search(r"\$[#+=~^]*(?:\w*|[@*#?!$-])\\\n", text):	# a name that goes on in the next line
+		return None
+	out, words, targets, documents, at, redirect, assigned, loose = [], [], [], [], 0, "", False, False
 	while at < len(text):
 		found = _PIECE.match(text, at)
 		if not found:
@@ -341,6 +365,11 @@ def _simple_commands(text):
 			redirect = piece
 		elif kind == "word":
 			word = "".join(shlex.split(piece.replace("\\\n", ""))) if piece.strip("\\\n") else ""
+			brace, open_word, glob = _expansions(piece, word)
+			if brace:
+				return None
+			folder = words[:1] == ["git"] and _before_subcommand(words) == ["-C"] and _ONE_WORD.fullmatch(piece)	# `git -C "$DIR"`: the value of -C
+			loose = loose or open_word and not folder or glob and words[:1] == ["printf"]	# a file name can be its format
 			if redirect.startswith("<<") and redirect != "<<<":
 				documents.append((word, redirect == "<<-", any(c in piece for c in "'\"\\")))
 			elif redirect:
@@ -351,21 +380,21 @@ def _simple_commands(text):
 				words.append(word)
 			redirect = ""
 		elif kind == "end":
-			if redirect:
+			if redirect or loose and words and words[0] in _OPTION_RUNNERS:
 				return None
 			if words or targets:
 				out.append((words, targets, assigned))
 			elif assigned:
 				out.append(([":"], [], True))
-			words, targets, assigned = [], [], False
+			words, targets, assigned, loose = [], [], False, False
 			if piece == "\n":
 				for word, tabs, quoted in documents:
 					end = re.compile(r"^%s%s(?:\n|\Z)" % (r"\t*" if tabs else "", re.escape(word)), re.M).search(text, at)
-					if not end or not quoted and re.search(r"`|\$[(\[{](?!\w+\})", text[at:end.start()]):
+					if not end or not quoted and re.search(r"\\\n|`|\$[(\[{](?!\w+\})|\$" + _INDEXED, text[at:end.start()]):
 						return None
 					at = end.end()
 				documents = []
-	if redirect or documents:
+	if redirect or documents or loose and words and words[0] in _OPTION_RUNNERS:
 		return None
 	if words or targets or assigned:
 		out.append((words or [":"], targets, assigned))
@@ -376,8 +405,62 @@ _ADDRESS = r"(?:\d+|\$|/(?:\\.|[^/\\\n])*/)"
 _PRINT_LINES = re.compile(r"%s(?:,(?:\+\d+|%s))?p" % (_ADDRESS, _ADDRESS))
 
 
-def _reads_file(words):
-	"""True for a command that only reads the files that it names: diff, sed that prints lines, the kit's search tools, a compile check."""
+def _before_subcommand(words):
+	"""The WORDS of a `git` command from the first that is neither `--no-pager` nor `-C` with its value; a last `-C` stays."""
+	at = 1
+	while at + 1 < len(words) and words[at] in ("-C", "--no-pager"):
+		at += 2 if words[at] == "-C" else 1
+	return words[at:]
+
+
+def _literal_path(word):
+	"""True for a path that the shell takes as written and that names the same place with and without its links followed."""
+	return bool(word) and not (word.startswith(("-", "+", "=")) or re.search(r"[$`*?\[~]", word) or ".." in re.split(r"[/\\]", word))
+
+
+def _kit_file(word, folders, names=()):
+	"""True when WORD names a file of the installed kit (one of NAMES, directly in it, when given) from each of FOLDERS, those that the command
+	may run in. Neither the file nor its folder is a link: Python takes the modules of a script from the folder of the path as written."""
+	if not _literal_path(word) or not (folders or os.path.isabs(word)):
+		return False
+	kit = os.path.realpath(home.KIT_DIR)
+	for start in folders or ("",):
+		path = os.path.normpath(os.path.join(start, word))
+		folder = os.path.dirname(path)
+		real = os.path.realpath(folder)
+		if os.path.islink(path) or os.path.islink(folder):
+			return False
+		if not (real == kit and os.path.basename(path) in names if names else real == kit or real.startswith(kit + os.sep)):
+			return False
+	return True
+
+
+def _folders(commands, cwd):
+	"""The folders that one of COMMANDS, a line started in CWD, may run in; empty when that cannot be told."""
+	folders = {cwd} if cwd else set()
+	for words, _, _ in commands:
+		if words[:1] == ["popd"]:
+			return set()
+		if words[:1] in (["cd"], ["pushd"]):
+			if len(words) != 2 or not _literal_path(words[1]):	# zsh has a `cd` with two operands
+				return set()
+			folders |= {os.path.join(f, words[1]) for f in folders}
+	return folders
+
+
+def _python(words):
+	"""(isolated, the words after -I and -B) of a Python command, (False, []) for another one."""
+	rest, isolated = words[1:], False
+	if words[0] not in ("python", "python3"):
+		return False, []
+	while rest[:1] in (["-I"], ["-B"]):
+		isolated, rest = isolated or rest[0] == "-I", rest[1:]
+	return isolated, rest
+
+
+def _reads_file(words, folders=()):
+	"""True for a command that only reads the files that it names: diff, sed that prints lines, the kit's search tools, a compile check of the
+	kit's own files. FOLDERS are those that it may run in."""
 	if words[:2] == ["nice", "-n"] and len(words) > 3:
 		words = words[3:]
 	name, rest = words[0], words[1:]
@@ -385,20 +468,28 @@ def _reads_file(words):
 		return True
 	if name == "sed":
 		return rest[:1] == ["-n"] and len(rest) > 1 and bool(_PRINT_LINES.fullmatch(rest[1])) and not any(w.startswith("-") for w in rest[2:])
-	while rest[:1] in (["-I"], ["-B"]):
-		rest = rest[1:]
-	return name in ("python", "python3") and (rest[:2] == ["-m", "py_compile"]
-		or rest[:1] != [] and rest[0].endswith(("session-master-kit/code-search.py", "session-master-kit/doc-search.py")))
+	isolated, rest = _python(words)
+	if rest[:2] == ["-m", "py_compile"]:	# without -I a module of the folder takes the place of this one
+		return isolated and all(_kit_file(w, folders) for w in rest[2:])
+	return rest[:1] != [] and _kit_file(rest[0], folders, ("code-search.py", "doc-search.py"))
 
 
-def _only_text(command, reads=None):
+# a printf format that computes no number; no other escape, as zsh reads them before the `%`
+_NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_TEXT_FORMAT = re.compile(r"""(?:[^%$\\]|\\[ntr\\"']|%[sbq%])*""")
+
+
+def _only_text(command, reads=None, cwd=None):
 	"""True when it is sure that the shell COMMAND runs nothing that it holds as text: its commands only print, search or write text, or
-	only read files as READS tells (a function of a command's words)."""
+	only read files as READS tells (a function of a command's words and of the folders that it may run in; the line starts in CWD)."""
 	try:
 		commands = _simple_commands(_CAT_TEXT.sub("TEXT", command) + "\n")
 	except ValueError:
 		return False
-	if commands is None or any(words and words[0] not in _TEXT_ONLY and not (reads and reads(words)) for words, _, _ in commands):
+	if commands is None:
+		return False
+	folders = _folders(commands, cwd)
+	if any(words and words[0] not in _TEXT_ONLY and not (reads and reads(words, folders)) for words, _, _ in commands):
 		return False
 	programs = {words[0] for words, _, _ in commands if words}
 	if (programs & {"git", "rg"} or programs - set(_TEXT_ONLY)) and any(assigned for _, _, assigned in commands):	# a variable can name a program that they run
@@ -407,12 +498,18 @@ def _only_text(command, reads=None):
 		name, rest = words[0] if words else "", words[1:]
 		if name == "printf" and any(w.startswith("-v") for w in rest):	# it sets a variable, and runs what its index holds
 			return False
+		if name == "printf":
+			options = rest[:1] != ["--"]
+			given = rest if options else rest[1:]
+			# zsh computes a number from an argument: a name or an index in it runs what the parameter holds; a lone `-` ends its options
+			if not all(map(_NUMBER.fullmatch, rest[1:])) and not (_TEXT_FORMAT.fullmatch(given[0]) and not (options and given[0].startswith(("-", "+")))):
+				return False
 		if name == "rg" and any(w.startswith("--pre") for w in rest):
 			return False
 		if name == "git":
 			while rest[:1] in (["-C"], ["--no-pager"]):
 				rest = rest[2 if rest[0] == "-C" else 1:]
-			if rest[:1] == [] or rest[0] not in _GIT_READS or any(re.match(r"--op|-[A-Za-z]*O", w) for w in rest if rest[0] == "grep"):
+			if rest[:1] == [] or rest[0] not in _GIT_READS or any(re.match(r"--op|-[A-Za-z0-9]*O", w) for w in rest if rest[0] == "grep"):
 				return False
 		if "git" in programs and any(re.search(r"\.git/|hooks", w) for w in targets + (rest if name == "tee" else [])):	# a hook that git runs
 			return False
@@ -434,7 +531,7 @@ def _started_texts(command):
 
 
 _PATH_WORD = re.compile(r"[^\s'\"`;&|<>()=,{}]+")
-_PLAIN_READS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "jq", "wc", "ls", "stat", "diff", "cd", "pushd", "popd", "pwd")
+_PLAIN_READS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "jq", "wc", "cut", "ls", "stat", "diff", "cd", "pushd", "popd", "pwd")
 _FIND_ACTS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
 
 
@@ -444,12 +541,28 @@ def _matches(path, file):
 	return len(parts) == len(wanted) and all(fnmatch.fnmatchcase(w, p) for p, w in zip(parts, wanted))
 
 
+def _guessed(command, cwd):
+	"""True when the folder after COMMAND, of a line started in CWD, may not be the one that shell_commands takes."""
+	if command.name not in ("cd", "pushd"):
+		return command.name in ("popd", "chdir")
+	operands = [w for w in command.words[1:] if w == "-" or not w.startswith("-")]
+	if len(operands) != 1 or shell_commands.UNKNOWN in operands[0]:
+		return True
+	place = os.path.expanduser(shell_commands.plain(operands[0]))
+	return place.startswith(("-", "+", "=")) or bool(re.search(r"[$`*?\[~]", place))
+
+
 def names_file(command, commands, cwd, files, root):
 	"""True when the shell COMMAND (COMMANDS = as read, started in CWD) names one of FILES: by a path or pattern that matches it from a folder of the command,
 	by its bare name in a folder below ROOT or an unknown one, by a pattern of that name when a word also names the file's folder or (not for a lone `*`) a
-	folder is unknown, or as what a `find -name` below a folder that holds it looks for. Accepted limits: a folder change that the text does not show (a
+	folder is unknown, or as what a `find -name` below a folder that holds it looks for. After a `cd`, `pushd` or `popd` whose folder cannot be told
+	(not one plain operand) the folder is unknown, and then the last parts of the file's path count too. Accepted limits: a folder change that the text does not show (a
 	sourced script, code built at run time) is not seen, and in a command that names the file's folder any lone `*` counts, also in arithmetic of inline code."""
 	folders = {shell_commands.plain(c.cwd) if c.cwd else None for c in commands if c.name not in ("cd", "pushd")} or {cwd}
+	folders |= {os.path.normpath(f) for f in folders if f}	# the shell takes `..` as written, a link before it too
+	guessed = "OLDPWD" in command or any(_guessed(c, cwd) for c in commands)
+	if guessed:
+		folders.add(None)
 	text = os.path.expandvars(_QUOTING.sub("", command))
 	text = re.sub(r"(?<!\S)-i?name\s+\S+", "", text)	# what find looks for is judged with its folders below
 	words = set(_PATH_WORD.findall(text))
@@ -458,7 +571,11 @@ def names_file(command, commands, cwd, files, root):
 		word = os.path.expanduser(word)
 		if word.startswith(os.sep) and word.count(os.sep) == 1:	# the rest of a path that code joins: Path(folder)/"name"
 			word = word[1:]
+		parts = [p for p in os.path.normpath(word).split(os.sep) if p != ".."]
+		ending = guessed and not os.path.isabs(word) and any(p.strip("*") for p in parts)
 		for file in files:
+			if ending and _matches(os.sep.join(parts), os.sep.join(file.split(os.sep)[-len(parts):])):
+				return True
 			place, name = os.path.split(file)
 			if word == name:
 				if any(f is None or (os.path.realpath(f) + os.sep).startswith(os.path.realpath(root) + os.sep) for f in folders):
@@ -471,44 +588,77 @@ def names_file(command, commands, cwd, files, root):
 		if one.name == "find":
 			starts, only = shell_commands.roots(one)
 			start = [os.path.realpath(os.path.join(shell_commands.plain(one.cwd or cwd), shell_commands.plain(w))) + os.sep for w in starts]
-			if any(file.startswith(s) and fnmatch.fnmatchcase(os.path.basename(file), p) for file in files for s in start for p in only or ()):
+			if any((guessed or file.startswith(s)) and fnmatch.fnmatchcase(os.path.basename(file), p) for file in files for s in start for p in only or ()):
 				return True
 	return False
 
 
-def _plain_read(words):
+def _plain_read(words, folders):
 	"""True for a program of the short list of plain reads, one that _reads_file() knows, `find` without an action, a `git` command that
 	only reads, or one of the kit's own commands."""
 	if words[:2] == ["nice", "-n"] and len(words) > 3:
 		words = words[3:]
 	name, rest = words[0], words[1:]
 	if name in _PLAIN_READS:
-		return not (name == "rg" and any(w.startswith("--pre") for w in rest))
+		return not (name == "rg" and any(w.startswith(("--pre", "--hostname-bin")) for w in rest))
 	if name == "find":
 		return not set(rest) & set(_FIND_ACTS)
 	if name == "git":
 		while rest[:1] in (["-C"], ["--no-pager"]):
 			rest = rest[2 if rest[0] == "-C" else 1:]
 		return (rest[:1] != [] and rest[0] in ("log", "show", "diff", "status", "grep", "blame")
-		        and not any(re.match(r"--(ou|op|ext|textc)", w) or rest[0] == "grep" and re.match(r"-[A-Za-z]*O", w) for w in rest))
-	if _reads_file(words):
+		        and not any(re.match(r"--(ou|op|ext|textc)", w) or rest[0] == "grep" and re.match(r"-[A-Za-z0-9]*O", w) for w in rest))
+	if _reads_file(words, folders):
 		return True
-	while rest[:1] in (["-I"], ["-B"]):
-		rest = rest[1:]
-	if name not in ("python", "python3"):
-		return False
-	if rest[:2] == ["-m", "json.tool"]:	# a second file name is written
-		return len([w for w in rest[2:] if not w.startswith("-")]) < 2
-	return rest[:1] != [] and rest[0].endswith("session-master-kit/master.py")
+	isolated, rest = _python(words)
+	if rest[:2] == ["-m", "json.tool"]:	# a second file name is written; `-`, `--` and `-1` count as names
+		files = [w for w in rest[2:] if not re.fullmatch(r"--[a-z][a-z-]*(=\d+)?", w)]
+		return isolated and len(files) <= 1 and (rest[2:] == ["-"] or not any(w.startswith("-") for w in files)) and not any(re.search(r"[$*?\[]", w) for w in rest[2:])	# one word each
+	return rest[:1] != [] and _kit_file(rest[0], folders, ("master.py",))
 
 
-def plain_reads(command):
-	"""True when it is sure that the shell COMMAND runs only plain reads."""
+def plain_reads(command, cwd=None):
+	"""True when it is sure that the shell COMMAND, started in CWD, runs only plain reads."""
 	try:
 		commands = _simple_commands(command + "\n")
 	except ValueError:
 		return False
-	return commands is not None and all(words and _plain_read(words) and not assigned for words, _, assigned in commands)
+	if commands is None:
+		return False
+	folders = _folders(commands, cwd)
+	return all(words and _plain_read(words, folders) and not assigned for words, _, assigned in commands)
+
+
+# one piece of a command that only reads; outside single quotes nothing that the shell expands, redirects or runs
+_SHORT_PIECE = re.compile(r"""[ \t]+|2>(?:/dev/null|&1)(?![^ \t;|&])|(?P<join>&&|\||;)"""
+                          r"""|(?P<word>(?:'[^'\r\n]*'|"[^"$`{}\\*?\[\]~()<>&\r\n]*"|[^ \t\r\n;|&<>()$`{}\\*?\[\]~'"])+)""")
+_SHORT_READS = ("cat", "head", "tail", "grep", "wc", "cut", "ls", "stat")	# none has an option that writes or runs
+
+
+def short_read(command):
+	"""True when the shell COMMAND is one line of the programs of _SHORT_READS, joined by `|`, `&&` or `;`, so that it may name a
+	master-only script: it cannot run it."""
+	at, program = 0, ""
+	while at < len(command):
+		found = _SHORT_PIECE.match(command, at)
+		if not found:
+			return False
+		at = found.end()
+		if found.lastgroup == "join":
+			if not program:
+				return False
+			program = ""
+		elif found.lastgroup == "word" and not program:
+			program = found[0]
+			if program not in _SHORT_READS:
+				return False
+	return bool(program)
+
+
+_ASSIGNED = re.compile(r'''(?:\w(?:\[\w+\])?\+?=|\bread\b[^\n;&|]*<<<[ \t]*)((?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'";&|<>])+)''')	# the value of an assignment or of `read <<<`
+
+
+_RUNS_LATER = re.compile(r"\$\(|`|\(e|\(\+")
 
 
 def permits_itself(command, name="write-allow"):
@@ -521,14 +671,18 @@ def permits_itself(command, name="write-allow"):
 		return False
 	if any(permits_itself(text, name) for text in _started_texts(command)):
 		return True
+	# an assignment holds its text for a later command: an index or a pattern of it can run code then
+	if any(re.search(r"\bmaster\.py\b.*\b%s\b" % name, _QUOTING.sub("", value), re.S) for value in _ASSIGNED.findall(command) if _RUNS_LATER.search(value)):
+		return True
 	return bool(re.search(r"(?:^|[\s;&|(])\w+=%s\b" % name, joined)) or any(
 		re.search(r"(?:^|[^\w-])%s$" % name, word) or re.search(r"\bmaster\.py\b.*\b%s\b" % name, word, re.S)
-		for words, _, _ in _commands(command, None, True) if words and os.path.basename(words[0]).lower() not in _SEARCHES for word in words[1:])
+		for words, _, _ in _commands(command, None, True) if words and os.path.basename(words[0]).lower() not in _SEARCHES
+		for word in words[1:])
 
 
-def names_code(command, name):
+def names_code(command, name, cwd=None):
 	"""True when the shell COMMAND holds NAME (a module that only a command of the master uses) and may run what it holds."""
-	return name in _QUOTING.sub("", command) and not _only_text(command, _reads_file)
+	return name in _QUOTING.sub("", command) and not _only_text(command, _reads_file, cwd)
 
 
 Write = collections.namedtuple("Write", "path whole source only packed", defaults=(False, "", (), None))

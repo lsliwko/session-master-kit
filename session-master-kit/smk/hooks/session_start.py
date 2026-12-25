@@ -99,29 +99,30 @@ def session_hook():
 		return 0
 	source = data.get("source") if isinstance(data.get("source"), str) else ""
 	extra = [resume_master(data)]	# before anything that elects a new master
-	if not data.get("agent_id"):
+	sub = data.get("agent_id") or P.hook_agent_id(data)	# inside a sub-agent
+	if not sub:
 		if source in ("startup", "clear", "compact"):
 			tier_notice.reset(home.STATE, audit_ids(data)[0])
 		inbox.recover_archive()
-	if source != "compact" and not data.get("agent_id"):
+	if source != "compact" and not sub:
 		try:
 			extra.append(_submod("system_optimisations").session_line())	# opt-in, time-limited, fails open
 		except Exception:
 			pass
 	agent_of = os.environ.get("SESSION_MASTER_PROJECT_ID")	# set for a launched agent; read per call: a served hook keeps the server's modules
-	if home.PROJECTS and not data.get("agent_id") and agent_of != "home":
+	if home.PROJECTS and not sub and agent_of != "home":
 		try:
 			own = agent_of or _session_project(data, proto)
 		except Exception:	# a session never ends up without a handover
 			own = "home"
 		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home"))
 	loader.plugin_hook_event("session_start", data)
-	if source == "compact" and not data.get("agent_id"):
+	if source == "compact" and not sub:
 		try:
 			extra.append(common.compaction_reinject_text(data))
 		except Exception:
 			pass
-	if not data.get("agent_id") and (source == "compact" or extra[0]):
+	if not sub and (source == "compact" or extra[0]):
 		extra.extend(service_lines())
 	common._context_hook("session", "SessionStart", source, data, protocol=proto, extra=extra)
 	return 0

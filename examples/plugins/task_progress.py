@@ -1549,23 +1549,36 @@ def _nudge_dependencies(path, activity, ledger, now, post, rules=None):
 	seen = seen if isinstance(seen, dict) else {}
 	current = {}
 	for key, text, project, cycle in _dependency_messages(activity, ledger, seen):
-		last = _num(seen.get(key))
+		saved = seen.get(key)
+		# [time, unchanged repeats, what they were about]; an older file holds the time alone.
+		saved, count, mark = saved if isinstance(saved, list) and len(saved) == 3 else (saved, 0, None)
+		last = _num(saved)
 		kind = "unowned" if cycle is None else "dependency_ready" if key.endswith(":ready") else "dependency_closed"
 		rule = (rules or {}).get(kind, {})
-		if text is None or not rule.get("enabled", True):
+		held = kind == "unowned" and int(key.partition(":")[2]) in activity.get("recent", ())
+		if text is None or held or not rule.get("enabled", True):
 			if last is not None:
-				current[key] = last
+				current[key] = seen[key]
 			continue
-		if last is None or (now - last >= rule.get("seconds", 3600) if cycle is None else cycle > last):
+		wait = rule.get("seconds", 3600)
+		if cycle is None:	# the pause doubles with each unchanged repeat, up to 8 h
+			tid = int(key.partition(":")[2])
+			row, meta = activity["rows"].get(tid, {}), activity["titles"][tid]
+			about = [row.get("state"), row.get("updated_at"), meta.get("ledger_status")]
+			count = min(int(_num(count, 0)), 30) if mark in (None, about) else 0
+			wait = max(wait, min(wait * 2 ** count, 8 * 3600))
+		if last is None or (now - last >= wait if cycle is None else cycle > last):
 			if text and not post(text, project):
 				return
 			# A ledger item can reopen and close again between two snapshots.
 			if cycle and last is not None:
 				seen.pop(key.rsplit(":", 1)[0] + ":ready", None)
+			if cycle is None:
+				count = count + 1 if last is not None and mark in (None, about) else 0
 			last = now if cycle is None else cycle
-			seen[key] = last
+			seen[key] = last if cycle is not None else [last, count, about]
 			_write_json(path, seen)
-		current[key] = last
+		current[key] = last if cycle is not None else [last, count, about]
 	if current != seen:
 		_write_json(path, current)
 
@@ -1579,9 +1592,11 @@ def _nudge_task_review(path, activity, now, seconds, post, text="Review active t
 	if activity is not None:
 		for tid, meta in activity.get("titles", {}).items():
 			status = meta["ledger_status"].lower()
-			if not meta["open"] or status.startswith("paused"):
+			if not meta["open"] or status.startswith(("paused", "blocked")):
 				continue
 			row = activity["rows"].get(tid, {})
+			if row.get("state") == "blocked":
+				continue
 			if (not status.startswith("done, pre-release") and row.get("state") == "in_progress"
 			        and _num(row.get("snooze_until"), 0) > now):
 				continue
@@ -2344,6 +2359,23 @@ def register(api):
 
 	stamps = {}	# record file of a reminder -> its modification time at the first post of this round
 
+	def _recent_tasks(M, agents):
+		"""Tasks whose agent was started or ended within the wake window (empty when unknown)."""
+		try:
+			from smk.session import batching
+			return batching.recent_tasks(agents, M.CONFIG)
+		except Exception:
+			return set()
+
+	def _state_of(line):
+		"""The task of a line that only repeats a task's state, else None."""
+		try:
+			from smk.session import batching
+			found = batching.state_task(line)
+		except Exception:
+			return None
+		return found[0] if found else None
+
 	def _post_master(text, expected_fence=None, project_id=None, record=None):
 		"""Append to the master inbox without election. Return false if EXPECTED_FENCE no longer owns the lock. RECORD is the file
 		that the caller writes after the post: a post of TEXT that the inbox holds for the file as it was before this round's writes
@@ -2703,14 +2735,27 @@ def register(api):
 				_nudge_unassigned(activity, lock["fence_token"])
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "unassigned agent check failed (%s)" % _short_error(ex))
+		recent = _recent_tasks(M, activity.get("registry", ()))
+		activity["recent"] = recent
 		if activity.get("titles") and not skip:
 			try:
 				if "verified_agents" not in activity:
 					from smk.agents import native
 					activity["pending_native"] = [e for e in activity["registry"] if native.eligible(e, e.facts)]
 				waits = api.state_path("task-loop-dependencies.json")
-				_nudge_dependencies(waits, activity, M._submod("ledger"), now,
-				                    lambda text, project: _post_master(text, lock["fence_token"], project, waits), rules)
+				def told(text, project):
+					"""Post a dependency reminder. One that says "Start T<n>" shares the receipt of the "Start" line of that task."""
+					named = re.match(re.escape(START_PREFIX) + r"(T\d+):", text)
+					if named:
+						repeat = (rules or {}).get("ready", {}).get("seconds") or cfg["repeat_seconds"]
+						if not _notify_due("start:" + named[1], repeat):
+							return True	# said already
+					if not _post_master(text, lock["fence_token"], project, waits):
+						return False
+					if named:
+						_notify_mark(["start:" + named[1]])
+					return True
+				_nudge_dependencies(waits, activity, M._submod("ledger"), now, told, rules)
 			except Exception as ex:
 				lines.append(WARNING_PREFIX + "dependency check failed (%s)" % _short_error(ex))
 		if rules and rules["completion"]["enabled"]:
@@ -2738,7 +2783,7 @@ def register(api):
 		posted = {p.get("text"): _epoch_of(p.get("ts")) for p in M.read_inbox()[0] if p.get("from") == "task-loop"} if first and hasattr(M, "read_inbox") else {}
 		error = None
 		for line in lines:
-			if line.startswith((WAITING_PREFIX, REVIEW_PREFIX)) or not _finished_due(line):
+			if line.startswith((WAITING_PREFIX, REVIEW_PREFIX)) or not _finished_due(line) or _state_of(line) in recent:
 				continue
 			last = _num(seen.get(_key(line)))
 			repeat = activity.get("repeats", {}).get(line, cfg["repeat_seconds"])
@@ -2746,7 +2791,15 @@ def register(api):
 			diagnostic = line.startswith((WARNING_PREFIX, ERROR_PREFIX))
 			if diagnostic:
 				gap = max(gap, WARN_GAP_SECONDS)
-			if not _notify_due(_key(line), gap):
+			# A "Start" line is due per task it names, also when it was away in between.
+			named = re.match(re.escape(START_PREFIX) + r"T\d+(?:, T\d+)*", line)
+			started = []
+			if named:	# only the tasks that are due are named
+				due = [t for t in re.findall(r"T\d+", named[0]) if _notify_due("start:" + t, repeat)]
+				if not due:
+					continue
+				line, started = START_PREFIX + ", ".join(due) + line[named.end():], ["start:" + t for t in due]
+			elif not _notify_due(_key(line), gap):
 				continue
 			at = None
 			if diagnostic:
@@ -2762,7 +2815,7 @@ def register(api):
 					except Exception as ex:
 						error = "inbox post failed (%s)" % _short_error(ex)
 						continue
-			_notify_mark([_key(line)] + _finished_keys([line]), at)
+			_notify_mark([_key(line)] + started + _finished_keys([line]), at)
 		phase("work sweep")
 		try:
 			sweep = M._submod("work_sweep").loop_step()
@@ -3104,6 +3157,33 @@ def register(api):
 			heal = None
 		return lines + [l for l in (heal,) if l] or None	# the unread-inbox line comes from the main context hook
 
+	def _waiting_posts(M, owner):
+		"""(number, post) of the unread posts of others; empty when unreadable."""
+		try:
+			posts, cur = M.read_inbox()
+			own = getattr(M, "_inbox_own", None)
+			return [(e["inbox_id"], e) for e in posts[cur:] if not e.get("handled") and not (own and own(e, owner))]
+		except Exception:
+			return []
+
+	def _stop_due(M, owner, waiting):
+		"""May the inbox line block this stop now? Yes when unknown."""
+		try:
+			from smk.session import batching
+			return batching.stop_due(waiting, owner, M.CONFIG)
+		except Exception:
+			return True
+
+	def _count_stop(M, owner, posts):
+		"""Record one blocked stop and the posts it announced."""
+		try:
+			from smk.session import batching
+			batching.count("stop")
+			if posts:
+				batching.mark_delivered(owner.get("fence_token"), [i for i, _e in posts])
+		except Exception:
+			pass
+
 	def on_stop_loop(data):
 		"""Stop hook text: lines that give work to start (startable tasks, stalled tasks, finished agents) and the
 		unread-inbox line, each repeated at most every task_loop.stop_gap_seconds. A stop right after a blocked stop
@@ -3125,13 +3205,15 @@ def register(api):
 		gap = _loop_settings(M.CONFIG)["stop_gap_seconds"]
 		cands = [l for l in lines if _loop_blocking(l) and _finished_due(l)]
 		inbox = _inbox_line(M, owner)
-		if inbox:
-			cands.append(inbox)
+		waiting = _waiting_posts(M, owner) if inbox else []
 		active = bool(isinstance(data, dict) and data.get("stop_hook_active"))
 		chain_path = api.state_path(STOP_CHAIN_FILE)
 		saved = _read_json(chain_path) if active else None
 		shown = [l for l in saved.get("lines") or [] if isinstance(l, str)] if isinstance(saved, dict) else []
 		out = [l for l in cands if _key(l) not in shown and _notify_due("stop:" + _key(l), gap)]
+		# The inbox line waits for the wake window unless the stop is blocked anyway.
+		if inbox and _key(inbox) not in shown and _notify_due("stop:" + _key(inbox), gap) and (out or _stop_due(M, owner, waiting)):
+			out.append(inbox)
 		try:
 			if out or not active:
 				_write_json(chain_path, {"lines": shown + [_key(l) for l in out], "ts": time.time()})
@@ -3139,6 +3221,8 @@ def register(api):
 			if active:
 				return None	# the chain cannot be recorded: never risk an endless block
 		_notify_mark(["stop:" + _key(l) for l in out] + _finished_keys(out))
+		if out:
+			_count_stop(M, owner, waiting if inbox in out else [])
 		return out or None
 
 	def on_master_claim(payload):

@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+import time
 from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
@@ -10,7 +11,9 @@ from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import entries
 from smk.ledger import format
+from smk.ledger import item_facts
 from smk.ledger import replay
+from smk.ledger import seen
 from smk.ledger import views
 from smk.ledger import append
 from smk.ledger import chat
@@ -71,16 +74,43 @@ def q_edit(n, title=None, default=None, project=None, text=None, pictures=(), ad
 	print(f"Q{n} edited")
 
 
-def q_write(n, text, ask=False, default=None, pictures=(), project=None):
+def _script_buttons(scripts, key):
+	"""The checked buttons of SCRIPTS = (specs, validate) for a question of project KEY, before anything is written."""
+	from smk.ledger import script_actions
+	specs, validate = scripts
+	script_actions.refuse_others()
+	return validate(script_actions.parse(specs), key)
+
+
+def q_scripts(n, specs, validate):
+	"""q-action: replace the script buttons of question N by SPECS = [[LABEL, SCRIPT, ARG, ...]]; an empty list removes them.
+	VALIDATE(specs, key) is the session layer's check (script_runs.validate)."""
+	from smk.ledger import script_actions
+	script_actions.refuse_others()
+	key = store.project_ids(store.ledger_events(False)).get(("q", str(n)), "home") if host.up("PROJECTS") else "home"
+	script_actions.attach(n, _script_buttons((specs, validate), key) if specs else [])
+
+
+def q_write(n, text, ask=False, default=None, pictures=(), project=None, scripts=None):
 	"""Write TEXT into question N with the one action its turn allows: reply when the author wrote last, reopen when it is answered
 	or closed, edit (replace the open message; the old text stays in q-history) while it waits for the author."""
+	if scripts:	# checked first: a refused button leaves the question as it was
+		from smk.ledger import script_actions
+		key = chat._project_arg(project) if project is not None else None
+		if host.up("PROJECTS"):
+			key = entries.label_key(key) if key else store.project_ids(store.ledger_events(False)).get(("q", str(n)), "home")
+		buttons = _script_buttons(scripts, key or "home")
+		q_write(n, text, ask=ask, default=default, pictures=pictures, project=project)
+		script_actions.attach(n, buttons)
+		return
 	if not places.ledger_mode():
 		raise KitError("q-write needs the ledger. Run master.py ledger-import first.")
+	seen.refuse([n])	# before the turn picks the action: a newer author message changes it
 	thread = replay.question_threads(store.ledger_events(False)).get(n)
 	if not thread:
 		raise KitError(f"Q{n} not found")
 	turn = thread["turn"]
-	if turn == "master" and thread["starter"] == "author":
+	if turn == "master" and thread["chat"]:
 		print(f"Q{n}: reply (the author wrote last)")
 		return chat.chat_write("reply", n, text, project, ask=ask or default is not None, default=default, pictures=pictures)
 	if project is not None:
@@ -103,7 +133,7 @@ def q_unlabelled_default(text):
 	return bool(later and not first)
 
 
-def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, approval=False, all_pictures=False):
+def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, approval=False, all_pictures=False, scripts=None):
 	"""prov (10.2.0): provenance flags {task, agent, session_name, model, source, category, blocks}; the session name (master lock) and
 	the model (env MASTER_MODEL / config master_model) are filled in when not given.
 	project (10.9.0): target project label with the same default as `t_add`.
@@ -176,6 +206,10 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		dval = ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
 	changes = [dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
 	                 "text": question, "default": dval, "project": project}, **extra)]
+	buttons = None
+	if scripts:
+		key = owner.get("project_id") or (entries.label_key(project) if host.up("PROJECTS") and project else "home")
+		buttons = _script_buttons(scripts, key)
 	old = None
 	waiting = _waiting_tasks() if supersedes else ()
 	if supersedes:	# 9.9.0: the old question moves to Answered as superseded
@@ -189,6 +223,9 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
 	views._write_views(("t", "q") if prov.get("blocks") else ("q",))
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
+	if buttons:
+		from smk.ledger import script_actions
+		script_actions.attach(n, buttons)
 	if approval:
 		print("Approval: all pictures together" if all_pictures else "Approval: choose one picture (" + "/".join("ABC"[:len(pictures)]) + ")")
 	_print_freed(waiting)
@@ -212,7 +249,7 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 			if master and threads[n]["turn"] != "master":
 				continue
 			hits += 1
-			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}{', continuous' if entries.q_field(block, 'Continuous') else ''}] {entries.q_title(block)} · {append.entry_label(block)}")
+			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}] {entries.q_title(block)} · {append.entry_label(block)}")
 			if threads[n]["turn"] == "master":
 				print(chat.reply_hint(n, threads[n]))
 		if master:
@@ -226,9 +263,7 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 	if project is not None:
 		opn = [e for e in opn if append.entry_label(e) == project]
 		ans = [e for e in ans if append.entry_label(e) == project]
-	listed = {replay.q_num(e) for e in opn}.union(author if show_all else ())	# --all printed the conversations already
-	continuous = [e for e in _continuous_blocks(project, unassigned) if replay.q_num(e) not in listed]
-	if not opn and not continuous:
+	if not opn:
 		print("no open questions")
 	for e in sorted(opn, key=lambda e: (chat.q_asked_dates(e)[1], replay.q_num(e))):
 		a, l = chat.q_asked_dates(e)
@@ -243,41 +278,50 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 	if opn:
 		nxt = min(opn, key=lambda e: (chat.q_asked_dates(e)[1], replay.q_num(e)))
 		print(f"ASK NEXT: Q{replay.q_num(nxt)} {entries.q_title(nxt)}  (then: master.py q-asked {replay.q_num(nxt)})")
-	shown = {replay.q_num(e) for e in continuous}
-	for e in continuous:
-		print(e if full else f"Q{replay.q_num(e)} [continuous, {entries.q_field(e, 'Status')}] {entries.q_title(e)} · {append.entry_label(e)}")
 	if show_all:
 		for e in ans:
-			if replay.q_num(e) in shown:	# listed above
-				continue
 			names = history._picture_names(e)
 			print(f"Q{replay.q_num(e)} ANSWERED {entries.q_field(e, 'Status')}: {entries.q_title(e)} -> {entries.q_field(e, 'Answer')[:110]}" + (f" | pictures: {names}" if names else ""))
 	print_unhandled_answers(project, unassigned)
 
 
-def _continuous_blocks(project=None, unassigned=False):
-	"""Blocks of the continuous questions in scope, open or not, in number order."""
-	events = store.ledger_events(False)
-	flagged = replay.continuous_questions(events)
-	if not flagged:
+CLOSE_AFTER_DAYS = 7
+
+
+def close_after_days():
+	"""Setting questions.close_after_days: after so many days a finished question closes by itself; 0 = never."""
+	section = host.up("CONFIG").get("questions")
+	value = section.get("close_after_days", CLOSE_AFTER_DAYS) if isinstance(section, dict) else CLOSE_AFTER_DAYS
+	return value if type(value) in (int, float) and value >= 0 else CLOSE_AFTER_DAYS
+
+
+def q_close_idle(now=None):
+	"""Close the questions that are finished: the last message is the master's and that old, nothing is open for the author,
+	it is no approval, the author has read it and no linked task is unfinished. Return the closed numbers."""
+	days = close_after_days()
+	if not days or not places.ledger_mode():
 		return []
-	author = {}
-	opened, closed = replay.ledger_replay("q", events, author=author)
-	return sorted((b for b in opened + closed + list(author.values()) if replay.q_num(b) in flagged
-	               and (not unassigned or field_cmds.is_unassigned(b)) and (project is None or append.entry_label(b) == project)), key=replay.q_num)
-
-
-def set_question_continuous(n, continuous, revision):
-	"""Set or clear the Continuous flag of question N for the displayed revision. A continuous question is never closed:
-	a closed one reads as answered again, and every close is refused until the user clears the flag in the dashboard."""
-	if not places.ledger_mode():
-		raise KitError("Continuous questions need the ledger. Run master.py ledger-import first.")
-	if type(continuous) is not bool:
-		raise KitError("Continuous must be true or false.")
-	ev = {"kind": "q", "id": n, "event": "continuous", "continuous": continuous, "_revision": revision}
-	append.ledger_append([ev])
-	chat._item_event_saved(ev)
-	print(f"Q{n} saved")
+	now = time.time() if now is None else now
+	threads = chat.question_snapshot()[3]
+	open_tasks = {entries.t_num(e) for e in views.t_load()[1] if not replay.is_prerelease(e)}
+	busy = {str(q) for t, facts in item_facts.task_facts(store.ledger_events(False)).items() if t in open_tasks for q in facts["q"]}
+	closed = []
+	for n, thread in sorted(threads.items()):
+		if thread["turn"] != "answered" or thread["approval"] or thread["read"] is not True or str(n) in busy:
+			continue
+		last = thread["messages"][-1]
+		at = format._epoch(last["time"])
+		if last["side"] != "master" or at is None or now - at < days * 86400:
+			continue
+		ev = {"kind": "q", "id": n, "event": "close", "closure": "auto", "days": days, "_revision": thread["revision"]}
+		try:
+			append.ledger_append([ev])
+		except KitError as ex:	# the question changed meanwhile: the next round looks again
+			print(f"Q{n} not closed: {ex}", file=sys.stderr)
+			continue
+		chat._item_event_saved(ev)
+		closed.append(n)
+	return closed
 
 
 def q_asked(n, reason=None):
@@ -340,6 +384,7 @@ def q_handled(numbers, note=""):
 	"""Acknowledge the outstanding answers to one or more questions."""
 	if not places.ledger_mode():
 		raise KitError("q-handled needs the ledger. Run master.py ledger-import first.")
+	seen.refuse(list(numbers))	# also when there is nothing left to receipt
 	outcome = {}	# filled by the locked write: which questions got a receipt and which had nothing to receipt
 	append.ledger_append([dict(kind="q", id=n, event="handled", note=note) for n in numbers], outcome=outcome)
 	if outcome.get("handled"):
@@ -359,9 +404,14 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	"""q_answer inside its one-post scope."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
-	if not track and places.ledger_mode() and n in replay.continuous_questions(store.ledger_events(False)):
-		raise KitError(append.continuous_refusal(n))	# also checked under the ledger lock
 	read = store._AnswerRead()
+	if closure == "master" and places.ledger_mode():
+		seen.refuse([n])	# also when the question left the open list with that message
+	if not track and places.ledger_mode():	# a conversation, or a question the plain prompt has left behind, takes a close event
+		thread = replay.question_threads(read.events()).get(n)
+		if thread and thread["turn"] != "closed" and (thread["chat"] or thread["turn"] != "author"):
+			chat.chat_write("close", n, text, revision=thread["revision"] if revision is None else revision, closure=closure)
+			return
 	_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)
 	waiting = _waiting_tasks(read)
@@ -373,12 +423,10 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	if places.ledger_mode():
 		evs = read.events()
 		add = next((x for x in evs if x.get("kind") == "q" and x.get("event") in ("add", "ask") and str(x.get("id")) == str(n)), {})
-		author_chat = add.get("event") == "ask"
+		thread = replay.question_threads(evs).get(n)
+		author_chat = thread and thread["chat"]
 		if author_chat:
-			revision = replay.question_threads(evs)[n]["revision"] if revision is None else revision
-			if not track:
-				chat.chat_write("close", n, text, revision=revision, closure=closure)
-				return
+			revision = thread["revision"] if revision is None else revision
 		if closure and not track:
 			answer["closure"] = closure
 		if decision is not None:
@@ -387,16 +435,15 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 			answer["_revision"] = revision
 		if track:
 			answer["answer_id"] = os.urandom(16).hex()
+			answer["stays"] = True	# an answer leaves the question open, it waits for the master
 		blocked = [t for t in (add.get("blocks") or []) if any(x.get("kind") == "t" and x.get("event") == "wait" and x.get("q") == n
 		                                                    and x.get("action") == "start" and str(x.get("id")) == str(t) for x in evs)]
-		if n in replay.continuous_questions(evs):	# Q681 4: the question goes on, its tasks wait until it is settled
-			blocked = []
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard, _read=read)
 	if track and (dashboard or answer.get("answer_id")):
 		_notice_answer(n, text, answer, decision, dashboard, read)
 	views._write_views(("t", "q") if blocked else ("q",), _read=read)	# 10.2.0: the tasks this question blocked stop waiting
-	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat else " and moved to Answered"))
+	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat or answer.get("stays") else " and moved to Answered"))
 	_print_freed(waiting, read)
 	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(views.list_path("q", n)))
 

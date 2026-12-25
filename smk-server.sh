@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the SMK server of a project (dashboard + API, the one writer of the ledger) and print its address.
 # Already running: prints the address and pid, exit 0. Every attempt writes a start log (<state folder>/server-start/).
-# Usage: smk-server.sh [--dir PROJECT] [--port N] [--stop | --status]
+# Usage: smk-server.sh [--dir PROJECT] [--port N] [--stop [--all] | --status]
 #   PROJECT = folder the kit is installed in (default: $SESSION_MASTER_PROJECT_DIR, else the current directory).
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -f "$HERE/kit_cli.py" ] || HERE="$HERE/session-master-kit"

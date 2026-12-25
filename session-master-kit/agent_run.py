@@ -12,8 +12,9 @@ import tempfile
 import time
 from smk.base import signals, timefmt
 from smk.project import agent_env
+from smk.session import batching
 from smk.session import identity, locking, observations, processes, running
-from smk.agents import launch, registry, results, status_files, test_changes, workdirs
+from smk.agents import chain, launch, registry, results, status_files, test_changes, workdirs
 from smk.project import folders
 
 
@@ -78,7 +79,7 @@ def _record(job, fields, reopen=False, new_run=None, expected_run=None):
 			fields["status"] = str(path)
 			for key in list(entry):
 				if key.startswith("done") or key in ("ended", "final", "outcome", "orphaned", "archived", "finished", "finished_tokens",
-				                                      "announced", "reported", "reporting", "held", "held_status", "released", "manual_devices"):
+				                                      "announced", "reported", "reporting", "held", "held_status", "released", "manual_devices", "wake"):
 					del entry[key]
 		if new_run:
 			pid = M.session_pid()
@@ -260,8 +261,8 @@ def _runtime_seconds(opts, provider):
 	return opts.limit * 60
 
 
-def _run(opts, queued=()):
-	"""Run one invocation using the original session and launch options for any follow-up."""
+def _run(opts, queued=(), dry=False):
+	"""Run one invocation using the original session and launch options for any follow-up. DRY: only the checks before a start."""
 	messages = M._submod("agent_messages")
 	entry = messages._entry(opts.job) or {}
 	follow_up = opts.follow_up or bool(queued)
@@ -420,6 +421,8 @@ def _run(opts, queued=()):
 		raise ValueError("brief file conflicts with a job output")
 	rules = b"" if follow_up else _ground_rules(outputs, opts.ground_rules)
 	before = launch.check_quota(provider.NAME)
+	if dry:
+		return None
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
 	args = provider.agent_start_args(args, start, str(root), str(work))
@@ -446,6 +449,8 @@ def _run(opts, queued=()):
 	details = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox,
 	               startup=provider.AGENT_STARTUP, follow_up=follow_up, start=start)
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
+	if getattr(opts, "wake", None):
+		context["wake"] = opts.wake
 	if copied:
 		context["status_root"] = str(root)
 	if M.PROJECTS:
@@ -543,7 +548,7 @@ def _run(opts, queued=()):
 	_publish(ended, opts.runs_log)
 	_record(opts.job, dict(pending_history=None), expected_run=run)
 	print(f"{args[0]} exit {rc}, {tokens if tokens is not None else 'unknown'} tokens, {M.PC.format_seconds(seconds)}")
-	if report.is_file():
+	if report.is_file() and not getattr(opts, "chain", False):	# a chain ends with one line per job
 		print(report.read_text(encoding="utf-8", errors="replace"), end="")
 	return rc, ended
 
@@ -604,6 +609,98 @@ def _run_chain(opts):
 				                     provider=entry["provider"], kind=entry["job_kind"], tokens=entry.get("worker_tokens"))
 
 
+def _job_name(parser, name):
+	M.check_job_name(name)
+	if name == "." or "/" in M.PC.posix_path(name) or ":" in name:
+		parser.error("invalid job name")
+
+
+@contextlib.contextmanager
+def _job_lock(job):
+	"""The exclusive run lock of JOB."""
+	locks = Path(M.STATE) / "agent-run-locks"
+	locks.mkdir(parents=True, exist_ok=True)
+	with (locks / (job + ".lock")).open("a+b") as lock:
+		if not M.lock_try(lock):
+			raise ValueError(f"job {job} is still running")
+		yield
+
+
+def _check_run_id(opts):
+	if opts.run_id and (_history_contains(opts.run_id) or any(e.get("run_id") == opts.run_id for e in M.read_procs())):
+		raise ValueError("run ID already used")
+
+
+def _next_options(opts, step, tasks, provider):
+	"""The options of the chain step (job, brief, kind): the first job's launch options, its own model, context and folders."""
+	job, brief, kind = step
+	new = argparse.Namespace(**vars(opts))
+	new.job, new.brief, new.kind, new.task = job, Path(brief), kind, ",".join(map(str, tasks)) or None
+	new.provider = opts.provider or provider
+	new.model = new.effort = new.status = new.run_id = None
+	new.follow_up, new.claim = False, None
+	if opts.work_dir:
+		first = str(opts.work_dir.expanduser().absolute())
+		new.work_dir = Path(first).parent / job
+		new.provider_arg = [a.replace(first, str(new.work_dir)) for a in opts.provider_arg]
+	return new
+
+
+def _check_step(opts, plan):
+	"""Why this later job cannot start now, else None; raises like the start itself."""
+	registered = M._submod("agent_messages")._entry(opts.job) or {}
+	root = opts.root or M.PROJECT
+	if M.PROJECTS and not opts.root:
+		root = M.PROJECTS.folder(M.project_for_tasks(launch.tasks_for(opts.job, opts.task, registered, False), None))
+	reason = chain.chain_blocked(plan, M.P.canonical_provider(opts.provider), opts.kind, str(root))
+	if reason is not None:
+		return reason
+	with _job_lock(opts.job):
+		_run(opts, dry=True)
+
+
+def _start_step(opts, first_work):
+	"""Run one later job of a chain the normal way; environment values that name the first work folder follow the job."""
+	saved = {k: v for k, v in os.environ.items() if first_work and v == first_work and opts.work_dir}
+	os.environ.update({k: str(opts.work_dir) for k in saved})
+	try:
+		with _job_lock(opts.job):
+			_recover(opts.job)
+			return _run_chain(opts)
+	finally:
+		os.environ.update(saved)
+
+
+def _chain(opts, parser, plan):
+	"""Run the first job, then the --then jobs while each ends well. -> (exit code, ended well, report lines)."""
+	def first_entry():
+		return M._submod("agent_messages")._entry(opts.job) or {}
+
+	# Every later brief passes the start checks before the first job starts.
+	entry = first_entry()
+	tasks = launch.tasks_for(opts.job, opts.task, entry, opts.follow_up)
+	provider = ((entry.get("agent_run") or {}).get("provider") if opts.follow_up else None) or opts.provider \
+		or next((p.NAME for p in M.P.iter_providers() if p.AGENT_DEFAULT), None)
+	for step in opts.then:
+		_job_name(parser, step[0])
+		reason = _check_step(_next_options(opts, step, tasks, provider), plan)
+		if reason is not None:
+			raise ValueError(f"--then {step[0]}: {reason}")
+	with _job_lock(opts.job):
+		_recover(opts.job)
+		_check_run_id(opts)
+		rc = _run_chain(opts)
+	entry = first_entry()
+	provider, tasks = entry.get("provider") or provider, entry.get("tasks") or tasks
+	work = str(opts.work_dir.expanduser().absolute()) if opts.work_dir else entry.get("work_dir")
+
+	def options(step):
+		return _next_options(opts, step, tasks, provider)
+
+	return chain.run_chain(plan, opts.job, rc, opts.then, lambda step: _check_step(options(step), plan),
+	                          lambda step: _start_step(options(step), work))
+
+
 def _names(value):
 	"""Split a comma-separated option value into names."""
 	names = [name.strip() for name in value.split(",")]
@@ -618,6 +715,7 @@ def main(argv):
 	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit]\n"
 	                                       "       [--startup-timeout SECONDS] [--run-id ID]\n"
 	                                       "       [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]\n"
+	                                       "       [--then JOB BRIEF_FILE KIND]... [--group NAME]\n"
 	                                       "       %(prog)s --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]")
 	parser.add_argument("job", metavar="JOB")
 	parser.add_argument("brief", type=Path, metavar="BRIEF_FILE")
@@ -642,6 +740,9 @@ def main(argv):
 	parser.add_argument("--with-tools", type=_names, default=[], metavar="TOOL[,TOOL]", help="Claude: built-in tools added to the lean start")
 	parser.add_argument("--with-mcp", type=_names, default=[], metavar="NAME[,NAME]", help="Claude: MCP servers of the project's .mcp.json")
 	parser.add_argument("--full", action="store_true", help="Claude: the CLI's normal start with skills, MCP servers and all tools")
+	parser.add_argument("--then", nargs=3, action="append", default=[], metavar=("JOB", "BRIEF_FILE", "KIND"),
+	                    help="start this job after the one before ended with STATUS: DONE (at most 3 times)")
+	parser.add_argument("--group", metavar="NAME", help="wake the master once, when the last job of the group ends")
 	opts = parser.parse_args(argv)
 	M.check_job_name(opts.job)
 	if not math.isfinite(opts.startup_timeout) or opts.startup_timeout <= 0:
@@ -656,18 +757,32 @@ def main(argv):
 		parser.error("--follow-up keeps the start options of the earlier run")
 	if opts.full and (opts.with_tools or opts.with_mcp):
 		parser.error("--full already includes every tool and MCP server")
+	joined = finished = False
 	try:
-		locks = Path(M.STATE) / "agent-run-locks"
-		locks.mkdir(parents=True, exist_ok=True)
-		with (locks / (opts.job + ".lock")).open("a+b") as lock:
-			if not M.lock_try(lock):
-				raise ValueError(f"job {opts.job} is still running")
-			opts.claim = None
-			with M.PC.stop_requests() as opts.stop:
-				_recover(opts.job)
-				if opts.run_id and (_history_contains(opts.run_id) or any(e.get("run_id") == opts.run_id for e in M.read_procs())):
-					raise ValueError("run ID already used")
-				return _run_chain(opts)
+		plan = chain.chain_plan(opts.job, opts.then, opts.group)
+		opts.claim = None
+		opts.chain = bool(opts.then)
+		opts.wake = " ".join((["chain " + " > ".join([opts.job] + [s[0] for s in opts.then])] if opts.then else [])
+		                     + (["group " + opts.group] if opts.group else [])) or None
+		since = batching.newest() if opts.group else 0
+		if opts.group:
+			batching.group_join(opts.group, opts.job)
+			joined = True
+		with M.PC.stop_requests() as opts.stop:
+			if plan:
+				rc, ok, lines = _chain(opts, parser, plan)
+			else:
+				with _job_lock(opts.job):
+					_recover(opts.job)
+					_check_run_id(opts)
+					rc = _run_chain(opts)
+			signalled = None
+			if plan or opts.group:	# a signal during the last job or the reading of its result has not been seen yet
+				try:
+					opts.stop()
+				except M.PC.StopRequested as exc:
+					signalled = exc
+		finished = True
 	except M.PC.StopRequested as exc:
 		print(f"agent-run: {exc}", file=sys.stderr)
 		return exc.code
@@ -676,3 +791,18 @@ def main(argv):
 		return 4
 	except (OSError, ValueError) as exc:
 		parser.error(str(exc))
+	finally:
+		if joined and not finished:	# the others of the group must not wait for this one
+			batching.hold_end(opts.job, 1, opts.group, [f"{opts.job}: launch failed or stopped"])
+	# Outside the job lock and the stop handlers: a follow-up can start and a signal ends the wait at once.
+	if signalled:
+		rc, ok = signalled.code, False
+	if plan:
+		print("chain:\n" + "\n".join("  " + line for line in lines))
+		batching.hold_end(opts.job, rc, opts.group, lines, not ok)
+	elif opts.group:
+		ok, line = chain.job_result(opts.job, rc, since)
+		batching.hold_end(opts.job, rc, opts.group, [line], not ok)
+	else:
+		batching.hold_end(opts.job, rc)
+	return rc

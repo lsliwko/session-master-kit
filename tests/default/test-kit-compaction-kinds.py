@@ -190,6 +190,18 @@ class KindTests(unittest.TestCase):
 		self.assertEqual(data['summary']['kinds'], {'auto': 2, 'self': 1, 'manual': 1, 'unknown': 1})
 		self.assertEqual(data['summary']['count'], 5)
 
+	def test_dashboard_lists_every_compaction_without_a_limit(self):
+		"""The page asks without a limit and gets every entry; a limit still cuts and says so."""
+		write_rows(self.transcript, *(dict(boundary(n % 60, uuid="m%d" % n), timestamp="2026-12-14T%02d:%02d:00Z" % (n // 60, n % 60))
+		                              for n in range(230)))
+		source = ('claude', 'master-id', str(self.transcript), str(self.log))
+		from smk.dashboard import api_reads
+		with mock.patch.object(D.M, 'PROJECT', str(self.folder)), mock.patch.dict(D._COMPACTION_SOURCES, {'master': source}, clear=True):
+			every = api_reads.get_compactions(None, {})
+			some = api_reads.get_compactions(None, {'limit': ['7']})
+		self.assertEqual((len(every['entries']), every['summary']['count'], every['truncated']), (230, 230, False))
+		self.assertEqual((len(some['entries']), some['truncated']), (7, True))
+
 	def history(self, *args, folders=None):
 		"""Run `context-tune --history` on the private state and return its lines."""
 		output = io.StringIO()

@@ -19,6 +19,7 @@ import threading
 import time
 
 from provider_base import Provider
+from smk.base import timefmt
 
 
 _IDLE_SECONDS = 60	# self-compaction: how long the call waits for the answer's turn to end
@@ -1210,6 +1211,8 @@ class GptProvider(Provider):
 		compaction_links = set()
 		model = ""
 		effort = ""
+		# A forked rollout starts with a copy of its parent's records, written in one burst: they are the parent's work, not this one's.
+		copying, first = None, True	# time of the previous copied record while the burst lasts
 		try:
 			f = open(path, "rb", buffering=256 * 1024)
 		except OSError:
@@ -1225,6 +1228,18 @@ class GptProvider(Provider):
 				ts = r.get("timestamp")
 				rtype = r.get("type")
 				payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+				if copying is not None:
+					stamp = timefmt.parse_utc(ts)
+					if stamp is None or stamp - copying < 1:
+						copying = copying if stamp is None else stamp
+						if rtype == "turn_context":
+							model = payload.get("model") or model
+							effort = payload.get("effort") or payload.get("reasoning_effort") or ""
+						continue
+					copying = None
+				if first and rtype == "session_meta" and payload.get("forked_from_id"):
+					copying = timefmt.parse_utc(ts)
+				first = False
 				compaction = self._compaction_row(r)
 				if compaction is not None and "context" not in compaction[1]:
 					link, _ = compaction
