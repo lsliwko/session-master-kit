@@ -296,7 +296,7 @@ def render(runs, meta):
          % (meta["model"], meta["tasks"], meta["repeats"], len(runs), "kit docs in arm B" if meta["kit_docs"] else "no kit docs"), ""]
     L.append("Kit version in arm B: %s. Hooks dropped (script missing): %s." % (meta.get("kit_version", "?"), ", ".join(meta.get("dropped", [])) or "none"))
     L.append("Total cost of this benchmark: $%.4f (budget $%.2f). Small N, one model: treat differences below ~15 %% as noise." % (meta["spent"], meta["max_usd"]))
-    L.append("Cells are mean (min-max) over the runs of the arm.")
+    L.append("Success counts every run started: a timeout or an unreadable result is a failed run. The other cells are mean (min-max) over the runs that returned usage.")
     L.append("")
     fields = [("input", "input"), ("cache_creation", "cache creation"), ("cache_read", "cache read"), ("output", "output"),
               ("cost_usd", "cost USD"), ("turns", "turns"), ("wall_s", "wall s")]
@@ -306,12 +306,14 @@ def render(runs, meta):
         L.append("| Arm | Runs | Success | " + " | ".join(lab for _, lab in fields) + " |")
         L.append("|---|---:|---:|" + "|".join("---:" for _ in fields) + "|")
         for arm, lab in (("A", "A no kit"), ("B", "B kit")):
-            ar = [r for r in rs if r["arm"] == arm and r.get("ok") is not None and "error" not in r]
-            if not ar:
+            started = [r for r in rs if r["arm"] == arm]
+            if not started:
                 L.append("| %s | 0 | - |" % lab + " - |" * len(fields))
                 continue
+            # A run with an error has no usage numbers but still counts as started and failed; leaving it out would raise the success rate.
+            ar = [r for r in started if r.get("ok") is not None and "error" not in r]
             succ = sum(1 for r in ar if r.get("success"))
-            L.append("| %s | %d | %d/%d | " % (lab, len(ar), succ, len(ar)) + " | ".join(_agg([r[k] for r in ar], DEC.get(k, 0)) for k, _ in fields) + " |")
+            L.append("| %s | %d | %d/%d | " % (lab, len(started), succ, len(started)) + " | ".join(_agg([r[k] for r in ar], DEC.get(k, 0)) for k, _ in fields) + " |")
         a = [r for r in rs if r["arm"] == "A" and "error" not in r]
         b = [r for r in rs if r["arm"] == "B" and "error" not in r]
         if a and b:
