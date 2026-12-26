@@ -4,6 +4,7 @@ and base, order and holds, the hand-in, the wrapper before the launcher, what be
 Usage: python3 -I tests/default/test-kit-queue-agents.py [KIT_ROOT]"""
 import json
 import os
+import subprocess
 import sys
 import time
 from unittest import mock
@@ -415,12 +416,37 @@ with Env(Q):
 	ok(wrapper(run="smk-q-other")[1] is None, "a run that is not the row's starts nothing")
 	with mock.patch.object(starts, "stopped", lambda *a: "held"):
 		ok(wrapper(run=store.job(store.load(), n)["run"])[1] is None, "a hold after the check stops it too")
+	def write(name, text):
+		with open(name, "w", encoding="utf-8") as f:
+			f.write(text)
+
+	real_checked = agent_job._checked
+	for name, during in (("the brief changed during the launcher's check", lambda: write(BRIEF, "Something else.\n")),
+	                     ("switched off during the launcher's check", lambda: settings(stub, enabled=False))):
+		def checked(row, provider, cfg):
+			out = real_checked(row, provider, cfg)
+			during()
+			return out
+		with mock.patch.object(agent_job, "_checked", checked):
+			code, call = wrapper(run=store.job(store.load(), n)["run"])
+		ok(code == agent_job.NOT_NOW and call is None, "no start: " + name, str(call and call[0]))
+		write(BRIEF, "Do it.\n")
+		settings(stub)
+		store.update(lambda s: store.job(s, n)["start"].update(begun=None, later=None))
+	settings(stub, enabled=False)
+	code, call = wrapper(run=store.job(store.load(), n)["run"])
+	ok(code == agent_job.NOT_NOW and call is None, "no start: agent jobs switched off after the dispatch", str(call and call[0]))
+	settings(stub)
+	store.update(lambda s: store.job(s, n)["start"].update(begun=None, later=None))
 	calls()
 	_, call = wrapper(run=store.job(store.load(), n)["run"])
 	r = store.job(store.load(), n)
 	ok(call and call[2] and call[2]["run"] == r["run"], "the start is noted before the launcher runs", str(call and call[2]))
 	env = call[1]
-	ok(call[0] == stub["claude"] + ["one", BRIEF] and env["TASK"] == "1" and env["SMK_DETACHED"] == "one" and env["SESSION_MASTER_PID"] == str(os.getpid())
+	given = call[0][-1]
+	ok(given != BRIEF and os.path.basename(given) == os.path.basename(BRIEF) and open(given).read() == "Do it.\n" and not os.stat(given).st_mode & 0o222,
+	   "the launcher gets an unchangeable copy of the approved brief", given)
+	ok(call[0] == stub["claude"] + ["one", given] and env["TASK"] == "1" and env["SMK_DETACHED"] == "one" and env["SESSION_MASTER_PID"] == str(os.getpid())
 	   and not {"SMK_QUEUE_RUN", "SMK_AGENT_JOB"} & set(env), "the launcher is a detached run of the master", str(call[0]))
 	ok(wrapper(run=r["run"])[1] is None, "a second time nothing starts")
 	ok([bool(starts.stopped(r, {}, {"fence_token": f})) for f in (4, 5, 6)] == [True, False, True], "a claim between the check and the start stops it")
@@ -655,6 +681,55 @@ with Env(Q):
 	got = [(j["only"], j["machine"]) for j in store.load()["jobs"]]
 	ok(got == [([starts.PLACE], starts.PLACE), (["agents"], "agents")], "old agent rows are read, a job for a machine stays", str(got))
 	ok(starts.PLACE.startswith("@"), "the place has a name of its own", starts.PLACE)
+
+# ---- a launcher of the settings that has ended: its run is this start's; a retry starts no second copy ----
+PLANTED = file("planted.py", """import json, sys, time
+procs, entry = sys.argv[1], json.loads(sys.stdin.readline())
+with open(procs, "w") as f:
+	json.dump([entry], f)
+""")
+with Env(Q):
+	for provider in ("claude", "gpt"):
+		for status, rc, want in (("STATUS: DONE", 0, "done"), ("STATUS: FAILED no", 1, "failed")):
+			settings(launchers={provider: [sys.executable, "-I", PLANTED]})
+			n = put(row(providers=[provider]))[0]
+			launcher = subprocess.Popen([sys.executable, "-I", PLANTED, running.PROCS], stdin=subprocess.PIPE, text=True)
+			begun = {"run": "q", "at": time.time(), "pid": launcher.pid, "start": start_of(launcher.pid), "provider": provider, "run_id": None}
+			store.update(lambda s: store.job(s, n).update(state="running", machine=starts.PLACE, run="q"))
+			store.update(lambda s: store.job(s, n)["start"].update(begun=begun))
+			# as the launchers leave it: the launcher's process id is cleared, its start stays, the worker was a child of it
+			entry = ran("one", status=status, rc=rc, added=time.time(), launcher_pid=None, launcher_lstart=begun["start"], provider=provider, run="%s-%d" % (provider, rc))
+			launcher.communicate(json.dumps(entry) + "\n")
+			starts.agent_asks._procs[0] = None
+			with mock.patch.object(starts, "listens", lambda lock: True):
+				agent_job.settle(n, "q", False, launcher.returncode, 0, store.settings()[1])
+			now = store.job(store.load(), n)
+			ok(now["state"] == want and "not confirmed" not in str(now["why"]), "%s: a launcher that has ended: %s" % (provider, want), str(now))
+	# rows that were already called not confirmed although the agent ran or runs
+	for alive in (False, True):
+		n = put(row())[0]
+		begun = {"run": "q", "at": NOW - 5, "pid": 4242, "start": "x", "run_id": None}
+		store.update(lambda s: store.job(s, n)["start"].update(begun=begun))
+		store.update(lambda s: store.finish(store.job(s, n), "failed", 0, "start not confirmed: the launcher ended before the agent was registered"))
+		registry(ran("one", added=NOW, alive=alive))
+		try:
+			said_ = store.action("retry", n)
+		except ValueError as ex:
+			said_ = str(ex)
+		ok(store.job(store.load(), n)["state"] == "failed", "no retry of an agent that %s" % ("runs" if alive else "ran"), said_)
+		store.update(lambda s: store.finish(store.job(s, n), "cancelled"))
+	for state, why, entries, again in (("done", None, [ran("one", added=NOW)], False), ("failed", "asks", [ran("one", added=NOW, alive=True)], False),
+	                                   ("failed", "start not confirmed: x", [], True), ("failed", "asks", [ran("one", added=NOW)], True)):
+		n = put(row())[0]
+		store.update(lambda s: store.job(s, n)["start"].update(begun={"run": "q", "at": NOW - 5, "pid": 4242, "start": "x", "run_id": None}))
+		store.update(lambda s: store.finish(store.job(s, n), state, 0, why))
+		registry(*entries)
+		try:
+			store.action("retry", n)
+		except ValueError:
+			pass
+		ok((store.job(store.load(), n)["state"] == "waiting") == again, "retry of a %s row, %d run(s), %s: %s" % (state, len(entries), why, again))
+		store.update(lambda s: store.finish(store.job(s, n), "cancelled"))
 
 # ---- whose run is it: the one that this very launch began ----
 with Env(Q):

@@ -7,7 +7,7 @@ import threading
 
 _SNAP_FLIGHT = {"lock": threading.Lock(), "events": {}, "generation": 0, "sequence": 0, "published": 0}
 _REQUEST_GENERATION = ContextVar("snapshot_generation", default=None)
-_WORK_DIR_SIZES = {}	# work folder -> (checked at, size text)
+_WORK_DIR_SIZES = {}	# work folder -> (next check at, size text)
 # Live sub-agent name -> {"transcript", "status"} file paths, refreshed by every snapshot. The paths stay on the server: the
 # /api/agent-output endpoint resolves a listed agent name to them, so a request can never name an arbitrary file.
 _AGENT_SOURCES = {}

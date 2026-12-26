@@ -259,7 +259,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('context')" x-effect="syncProjectSelect($el, 'context')" @change="setOpt('context','project',$event.target.value)"></select>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'context' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
-    <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master }">
+    <template x-if="d('context')"><div x-data="{ c: () => d('context').context, m: () => d('context').master, hookResult: '' }">
       <div class="d-flex flex-wrap align-items-baseline column-gap-2 row-gap-1"><div class="h1 m-0" x-text="fmtK(c().last_tokens)"></div>
         <div class="text-secondary text-break" x-text="'of ' + fmtK(c().hard) + ' · ' + (c().model || '')"></div>
         <span class="d-inline-flex flex-nowrap align-items-baseline column-gap-2">
@@ -270,6 +270,27 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         :class="c().last_tokens >= c().hard ? 'bg-danger' : 'bg-success'"></div></div>
       <div class="small text-secondary" x-text="'Started ' + (fmtStart(c().start) || '—') + ' · span ' + fmtDur(c().duration_s) + ' · active ' + fmtDur(c().active_s)"></div>
       <div class="small"><span x-text="'Master ' + (m().name || '(none)') + ' · ' + (m().state || '') + ' · '"></span><span title="Number of the current claim of the master role. Every takeover gets the next number (fence token)" x-text="'claim no. ' + (m().fence_token ?? '—')"></span> · <button type="button" class="btn btn-link btn-sm p-0 align-baseline text-decoration-underline inbox-link" @click="openInbox()" :aria-label="'Open inbox, ' + (m().inbox_unread ?? '—') + ' unread'" x-text="'inbox unread ' + (m().inbox_unread ?? '—')"></button></div>
+      <template x-if="hookResult"><div class="alert alert-success d-block mt-2 mb-0 small text-break" role="status" x-text="hookResult" data-hook-result></div></template>
+      <template x-for="(w, i) in (c().hook_warnings || [])" :key="i + w.title">
+        <div :class="w.minor ? 'small text-warning mt-1' : 'alert alert-warning d-block mt-2 mb-0'" :role="w.minor ? 'note' : 'status'" data-hook-warning>
+          <div class="text-break" :class="!w.minor && 'fw-semibold'" x-text="'⚠ ' + w.title"></div>
+          <div class="small text-break" x-show="w.text" x-text="w.text"></div>
+          <div class="small" x-show="w.command"><span x-text="w.command === '/hooks' ? 'Type: ' : 'Run: '"></span><code class="text-break user-select-all" x-text="w.command"></code></div>
+          <template x-if="w.apply && !machineKey && !opt('context','project','')"><div class="small mt-1" x-data="{ p: null, error: '' }">
+            <button type="button" class="btn btn-sm btn-outline-warning" x-show="!p" :disabled="busy || !meta.server_id" data-hook-preview
+              @click="error = ''; hookResult = ''; hookFix(false, { server_id: meta.server_id, host: w.host }).then(r => { p = r.data || null; error = r.error || '' })">Apply</button>
+            <template x-if="p"><div data-hook-plan>
+              <div class="text-break" x-text="(p.new_file ? 'Creates ' : 'Adds to ') + p.file + ' (' + p.title + '):'"></div>
+              <template x-for="row in p.add" :key="row.event"><div class="text-break ps-2" x-text="row.event + ': ' + row.hooks.join(', ')"></div></template>
+              <div class="d-flex flex-wrap gap-2 mt-1">
+                <button type="button" class="btn btn-sm btn-warning" :disabled="busy" data-hook-apply
+                  @click="hookFix(true, { server_id: meta.server_id, host: w.host, token: p.token }).then(r => { p = null; error = r.error || ''; if (r.data) { hookResult = r.data.message; refresh() } })">Apply</button>
+                <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" @click="p = null" data-hook-cancel>Cancel</button></div>
+            </div></template>
+            <div class="text-danger text-break mt-1" role="alert" x-show="error" x-text="error" data-hook-error></div>
+          </div></template>
+        </div>
+      </template>
       <template x-if="c().self_compaction"><div class="mt-1" data-self-compaction>
         <label class="form-check m-0" title="The master session may compact itself at a clean point; it saves handover and notes first"><input type="checkbox" class="form-check-input" :checked="c().self_compaction.supported && c().self_compaction.enabled" :disabled="busy || !c().self_compaction.supported" @change="setSelfCompaction($event.target)"><span class="form-check-label">Self-compaction</span></label>
         <div class="small text-secondary text-break" x-show="!c().self_compaction.supported" x-text="c().self_compaction.reason"></div></div></template>
@@ -841,6 +862,16 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="id in (m.running || [])" :key="id"><div class="small mt-1" data-running x-text="'Running: ' + (queueJob(id)?.title || 'job ' + id) + (queueJob(id)?.started ? ' · ' + queueElapsed(queueJob(id).started) : '')"></div></template>
         </section></template>
       </div>
+      <template x-if="queue.use?.machines.length"><section class="mb-3" data-queue-use>
+        <div class="d-flex align-items-center gap-2 flex-wrap mb-2"><h4 class="mb-0 me-auto">Use of the machines</h4>
+          <div class="btn-group" role="group" aria-label="Time shown"><template x-for="r in ['1h', '24h', '7d']" :key="r"><button type="button" class="btn btn-sm" :class="queue.range === r && 'active'" :aria-pressed="queue.range === r" :data-range="r" @click="loadUse(r)" x-text="r === '1h' ? '1 hour' : r === '24h' ? '24 hours' : '7 days'"></button></template></div></div>
+        <div class="queue-use"><template x-for="u in queue.use.machines" :key="u.name"><section class="border rounded p-2 text-break" :data-use="u.name">
+          <h5 class="mb-1" x-text="useName(u.name)"></h5>
+          <div class="small" data-used x-text="useLine(u)"></div>
+          <template x-for="f in u.findings" :key="f"><div class="small text-warning" data-finding x-text="f"></div></template>
+          <div x-html="useChart(u)"></div>
+        </section></template></div>
+      </section></template>
       <template x-if="queue.data.agents?.rows.length"><section class="mb-3" data-queue-agents>
         <h4 class="mb-2">Next agents</h4>
         <div class="alert alert-warning py-2" role="status" data-agents-held x-show="queue.data.agents.hold" x-text="'All agent jobs are held: ' + queue.data.agents.hold + '. The master must release them.'"></div>
@@ -870,6 +901,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <div class="small text-secondary" data-when x-text="queueFacts(job) + ' · ' + queueWhen(job)"></div>
             <template x-if="job.state === 'waiting'"><div class="small">
               <div data-why x-show="job.waiting_for" x-text="'Waits: ' + queueWhy(job.waiting_for)"></div>
+              <div class="text-secondary" data-waits x-show="job.waits" x-text="'So far: ' + job.waits"></div>
               <div class="text-secondary" data-allowed x-text="job.allowed?.length ? 'May run on: ' + job.allowed.map(n => queueMachineName(n)).join(', ') : 'No machine may run it now.'"></div>
               <template x-for="no in (job.refused || [])" :key="no.machine"><div class="text-secondary" data-refused x-text="'Not on ' + queueMachineName(no.machine) + ': ' + queueWhy(no.why, queue.data.machines.find((x) => x.name === no.machine))"></div></template>
             </div></template>

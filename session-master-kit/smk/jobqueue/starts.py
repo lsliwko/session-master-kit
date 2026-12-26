@@ -31,6 +31,7 @@ from smk.session import processes
 
 PLACE = store.PLACE
 KINDS = ("agent", "next")
+SWITCHED_OFF = "agent jobs in the queue are switched off in the settings"
 BLIND_SECONDS = 600	# a reading that is missing so long wakes the master once
 # posts of these senders are written by the kit: the word stop in them is no order
 KIT_SENDERS = ("agent-report", "dashboard", "maintenance", "master-hooks", "question-answer", "queue", "script-button", "services",
@@ -477,8 +478,24 @@ def owns(row, entry):
 		return entry["launcher_pid"] == begun["pid"]
 	# the launcher has left the record: a follow-up of its own run, else no other run of the kit's launcher
 	if not run:	# a launcher of the settings: only the process of the start shows that the run is its own
-		return entry.get("worker_pid") == begun["pid"]
+		# such a launcher clears its process id when its worker has ended, the start of its process stays
+		return entry.get("worker_pid") == begun["pid"] or bool(begun["start"]) and entry.get("launcher_lstart") == begun["start"]
 	return bool(entry.get("followup_from")) and submod("agent_run")._history_contains(run)
+
+
+def second_copy(row):
+	"""Why `queue retry` of the agent ROW would start a second copy of an agent that runs or ran, or None."""
+	job, begun = row["start"]["job"], row["start"]["begun"]
+	if row["state"] == "done":
+		return "agent %s ran and finished" % job
+	entry = Facts({"jobs": []}).entry(job)
+	if not entry or not (entry.get("worker_pid") or entry.get("launcher_pid")):
+		return None
+	if running(entry):
+		return "agent %s runs" % job
+	if str(row["why"]).startswith("start not confirmed") and begun and listening.added(entry) >= begun["at"] - 2:
+		return "agent %s ran after this start: read its status file" % job
+	return None
 
 
 def newest_run(job):
@@ -489,6 +506,10 @@ def newest_run(job):
 def stopped(row, state, lock):
 	"""What can change between the check of ROW and its start, read again under the queue lock. Why it must not start, or None."""
 	start, hold = row["start"], held_all()
+	if not store.agent_settings()["enabled"]:
+		return SWITCHED_OFF
+	if row["kind"] == "agent" and sha_of(start["brief"]) != start["sha"]:
+		return "the brief %s changed" % start["brief"]
 	if start["held"]:
 		return "held: " + start["held"]["why"]
 	if hold:

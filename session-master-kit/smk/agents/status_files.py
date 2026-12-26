@@ -351,6 +351,15 @@ def _located(p, strict):
 	p = e.get("status") if e else p
 	if not p:
 		return None, None
+	if strict:
+		return _resolve_place(e, p, strict)
+	key = p if e is None else (p, e.get("project_id"), str(e.get("tasks")), e.get("status_base"),
+	                           bool(e.get("done") or e.get("archived") or e.get("ended")))
+	return once.listed(("status", e is None, key), lambda: _resolve_place(e, p, False))
+
+
+def _resolve_place(e, p, strict):
+	"""_located() of the path P of the entry E (None: a plain path)."""
 	archive = e is not None and not strict and bool(e.get("done") or e.get("archived") or e.get("ended"))
 	if os.path.isabs(p):
 		return (archive and _added() and _archived(p) or p), p

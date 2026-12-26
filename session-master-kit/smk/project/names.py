@@ -7,6 +7,7 @@ import json
 import os
 import re
 
+from smk.base import once
 from smk.base.errors import KitError
 from smk.project import config as config_mod
 
@@ -171,7 +172,7 @@ def of(config, home):
 	"""The Names of CONFIG, or None when it holds no list."""
 	if not config or not (config.get("projects") or "project_aliases" in config):
 		return None
-	return Names(config, home)
+	return once.shared(("names", id(config), home), lambda: Names(config, home))	# a dashboard request asks for every row
 
 
 def _set_field(text, key, value):

@@ -1653,7 +1653,8 @@ def _linked_agents(tid, row, meta, agents):
 	out = []
 	for e in agents:
 		job = e.get("agent")
-		if tid in _tasks_of(e) or _agent_named(e, owner) or (isinstance(job, str) and len(job) >= 4 and job in text):
+		raw = e.get("tasks") if isinstance(e, dict) else None
+		if isinstance(raw, list) and tid in raw and tid in _tasks_of(e) or _agent_named(e, owner) or (isinstance(job, str) and len(job) >= 4 and job in text):
 			out.append(e)
 	return out
 
@@ -2793,6 +2794,13 @@ def register(api):
 		seen = _notify_seen()
 		# A loop killed between a post and its record leaves the post in the inbox: the first round takes the record from there.
 		posted = {p.get("text"): _epoch_of(p.get("ts")) for p in M.read_inbox()[0] if p.get("from") == "task-loop"} if first and hasattr(M, "read_inbox") else {}
+		# A "Start" line is recorded per task it names, and a later one has other names than the earlier post.
+		for text, at in posted.items():
+			named = re.match(re.escape(START_PREFIX) + r"T\d+(?:, T\d+)*", text)
+			if named and at is not None and at <= now:
+				keys = [text] + ["start:" + t for t in re.findall(r"T\d+", named[0])]
+				known = _notify_seen()
+				_notify_mark([k for k in keys if (_num(known.get(k)) or 0) < at], at)
 		error = None
 		for line in lines:
 			if line.startswith((WAITING_PREFIX, REVIEW_PREFIX)) or not _finished_due(line) or _state_of(line) in recent:

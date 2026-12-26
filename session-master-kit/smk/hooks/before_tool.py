@@ -58,7 +58,7 @@ def hook():
 	if deny:
 		common._record_refusal(data, "Plugin check")
 		return P.emit_pre_tool_result(proto, denied_reason="BLOCKED (plugin): " + "; ".join(deny))
-	blocked = _hook_builtin_reason(data) or _disk_space(data)
+	blocked = _hook_builtin_reason(data) or _disk_space(data) or _docs_first(data)	# last: a refused call is no search
 	if blocked:
 		gate = re.match(r"BLOCKED \((master lock|file lock)\)", blocked)
 		common._record_refusal(data, gate[1].capitalize() if gate else "Built-in check")
@@ -238,6 +238,11 @@ def _master_only_text(marker, key="home"):
 		f" (allowed with {marker} = your own build folder)" if marker and not custom else "")
 
 
+def _unread_scripts(command):
+	"""The shell COMMAND without the reads that it joins on one line: what a master-only check searches."""
+	return command if re.search(r"[\r\n]", command) else write_places.changed_pipelines(command, write_places.unless_read)
+
+
 _STATEMENTS = re.compile(r"&&|\|\||[;|\n]")	# separators of shell statements
 # Text after which the folder of a statement is not certain: variables, substitutions, subshells, groups, patterns, comments, here-documents,
 # a path in one word with an option or behind a colon
@@ -299,6 +304,7 @@ def _project_shell(caller, command, commands, writes, away=None):
 	folders_ = home.PROJECTS.places()
 	certain = _certain_folders(command, cwd)
 	reads_only = write_places.short_read(command)
+	unread = _unread_scripts(command)
 	for number, stmt in enumerate(_STATEMENTS.split(command)):
 		words = guarded.shell_words(stmt)
 		if not words:
@@ -332,7 +338,7 @@ def _project_shell(caller, command, commands, writes, away=None):
 				if path:
 					return False, home.msg("blocked_protected", key, file=PC.posix_path(path))
 		for key in sorted(owners):
-			if not reads_only and any(re.search(p, stmt) for p in home.PROJECTS.rows[key].get("master_only_commands", [])):
+			if not reads_only and any(re.search(p, stmt) and re.search(p, unread) for p in home.PROJECTS.rows[key].get("master_only_commands", [])):
 				marker = home.own("private_marker", key)
 				if not (marker and marker in command):
 					return False, _master_only_text(marker, key)
@@ -396,6 +402,22 @@ def _disk_space(data):
 	return disk_guard.shell(home.PROJECT_RECORD, (data.get("tool_input") or {}).get("command", ""), common._hook_cwd(data), default)
 
 
+def _docs_first(data):
+	"""Why the rule "agents read the docs first" (smk/session/docs_first.py) refuses the call, else None; a failing check lets it go on."""
+	try:
+		if not home.CONFIG.get("docs_first"):
+			return None
+		from smk.search import paths as search_paths
+		from smk.session import docs_first
+		return docs_first.refusal(P, data, common._edit_paths(data), common._hook_cwd(data),
+		                                     lambda path: _Caller(data).scratch(shell_commands.literal(path)),
+		                                     search_paths.indexes)
+	except Exception:
+		from smk.hooks.entry import fail_open
+		fail_open("docs_first")
+		return None
+
+
 def _changes_buttons(words):
 	"""True when the unquoted command WORDS calls master.py with `--action`, or with the subcommand q-action behind master.py or a variable
 	for it, options (each with at most one value) between them. In doubt True. One pass: a long command cannot stall the hook."""
@@ -424,7 +446,14 @@ def _changes_buttons(words):
 def _hook_builtin_reason(data):
 	"""Check all other restrictions before consuming a one-shot Git permit."""
 	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
-	reason = _tool_restriction(data, agent) or _moved_folder(data)
+	try:
+		reason = _tool_restriction(data, agent) or _moved_folder(data)
+	except UnicodeError:	# pre_tool_hook names text that is not valid
+		raise
+	except Exception as ex:	# for an agent no answer is not a permission; the master must stay able to repair the kit
+		if home.install_pending() or not (agent or write_places.is_agent(data)):
+			raise
+		return "BLOCKED (agent): the write check failed on this call (%s): report it to the master." % type(ex).__name__
 	words = re.sub(r"\\\n|[\"'\\]", "", str((data.get("tool_input") or {}).get("command", "")))	# quoting does not hide a word
 	if not reason and data.get("tool_name") == "Bash" and (agent or data.get("agent_id") or data.get("agentId")) and _changes_buttons(words):
 		return "BLOCKED (agent): only the master attaches, changes or removes script buttons of a question."
@@ -489,9 +518,10 @@ def _writes_git_setting(data, cmd, commands, writes):
 	folded = {p.casefold() for p in files}	# some disks do not tell letter cases apart
 	if data.get("tool_name") == "Bash":
 		cwd = common._hook_cwd(data)
+		named = write_places.changed_pipelines(write_places.unread(cmd, cwd), write_places.quiet_patterns)	# neither stored text nor search patterns
 		return (write_places.writes_to(writes, files, home.REPO)
-		        or (write_places.names_file(cmd, commands, cwd, files, home.REPO) or write_places.expands_to(commands, cwd, files))
-		        and not write_places.plain_reads(cmd, cwd) and not write_places.sure_reads(cmd) and not write_places.only_writes_text(cmd, cwd, files))
+		        or (write_places.names_file(named, commands, cwd, files, home.REPO) or write_places.expands_to(commands, cwd, files))
+		        and not write_places.plain_reads(cmd, cwd) and not write_places.sure_reads(cmd))
 	for path in (os.path.realpath(p) for p in common._edit_paths(data)):
 		if path.casefold() not in folded:
 			continue
@@ -593,34 +623,35 @@ def _tool_restriction(data, agent):
 			if refusal or not home.PROJECTS and guarded.is_protected_path(path):
 				reason = f"{path} is written only by the master session"
 	elif tool == "Bash":
-		if checked and write_places.permits_itself(cmd):
-			return "BLOCKED (agent): only the master can allow another place."
 		cwd = common._hook_cwd(data)
-		if checked and (write_places.permits_itself(cmd, "git-commit") or write_places.names_code(cmd, "git_commit", cwd)):
+		text = write_places.unread(cmd, cwd)	# the text of the line that may run: without what it only stores
+		if checked and write_places.permits_itself(text):
+			return "BLOCKED (agent): only the master can allow another place."
+		if checked and (write_places.permits_itself(text, "git-commit") or write_places.names_code(text, "git_commit", cwd)):
 			return "BLOCKED (agent): only the master can commit and push."
-		if checked and (write_places.names_code(cmd, "git-setting", cwd) or write_places.names_code(cmd, "projects_panel", cwd)):
+		if checked and (write_places.names_code(text, "git-setting", cwd) or write_places.names_code(text, "projects_panel", cwd)):
 			return "BLOCKED (agent): only the user can change the git setting, in the dashboard."
-		home_cmd = cmd
+		home_cmd = text
 		if home.PROJECTS:
 			away = []
-			deny, reason = _project_shell(caller, cmd, commands, writes, away)
+			deny, reason = _project_shell(caller, text, commands, writes, away)
 			if deny:
 				return "BLOCKED: " + reason
 			if away:	# the home's own patterns are not for the commands of other projects
-				home_cmd = _without(cmd, away)
+				home_cmd = _without(text, away)
 		if checked and writes and (kept := write_places.databases(writes)):
 			return "BLOCKED: " + kept
 		for path in write_places.shell_targets(cmd, common._hook_cwd(data)) if checked else ():
 			misplaced = write_places.refused(path)
 			if misplaced and not (caller and caller.scratch(shell_commands.literal(path))):
 				return "BLOCKED: " + misplaced
-		if not home.PROJECTS and guarded.writes_protected(cmd):
-			reason = home.msg("blocked_protected", file=next((p for p in guarded.PROTECTED_FILES if p in cmd), guarded.PROTECTED_FILES[0]))
-		elif not reason and guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(home_cmd) and not write_places.short_read(cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in cmd):
+		if not home.PROJECTS and guarded.writes_protected(text):
+			reason = home.msg("blocked_protected", file=next((p for p in guarded.PROTECTED_FILES if p in text), guarded.PROTECTED_FILES[0]))
+		elif not reason and guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(_unread_scripts(home_cmd)) and not write_places.short_read(cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in text):
 			reason = _master_only_text(guarded.PRIVATE_MARKER)
 		if not reason and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
 			try:
-				busy = _submod("machine_runs").hook_reason(cmd)
+				busy = _submod("machine_runs").hook_reason(text)
 			except Exception:
 				busy = None
 			if busy:
@@ -640,9 +671,32 @@ def _tool_restriction(data, agent):
 	        + home.msg("blocked_rules"))
 
 
+def _from_agent(payload):
+	"""True when the call with the hook input PAYLOAD may be an agent's. A part that cannot be read leaves the other signs to decide."""
+	try:
+		data = json.loads(payload)
+		if not isinstance(data, dict):
+			return False
+	except ValueError:
+		return False	# no call: the host sent no readable input
+	if data.get("agent_id") or data.get("agentId") or any(os.environ.get(k) for k in git_gate.AGENT_ENV):
+		return True
+	cid, root = data.get("conversationId"), data.get("rootConversationId")
+	if cid and root and cid != root:	# a host's own sub-agent: read from the raw call, so no failing part can hide it
+		return True
+	try:
+		return write_places.is_agent(P.normalize_hook_payload(data)[1])
+	except Exception:	# the sub-agent sign of the transcript name
+		try:
+			return bool(P.transcript_agent_id(str(data.get("transcript_path") or "")))
+		except Exception:
+			return True	# the caller cannot be told
+
+
 def pre_tool_hook():
 	"""The PreToolUse hook as the `hook` command runs it: fails open, but retries while the kit files are being replaced.
-	A call whose text is not valid is blocked."""
+	A call whose text is not valid is blocked,
+	and so is an agent's call when the checks fail while no install is pending."""
 	import io
 	payload = sys.stdin.read()	# kept, so that a retry during an install sees the same payload
 	for attempt in range(10):
@@ -652,7 +706,11 @@ def pre_tool_hook():
 		except UnicodeError as ex:	# half a character in a path or command: the host replaces it, so the check would see another path
 			print("BLOCKED: the call holds text that is not valid (%s)" % ex, file=sys.stderr)
 			return 2
-		except Exception:
-			if attempt == 9 or not home.install_pending():	# fail open, but not while the kit files are being replaced
+		except Exception as ex:
+			pending = home.install_pending()
+			if not pending and _from_agent(payload):
+				print("BLOCKED (agent): the write check failed on this call (%s): report it to the master." % type(ex).__name__, file=sys.stderr)
+				return 2
+			if attempt == 9 or not pending:	# fail open, but not while the kit files are being replaced
 				return entry.fail_open("pre_tool_hook")
 			time.sleep(0.3)

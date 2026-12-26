@@ -2,6 +2,7 @@
 import os
 import time
 
+from smk.base import once
 from smk.base import timefmt
 from smk.dashboard import metrics_runs
 from smk.dashboard import metrics_sqlite
@@ -11,6 +12,11 @@ from smk.dashboard import shared
 
 
 def _project_usage(stats_rows, usage_events):
+	"""_split_usage(), once for the same inputs within one collection (each project view asks for it)."""
+	return once.shared(("project-usage", id(stats_rows), id(usage_events)), lambda: _split_usage(stats_rows, usage_events))
+
+
+def _split_usage(stats_rows, usage_events):
 	"""Partition inputs before aggregation. Only the combined view uses the unlinked partition."""
 	events = shared.ledger.ledger_events(False) if os.path.exists(shared.ledger.ledger_path()) else []
 	tasks = {str(e.get("id")): e.get("project_id") for e in events if e.get("kind") == "t"}

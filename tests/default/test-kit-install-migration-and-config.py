@@ -22,6 +22,8 @@ atexit.register(shutil.rmtree, T, ignore_errors=True)  # also after a failed run
 KIT = os.path.join(T, "kit")
 if os.path.isdir(SRC):
 	shutil.copytree(SRC, KIT, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "briefs", "plugins", "session-master-config.json"))
+	shutil.copytree(os.path.join(SRC, "session-master-kit", "tools", "plugins"), os.path.join(KIT, "session-master-kit", "tools", "plugins"),
+	                ignore=shutil.ignore_patterns("__pycache__"))	# kit files, not a project's plugins
 else:
 	zipfile.ZipFile(SRC).extractall(KIT)
 KM = os.path.join(KIT, "session-master-kit", "master.py")
@@ -111,9 +113,9 @@ ok(rc == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-mas
            ("hooks.antigravity.example.json", "hooks.cursor.example.json", "hooks.windsurf.example.json", "hooks.copilot.example.json"))
    and os.path.isfile(os.path.join(R, "session-master-kit", "session-procs.py")), "install puts scripts, VERSION, provider hook templates/ into <project>/session-master-kit/")
 SEEDED = os.path.join(R, "session-master-kit", "session-master-config.json")
-ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs"))
+ok([n for n in os.listdir(os.path.join(R, "session-master-kit", "plugins")) if n != "__pycache__"] == ["master_orchestrate.py"] and not os.path.exists(os.path.join(R, "session-master-kit", "briefs"))
    and json.loads(read(SEEDED))["tooling"] == {"questions_file": "docs/tasks/open-questions.md", "tasks_file": "docs/tasks/open-tasks.md"},
-   "install creates no plugins/ or briefs/ (project-owned); the configuration of a new project only places the lists")
+   "install creates no briefs/ and switches on master_orchestrate only; the configuration of a new project only places the lists")
 os.remove(SEEDED)	# the checks below are about a project without these settings
 settings = json.loads(read(settings_path))
 rules = settings["provider_rules"]

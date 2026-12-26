@@ -496,7 +496,7 @@ class Summary(unittest.TestCase):
 			m.task_tokens_add([1], 1000)
 		first, calls = listed()
 		self.assertEqual(calls, 1)
-		with mock.patch.object(sums.once, "once", lambda name, state, compute: compute()):
+		with mock.patch.object(sums.once, "once", lambda name, state, compute, *copy: compute()):
 			self.assertEqual(ageless(listed()[0]), ageless(first))
 		with mock.patch.object(m, "session_pid", return_value=os.getpid()), contextlib.redirect_stdout(io.StringIO()):
 			m.task_tokens_add([1], 5000)

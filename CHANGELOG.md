@@ -8,6 +8,43 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.7.0 - 2026-12-26
+
+### Added
+
+- The plugin `master_orchestrate` is on for new projects (first install). Existing projects are not changed: copy `session-master-kit/tools/plugins/master_orchestrate.py` into `session-master-kit/plugins/` to switch it on; a new project switches it off with `"plugins": {"disabled": ["master_orchestrate"]}`.
+- Three default rules in both `hard-rules.md` templates, with the exact commands: the master delegates; every rule is enforced by a tool, a test or a script, if possible, and names its check; agents read the docs of their area before a change. Upgrade: existing rule files are not changed; a project may copy the three rules.
+- Setting `docs_first`: a sub-agent's first change of a code file is refused until its session has searched with `doc-search.py` / `code-search.py` or opened a document of `docs/` (INSTRUCTIONS.md "Docs first"). On for new projects. Upgrade: unchanged; set `"docs_first": true` to switch it on.
+- Example plugin `master_orchestrate`: hooks that keep the master session to orchestration (no code, no picture analysis, a hint for long investigation), with a logged exception `master-allow`. Claude Code and Codex.
+- Machine metrics: the queue samples every machine about every 15 seconds over the connection it already holds (processors, memory, pressure, temperature, network, operations, KB and milliseconds of each disk, use of each running job), with the names and units of Node Exporter, and keeps the samples in `machine/metrics.sqlite` (2 days, averages of 5 minutes for 60 days). Findings (idle while jobs wait, disk wait, slow disk, quiet job, memory or swap short, not reachable, hot) reach the master's inbox once each. The panel "Machines and queue" shows curves for 1 hour, 24 hours and 7 days; `GET /queue/metrics`; an optional `/metrics` page in the Prometheus text format. Settings: `machine.metrics`.
+- Job queue: for every waiting job the reason it does not start, with the time summed per reason (`queue show`, `queue status`, the panel; `waits` and `wait_seconds` in `GET /queue`). A sent tree's checksum is recorded.
+- Job queue: the run times and measured use (processor, memory, disk) of successful runs are kept. From them the queue predicts the run time on each machine, picks the machine where a job ends first (among about equal ones the best fit), orders jobs of one priority by a plan with a wait bound, and lets a last-resort machine take a short or disk job where it is clearly the best.
+- `queue add --background`: a job that fills spare capacity. On machines with cgroup v2 it takes no place and no processors, runs at the lowest weight and is ended first when memory is short; it then waits again, after three times for a machine with nothing else.
+- `queue add --disk light|heavy`, `--repeatable` (a passed run on the same files is not repeated), `--key NAME` (which runs count as the same command).
+- The same waiting job added twice by one agent is merged; one with other options replaces the older one.
+- Settings in `machine.queue`: `max_pressure`, `max_disk_pressure`, `wait_bound_minutes`, `search_ms`, `best_fit` (off), `keep_minutes` (keeps the room for the same agent's next test; off). Per machine: `max_pressure`, `max_disk_pressure`, `pressure`, `background`, `speed`.
+- The Context window panel warns about missing, untrusted (Codex) or silent hooks and says what to run; missing hooks can be added there with **Apply**, after a preview. Upgrade: nothing to do; an install does not merge hook files, so run the shown command when a warning appears. `hook_warnings` silences hooks left out on purpose. `hook-status` now counts equivalent commands and wider matchers as configured.
+
+### Changed
+
+- Job queue: where a machine reports processor pressure (Linux), it limits starts instead of the load average, so programs that wait for a disk no longer close an idle machine. `max_load` still applies elsewhere, and with `"pressure": false`.
+- The dashboard does less work per refresh: unchanged telemetry, statistics and query-metrics files are parsed once, the task replay is shared between requests (at most 4 s old), provider session discovery, project name tables and status file places are found once per request, and the size of an agent work folder is measured again only after a time that grows with the cost of measuring it (60 s to 10 min).
+
+### Fixed
+
+- Codex 0.177 names its spawn tool `collaborationspawn_agent`: the hook matchers never matched, so native agents were not checked or registered. The template and the tool names are corrected, and the hooks now see `view_image`. The brief check passes a message that Codex hands over encrypted; it cannot read it.
+- Job queue: an agent started by a launcher of the settings that has ended counts by its result, not as a start that was not confirmed; `queue retry` starts no second copy of an agent that runs or ran.
+- `session-stats.py record` updates changed transcripts across concurrent sessions and skips unchanged files by size and modification time.
+- The context cap hook warns agents started by `agent-run` on their own transcripts once per level. The master keeps its own limits.
+- Manual agent follow-ups preserve job-written `report.md` files and save the closing message in `final.md`.
+- Semantic document search stays off by default. For projects that switch it on: `helper index` stores vectors under the installed embedding model name and digest, as the search reads them, and rebuilds unversioned vectors on demand.
+- The Python package ships the IDE templates, `tools/` and their plugins.
+- Stopping a script run no longer fails: two functions had the same name (`end_group`).
+- A restarted task loop no longer posts a "Start" line a second time for the same tasks.
+- Guards: text that a command only stores or searches for (quoted here-documents, search patterns) and plain reads are no longer refused; a command queued with `queue add --` is checked as if run.
+- `benchmark/live_ab.py`: a run that times out or returns no readable result counts as a failed run of its arm; its missing usage is left out of the token, cost and time means (PR #1).
+- The write gate and the Codex patch hook refuse a call when they cannot load, and name the install command that repairs them; an install from a checkout repairs a broken kit folder.
+
 ## 15.6.0 - 2026-12-26
 
 ### Added

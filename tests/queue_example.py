@@ -1,5 +1,6 @@
 """Example answer of GET /api/v2/queue for the checks of the panel "Machines and queue"."""
 import copy
+import math
 import datetime
 
 
@@ -25,6 +26,26 @@ def _agent(number, title, **fields):
 	"""One waiting agent job; FIELDS replace the defaults."""
 	return dict(dict(id=number, kind="agent", title=title, project="Demo project", task=None, job=title, providers=["claude"], when=[], why="", priority=0,
 	                 held=False, by_hand=False, base_pinned=False), **fields)
+
+
+def _wave(base, size, shift=0, points=120):
+	return [None if 40 <= i < 46 else round(max(0.0, base + size * math.sin((i + shift) / 9)), 3) for i in range(points)]
+
+
+def use():
+	"""The object of GET /queue/metrics: two machines, one with a gap, two disks and a finding."""
+	def disk(name, kind, shift):
+		return dict(name=name, kind=kind, riops=_wave(300, 250, shift), wiops=_wave(40, 30, shift + 7), read_kbs=_wave(4000, 3000, shift),
+		            write_kbs=_wave(1500, 1200, shift + 7))
+
+	def machine(name, disks, findings, shift):
+		return dict(name=name, busy=_wave(0.55, 0.4, shift), disk=_wave(0.2, 0.2, shift + 20), memory=_wave(0.45, 0.1, shift + 40), disks=disks,
+		            jobs=[{"title": "job 11 Test pack, Python 3.12", "from": 50, "to": 119}, {"title": "job 9 Nightly check", "from": 5, "to": 30}],
+		            used_h=61.5, have_h=96, idle_waiting_h=12.3, findings=findings)
+
+	return dict(range="1h", points=120, machines=[
+		machine("box", [disk("nvme0n1", "SSD", 3)], ["14:05 slow disk SD card mmcblk0: 460 ms per operation, disk 90 % busy"], 0),
+		machine("desk", [], [], 30)])
 
 
 def queue():
@@ -55,4 +76,4 @@ def queue():
 		_agent(23, "parser-review", why="held: by hand", held=True, by_hand=True, task=42),
 		_agent(24, "docs-check", why="held: the brief changed since it was queued", held=True, task=43),
 	]
-	return copy.deepcopy(dict(now=_iso(0), paused=False, service=True, machines=machines, jobs=jobs, agents=dict(enabled=True, hold=None, rows=agents), counts=dict(waiting=3, running=2, done_24h=1, failed_24h=1)))
+	return copy.deepcopy(dict(use=use(), now=_iso(0), paused=False, service=True, machines=machines, jobs=jobs, agents=dict(enabled=True, hold=None, rows=agents), counts=dict(waiting=3, running=2, done_24h=1, failed_24h=1)))

@@ -5,6 +5,7 @@ import json
 import os
 import time
 
+from smk.base import reuse
 from smk.base import signals
 from smk.base.errors import KitError
 from smk.base import timefmt
@@ -95,7 +96,9 @@ def _jsonl(path):
 	if path == M.LEDGER:
 		return M.agent_runs()
 	try:
-		return list(PC.state_files().iter_rows(path))	# line by line: the 12 MB stats ledger is not held as bytes and raw lines too
+		rows = reuse.kept(("jsonl", path), reuse.stamp(path),
+		                  lambda: list(PC.state_files().iter_rows(path)))	# line by line: the 12 MB stats ledger is not held as bytes and raw lines too
+		return [dict(row) for row in rows]
 	except OSError:
 		return []
 

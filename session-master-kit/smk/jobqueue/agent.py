@@ -28,6 +28,7 @@ run = sys.argv[1]
 spec = json.load(open(os.path.join(run, "spec.json"), encoding="utf-8"))
 log = open(os.path.join(run, "log"), "ab", buffering=0)
 cap = int(spec.get("log_cap") or 5 << 20)
+background = spec.get("background")
 size, tail, lock = [0], [b""], threading.Lock()
 
 def write(data):
@@ -51,8 +52,34 @@ def done(code, reason):
 		log.write(b"\n[log cut here; the last part follows]\n" + tail[0])
 	part = os.path.join(run, "exit.part")
 	with open(part, "w", encoding="utf-8") as f:
-		json.dump({"code": code, "reason": reason, "ended": time.time()}, f)
+		json.dump({"code": code, "reason": reason, "ended": time.time(), "use": used()}, f)
 	os.replace(part, os.path.join(run, "exit.json"))
+
+def used():
+	"""{cpu_s, mem_gb, read_mb, write_mb} of the run. A job in a container leaves the lines of its cgroup (cpu.stat, memory.peak,
+	io.stat) in tree/.smk-usage; without one the process times of what was started here count."""
+	found = {}
+	try:
+		with open(os.path.join(spec["tree"], ".smk-usage"), encoding="utf-8", errors="replace") as f:
+			for line in f.read(65536).split("\n"):
+				words = line.split()
+				if len(words) == 2 and words[0] == "usage_usec":
+					found["cpu_s"] = int(words[1]) / 1e6
+				elif len(words) == 2 and words[0] == "memory_peak":
+					found["mem_gb"] = int(words[1]) / 2 ** 30
+				else:
+					for key, name, unit in (("rbytes=", "read_mb", 2 ** 20), ("wbytes=", "write_mb", 2 ** 20), ("rios=", "read_ops", 1), ("wios=", "write_ops", 1)):
+						for word in words:
+							if word.startswith(key):
+								found[name] = found.get(name, 0) + int(word[len(key):]) / unit
+	except (OSError, ValueError, KeyError):
+		pass
+	if not found and os.name != "nt":
+		import resource
+		row = resource.getrusage(resource.RUSAGE_CHILDREN)
+		found = {"cpu_s": row.ru_utime + row.ru_stime, "mem_gb": row.ru_maxrss / (2 ** 30 if sys.platform == "darwin" else 2 ** 20),
+		         "read_mb": row.ru_inblock / 2048, "write_mb": row.ru_oublock / 2048}
+	return {k: round(v, 3) for k, v in found.items()}
 
 def stop(proc, force):
 	if os.name == "nt":
@@ -63,9 +90,74 @@ def stop(proc, force):
 	except OSError:
 		pass
 
+def lower():
+	"""A background job: the lowest processor priority, and the first the kernel ends when memory is gone."""
+	os.nice(19)
+	try:
+		with open("/proc/self/oom_score_adj", "w") as f:
+			f.write("1000")
+	except OSError:
+		pass
+
+def short_of_memory():
+	"""The reason when the machine is short of memory and this is the youngest background run there, else None."""
+	rows = {}
+	try:
+		with open("/proc/meminfo") as f:
+			rows = dict((line.split(":")[0], int(line.split()[1])) for line in f if len(line.split()) > 1)
+		free = rows["MemAvailable"] / 1048576
+	except (OSError, KeyError, ValueError, IndexError):
+		return None
+	stall = 0.0
+	try:
+		with open("/proc/pressure/memory") as f:
+			stall = float(next(l for l in f if l.startswith("full")).split("avg10=")[1].split()[0])
+	except (OSError, StopIteration, ValueError, IndexError):
+		pass
+	if free >= background["min_free_gb"] and stall < 10:
+		return None
+	jobs, mine = os.path.dirname(run), os.path.getmtime(os.path.join(run, "spec.json"))
+	for name in os.listdir(jobs):
+		other = os.path.join(jobs, name)
+		try:
+			if other == run or os.path.exists(os.path.join(other, "exit.json")) or os.path.getmtime(os.path.join(other, "spec.json")) <= mine:
+				continue
+			with open(os.path.join(other, "spec.json"), encoding="utf-8") as f:
+				if json.load(f).get("background"):
+					return None	# a younger one goes first
+		except (OSError, ValueError):
+			pass
+	return "evicted: the machine was short of memory (%.1f GB free, pressure %.0f %%)" % (free, stall)
+
+def oom_kills():
+	"""How many processes of this run's control group the kernel has ended for lack of memory, or None where it does not tell."""
+	try:
+		path = background.get("oom_events")
+		if not path:
+			with open("/proc/self/cgroup") as f:
+				path = "/sys/fs/cgroup%s/memory.events" % next(l for l in f if l.startswith("0::"))[3:].strip().rstrip("/")
+		with open(path) as f:
+			return int(dict(l.split() for l in f)["oom_kill"])
+	except (OSError, StopIteration, KeyError, ValueError):
+		return None
+
+def drop_containers():
+	"""The containers of this run only: they carry its name."""
+	program, name = background.get("containers"), os.path.basename(run)
+	if not program:
+		return
+	try:
+		names = subprocess.run([program, "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30).stdout.split()
+		names = [n for n in names if n == name or n.startswith((name + "-", name + "_"))]
+		if names:
+			subprocess.run([program, "rm", "-f"] + names, capture_output=True, timeout=60)
+	except (OSError, subprocess.SubprocessError):
+		pass
+
+killed = oom_kills() if background else None
 try:
 	proc = subprocess.Popen(spec["argv"], cwd=spec["cwd"], env=spec["env"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-	                        stderr=subprocess.STDOUT, start_new_session=True)
+	                        stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=lower if background and os.name != "nt" else None)
 except (OSError, ValueError) as ex:
 	write(("cannot start: %s\n" % ex).encode())
 	done(127, None)
@@ -76,7 +168,16 @@ reader = threading.Thread(target=pump, args=(proc.stdout,), daemon=True)
 reader.start()
 end = time.monotonic() + float(spec["minutes"]) * 60
 reason, since = None, 0.0
+watched = time.monotonic()
 while proc.poll() is None:
+	if reason is None and background and time.monotonic() - watched >= float(background.get("every", 5)):
+		watched = time.monotonic()
+		reason = short_of_memory()
+		if reason:
+			write(("\n[%s]\n" % reason).encode())
+			since = time.monotonic()
+			stop(proc, False)
+			drop_containers()
 	if reason is None:
 		reason = "cancel" if os.path.exists(os.path.join(run, "cancel")) else "timeout" if time.monotonic() > end else None
 		if reason:
@@ -89,6 +190,9 @@ while proc.poll() is None:
 stop(proc, True)  # nothing the job started in its group stays behind
 reader.join(5)
 code = proc.returncode
+# the kernel can be quicker than the watch above
+if reason is None and killed is not None and code in (-9, 137) and (oom_kills() or 0) > killed:
+	reason = "evicted: the kernel ended it for lack of memory"
 done(128 - code if code < 0 else code, reason)
 '''
 
@@ -106,6 +210,18 @@ def lock_alive(path):
 		f.close()
 		return None
 	return f
+
+
+def pressure():
+	"""{psi_cpu, psi_io, psi_memory}: the share of the last 10 s in which some task waited for it, where the system tells (Linux)."""
+	found = {}
+	for key, name in (("psi_cpu", "cpu"), ("psi_io", "io"), ("psi_memory", "memory")):
+		try:
+			with open("/proc/pressure/" + name) as f:
+				found[key] = float(next(l for l in f if l.startswith("some")).split("avg10=")[1].split()[0])
+		except (OSError, StopIteration, ValueError, IndexError):
+			pass
+	return found
 
 
 def output(args):
@@ -200,7 +316,7 @@ class Machine:
 		self.jobs, self.cache = os.path.join(self.work, "jobs"), os.path.join(self.work, "cache")
 		for folder in (self.work, self.jobs, self.cache):
 			os.makedirs(folder, mode=0o700, exist_ok=True)
-		self.children, self.scope = [], own_scope()
+		self.children, self.scope, self.sampler = [], own_scope(), None
 
 	def run_dir(self, run):
 		if not run.startswith("smk-q-") or os.path.basename(run) != run:
@@ -212,6 +328,11 @@ class Machine:
 			raise ValueError("bad checksum")
 		return os.path.join(self.cache, sha)
 
+	def op_sample(self, req):
+		if self.sampler is None:	# Sampler of sampler.py, sent before this source
+			self.sampler = globals()["Sampler"](self.jobs, req.get("containers"))
+		return {"sample": self.sampler.take()}
+
 	def op_probe(self, req):
 		self.children = [c for c in self.children if c.poll() is None]
 		total, free = memory()
@@ -220,7 +341,57 @@ class Machine:
 		except (OSError, AttributeError):
 			load = None	# not known: no room
 		return {"os": {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux"), "cpus": os.cpu_count() or 1, "load1": load,
-		        "mem_total_gb": total, "mem_free_gb": free, "disk_free_gb": shutil.disk_usage(self.work).free / 2 ** 30, "power": on_power()}
+		        "mem_total_gb": total, "mem_free_gb": free, "disk_free_gb": shutil.disk_usage(self.work).free / 2 ** 30, "power": on_power(), **pressure(),
+		        "cgroup2": os.path.exists("/sys/fs/cgroup/cgroup.controllers"), "run_mem_gb": self.background_mem()}
+
+	def background_mem(self):
+		"""{run: GB} that the processes of each running background run hold of their own now (Linux; what containers hold is not seen)."""
+		groups = {}
+		for run in os.listdir(self.jobs):
+			folder = os.path.join(self.jobs, run)
+			try:
+				if os.path.exists(os.path.join(folder, "exit.json")):
+					continue
+				with open(os.path.join(folder, "spec.json"), encoding="utf-8") as f:
+					if not json.load(f).get("background"):
+						continue
+				with open(os.path.join(folder, "pgid")) as f:
+					groups[int(f.read())] = run
+			except (OSError, ValueError):
+				pass
+		held = {}
+		for pid in os.listdir("/proc") if groups and os.path.isdir("/proc") else ():
+			try:
+				with open("/proc/%s/stat" % pid) as f:
+					run = groups.get(int(f.read().rsplit(")", 1)[1].split()[2]))
+				if run:
+					# pages of this process alone: what a fork shares is in no such count; without the file nothing counts
+					with open("/proc/%s/smaps_rollup" % pid) as f:
+						kb = sum(int(line.split()[1]) for line in f if line.startswith("Private_Dirty:"))
+					held[run] = held.get(run, 0) + kb / 2 ** 20
+			except (OSError, ValueError, IndexError):
+				pass
+		return {run: round(gb, 3) for run, gb in held.items()}
+
+	def op_bench(self, req):
+		"""A short measure of this machine: speed of one processor (1 = 20 million simple steps a second) and the time of one
+		small synced write on the disk of the home folder."""
+		began = time.perf_counter()
+		total = 0
+		for number in range(2000000):
+			total += number & 7
+		speed = 0.1 / (time.perf_counter() - began)
+		handle, path = tempfile.mkstemp(prefix=".smk-bench-", dir=os.path.expanduser("~"))
+		try:
+			began = time.perf_counter()
+			for _ in range(40):
+				os.write(handle, b"x" * 4096)
+				os.fsync(handle)
+			sync_ms = (time.perf_counter() - began) * 25
+		finally:
+			os.close(handle)
+			os.remove(path)
+		return {"speed": round(speed, 2), "sync_ms": round(sync_ms, 2)}
 
 	def op_have(self, req):
 		missing = []
@@ -273,13 +444,19 @@ class Machine:
 			env.pop(name, None)
 		env.update(req.get("marks") or {})
 		env.update(SMK_QUEUE_RUN=req["run"], SMK_QUEUE_NAME=req["run"])
+		background, scope = req.get("background"), self.scope
+		env.pop("SMK_QUEUE_CLASS", None)
+		if background:	# a job that starts containers gives them the weights itself
+			env.update(SMK_QUEUE_CLASS="background", SMK_QUEUE_MEM_GB="%g" % background["mem_gb"])
+			if scope:
+				scope = scope[:-1] + ["-p", "CPUWeight=1", "--"]
 		spec = {"argv": req["argv"], "cwd": req.get("cwd") or tree, "env": env, "minutes": req["minutes"], "log_cap": req.get("log_cap"),
-		        "grace": req.get("grace", 5)}
+		        "grace": req.get("grace", 5), "background": background, "tree": tree}
 		with open(os.path.join(run, "spec.json"), "w", encoding="utf-8") as f:
 			json.dump(spec, f)
 		extra = {"start_new_session": True, "pass_fds": (alive.fileno(),)}
 		with open(os.path.join(run, "supervisor.log"), "wb") as err:
-			self.children.append(subprocess.Popen(self.scope + [sys.executable, "-I", "-c", SUPERVISOR, run], stdin=subprocess.DEVNULL,
+			self.children.append(subprocess.Popen(scope + [sys.executable, "-I", "-c", SUPERVISOR, run], stdin=subprocess.DEVNULL,
 			                                      stdout=err, stderr=err, **extra))
 		alive.close()	# the supervisor's copy keeps the lock
 		return {}

@@ -50,6 +50,32 @@ class StatsCli(unittest.TestCase):
 		"""Remove the temp project."""
 		shutil.rmtree(TMP, ignore_errors=True)
 
+	def test_0_parallel_record(self):
+		"""An older session can grow beside a newer one. Only changed transcripts need analysis."""
+		folder = Path(TMP, "parallel")
+		folder.mkdir()
+		older, newer = (folder / name for name in ("older.jsonl", "newer.jsonl"))
+		content = Path(TD, "sess1.jsonl").read_bytes()
+		for path, stamp in ((older, 1000000000), (newer, 1000000100)):
+			path.write_bytes(content)
+			os.utime(path, (stamp, stamp))
+		with mock.patch.dict(ENV, SESSION_MASTER_DIR=os.path.join(TMP, "parallel-state")):
+			ledger = Path(ENV["SESSION_MASTER_DIR"], "session-stats.jsonl")
+			rc, out, err = ss("record", transcripts=str(folder))
+			self.assertEqual(rc, 0, err)
+			self.assertIn("recorded 2 transcript", out)
+			older.write_bytes(content.replace(b"22000", b"72000"))
+			os.utime(older, (1000000001, 1000000001))
+			rc, out, err = ss("record", transcripts=str(folder))
+			self.assertEqual(rc, 0, err)
+			self.assertIn("recorded 1 transcript", out)
+			rows = {r["session"]: r["last_context"] for r in map(json.loads, ledger.read_text().splitlines())}
+			self.assertEqual(rows["older"] - rows["newer"], 50000)
+			older.write_bytes(content + b"\n")
+			os.utime(older, (1000000001, 1000000001))
+			self.assertIn("recorded 1 transcript", ss("record", transcripts=str(folder))[1])
+			self.assertIn("recorded 0 transcript", ss("record", transcripts=str(folder))[1])
+
 	def test_1_show(self):
 		"""show prints rows for the latest, a prefix, a file path and --all; unknown ids and folders print the not-found line."""
 		for args in ([], ["show"], ["show", "sess"], ["show", os.path.join(TD, "sess1.jsonl")], ["show", "--all"], ["--provider", "claude", "show"]):

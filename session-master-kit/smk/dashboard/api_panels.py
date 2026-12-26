@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote
 
 from smk.base import timefmt
 from smk.dashboard import api_core
+from smk.dashboard import hook_notice
 from smk.dashboard import questions
 from smk.dashboard import question_search
 from smk.dashboard import render
@@ -39,6 +40,7 @@ def _panel_context(snap, _args):
 	master = snap.get("master") or {}
 	lock, advice = _session_optimization(master.get("fence_token"), master)
 	ctx["session_optimization"] = {"warning": advice["warning"], "fence_token": lock["fence_token"]} if advice else None
+	ctx["hook_warnings"] = hook_notice.warnings(master)
 	return {"master": master, "context": ctx}
 
 

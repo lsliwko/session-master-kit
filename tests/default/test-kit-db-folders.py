@@ -316,7 +316,7 @@ for key in os.environ["FAKE_PROJECTS"].split():
 	args = ["--project", key] if key != "-" else []
 	for tool, words in (("code-search.py", ["def", "only_" + ("home" if key == "-" else key)]), ("doc-search.py", ["q", "note"])):
 		subprocess.run([sys.executable, "-I", os.path.join(kit, tool), "index", *args], check=True, capture_output=True)
-		seen[tool + " " + key] = subprocess.run([sys.executable, "-I", os.path.join(kit, tool), *words, *args], capture_output=True, text=True).stdout
+		seen[tool + " " + key] = subprocess.run([sys.executable, "-I", os.path.join(kit, tool), *words, *args], check=True, capture_output=True, text=True).stdout
 pathlib.Path(os.environ["FAKE_OUT"]).write_text(json.dumps(seen))
 print("session id: 12ab3456-1234-4567-89ab-0123456789ab")
 """

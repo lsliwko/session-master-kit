@@ -667,6 +667,11 @@ class Provider(object):
 		"""Return the sub-agent id a normalised hook payload DATA carries, or "" (the main session, or a host that sends none)."""
 		return ""
 
+	def transcript_read_paths(self, path, agent):
+		"""Return the paths the read tools of the agent's own transcript named (PATH = the hook's transcript, AGENT = its sub-agent id or ""),
+		or [] (a host without such a record). Raises when the record cannot be read."""
+		return []
+
 	# ---- native auto-compaction ----
 	def apply_master_window(self, settings_path, hard, config, write_atomic, dry_run=False):
 		"""Make the host compact after the master's HARD limit: write its setting to SETTINGS_PATH (not with DRY_RUN, which only previews).

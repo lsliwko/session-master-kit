@@ -105,7 +105,9 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 				result = self.run_job("job", self.brief, "--root", self.state, config={"agent_ground_rules": path})
 				self.assertEqual(result.returncode, 0, result.stderr)
 				separator = b"\r\n" if rules.endswith(b"\r\n") else b"\n\n"
-				self.assertEqual((self.work / "prompt.md").read_bytes(), rules + separator + self.brief.read_bytes())
+				prompt = (self.work / "prompt.md").read_bytes()
+				self.assertTrue(prompt.startswith(rules + separator + b"## Messages between you and the master\n"), prompt)
+				self.assertTrue(prompt.endswith(b"\n\n" + self.brief.read_bytes()), prompt)
 
 	def test_running_session(self):
 		"""Persist actual startup metadata before exit and refuse concurrent runs of the same job."""
@@ -160,7 +162,8 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 			resume = self.run_job("--follow-up", "job", self.brief)
 			self.assertEqual(resume.returncode, 0, resume.stderr)
 			self.assertIn('"resume", "' + SESSION + '"', log.read_text())
-			self.assertEqual(report.read_text(), "final answer\n")
+			self.assertEqual(report.read_bytes(), body or b"final answer\n")	# a report the job wrote stays
+			self.assertEqual((self.work / "final.md").read_text(), "final answer\n")
 			new = set(self.work.glob("codex.log.*")) - kept.keys()
 			self.assertEqual(len(new), 1)
 			kept[new.pop()] = previous
@@ -300,7 +303,8 @@ class Launcher(base.AgentRun):
 		"""Check all standard kinds and a model override against the startup record and the run log."""
 		for i, kind in enumerate(("code", "hard", "fix", "review", "sweep", "translate"), 1):
 			job = f"t{i}a-test"
-			result = self.agy("--kind", kind, job=job)
+			reason = ("--model-reason", "the hard kind takes the top model", "--context-limit", "max") if kind == "hard" else ()
+			result = self.agy("--kind", kind, *reason, job=job)
 			self.assertEqual(result.returncode, 0, result.stderr)
 			row = next(r for r in self.registry() if r["agent"] == job)
 			model = {"hard": "large", "sweep": "small"}.get(kind, "normal")
@@ -352,7 +356,9 @@ class Launcher(base.AgentRun):
 		self.brief.write_bytes(b"follow-up")
 		resumed = self.agy("--follow-up")
 		self.assertEqual(resumed.returncode, 0, resumed.stderr)
-		self.assertEqual((work / "prompt.md").read_bytes(), b"rules\n\nDo the job.\r\n")
+		prompt = (work / "prompt.md").read_bytes()
+		self.assertTrue(prompt.startswith(b"rules\n\n## Messages between you and the master\n"), prompt)
+		self.assertTrue(prompt.endswith(b"\n\nDo the job.\r\n"), prompt)
 		for n in (1, 2):
 			self.assertIn("Continue the unfinished job", (work / f"prompt-{n}.md").read_text())
 		self.assertEqual((work / "prompt-3.md").read_bytes(), b"follow-up")

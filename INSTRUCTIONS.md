@@ -1546,6 +1546,50 @@ as done (CODE 0) or failed with that exit code, not as cancelled. A job that was
 - A failed job that nobody waits for is posted into the inbox of its project's master.
 - Timing values go under `machine.queue`: `interval` (seconds between looks, 12) and the names above.
 
+**Why a job waits.** `queue show ID`, `queue status` and the panel name the reason and the time spent on each: no free place,
+processors, memory, load or pressure, disk, `--only` / `--not` while another machine had room, room kept for another job,
+another job goes first, waits for a faster machine, paused, not reachable, waits for another job.
+
+**Limits.** A Linux machine reports processor, disk and memory pressure (the share of the last 10 seconds in which some task
+waited). Processor pressure of `max_pressure` (50) or more closes the machine; its load average is then not used, because it
+also counts programs that wait for a disk. Set `"pressure": false` on a machine to keep `max_load`. A job added with
+`--disk heavy` also waits while disk pressure is `max_disk_pressure` (40) or more.
+
+**Which machine, which order.** Every successful run records its time, its copy time and what it used: processor seconds, peak
+memory, bytes read and written (a container job writes the lines of its cgroup to `.smk-usage` in its folder; else the process
+times count). The last 5 runs of a command of a project replace `--cpus` and `--mem` and predict the run on each machine; a
+machine never used for it is predicted from the machines' measures (processor speed and synced writes, taken weekly while the
+queue has nothing there). A job goes where it ends first and, among machines within 10 %, where it fits the free share best (`best_fit`, off by default: set it to 1 once the run records hold measured memory and disk weights).
+A measured memory peak limits what shares a machine; a job alone on a machine is judged by its `--mem`.
+It waits for a busy machine that ends it at least 30 % sooner, until `starve_minutes`. Jobs of one priority are ordered by the
+cheapest plan (time beyond `wait_bound_minutes`, then slowdown), searched for at most `search_ms`; priority and `--after`
+are always kept. Without recorded runs the order and the machine list's order stay as they are. A `last_resort` machine also
+takes a measured job that is short or writes much, when it would end in under half the time and its load is low.
+
+**Background jobs.** `--background` marks a job nobody waits for. On a machine with cgroup v2 it takes no place and no
+processors (at most `background` of them, 2, bounded by memory and disk), gets the lowest processor weight (the queue sets
+`SMK_QUEUE_CLASS=background` and `SMK_QUEUE_MEM_GB` for a script that starts its own container) and is ended, the youngest
+first, when memory runs below `min_mem_gb`. It then waits again; after three times until the machine runs nothing else. The
+watch ends only the processes of the run and containers named after it. Elsewhere it is a main job. A main job counts on the
+memory that the processes of background jobs hold now, not on what they asked for. Before going back to 15.6.0, let the queue run
+empty: it runs waiting background jobs as main jobs and does not put ended ones back.
+
+**Repeats.** The same command, folder and options from the same `--agent` while it waits is one job, and one `cancel` of it
+leaves it for the other caller. With other options the newer job replaces the waiting one, in its place; a job with another
+`--only`, `--not` or `--needs` (without `--tree`: another folder) is a job of its own. `--repeatable` returns an earlier `--repeatable`
+job when the same command passed on the same files (not with `--out`), on a machine that may run the new one, after what `--after` names.
+
+**Kept place** (off). With `keep_minutes`, the room of a finished job stays for the same agent's next test (at most 2 in a row,
+30 minutes); shorter jobs of others may use it meanwhile.
+
+**Machine metrics.** While the queue service runs, each machine is read about every 15 seconds over the connection the queue holds; nothing is installed there. Linux reads `/proc` and `/sys`, macOS the Mach processor times, `vm_stat`, `netstat` and `ioreg`. A value that a system does not give is shown as not measured (macOS: disk wait, pressure and disk busy time). The samples lie in `machine/metrics.sqlite` beside the queue's folder (`SMK_METRICS_DB` names another file): single ones for 2 days, averages of 5 minutes for 60 days.
+
+A finding is posted into the master's inbox once, and again only after it ended and came back: processors under 20 % busy for 5 minutes while jobs wait that could run there; disk pressure above 40 % for 5 minutes with processors under 30 % busy; a disk that takes more than 50 ms per operation and is more than 50 % busy for 5 minutes while processors are under 30 % busy; a running job with next to no processor and disk use for 5 minutes; less than 1 GB of memory free or 90 % of swap used (not on macOS, whose swap grows as needed); no answer for 2 minutes; over 85 °C or slowed down.
+
+The panel "Machines and queue" shows per machine the shares of processors, disk wait and memory, operations and KB per second of each disk (read and write apart), the jobs that ran, and the processor hours used today. With `"page": true` the dashboard server answers `GET /metrics` in the Prometheus text format, for Prometheus and Grafana on this computer.
+
+Settings in `machine.metrics`: `enabled` (true), `every` (15 seconds), `tell` (true), `page` (false), `raw_days`, `keep_days`, `idle_busy`, `idle_minutes`, `disk_wait`, `disk_busy`, `disk_minutes`, `slow_disk_ms`, `slow_disk_busy`, `hang_minutes`, `hang_cpus`, `hang_bytes_s`, `min_mem_gb`, `max_swap`, `memory_minutes`, `max_temp`, `unreachable_minutes`.
+
 ### Start queue for agent jobs
 
 The master hands in agent jobs with their conditions; the service of the job queue starts each one on this computer when its
@@ -1557,12 +1601,12 @@ conditions hold and there is room. Off by default. Switch it on in the project's
 
 | Command (master only) | Meaning |
 |---|---|
-| `queue agent JOB BRIEF --task N [--when LIST] [--provider P,..] [--kind K] [--model M] [--model-reason T] [--context-limit N] [--effort E] [--limit MIN] [--follow-up] [--priority N] [--base DIR] [--expect PATH,..]` | An agent job. The brief is checked now and must not change until the start. Several providers: the first one with quota is taken. `--base DIR` remembers the state of a folder: a job whose base changed waits for a release. `--expect` names files of the brief that an earlier job will write |
+| `queue agent JOB BRIEF --task N [--when LIST] [--provider P,..] [--kind K] [--model M] [--model-reason T] [--context-limit N] [--effort E] [--limit MIN] [--follow-up] [--priority N] [--base DIR] [--expect PATH,..]` | An agent job. The brief is checked now and must not change until the start. The launcher gets a read-only copy of the approved brief (`briefs/N/` of the queue folder), so later edits do not reach that run. Several providers: the first one with quota is taken. `--base DIR` remembers the state of a folder: a job whose base changed waits for a release. `--expect` names files of the brief that an earlier job will write |
 | `queue next "TEXT" --when LIST [--task N]` | A reminder: the text comes into the master's inbox once, when the conditions hold |
 | `queue status --agents` | Every waiting job and reminder, in order, with the reason why it waits |
 | `queue move ID up\|down\|top\|before ID`, `queue first ID` | Another place in the order |
 | `queue hold ID\|agents`, `queue release ID\|all` | Hold one or all; let them start again |
-| `queue cancel ID`, `queue retry ID` | Remove a waiting job, end a running one; start it again |
+| `queue cancel ID`, `queue retry ID` | Remove a waiting job, end a running one; start it again. No retry of an agent job whose agent runs or finished well |
 
 `--when` is a comma separated list, and all of it must hold: `T5` (task done), `Q8` (answered), `Q8=a` (answered with choice a and
 nothing else), `agent JOB` (ended well: exit code 0, `STATUS: DONE`, no question), `job N` (a job of the queue), `date ISO`,
@@ -2040,6 +2084,8 @@ On a successful master claim or automatic reclaim, SMK installs every hook templ
 
 When you run a standalone kit outside the project, hook commands include the absolute paths of the kit and the project. Claim again after moving either folder. Check the refreshed paths with `master.py hook-status` and inspect the project settings before sharing them.
 
+The Context window panel of the dashboard warns when the master session's hooks are missing (with the command that adds them), when Codex does not trust them (`/hooks`) or when none of them runs (restart the session). Other hosts with an incomplete hook file get one small line. To leave hooks out on purpose, list their `hook.sh` names in `"hook_warnings": {"ignore": ["post-hook", "codex:agent-brief"]}`; `"hook_warnings": false` turns the warnings off. Beside the command of missing hooks, **Apply** shows what will be added and, on a second press, does what `installer.py setup . --provider HOST` does for those hooks (ignored ones are left out; the old file is kept as a backup). Codex still needs `/hooks` to trust them.
+
 Read `master.py inbox` after takeover. The `master-hooks` post identifies the receiving master and fence and lists each settings path, result, command count and events. Inspect the files before trusting them in the host. Changes may require a reload. The old text of each changed file lies in the [side folder](#side-files) of its folder. Invalid or linked settings are reported individually and left alone. A failed merge does not undo the claim.
 
 Hooks connect the kit to the host. Copy the entries from the provider files in `session-master-kit/templates/` (`hooks.claude.example.json`, `hooks.claude.windows.example.json`, `hooks.codex.example.json`, `hooks.antigravity.example.json`, `hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.devin-desktop.example.json`, `hooks.copilot.example.json`), or use `smk setup`. More examples are in `examples/hooks/` (for example `claude.settings.hooks.example.json` and its `.windows.` variant, which match the Claude Code template). Validate a settings file after editing (a broken file silently disables every hook). Hooks may take effect only in sessions started after the change.
@@ -2068,7 +2114,7 @@ The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigra
 - A hook has about 10 seconds: plugins must be fast.
 - Hooks read the protocol of their host automatically: Claude Code (`.claude/settings.json`), Codex (`.codex/hooks.json`), Antigravity (`.agents/hooks.json`, camelCase protojson), Cursor, Devin Desktop and Copilot. The hook examples for the same host in `templates/` and `examples/hooks/` contain the same hooks.
 - Devin Desktop uses provider key `windsurf`. Set up Devin Local tool hooks with `--provider devin-desktop` (`.devin/hooks.v1.json`). Use `--provider windsurf` for Cascade (`.windsurf/hooks.json`).
-- Codex: the examples match the host's native events. Shell checks match `Bash`; the patch handler checks each edited path and both sides of a move; agent checks and registration read `spawn_agent` messages. Merge the example once in a trusted project (`.codex/hooks.json`) and review changed commands with `/hooks`. Installing the kit leaves hook trust to the user. Codex paths fall back to `$PWD` when `CODEX_PROJECT_DIR` is unset.
+- Codex: the examples match the host's native events. Shell checks match `Bash`; the patch handler checks each edited path and both sides of a move; agent checks and registration read `spawn_agent` messages (Codex 0.177 names the tool `collaborationspawn_agent` and encrypts the message: the brief check then passes it unread and no agent is registered from it). `view_image` calls reach `master.py hook`. Merge the example once in a trusted project (`.codex/hooks.json`) and review changed commands with `/hooks`. Installing the kit leaves hook trust to the user. Codex paths fall back to `$PWD` when `CODEX_PROJECT_DIR` is unset.
 - `main-context-hook.py` surfaces `QUOTA SKIP` and `QUOTA LOW WARNING`, `PROVIDER POLICY`, `PROVIDER ROUTING` and `DELEGATION INSTRUCTIONS` (see [Providers and quotas](#providers-and-quotas)).
 - The `SUB-AGENT MODEL TIERS` reminder appears on the first eligible prompt of each session, after claiming the master role, and again after compaction or a cleared context. The delivery record in `tier-notices.json` is keyed by session ID in the state folder. `agent-brief-hook.py` also includes the reminder on permitted Agent calls in Claude Code and Codex, unless the same session got it already. Provider policy, routing, quota and other live notices are evaluated on every user turn and delivered as described in [Hook notices](#hook-notices).
 - Antigravity: optional `"antigravity_shell_default": "ask"` guards `run_command` without auto-allowing shell commands. Pending nudges store `{ts, msg}`, expire after 2 h and are read-modify-written under a lock.
@@ -2077,6 +2123,16 @@ The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigra
 - The brief hook only checks that the rules file or the `rules --kind` command is named in the brief; the status-file line and the master's re-check catch agents that skip reading it. The write gate matches path fragments and common write commands; an unusual write can slip through.
 
 Environment variables of the hooks: `MAIN_CONTEXT_POLICY_BUDGET` (seconds, default 3) bounds the provider policy part of the prompt hook (the context banner is still emitted when it does not finish), `SMK_QUOTA_CACHE_ONLY=1` makes quota reads use cached values only, `MASTER_NO_PLUGINS=1` loads no plugin, `MASTER_NO_INBOX_HINT=1` and `MASTER_NO_BUILD_CHECK=1` silence the matching `claim` lines.
+
+### Docs first
+
+With the setting `docs_first` (on for a new project from its first install; off otherwise, an upgrade changes nothing) the pre-tool hook `hook` refuses a sub-agent's first change of a code file until its session has searched with `doc-search.py` or `code-search.py` (`q`, `section`, `outline`, `def`, `callers`, `uses`, `refs`, `hier`), or opened a file of `docs/` other than the hard rules, a brief or a status file. The refusal names the rule and the search to run. After one look-up the way is free for the whole session, also after a compaction or a resume; each agent is counted on its own. Set `"docs_first": true` to switch it on, `false` to switch it off.
+
+- Never refused: the master and other plain sessions, documents, briefs, status files, `.smk/`, files in the agent's work folder, files outside the registered projects, projects without `docs/`, reads and commands that write no code file.
+- A search counts when it is run, whatever it finds. A search in the same command as the first code change does not count for that command: run it on its own.
+- Seen: searches and reads of `docs/` in shell commands (`cat`, `head`, `tail`, `sed`, `awk`, `grep`, `rg` and similar; only a file operand counts, not a pattern, a script or an option value, and with an option the check does not know it may not count: search then), and the `Read` and `Grep` calls in an agent's own Claude Code transcript. On other hosts a file opened with the host's read tool is not seen: search instead.
+- Not seen: a program that writes files itself, and the native sub-agents of hosts that do not name them in the hook input (Codex, Cursor, Copilot, Windsurf, Devin Desktop); agents started by the kit are checked on every host.
+- Records: one empty file per agent in `<state folder>/docs-first/`. A call is refused only when a file proves that the record can be saved, and no link is followed when writing; otherwise the check has failed. A check that fails lets the call go on, with a line in the hook error log ([When a safety check cannot run](#when-a-safety-check-cannot-run)).
 
 ### Hook notices
 

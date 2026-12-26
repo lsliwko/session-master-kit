@@ -30,7 +30,7 @@ process.on('exit', endChrome);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { endChrome(); process.exit(1); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let ws; let seq = 0; const pending = new Map(); let loads = 0; let errors = [];
-let answer = example, status = 200, posted = [], reads = 0;
+let answer = example, status = 200, posted = [], reads = 0, spans = [];
 function send(method, params = {}) {
   const id = ++seq;
   ws.send(JSON.stringify({ id, method, params }));
@@ -52,7 +52,7 @@ function fake(p) {
   let code = status, data = answer;
   if (p.request.method === 'POST') { posted.push(JSON.parse(p.request.postData)); code = 200; data = { message: 'done' }; }
   else if (u.pathname.endsWith('/log')) { code = 200; data = { job: 9, text: 'log of job ' + u.searchParams.get('job') + '\nall 120 tests passed' }; }
-  else reads++;
+  else { reads++; spans.push(u.searchParams.get('range')); }
   const body = JSON.stringify(code === 200 ? { ok: true, data, version: 'x' } : { ok: false, error: { code: 'not_found', message: 'no such API resource' } });
   send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: code, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(body).toString('base64') });
 }
@@ -108,6 +108,13 @@ async function run(w, h, theme) {
   check(name + ' cards: numbers, reasons, running jobs', cards[0][3].includes('6.80 of 8.00 allowed') && cards[0][3].includes('12.50 of 16.00 GB') && cards[0][3].includes('180.00 GB (needs 20.00)') && cards[0][3].includes('2 of 2')
     && /Running: Test pack, Python 3\.12 · \d+m/.test(cards[0][3]) && cards[2][3].includes('The disk is too full') && cards[2][3].includes('Used only when no other machine can.') && /Last seen 20\d\d-/.test(cards[3][3]) && !cards[3][3].includes('Load'), JSON.stringify(cards.map(c => c[3])));
   check(name + ' no warning on a healthy queue', !await js(seen('[data-queue-fault]')) && !await js(seen('[data-queue-paused]')) && !await js(seen('[data-queue-down]')) && !await js(seen('[data-queue-nomachines]')) && !await js(seen('[data-queue-empty]')), await text('.card-body'));
+  await waitFor(seen('[data-queue-use]'), 8000);
+  const use = await text('[data-use="box"]');
+  check(name + ' use of the machines: processor hours, finding, curves', use.includes('Used today: 61.5 of 96 processor hours, 12.3 idle while jobs waited')
+    && use.includes('slow disk') && use.includes('SSD nvme0n1, KB/s') && await js(`${IN('[data-use="box"]')}.querySelectorAll('path.use-line').length`) === 7, use);
+  await button('[data-range="7d"]');
+  await sleep(300);
+  check(name + ' another range is asked for', await js(`${IN('[data-range="7d"]')}.getAttribute('aria-pressed')`) === 'true' && spans.includes('7d'), spans.join());
   const order = await js(`Array.from(${PANEL}.querySelectorAll('[data-job]'), j => j.dataset.job).join()`);
   check(name + ' queue order', order === '11,12,13,15,14,10,9,8,7', order);
   const buttons = await js(`Array.from(${PANEL}.querySelectorAll('[data-job]'), j => j.dataset.job + ':' + Array.from(j.querySelectorAll('.btn-list button')).filter(b => b.getClientRects().length).map(b => b.innerText).join('+')).join()`);

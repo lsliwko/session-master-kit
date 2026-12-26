@@ -23,6 +23,10 @@ TEMPLATE = _TOOLING.get("template") or "session-master-kit/templates/brief-templ
 BLOCKED = ('Blocked: every agent brief must start with "Read {rules} first (whole) and write `Hard rules read: {rules}` at the top of '
            'your status file." (template: {template}; or the `master.py rules --kind K` line of `brief --kind`). Add it and start the agent again.')
 
+# Codex hands its hooks the message of spawn_agent encrypted: nothing in it can be checked
+SEALED = re.compile(r"gAAAAA[\w=-]{60,}")
+
+
 def _project_rules():
 	"""The own hard-rules files of the registered projects (absolute paths); empty without a registry or when it cannot be read."""
 	try:
@@ -211,7 +215,7 @@ def main():
 		inp = dict(inp, prompt=str(inp.get("prompt") or ""))
 	if full := disk_guard.agent_start(_REC, data.get("cwd") or os.getcwd()):
 		return P.emit_pre_tool_result(proto, denied_reason=full)
-	if str(inp.get("subagent_type")) in EXEMPT:
+	if str(inp.get("subagent_type")) in EXEMPT or SEALED.fullmatch(inp["prompt"]):
 		return P.emit_pre_tool_result(proto)
 	if names_rules(str(inp.get("prompt") or "")):
 		prompt = inp["prompt"]

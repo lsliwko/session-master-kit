@@ -75,7 +75,8 @@ run("ledger-import")
 rc, out = run("t-amend", "2", "imported paused")
 ok(rc == 0, "an imported paused task that never started can be amended: " + out)
 run("t-status", "2", "PAUSED: by hand")
-ok(run("t-amend", "2", "no")[0] != 0, "a later status report still counts as started")
+rc, out = run("t-amend", "2", "no")
+ok(rc == 1 and "T2 has already started" in out, "a later status report still counts as started: " + out)
 run("t-add", "--title", "Export report as CSV", "Add CSV export to the report view")
 rc, out = run("t-add", "--title", "CSV export of the report", "Users want the report as CSV")
 ok("added T4" in out and "similar task not started: T3" in out and "t-amend 3" in out, "t-add: hint with the t-amend command: " + out)
@@ -108,16 +109,18 @@ ok("(+1 extra)" in run("t-list")[1], "the paused group marks it")
 run("t-status", "4", "doing: work")
 before = view()
 rc, out = run("t-amend", "4", "too late")
-ok(rc != 0 and "already started" in out and "t-add" in out, "a started task is refused: " + out)
+ok(rc == 1 and "already started" in out and "t-add" in out, "a started task is refused: " + out)
 run("t-pause", "4")
-ok(run("t-amend", "4", "still late")[0] != 0, "a paused task that was started is refused")
+rc, out = run("t-amend", "4", "still late")
+ok(rc == 1 and "T4 has already started" in out, "a paused task that was started is refused: " + out)
 run("agent-add", "--from", "master", "worker", "does it", "--status", "docs/agent-status/worker.md", "--task", "5")
 rc, out = run("t-amend", "5", "x")
-ok(rc != 0 and "already started" in out, "a task with an agent is refused: " + out)
+ok(rc == 1 and "already started" in out, "a task with an agent is refused: " + out)
 # "--", "--help" and "-h" are never stored
 for args in (("--help",), ("-h",), ("--",), ("text", "--help")):
+	facts, before = lf.facts(LEDGER), view()
 	rc, out = run("t-amend", "1", *args)
-	ok(rc != 0 or "usage" in out.lower(), "t-amend 1 %s writes no text: %s" % (" ".join(args), out.strip()[:80]))
+	ok(rc == 1 and out.startswith("usage: master.py t-amend") and lf.facts(LEDGER) == facts and view() == before, "t-amend 1 %s writes no text: %s" % (" ".join(args), out.strip()[:80]))
 rc, out = run("t-amend", "1", "--", "--verbose", "output")
 shown = run("t-show", "1")[1]
 ok(rc == 0 and ") --verbose output" in shown and ") --help" not in shown and ") -h" not in shown and ") --\n" not in shown,
@@ -134,7 +137,7 @@ os.makedirs(os.path.join(STATE, "archive"), exist_ok=True)
 with open(os.path.join(STATE, "archive", "procs-202601.jsonl"), "w", encoding="utf-8") as f:
 	f.write(json.dumps({"kind": "agent", "agent": "old", "tasks": [last]}) + "\n")
 rc, out = run("t-amend", str(last), "x")
-ok(rc != 0 and "already started" in out, "a task of an archived agent is refused: " + out)
+ok(rc == 1 and "already started" in out, "a task of an archived agent is refused: " + out)
 
 # Started only according to the progress record
 run("t-add", "--title", "Progress job", "x")
@@ -142,7 +145,7 @@ lf.put(LEDGER, {f"T{last + 1}/progress": dict(state="in_progress", progress_pct=
 os.makedirs(os.path.join(KIT, "plugins"), exist_ok=True)
 shutil.copy(os.path.join(SRC, "examples", "plugins", "task_progress.py"), os.path.join(KIT, "plugins"))
 rc, out = run("t-amend", str(last + 1), "x")
-ok(rc != 0 and "already started" in out, "a task with stored progress is refused: " + out)
+ok(rc == 1 and "already started" in out, "a task with stored progress is refused: " + out)
 
 # master lock: another live session is master
 other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -151,16 +154,23 @@ try:
 		json.dump({"name": "boss", "pid": other.pid, "since": "2026-01-01 10:00:00"}, f)
 	before = view()
 	rc, out = run("t-amend", "1", "not the master")
-	ok(rc != 0 and "BLOCKED (master lock)" in out and view() == before, "a session without the master lock is refused: " + out)
+	ok(rc == 1 and "BLOCKED (master lock)" in out and view() == before, "a session without the master lock is refused: " + out)
 finally:
 	other.kill()
 	other.wait()
 
+rc, out = run("t-amend", "1", "x" * 4000)
+ok(rc == 0 and "x" * 4000 in run("t-show", "1")[1], "4000 characters are accepted: " + out[:200])
+facts, before = lf.facts(LEDGER), view()
+rc, out = run("t-amend", "1", "y" * 4001)
+ok(rc == 1 and "1 to 4000 characters" in out and lf.facts(LEDGER) == facts and view() == before,
+   "4001 characters are refused and nothing is written: %s %s" % (rc, out[:200]))
+
 run("t-done", "3", "shipped")
 rc, out = run("t-amend", "3", "x")
-ok(rc != 0 and "T3 is closed" in out, "a closed task is refused: " + out)
+ok(rc == 1 and "T3 is closed" in out, "a closed task is refused: " + out)
 rc, out = run("t-amend", "99", "x")
-ok(rc != 0 and "T99 is not open" in out, "an unknown task is refused: " + out)
+ok(rc == 1 and "T99 is not open" in out, "an unknown task is refused: " + out)
 ok(run("t-amend", "1")[0] == 2 and "too late" not in view() and "still late" not in view(), "usage error; refusals write nothing")
 
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())

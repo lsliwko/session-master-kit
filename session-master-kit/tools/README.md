@@ -7,6 +7,7 @@ system cannot do the job.
 | tool | what it does | settings | needs |
 |---|---|---|---|
 | `cmd-log.py` | what every session and agent ran, and which permission prompts reached the user | `plugins.cmd_log.folder` | plugin `plugins/cmd_log.py` for the command log |
+| `plugins/master_orchestrate.py` | keeps the master session to delegation (PLUGINS.md 4.4.1); switched on in new projects | `plugins.master_orchestrate` | - |
 | `move-files.py` | moves files of a project and corrects the references to them; `undo` puts them back | none (`--root`, `--map`) | - |
 | `dedupe.py` | identical files become copy-on-write clones of one file; dry run unless `--write` | `dedupe.folders`, `dedupe.skip` | macOS with APFS |
 | `keep-awake.py` | keeps the computer awake for some hours | none | caffeinate, systemd-inhibit or PowerShell |

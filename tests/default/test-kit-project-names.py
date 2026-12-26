@@ -136,6 +136,9 @@ class NameList(unittest.TestCase):
 		self.assertEqual(out, '\ufeff{\n\t"projects": {\n\t\t"k": {\n\t\t\t"name": "n"\n\t\t}\n\t}\n}\n')
 
 
+_SEED = {}	# file name -> content after the writes of old_items()
+
+
 class Base(unittest.TestCase):
 	"""A temporary project with its own kit copy and state folder; this process is the master session."""
 
@@ -188,11 +191,22 @@ class Base(unittest.TestCase):
 		return tkit.read(os.path.join(self.proj, "docs", "open-%s.md" % kind))
 
 	def old_items(self):
-		"""Store items under old spellings while there is no list; return the ledger text."""
-		self.ok("t-add", "--title", "old one", "--project", "AA", "first")
-		self.ok("t-add", "--title", "old two", "--project", "tool-box", "second")
-		self.ok("t-add", "--title", "old three", "--project", "Beta Site AI", "third")
-		self.ok("q-add", "--title", "old question", "--project", "aa-2026", "what?")
+		"""Items stored under old spellings while there is no list; return the ledger text. The first test of the process writes them with
+		the commands, the later ones start from a copy of the files that gave."""
+		docs = os.path.join(self.proj, "docs")
+		seeded = ("ledger.jsonl", "open-tasks.md", "open-questions.md")
+		if not _SEED:
+			self.ok("t-add", "--title", "old one", "--project", "AA", "first")
+			self.ok("t-add", "--title", "old two", "--project", "tool-box", "second")
+			self.ok("t-add", "--title", "old three", "--project", "Beta Site AI", "third")
+			self.ok("q-add", "--title", "old question", "--project", "aa-2026", "what?")
+			for name in seeded:
+				with open(os.path.join(docs, name), "rb") as f:
+					_SEED[name] = f.read()
+		else:
+			for name, data in _SEED.items():
+				with open(os.path.join(docs, name), "wb") as f:
+					f.write(data)
 		return tkit.read(self.ledger)
 
 	def dash(self, path):
@@ -246,7 +260,7 @@ class Commands(Base):
 			for other in ("T1", "T2", "T3"):
 				self.assertEqual(other + " " in listed, other == number, (name, listed))
 		self.assertIn("Q1 ", self.ok("q-list", "--project", "AA"))
-		self.assertNotIn("Q1 ", self.run_k("q-list", "--project", "Tool Box")[1])
+		self.assertNotIn("Q1 ", self.ok("q-list", "--project", "Tool Box"))
 		self.assertEqual(tkit.read(self.ledger), before)
 		self.ok("t-add", "--title", "four", "x")
 		self.assertTrue(tkit.read(self.ledger).startswith(before))

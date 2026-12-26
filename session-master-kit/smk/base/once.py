@@ -31,16 +31,16 @@ def reading():
 	return _KEPT.get() is not None
 
 
-def once(name, state, compute):
+def once(name, state, compute, copied=copy.deepcopy):
 	"""compute() of the first call for NAME within `reads`, again when STATE is no longer equal (a ledger state: another
-	object); each caller gets its own copy. Without `reads` nothing is kept."""
+	object); each caller gets its own copy, made by COPIED. Without `reads` nothing is kept."""
 	kept = _KEPT.get()
 	if kept is None:
 		return compute()
 	hit = kept.get(name)
 	if hit is None or hit[0] != state:
 		hit = kept[name] = (state, compute())
-	return copy.deepcopy(hit[1])
+	return copied(hit[1])
 
 
 def shared(name, compute):
@@ -51,6 +51,17 @@ def shared(name, compute):
 	if name not in kept:
 		kept[name] = compute()
 	return kept[name]
+
+
+def listed(name, compute):
+	"""compute() of the first call for NAME while folder listings are kept (`reads(files=True)`); no caller changes the value."""
+	kept = _FILES.get()
+	if kept is None:
+		return compute()
+	key = ("listed", name)
+	if key not in kept:
+		kept[key] = compute()
+	return kept[key]
 
 
 def _fold(name):

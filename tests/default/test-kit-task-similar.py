@@ -155,5 +155,22 @@ def test_agent_add_est_and_hint():
 	assert rc != 0
 
 
+def test_t_add_names_a_similar_task_at_the_boundary():
+	"""Two shared title words, or three shared words of title and text, are enough for the hint; one word less is not."""
+	F.build()
+
+	def add(title, task):
+		rc, out = F.cli("t-add", "--title", title, task)
+		assert rc == 0, out
+		return out
+
+	first = int(add("Rotate kitchen logs", "alpha").split("added T")[1].split(":")[0])
+	assert "similar task not started: T%d " % first in add("Rotate garden logs", "bravo")
+	assert "similar task not started" not in add("Polish garden fence", "charlie")
+	fruit = int(add("Delta", "mango papaya guava").split("added T")[1].split(":")[0])
+	assert "similar task not started: T%d " % fruit in add("Echo", "mango papaya guava")
+	assert "similar task not started" not in add("Foxtrot", "lychee papaya guava")
+
+
 if __name__ == "__main__":
 	sys.exit(F.run_tests(globals(), {}))

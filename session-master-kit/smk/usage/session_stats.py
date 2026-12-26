@@ -6,7 +6,7 @@ weight), "fresh" tokens and seconds per tool call (tool_use -> tool_result); rea
 Usage (project root; normally through `master.py stats`):
   session-stats.py brief                       record the newest session + its sub-agents and print 3 summary lines
   session-stats.py show [SESSION_ID]           one session (default: newest) + its sub-agents, nothing written
-  session-stats.py record [SESSION_ID|--all]   as show, and upsert rows into the ledger
+  session-stats.py record [SESSION_ID|--all]   update changed transcripts across sessions, or refresh the selected sessions
   session-stats.py summary [--days N]          where the tokens go, over the whole ledger (tools, files, agents)
   session-stats.py daily [--days N] [--peak T] one cost line per UTC day (default 7 days): fresh tokens by job kind and provider, Opus share,
                                                agents whose peak context went over T (default 150000)
@@ -361,16 +361,10 @@ def analyse(path, kind, provider=None):
 	big.sort(reverse=True)
 	priced = priced or model
 	total_in = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
-	try:
-		folder = next((d for d in (p.transcript_dir(CWD) for p in P.iter_providers())
-		               if d and os.path.abspath(path).startswith(os.path.abspath(d))), None)
-		rel = os.path.relpath(path, folder) if folder else path
-	except ValueError:
-		rel = path
 	if kind == "session" and priced in P.review_models():	# T80: the approval reviewer is not a session: counted as its own kind "review"
 		kind = "review"
 	return {
-		"file": rel, "provider": prov, "kind": kind, "model": priced, **timing.summary(),
+		"file": _ledger_file(path), "provider": prov, "kind": kind, "model": priced, **timing.summary(),
 		**({"effort": effort} if isinstance(effort, str) and effort else {}),
 		**({"cache_creation_1h": writes_1h} if writes_1h else {}), **({"price_extra": extra} if extra else {}),
 		**({"price_unlisted": unlisted} if unlisted else {}),
@@ -409,6 +403,16 @@ def fmt(row):
 	if row["reread"]:
 		lines.append("   re-read: " + ", ".join(f"{p} x{n}" for p, n in list(row["reread"].items())[:5]))
 	return "\n".join(lines)
+
+
+def _ledger_file(path):
+	"""Use the same file name for change detection and ledger updates."""
+	try:
+		folder = next((d for d in (p.transcript_dir(CWD) for p in P.iter_providers())
+		               if d and os.path.abspath(path).startswith(os.path.abspath(d))), None)
+		return os.path.relpath(path, folder) if folder else path
+	except ValueError:
+		return path
 
 
 def _transcript_key(row):
@@ -512,19 +516,31 @@ def _registry_jobs():
 	return {e["agent_id"]: e for e in entries if isinstance(e, dict) and e.get("agent_id")}
 
 
-def collect_sessions(sess_list, echo):
+def collect_sessions(sess_list, echo, changed_only=False):
 	"""Analyse every transcript of the given sessions and return their ledger rows (printed when `echo`).
 	15.0.0: a transcript whose id is a registry `agent_id` also gets "job" (registry agent name) and "job_kind" (job kind of `brief` / `agent-run`);
 	"kind" stays the transcript kind (session, review, agent label)."""
 	rows = []
 	jobs = _registry_jobs()
+	previous = {_transcript_key(r): r for r in _read_rows()} if changed_only else {}
+	archived = _archived_files() if changed_only else set()
 	for s in sess_list:
 		for p, kind in s["files"]:
-			row = analyse(p, kind, provider=s["provider"])
-			row["session"] = s["sid"]
 			aid = P.transcript_agent_id(p) or os.path.splitext(os.path.basename(p))[0]
 			job = jobs.get(aid) or {}
-			row["project_id"] = job.get("project_id", "home") if PROJECTS and job else s.get("project_id", "home")
+			project = job.get("project_id", "home") if PROJECTS and job else s.get("project_id", "home")
+			try:
+				stat = os.stat(p)	# sample before reading so an append during analysis stays visible
+			except OSError:
+				continue
+			if changed_only:
+				key = _transcript_key({"file": _ledger_file(p), "project_id": project})
+				old = previous.get(key, {})
+				if key in archived or (old.get("size") == stat.st_size and old.get("mtime_ns") == stat.st_mtime_ns
+				                       and old.get("job") == job.get("agent") and old.get("job_kind") == job.get("job_kind")):
+					continue
+			row = analyse(p, kind, provider=s["provider"])
+			row.update(session=s["sid"], project_id=project, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
 			if job.get("agent"):
 				row["job"] = str(job["agent"])
 			if job.get("job_kind"):
@@ -714,13 +730,15 @@ def main():
 		if not picked and os.path.isfile(target):
 			picked = [{"provider": prov, "sid": os.path.splitext(os.path.basename(target))[0], "main_path": target, "mtime": 0, "files": [(target, "session")]}]
 	else:
-		picked = ss[:1]
+		picked = ss if cmd == "record" else ss[:1]
 	if not picked:
 		print(_checked()); return
-	rows = collect_sessions(picked, len(picked) == 1)
+	rows = collect_sessions(picked, len(picked) == 1, changed_only=cmd == "record" and len(a) == 1)
 	if cmd == "record":
-		upsert(rows)
-		print(f"recorded {len(rows)} transcript(s) of {len(picked)} session(s) -> {LEDGER}")
+		if rows:
+			upsert(rows)
+		count = len({(r["project_id"], r["provider"], r["session"]) for r in rows})
+		print(f"recorded {len(rows)} transcript(s) of {count} session(s) -> {LEDGER}")
 
 
 if __name__ == "__main__":

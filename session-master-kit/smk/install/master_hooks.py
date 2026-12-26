@@ -162,12 +162,25 @@ def _covers(current, expected):
 	return current == expected or installer._broader_matcher(current, expected)
 
 
-def _hook_rows(host, path, template, settings, records, now):
+def _covered(current, event, matcher, script, args):
+	"""True when the CURRENT entries run the kit hook SCRIPT ARGS for every tool of MATCHER: in one group or in several together."""
+	want = [(script, args)]
+	if (script, args) == ("master.py", "post-hook"):
+		want.append(("context-cap-hook.py", ""))	# it makes the same syntax check after an edit
+	have = [m for e, m, c in current if e == event and installer._kit_hook_id(c) in want]
+	if any(_covers(m, matcher) for m in have):
+		return True
+	tools, parts = installer._matched_tools(matcher), [installer._matched_tools(m) for m in have]
+	return bool(tools) and tools <= set().union(*[p for p in parts if p])
+
+
+def _hook_rows(host, path, template, settings, records, now, also=()):
 	"""Compare each template command independently."""
 	if "version" in template and settings.get("version") != template["version"]:
 		raise ValueError("incompatible hooks version")
 	key = next((k for k in ("hooks", "session-master") if k in template), None)
 	current = list(_entries(settings, key))
+	every = current + [entry for other in also for entry in _entries(other, key)]
 	rows = []
 	for event, matcher, command in _entries(template, key):
 		script, args = installer._kit_hook_id(command)
@@ -181,7 +194,7 @@ def _hook_rows(host, path, template, settings, records, now):
 				source = "host-report"
 		trust = report.get("trustStatus")
 		enabled = report.get("enabled")
-		rows.append(dict(event=event, matcher=matcher, hook=(script + " " + args).strip(), configured="yes" if matches else "no",
+		rows.append(dict(event=event, matcher=matcher, hook=(script + " " + args).strip(), configured="yes" if matches or _covered(every, event, matcher, script, args) else "no",
 		                 trusted={"trusted": "yes", "untrusted": "no"}.get(trust, "unknown") if isinstance(trust, str) else "unknown",
 		                 enabled="yes" if enabled is True else "no" if enabled is False else "unknown",
 		                 observed=("yes" if now - seen <= 86400 else "stale") if seen else "unknown", source=source,
@@ -189,7 +202,7 @@ def _hook_rows(host, path, template, settings, records, now):
 	return rows
 
 
-def hook_status(root, kit, state, host=None, host_report=None, now=None):
+def hook_status(root, kit, state, host=None, host_report=None, now=None, also_files=()):
 	"""Inspect project settings and a host snapshot without invoking hooks or hosts."""
 	now = time.time() if now is None else now
 	records, hosts, warnings = {}, [], []
@@ -207,14 +220,23 @@ def hook_status(root, kit, state, host=None, host_report=None, now=None):
 		path = root / rel
 		result = dict(host=name, path=rel, configured="unknown", hooks=[])
 		try:
-			if path.resolve() == path and not path.exists():
-				if not host:
-					continue
+			absent = path.resolve() == path and not path.exists()
+			if absent and not host:
+				continue
+			if absent and not also_files:
 				result["configured"] = "no"
 			else:
 				definitions = _definitions(root, kit, name, provider)
-				settings = json.loads(_read_local(path), object_pairs_hook=installer._unique_object)
-				rows = _hook_rows(name, path, definitions, settings, records, now)
+				# an absent file counts as {}: the further files may hold its hooks
+				settings = ({k: v for k, v in definitions.items() if k == "version"} if absent
+				            else json.loads(_read_local(path), object_pairs_hook=installer._unique_object))
+				also = []
+				for other in also_files:	# further settings files of the host that also run hooks
+					try:
+						also.append(json.loads(_read_local(other)))
+					except invalid:
+						pass
+				rows = _hook_rows(name, path, definitions, settings, records, now, also)
 				count = sum(row["configured"] == "yes" for row in rows)
 				result.update(hooks=rows, configured="no" if not count else "yes" if count == len(rows) else "partial")
 		except invalid:

@@ -61,7 +61,7 @@ Hook checks (`hook_check`) work through the existing `master.py hook` PreToolUse
 ~/.cache/claude-master/<project folder name>/     # state dir (override with SESSION_MASTER_DIR, legacy alias CLAUDE_MASTER_DIR)
   plugins/<plugin>/                 # per-plugin state: api.state_path(NAME) files and plugin.log (api.log)
 <kit>/examples/plugins/             # example plugins, not loaded until copied
-  task_progress.py, master_notes.py, rag_index.py
+  task_progress.py, master_notes.py, rag_index.py, master_orchestrate.py
 ```
 
 Config keys in `session-master-kit/session-master-config.json`, object `"plugins"`:
@@ -202,6 +202,20 @@ Anything else is ignored. Rules:
 - Plugin decisions run before the built-in master-lock checks. If no plugin denies and the built-in checks pass, the allow decisions print the PreToolUse JSON with `permissionDecision: "allow"`, which skips the permission prompt. Use `allow` only for narrowly matched calls.
 - An exception in `hook_check` is reported on stderr and counts as no decision (the call is not blocked by the plugin).
 - A hook has about 10 seconds (`timeout` in `examples/hooks/claude.settings.hooks.example.json`): keep it fast.
+
+### 4.4.1 Example: keep the master to orchestration
+
+`examples/plugins/master_orchestrate.py` refuses, only in the session that holds the master lock, the work that belongs to an agent. A first install into a new project puts it into `session-master-kit/plugins/`; an existing project copies it there (also shipped as `session-master-kit/tools/plugins/master_orchestrate.py`), and `"plugins": {"disabled": ["master_orchestrate"]}` switches it off. Sub-agents, started agents, reviewers and other sessions pass.
+
+| Rule | Default | What it covers |
+|---|---|---|
+| `code` | `refuse` | Edit, Write, apply_patch and shell writes (redirects, `tee`, `sed -i`, a patch typed as a here-document, Python writes) to source, script, test and web files. Files below `docs/`, briefs, memory and settings files are free; so is applying a patch from a file. |
+| `pictures` | `refuse` | reading pictures, PDF pages and videos (Claude `Read`, Codex `view_image`), and crop, montage, frame or recognition tools. Resized or converted copies and pictures the user puts into the chat are free. |
+| `investigate` | `hint` | reading a whole source file over `large_file_lines` (400), inline programs over `inline_lines` (15), test and build runs, and `search_hint_after` (6) searches in a row (always a hint). |
+
+Settings: `"plugins": {"master_orchestrate": {"code": "off|hint|refuse", "pictures": ..., "investigate": ..., "delegate": "text that says how to start an agent"}}`. Exception: `master.py master-allow "REASON" [--minutes 10]` (at most 60), logged and listed by `status`. A check that fails lets the call pass and is logged once. It is a working rule, not a safety rule: a program in a file, or a tool the host does not show to hooks (Codex `write_stdin`), is not seen.
+
+Hook entries: beside the usual `master.py hook` entries, Claude Code needs a PreToolUse entry with matcher `Read`; the Codex template has the `view_image` entry.
 
 ### 4.5 brief_pitfalls, on_claim, on_status
 

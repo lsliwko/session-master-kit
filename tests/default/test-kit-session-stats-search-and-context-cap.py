@@ -25,7 +25,7 @@ TR = os.path.join(T, "tr")
 ST = os.path.join(T, "state")
 BASE = dict(os.environ, CLAUDE_PROJECT_DIR=P, CLAUDE_MASTER_DIR=ST, CLAUDE_TRANSCRIPTS_DIR=TR, CLAUDE_SESSION_PID=str(os.getpid()),
             MASTER_NO_CAFFEINE="1", MASTER_QUESTIONS_FILE=os.path.join(T, "q.md"), PYTHONIOENCODING="utf-8")
-for k in ("CONTEXT_CAP_TOKENS", "CONTEXT_CAP_OFF", "MASTER_NO_STATS"):
+for k in ("CONTEXT_CAP_TOKENS", "CONTEXT_CAP_OFF", "MASTER_NO_STATS", "SMK_AGENT_JOB"):
 	BASE.pop(k, None)
 TOOLS = os.path.join(P, "session-master-kit")
 PY = sys.executable
@@ -233,7 +233,21 @@ ok("CONTEXT CAP EXCEEDED" in out and "STOP NOW" in out, "cap hook: stronger mess
 rc, out = cap({"transcript_path": agent_tp, "session_id": "sess1"}, "cap1")
 ok(out == "", "cap hook: strong message only once")
 rc, out = cap({"transcript_path": main_tp, "session_id": "sess1"}, "cap2")
-ok(rc == 0 and out == "", "cap hook: MAIN session transcript (isSidechain false) is never capped")
+ok(rc == 0 and out == "", "cap hook: main session without an agent job stays silent")
+event = {"transcript_path": main_tp, "session_id": "sess1"}
+job_env = dict(SMK_AGENT_JOB="worker")
+os.makedirs(os.path.join(T, "program"), exist_ok=True)
+with open(os.path.join(T, "program", "procs.json"), "w", encoding="utf-8") as registry:
+	json.dump([{"kind": "agent", "agent": "worker", "agent_id": "sess1", "context_limit": {"tokens": 20000}}], registry)
+rc, out = cap(event, "program", **job_env)
+ok(rc == 0 and "CONTEXT CAP:" in out, "agent-run: own main transcript reaches the cap")
+ok(cap(event, "program", **job_env) == (0, ""), "agent-run: warn once")
+job_env["CONTEXT_CAP_TOKENS"] = "10000"
+ok("STOP NOW" in cap(event, "program", **job_env)[1], "agent-run: stronger warning")
+ok(cap(event, "program", **job_env) == (0, ""), "agent-run: stop once")
+with open(os.path.join(T, "program", "master.json"), "w", encoding="utf-8") as lock:
+	json.dump({"session_id": "boss"}, lock)
+ok(cap(dict(event, session_id="boss"), "program", **job_env) == (0, ""), "master with inherited job marker stays silent")
 rc, out = cap({"transcript_path": main_tp, "session_id": "sess1", "agent_id": "abc123"}, "cap3")
 ok("CONTEXT CAP" in out, "cap hook: agent_id in the hook input -> the agent's own transcript is measured")
 rc, out = cap({"transcript_path": main_tp, "session_id": "sess1", "agent_id": "nosuch"}, "cap4")

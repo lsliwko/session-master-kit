@@ -12,11 +12,13 @@ import fnmatch
 import fnmatch
 import functools
 import glob
+import io
 import itertools
 import os
 import re
 import shlex
 import time
+import tokenize
 
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError, UnknownProject
@@ -563,6 +565,8 @@ def names_file(command, commands, cwd, files, root):
 	guessed = "OLDPWD" in command or any(_guessed(c, cwd) for c in commands)
 	if guessed:
 		folders.add(None)
+	for code in (c.code for c in commands if c.code):
+		command = command.replace(code, _no_operator_stars(code))
 	text = os.path.expandvars(_QUOTING.sub("", command))
 	text = re.sub(r"(?<!\S)-i?name\s+\S+", "", text)	# what find looks for is judged with its folders below
 	words = set(_PATH_WORD.findall(text))
@@ -719,14 +723,123 @@ def sure_reads(command):
 	return ran
 
 
-def only_writes_text(command, cwd, files):
-	"""True when the whole COMMAND is `cat > FILE <<'END'`, its text and END: nothing of the text runs, and FILE (a literal path) is none of FILES."""
-	lines = command.strip().split("\n")
-	first = re.fullmatch(r"cat[ \t]*>[ \t]*([\w./+-]+)[ \t]*<<[ \t]*'(\w+)'", lines[0])
-	if not first or first[2] not in lines[1:] or lines[1:].index(first[2]) != len(lines) - 2:
+# `date` with a format only prints
+_DATE = re.compile(r"""\$\(date(?: -u)?(?: '\+[^'\n]*'| \+[\w%:.-]+)?\)""")
+# programs that run nothing: a line of these and of here-documents for `cat` leaves what it writes as data
+_STORES = ("cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "cut", "ls", "stat", "diff", "cd", "pwd", "echo", "printf", "mkdir", "true", "date", "sed")
+# settings, rules and hook files, and start files of a shell
+_GUARDED = re.compile(r"""(?:^|/)(?:\.[^/]*|(?:rules|plugins|smk-plugins)/.*|(?:agents|claude|gemini|hard-rules)\.md|session-master[\w.-]*\.json5?"""
+                      r"""|settings(?:\.local)?\.json|hooks\.json|config\.toml|hook\.sh)$""", re.I)
+
+
+def _data_file(word, folders):
+	"""True when a text may be stored in the file WORD without being checked: a plain path, from every one of FOLDERS no settings, rules or
+	hook file and no file of the installed kit."""
+	if not word or re.search(r"[$`*?\[{~]", word) or not (folders or os.path.isabs(word)):
 		return False
-	target = os.path.realpath(os.path.join(cwd or os.getcwd(), first[1])).casefold()
-	return target not in {f.casefold() for f in files}
+	kit = os.path.realpath(home.KIT_DIR).casefold() + os.sep
+	written = "/".join(p for p in PC.posix_path(word).split("/") if p not in (".", ".."))
+	for start in folders or ("",):
+		path = os.path.realpath(os.path.join(start, word))
+		if path.casefold().startswith(kit) or _GUARDED.search(PC.posix_path(path)) or _GUARDED.search(written):
+			return False
+	return True
+
+
+def unread(command, cwd):
+	"""The shell COMMAND, started in CWD, without the text of its here-documents when it is sure that the line only stores or reads them: every
+	here-document has a quoted end word, every program is of _STORES and every file written is a _data_file(). Else COMMAND as it is."""
+	if "<<" not in command or not all(found[1] for found in _HEREDOC.finditer(command)):
+		return command
+	try:
+		commands = _simple_commands(_DATE.sub("DATE", command) + "\n")
+	except ValueError:
+		return command
+	if commands is None:
+		return command
+	folders = _folders(commands, cwd)
+	for words, targets, assigned in commands:
+		name, rest = words[0] if words else "", words[1:]
+		if (assigned or name not in _STORES or name == "sed" and not _reads_file(words)
+		    or name == "printf" and not (rest and _TEXT_FORMAT.fullmatch(rest[0]) and not rest[0].startswith(("-", "+")))
+		    or not all(target == "/dev/null" or _data_file(target, folders) for target in targets)):
+			return command
+	return _HEREDOC.sub(lambda found: found[3] + "\n", command)
+
+
+def only_reads(text):
+	"""True when the pipeline TEXT only reads: programs of _SHORT_READS and `sed -n` that prints lines, with no redirect but to /dev/null, no
+	variable and no substitution."""
+	if "<<" in text or re.search(r"`|\$[\w({\[]", text):
+		return False
+	try:
+		commands = _simple_commands(text + "\n")
+	except ValueError:
+		return False
+	return bool(commands) and all(words and not assigned and all(t == "/dev/null" for t in targets)
+	                              and (words[0] in _SHORT_READS or words[0] == "sed" and _reads_file(words)) for words, targets, assigned in commands)
+
+
+def quiet_patterns(text):
+	"""The pipeline TEXT; when it only reads, without the `*` of its quoted words: a pattern to search for names no file."""
+	return re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""", lambda found: found[0].replace("*", " "), text) if only_reads(text.strip()) else text
+
+
+def unless_read(text):
+	"""The pipeline TEXT, nothing when it is a short_read(): a program that is only named there does not run."""
+	return "" if short_read(text.strip()) else text
+
+
+def changed_pipelines(command, change):
+	"""The shell COMMAND with every pipeline as CHANGE (quiet_patterns, unless_read) gives it. COMMAND as it is when it is not sure what its
+	pipelines are, or a word of it takes the last word of a command before (`$_`)."""
+	try:
+		if re.search(r"\$\{?_(?!\w)|;;", command) or _simple_commands(command + "\n") is None:
+			return command
+	except ValueError:
+		return command
+
+	out, kept, start, at, piped, documents = [], 0, 0, 0, False, []
+	while at < len(command):
+		found = _PIECE.match(command, at)
+		if not found:
+			return command
+		piece, kind, at = found[0], found.lastgroup, found.end()
+		if kind == "document":
+			word = re.compile(r"""[ \t]*['"\\]?([\w.+-]*)""").match(command, at)
+			documents.append((word[1], piece == "<<-"))
+		if kind == "end" and not (piece in ("|", "|&") or piece == "\n" and piped):
+			if not documents:
+				out += command[kept:start], change(command[start:found.start()])
+				kept = found.start()
+			start = at
+		if kind not in ("blank", "comment"):
+			piped = piece in ("|", "|&") or piped and piece == "\n"
+		if piece == "\n" and documents:
+			for word, tabs in documents:	# a text is kept: it is not read as commands here
+				done = re.compile(r"^%s%s(?:\n|\Z)" % (r"\t*" if tabs else "", re.escape(word)), re.M).search(command, at)
+				if not done:
+					return command
+				at = done.end()
+			documents, start = [], at
+	if not documents:
+		out += command[kept:start], change(command[start:])
+		kept = len(command)
+	return "".join(out) + command[kept:]
+
+
+def _no_operator_stars(code):
+	"""The Python CODE without the `*` that is an operator, and without `(*)` and `(*(` in its texts: none of them is a file pattern."""
+	try:
+		tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+	except (tokenize.TokenError, SyntaxError, ValueError):
+		return code
+	lines = code.split("\n")
+	for token in reversed(tokens):
+		(row, column), (_, stop) = token.start, token.end
+		if token.type == tokenize.OP and token.string in ("*", "**", "*="):
+			lines[row - 1] = lines[row - 1][:column] + " " * len(token.string) + lines[row - 1][stop:]
+	return re.sub(r"\(\*+(?=[()])", "(", "\n".join(lines))
 
 
 def plain_reads(command, cwd=None):
@@ -743,7 +856,7 @@ def plain_reads(command, cwd=None):
 
 # one piece of a command that only reads; outside single quotes nothing that the shell expands, redirects or runs
 _SHORT_PIECE = re.compile(r"""[ \t]+|2>(?:/dev/null|&1)(?![^ \t;|&])|(?P<join>&&|\||;)"""
-                          r"""|(?P<word>(?:'[^'\r\n]*'|"[^"$`{}\\*?\[\]~()<>&\r\n]*"|[^ \t\r\n;|&<>()$`{}\\*?\[\]~'"])+)""")
+                          r"""|(?P<word>(?:'[^'\r\n]*'|"(?:[^"$`{}\\*?\[\]~()<>&\r\n]|\\[|.])*"|[^ \t\r\n;|&<>()$`{}\\*?\[\]~'"])+)""")
 _SHORT_READS = ("cat", "head", "tail", "grep", "wc", "cut", "ls", "stat")	# none has an option that writes or runs
 
 

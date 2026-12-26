@@ -101,7 +101,7 @@ from smk.providers.transcripts import (  # noqa: F401
 	agent_transcript_path, context_over_since, detect_transcript_format, has_event_parser, has_session_prefix, has_usage_lines, hook_agent_id,
 	_inclusive_input, is_agent_transcript, is_session_key, _iso_to_epoch, last_assistant_text, last_context_tokens, last_model, _last_record,
 	last_request_timestamp, parse_antigravity_transcript, parse_codex_transcript, parse_transcript, provider_id_of_format,
-	provider_of_format, provider_of_transcript, record_items, _records_newest_first, transcript_agent_id,
+	provider_of_format, provider_of_transcript, record_items, _records_newest_first, transcript_agent_id, transcript_read_paths,
 )
 from smk.providers.limits import (  # noqa: F401
 	AGENT_CAP, AGENT_CAP_ROOM, agent_context_ceiling, agent_host_args, agent_context_rows, agent_limits, brief_context_limit, BRIEF_CONTEXT_LINE,

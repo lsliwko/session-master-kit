@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 
+from smk.base import reuse
 from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.base.platform_compat import RAG_READ_WINDOW
@@ -41,7 +42,14 @@ def _percentile(vals, pct):
 
 
 def _read_sqlite_metrics(project_id=None):
-	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key."""
+	"""Read recorded SQLite query metrics from .state/sqlite-metrics.jsonl grouped by DB key; kept while the file is unchanged."""
+	path = _sqlite_metrics_path()
+	return reuse.kept(("sqlite-metrics", path, project_id), (reuse.stamp(path), bool(getattr(shared.M, "PROJECTS", None))),
+	                  lambda: _sum_sqlite_metrics(project_id))
+
+
+def _sum_sqlite_metrics(project_id):
+	"""The grouping behind _read_sqlite_metrics()."""
 	by_db = {}
 	rag_reads = {}
 	all_ms = []

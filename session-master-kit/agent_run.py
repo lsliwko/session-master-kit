@@ -537,7 +537,9 @@ def _run(opts, queued=(), dry=False):
 			raise
 	M.P.write_atomic(str(prompt), rules + brief)
 	test_changes.keep_brief(work, brief.decode("utf-8-sig", errors="replace"))
-	for path in (final,) if queued else (report, final):	# a message follow-up never takes the job's report away
+	# Only a copy of the last closing message can be discarded on a manual follow-up.
+	keep_report = queued or (follow_up and report.is_file() and (not final.is_file() or report.read_bytes() != final.read_bytes()))
+	for path in (final,) if keep_report else (report, final):
 		if provider.AGENT_REQUIRES_STATUS:
 			if path.is_file():
 				path.replace(work / (path.stem + "-" + os.urandom(6).hex() + ".md"))

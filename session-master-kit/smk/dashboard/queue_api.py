@@ -1,12 +1,51 @@
 """The job queue for the page: GET /queue, GET /queue/log?job=N, POST /queue/action."""
+import os
 import re
+import sqlite3
+import time
 
 from smk.dashboard import api_core
+from smk.jobqueue import metrics
 from smk.jobqueue import store
 
 
 def get_queue(ctx, query):
-	return store.view()
+	"""The queue; with samples of the machines also `use`, the object of GET /queue/metrics."""
+	out = store.view()
+	if os.path.isfile(store.metrics_path()):
+		try:
+			out["use"] = get_metrics(ctx, query)
+		except (OSError, sqlite3.Error):
+			pass	# the curves never hide the queue
+	return out
+
+
+def get_metrics(ctx, query):
+	span = (query.get("range") or ["1h"])[0]
+	if span not in metrics.RANGES:
+		raise api_core.ApiError(400, "bad_request", "range is 1h, 24h or 7d")
+	if not os.path.isfile(store.metrics_path()):
+		return {"range": span, "points": 0, "machines": []}
+	now = time.time()
+	day = time.localtime(now)
+	samples = metrics.Store(store.metrics_path())
+	try:
+		return metrics.curves(samples, span, now, time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1)))
+	finally:
+		samples.close()
+
+
+def page():
+	"""The text of GET /metrics in the Prometheus format; None while the setting "machine": {"metrics": {"page": true}} is off."""
+	if not metrics.limits(store.metrics_settings())["page"]:
+		return None
+	if not os.path.isfile(store.metrics_path()):
+		return ""
+	samples = metrics.Store(store.metrics_path())
+	try:
+		return metrics.prometheus(samples.last(time.time()))
+	finally:
+		samples.close()
 
 
 def get_log(ctx, query):

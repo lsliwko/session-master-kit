@@ -98,6 +98,11 @@ def transcript_agent_id(path):
 	return next(filter(None, (p.transcript_agent_id(path) for p in iter_providers())), "")
 
 
+def transcript_read_paths(path, agent):
+	"""Return the paths that the read tools of an agent's own transcript named (Provider.transcript_read_paths), or []."""
+	return next(filter(None, (p.transcript_read_paths(path, agent) for p in iter_providers())), [])
+
+
 def hook_agent_id(data):
 	"""Return the sub-agent id of the normalised hook payload DATA (Provider.hook_agent_id of the provider owning its protocol), or ""."""
 	owner = protocol_owner(data.get("_protocol")) if isinstance(data, dict) else None

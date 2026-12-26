@@ -27,7 +27,7 @@ def check_parallel_agents():
 		kit = home / "session-master-kit"
 		shutil.copytree(FIXTURE.KIT, kit, ignore=FIXTURE.SKIP)
 		FIXTURE.write(home / "docs" / "hard-rules.md", "# Home rules\n\n1. HOME RULE: home only.\n")
-		FIXTURE.write(kit / "session-master-config.json", json.dumps(FIXTURE.registry_config(alpha, beta)))
+		FIXTURE.write(kit / "session-master-config.json", json.dumps(dict(FIXTURE.registry_config(alpha, beta), task_loop={"wake_batch_seconds": 0})))
 		before = {repo: FIXTURE.tree(repo) for repo in (alpha, beta)}
 		fake = bin_dir / "claude"
 		fake.write_text("#!%s\n" % sys.executable + (HERE / "multi_repo_fake_agent.py").read_text(encoding="utf-8"), encoding="utf-8")

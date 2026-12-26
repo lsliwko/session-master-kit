@@ -1,5 +1,6 @@
 """Markdown views generated from the ledger: head, hash check, write, load and save of the questions and tasks files."""
 import contextlib
+import copy
 from functools import lru_cache
 import glob
 import hashlib
@@ -8,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+from smk.base import reuse
 from smk.base import once
 from smk.base import platform_compat as PC
 from smk.base import side_files
@@ -436,6 +438,15 @@ T_HEAD = host.up("CONFIG").get("tasks_head") or T_HEAD	# 10.0.0: head of a NEW t
 HEADS["t"].append(T_HEAD)
 
 
+TASKS_MAX_AGE_S = 4.0
+
+
+def _copy_tasks(found):
+	"""A copy of (open, done, active waits, waits) that a caller may change; far cheaper than a deep copy of the blocks."""
+	opn, done, active, waits = found
+	return list(opn), list(done), *({key: copy.deepcopy(value) for key, value in part.items()} for part in (active, waits))
+
+
 def t_load(active_waits=None, dependencies=None, *, _read=None):
 	"""Return (head, open entries, done entries), optionally including wait data from the same ledger replay."""
 	view_check("t")
@@ -445,7 +456,14 @@ def t_load(active_waits=None, dependencies=None, *, _read=None):
 		events = _read.events() if _read else store.ledger_events()
 		return *replay.ledger_replay("t", events, active_waits=active, dependencies=waits), active, waits
 	# The state is loaded before the events: a write in between makes the next call replay again.
-	opn, done, active, waits = tasks() if _read or not once.reading() else once.once(("tasks", places.ledger_path()), revisions.load(places.ledger_path()), tasks)
+	if _read or not once.reading():
+		opn, done, active, waits = tasks()
+	else:
+		path = places.ledger_path()
+		state = revisions.load(path)
+		# Waits also depend on time and running jobs: a dashboard shares one replay for less than a refresh.
+		found = once.once(("tasks", path), state, lambda: reuse.kept(("tasks", path), state, tasks, max_age=TASKS_MAX_AGE_S), _copy_tasks)
+		opn, done, active, waits = found
 	for given, found in ((active_waits, active), (dependencies, waits)):
 		if given is not None:
 			given.update(found)

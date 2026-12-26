@@ -185,7 +185,7 @@ HOME_ONLY = (
 	"git_write_repos", "project_name", "devices", "state_dir", "hard_rules_file", "handover_file", "start_load", "todo_file", "brief", "brief_hook",
 	"brief_hook_exempt_types", "agent_ground_rules", "agent_sandbox", "agent_lean_start", "agent_kind_tiers", "agent_kind_efforts", "agent_api_keys", "general_settings",
 	"master_model", "model_tiers", "gate_dirs", "gate_install_command", "gate_flag", "context_cap", "context_cap_hook", "main_context",
-	"context_tuning", "end_by_name_check", "large_output_guard", "precompact_guard", "index_hints", "auto_reindex", "antigravity_shell_default", "feedback_ledger",
+	"context_tuning", "end_by_name_check", "large_output_guard", "precompact_guard", "index_hints", "docs_first", "auto_reindex", "antigravity_shell_default", "feedback_ledger",
 	"ollama_host", "backends", "helper_llm", "plugins", "plugin_command_log", "task_categories", "question_categories", "kind_aliases",
 	"kind_categories", "questions_head", "tasks_head", "pricing", "report_dir", "report", "model_quality", "provider_quotas", "dashboard", "work_sweep",
 	"system_optimisations", "doc_keywords", "takeover_skills", "machine", "services", "task_loop", "recurring", "maintenance", "projects",

@@ -241,6 +241,18 @@ th[aria-sort="descending"]::after { content: "\00a0\25BC"; }
 
 /* Machines and queue */
 .queue-machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr)); gap: .5rem; align-items: start; }
+.queue-use { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(19rem, 100%), 1fr)); gap: .5rem; align-items: start; }
+.use-plot { margin-top: .5rem; }
+.use-plot svg { display: block; width: 100%; height: 3rem; border-bottom: 1px solid var(--tblr-border-color); }
+.use-line { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke: currentColor; }
+.use-a { color: var(--tblr-blue); }
+.use-b { color: var(--tblr-orange); stroke-dasharray: 5 2; }
+.use-c { color: var(--tblr-purple); stroke-dasharray: 1 2; }
+.use-key::before { content: ''; display: inline-block; width: .9rem; margin-right: .25rem; vertical-align: middle; border-top: 2px solid currentColor; }
+.use-key.use-b::before { border-top-style: dashed; }
+.use-key.use-c::before { border-top-style: dotted; }
+.use-jobs { margin-top: .5rem; }
+.use-bar { display: block; height: .3rem; min-width: 2px; background: var(--tblr-blue); border-radius: 2px; }
 .queue-facts { display: grid; grid-template-columns: auto 1fr; gap: 0 .75rem; }
 .queue-facts dt { font-weight: 400; color: var(--tblr-secondary); }
 .queue-facts dd { margin: 0; }

@@ -459,6 +459,41 @@ const PANELS = [
 ];
 
 // "Machines and queue": its data come from GET /queue, not from /panels.
+// The curves of one machine as SVG text: shares of the processors, the disks and the memory, then operations and KB of each disk, then
+// the jobs that ran, each as a bar below. A value that was not measured leaves a gap.
+function useChart(m) {
+  const points = m.busy.length, width = 300, x = (i) => (points < 2 ? 0 : i * width / (points - 1)).toFixed(1);
+  const escape = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const known = (lines) => lines.flatMap((l) => l.values.filter((v) => v !== null));
+  const plot = (title, lines, peak) => {
+    const paths = lines.map((l) => {
+      let d = '', pen = 'M';
+      l.values.forEach((v, i) => {
+        if (v === null) { pen = 'M'; return; }
+        d += pen + x(i) + ' ' + (38 - 36 * Math.min(v / peak, 1)).toFixed(1) + (pen === 'M' ? 'h.1' : '');
+        pen = 'L';
+      });
+      return `<path class="use-line ${l.css}" d="${d}"><title>${escape(l.name)}</title></path>`;
+    }).join('');
+    const legend = lines.map((l) => `<span class="use-key ${l.css}">${escape(l.name)}</span>`).join(' ');
+    return `<div class="use-plot"><div class="d-flex flex-wrap gap-2 small"><span class="me-auto">${escape(title)}${known(lines).length ? '' : ': not measured'}</span>${legend}</div>`
+      + `<svg viewBox="0 0 ${width} 40" preserveAspectRatio="none" role="img" aria-label="${escape(title + ': ' + lines.map((l) => l.name).join(', '))}">${paths}</svg></div>`;
+  };
+  const top = (lines) => Math.max(1, Math.ceil(Math.max(0, ...known(lines))));
+  let out = plot('Share of 100 %', [{ name: 'busy', css: 'use-a', values: m.busy }, { name: 'disk wait', css: 'use-b', values: m.disk }, { name: 'memory', css: 'use-c', values: m.memory }], 1);
+  for (const d of m.disks || []) {
+    const label = (d.kind === 'disk' ? 'Disk' : d.kind) + ' ' + d.name;
+    for (const [unit, read, write] of [['operations/s', d.riops, d.wiops], ['KB/s', d.read_kbs, d.write_kbs]]) {
+      const lines = [{ name: 'read', css: 'use-a', values: read }, { name: 'write', css: 'use-b', values: write }];
+      out += plot(`${label}, ${unit} (up to ${top(lines)})`, lines, top(lines));
+    }
+  }
+  if (m.jobs.length) {
+    out += '<div class="use-jobs small">' + m.jobs.map((j) => `<div><span class="use-bar" style="margin-left:${(100 * j.from / points).toFixed(1)}%;width:${(100 * (j.to - j.from + 1) / points).toFixed(1)}%"></span><span class="text-secondary">${escape(j.title)}</span></div>`).join('') + '</div>';
+  }
+  return out;
+}
+
 const QUEUE_HINTS = { online: 'Ready for work', busy: 'All its places are taken', offline: 'It does not answer', paused: 'Paused: takes no new job', over_limit: 'Over its load or disk limit: takes no new job',
   done: 'Finished without a fault', failed: 'Ended with a fault', cancelled: 'Stopped before it finished', lost: 'The machine stopped answering while it ran', running: 'Runs now', copying: 'Its files are being copied to the machine', waiting: 'Not started yet' };
 const QUEUE_STATES = { online: ['Free', 'bg-success-lt'], busy: ['Busy', 'bg-primary-lt'], offline: ['Offline', 'bg-secondary-lt'], paused: ['Paused', 'bg-warning-lt'], over_limit: ['Too full', 'bg-danger-lt'] };
@@ -860,7 +895,7 @@ document.addEventListener('alpine:init', function () {
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
       panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, timeoutClosed: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
-      queue: { data: null, at: 0, error: '', busy: false, request: 0 },	// Machines and queue panel: the last good answer
+      queue: { data: null, at: 0, error: '', busy: false, request: 0, range: '1h', use: null },	// Machines and queue panel: the last good answer
       tableSort: {}, rowCount: 0,	// header sorting per table; the counter numbers rows without an identity of their own
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       saveTry: '', saveFail: null,	// a save being tried again, or one that failed three times
@@ -1594,6 +1629,14 @@ document.addEventListener('alpine:init', function () {
       },
       showProjects(rows) { if (rows) this.panels.projects = { version: '', data: { rows } }; },
       // Runs an API write, shows its message, refreshes the panels. Returns the data, or null on failure (message shown).
+      // The two requests of a "hooks missing" warning: the answer or the refusal stays beside the button.
+      async hookFix(write, body) {
+        this.busy = true;
+        try { return { data: await (write ? api('POST', '/hooks/apply', body) : api('POST', '/hooks/preview', body)) }; }
+        catch (e) { return { error: e.message }; }
+        finally { this.busy = false; }
+      },
+
       async act(method, path, body, okText) {
         this.busy = true;
         try {
@@ -1700,14 +1743,20 @@ document.addEventListener('alpine:init', function () {
         if (this.isHidden('queue')) return;
         const order = ++this.queue.request;
         try {
-          const data = await api('GET', '/queue');
+          const range = this.queue.range, data = await (range === '1h' ? api('GET', '/queue') : api('GET', '/queue?range=' + range));
           if (order !== this.queue.request) return;	// an older answer must not overwrite a newer one
           if (!Array.isArray(data?.machines) || !Array.isArray(data?.jobs)) throw new ApiFailure(200, 'incomplete', 'incomplete answer');
           Object.assign(this.queue, { data: data, at: Date.now(), error: '' });
+          if (Array.isArray(data.use?.machines) && data.use.machines.every((m) => Array.isArray(m.busy))) this.queue.use = data.use;
         } catch (e) {
           if (order === this.queue.request) this.queue.error = e.message || 'error';
         }
       },
+      // The curves of the machines come with the queue's answer; another range is another read of it.
+      loadUse(range) { this.queue.range = range; return this.loadQueue(); },
+      useChart(machine) { return useChart(machine); },
+      useName(name) { return name === 'here' ? 'This computer' : this.queueMachineName(name); },
+      useLine(m) { return 'Used today: ' + m.used_h + ' of ' + m.have_h + ' processor hours, ' + m.idle_waiting_h + ' idle while jobs waited'; },
       // Buttons act only on a current answer.
       queueStale() { return !!this.queue.error || this.queue.busy; },
       queueState(state) { return QUEUE_STATES[state] || [cap(state), 'bg-secondary-lt']; },

@@ -7,6 +7,7 @@ panels only.
 Usage: python3 test-kit-dashboard-on-demand.py KIT_PROJECT_ROOT"""
 import json
 import os
+import pickle
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -114,18 +115,27 @@ def check_a_panel_from_its_own_work_equals_the_full_one():
 	m = mods()
 	snap, views, cache = m["snapshot"], m["api_views"], m["snapshot_cache"]
 	assert m["shared"].M.PROJECTS and set(m["shared"].M.PROJECTS.rows) >= {"home", "two"}
+
+	def collect(parts=None):
+		cache._SNAP_CACHE.clear()
+		return snap.collect_snapshot() if parts is None else snap.collect_snapshot(parts=parts)
+
+	def shown(s, spec, part):
+		found = views.project_data(s, [spec], {})
+		scoped = snap.project_snapshot(s, "two", {part})
+		return json.loads(json.dumps(stable([views.panel_data(s, spec), found, views.panel_data(scoped, spec)]), default=str, sort_keys=True))
+
+	full = pickle.dumps(collect())	# the inputs stay the same, so one reference serves every panel; a read gets its own copy
 	for spec in specs():
 		if spec == "sqlite":
 			continue	# probed per request, not part of the snapshot
 		part = spec.partition(":")[0]
-		made = {}
-		for name, parts in (("full", None), ("own", {part})):
-			cache._SNAP_CACHE.clear()
-			s = snap.collect_snapshot() if parts is None else snap.collect_snapshot(parts=parts)
-			found = views.project_data(s, [spec], {})
-			scoped = snap.project_snapshot(s, "two", {part})
-			made[name] = json.loads(json.dumps(stable([views.panel_data(s, spec), found, views.panel_data(scoped, spec)]), default=str, sort_keys=True))
-		assert made["own"] == made["full"], (spec, differences(made["own"], made["full"]))
+		own = shown(collect({part}), spec, part)
+		expected = shown(pickle.loads(full), spec, part)
+		if own != expected:	# the clock can have passed a boundary of a time window: compare with a reference of this moment
+			full = pickle.dumps(collect())
+			own, expected = shown(collect({part}), spec, part), shown(pickle.loads(full), spec, part)
+		assert own == expected, (spec, differences(own, expected))
 
 
 def differences(a, b, path=""):
@@ -194,18 +204,28 @@ def check_a_follower_left_without_a_result_computes_its_own_parts():
 	import threading
 	m = mods()
 	snap, cache = m["snapshot"], m["snapshot_cache"]
+
+	class Unfinished(threading.Event):
+		"""A leader that is still busy when the follower's time is up: the wait ends at once."""
+
+		def wait(self, timeout=None):
+			return False
+
 	for parts in ({"savings"}, None):
-		with Ran():
-			over = threading.Event()	# a leader that ended without a result and without a failure
-			over.result, over.error = None, None
-			number = cache.current_generation()
-			slot = number if parts is None else (number, frozenset(parts))
-			cache._SNAP_FLIGHT["events"][slot] = over
-			try:
-				found = snap.shared_snapshot(parts=parts)
-			finally:
-				del cache._SNAP_FLIGHT["events"][slot]
-			assert "guard_savings" in found and ("usage_windows" in found) == (parts is None), (parts, sorted(found))
+		for ended in (True, False):
+			with Ran():
+				over = threading.Event() if ended else Unfinished()	# no result and no failure
+				over.result, over.error = None, None
+				if ended:
+					over.set()
+				number = cache.current_generation()
+				slot = number if parts is None else (number, frozenset(parts))
+				cache._SNAP_FLIGHT["events"][slot] = over
+				try:
+					found = snap.shared_snapshot(parts=parts)
+				finally:
+					del cache._SNAP_FLIGHT["events"][slot]
+				assert "guard_savings" in found and ("usage_windows" in found) == (parts is None), (parts, ended, sorted(found))
 
 
 def check_a_closed_panel_is_not_computed_for_another_page():

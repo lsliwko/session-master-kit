@@ -219,6 +219,7 @@ class GptProvider(Provider):
 		"exec_command": "Bash",
 		"apply_patch": "Edit",
 		"spawn_agent": "Agent",
+		"collaborationspawn_agent": "Agent",	# the name hooks get from Codex 0.177
 	}
 	COMMAND_TOOLS = ("shell", "local_shell", "exec_command")	# tool names whose arguments hold the shell command
 	FILE_TOOLS = ("apply_patch",)	# tool names whose arguments hold a file path
@@ -1068,7 +1069,7 @@ class GptProvider(Provider):
 
 	def normalize_tool(self, raw_tool, inp, raw_inp):
 		"""Fill the Claude-style Agent keys of INP from the Codex spawn_agent arguments RAW_INP; True when RAW_TOOL was handled here."""
-		if raw_tool != "spawn_agent":
+		if raw_tool not in ("spawn_agent", "collaborationspawn_agent"):
 			return False
 		inp.setdefault("prompt", raw_inp.get("message") or "")
 		inp.setdefault("description", raw_inp.get("task_name") or "")

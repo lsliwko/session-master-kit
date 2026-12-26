@@ -448,7 +448,7 @@ def stop(n, action_id):
 		if _alive(child):
 			if not PC.stop_process_wait(child["pid"], GRACE, still_owned=lambda pid: _owned(child, pid), group=True):
 				raise KitError("The process cannot be verified or does not end; nothing else was signalled")
-			PC.end_group(child["pid"], GRACE)	# members that outlive their leader
+			PC.end_leftover_group(child["pid"], GRACE)	# members that outlive their leader
 		_finish(run_id, rec, None, "stopped")
 		_save(runs)
 	report(run_id)

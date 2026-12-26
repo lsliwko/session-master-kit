@@ -2,6 +2,7 @@
 """Pass each file in a Codex apply_patch event through the kit's existing edit checks."""
 import os
 import sys
+import time
 
 
 def _kit_loader():
@@ -17,15 +18,44 @@ def _kit_loader():
 	return mod
 
 
+def _pending():
+	"""True while an install is changing the kit files; also when that cannot be read."""
+	try:
+		kit = os.path.dirname(os.path.abspath(__file__))
+		return os.path.getsize(os.path.join(_kit_loader().kit_state(kit), "install.pending")) > 0
+	except FileNotFoundError:
+		return False
+	except Exception:
+		return True
+
+
+def _load():
+	"""(loader, hook code). While an install is pending a failed load is tried again, as pre_tool_hook of before_tool.py does."""
+	for attempt in range(10):
+		before = set(sys.modules)
+		try:
+			loader = _kit_loader()
+			loader.install()
+			kit = os.path.dirname(os.path.abspath(__file__))
+			return loader, loader.load("smk_hook_codex_patch:" + kit, os.path.join(kit, "smk", "hooks", "codex_patch.py"), attrs={"KIT_DIR": kit})
+		except Exception:
+			if attempt == 9 or not _pending():
+				raise
+			for name in set(sys.modules) - before:	# half-loaded kit parts are read again
+				if name.startswith("smk"):
+					sys.modules.pop(name, None)
+			time.sleep(0.3)
+
+
 try:
-	_KL = _kit_loader()
-	_KL.install()
-	_KIT = os.path.dirname(os.path.abspath(__file__))
-	_M = _KL.load("smk_hook_codex_patch:" + _KIT, os.path.join(_KIT, "smk", "hooks", "codex_patch.py"), attrs={"KIT_DIR": _KIT})
-except Exception:
+	_KL, _M = _load()
+except Exception as ex:
 	if __name__ not in ("__main__", "<run_path>"):
 		raise
-	sys.exit(0)
+	# A safety check that cannot load refuses (INSTRUCTIONS.md, "When a safety check cannot run").
+	print("BLOCKED: the safety check 'codex-patch' cannot load (%s). If the kit is broken, the user runs in a terminal outside the session: "
+	      "python3 -I <kit checkout>/session-master-kit/master.py install <project>" % type(ex).__name__, file=sys.stderr)
+	sys.exit(2)
 
 
 def __getattr__(name):

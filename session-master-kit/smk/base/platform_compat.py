@@ -311,11 +311,6 @@ def _cpu_rss_windows(pid):
 		kernel.CloseHandle(handle)
 
 
-def load_average():
-	"""The 1-minute load, or None where the system has none."""
-	return round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None
-
-
 def etime_seconds(s):
 	"""Convert a `ps` elapsed time ([[dd-]hh:]mm:ss) to seconds."""
 	days, _, rest = s.strip().rpartition("-")
@@ -1085,7 +1080,7 @@ def kill_tree(proc, grace=0):
 		pass
 
 
-def end_group(pgid, grace=0.0):
+def end_leftover_group(pgid, grace=0.0):
 	"""End what is left of the process group PGID after its leader: TERM, then KILL after GRACE seconds. Only for a group whose leader
 	was verifiably alive a moment ago: its members keep the number reserved. Windows: nothing (the tree is ended with the leader)."""
 	if is_windows():

@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from smk.base import platform_compat as PC
 from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.jobqueue import agent_job
+from smk.jobqueue import metrics
 from smk.jobqueue import plan
 from smk.jobqueue import starts
 from smk.jobqueue import store
@@ -32,7 +34,7 @@ _HASHES = {}	# path -> (size, mtime_ns, sha)
 def _payload():
 	here = os.path.dirname(os.path.abspath(__file__))
 	parts = []
-	for name in (os.path.join(os.path.dirname(here), "project", "agent_env.py"), os.path.join(here, "agent.py")):
+	for name in (os.path.join(os.path.dirname(here), "project", "agent_env.py"), os.path.join(here, "sampler.py"), os.path.join(here, "agent.py")):
 		with open(name, encoding="utf-8") as f:
 			parts.append(f.read())
 	return "\n".join(parts).encode("utf-8")
@@ -184,6 +186,7 @@ class Worker(threading.Thread):
 		self.look = {"ok": False, "error": "not looked at yet"}
 		self.last_ok, self.swept = time.time(), 0.0
 		self.starts = []
+		self.waiting, self.feed, self.sampled = [], None, 0.0	# the metrics: jobs that could run here, the store, the last sample
 
 	def run(self):
 		while not self.quit:
@@ -193,9 +196,54 @@ class Worker(threading.Thread):
 				self.round()
 			except Exception as ex:	# a fault of one round never ends the thread
 				print("%s %s: %s: %s" % (timefmt.format_local(), self.machine, type(ex).__name__, ex), flush=True)
-			self.wake.wait()
+			self.rest()
 			self.wake.clear()
 		self.link.close()
+		if self.feed:
+			self.feed.store.close()
+
+	def rest(self):
+		"""Wait for the next round; meanwhile take a sample of the machine every `every` seconds over the same connection."""
+		while True:
+			settings = None if self.machine == starts.PLACE else metrics.limits(store.metrics_settings())
+			if not settings or not settings["enabled"]:
+				self.wake.wait()
+				return
+			due = self.sampled + settings["every"] - time.monotonic()
+			if due > 0 and self.wake.wait(due):
+				return
+			try:
+				self.sample(settings)
+			except Exception as ex:	# the metrics never stop the queue
+				print("%s %s metrics: %s: %s" % (timefmt.format_local(), self.machine, type(ex).__name__, ex), flush=True)
+			if self.wake.is_set():
+				return
+
+	def sample(self, settings):
+		self.sampled = time.monotonic()
+		if not self.look.get("ok") and self.look.get("error") == "not looked at yet":
+			return
+		if self.feed is None:
+			self.feed = metrics.Feed(metrics.Store(store.metrics_path()), self.machine, settings)
+		self.feed.cfg = settings
+		row, error = None, self.look.get("error")
+		if self.look.get("ok"):
+			try:
+				self.link.open()
+				row = self.link.call("sample", containers=self.runner.get("containers"))["sample"]
+			except OSError as ex:
+				self.link.close()
+				error = str(ex)
+		if row is None:
+			found = self.feed.lost(error, time.time())
+		else:
+			running = [[j["run"], "job %d %s" % (j["id"], j["title"])] for j in store.load()["jobs"]
+			           if j["machine"] == self.machine and j["state"] == "running" and "start" not in j]
+			found = self.feed.take(row, {"running": running, "waiting": list(self.waiting)}, now=time.time())
+		for line in found:
+			print("%s %s: %s" % (timefmt.format_local(), self.machine, line), flush=True)
+			if settings["tell"]:
+				_post("%s: %s" % (self.machine, line))
 
 	def round(self):
 		try:
@@ -205,6 +253,7 @@ class Worker(threading.Thread):
 			if not self.runner.get("ssh"):
 				look["quiet"] = _quiet_run()
 			jobs = store.load()["jobs"]
+			look["profile"] = self.profile(jobs)
 			queued = {j["run"] for j in list(self.starts)}	# read after the queue: a job given to start is not followed yet
 			for job in jobs:
 				if job["machine"] == self.machine and job["state"] in store.ACTIVE and job["run"] not in queued:
@@ -217,6 +266,20 @@ class Worker(threading.Thread):
 			self.swept = 0.0	# look for left runs as soon as it answers again
 			self.look = dict(self.look, ok=False, error="%s: %s" % ("refused" if isinstance(ex, Refused) else "not reachable", str(ex)[:300]))
 			self.lose()
+
+	def profile(self, jobs):
+		"""The stored measure of the machine; taken when missing or a week old, only while the queue runs nothing there."""
+		if self.machine == starts.PLACE:
+			return None
+		row = store.read("profiles.json").get(self.machine) or {}
+		if time.time() - row.get("at", 0) < 7 * 86400 or any(j["machine"] == self.machine and j["state"] in store.ACTIVE for j in jobs):
+			return row or None
+		try:
+			row = dict(self.link.call("bench", 120), at=time.time())
+		except Refused:
+			row = {"at": time.time()}
+		PC.state_files().update_json(store.path("profiles.json"), lambda rows: dict(rows, **{self.machine: row}))
+		return row
 
 	def lose(self):
 		"""After lost_after seconds without an answer the machine's jobs go back into the queue."""
@@ -249,7 +312,7 @@ class Worker(threading.Thread):
 		code, reason = None, None
 		if row["state"] == "done":
 			code, reason = row["result"]["code"], row["result"]["reason"]
-			if job["outs"] and reason != "cancel":
+			if job["outs"] and reason != "cancel" and not (reason or "").startswith("evicted"):	# it runs again: nothing to fetch
 				try:
 					self.link.download(run, job["outs"], job["out_to"])
 				except (ValueError, OSError) as ex:
@@ -263,14 +326,19 @@ class Worker(threading.Thread):
 				return None
 			j["offset"] = row["offset"]
 			unsure, j["unsure"] = j.get("unsure"), False
-			if row["state"] == "running":
+			if row["state"] == "done" and (reason or "").startswith("evicted") and not j["cancel"]:
+				_evicted(j, reason)
+			elif row["state"] == "running":
 				j["state"] = "running"
 				j["started_ts"] = j["started_ts"] or time.time()
 			elif row["state"] == "done":
 				if j["cancel"] or reason == "cancel":
 					store.finish(j, "cancelled", code)
 				elif code == 0 and reason is None:
+					j["use"] = row["result"].get("use")
 					store.finish(j, "done", 0)
+					ended.append(dict(j))
+					_keep_place(state, j, self.machine, self.cfg)
 				elif j["tries"] < j["retries"]:
 					j["tries"] += 1
 					store.requeue(j, "failed with exit code %s, runs again" % code)
@@ -287,7 +355,10 @@ class Worker(threading.Thread):
 				_lose(j, "lost: the job ended without a result (restart of the machine?)", self.cfg)
 			return dict(j) if j["state"] == "failed" else None
 
+		ended = []
 		failed = store.update(change)
+		for done in ended:
+			store.remember_run(done, self.machine)
 		if row["state"] != "running":
 			self.remove(run)
 		if failed:
@@ -314,6 +385,12 @@ class Worker(threading.Thread):
 		self.link.call("prune", 120, days=self.cfg["cache_days"])
 		self.swept = time.time() if removed else 0.0	# one that still ends is removed at the next look
 
+	def background(self, job):
+		"""What the machine needs to treat JOB as a background job; None for a main job and where there is no cgroup v2."""
+		if job.get("class") != "background" or not self.look.get("cgroup2"):
+			return None
+		return {"mem_gb": job["mem_gb"], "min_free_gb": self.runner.get("min_mem_gb", 1), "containers": self.runner.get("containers")}
+
 	def start_job(self, job):
 		run, number, sent = job["run"], job["id"], False
 
@@ -326,14 +403,17 @@ class Worker(threading.Thread):
 
 		try:
 			self.link.open()
+			began = time.monotonic()
 			files, links = self.link.upload(job["tree"]) if job["tree"] else ([], [])
+			copied = {"copy_s": round(time.monotonic() - began, 1), "tree_digest": digest(files, links)} if job["tree"] else {}
 			if not store.update(lambda s: _while_copying(s, number, run, send)):
 				return
 			sent = True
 			self.link.call("start", 600, run=run, files=files, links=links, argv=job["argv"],
 			               env=dict(self.runner.get("env") or {}), marks=job.get("marks") or {},
 			               minutes=job["minutes"], cwd=None if job["tree"] or self.runner.get("ssh") else job["cwd"],
-			               log_cap=int(self.cfg["log_mb"] * 1048576), grace=agent_job.GRACE if "start" in job else 5)
+			               log_cap=int(self.cfg["log_mb"] * 1048576), grace=agent_job.GRACE if "start" in job else 5,
+			               background=self.background(job))
 		except ValueError as ex:
 			reason = str(ex)
 			store.update(lambda s: _while_copying(s, number, run, lambda j: store.finish(j, "cancelled" if j["cancel"] else "failed", why=reason)))
@@ -354,7 +434,33 @@ class Worker(threading.Thread):
 			if "start" in job:
 				_tell(store.job(store.load(), number))
 			return
-		store.update(lambda s: _while_copying(s, number, run, lambda j: j.update(state="running", unsure=False, started_ts=time.time())))
+		store.update(lambda s: _while_copying(s, number, run, lambda j: j.update(state="running", unsure=False, started_ts=time.time(), **copied)))
+
+
+def digest(files, links):
+	"""One checksum of a tree as it was sent: names, contents, modes and links."""
+	return hashlib.sha256(json.dumps([sorted(files), sorted(links)]).encode()).hexdigest()
+
+
+def _evicted(job, reason):
+	"""A background job that was ended to free memory waits again; after the third time, for a machine where nothing else runs."""
+	times = job.get("evictions", 0) + 1
+	store.requeue(job, reason)	# the log of the run names it already
+	job.update(evictions=times, quiet_only=times >= 3)
+
+
+def _keep_place(state, job, machine, cfg):
+	"""Keep the room of JOB a while for the next test of the same agent (keep_minutes, 0 = off): at most 2 follow-ups and 30 minutes."""
+	if not cfg["keep_minutes"] or not job.get("agent") or job.get("class") == "background":
+		return
+	now = time.time()
+	kept = state.setdefault("kept", {})
+	for name in [n for n, row in kept.items() if row["since"] <= now - 1800 or row["agent"] == job["agent"] and n != machine]:
+		del kept[name]
+	old = kept.get(machine)
+	row = dict(old, used=old["used"] + 1) if old and old["agent"] == job["agent"] else {"agent": job["agent"], "since": now, "used": 0}
+	row.update(cpus=job["cpus"], until=min(now + cfg["keep_minutes"] * 60, row["since"] + 1800) if row["used"] < 2 else 0)
+	kept[machine] = row
 
 
 def _while_copying(state, number, run, change):
@@ -390,6 +496,33 @@ def _quiet_run():
 		return False
 
 
+def _post(text):
+	"""One line into the inbox of this project's master."""
+	entry = {"ts": timefmt.format_local(), "from": "queue", "pid": os.getpid(), "text": text}
+	try:
+		os.makedirs(home.STATE, exist_ok=True)
+		with open(os.path.join(home.STATE, "master.json.flock"), "a+") as guard:
+			if PC.lock_ex(guard, 5):
+				PC.state_files().append_inbox(os.path.join(home.STATE, "master-inbox.jsonl"), entry)
+	except (OSError, KeyError, TypeError):
+		pass
+
+
+def waiting_by_machine(state, rows, why):
+	"""{machine: [[job, title, why it waits]]} of the waiting jobs that could run there: none while the queue or the machine is paused,
+	and not a job that still waits for another one."""
+	done = {j["id"] for j in state["jobs"] if j["state"] == "done"}
+	waiting = [] if state.get("paused") else [j for j in state["jobs"] if j["state"] == "waiting" and "start" not in j
+	                                          and all(n in done for n in j.get("after") or [])]
+	out = {m["name"]: [] for m in rows}
+	for j in waiting:
+		refused = plan.refused(j, rows)
+		for m in rows:
+			if m["name"] not in refused and m.get("state") not in ("paused", "offline") and not m.get("_disk"):
+				out[m["name"]].append([j["id"], j["title"], why.get(j["id"]) or ""])
+	return out
+
+
 def _tell(job):
 	"""A failed job that nobody waits for is posted into the inbox of its project's master."""
 	if not job or job["state"] != "failed" or _waiter_alive(job):
@@ -420,15 +553,28 @@ def dispatch(workers, cfg, agents=None):
 			if runners and j["state"] in store.ACTIVE and j["machine"] not in workers and "start" not in j:
 				_lose(j, "lost: %s is no longer in the machine list" % j["machine"], cfg)
 		rows = plan.machines(runners, state, {n: w.look for n, w in workers.items()}, cfg)
-		orders = plan.plan(state, rows, cfg)
+		history = store.history()
+		orders = plan.plan(state, rows, cfg, history=history)
+		now = time.time()
+		for j in state["jobs"]:
+			if j["state"] == "waiting" and "start" not in j:
+				plan.note_wait(j, orders["kind"].get(j["id"]), now)
 		for number, why in orders["cancel"].items():
 			store.finish(store.job(state, number), "cancelled", why=why)
 		started = []
 		for number, machine in orders["start"]:
 			j = store.job(state, number)
+			plan.note_wait(j, None, now)
+			need = plan.weighted(j, history)
+			if need is not j:	# what it holds is what its runs used
+				j.setdefault("declared", [j["cpus"], j["mem_gb"]])
+				j.update(cpus=need["cpus"], mem_gb=need["mem_gb"])
 			j.update(state="copying", machine=machine, run="smk-q-%s-%d-%s" % (state["id"], number, os.urandom(3).hex()),
 			         offset=0, why=None, started_ts=time.time())
 			workers[machine].starts.append(dict(j))	# before the file is written: see Worker.round
+		for name, rows_waiting in waiting_by_machine(state, rows, orders.get("why") or {}).items():
+			if name in workers:
+				workers[name].waiting = rows_waiting
 		row = agents and agent_job.Starter.apply(state, agents)
 		if row:
 			workers[starts.PLACE].starts.append(dict(row))
@@ -476,7 +622,7 @@ def serve():
 		runners, extra = store.own_settings()
 		if runners and (runners, extra) != saved:
 			saved = (runners, extra)
-			store.write("runners.json", {"runners": runners, "queue": extra})
+			store.write("runners.json", {"runners": runners, "queue": extra, "metrics": store.metrics_settings()})
 		runners, cfg = store.settings()
 		jobs = store.load()["jobs"]
 		agents = store.agent_settings()["enabled"] and all(r["name"] != starts.PLACE for r in runners)

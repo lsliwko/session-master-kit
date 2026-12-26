@@ -27,7 +27,7 @@ HANDOFF_TEXT = ("To hand over, write these points to your status file: Done (fin
 
 
 def is_agent_transcript(data):
-	"""-> (agent transcript path or None, key). Never returns the main session's file."""
+	"""Return the transcript and warning key of a native sub-agent or an agent-run process."""
 	tp = os.path.expanduser(data.get("transcript_path") or "")
 	if not tp or not os.path.exists(tp):
 		return None, None
@@ -37,6 +37,12 @@ def is_agent_transcript(data):
 	if aid:
 		cand = P.agent_transcript_path(tp, data.get("session_id"), str(aid))
 		return (cand, os.path.basename(cand)) if cand else (None, None)
+	if os.environ.get("SMK_AGENT_JOB"):
+		lock = P.PC.state_files().read_json(os.path.join(STATE, "master.json"), default={}, kind=dict)
+		owner = lock.get("session_id") or lock.get("thread_id")
+		if owner and owner == data.get("session_id"):
+			return None, None
+		return tp, os.path.basename(tp)
 	try:
 		with open(tp, encoding="utf-8", errors="replace") as f:
 			first = json.loads(f.readline())
@@ -164,7 +170,10 @@ def main():
 		reply()
 		return
 	ctx = last_context(path)
-	cap, factor = cap_for(path, data.get("agent_id"))
+	aid = data.get("agent_id")
+	if not aid and os.environ.get("SMK_AGENT_JOB") and not P.is_agent_transcript(path):
+		aid = data.get("session_id")
+	cap, factor = cap_for(path, aid)
 	if ctx < cap:
 		reply()
 		return

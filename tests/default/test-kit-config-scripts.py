@@ -185,7 +185,7 @@ class ConfigFiles(Project):
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		names = os.listdir(os.path.join(target, "session-master-kit"))
 		self.assertEqual([n for n in names if n.startswith("session-master") and n.endswith(".json")], ["session-master-config.json"], names)
-		self.assertEqual(sorted(P.json5_load(os.path.join(target, "session-master-kit", "session-master-config.json"))), ["doc_search", "protected_files", "tooling"])
+		self.assertEqual(sorted(P.json5_load(os.path.join(target, "session-master-kit", "session-master-config.json"))), ["doc_search", "docs_first", "protected_files", "tooling"])
 
 	def test_shipped_example_is_valid_and_documented(self):
 		"""The shipped session-master-config.json parses, has comments, and the old example name is gone."""

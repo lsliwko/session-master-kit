@@ -327,7 +327,7 @@ class OllamaProvider(Provider):
 	def _local_embedding_tag(self, request, model):
 		"""Require an installed local model and return its cache identity. Never send text to a cloud tag."""
 		for row in request("GET", self._TAGS_PATH).get("models", []):
-			name = row.get("name") or row.get("model") or ""
+			name = (row.get("name") or row.get("model") or "") if isinstance(row, dict) else ""
 			if name not in (model, model + ":latest"):
 				continue
 			if row.get("remote_host") or row.get("remote_model") or re.search(r"[:-]cloud(?:$|:)", name, re.I):

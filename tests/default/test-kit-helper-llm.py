@@ -165,6 +165,27 @@ class HelperTest(unittest.TestCase):
 		os.environ["SESSION_MASTER_HELPER_LLM"] = "1"
 		self.assertTrue(H.helper_config({})["enabled"])
 
+	def test_index_uses_installed_model_identity(self):
+		"""Search can reuse the exact installed version. A changed digest requires fresh vectors."""
+		config = {"helper_llm": {"enabled": True, "embed_model": "tiny-embed", "embed_db": "vectors.db"}}
+		cfg = H.helper_config(config, self.state, self.proj)
+		model = {"name": "tiny-embed:latest", "digest": "one"}
+		with mock.patch.object(H, "_index_texts", return_value=["section"]), \
+		     mock.patch.object(H, "check_reachable"), \
+		     mock.patch.object(H, "_http", return_value={"models": [model]}), \
+		     mock.patch.object(H, "embed", return_value=[[3, 4]]) as embed:
+			for digest in ("one", "one", "two"):
+				model["digest"] = digest
+				self.assertEqual(H.cli(["index"], config, self.state, self.proj), 0)
+				tag = "tiny-embed:latest@" + digest
+				db = H._embed_db(self.state, cfg["embed_db"])
+				try:
+					self.assertIn(H._key(tag, "section"), dict(H.cached_units(db, tag, [H._key(tag, "section")])))
+				finally:
+					db.close()
+			self.assertEqual(embed.call_count, 2)
+			self.assertEqual(embed.call_args.args[0]["embed_model"], "tiny-embed")
+
 	def test_custom_embedding_cache(self):
 		"""Opening an empty batch creates only the selected file and parents without making a model request."""
 		with mock.patch.dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp):

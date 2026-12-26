@@ -725,14 +725,14 @@ def cached_units(c, model, keys, *, migrate=False):
 		yield key, vector
 
 
-def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, db_timeout=10, compact=False, refresh=False):
+def cached_embeddings(cfg, state, texts, deadline, batch=16, *, embed_fn=None, db_timeout=10, compact=False, refresh=False, cache_tag=None):
 	"""Return one vector per text of TEXTS, from the cache or embedded now (new ones are stored); raise HelperError.
 
 	DEADLINE is a time.monotonic() value; past it the remaining texts are not sent and HelperError("timeout") is raised.
 	With compact=True keep unit vectors as float arrays. Fresh and cached results use the same precision.
 	With refresh=True skip cache reads and replace each batch only after inference succeeds.
 	"""
-	model = cfg["embed_model"]
+	model = cache_tag or cfg["embed_model"]
 	keys = [_key(model, t) for t in texts]
 	out = {}
 	c = _embed_db(state, cfg.get("embed_db"), timeout=db_timeout)
@@ -1010,7 +1010,12 @@ def cli(args, config, state, project):
 			t0 = time.monotonic()
 			try:
 				check_reachable(cfg)
-				cached_embeddings(cfg, state, texts, time.monotonic() + 86400.0)
+				# Search keys include the installed model digest. Untagged vectors have no verifiable version.
+				tag = _http_provider()._local_embedding_tag(
+					lambda method, path: _http(method, path, cfg, timeout=cfg["timeout"]), cfg["embed_model"])
+				if not tag:
+					raise HelperError("embedding model is not installed locally")
+				cached_embeddings(cfg, state, texts, time.monotonic() + 86400.0, cache_tag=tag)
 			except HelperError as ex:
 				log_event(state, "index", (time.monotonic() - t0) * 1000.0, False, n=len(texts), reason=str(ex)[:80])
 				sys.stderr.write("helper index: %s\n" % ex)
@@ -1019,7 +1024,7 @@ def cli(args, config, state, project):
 				unlock(lock)
 			ms = (time.monotonic() - t0) * 1000.0
 			log_event(state, "index", ms, True, n=len(texts))
-			print("helper index: %d text(s) embedded or cached with %s in %s -> %s" % (len(texts), cfg["embed_model"], PC.format_seconds(ms / 1000.0),
+			print("helper index: %d text(s) embedded or cached with %s in %s -> %s" % (len(texts), tag, PC.format_seconds(ms / 1000.0),
 			      cfg["embed_db"]))
 			return 0
 		raise ValueError(sub)

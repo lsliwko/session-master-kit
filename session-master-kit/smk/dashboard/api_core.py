@@ -8,6 +8,8 @@ import threading
 import time
 import weakref
 
+from smk.base import once
+from smk.base import reuse
 from smk.base import bounds
 from smk.dashboard import provider_limits
 from smk.dashboard import shared
@@ -231,7 +233,8 @@ def _compute_stats(parts=None):
 	with perf.collecting("data-stats"):
 		snap = _snapshot() if parts is None else _snapshot(parts)
 		if (slow or time.thread_time() - start >= STATS_SLOW_S) and shared.M.PROJECTS:	# quick ones: project_data keeps them a minute
-			snap = dict(snap, _views=_project_views(snap, epoch))
+			with once.reads(files=True), reuse.on():
+				snap = dict(snap, _views=_project_views(snap, epoch))
 	cost = time.thread_time() - start
 	with _MEMO["lock"]:
 		if _STATS["epoch"] == epoch:

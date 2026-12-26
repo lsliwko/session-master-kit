@@ -550,6 +550,31 @@ class Hooks(unittest.TestCase):
 				self.call(tick, self.master, self.owner, None, None, lambda name: None)
 				self.assertEqual(inbox.exists() and "agents done" in inbox.read_text(), posted)
 
+	def test_a_restarted_loop_names_only_tasks_no_earlier_post_named(self):
+		"""A loop killed between a post and its record: a task that arrived meanwhile is named alone."""
+		def nested(fn, name, seen):
+			for cell in getattr(fn, "__closure__", None) or ():
+				inner = cell.cell_contents
+				if callable(inner) and id(inner) not in seen and hasattr(inner, "__code__"):
+					seen.add(id(inner))
+					if inner.__name__ == name:
+						return inner
+					found = nested(inner, name, seen)
+					if found:
+						return found
+		hooks = [a for c in self.api.mock_calls for a in c.args if hasattr(a, "__closure__")]
+		tick = next(filter(None, (nested(f, "_loop_tick", set()) for f in hooks)))
+		inbox = self.root / "inbox.jsonl"
+		self.master.INBOX, self.master.GUARD = str(inbox), str(self.root / "guard")
+		self.master.lock_ex = lambda f: None
+		stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.now))
+		self.master.read_inbox = lambda **kw: ([{"from": "task-loop", "text": tp.START_PREFIX + "T5 now.", "ts": stamp}], 0)
+		with patch.object(tp, "_loop_snapshot", return_value=(None, [tp.START_PREFIX + "T5, T6 now."])), \
+		     patch("smk.session.batching.recent_tasks", return_value=set()):
+			self.call(tick, self.master, self.owner, None, None, lambda name: None)
+		sent = [json.loads(row)["text"] for row in inbox.read_text().splitlines()]
+		self.assertEqual(sent, [tp.START_PREFIX + "T6 now."])
+
 	def test_stop_chain_blocks_only_on_new_lines(self):
 		"""stop_hook_active: block again only with a line not blocked yet in this chain (new inbox post); repeats never block."""
 		posts = [{"from": "dashboard"}]

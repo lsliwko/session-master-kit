@@ -7,6 +7,7 @@ SMK_QUEUE_DIR names another folder, SMK_QUEUE_SETTINGS a JSON file with the "mac
 import json
 import math
 import os
+import shutil
 import tempfile
 import time
 
@@ -18,7 +19,8 @@ from smk.session.home import P
 FINAL = ("done", "failed", "cancelled")
 ACTIVE = ("copying", "running")
 DEFAULTS = {"interval": 12.0, "idle_interval": 60.0, "lost_after": 120.0, "lost_max": 3, "keep_days": 7.0, "keep_jobs": 200,
-            "starve_minutes": 10.0, "fresh_seconds": 60.0, "log_mb": 5.0, "minutes": 60.0, "timeout": 30.0, "cache_days": 14.0}
+            "starve_minutes": 10.0, "max_pressure": 50.0, "max_disk_pressure": 40.0,
+            "wait_bound_minutes": 60.0, "search_ms": 100.0, "keep_minutes": 0.0, "best_fit": 0.0, "fresh_seconds": 60.0, "log_mb": 5.0, "minutes": 60.0, "timeout": 30.0, "cache_days": 14.0}
 AGENTS = {"max": 8, "min_free_mem_pct": 35, "min_disk_gb": 10, "gap_seconds": 90, "settle_seconds": 300, "load_per_agent": 2,
           "mem_per_agent_gb": 0.5, "min_quota_pct": 10}	# "machine": {"agents": {...}}: the start queue of agent jobs (starts.py)
 
@@ -158,6 +160,18 @@ def _machine_config():
 	return config.get("machine")
 
 
+def metrics_settings():
+	"""The settings "machine": {"metrics": {...}}: this project's, else those the project with the machine list published."""
+	raw = _machine_config()
+	if isinstance(raw, dict) and raw.get("runners"):
+		return raw.get("metrics")
+	return read("runners.json").get("metrics")
+
+
+def metrics_path():
+	return os.environ.get("SMK_METRICS_DB") or os.path.join(os.path.dirname(folder()), "metrics.sqlite")
+
+
 PLACE = "@agents"	# the built-in place of this computer where agent jobs run; no machine of the settings may have this name
 
 
@@ -255,13 +269,37 @@ def finish(entry, state, code=None, why=None):
 	ended = entry.pop("end_code", None)
 	if state == "cancelled" and ended is not None:
 		state, code, why = "done" if ended == 0 else "failed", ended, None if ended == 0 else "exit code %d" % ended
+	if entry["state"] == "waiting":
+		from smk.jobqueue import plan
+		plan.note_wait(entry, None, time.time())
 	entry.update(state=state, exit_code=code, why=why, ended_ts=time.time(), cancel=False)
 
 
 def requeue(entry, why):
 	"""Put the job back for another attempt."""
+	if "declared" in entry:	# it asks again for what was declared: the measured need is found anew at the next start
+		entry["cpus"], entry["mem_gb"] = entry.pop("declared")
 	entry.update(state="waiting", machine=None, run=None, unsure=False, exit_code=None, why=why, started_ts=None, ended_ts=None, cancel=False,
 	             attempt=entry["attempt"] + 1, waiting_since=time.time())
+
+
+def history():
+	"""The run times of earlier jobs (estimate.py)."""
+	return read("history.json")
+
+
+def remember_run(entry, machine):
+	"""Add the successful run of ENTRY on MACHINE to the history."""
+	from smk.jobqueue import estimate
+	if not entry.get("started_ts") or "start" in entry:
+		return
+	copy = entry.get("copy_s") or 0
+
+	def change(rows):
+		estimate.note(rows, entry, machine, max(time.time() - entry["started_ts"], 0), copy, time.time(), entry.get("use"))
+		return rows
+
+	PC.state_files().update_json(path("history.json"), change)
 
 
 def log_file(number):
@@ -278,13 +316,22 @@ def log_text(number, limit=200000):
 		return ""
 
 
+def needed(state):
+	"""The numbers of the jobs that a job which is not finished waits for, by --after or --when."""
+	live = [j for j in state["jobs"] if j["state"] not in FINAL]
+	return {n for j in live for n in j["after"]} | {int(ref[4:]) for j in live if "start" in j for ref in j["start"]["when"] if ref.startswith("job ")}
+
+
+def brief_copy(number, name):
+	return path("briefs", str(number), name)
+
+
 def tidy(state, cfg):
 	"""Drop finished jobs, and their logs, beyond the age and number limits."""
 	old = time.time() - cfg["keep_days"] * 86400
 	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
-	needed = {n for j in state["jobs"] if j["state"] not in FINAL for n in j["after"]}
-	needed |= {int(ref[4:]) for j in state["jobs"] if j["state"] not in FINAL and "start" in j for ref in j["start"]["when"] if ref.startswith("job ")}
-	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in needed}
+	wanted = needed(state)
+	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in wanted}
 	state["jobs"] = [j for j in state["jobs"] if j["id"] not in gone]
 	for number in gone:
 		for name in (log_file(number), path("logs", "%d.base" % number)):
@@ -292,6 +339,7 @@ def tidy(state, cfg):
 				os.remove(name)
 			except OSError:
 				pass
+		shutil.rmtree(path("briefs", str(number)), ignore_errors=True)
 
 
 # ---- actions ----
@@ -347,6 +395,9 @@ def action(name, number=None, machine=None, where=None, other=None, code=None):
 		if name == "cancel":
 			if entry["state"] in FINAL:
 				raise ValueError("job %d has ended" % number)
+			if entry.get("merged"):	# another caller waits for the same job: it goes on for that one
+				entry["merged"] -= 1
+				return "job %d goes on: another caller asked for the same job" % number
 			if entry["state"] == "waiting":
 				finish(entry, "cancelled")
 				return "job %d cancelled" % number
@@ -373,6 +424,11 @@ def action(name, number=None, machine=None, where=None, other=None, code=None):
 					raise ValueError("job %d has not ended: its start on %s is not confirmed. Retry when that machine has answered, or give the "
 					                 "start up with queue cancel %d --give-up" % (number, entry["machine"], number))
 				raise ValueError("job %d has not ended" % number)
+			if entry["kind"] == "agent" and "start" in entry:
+				from smk.jobqueue import starts
+				why = starts.second_copy(entry)
+				if why:
+					raise ValueError("job %d is not retried, %s. A new run: `queue agent`" % (number, why))
 			requeue(entry, None)
 			entry.update(lost=0, tries=0, after=[])
 			if "start" in entry:
@@ -413,7 +469,7 @@ def view():
 	runners, cfg = settings()
 	state, seen = load(), read("machines.json")
 	rows = plan.machines(runners, state, seen.get("machines") or {}, cfg)
-	orders = plan.plan(state, rows, cfg)
+	orders = plan.plan(state, rows, cfg, history=history())
 	waiting = sorted((j for j in state["jobs"] if j["state"] == "waiting" and "start" not in j), key=plan.order)
 	running = [j for j in state["jobs"] if j["state"] in ACTIVE]
 	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
@@ -428,6 +484,7 @@ def view():
 		             "refused": [{"machine": k, "why": v} for k, v in refused.items()], "needs": j["needs"], "cpus": j["cpus"],
 		             "mem_gb": j["mem_gb"] if math.isfinite(j["mem_gb"]) else None, "priority": j["priority"], "after": j["after"], "waiting_for": why,
 		             "position": waiting.index(j) + 1 if j["state"] == "waiting" else None, "attempt": j["attempt"],
+		             "class": j.get("class") or "main", "waits": plan.waits_text(j, now), "wait_seconds": plan.waits(j, now),
 		             "exit_code": j["exit_code"], "added": _iso(j["added_ts"]), "started": _iso(j["started_ts"]), "ended": _iso(j["ended_ts"]),
 		             "expected_s": int(j["minutes"] * 60) if math.isfinite(j["minutes"] * 60) else None, "log_tail": "\n".join(tail.split("\n")[-5:]) or None})
 	day = now - 86400

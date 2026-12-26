@@ -469,7 +469,16 @@ class _Reader:
 			return self.wrapped(command)
 		elif name == "find":
 			return self.found(command)
-		return self.texts(command)
+		return self.texts(command) | self.queued(command)
+
+	def queued(self, command):
+		"""Read the command behind `master.py queue add ... --`, which runs later as written -> its names."""
+		words = [plain(w) for w in command.words]
+		at = next((i for i, w in enumerate(words) if os.path.basename(w) == "master.py"), None)
+		if at is None or words[at + 1:at + 3] != ["queue", "add"] or "--" not in words[at + 3:]:
+			return set()
+		rest = command.words[words.index("--", at + 3) + 1:]
+		return self.run(Command(rest, command.cwd, command.names, remote=command.remote)) if rest else set()
 
 	def texts(self, command):
 		"""Read the shell or Python text that COMMAND gets as an argument or as its input -> the names of the commands in it."""

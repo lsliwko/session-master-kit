@@ -262,12 +262,15 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		hit = snapshot_cache._WORK_DIR_SIZES.get(path)
 		if quick:
 			return path, hit[1] if hit else ""
-		if not hit or time.time() - hit[0] > 60:
+		if not hit or time.time() >= hit[0]:
 			try:
 				from smk.agents.workdirs import dir_size_text
-				hit = (time.time(), dir_size_text(path, limit=20000) if os.path.isdir(path) else "missing")
+				start = time.thread_time()
+				text = dir_size_text(path, limit=20000) if os.path.isdir(path) else "missing"
+				# A folder that takes long to walk is walked less often: under 0.2 % of a core each.
+				hit = (time.time() + min(600.0, max(60.0, 500 * (time.thread_time() - start))), text)
 			except OSError:
-				hit = (time.time(), "")
+				hit = (time.time() + 60, "")
 			snapshot_cache._WORK_DIR_SIZES[path] = hit
 		return path, hit[1]
 	for name in active_agents:

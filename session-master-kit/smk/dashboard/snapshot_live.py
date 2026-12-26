@@ -7,6 +7,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from smk.base import reuse
 from smk.agents import native as native_jobs
 from smk.base import facts_cache
 from smk.base import once
@@ -40,7 +41,7 @@ def live_snapshot():
 
 def _with_proc_table(build):
 	"""BUILD() with one process-table read for all its PID lookups and one task replay per ledger state."""
-	with once.reads(files=True), facts_cache.on():
+	with once.reads(files=True), facts_cache.on(), reuse.on():
 		if hasattr(shared.M, "proc_table_snapshot"):
 			with shared.M.proc_table_snapshot():
 				return build()

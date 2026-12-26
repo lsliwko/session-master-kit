@@ -24,6 +24,7 @@ price_extra_usd # USD of a price extra
 write_1h_extra # extra price of a 1-hour cache write
 unlisted # id of requests the price list cannot price
 write_1h_known # False for a config price row without a 1-hour factor
+transcript_read_paths # documents an agent opened, read from its transcript (docs first)
 attach_facade # called by kit_loader.load
 _default_host # project registry in smk.project
 _project_config # project registry in smk.project

@@ -236,7 +236,8 @@ try:
 	ok(any(e["kind"] == "q" and e["id"] == 13 and e["event"] == "answer" for e in events()),
 	   "an unhandled answer stays in the active ledger")
 	ok(run("claim", "task-block-test")[0] == 0 and run("q-handled", "13")[0] == 0, "the master records that Q13 was handled")
-	ok(run("archive-state", "--older-than", "30", "--only", "ledger")[0] == 0, "archive the handled answer")
+	ok(run("q-done", "13")[0] == 0, "the master closes Q13: an answered question stays until then")
+	ok(run("archive-state", "--older-than", "0", "--only", "ledger")[0] == 0, "archive the closed question")
 	task = call("GET", "/tasks/18")[1]
 	code, question = call("GET", "/questions/13")
 	ok(not any(e["kind"] == "q" and e["id"] == 13 for e in events())

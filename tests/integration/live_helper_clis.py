@@ -16,14 +16,14 @@ class HelperClis(base.HelperClis):
 	def test_fallback_on_exit_empty_and_timeout(self):
 		"""A non-zero exit, an empty answer and a timeout (process killed) each fall through to the next backend."""
 		os.environ["FAKE_MODE_CLAUDE"] = "fail"
-		os.environ["FAKE_MODE_GEMINI"] = "empty"
+		os.environ["FAKE_MODE_AGY"] = "empty"
 		os.environ["FAKE_MODE_CODEX"] = "sleep"
 		cfg = self.cfg(backends=["claude", "gemini", "gpt", "copilot"])
 		t0 = time.monotonic()
 		text, name, _ = H.run_chat(cfg, self.state, None, "hi", timeout=8)
 		self.assertEqual((text, name), ("answer from copilot", "copilot"))
 		self.assertLess(time.monotonic() - t0, 12)
-		self.assertEqual([c["cli"] for c in self.calls()], ["claude", "gemini", "codex", "copilot"])
+		self.assertEqual([c["cli"] for c in self.calls()], ["claude", "agy", "codex", "copilot"])
 		with self.assertRaises(H.HelperError) as cm:
 			H.run_chat(self.cfg(backends=["claude", "gemini"]), self.state, None, "hi")
 		self.assertIn("claude: claude exit 7", str(cm.exception))

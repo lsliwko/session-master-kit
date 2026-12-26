@@ -258,9 +258,9 @@ class ClaudeProvider(Provider):
 		return n in ("node", "bun") and any(re.search(r"/claude-code/|/claude[/.]|/claude$", t) for t in tail)
 
 	def settings_files(self, project_dir):
-		"""Return .claude/settings.json and .claude/settings.local.json of PROJECT_DIR, then the user's ~/.claude/settings.json."""
+		"""Return .claude/settings.json and .claude/settings.local.json of PROJECT_DIR, then the user's settings.json ($CLAUDE_CONFIG_DIR, else ~/.claude)."""
 		return [os.path.join(project_dir, ".claude", "settings.json"), os.path.join(project_dir, ".claude", "settings.local.json"),
-		        os.path.expanduser("~/.claude/settings.json")]
+		        os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")]
 
 	def hook_template(self, host):
 		"""Return "claude.windows" on Windows (hook commands for cmd.exe), else HOST."""
@@ -619,6 +619,27 @@ class ClaudeProvider(Provider):
 		"""Return ID of a file name agent-ID.jsonl, else ""."""
 		stem = os.path.splitext(os.path.basename(path))[0]
 		return stem[6:] if stem.startswith("agent-") else ""
+
+	def transcript_read_paths(self, path, agent):
+		"""The paths of the Read and Grep calls in a transcript of Claude Code. A sub-agent's own file only (<session>/subagents/agent-ID.jsonl):
+		what the session that started it has read does not count."""
+		if agent and self.transcript_agent_id(path) != agent:
+			path = os.path.join(os.path.splitext(path)[0], "subagents", "agent-%s.jsonl" % agent)
+		if not os.path.exists(path):
+			return []
+		found = []
+		with open(path, encoding="utf-8", errors="replace") as stream:
+			for line in stream:
+				if '"tool_use"' not in line or "docs" not in line:
+					continue
+				try:
+					for block in json.loads(line)["message"]["content"]:
+						if block.get("type") == "tool_use" and block.get("name") in ("Read", "Grep"):
+							inp = block.get("input") or {}
+							found.append(str(inp.get("file_path") or inp.get("path") or ""))
+				except (ValueError, KeyError, TypeError, AttributeError):
+					continue	# another format or a half-written line
+		return found
 
 	def hook_agent_id(self, data):
 		"""Return the `agent_id` of a hook payload sent from inside a sub-agent, else ""."""

@@ -348,6 +348,14 @@ with fx.Env(Q) as env:
 	ok(store.load()["jobs"] == [] and not os.path.exists(store.log_file(1)), "finished jobs older than keep_days are dropped")
 	ok(store.load()["next"] == 3, "numbers are not used again")
 
+# ---- a waiting job that a reminder names is not replaced ----
+with fx.Env(Q) as env:
+	env.machines([env.local("here")])
+	env.cli("add", "--agent", "a", "--", "true")
+	store.update(lambda s: s["jobs"].append(dict(s["jobs"][0], id=2, agent=None, kind="next", start={"when": ["job 1"]})) or s.update(next=3))
+	env.cli("add", "--agent", "a", "--minutes", "5", "--", "true")
+	ok(store.job(store.load(), 1)["state"] == "waiting", "a job that a --when names is not cancelled by a newer one", str(store.job(store.load(), 1)))
+
 # ---- the machine part, over a local "ssh" ----
 with fx.Env(Q) as env:
 	tree = env.folder("tree")
@@ -428,6 +436,40 @@ with fx.Env(Q) as env:
 		ok(len(text) < 4000 + 2000 and "log cut here" in text and text.rstrip().endswith("END") or len(text) <= 1000 + 65536 + 100,
 		   "a long log is cut and keeps its end", str(len(text)))
 		ok(text.count("a") < 6000 and "log cut here" in text, "the cut is named")
+		link.call("remove", run="smk-q-t-5")
+		# a background job that the kernel ended for memory before the watch looked
+		events = os.path.join(env.folder("events"), "memory.events")
+		watch = {"mem_gb": 1, "min_free_gb": 0, "containers": None, "oom_events": events}
+		for run, after, want in (("smk-q-t-7", 1, "evicted"), ("smk-q-t-8", 0, None)):
+			with open(events, "w") as f:
+				f.write("oom 0\noom_kill 0\n")
+			start.update(argv=["sh", "-c", "echo 'oom_kill %d' > %s; exit 137" % (after, events)], log_cap=1 << 20, background=watch)
+			link.call("start", run=run, **start)
+			state, _ = fx.wait_run(link, run)
+			reason = state["result"]["reason"]
+			ok(state["result"]["code"] == 137 and (reason or "").startswith("evicted") if want else reason is None,
+			   "exit code 137 with %d kernel kill(s): %s" % (after, want or "a failure of its own"), str(state))
+			link.call("remove", run=run)
+		# what a background job holds now
+		if os.path.isdir("/proc/self"):
+			start.update(argv=[sys.executable, "-c", "import time; x = bytearray(b'x') * (200 << 20); print('up', flush=True); time.sleep(30)"],
+			             background=dict(watch, oom_events=None))
+			link.call("start", run="smk-q-t-9", **start)
+			fx.wait_text(link, "smk-q-t-9")
+			held = link.call("probe").get("run_mem_gb", {}).get("smk-q-t-9", 0)
+			ok(0.15 < held < 0.5, "the probe tells the memory a background run holds", str(held))
+			link.call("kill", run="smk-q-t-9")
+			fx.wait_run(link, "smk-q-t-9")
+			link.call("remove", run="smk-q-t-9")
+			# pages that two processes share after a fork are no memory that ending the run frees for certain
+			start.update(argv=[sys.executable, "-c", "import os, time; x = bytearray(b'x') * (200 << 20); os.fork(); print('up', flush=True); time.sleep(30)"])
+			link.call("start", run="smk-q-t-10", **start)
+			fx.wait_text(link, "smk-q-t-10")
+			held = link.call("probe").get("run_mem_gb", {}).get("smk-q-t-10", 0)
+			ok(held < 0.15, "memory shared by a fork is not counted", str(held))
+			link.call("kill", run="smk-q-t-10")
+			fx.wait_run(link, "smk-q-t-10")
+			link.call("remove", run="smk-q-t-10")
 	finally:
 		link.close()
 		os.environ.pop("MY_API_KEY", None)

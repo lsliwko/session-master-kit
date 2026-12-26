@@ -143,7 +143,8 @@ class Edge(unittest.TestCase):
 			return cap(H.cli, list(args), raw, self.state, self.tmp)
 
 		with mock.patch.object(H, "run_chat", return_value=("answer", "ollama", "m1")) as chat, \
-		     mock.patch.object(H, "check_reachable"), mock.patch.object(H, "embed", return_value=[[1.0, 0.0]]):
+		     mock.patch.object(H, "check_reachable"), mock.patch.object(H, "embed", return_value=[[1.0, 0.0]]), \
+		     mock.patch.object(H._http_provider(), "_local_embedding_tag", return_value="m1:digest"):
 			self.assertEqual(command("ask")[0], 2)
 			rc, out, _ = command("ask", "--json", "a", "question")
 			self.assertEqual((rc, json.loads(out)["text"]), (0, "answer"))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for tests/run-parallel.py: suite parsing, sandbox isolation, clean-up after pass / fail / timeout, result files, --jobs handling.
 Usage: python3 -I test-kit-parallel-test-runner.py [KIT_ROOT]"""
+import collections
 import os
 import json
 from pathlib import Path
@@ -26,6 +27,16 @@ PACKS = tkit.load_path("pack_guards", os.path.join(HERE, "run-packs.py"))
 
 class PackGuards(unittest.TestCase):
 	"""Worker pack and coverage policies without starting a suite or coverage."""
+
+	def test_a_failed_pack_fails_the_run_after_a_green_one(self):
+		green, red = collections.Counter(PASS=1), collections.Counter(PASS=1, FAIL=1)
+		for jobs in (1, 2):
+			for failing in ("default", "smoke"):
+				with self.subTest(jobs=jobs, failing=failing), \
+						patch.object(PACKS, "smoke", return_value=red if failing == "smoke" else green), \
+						patch.object(PACKS, "suite", return_value=red if failing == "default" else green), \
+						patch.object(PACKS, "record_timings"), contextlib.redirect_stdout(io.StringIO()):
+					self.assertEqual(PACKS.run_packs(("default", "smoke"), jobs), 1)
 
 	def test_mac_worker_limits(self):
 		"""Integration and all-module coverage require an explicit Mac override."""

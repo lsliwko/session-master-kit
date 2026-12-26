@@ -281,3 +281,9 @@ if __name__ == "__main__":
 		_bad = load_package(_kit)
 	sys.stdout = _out
 	print(json.dumps(_bad))
+
+
+def hook_modules():
+	"""(installer, master_hooks) for the hook warning of the dashboard."""
+	from smk.install import installer, master_hooks
+	return installer, master_hooks

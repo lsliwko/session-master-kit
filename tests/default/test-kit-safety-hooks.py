@@ -126,6 +126,42 @@ class Client(unittest.TestCase):
 		self.assertEqual(self.project.run(str(self.kit / "codex-patch-hook.py"), stdin=stdin)[0], 2)
 
 
+	def script(self, name):
+		"""(exit code, output) of the hook script NAME run on a tool call."""
+		rc, out, err = self.project.run(str(self.kit / name), stdin=self.body.read_text(encoding="utf-8"))
+		return rc, out + err
+
+	def test_guard_scripts_of_a_broken_kit_and_the_way_out(self):
+		"""write-gate and codex-patch refuse in one line when the kit does not load; an install from a checkout repairs it."""
+		scripts = {"write-gate-hook.py": "write_gate.py", "codex-patch-hook.py": "codex_patch.py"}
+		for script, module in scripts.items():
+			(self.kit / "smk" / "hooks" / module).write_text("raise ImportError('broken')\n", encoding="utf-8")
+			rc, said = self.script(script)
+			self.assertEqual(rc, 2, said)
+			self.assertEqual(len(said.strip().splitlines()), 1, said)
+			self.assertIn("BLOCKED", said)
+			self.assertIn("in a terminal", said)
+			self.assertIn("master.py install", said)
+		self.assertEqual(self.project.run(str(Path(tkit.kit_dir()) / "master.py"), "install", self.project.proj)[0], 0)
+		for script in scripts:
+			self.assertEqual(self.script(script)[0], 0, script)
+
+	def test_guard_scripts_retry_during_an_install(self):
+		"""While an install is pending a script that does not load yet is tried again; a finished file is then used."""
+		loader = tkit.load_path("safety_kit_loader", self.kit / "kit_loader.py")
+		with mock.patch.dict(os.environ, self.project.env):
+			marker = Path(loader.kit_state(str(self.kit))) / "install.pending"
+		marker.parent.mkdir(parents=True, exist_ok=True)
+		marker.write_text("x", encoding="utf-8")
+		module = self.kit / "smk" / "hooks" / "write_gate.py"
+		good = module.read_text(encoding="utf-8")
+		count = Path(self.project.tmp) / "tries"
+		module.write_text("open(%r, 'a').write('x')\nif len(open(%r).read()) < 3:\n\traise ImportError('half')\n%s"
+		                  % (str(count), str(count), good.split("\n", 1)[1]), encoding="utf-8")
+		rc, said = self.script("write-gate-hook.py")
+		self.assertEqual((rc, count.read_text(encoding="utf-8")), (0, "xxx"), said)
+
+
 class Settings(unittest.TestCase):
 	"""The hook settings."""
 

@@ -221,6 +221,10 @@ class AgentRun(unittest.TestCase):
 		self.assertEqual((self.work / "report.md").read_text(encoding="utf-8"), "job report\n")
 		self.assertEqual((self.work / "final.md").read_text(encoding="utf-8"), "final answer\n")
 		self.assertIn("final answer", r.stdout)
+		del self.env["JOB_REPORT"]
+		self.run_job("--follow-up", "job", text, config=config)
+		self.assertEqual((self.work / "report.md").read_bytes(), b"job report\n")
+		self.assertEqual((self.work / "final.md").read_bytes(), b"final answer\n")
 
 	def test_workspace(self):
 		"""Default and explicit workspace jobs use the configured work and index folders."""

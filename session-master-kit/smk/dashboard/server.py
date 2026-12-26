@@ -241,6 +241,17 @@ def serve(port=None, args=()):
 					embedding_queue.page_seen()
 				api_v2.handle(self, "GET", v2_ctx)
 				return
+			if self.path == "/metrics":
+				from smk.dashboard import queue_api
+				text = queue_api.page()
+				if text is not None:
+					body = text.encode("utf-8")
+					self.send_response(200)
+					self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+					self.send_header("Content-Length", str(len(body)))
+					self.end_headers()
+					self.wfile.write(body)
+					return
 			if self.path == "/api/server-id":
 				self._send_json(200, {"server_id": server_id})
 				return

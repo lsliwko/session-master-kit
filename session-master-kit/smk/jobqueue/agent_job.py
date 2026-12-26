@@ -3,6 +3,7 @@ the place of the job (`queue run-agent N`), what became of a started agent, and 
 
 The rules when a row may start are in starts.py. A row is started once: the wrapper writes `begun` under the queue lock before it turns
 into the launcher, and a row with `begun` never goes back into the queue by itself."""
+import hashlib
 import os
 import re
 import subprocess
@@ -275,6 +276,26 @@ def _checked(row, provider, cfg):
 	return done.returncode, lines[-1].strip()[:400] if lines else "exit code %d" % done.returncode
 
 
+def _approved_copy(number, start):
+	"""A read-only copy of the approved brief of job NUMBER, with its file name: later edits do not reach the run. None when the brief
+	is not the approved one."""
+	try:
+		with open(start["brief"], "rb") as f:
+			data = f.read()
+	except OSError:
+		return None
+	if hashlib.sha256(data).hexdigest() != start["sha"]:
+		return None
+	path = store.brief_copy(number, os.path.basename(start["brief"]))
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	part = "%s.%d" % (path, os.getpid())
+	with open(part, "wb") as f:
+		f.write(data)
+	os.chmod(part, 0o400)
+	PC.replace_atomic(part, path)
+	return path
+
+
 def run_agent(number):
 	"""`queue run-agent N`, in the place of the job: check everything again, note the start, become the launcher."""
 	run = os.environ.get("SMK_QUEUE_RUN")
@@ -299,16 +320,22 @@ def run_agent(number):
 	row = mine(state)
 	if not row:
 		return not_now("this start is not wanted (any more)")
+	if not cfg["enabled"]:
+		return not_now(starts.SWITCHED_OFF)
 	facts = starts.Facts(state)
 	look = starts.look_now(state, cfg, facts, row)
 	found = starts.blocked(row, facts, cfg, look)
 	if found:
 		return not_now(found[1])
+	brief = _approved_copy(number, row["start"])
+	if not brief:
+		return not_now("the brief %s changed" % row["start"]["brief"])
+	copied = dict(row, start=dict(row["start"], brief=brief))	# what the launcher gets
 	provider, whys = None, []
 	for name in row["start"]["providers"]:
 		why = look["provider"](name, row["start"]["options"].get("kind"))
 		if not why:
-			code, why = _checked(row, name, cfg)
+			code, why = _checked(copied, name, cfg)
 			if code == 0:
 				provider = name
 				break
@@ -325,7 +352,7 @@ def run_agent(number):
 	if not provider:
 		return not_now("; ".join(whys))
 	env, run_id = _environment(row, look["lock"]), None if cfg["launchers"].get(provider) else os.urandom(12).hex()
-	argv = _command(dict(row, start=dict(row["start"], begun={"run_id": run_id})), provider, cfg)
+	argv = _command(dict(copied, start=dict(copied["start"], begun={"run_id": run_id})), provider, cfg)
 
 	def begin(state):
 		row = mine(state)
@@ -441,7 +468,7 @@ class Starter:
 			return None
 		cfg, facts = store.agent_settings(), starts.Facts(state)
 		if not enabled:
-			store.write("agents.json", {"at": facts.now, "why": {j["id"]: "agent jobs in the queue are switched off in the settings" for j in rows}})
+			store.write("agents.json", {"at": facts.now, "why": {j["id"]: starts.SWITCHED_OFF for j in rows}})
 			return None
 		if cfg["hold_on_stop"] and not starts.held_all():
 			post = starts.stop_post(state, facts)

@@ -227,7 +227,7 @@ class HooksEdge(unittest.TestCase):
 
 
 class HookScripts(unittest.TestCase):
-	"""The thin hook scripts: the names of their code stay reachable, and a hook whose code cannot load never blocks the host."""
+	"""The thin hook scripts: the names of their code stay reachable, and a hook whose code cannot load blocks the host only when it is a safety check."""
 
 	NAMES = ("agent-brief-hook", "write-gate-hook", "codex-patch-hook")
 	IMPL = {"agent-brief-hook": "agent_brief", "write-gate-hook": "write_gate", "codex-patch-hook": "codex_patch"}
@@ -274,8 +274,8 @@ class HookScripts(unittest.TestCase):
 			f.write("def main(:\n")
 		return kit
 
-	def test_unloadable_code_allows_the_call_when_run_as_script(self):
-		"""A hook script whose code fails to load exits 0 without output, also for the payload that the working hook blocks."""
+	def test_unloadable_code_when_run_as_script(self):
+		"""Code that fails to load: the safety checks refuse (exit 2, one line), the brief check exits 0 without output."""
 		payloads = {"agent-brief-hook": {"tool_name": "Agent", "tool_input": {"prompt": "write code", "subagent_type": "general-purpose"}},
 		            "write-gate-hook": {"tool_name": "Write", "tool_input": {"file_path": "gated/x.txt"}},
 		            "codex-patch-hook": {"tool_name": "apply_patch", "tool_input": {"command": "*** Begin Patch\n*** Add File: gated/x.txt\n+x\n*** End Patch\n"}}}
@@ -284,7 +284,10 @@ class HookScripts(unittest.TestCase):
 				kit = self._broken_kit(name)
 				r = subprocess.run([sys.executable, "-I", os.path.join(kit, name + ".py")], input=json.dumps(payloads[name]).encode(),
 				                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(os.getpid()), cwd=PROJ, timeout=120)
-				self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+				if name == "agent-brief-hook":
+					self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+				else:
+					self.assertEqual((r.returncode, r.stdout, len(r.stderr.splitlines())), (2, b"", 1), r.stderr)
 
 	def test_unloadable_code_is_an_error_when_imported(self):
 		"""Imported (tests, tools) instead of run, the same failure is raised, not hidden."""

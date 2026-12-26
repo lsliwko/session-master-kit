@@ -5,13 +5,14 @@ A sub-agent whose history grows past the cap re-reads all of it from cache on ev
 When the LAST request's context (input + cache_read + cache_creation tokens) is above the cap,
 the hook adds a message to the agent's context: finish when only a few steps are left, else write the status file with the last line
 `STATUS: HANDOFF`; a fresh agent continues (`master.py brief JOB --continue`). Once at the cap, a stronger message once at 1.5x the cap.
-The main session is never touched.
+The master's session is never capped by this hook.
 
 How an agent is told from the main session (checked in this order):
   1. transcript_path lies in a ".../subagents/..." folder (agents' own transcripts live there)      [verified on real transcripts]
   2. the hook input has agent_id (Claude Code adds it, with agent_type, for hooks fired inside a sub-agent) -> the agent's transcript is
      <dir of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl, used when it exists
-  3. first record of transcript_path has "isSidechain": true
+  3. agent-run sets SMK_AGENT_JOB and the master lock does not name this session
+  4. first record of transcript_path has "isSidechain": true
 Nothing matches (main session, unknown layout) -> no output. Fails open: any error -> exit 0, no output.
 
 Config (optional) session-master-kit/session-master-config.json (or .claude/session-master-config.json): "context_cap": {"tokens": 150000, "enabled": true, "strong_factor": 1.5}  (or `"context_cap": false` = off)

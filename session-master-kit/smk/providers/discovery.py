@@ -4,6 +4,7 @@ import os
 import re
 import time
 
+from smk.base import once
 from smk.base import platform_compat as PC
 try:
 	import smk_kit_loader as _KL
@@ -222,7 +223,7 @@ def discover_sessions(project_dir, provider=None):
 	sessions = []
 	for p in provs:
 		if p.NAME in wanted:
-			sessions.extend(p.discover(project_dir))
+			sessions.extend(once.shared(("discover", p.NAME, project_dir), lambda: p.discover(project_dir)))
 	_flush_project_mention_cache()
 	sessions.sort(key=lambda s: s["mtime"], reverse=True)
 	return sessions

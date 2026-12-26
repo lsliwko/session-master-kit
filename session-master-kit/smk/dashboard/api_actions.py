@@ -13,6 +13,7 @@ from smk.dashboard import actions_tasks
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
 from smk.dashboard import api_reads
+from smk.dashboard import hook_apply
 from smk.dashboard import kit_update
 from smk.dashboard import provider_limits
 from smk.dashboard import question_search
@@ -381,6 +382,27 @@ def post_context_advice(ctx, body, handler=None):
 	except OSError:
 		raise api_core.ApiError(503, "unavailable", "Could not send the request to the master inbox.")
 	return 201, {"inbox_post": number, "message": f"Explanation requested in the master inbox (#{number}). No settings changed."}
+
+
+def _hook_fix(ctx, body, handler, keys, run):
+	"""Common checks of the two hook requests; only a host name and the preview token come from the page."""
+	api_core._require_server(ctx, handler, body)
+	if set(body) != keys or not all(isinstance(body[k], str) for k in keys):
+		raise api_core.ApiError(400, "bad_request", "expected only " + ", ".join(sorted(keys)))
+	try:
+		return 200, run(api_core._live_snapshot().get("master"))
+	except hook_apply.Refused as ex:
+		raise api_core.ApiError(409, "conflict", str(ex)) from ex
+
+
+def post_hooks_preview(ctx, body, handler=None):
+	"""What the Apply button of a "hooks missing" warning would add."""
+	return _hook_fix(ctx, body, handler, {"server_id", "host"}, lambda master: hook_apply.preview(master, body["host"]))
+
+
+def post_hooks_apply(ctx, body, handler=None):
+	"""Add the previewed hooks."""
+	return _hook_fix(ctx, body, handler, {"server_id", "host", "token"}, lambda master: hook_apply.apply(master, body["host"], body["token"]))
 
 
 def post_search_setup(ctx, body, handler=None):

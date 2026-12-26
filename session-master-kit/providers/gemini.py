@@ -19,6 +19,7 @@ import pathlib
 import urllib.parse
 
 from provider_base import Provider
+from smk.base import reuse
 from smk.base import side_files
 from smk.providers.compact_advice import compact_advice as _compact_advice
 
@@ -766,6 +767,10 @@ class GeminiProvider(Provider):
 
 	def _subagent_ids(self, path):
 		"""Find subagent conversationIds launched via invoke_subagent in an Antigravity transcript."""
+		return list(reuse.kept(("gemini-subagents", path), reuse.stamp(path), lambda: self._read_subagent_ids(path)))
+
+	def _read_subagent_ids(self, path):
+		"""The ids _subagent_ids() answers with."""
 		found = []
 		try:
 			with open(path, encoding="utf-8", errors="replace") as f:

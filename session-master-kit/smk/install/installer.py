@@ -927,6 +927,28 @@ def _ledger_of(db):
 		return ""
 
 
+def _seed_plugins(project, dry=False):
+	"""On a first install into a project that was not used before: switch on the plugin master_orchestrate by copying it into plugins/.
+	A file that is there stays. A failure here never fails the install."""
+	try:
+		if _used_before(project):
+			return
+		path = os.path.join(project.dest, "plugins", "master_orchestrate.py")
+		if os.path.lexists(path):
+			return
+		if dry:
+			print("Plugins: would switch on master_orchestrate (the master delegates): " + path)
+			return
+		with open(os.path.join(M.KIT_DIR, "tools", "plugins", "master_orchestrate.py"), "rb") as source:
+			code = source.read()
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		with open(path, "xb") as out:
+			out.write(code)
+		print("Plugins: master_orchestrate is on (the master delegates); PLUGINS.md 4.4.1 says how to switch it off")
+	except Exception as ex:
+		print("WARNING: the plugin master_orchestrate was not switched on (%s: %s)" % (type(ex).__name__, ex))
+
+
 def _seed_list_places(project, dry=False):
 	"""On a first install into a project that was not used before: write a configuration file into the kit folder that puts the question and
 	task lists below docs/tasks/ (the ledger beside them). A failure here never fails the install."""
@@ -938,7 +960,8 @@ def _seed_list_places(project, dry=False):
 			print("Lists: would put the question and task lists below docs/tasks/, saved in " + path)
 			return
 		questions, tasks = "docs/tasks/open-questions.md", "docs/tasks/open-tasks.md"
-		settings = {"tooling": {"questions_file": questions, "tasks_file": tasks},
+		settings = {"docs_first": True,	# the check of the rule "agents read the docs first" is on for a new project
+		            "tooling": {"questions_file": questions, "tasks_file": tasks},
 		            "protected_files": ["docs/handover.md", questions, tasks, "docs/tasks/ledger.jsonl"],
 		            "doc_search": {"exclude": ["docs/agent-status/", questions, tasks]}}
 		_atomic_write(path, json.dumps(settings, indent="\t") + "\n")
@@ -1052,6 +1075,7 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project, hos
 			upgrade.apply()
 		if not failed and first:
 			_seed_provider_settings(project, hosts=hosts)
+			_seed_plugins(project)	# before the lists: their file counts as an earlier use
 			_seed_list_places(project)	# before the icon: that one adds to the file
 			_choose_favicon(target, dest)
 	except (Exception, KeyboardInterrupt) as ex:
@@ -1349,6 +1373,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		if not kit_payload(dest):
 			_seed_provider_settings(upgrade, dry=True, hosts=hosts)
 			_choose_favicon(target, dest, dry=True)
+			_seed_plugins(upgrade, dry=True)
 			_seed_list_places(upgrade, dry=True)
 		from smk.base.errors import KitError
 		try:
@@ -1660,6 +1685,9 @@ def _matched_tools(matcher):
 	"""The tool names that MATCHER runs for: None for every tool, False when it is no plain list of names (anchors allowed)."""
 	if matcher in (None, "", "*", ".*", "^.*$"):
 		return None
+	wide = isinstance(matcher, str) and re.fullmatch(r"\^?\((?:\?:)?(\w+)\)\?(\w+)\$?", matcher)
+	if wide:	# an optional prefix: `^(collaboration)?spawn_agent$`
+		return {wide.group(2), wide.group(1) + wide.group(2)}
 	m = isinstance(matcher, str) and re.fullmatch(r"\^?(?:\((?:\?:)?(\w+(?:\|\w+)*)\)|(\w+(?:\|\w+)*))\$?", matcher)
 	return set((m.group(1) or m.group(2)).split("|")) if m else False
 
@@ -1749,7 +1777,8 @@ def _save_hooks(path, original, data):
 		raise ValueError("settings changed while awaiting confirmation: " + str(path))
 	path.parent.mkdir(parents=True, exist_ok=True)
 	if original is not None:
-		print("backup", side_files.keep(path, "old", original))
+		kept = side_files.keep(path, "old", original)
+		print("backup", kept)
 	mode = stat.S_IMODE(path.stat().st_mode) if original is not None else 0o600
 
 	def replace(tmp, target):
@@ -1757,6 +1786,17 @@ def _save_hooks(path, original, data):
 		os.chmod(tmp, mode)
 		PC.replace_atomic(tmp, target)
 	PC.state_files().write_file(str(path), data, replace=replace)
+	return None if original is None else kept
+
+
+def _hook_change(path, definitions):
+	"""(bytes of the hook file PATH or None, its bytes with DEFINITIONS merged in, or None when nothing would change)."""
+	original = path.read_bytes() if path.exists() else None
+	settings = json.loads(original, object_pairs_hook=_unique_object) if original is not None else {}
+	merged = _merge_hooks(settings, definitions)
+	if original is not None and merged == json.loads(original):
+		return original, None
+	return original, (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
 
 
 def _sync_gemini_compaction_hooks(target, dry=False):
@@ -1845,14 +1885,12 @@ def _setup(args, kit):
 			parser.error("refusing linked settings: " + str(path))
 		template = _PM.provider(_HOOK_HOSTS[host]).hook_template(host)
 		definitions = json.loads((kit / "templates" / ("hooks." + template + ".example.json")).read_text(encoding="utf-8"))
-		original = path.read_bytes() if path.exists() else None
 		try:
-			settings = json.loads(original, object_pairs_hook=_unique_object) if original is not None else {}
-			merged = _merge_hooks(settings, definitions)
-			if original is not None and merged == json.loads(original):
+			original, data = _hook_change(path, definitions)
+			if data is None:
 				print("unchanged", path)
 				continue
-			changes[path] = original, (json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+			changes[path] = original, data
 		except ValueError as e:
 			parser.error(f"cannot merge {path}: {e}")
 		print("merge and back up" if original is not None else "create", path)

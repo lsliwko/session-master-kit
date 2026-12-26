@@ -27,7 +27,17 @@
         ]
       },
       {
-        "matcher": "^spawn_agent$",
+        "matcher": "^view_image$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/hook.sh\" hook",
+            "timeout": 8
+          }
+        ]
+      },
+      {
+        "matcher": "^(collaboration)?spawn_agent$",
         "hooks": [
           {
             "type": "command",
@@ -39,7 +49,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^spawn_agent$",
+        "matcher": "^(collaboration)?spawn_agent$",
         "hooks": [
           {
             "type": "command",

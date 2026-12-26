@@ -101,14 +101,17 @@ def test_one_registry_per_process():
 
 
 def test_hook_package_missing():
-	"""Entry scripts without smk/hooks exit successfully with only the status line's fallback text."""
+	"""Entry scripts without smk/hooks: the two write checks refuse the call, the others exit successfully (status line: its fallback text)."""
 	with tempfile.TemporaryDirectory() as tmp:
 		shutil.copy(os.path.join(KIT, "kit_loader.py"), tmp)
 		for name in ("agent-brief-hook", "codex-patch-hook", "context-cap-hook", "main-context-hook", "reread-guard-hook", "write-gate-hook", "statusline"):
 			path = shutil.copy(os.path.join(KIT, name + ".py"), tmp)
 			res = subprocess.run([sys.executable, "-I", path], input="{}", text=True, capture_output=True, timeout=30)
 			expected = "Claude\n" if name == "statusline" else ""
-			assert (res.returncode, res.stdout, res.stderr) == (0, expected, ""), (name, res)
+			if name in ("codex-patch-hook", "write-gate-hook"):
+				assert (res.returncode, res.stdout) == (2, "") and "cannot load" in res.stderr, (name, res)
+			else:
+				assert (res.returncode, res.stdout, res.stderr) == (0, expected, ""), (name, res)
 
 
 def test_no_second_loader_in_scripts():

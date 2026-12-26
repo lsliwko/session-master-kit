@@ -22,6 +22,7 @@ import re
 import sys
 import time
 
+from smk.base import reuse
 from smk.base import bounds
 from smk.base import once
 from smk.base import timefmt
@@ -426,8 +427,9 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 	stats_path = os.path.join(state_dir, "session-stats.jsonl")
 	if not os.path.isfile(stats_path):
 		return per
-	latest_by_session = {}
-	try:
+	def parse():
+		"""The rows of the stats file that are JSON objects and no rollup."""
+		rows = []
 		with open(stats_path, encoding="utf-8", errors="ignore") as f:
 			for line in f:
 				line = line.strip()
@@ -437,25 +439,30 @@ def _collect_local_stats_usage(state_dir, config=None, now=None):
 					row = json.loads(line)
 				except Exception:
 					continue
-				if not isinstance(row, dict) or row.get("kind") == "archive_rollup":
-					continue
-				sid = row.get("file") or row.get("session") or row.get("session_id") or row.get("agent") or ""
-				ts = _parse_iso_epoch(row.get("ts") or row.get("recorded_at") or row.get("mtime"))
-				if ts is None and row.get("start"):
-					st_ts = _parse_iso_epoch(row.get("start"))
-					if st_ts is not None:
+				if isinstance(row, dict) and row.get("kind") != "archive_rollup":
+					rows.append(row)
+		return rows
+
+	latest_by_session = {}
+	try:
+		for row in reuse.kept(("quota-rows", stats_path), reuse.stamp(stats_path), parse):
+			sid = row.get("file") or row.get("session") or row.get("session_id") or row.get("agent") or ""
+			ts = _parse_iso_epoch(row.get("ts") or row.get("recorded_at") or row.get("mtime"))
+			if ts is None and row.get("start"):
+				st_ts = _parse_iso_epoch(row.get("start"))
+				if st_ts is not None:
+					dur = 0.0
+					try:
+						dur = max(0.0, float(row.get("duration_s") or 0.0))
+					except (TypeError, ValueError):
 						dur = 0.0
-						try:
-							dur = max(0.0, float(row.get("duration_s") or 0.0))
-						except (TypeError, ValueError):
-							dur = 0.0
-						ts = min(now_ts, st_ts + dur)
-				if ts is None:
-					ts = now_ts
-				key = (str(row.get("provider") or ""), str(sid), str(row.get("kind") or ""))
-				prev = latest_by_session.get(key)
-				if prev is None or ts >= prev[0]:
-					latest_by_session[key] = (ts, row)
+					ts = min(now_ts, st_ts + dur)
+			if ts is None:
+				ts = now_ts
+			key = (str(row.get("provider") or ""), str(sid), str(row.get("kind") or ""))
+			prev = latest_by_session.get(key)
+			if prev is None or ts >= prev[0]:
+				latest_by_session[key] = (ts, row)
 	except Exception:
 		return _UnreadableStats(per)
 
