@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 WINDOWS = os.name == "nt"
@@ -232,18 +233,21 @@ class Machine:
 
 	def op_blob(self, req):
 		path, left, check = self.blob_path(req["sha"]), req["size"], hashlib.sha256()
-		with open(path + ".part", "wb") as f:
-			while left:
-				data = sys.stdin.buffer.read(min(left, 1 << 20))
-				if not data:
-					raise EOFError
-				left -= len(data)
-				check.update(data)
-				f.write(data)
-		if check.hexdigest() == req["sha"]:
-			os.replace(path + ".part", path)
-		else:
-			os.remove(path + ".part")
+		handle, part = tempfile.mkstemp(prefix=req["sha"] + ".", suffix=".part", dir=self.cache)	# others may write the same file
+		try:
+			with os.fdopen(handle, "wb") as f:
+				while left:
+					data = sys.stdin.buffer.read(min(left, 1 << 20))
+					if not data:
+						raise EOFError
+					left -= len(data)
+					check.update(data)
+					f.write(data)
+			if check.hexdigest() == req["sha"]:
+				os.replace(part, path)
+		finally:
+			if os.path.exists(part):
+				os.remove(part)
 
 	def op_start(self, req):
 		run = self.run_dir(req["run"])
@@ -264,6 +268,10 @@ class Machine:
 			os.symlink(target, path)
 		env = clean(os.environ)[0]
 		env.update(clean(req["env"])[0])
+		# who may run the master's commands is said by the marks of who added the job, never by this machine or the service
+		for name in ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SMK_SERVER_CHILD", "SESSION_MASTER_DASHBOARD_WRITE"):
+			env.pop(name, None)
+		env.update(req.get("marks") or {})
 		env.update(SMK_QUEUE_RUN=req["run"], SMK_QUEUE_NAME=req["run"])
 		spec = {"argv": req["argv"], "cwd": req.get("cwd") or tree, "env": env, "minutes": req["minutes"], "log_cap": req.get("log_cap")}
 		with open(os.path.join(run, "spec.json"), "w", encoding="utf-8") as f:
@@ -394,8 +402,11 @@ class Machine:
 	def op_prune(self, req):
 		old = time.time() - req["days"] * 86400
 		for entry in os.scandir(self.cache):
-			if entry.stat().st_mtime < old:
-				os.remove(entry.path)
+			try:
+				if entry.stat().st_mtime < old:
+					os.remove(entry.path)
+			except FileNotFoundError:	# another cleaner of a shared folder was first
+				pass
 		return {}
 
 

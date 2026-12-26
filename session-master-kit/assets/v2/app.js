@@ -1644,6 +1644,19 @@ document.addEventListener('alpine:init', function () {
         return [job.state === 'failed' && job.exit_code != null ? label + ' (code ' + job.exit_code + ')' : label, tone];
       },
       queueMachineName(name) { const m = this.queue.data?.machines.find((x) => x.name === name); return m?.label || name || ''; },
+      // The reason of a machine, or those of a waiting job ("Label: reason; ..."), with two decimals in every measured number.
+      // The free disk and the total memory are the card's own values: the text has them rounded. Load and free memory arrive with two
+      // decimals, rounded as on the card.
+      queueWhy(text, machine) {
+        return String(text ?? '').split('; ').map((part) => {
+          const m = machine || this.queue.data?.machines.find((x) => part.startsWith((x.label || x.name) + ': '));
+          return part.replace(/(?<=\bload |\blimit |free, at least |GB memory, the job needs )\d+(?:\.\d+)?|\d+(?:\.\d+)?(?= GB (?:memory free|memory,|disk free))/g,
+            (value, at) => {
+              const after = part.slice(at + value.length), own = after.startsWith(' GB disk free') ? m?.disk_free_gb : after.startsWith(' GB memory,') ? m?.mem_total_gb : null;
+              return fmtSeconds(own ?? value, false);
+            });
+        }).join('; ');
+      },
       queueJob(id) { return this.queue.data?.jobs.find((j) => j.id === id); },
       // Running jobs, then waiting ones in queue order, then the finished ones, newest first.
       queueSections() {

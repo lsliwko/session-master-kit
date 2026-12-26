@@ -713,7 +713,7 @@ def rebuild_check(name, segment):
 	        cache_creation=1, output=1, peak_context=5, last_context=5, base_context=2), mode="a")
 	seg = "revisions.SEGMENT_BYTES = %d" % segment if segment else ""
 	q.collect(seg)
-	q.write("session-stats.jsonl", sess("a.jsonl", OLD + 86400, 60, total=8, job="fix " + ENV, model="x", requests=3, input=1, cache_read=1,
+	q.write("session-stats.jsonl", sess("a.jsonl", OLD + 86400, 60, total=8, job="fix " + ENV, started="2026-01-01T10:00:05", model="x", requests=3, input=1, cache_read=1,
 	        cache_creation=1, output=1, peak_context=5, last_context=5, base_context=2))
 	q.put("general-settings.json", {"semantic_docs": False, "api_key": "plainvalue"})
 	q.put("dashboard-view-settings.json", {"theme": "dark"})
@@ -738,6 +738,7 @@ def rebuild_check(name, segment):
 	got = q.rows("session-stats.jsonl", out_dir)
 	ok(sorted((r["file"], r["total_in"]) for r in got) == [("a.jsonl", 8), ("sub.jsonl", 7)], name + ": one row per session, the last day wins", got)
 	ok([r["job"] for r in got if r["file"] == "a.jsonl"] == ["fix ***"], name + ": a job name is masked", got)
+	ok([r.get("started") for r in got if r["file"] == "a.jsonl"] == ["2026-01-01T10:00:05"], name + ": the start keeps its seconds", got)
 	ok(q.rows("compactions.jsonl", out_dir) == [dict(q.rows("compactions.jsonl", copy)[0], note="***", env=["***"] * len(FORMS), mail="***",
 	   key="***", say="password: ***")], name + ": compactions", q.rows("compactions.jsonl", out_dir))
 	ok(q.rows("restarts.jsonl", out_dir) == q.rows("restarts.jsonl", copy), name + ": restarts")

@@ -17,7 +17,7 @@ ALLOWED = frozenset("""
 # the subcommands that stay with the master
 _MASTER_SUBS = {"finding": ("verdict",), "batch": ("start", "delay"),
                 "queue": ("start", "stop", "serve", "pause", "resume", "first")}
-_MARKS = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID")	# set in the processes of a started agent
+MARKS = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID")	# set in the processes of a started agent
 
 
 # every other built-in command of the table (a test holds the two lists against it); names of plugins are not in either
@@ -45,11 +45,16 @@ def text(cmd):
 	        % cmd)
 
 
+def marks():
+	"""The variables that mark this process as part of a started agent."""
+	return {k: os.environ[k] for k in MARKS if os.environ.get(k)}
+
+
 def _is_the_master():
 	"""True when the session behind this process is not the started agent: it holds the master lock, or it has its own session and
 	only got the variables of an agent from the shell that started it."""
 	me = processes.session_pid()
-	if not me:
+	if not me or os.environ.get("SMK_QUEUE_RUN"):	# in a queue job the session variables are those of the service, the marks of who added it
 		return False
 	lock = master_lock.read_lock() or {}
 	if lock.get("pid") == me and processes.owner_state(lock) == "alive" and master_lock.owner_mismatch(lock, me) is None:
@@ -62,7 +67,7 @@ def _is_the_master():
 
 def refusal(cmd, args):
 	"""Why this process may not run CMD, else None. The commands that the SMK server runs were checked by their caller."""
-	if not any(os.environ.get(k) for k in _MARKS) or allowed(cmd, args):
+	if not marks() or allowed(cmd, args):
 		return None
 	if os.environ.get(server_client.CHILD_ENV) == "1" or os.environ.get("SESSION_MASTER_DASHBOARD_WRITE") == "1":
 		return None
@@ -76,7 +81,7 @@ def refusal(cmd, args):
 
 def started_agent():
 	"""True in the process of a started agent: it has the variables of an agent start and is not the master session."""
-	if not any(os.environ.get(k) for k in _MARKS):
+	if not marks():
 		return False
 	try:
 		return not _is_the_master()

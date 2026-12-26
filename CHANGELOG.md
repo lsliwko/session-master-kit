@@ -8,6 +8,24 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.5.1 - 2026-12-26
+
+### Fixed
+
+- Job queue: a session, dashboard or service with an own state folder used another queue than the rest, so `queue status` and the dashboard could show an empty queue while jobs ran, and two services watched the same machines. There is one queue per user; only a state folder in a temporary or agent work folder has its own. `queue stop` and a starting service end the 15.5.0 service of another queue folder, and the service takes its waiting jobs over once. A job still running there is left to end and is not followed; `queue status` and the service log name such a folder.
+- Job queue: two entries of `machine.runners` with the same work folder (the default of `local` ones) no longer end each other's jobs, and may receive the same file at the same time.
+- Job queue: a job added by a started agent keeps the agent's marks, so `master.py` refuses the commands of the master in it, as in the agent itself.
+- Job queue: a queued job no longer gets an agent's marks, or the variables that let the dashboard's server write, from the machine's settings, its login or the queue service.
+- Dashboard panel "Machines and queue": load and its limit, memory and disk show two decimals, the same numbers inside the reasons why a job waits.
+- Dashboard and `session-stats.py agent-tokens`: an agent run as its own program (`claude -p`) shows its context, times, requests and tokens; its session is no longer taken for the master's context.
+- The session id of a master with a thread of its own is never counted as an agent.
+- An added project's `hard_rules_areas` is no longer reported as ignored; `scaffold` follows it only with the project's own `hard_rules`, as agents do.
+- A heartbeat file no longer stays behind when its refresh thread cannot start.
+
+### Upgrade notes
+
+- Restart a running queue service (`master.py queue stop`, then `queue start`) and the dashboard.
+
 ## 15.5.0 - 2026-12-26
 
 ### Removed

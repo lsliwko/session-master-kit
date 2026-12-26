@@ -71,6 +71,19 @@ class Areas(unittest.TestCase):
 		"""Which rules TEXT holds."""
 		return [w for w in ("Core", "Dashboard", "Test", "Master") if w + " rule." in text]
 
+	def test_areas_without_an_own_rules_file_are_not_scaffolded(self):
+		"""A project with `hard_rules_areas` and no `hard_rules` gets the home's areas at run time, so scaffold makes none of its own."""
+		other = os.path.join(self.T, "other")
+		os.makedirs(other)
+		code = ("import sys; sys.path.insert(0, sys.argv[1]); import master as M; S=__import__('smk.install.scaffold', fromlist=['x']); "
+		        "H=__import__('smk.session.home', fromlist=['x']); "
+		        "print('docs/rules/master.md' in [n for n, _ in S.places(H.PROJECT_RECORD, 'other')[3]])")
+		for extra, want in (({}, "False"), ({"hard_rules": "docs/hard-rules.md"}, "True")):
+			self.config(projects={"other": dict({"folder": other, "hard_rules_areas": "custom"}, **extra)})
+			r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(self.P, "session-master-kit")], cwd=self.P, env=self.env,
+			                   capture_output=True, text=True, encoding="utf-8", timeout=60)
+			self.assertEqual(r.stdout.strip(), want, r.stdout + r.stderr)
+
 	def test_rules_command(self):
 		self.assertEqual(self.got(self.master("rules", "--kind", "ui").stdout), ["Core", "Dashboard"])
 		self.assertEqual(self.got(self.master("rules", "--kind", "docs").stdout), ["Core"])

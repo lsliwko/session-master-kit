@@ -68,7 +68,7 @@ class Install(unittest.TestCase):
 		with tempfile.TemporaryDirectory(prefix="kit smoke ") as tmp:
 			project = Path(tmp) / "project"
 			project.mkdir()
-			env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "CLAUDE_", "MASTER_"))}
+			env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_MASTER_", "CLAUDE_", "MASTER_", "SMK_AGENT_"))}
 			env.update(PATH="", HOME=tmp, USERPROFILE=tmp, SESSION_MASTER_PROJECT_DIR=str(project),
 			           SESSION_MASTER_DIR=str(Path(tmp) / "state"), MASTER_NO_CAFFEINE="1")
 			source = tkit.copy_kit(Path(tmp) / KIT.name)

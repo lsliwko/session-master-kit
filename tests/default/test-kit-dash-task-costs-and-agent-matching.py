@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline test (T149 wave A): group USD from tokens events, unattributed row, running sub-agent matching, agent-done token lookup by task prefix."""
 
+import time
+import calendar
 import atexit
 import shutil
 import datetime
@@ -75,6 +77,121 @@ def test_running_subagent_matches_description_row():
 	assert got["t149-dash-fix-a-20261214"]["last_context"] == 4242, got
 	assert "t1490-other" not in got, got
 	assert got["t133b-kit-dash"]["last_context"] == 11, got
+
+
+def _own(job, session, start, ctx, **more):
+	"""A stats row of an agent that runs as its own program (`claude -p`): kind session, joined to its registration by `job`."""
+	return dict({"kind": "session", "job": job, "project_id": "home", "session": session, "file": session + ".jsonl", "start": start,
+	             "last_context": ctx, "requests": 3}, **more)
+
+
+def test_own_program_agent_gets_its_recording():
+	"""T1898: the newest recording of the job that belongs to the present registration is attached, also without an agent id."""
+	agents = {"own": {"added": "2026-01-02 00:00:00"}}
+	rows = [_own("own", "s0", "2025-12-01T00:00", 1), _own("own", "s1", "2026-01-03T00:00", 2), _own("own", "s2", "2026-01-04T00:00", 3)]
+	assert DASH._active_agent_stats(agents, rows)["own"]["last_context"] == 3
+	assert DASH._active_agent_stats(agents, rows[::-1])["own"]["last_context"] == 3
+	assert DASH._active_agent_stats(agents, rows[:1]) == {}, "a recording of an earlier registration"
+
+
+def test_own_program_agent_resumed_and_other_session():
+	"""T1898: the registered session is found although it started before the latest registration; another session of the job is not."""
+	agents = {"own": {"added": "2026-01-02 00:00:00", "agent_id": "s1"}}
+	rows = [_own("own", "s1", "2025-12-01T00:00", 2), _own("own", "s9", "2026-01-04T00:00", 3)]
+	assert DASH._active_agent_stats(agents, rows)["own"]["last_context"] == 2
+	assert DASH._active_agent_stats(agents, rows[1:]) == {}
+
+
+def test_own_program_agent_project_master_and_flags():
+	"""T1898: another project, another job, an archived or idle row and the master's own session are not taken."""
+	agents = {"own": {"added": "2000-01-01 00:00:00"}}
+	start = "2026-01-03T00:00"
+	for row in (_own("own", "s1", start, 2, project_id="other"), _own("own2", "s1", start, 2), _own("own", "s1", start, 2, archived=True),
+	            _own("own", "s1", start, 2, idle=True), {"kind": "session", "session": "s1", "file": "own.jsonl", "start": start}):
+		assert DASH._active_agent_stats(agents, [row]) == {}, row
+	assert DASH._active_agent_stats(agents, [_own("own", "boss", start, 2)], {"session_id": "boss"}) == {}
+	assert DASH._active_agent_stats(agents, [_own("own", "boss", start, 2)], {"thread_id": "boss", "session_id": "x"}) == {}
+	assert DASH._active_agent_stats(agents, [_own("own", "boss", start, 2)], {"thread_id": "fork", "session_id": "boss"}) == {}
+	assert DASH._active_agent_stats(agents, [_own("own", "s1", start, 2)], {"session_id": "boss"})["own"]["last_context"] == 2
+
+
+def test_master_context_is_not_an_agent_session():
+	"""T1898: without a recording of the master's session, the gauge does not show the session of an agent program."""
+	parts = sys.modules[DASH._active_agent_stats.__module__]
+	live = {"_lock": {"session_id": "boss"}, "_agents": {}, "_inbox": ([], 0)}
+	agent = _own("own", "s1", "2026-01-03T00:00", 5555)
+	assert parts._context_part(live, [agent], [], quick=True)[0]["last_tokens"] == 0
+	mine = {"kind": "session", "session": "boss", "last_context": 77}
+	assert parts._context_part(live, [mine, agent], [], quick=True)[0]["last_tokens"] == 77
+	assert parts._context_part(live, [agent, mine], [], quick=True)[0]["last_tokens"] == 77
+
+
+def test_own_program_agent_old_rows_and_same_minute():
+	"""T1898: without a registered session a row must start after the registration, also inside the same minute; of two rows of one
+	minute the later one wins; a row without a start is not taken."""
+	agents = {"own": {"added": "2026-01-02 10:45:30"}}
+	import time
+	at = lambda second: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.mktime((2026, 1, 2, 10, 45, second, 0, 0, -1))))
+	old, new, later = _own("own", "s1", at(1)[:16], 1, started=at(1)), _own("own", "s2", at(40)[:16], 2, started=at(40)), None
+	later = _own("own", "s3", at(50)[:16], 3, started=at(50))
+	assert DASH._active_agent_stats(agents, [old]) == {}
+	assert DASH._active_agent_stats(agents, [_own("own", "s1", at(1)[:16], 1)]) == {}, "a row without seconds of the same minute"
+	assert DASH._active_agent_stats(agents, [_own("own", "s1", "", 1)]) == {}
+	assert DASH._active_agent_stats(agents, [later, new])["own"]["last_context"] == 3
+	assert DASH._active_agent_stats(agents, [new, later])["own"]["last_context"] == 3
+
+
+def test_transcript_row_from_just_before_the_registration():
+	"""T1898: the minute of grace of a transcript row without seconds stays."""
+	row = {"kind": "agent:own", "file": "agent-ab.jsonl", "start": "2026-01-02T10:45", "last_context": 9}
+	added = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(calendar.timegm((2026, 1, 2, 10, 45, 30))))
+	assert DASH._active_agent_stats({"own": {"added": added}}, [row])["own"]["last_context"] == 9
+
+
+def test_registered_session_beats_an_old_job_label():
+	"""T1898: the registration that holds the session id gets the recording, whatever job label it still carries."""
+	agents = {"own": {"added": "2026-01-02 00:00:00", "agent_id": "s1"}, "before": {"added": "2026-01-01 00:00:00"}}
+	got = DASH._active_agent_stats(agents, [_own("before", "s1", "2026-01-03T00:00", 4)])
+	assert list(got) == ["own"] and got["own"]["last_context"] == 4, got
+
+
+def test_recording_from_before_the_session_was_registered():
+	"""T1898: a row without a job is joined by the registered session id and is not the master's."""
+	agents = {"own": {"added": "2026-01-02 00:00:00", "agent_id": "s1"}}
+	bare = {"kind": "session", "session": "s1", "file": "s1.jsonl", "start": "2026-01-03T00:00", "last_context": 5555}
+	assert DASH._active_agent_stats(agents, [bare])["own"]["last_context"] == 5555
+	parts = sys.modules[DASH._active_agent_stats.__module__]
+	shared = parts.shared
+	mine = {"kind": "session", "session": "boss", "last_context": 77}
+	real, shared.M.read_procs = shared.M.read_procs, lambda: [dict(agents["own"], kind="agent", agent="own")]
+	try:
+		for lock, rows, want in (({}, [mine, bare], 77), ({"session_id": "boss"}, [bare], 0), ({"session_id": "boss"}, [mine, bare], 77)):
+			live = {"_lock": lock, "_agents": {}, "_inbox": ([], 0)}
+			assert parts._context_part(live, rows, [], quick=True)[0]["last_tokens"] == want, (lock, rows)
+	finally:
+		shared.M.read_procs = real
+
+
+def test_heartbeat_removed_when_the_thread_does_not_start():
+	"""T1898: the beat written at the start does not stay."""
+	import threading
+	from smk.session import observations
+
+	def refuse(self):
+		raise RuntimeError("no thread")
+	root = os.path.join(TMP, "beats")
+	real, threading.Thread.start = threading.Thread.start, refuse
+	try:
+		try:
+			with observations.pulse(root, "a", "r", "beat"):
+				pass
+		except RuntimeError:
+			pass
+		else:
+			raise AssertionError("the failure is not reported")
+	finally:
+		threading.Thread.start = real
+	assert not os.path.exists(observations.path(root, "a", "r", "beat"))
 
 
 def test_agent_done_finds_tokens_by_task_prefix():

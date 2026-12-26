@@ -829,13 +829,13 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <span class="badge" data-state :title="queueHint(m.state)" :class="queueState(m.state)[1]" x-text="queueState(m.state)[0]"></span>
             <button type="button" class="btn btn-sm" data-pause :disabled="queueStale()" :aria-label="(m.state === 'paused' ? 'Resume ' : 'Pause ') + (m.label || m.name)" @click="queueAction(m.state === 'paused' ? 'resume_machine' : 'pause_machine', { machine: m.name })" x-text="m.state === 'paused' ? 'Resume' : 'Pause'"></button>
           </div>
-          <div class="small mt-1" data-reason x-show="m.reason" x-text="m.reason"></div>
+          <div class="small mt-1" data-reason x-show="m.reason" x-text="queueWhy(m.reason, m)"></div>
           <div class="small text-secondary" x-show="m.last_resort">Used only when no other machine can.</div>
           <div class="small text-secondary" data-seen x-show="m.state === 'offline' && m.last_seen" x-text="'Last seen ' + fmtWhen(m.last_seen)"></div>
           <dl class="queue-facts small mb-0 mt-1" x-show="m.state !== 'offline'">
-            <dt>Load</dt><dd data-load :class="m.load1 > m.max_load && 'text-danger'" x-text="(m.load1 ?? '—') + ' of ' + (m.max_load ?? '—') + ' allowed'"></dd>
-            <dt>Memory free</dt><dd data-memory x-text="(m.mem_free_gb ?? '—') + ' of ' + (m.mem_total_gb ?? '—') + ' GB'"></dd>
-            <dt>Disk free</dt><dd data-disk :class="m.disk_free_gb < m.min_disk_gb && 'text-danger'" x-text="(m.disk_free_gb ?? '—') + ' GB (needs ' + (m.min_disk_gb ?? '—') + ')'"></dd>
+            <dt>Load</dt><dd data-load :class="m.load1 > m.max_load && 'text-danger'" x-text="fmtSeconds(m.load1, false) + ' of ' + fmtSeconds(m.max_load, false) + ' allowed'"></dd>
+            <dt>Memory free</dt><dd data-memory x-text="fmtSeconds(m.mem_free_gb, false) + ' of ' + fmtSeconds(m.mem_total_gb, false) + ' GB'"></dd>
+            <dt>Disk free</dt><dd data-disk :class="m.disk_free_gb < m.min_disk_gb && 'text-danger'" x-text="fmtSeconds(m.disk_free_gb, false) + ' GB (needs ' + fmtSeconds(m.min_disk_gb, false) + ')'"></dd>
             <dt>Places used</dt><dd data-places x-text="(m.slots_used ?? 0) + ' of ' + (m.slots ?? '—')"></dd>
           </dl>
           <template x-for="id in (m.running || [])" :key="id"><div class="small mt-1" data-running x-text="'Running: ' + (queueJob(id)?.title || 'job ' + id) + (queueJob(id)?.started ? ' · ' + queueElapsed(queueJob(id).started) : '')"></div></template>
@@ -851,9 +851,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
               <button type="button" class="btn btn-link p-0 text-start align-baseline" data-log title="Show the log" @click="openQueueLog(job)" x-text="job.title"></button></div>
             <div class="small text-secondary" data-when x-text="queueFacts(job) + ' · ' + queueWhen(job)"></div>
             <template x-if="job.state === 'waiting'"><div class="small">
-              <div data-why x-show="job.waiting_for" x-text="'Waits: ' + job.waiting_for"></div>
+              <div data-why x-show="job.waiting_for" x-text="'Waits: ' + queueWhy(job.waiting_for)"></div>
               <div class="text-secondary" data-allowed x-text="job.allowed?.length ? 'May run on: ' + job.allowed.map(n => queueMachineName(n)).join(', ') : 'No machine may run it now.'"></div>
-              <template x-for="no in (job.refused || [])" :key="no.machine"><div class="text-secondary" data-refused x-text="'Not on ' + queueMachineName(no.machine) + ': ' + no.why"></div></template>
+              <template x-for="no in (job.refused || [])" :key="no.machine"><div class="text-secondary" data-refused x-text="'Not on ' + queueMachineName(no.machine) + ': ' + queueWhy(no.why, queue.data.machines.find((x) => x.name === no.machine))"></div></template>
             </div></template>
           </div>
           <div class="btn-list ms-auto">

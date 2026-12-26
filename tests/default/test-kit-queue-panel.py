@@ -1,8 +1,10 @@
 """Dashboard panel "Machines and queue": the page's own functions, run by node, and the saved view choices of the panel."""
 import ast
+import html
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -134,6 +136,45 @@ print({parts, running, frozen: p.queueWhen(job(11)), done: p.queueWhen(job(9)), 
 		self.assertIn("on Desk computer, took 5m, ended ", out["done"])
 		self.assertTrue(out["waiting"].startswith("added "))
 		self.assertEqual(out["facts"], ["#11 · Demo project · T40", "#12 · Demo project · attempt 2"])
+
+	def test_measured_numbers_have_two_decimals(self):
+		"""Load, memory and disk, also inside the reasons; places, job numbers and exit codes stay whole."""
+		page = (ASSETS / "index.html").read_text(encoding="utf-8")
+		names = ("load", "memory", "disk", "places", "reason", "why", "refused")
+		texts = {n: html.unescape(re.search(r'data-%s\b.*?x-text="([^"]*)"' % n, page).group(1)) for n in names}
+		out = self.node("""
+const p = view(), texts = %s;
+const box = {name: 'box', label: 'Test box', load1: 8.4, max_load: 5, mem_free_gb: 3, mem_total_gb: 16, disk_free_gb: 4.6, min_disk_gb: 5, slots_used: 1, slots: 2,
+  reason: 'load 8.4, limit 5; 0.5 GB memory free, at least 1; 5 GB disk free, at least 5'};
+p.queue.data = {machines: [box, {name: 'd', label: 'Desk', disk_free_gb: 0.254}], jobs: []};
+const show = (name, scope) => new Function('s', 'with (s) { return (' + texts[name] + '); }')(Object.assign(Object.create(p), scope));
+const job = {waiting_for: 'Test box: all 4 places are taken; Desk: 0 GB disk free, at least 5; waits for job 3'};
+print([['load', 'memory', 'disk', 'places', 'reason'].map(n => show(n, {m: box})), show('why', {job}),
+  show('refused', {no: {machine: 'box', why: 'has 16.0 GB memory, the job needs 32'}}),
+  show('load', {m: {load1: null}})]);
+""" % json.dumps(texts))
+		self.assertEqual(out, [["8.40 of 5.00 allowed", "3.00 of 16.00 GB", "4.60 GB (needs 5.00)", "1 of 2",
+		                        "load 8.40, limit 5.00; 0.50 GB memory free, at least 1.00; 4.60 GB disk free, at least 5.00"],
+		                       "Waits: Test box: all 4 places are taken; Desk: 0.25 GB disk free, at least 5.00; waits for job 3",
+		                       "Not on Test box: has 16.00 GB memory, the job needs 32.00", "— of — allowed"])
+
+	def test_reasons_show_the_card_numbers(self):
+		"""The planner's two decimals are the same number on the card and in the reason."""
+		from smk.jobqueue import plan
+		rows = plan.machines([{"name": "box", "max_load": 5, "min_mem_gb": 3}], {"jobs": []},
+		                     {"box": {"ok": True, "load1": 6.25, "mem_free_gb": 2.455}}, {"fresh_seconds": 60})
+		m = {k: v for k, v in rows[0].items() if not k.startswith("_")}
+		page = (ASSETS / "index.html").read_text(encoding="utf-8")
+		cards = [html.unescape(re.search(r'data-%s\b.*?x-text="([^"]*)"' % n, page).group(1)) for n in ("load", "memory")]
+		out = self.node("""
+const p = view(), m = %s;
+p.queue.data = {machines: [m], jobs: []};
+print([p.queueWhy(m.reason, m), p.queueWhy('box: ' + m.reason),
+  ...%s.map((text) => new Function('s', 'with (s) { return (' + text + '); }')(Object.assign(Object.create(p), {m})).split(' of ')[0])]);
+""" % (json.dumps(m), json.dumps(cards)))
+		free = "%.2f" % 2.455
+		reason = "load 6.25, limit 5.00; %s GB memory free, at least 3.00" % free
+		self.assertEqual(out, [reason, "box: " + reason, "6.25", free])
 
 	def test_requests_follow_the_page_refresh(self):
 		"""The data come with the refresh, not while the panel is hidden, and never through /panels."""

@@ -223,8 +223,10 @@ class Values(Base):
 		self.assertEqual(lines, ["session-master: projects.alpha.%s: ignored; an added project does not have this setting" % name for name in single])
 		self.assertLessEqual({"machine", "gate_dirs", "max_load"}, set(single))
 		own = {"folder": "x", "name": "x", "git": "deny", "rules": [], "folders": {}, "write_folders": [], "task_outcomes": True, "docs": "docs", "tools": "tools",
-		       "handover": "x", "hard_rules": "x", "brief_template": "x", "allowed_commands": []}
+		       "handover": "x", "hard_rules": "x", "hard_rules_areas": "x", "brief_template": "x", "allowed_commands": []}
 		self.assertEqual(self.warned(lambda: self.settings.check("alpha", own))[1], [])
+		self.settings._WARNED.clear()	# a line is written once per process: the names above are all remembered
+		self.assertEqual(self.warned(lambda: self.settings.check("alpha", own))[1], [], "a field the registry reads")
 		shipped = set(self.m.P.json5_load(str(KIT.parent / "session-master-config.json")))
 		self.assertEqual(shipped - set(single) - {"handover"}, {name.split(".")[0] for name in self.settings.SETTINGS} & shipped, "a setting of the shipped file with no decision")
 

@@ -298,6 +298,9 @@ class Repairs(unittest.TestCase):
 				with mock.patch.object(lists.processes, "session_ids", return_value={"session_id": own}):
 					self.assertEqual(lists.started_agent(), started, own)
 					self.assertEqual(lists.refusal("t-done", ["3"]) is not None, started, own)
+					with mock.patch.dict(os.environ, SMK_QUEUE_RUN="run"):	# in a queue job the session is that of the service
+						self.assertTrue(lists.started_agent(), own)
+						self.assertIsNotNone(lists.refusal("t-done", ["3"]), own)
 
 	def test_other_spellings_of_a_master_command(self):
 		"""A variable that holds the whole call, names from xargs, loops and output, a pattern, and the other ids of a sub-agent."""

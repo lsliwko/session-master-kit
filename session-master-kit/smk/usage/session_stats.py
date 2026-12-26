@@ -222,7 +222,8 @@ class _SessionTiming:
 
 	def summary(self):
 		"""Return start, duration, active seconds and the basis of the active-time figure (turns, partial, estimate)."""
-		start = timefmt.format_utc(self.first, "%Y-%m-%dT%H:%M") if self.first is not None else ""
+		started = timefmt.format_utc(self.first, "%Y-%m-%dT%H:%M:%S") if self.first is not None else ""
+		start = started[:16]
 		span = self.last - self.first if start else 0
 		active, basis = None, ""
 		if not self.incomplete and (self.complete or self.turn_start is not None) and span > 0:
@@ -232,7 +233,7 @@ class _SessionTiming:
 				basis = "partial"
 		elif self.short_gaps > 0:
 			active, basis = self.short_gaps, "estimate"
-		return {"start": start, "duration_s": int(span), "active_s": int(active) if active is not None else None,
+		return {"start": start, "started": started, "duration_s": int(span), "active_s": int(active) if active is not None else None,
 		        "active_basis": basis}
 
 
@@ -623,22 +624,47 @@ def brief(provider=None):
 		print("stats: tool cost weight (result tokens x later requests before compaction): " + ", ".join(f"{n} {v/1e6:,.1f}M" for n, v in tw.most_common(3)) + f"  -> {LEDGER}")
 
 
+def _job_project(job):
+	"""The selected project, else the one of the newest registration of JOB; None when nothing says it."""
+	if PROJECTS and PROJECTS.selected:
+		return PROJECTS.selected
+	rows = P.PC.state_files().read_json(os.path.join(STATE, "procs.json"), default=[], kind=list)
+	named = [e for e in rows if isinstance(e, dict) and str(e.get("agent")).lower() == job]
+	return max(named, key=lambda e: str(e.get("added"))).get("project_id", "home") if named else None
+
+
 def agent_tokens(key):
-	"""Print "<fresh tokens> <model>" of the newest sub-agent row whose file name or kind contains KEY; nothing when unknown."""
+	"""Print "<fresh tokens> <model>" of the newest agent row of KEY; nothing when unknown. An exact agent id, session id or job name
+	beats every part of a name; a session (an agent program) counts only by the exact id or job, never the master's."""
 	rows = _read_rows()
 	key = key.lower()
+	project = _job_project(key)
+	lock = P.PC.state_files().read_json(os.path.join(STATE, "master.json"), default={}, kind=dict)
+	owner = str(lock.get("thread_id") or lock.get("session_id") or "")
 	best = None
 	task_key = re.compile(r"(?<![a-z0-9])%s(?!\d)" % re.escape(key)) if re.fullmatch(r"t\d+", key) else None	# "t1" must not match "t14"
 	for r in rows:
-		if r["kind"] == "session":
-			continue
 		base = os.path.basename(r["file"]).lower()
-		if (task_key.search(base) or task_key.search(r["kind"].lower())) if task_key else (key in base or key in r["kind"].lower()):
-			if not best or r.get("start", "") > best.get("start", ""):
-				best = r
+		mine = project in (None, r.get("project_id", "home"))
+		exact = str(r.get("job") or "").lower() == key and mine
+		if r["kind"] == "session":
+			sid = str(r.get("session") or "").lower()
+			exact = not P.is_session_key(str(r.get("session") or ""), owner) and sid != str(lock.get("session_id")).lower() and (exact or sid == key)
+			hit = exact
+		else:
+			exact = exact or key in (os.path.splitext(base)[0], P.transcript_agent_id(base).lower())
+			if task_key:
+				hit = exact or mine and (task_key.search(base) or task_key.search(r["kind"].lower()))
+			else:
+				hit = exact or mine and (key in base or key in r["kind"].lower())
+		if hit:
+			order = (exact, r.get("started") or r.get("start", ""))	# the same time: the later row
+			if not best or order >= best[0]:
+				best = order, r
 	if best:
+		r = best[1]
 		# fresh tokens: input + cache creation + output (cache reads are re-reads of context, not new tokens)
-		print(f"{best['input'] + best['cache_creation'] + best['output']} {best['model']}")
+		print(f"{r['input'] + r['cache_creation'] + r['output']} {r['model']}")
 
 
 def main():

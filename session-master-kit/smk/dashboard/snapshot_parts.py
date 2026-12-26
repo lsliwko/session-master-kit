@@ -110,11 +110,37 @@ def _active_agent_stats(agents, rows, lock=None):
 	by_id = {e["agent_id"]: name for name, e in agents.items() if e.get("agent_id")}
 	latest = {}
 	bound = {}
+	owner = lock.get("thread_id") or lock.get("session_id")
+
+	def offer(name, row, exact=False, strict=False):
+		"""Keep ROW for NAME if it is the newest one of the present registration; EXACT = its session is the registered one,
+		STRICT = it must have started after the registration, without the grace of a minute."""
+		# Registry timestamps are local. Transcript start is UTC with minute precision.
+		added = agents[name].get("added")
+		start = metrics_usage_rows._iso_to_utc_epoch(row.get("started") or row.get("start")) or 0	# older rows: minutes only
+		registered = timefmt.parse_local(added, "%Y-%m-%d %H:%M:%S")
+		if not exact and registered is not None and (start + (0 if strict else 60) < registered if start else strict):
+			return
+		if name not in latest or start >= latest[name][0]:
+			latest[name] = (start, row)
+
 	loose = []	# recordings of kind plain "agent" that no registration claims by id or label
 	for row in rows:
 		kind = row.get("kind") or ""
 		if kind in ("agent_path", "codex_path") and lock and row.get("parent") and row["parent"] == (lock.get("thread_id") or lock.get("session_id")):
 			bound[row["agent_path"]] = row
+			continue
+		if kind == "session":	# an agent run as its own program (`claude -p`)
+			sid = str(row.get("session") or "")
+			name = by_id.get(sid) or row.get("job")	# recorded before the session id was registered: no job
+			reg = agents.get(name)
+			if reg is None or row.get("archived") or row.get("idle") or shared.P.is_session_key(sid, owner) or sid == lock.get("session_id"):
+				continue
+			if reg.get("agent_id"):
+				if reg["agent_id"] == sid:	# a resumed session started before its latest registration
+					offer(name, row, exact=True)
+			elif row.get("job") and row.get("project_id", "home") == shared.M.entry_key(reg):
+				offer(name, row, strict=True)
 			continue
 		if (kind != "agent" and not kind.startswith("agent:")) or row.get("archived") or row.get("idle"):
 			continue
@@ -132,14 +158,7 @@ def _active_agent_stats(agents, rows, lock=None):
 			loose.append((metrics_usage_rows._iso_to_utc_epoch(row.get("start")) or 0, row))
 		if name not in agents or (aid and agents[name].get("agent_id") not in (None, aid)):
 			continue
-		# Registry timestamps are local. Transcript start is UTC with minute precision.
-		added = agents[name].get("added")
-		start = metrics_usage_rows._iso_to_utc_epoch(row.get("start")) or 0
-		registered = timefmt.parse_local(added, "%Y-%m-%d %H:%M:%S")
-		if start and registered is not None and start + 60 < registered:
-			continue
-		if name not in latest or start >= latest[name][0]:
-			latest[name] = (start, row)
+		offer(name, row)
 	result = {name: pair[1] for name, pair in latest.items()}
 	unbound = [n for n, e in agents.items() if n not in result and not e.get("agent_id")]
 	if len(unbound) == 1 and loose:	# the one registration without a recording takes the newest unlabelled one started after it
@@ -194,14 +213,13 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	latest_row = {}
 	latest_timing = render._recorded_session_timing({})
 	owner_id = lock.get("thread_id") or lock.get("session_id")
-	owner_found = False
+	agent_ids = set() if owner_id else {e.get("agent_id") for e in shared.M.read_procs() if e.get("kind") == "agent"}
 	for r in stats_rows:
 		if r.get("kind") == "session":
 			# Concurrent sessions can update the stats file after the master.
 			sid = str(r.get("session") or "")
-			if shared.P.is_session_key(sid, owner_id):
-				owner_found = True
-			elif owner_found:
+			# with a known owner no other session is the master's; without one, none of a registered agent or job is
+			if not shared.P.is_session_key(sid, owner_id) and (owner_id or r.get("job") or sid in agent_ids):
 				continue
 			latest_row = r
 			latest_ctx = int(r.get("last_context") or r.get("peak_context") or 0)
@@ -294,7 +312,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	native_contexts = [{key: row[key] for key in ("project_id", "name", "state", "provider", "native_id",
 	                   "native_path", "tasks", "devices", "run_id") if key in row}
 	                   for row in live.get("procs", ()) if row.get("native_id") and row["state"] in ("RUNNING", "WAITING", "FINISHING")]
-	master_row = latest_row if owner_found or not owner_id else {}
+	master_row = latest_row
 	context = {
 		"last_tokens": latest_ctx,
 		**_compactions(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,

@@ -2,10 +2,17 @@
 """The job queue without its service (any OS but Windows, stdlib only): who may run a job and where it starts, the shared queue and
 its actions, the look at the machines, and the part on a machine, over a "ssh" that is a local folder.
 Usage: python3 -I tests/default/test-kit-queue.py [KIT_ROOT]"""
+import hashlib
 import json
+import contextlib
+import io
+import shutil
+import threading
 import os
+import subprocess
 import sys
 import time
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
@@ -106,6 +113,176 @@ _, out = planned([job(8, state="failed"), job(1, after=[8])], two)
 ok(1 in out["cancel"] and not out["start"], "--after a failed job cancels")
 _, out = planned([job(8, state="done"), job(1, after=[8])], two)
 ok(out["start"] == [(1, "a")], "--after a done job starts")
+
+# ---- one queue per user ----
+def which_folder():
+	real = "/smk-test-no-such-place/state"	# a state folder outside every temporary folder; nothing is written there
+	with mock.patch.dict(os.environ):
+		for key in ("SMK_QUEUE_DIR", "SESSION_MASTER_STATE_ROOT", "SESSION_MASTER_DIR", "SMK_AGENT_WORK"):
+			os.environ.pop(key, None)
+		# the test home is in a temporary folder, so everything "of the user" stays below it
+		shared = os.path.join(store.P.state_root(), "machine", "queue")
+		ok(shared.startswith(os.environ["HOME"]), "the shared queue of this test is in the test home", shared)
+		ok(store.folder() == shared, "without a state folder the queue is the user's", store.folder())
+		os.environ["SESSION_MASTER_DIR"] = real
+		ok(store.folder() == shared, "an own state folder does not give an own queue", store.folder())
+		os.environ["SMK_AGENT_WORK"] = os.path.dirname(real)
+		ok(store._throwaway() == real, "a state folder in an agent's work folder is a throwaway one", str(store._throwaway()))
+		del os.environ["SMK_AGENT_WORK"]
+		temporary = tkit.temp_dir("queue-state-")
+		os.environ["SESSION_MASTER_DIR"] = temporary
+		own = os.path.join(temporary, "machine", "queue")
+		ok(store.folder() == own, "a temporary state folder has its own queue", store.folder())
+		os.environ["SESSION_MASTER_STATE_ROOT"] = os.path.join(temporary, "root")
+		ok(store.folder() == os.path.join(temporary, "root", "machine", "queue"), "a named state root wins", store.folder())
+		del os.environ["SESSION_MASTER_STATE_ROOT"]
+
+		def jobs(state, *states):
+			folder = os.path.join(state, "machine", "queue")
+			os.makedirs(folder, exist_ok=True)
+			with open(os.path.join(folder, "queue.json"), "w") as f:
+				json.dump({"id": "x", "jobs": [{"id": n, "state": s, "after": []} for n, s in enumerate(states, 1)]}, f)
+			return os.path.realpath(folder)
+
+		below = os.path.join(store.P.state_root(), "other-project")
+		left = jobs(below, "waiting", "waiting", "running", "done")
+		ok(store.elsewhere() == [], "a throwaway queue looks nowhere else", str(store.elsewhere()))
+		os.environ["SESSION_MASTER_DIR"] = real
+		row = {"folder": left, "waiting": 2, "running": 1}
+		ok(store.elsewhere() == [row], "jobs left in a folder below the state root are named", str(store.elsewhere()))
+		view = store.view()
+		ok(view.get("other_queues") == [row] and any(left in line for line in Q.cli.status_lines(view)), "queue status says it", str(view))
+		event = threading.Event()
+		event.set()
+		output = io.StringIO()
+		with mock.patch.object(Q.service.threading, "Event", lambda: event), mock.patch.object(Q.service.signal, "signal"), \
+		     contextlib.redirect_stdout(output):
+			Q.service.serve()
+		ok(left in output.getvalue() and "0 waiting, 1 running" in output.getvalue(), "the service says it in its log", output.getvalue())
+		store.update(lambda s: s.update(jobs=[]))
+		jobs(below, "done", "failed", "cancelled")
+		ok(store.elsewhere() == [] and "other_queues" not in store.view(), "a folder with ended jobs only is not named")
+		mine = tkit.temp_dir("queue-own-state-")
+		left = jobs(mine, "copying")
+		with mock.patch.object(store.home, "STATE", mine):
+			ok([r["folder"] for r in store.elsewhere()] == [left], "so are jobs left in the state folder of this process", str(store.elsewhere()))
+			# the shared folder may be a link to that folder: one queue, nothing is elsewhere
+			os.makedirs(os.path.dirname(shared), exist_ok=True)
+			if os.path.isdir(shared):
+				shutil.rmtree(shared)
+			os.symlink(left, shared)
+			ok(store.folder() == shared and [j["state"] for j in store.load()["jobs"]] == ["copying"], "a linked queue folder is used", store.folder())
+			ok(store.elsewhere() == [], "and not named as another one", str(store.elsewhere()))
+		os.remove(shared)
+
+
+which_folder()
+
+# ---- a service of an earlier version on another queue folder ----
+HOLDER = """import fcntl, os, sys, time
+f = open(os.path.join(sys.argv[-1], "service.lock"), "a+")
+fcntl.flock(f, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+def old_service():
+	real = "/smk-test-no-such-place/state"
+	with mock.patch.dict(os.environ), fx.Env(Q) as env:
+		for key in ("SMK_QUEUE_DIR", "SESSION_MASTER_STATE_ROOT", "SMK_AGENT_WORK"):
+			os.environ.pop(key, None)
+		os.environ["SESSION_MASTER_DIR"] = real
+		other = os.path.join(store.P.state_root(), "earlier", "machine", "queue")
+		os.makedirs(other)
+		other = os.path.realpath(other)
+		shutil.rmtree(store.folder())
+		programs = []
+
+		def holder(name, argv):
+			with open(os.path.join(env.place, name), "w") as f:
+				f.write(HOLDER)
+			p = subprocess.Popen([sys.executable, "-I", os.path.join(env.place, name), *argv, other], stdout=subprocess.PIPE, text=True)
+			programs.append(p)
+			ok(p.stdout.readline().strip() == "held", "a program holds the folder")
+			with open(os.path.join(other, "service.json"), "w") as f:
+				json.dump({"pid": p.pid}, f)
+			return p
+
+		def put(*rows):
+			jobs = [dict({"id": n, "after": [], "attempt": 1, "waiter": {"pid": 1}}, **row) for n, row in enumerate(rows, 1)]
+			with open(os.path.join(other, "queue.json"), "w") as f:
+				json.dump({"id": "old", "next": len(jobs) + 1, "jobs": jobs}, f)
+
+		def left():
+			with open(os.path.join(other, "queue.json")) as f:
+				return [j["state"] for j in json.load(f)["jobs"]]
+
+		try:
+			stranger = holder("other.py", ["queue", "serve"])
+			ok(not Q.service.stop_old(other) and stranger.poll() is None, "a program that is not a queue service is left alone")
+			try:
+				Q.service.stop()
+				ok(False, "stop says that a holder remains")
+			except OSError as ex:
+				ok(other in str(ex), "stop says that a holder remains", str(ex))
+			put({"state": "waiting"})
+			ok(store.take_over(other) == 0 and left() == ["waiting"], "nothing is taken from a folder that is held")
+			stranger.kill()
+			stranger.wait()
+			idle = holder("master.py", ["queue", "serve"])
+			idle.kill()
+			idle.wait()
+			sleeper = subprocess.Popen([sys.executable, "-I", os.path.join(env.place, "master.py"), "queue", "serve", env.place],
+			                           stdout=subprocess.DEVNULL)
+			programs.append(sleeper)
+			with open(os.path.join(other, "service.json"), "w") as f:
+				json.dump({"pid": sleeper.pid}, f)
+			ok(Q.service.stop_old(other) and sleeper.poll() is None, "a recorded pid that holds nothing is not ended")
+			old = holder("master.py", ["queue", "serve"])
+			Q.service.stop()
+			ok(old.wait(10) is not None, "queue stop ends the service of the other folder")
+			old = holder("master.py", ["queue", "serve"])
+			put({"state": "running"}, {"state": "waiting"}, {"state": "waiting", "after": [1]}, {"state": "waiting", "after": [2]},
+			    {"state": "done"})
+			event = threading.Event()
+			event.set()
+			output = io.StringIO()
+			with mock.patch.object(Q.service.threading, "Event", lambda: event), mock.patch.object(Q.service.signal, "signal"), \
+			     contextlib.redirect_stdout(output):
+				Q.service.serve()
+			ok(old.wait(10) is not None, "a new service ends the old one", output.getvalue())
+			ok("2 waiting job(s) taken over" in output.getvalue(), "and says what it took", output.getvalue())
+			ok(left() == ["running", "cancelled", "waiting", "cancelled", "done"], "the running job and the one after it stay", str(left()))
+			jobs = store.load()["jobs"]
+			ok([(j["id"], j["state"], j["after"], j["waiter"]) for j in jobs] == [(1, "waiting", [], None), (2, "waiting", [1], None)],
+			   "the taken jobs have new numbers and their order", str(jobs))
+			ok("1 waiting, 1 running" in output.getvalue(), "what stays is named", output.getvalue())
+			# a move cut off before the old file was written
+			put({"state": "waiting"}, {"state": "waiting"})
+			with open(os.path.join(other, "queue.json")) as f:
+				before = f.read()
+			store.update(lambda s: s.update(jobs=[]))
+			store.take_over(other)
+			with open(os.path.join(other, "queue.json"), "w") as f:
+				f.write(before)
+			store.take_over(other)
+			ok(len(store.load()["jobs"]) == 2, "no job is added twice", str(store.load()["jobs"]))
+			with open(os.path.join(other, "queue.json"), "w") as f:
+				json.dump({"id": "p", "next": 2, "paused": True, "jobs": [{"id": 1, "state": "waiting", "after": []}]}, f)
+			ok(store.take_over(other) == 0 and left() == ["waiting"], "a paused queue keeps its jobs")
+			os.environ["SESSION_MASTER_STATE_ROOT"] = store.P.state_root()
+			ok(store.old_folders() == [], "with a named state root no folder is of an earlier version", str(store.old_folders()))
+		finally:
+			for p in programs:
+				p.kill()
+				p.wait()
+				if p.stdout:
+					p.stdout.close()
+			shutil.rmtree(os.path.dirname(os.path.dirname(other)), ignore_errors=True)
+
+
+old_service()
 
 # ---- the shared queue ----
 with fx.Env(Q) as env:
@@ -437,6 +614,150 @@ with fx.Env(Q) as env:
 	ok(now["after"] == [], "retry drops the old prerequisites", str(now))
 	_, out = planned([dict(now, minutes=1, mem_gb=0)], [runner("far")])
 	ok(out["start"] == [(number, "far")], "and it may start at once", str(out))
+
+# ---- the marks of a started agent, and two machines with one work folder ----
+MARKS = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID")
+with fx.Env(Q) as env, mock.patch.dict(os.environ):
+	for name in MARKS:
+		os.environ.pop(name, None)
+	env.machines([env.local("one"), env.local("two")])
+	runners, cfg = store.settings()
+	one, two = workers = [service.Worker(r, cfg) for r in runners]
+
+	def run_job(argv, *states, **marks):
+		"""Add a job with the variables MARKS, start it on "one" and follow it until its state is one of STATES."""
+		with mock.patch.dict(os.environ, marks):
+			number = int(env.cli("add", "--", *argv)[1].split()[2])
+		store.update(lambda s: store.job(s, number).update(state="copying", machine="one", run="smk-q-%s-%d-aaaaaa" % (s["id"], number)))
+		one.start_job(dict(store.job(store.load(), number)))
+		end = time.time() + 30
+		while time.time() < end and store.job(store.load(), number)["state"] not in states:
+			one.round()
+		return store.job(store.load(), number)
+
+	try:
+		show = [sys.executable, "-I", "-c", "import os; print([os.environ.get(k) for k in %r])" % (MARKS,)]
+		job_ = run_job(show, "done", SMK_AGENT_JOB="builder", SMK_AGENT_RUN="r1", SESSION_MASTER_RUN_ID="r2")
+		ok("['builder', 'r1', 'r2']" in store.log_text(job_["id"]), "a job of an agent has its marks", store.log_text(job_["id"]))
+		job_ = run_job([sys.executable, "-I", os.path.join(Q.kit, "master.py"), "t-done", "1"], "done", "failed", SMK_AGENT_JOB="builder")
+		ok(job_["exit_code"] == 1 and "only the master" in store.log_text(job_["id"]), "a master's command is refused in it",
+		   store.log_text(job_["id"]))
+
+		# the machine's settings and the service's own shell carry all five: none may decide for a job
+		wrong = dict.fromkeys(MARKS, "not-the-submitter")
+		wrong.update(SMK_SERVER_CHILD="1", SESSION_MASTER_DASHBOARD_WRITE="1")
+		five = [sys.executable, "-I", "-c", "import os; print([os.environ.get(k) for k in %r])" % (tuple(wrong),)]
+		one.runner["env"] = wrong
+		one.link.close()
+		with mock.patch.dict(os.environ, wrong):
+			one.link.open()
+		job_ = run_job(five, "done")
+		ok("[None, None, None, None, None]" in store.log_text(job_["id"]), "a job of the master has no marks", store.log_text(job_["id"]))
+		job_ = run_job(five, "done", SMK_AGENT_JOB="builder")
+		own = "['builder', None, None, None, None]"
+		ok(own in store.log_text(job_["id"]), "a job of an agent has its own marks only", store.log_text(job_["id"]))
+		del one.runner["env"]
+		env.cli("retry", str(job_["id"]))
+		open(store.log_file(job_["id"]), "w").close()	# only what the second run prints counts
+		store.update(lambda s: store.job(s, job_["id"]).update(state="copying", machine="one", offset=0,
+		             run="smk-q-%s-%d-bbbbbb" % (s["id"], job_["id"])))
+		one.start_job(dict(store.job(store.load(), job_["id"])))
+		end = time.time() + 30
+		while time.time() < end and store.job(store.load(), job_["id"])["state"] != "done":
+			one.round()
+		ok(own in store.log_text(job_["id"]) and store.job(store.load(), job_["id"])["attempt"] == 2, "a retry keeps them",
+		   store.log_text(job_["id"]))
+
+		# the master session, proven by the real check: a shell with marks that holds the lock gives none, a queue job does
+		project = tkit.temp_project()
+		master = os.path.join(tkit.copy_kit(os.path.join(project.proj, "session-master-kit")), "master.py")
+		session = dict(os.environ, SESSION_MASTER_PID=str(os.getpid()))
+		subprocess.run([sys.executable, "-I", master, "claim", "x"], env=session, cwd=project.proj, capture_output=True, timeout=60)
+		for marks, extra, what in (({}, {}, "the master session gives none, also from a shell with marks"),
+		                           ({"SMK_AGENT_JOB": "old"}, {"SMK_QUEUE_RUN": "run"}, "a queue job does not pass as the master")):
+			r = subprocess.run([sys.executable, "-I", master, "queue", "add", "--", "true"], env=dict(session, SMK_AGENT_JOB="old", **extra),
+			                   cwd=project.proj, capture_output=True, text=True, timeout=60)
+			found = r.stdout.split()[2:3]
+			ok(bool(found) and store.job(store.load(), int(found[0])).get("marks") == marks, what, r.stdout + r.stderr)
+
+		# uploads: a name of its own, nothing left after a broken connection
+		cache = os.path.join(store.path("work"), "cache")
+		data = b"y" * 100000
+		sha = hashlib.sha256(data).hexdigest()
+		two.link.open()
+		other = os.path.join(cache, "%s.%d.part" % (sha, two.link.proc.pid))	# of a host with the same process number
+		with open(other, "w") as f:
+			f.write("keep")
+		two.link._send({"op": "blob", "sha": sha, "size": len(data)}, data)
+		ok(two.link.call("have", shas=[sha])["missing"] == [] and os.path.exists(other), "an upload takes a name no one else has")
+		for name in [n for n in os.listdir(cache) if n.startswith(sha)]:
+			os.remove(os.path.join(cache, name))
+		two.link._send({"op": "blob", "sha": sha, "size": len(data)}, data[:50000])
+		two.link.proc.stdin.close()
+		two.link.proc.wait(30)
+		ok(not [n for n in os.listdir(cache) if n.startswith(sha)], "a broken upload leaves nothing", str(os.listdir(cache)))
+		two.link.close()
+
+		job_ = run_job(["sleep", "60"], "running")
+		two.link.open()
+		two.sweep()
+		folder = os.path.join(store.path("work"), "jobs", job_["run"])
+		ok(os.path.isdir(folder) and not os.path.exists(os.path.join(folder, "cancel")), "a machine leaves the job of the other one alone")
+		store.update(lambda s: store.finish(store.job(s, job_["id"]), "cancelled"))
+		end = time.time() + 30
+		while time.time() < end and os.path.isdir(folder):
+			two.sweep()
+		ok(not os.path.isdir(folder), "a run that no job holds is still removed")
+
+		data = b"x" * 100000
+		sha = hashlib.sha256(data).hexdigest()
+		one.link._send({"op": "blob", "sha": sha, "size": len(data)}, data[:50000])
+		one.link.proc.stdin.flush()
+		end = time.time() + 30
+		while time.time() < end and not any(n.startswith(sha) for n in os.listdir(cache)):
+			two.link.call("have", shas=[])	# a round trip to a machine paces the look
+		two.link._send({"op": "blob", "sha": sha, "size": len(data)}, data)
+		ok(two.link.call("have", shas=[sha])["missing"] == [], "both send one file: the second has it")
+		one.link.proc.stdin.write(data[50000:])
+		try:
+			missing = one.link.call("have", shas=[sha])["missing"]
+		except OSError as ex:
+			missing = str(ex)
+		with open(os.path.join(cache, sha), "rb") as f:
+			ok(missing == [] and f.read() == data, "and the first, unharmed", str(missing))
+	finally:
+		for w in workers:
+			w.link.close()
+
+# two cleaners of one cache: the other one removes a file before this one looks at it, or before this one removes it
+source = ""
+for name in ("project/agent_env.py", "jobqueue/agent.py"):
+	with open(os.path.join(Q.kit, "smk", name), encoding="utf-8") as f:
+		source += f.read().replace("\nserve()\n", "\n")
+part_of_machine = {}
+exec(compile(source, "agent", "exec"), part_of_machine)
+with fx.Env(Q) as env:
+	machine = part_of_machine["Machine"](os.path.join(env.place, "work"))
+	real_scan, real_remove = os.scandir, os.remove
+
+	def scanned_then_gone(path):
+		entries = list(real_scan(path))
+		for entry in entries:
+			real_remove(entry.path)
+		return entries
+
+	def removed_twice(path):
+		real_remove(path)
+		real_remove(path)
+
+	for what, patch in (("before the look", mock.patch("os.scandir", scanned_then_gone)), ("before the removal", mock.patch("os.remove", removed_twice))):
+		open(os.path.join(machine.cache, "old"), "w").close()
+		with patch:
+			try:
+				answer = machine.op_prune({"days": -1})
+			except OSError as ex:
+				answer = str(ex)
+		ok(answer == {}, "a file gone %s is no error" % what, str(answer))
 
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

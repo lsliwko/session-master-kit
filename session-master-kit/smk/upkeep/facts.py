@@ -36,7 +36,7 @@ BUDGET = 60	# seconds of writing in one round; the rest follows in the next one
 QUIET = 6 * 3600	# a session without a change for this long has ended
 FRESH = 60	# a settings file changed this recently may still get its change row
 _ADDITIVE = ("events", "tokens_saved", "usd_saved", "potential_tokens", "potential_usd", "over_cap")
-SESSION_FIELDS = ("file", "provider", "kind", "model", "effort", "session", "project_id", "job", "job_kind", "start", "duration_s",
+SESSION_FIELDS = ("file", "provider", "kind", "model", "effort", "session", "project_id", "job", "job_kind", "start", "started", "duration_s",
                   "active_s", "active_basis", "requests", "input", "cache_read", "cache_creation", "output", "total_in", "peak_context",
                   "last_context", "base_context", "brief_chars", "fresh", "cold_cache_spikes", "cold_cache_tokens", "grown")
 

@@ -41,14 +41,15 @@ def pulse(root, job, run, kind, **fields):
 		while not stop.wait(20):
 			beat()
 
-	beat()
 	thread = threading.Thread(target=refresh, daemon=True)
-	thread.start()
 	try:
+		beat()
+		thread.start()
 		yield
 	finally:
 		stop.set()
-		thread.join()
+		if thread.ident:	# join() refuses a thread that did not start
+			thread.join()
 		try:
 			os.unlink(target)
 		except OSError:

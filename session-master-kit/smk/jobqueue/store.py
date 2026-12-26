@@ -1,11 +1,13 @@
 """The queue's shared files, its settings, and what the page and the command line show and change.
 
-All of it lies in <state root>/machine/queue (mode 0700), the same for every project: queue.json (the jobs), machines.json (the last
+All of it lies in <state root>/machine/queue (mode 0700), the same for every project of the user (only a throwaway state folder, in a
+temporary or agent work folder, has its own): queue.json (the jobs), machines.json (the last
 look at each machine), runners.json (the machine list of the project that has one), logs/N.log.
 SMK_QUEUE_DIR names another folder, SMK_QUEUE_SETTINGS a JSON file with the "machine" settings."""
 import json
 import math
 import os
+import tempfile
 import time
 
 from smk.base import platform_compat as PC
@@ -19,12 +21,20 @@ DEFAULTS = {"interval": 12.0, "idle_interval": 60.0, "lost_after": 120.0, "lost_
             "starve_minutes": 10.0, "fresh_seconds": 60.0, "log_mb": 5.0, "minutes": 60.0, "timeout": 30.0, "cache_days": 14.0}
 
 
+def _throwaway():
+	"""The state folder named by the environment when it is a throwaway one (in a temporary or agent work folder, and no state root is
+	named): it has a queue of its own and never reaches the queue of the user. Else None."""
+	state = P.env_state_dir()
+	if not state or os.environ.get("SESSION_MASTER_STATE_ROOT"):
+		return None
+	real = os.path.realpath(state)
+	places = (tempfile.gettempdir(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("SMK_AGENT_WORK"))
+	return state if any(P.path_inside(real, os.path.realpath(p)) for p in places if p) else None
+
+
 def folder():
 	"""The queue's folder, made when missing; OSError when another user owns it."""
-	path = os.environ.get("SMK_QUEUE_DIR")
-	if not path:
-		isolated = P.env_state_dir() and not os.environ.get("SESSION_MASTER_STATE_ROOT")
-		path = os.path.join(home.STATE if isolated else P.state_root(), P.MACHINE_FOLDER, "queue")
+	path = os.environ.get("SMK_QUEUE_DIR") or os.path.join(_throwaway() or P.state_root(), P.MACHINE_FOLDER, "queue")
 	os.makedirs(os.path.join(path, "logs"), mode=0o700, exist_ok=True)
 	if hasattr(os, "getuid"):
 		if os.stat(path).st_uid != os.getuid():
@@ -36,6 +46,92 @@ def folder():
 
 def path(*parts):
 	return os.path.join(folder(), *parts)
+
+
+def _others():
+	"""The other queue folders of this user that are not the one in use: those in the state folder of this process and in the folders
+	below the state root. None for a queue folder named by SMK_QUEUE_DIR or a throwaway state folder."""
+	if os.environ.get("SMK_QUEUE_DIR") or _throwaway():
+		return []
+	states = {home.STATE, P.env_state_dir()}
+	try:
+		states.update(e.path for e in os.scandir(P.state_root()) if e.is_dir())
+	except OSError:
+		pass
+	seen, found = {os.path.realpath(folder())}, []
+	for state in sorted(s for s in states if s):
+		other = os.path.realpath(os.path.join(state, P.MACHINE_FOLDER, "queue"))
+		if other not in seen and os.path.isdir(other) and not (hasattr(os, "getuid") and os.stat(other).st_uid != os.getuid()):
+			found.append(other)
+		seen.add(other)
+	return found
+
+
+def old_folders():
+	"""The queue folders that a service of an earlier version may have used. With a named state root there are none: every version
+	used the folder below it."""
+	return [] if os.environ.get("SESSION_MASTER_STATE_ROOT") else _others()
+
+
+def elsewhere():
+	"""[{folder, waiting, running}] of the other queue folders that hold jobs that have not ended. Nothing there is changed."""
+	found = []
+	for other in _others():
+		try:
+			with open(os.path.join(other, "queue.json"), encoding="utf-8") as f:
+				states_of = [j["state"] for j in json.load(f)["jobs"]]
+		except (OSError, ValueError, KeyError, TypeError, RecursionError):
+			continue
+		running = sum(s in ACTIVE for s in states_of)
+		if running or "waiting" in states_of:
+			found.append({"folder": other, "waiting": states_of.count("waiting"), "running": running})
+	return found
+
+
+def take_over(other):
+	"""Move the waiting jobs of the queue folder OTHER, which no service holds, into this queue, each once; return how many. Left there:
+	running jobs, jobs that wait for one that has not succeeded, and everything of a paused queue."""
+	held = lock_service(other)
+	if not held:
+		return 0
+	moved = []
+
+	def change(old):
+		if not isinstance(old.get("jobs"), list) or old.get("paused"):
+			return None
+		numbers, done = {}, {j["id"] for j in old["jobs"] if j["state"] == "done"}
+		for entry in sorted(old["jobs"], key=lambda j: j["id"]):
+			if entry["state"] != "waiting" or any(n not in numbers and n not in done for n in entry["after"]):
+				continue
+			source = "%s:%d" % (old.get("id"), entry["id"])
+
+			def add(state):
+				# named by its source: a move that was cut off after this write does not add the job a second time
+				there = next((j["id"] for j in state["jobs"] if j.get("taken_from") == source), None)
+				if there is not None:
+					return there
+				number, state["next"] = state["next"], state["next"] + 1
+				state["jobs"].append(dict(entry, id=number, taken_from=source, waiter=None,
+				                          after=[numbers[n] for n in entry["after"] if n in numbers]))
+				return number
+
+			numbers[entry["id"]] = update(add)
+			finish(entry, "cancelled", why="taken over as job %d of the shared queue" % numbers[entry["id"]])
+			moved.append(entry)
+		return old if moved else None
+
+	try:
+		if os.path.exists(os.path.join(other, "queue.json")):
+			PC.state_files().update_json(os.path.join(other, "queue.json"), change)
+	finally:
+		PC.lock_un(held)
+		held.close()
+	return len(moved)
+
+
+def elsewhere_line(row):
+	return "WARNING: another queue folder holds jobs that have not ended (%d waiting, %d running) and nothing here runs them: %s" % (
+		row["waiting"], row["running"], row["folder"])
 
 
 def read(name):
@@ -247,16 +343,17 @@ def view():
 		             "exit_code": j["exit_code"], "added": _iso(j["added_ts"]), "started": _iso(j["started_ts"]), "ended": _iso(j["ended_ts"]),
 		             "expected_s": int(j["minutes"] * 60) if math.isfinite(j["minutes"] * 60) else None, "log_tail": "\n".join(tail.split("\n")[-5:]) or None})
 	day = now - 86400
-	return {"now": _iso(now), "paused": bool(state.get("paused")), "service": service_alive(),
+	other = elsewhere()
+	return {**({"other_queues": other} if other else {}), "now": _iso(now), "paused": bool(state.get("paused")), "service": service_alive(),
 	        "machines": [{k: v for k, v in m.items() if not k.startswith("_")} for m in rows], "jobs": jobs,
 	        "counts": {"waiting": len(waiting), "running": len(running),
 	                   "done_24h": sum(j["state"] == "done" and (j["ended_ts"] or 0) > day for j in ended),
 	                   "failed_24h": sum(j["state"] == "failed" and (j["ended_ts"] or 0) > day for j in ended)}}
 
 
-def lock_service():
-	"""The held service lock (an open file), or None while a service runs."""
-	f = open(path("service.lock"), "a+")
+def lock_service(other=None):
+	"""The held service lock (an open file) of this queue folder or of the folder OTHER, or None while a service runs on it."""
+	f = open(os.path.join(other, "service.lock") if other else path("service.lock"), "a+")
 	if PC.lock_try(f):
 		return f
 	f.close()

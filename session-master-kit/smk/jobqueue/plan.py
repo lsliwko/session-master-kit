@@ -7,6 +7,11 @@ def order(job):
 	return -job["priority"], job["id"]
 
 
+def _two(value):
+	"""A measured number as the view and the reasons both give it: two decimals, rounded here only."""
+	return None if value is None else round(value, 2)
+
+
 def machines(runners, state, seen, cfg, now=None):
 	"""The machine rows of the view from the settings, the last looks and the jobs that hold room."""
 	now = now or time.time()
@@ -17,8 +22,8 @@ def machines(runners, state, seen, cfg, now=None):
 		cpus = r.get("cpus") or look.get("cpus") or 1
 		row = {"name": r["name"], "label": r.get("label") or r["name"], "kind": "ssh" if r.get("ssh") else "local",
 		       "tags": sorted(set(r.get("tags") or ()) | ({look["os"]} if look.get("os") else set())), "cpus": cpus,
-		       "load1": look.get("load1"), "max_load": r.get("max_load", cpus), "mem_total_gb": look.get("mem_total_gb"),
-		       "mem_free_gb": look.get("mem_free_gb"), "disk_free_gb": look.get("disk_free_gb"), "min_disk_gb": r.get("min_disk_gb", 5),
+		       "load1": _two(look.get("load1")), "max_load": r.get("max_load", cpus), "mem_total_gb": look.get("mem_total_gb"),
+		       "mem_free_gb": _two(look.get("mem_free_gb")), "disk_free_gb": look.get("disk_free_gb"), "min_disk_gb": r.get("min_disk_gb", 5),
 		       "slots": r.get("slots", 1), "slots_used": len(held), "last_resort": bool(r.get("last_resort")),
 		       "running": [j["id"] for j in held], "last_seen": look.get("last_seen"), "_runner": r, "_held": held, "_look": look}
 		# the load average and the free memory lag behind a start
@@ -38,9 +43,9 @@ def machines(runners, state, seen, cfg, now=None):
 		else:
 			over = []
 			if load >= row["max_load"]:
-				over.append("load %.1f, limit %g" % (load, row["max_load"]))
+				over.append("load %.2f, limit %g" % (load, row["max_load"]))
 			if mem is not None and mem < r.get("min_mem_gb", 1):
-				over.append("%.1f GB memory free, at least %g" % (mem, r.get("min_mem_gb", 1)))
+				over.append("%.2f GB memory free, at least %g" % (mem, r.get("min_mem_gb", 1)))
 			if look.get("disk_free_gb") is not None and look["disk_free_gb"] < row["min_disk_gb"]:
 				over.append("%.0f GB disk free, at least %g" % (look["disk_free_gb"], row["min_disk_gb"]))
 			if r.get("needs_power") and look.get("power") is False:

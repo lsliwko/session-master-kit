@@ -286,7 +286,7 @@ FOLDER_ENVS = (
 def isolate_home(folder):
 	"""Keep default and machine-wide state in the disposable test home, including for child CLIs."""
 	os.environ["HOME"] = os.environ["USERPROFILE"] = folder
-	for key in (*FOLDER_ENVS, "SMK_AGENT_JOB", "SMK_AGENT_RUN"):
+	for key in (*FOLDER_ENVS, "SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SMK_QUEUE_RUN"):
 		os.environ.pop(key, None)
 	for key in ("APPDATA", "LOCALAPPDATA"):	# Windows: the profile folders follow the test home
 		if key in os.environ:

@@ -1442,7 +1442,12 @@ The master sessions of different projects, with any provider, share the folder `
 ### Job queue for several machines
 
 A command that needs a machine (a test pack, a benchmark, a build) is added to one queue. A service starts it on the first
-machine that may run it and has room, so nobody waits in a loop of their own. The queue is shared by every project of the user.
+machine that may run it and has room, so nobody waits in a loop of their own. The queue is shared by every project of the user, also by one with its own state folder: it lies in `machine/queue` in the folder of
+the default state folders (`SESSION_MASTER_STATE_ROOT`). Only a state folder named by `SESSION_MASTER_DIR` (or a provider alias) in a
+temporary folder or an agent's work folder, without `SESSION_MASTER_STATE_ROOT`, has a queue of its own. `queue status` and the
+service log name another queue folder that still holds waiting or running jobs. `queue stop` and a starting service also end the
+service of an earlier version on the queue folder of the own state folder or of a folder below the default state folders; the starting
+service takes its waiting jobs over (not those of a paused queue, and not running jobs).
 
 **Set up.** List the machines under `machine.runners` in the project's configuration ([example](examples/queue-settings.json)):
 
@@ -1453,7 +1458,7 @@ machine that may run it and has room, so nobody waits in a loop of their own. Th
 | `tags` | Free words a job can ask for (`docker`, `screen`, ...); `linux` or `macos` is added by itself |
 | `slots`, `cpus` | Jobs at once (1) and processors (those the machine reports) |
 | `max_load`, `min_mem_gb`, `min_disk_gb`, `needs_power` | No start above this load (the processor count) or below this free memory (1) and disk (5), or on battery |
-| `work` | Folder for copies and runs (`~/.cache/smk-queue`) |
+| `work` | Folder for copies and runs (`~/.cache/smk-queue`; `local`: in the queue's own folder). Two machines may share one |
 | `order` | Lower is tried first |
 | `last_resort`, `last_resort_minutes` | Used only when every other machine that may run the job is offline or paused, or after the job waited that many minutes |
 | `only_kinds`, `never_kinds` | Which `--kind` of job the machine takes |
@@ -1488,7 +1493,8 @@ in the background to be told at the end. Also `queue status [--json]`, `show`, `
   it, and never starts on a second one by itself. A cancel holds also when the machine or the connection fails right after it.
   A job cancelled in this state ends, and can be retried, only when the machine has answered; `queue cancel ID --give-up` ends
   it at once, and if the start had reached the machine, a retry can then run the job a second time.
-- A job's environment is that of the machine without keys, tokens and passwords; nothing of the caller's environment travels.
+- A job's environment is that of the machine without keys, tokens and passwords. Of the caller's environment only the marks
+  of a started agent travel: `master.py` refuses the master's commands in its jobs too.
 - Only the folders and containers of the queue's own runs are removed. Logs are cut at `log_mb` (5) and, with the finished
   jobs, dropped after `keep_days` (7).
 - A failed job that nobody waits for is posted into the inbox of its project's master.

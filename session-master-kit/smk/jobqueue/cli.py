@@ -9,6 +9,7 @@ from smk.base import platform_compat as PC
 from smk.jobqueue import plan
 from smk.jobqueue import service
 from smk.jobqueue import store
+from smk.session import agent_commands
 from smk.session import home
 
 USAGE = """usage: master.py queue add [--title T] [--task N] [--agent JOB] [--kind K] [--needs TAG,..] [--only M,..] [--not M,..] [--cpus N] [--mem GB]
@@ -73,7 +74,8 @@ def add(args):
 	         "out_to": tree or os.getcwd(), "retries": opt.get("retries", 0), "argv": argv, "project": os.path.basename(home.PROJECT),
 	         "state_dir": home.STATE, "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0,
 	         "exit_code": None, "why": None, "added_ts": now, "waiting_since": now, "started_ts": None, "ended_ts": None, "cancel": False,
-	         "offset": 0, "waiter": _me() if wait else None}
+	         "offset": 0, "waiter": _me() if wait else None,
+	         "marks": agent_commands.marks() if agent_commands.started_agent() else {}}
 	seen = store.read("machines.json").get("machines") or {}
 
 	def change(state):
@@ -126,6 +128,7 @@ def status_lines(view):
 	lines = ["queue%s%s: %d waiting, %d running; 24 h: %d done, %d failed" % (
 		" PAUSED" if view["paused"] else "", "" if view["service"] else " (SERVICE NOT RUNNING)", counts["waiting"], counts["running"],
 		counts["done_24h"], counts["failed_24h"])]
+	lines += [store.elsewhere_line(row) for row in view.get("other_queues", ())]
 	lines += machine_lines(view)
 	for j in view["jobs"]:
 		extra = j["waiting_for"] or ""

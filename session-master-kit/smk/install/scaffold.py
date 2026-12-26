@@ -34,7 +34,7 @@ def places(record, key="home"):
 		row = registry.rows[key]
 		root, docs, tools = row["folder"], registry.place(key, "docs"), registry.place(key, "tools")
 		handover, rules = _text(row.get("handover")), _text(row.get("hard_rules"))
-		areas = _text(row.get("hard_rules_areas"))
+		areas = _text(row.get("hard_rules_areas")) if rules else None	# without an own rules file the home's areas apply
 
 	def below(kind, name):
 		"""(target, reason) of the file NAME in the folder of KIND."""

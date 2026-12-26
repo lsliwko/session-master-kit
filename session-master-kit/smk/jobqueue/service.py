@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -296,7 +297,8 @@ class Worker(threading.Thread):
 			return
 		# read the list first: a run started after it is not in it
 		found = self.link.call("list", prefix="smk-q-%s-" % state["id"])["runs"]
-		keep = {j["run"] for j in store.load()["jobs"] if j["state"] in store.ACTIVE and j["machine"] == self.machine}
+		# of every machine: two names may stand for one work folder
+		keep = {j["run"] for j in store.load()["jobs"] if j["state"] in store.ACTIVE}
 		removed = True
 		for run in found:
 			if run not in keep:
@@ -321,7 +323,8 @@ class Worker(threading.Thread):
 			if not store.update(lambda s: _while_copying(s, number, run, send)):
 				return
 			sent = True
-			self.link.call("start", 600, run=run, files=files, links=links, argv=job["argv"], env=dict(self.runner.get("env") or {}),
+			self.link.call("start", 600, run=run, files=files, links=links, argv=job["argv"],
+			               env=dict(self.runner.get("env") or {}), marks=job.get("marks") or {},
 			               minutes=job["minutes"], cwd=None if job["tree"] or self.runner.get("ssh") else job["cwd"],
 			               log_cap=int(self.cfg["log_mb"] * 1048576))
 		except ValueError as ex:
@@ -443,6 +446,9 @@ def serve():
 	except ValueError:
 		owner = None
 	store.write("service.json", {"pid": os.getpid(), "project": home.PROJECT, "owner": owner, "since": timefmt.format_local()})
+	retire_old()
+	for row in store.elsewhere():
+		print("%s %s" % (timefmt.format_local(), store.elsewhere_line(row)), flush=True)
 	workers, last, stamp, saved = {}, -1e9, None, None
 	while not stop.is_set():
 		runners, extra = store.own_settings()
@@ -483,6 +489,46 @@ def serve():
 
 # ---- start and stop ----
 
+def stop_old(folder):
+	"""Stop the service that holds the other queue folder FOLDER: only the process named in its service.json, and only when that is a
+	queue service. True when nothing holds the folder (any more)."""
+	held = store.lock_service(folder)
+	if not held:
+		pid = PC.state_files().read_json(os.path.join(folder, "service.json"), {}, dict).get("pid")
+		row = PC.fresh_process_row(pid) if type(pid) is int and pid > 1 else None
+		if not re.search(r"master\.py\W+queue\W+serve\b", ((row or {}).get("cmd") or "").replace("\0", " ")):
+			return False
+		try:
+			PC.terminate(pid)
+		except OSError:
+			return False
+		for _ in range(150):
+			held = store.lock_service(folder)
+			if held:
+				break
+			time.sleep(0.1)
+		else:
+			return False
+	PC.lock_un(held)
+	held.close()
+	return True
+
+
+def retire_old():
+	"""Stop services of an earlier version on other queue folders and take their waiting jobs over."""
+	for folder in store.old_folders():
+		if not stop_old(folder):
+			print("%s WARNING: a service on %s cannot be stopped; stop it by hand" % (timefmt.format_local(), folder), flush=True)
+			continue
+		try:
+			moved = store.take_over(folder)
+		except Exception as ex:	# a file this version cannot read: its jobs stay and are named
+			print("%s WARNING: nothing taken over from %s: %s" % (timefmt.format_local(), folder, type(ex).__name__), flush=True)
+			continue
+		if moved:
+			print("%s %d waiting job(s) taken over from %s" % (timefmt.format_local(), moved, folder), flush=True)
+
+
 def start(env=None):
 	"""Start the service detached; OSError when it does not come up."""
 	if store.service_alive():
@@ -509,6 +555,9 @@ def stop(on_purpose=False):
 	"""Stop the service; running jobs go on and are found again."""
 	if on_purpose:
 		open(store.path("stopped"), "w").close()
+	held = [folder for folder in store.old_folders() if not stop_old(folder)]
+	if held:
+		raise OSError("a queue service on %s does not stop; stop it by hand" % ", ".join(held))
 	rec = store.read("service.json")
 	if not store.service_alive() or type(rec.get("pid")) is not int:
 		return
