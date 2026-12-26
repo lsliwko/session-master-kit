@@ -93,7 +93,7 @@ def check_inbox_archive():
 				guard = state / "master.json.flock"
 				if files.get(guard, b"").startswith(b"\0SMK1 "):
 					owner = json.loads(files[guard][6:])
-					assert set(owner) == {"pid", "lstart", "acquired"} and owner["pid"] > 0 and owner["acquired"] > 0
+					assert set(owner) - {"command"} == {"pid", "lstart", "acquired"} and owner["pid"] > 0 and owner["acquired"] > 0
 					files[guard] = b"\0SMK1 "
 				return files
 

@@ -218,7 +218,7 @@ def adopt(file, suffix):
 				if not os.path.exists(place):
 					PC.state_files().write_file(place, data, mode=_mode(beside))
 				elif _digest(place) != hashlib.sha256(data).digest():
-					if os.stat(beside).st_mtime_ns < os.stat(place).st_mtime_ns:
+					if os.stat(beside).st_mtime_ns <= os.stat(place).st_mtime_ns:	# same clock step: the one in use stays
 						keep(file, suffix.strip("."), data, beside)
 					else:
 						kept = keep(file, suffix.strip("."), source=place)

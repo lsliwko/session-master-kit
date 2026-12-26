@@ -32,7 +32,7 @@ agent_context, the values role_limit() reads. `change_threshold` is the share by
 Compaction safety: the PreCompact hook (`master.py event-hook`) writes a snapshot of the master role (name, pid, fence token, session
 id), the running sub-agents and the handover path to <state>/compact-snapshot.json; SessionStart with source `compact`
 (`master.py session-hook`) re-checks the lock and the agent registry and adds them to the compacted context. Providers without a
-compact SessionStart (Gemini CLI) get the same text from `main-context-hook.py` on the next prompt.
+compact SessionStart (Antigravity) get the same text from `main-context-hook.py` on the next prompt.
 Python 3.8+ standard library only; every function fails soft (no exception reaches a hook).
 """
 import json
@@ -160,13 +160,13 @@ def compact_config(main_cfg):
 	`{"mode": "compact"}`) switches it to compaction.
 	"""
 	raw = main_cfg.get("auto_compact") if isinstance(main_cfg, dict) else None
-	out = dict(COMPACT_READY_DEFAULTS, mode="new_session", claude_settings=None, gemini_settings=None)
+	out = dict(COMPACT_READY_DEFAULTS, mode="new_session", claude_settings=None)
 	if raw is True:
 		out["mode"] = "compact"
 	elif isinstance(raw, dict):
 		if raw.get("mode") == "compact" or (raw.get("enabled") is True and raw.get("mode") != "new_session"):
 			out["mode"] = "compact"
-		for key in ("claude_settings", "gemini_settings"):
+		for key in ("claude_settings",):
 			if isinstance(raw.get(key), str) and raw[key].strip():
 				out[key] = os.path.expanduser(raw[key].strip())
 		for key in ("require_idle", "check_handover"):

@@ -174,7 +174,7 @@ BUILTIN = (
 	Service("index-watch", _watch_check, lambda env: _watch_run(env, "start", "--every", str(_watch_every())),
 	        lambda: _watch_run(P.service_env(), "stop", "--restart"), _watch_used),
 )
-KIT_NAMES = ("dashboard", "index-watch")	# names of the kit's own services; a plugin cannot take them
+KIT_NAMES = ("dashboard", "index-watch", "queue")	# names of the kit's own services; a plugin cannot take them
 
 
 def registered():

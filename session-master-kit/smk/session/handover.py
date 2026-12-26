@@ -135,6 +135,13 @@ def _start_imports(path, seen, out):
 			_start_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen, out)
 
 
+def _rules_at_start():
+	"""The rules files the master reads at its start: the hard-rules file and, with area files, the master's own."""
+	files = [home.CONFIG.get("hard_rules_file", "docs/hard-rules.md")]
+	areas = home.CONFIG.get("hard_rules_areas")
+	return files + ([os.path.join(str(areas), "master.md")] if areas else [])
+
+
 def start_load_paths():
 	"""Return the existing files auto-loaded at session start: instruction files with their `@` imports, handover, hard rules,
 	config start_load.files, skill files and the memory index, without repeats."""
@@ -142,7 +149,7 @@ def start_load_paths():
 	paths, seen = [], set()
 	for f in P.instruction_files():
 		_start_imports(os.path.join(home.REPO, f), seen, paths)
-	for f in [HANDOVER, home.CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
+	for f in [HANDOVER] + _rules_at_start() + list(cfg.get("files", [])):
 		_start_imports(os.path.join(home.REPO, f), seen, paths)
 	for skill_root in P.project_dirs():
 		for f in sorted(glob.glob(os.path.join(home.REPO, skill_root, "skills", "*", "SKILL.md"))):
@@ -258,7 +265,7 @@ def start_load_report(args):
 	paths, seen_p = [], set()
 	for f in P.instruction_files():
 		_start_imports(os.path.join(home.REPO, f), seen_p, paths)
-	for f in [HANDOVER, home.CONFIG.get("hard_rules_file", "docs/hard-rules.md")] + list(cfg.get("files", [])):
+	for f in [HANDOVER] + _rules_at_start() + list(cfg.get("files", [])):
 		_start_imports(os.path.join(home.REPO, f), seen_p, paths)
 	for h in _load_hints(paths, rows, per):
 		print("hint: " + h)

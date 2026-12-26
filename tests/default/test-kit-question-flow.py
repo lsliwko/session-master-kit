@@ -519,7 +519,7 @@ class QuestionFlow(unittest.TestCase):
 		hint = self.hint(n)
 		self.assertIn("master.py q-topic lists them", hint)
 		for number in (n, other):
-			code, out = F.cli("q-topic", str(number), "Order topic")
+			code, out = F.cli("q-topic", str(number), "Order topic", "--new-topic")
 			self.assertEqual(code, 0, out)
 		self.assertNotIn("q-topic", self.hint(n))
 		self.assertTrue(self.do("reply", n))

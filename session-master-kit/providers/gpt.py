@@ -148,6 +148,13 @@ class GptProvider(Provider):
 	PROJECT_DIR_ENVS = ("CODEX_PROJECT_DIR",)
 	MASTER_DIR_ENVS = ("CODEX_MASTER_DIR",)
 	SUBAGENT_CLI = "codex exec"
+	# "mailbox": Codex runs no hook it does not trust, and `codex queue` to a running `codex exec` starts a turn after its end only.
+	AGENT_MAIL = "mailbox"
+	MASTER_WAKE = "queue"
+
+	def wake_command(self, thread, message):
+		return ["codex", "queue", "--thread", thread, "--message", message]
+
 	NATIVE_AGENT_LAUNCHES = {
 		"native_fresh": ("spawn_agent", {"fork_turns": "none"}),
 		"native_inherited": ("spawn_agent", {"fork_turns": "all"}),
@@ -178,6 +185,7 @@ class GptProvider(Provider):
 	SELF_COMPACT_REASON = ""
 	MODEL_SWITCH_COMMAND = "/model"
 	CACHE_TTL_NOTE = "no setting: Codex asks for no lifetime, the server keeps the cache at least 30 minutes"
+	CACHE_LIFETIME_MINUTES = 30
 	COMPACT_SETTING = "model_auto_compact_token_limit = <hard + 34000> in the Codex config.toml (sub-agents: `codex -c` per run)"
 	AGENT_COMPACT_FLAG = ("-c", "model_auto_compact_token_limit={window}")
 	MODEL_WINDOWS = {"gpt-6": 272000, "gpt-6.2-sol": 500000, "gpt-6.1-sol": 500000, "gpt-6.1-terra": 500000,
@@ -223,6 +231,8 @@ class GptProvider(Provider):
 
 	AGENT_DEFAULT = True
 	AGENT_STARTUP = "header"
+	AGENT_DEFAULT_MINUTES = None
+	AGENT_KEEPS_LOGS = True
 	AGENT_SESSION_KEY = "SESSION"
 
 	def agent_sandbox(self, config, workspace):

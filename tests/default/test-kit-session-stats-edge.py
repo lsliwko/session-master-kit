@@ -152,7 +152,7 @@ class Analyse(unittest.TestCase):
 		self.assertEqual(row["brief_chars"], len("hello") + len("xyz"))
 		self.assertEqual(row["tools"]["Bash"]["seconds"], 6)
 		self.assertIn("?", row["tools"])
-		for fmt in ("antigravity", "gemini-cli"):	# the event parser of each format comes from its provider (providers.parse_transcript)
+		for fmt in ("antigravity",):	# the event parser of each format comes from its provider (providers.parse_transcript)
 			with mock.patch.object(S.P, "detect_transcript_format", return_value=fmt), mock.patch.object(S.P, "parse_transcript", return_value=iter(events[:1])):
 				self.assertEqual(S.analyse(os.path.join(TD, "y.jsonl"), "agent")["provider"], "gemini")
 

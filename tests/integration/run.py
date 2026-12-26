@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+PROJECT_ENV = os.environ.get("SESSION_MASTER_PROJECT_DIR")	# read before the test helper drops the caller's folders
 import itlib  # noqa: E402
 
 sys.modules["smk_kit_loader"] = itlib.tkit.kit_loader()
@@ -281,7 +282,7 @@ def run_selected(a):
 	"""Create the integration state and discover fixtures inside the selected temporary storage."""
 	try:
 		itlib.VERBOSE = a.verbose and not a.json
-		itlib.configure(a.project or os.environ.get("SESSION_MASTER_PROJECT_DIR") or itlib.ROOT)
+		itlib.configure(a.project or PROJECT_ENV or itlib.ROOT)
 		discover()
 		names = [n for n, _ in CHECKS]
 		if a.list:

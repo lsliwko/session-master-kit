@@ -3,13 +3,16 @@ rem Hook launcher of the kit for Windows hosts without sh: the hook settings run
 rem Same steps as hook.sh: curl.exe sends the hook input and the environment (`set`) to the SMK server, 3 tries with the same
 rem request id, at most ~5 s; the server key comes from the curl config file of the state folder, never from the command line.
 rem No curl, no server or no answer: hook_client.py (starts the server, runs guards here, keeps the records of the other hooks
-rem in the waiting folder). Errors never fail the host: only a guard can deny (exit 2).
+rem in the waiting folder). Errors of other hooks never fail the host. The safety checks (git and write protection) refuse the
+rem call (exit 2) when they cannot run.
 setlocal EnableExtensions DisableDelayedExpansion
 set "_SMKT=%TEMP%\smk-hook-%RANDOM%%RANDOM%%RANDOM%"
 rem The folder of the call goes with the environment (PWD, as hook.sh): a header value would need URL encoding (the server decodes X-SMK-Cwd).
 set "PWD=%CD%"
 set > "%_SMKT%.e" 2>nul
 set "_SMKN=%~1"
+set "_SMKG="
+for %%N in (hook write-gate codex-patch) do if "%~1"=="%%N" set "_SMKG=1"
 set "_SMKK=%~dp0"
 set "_SMKI=c%RANDOM%x%RANDOM%x%RANDOM%x%RANDOM%"
 set "_SMKR="
@@ -66,6 +69,7 @@ if not defined _SMKP if not errorlevel 1 set "_SMKP=python"
 if not defined _SMKP (
 	echo SMK hooks: no Python 3.12 or newer found; hook %_SMKN% did not run 1>&2
 	set "_SMKR=0"
+	if defined _SMKG set "_SMKR=127"
 	goto done
 )
 %_SMKP% -I "%_SMKK%hook_client.py" "%_SMKN%" "%_SMKI%" "%_SMKT%"
@@ -74,7 +78,10 @@ set "_SMKR=%errorlevel%"
 :done
 del /q "%_SMKT%" "%_SMKT%.e" "%_SMKT%.h" "%_SMKT%.o" >nul 2>nul
 if not defined _SMKR set "_SMKR=0"
-exit /b %_SMKR%
+if not defined _SMKG exit /b %_SMKR%
+if "%_SMKR%"=="0" exit /b 0
+if not "%_SMKR%"=="2" echo BLOCKED: the safety check %_SMKN% could not run. If the kit is broken, the user removes this hook from the hook settings. 1>&2
+exit /b 2
 
 :send
 rem One request (curl repeats it up to 2 times on connection errors and 5xx); %1 = an extra header or "". Sets _SMKE.

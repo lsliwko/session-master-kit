@@ -1,0 +1,271 @@
+"""The queue's shared files, its settings, and what the page and the command line show and change.
+
+All of it lies in <state root>/machine/queue (mode 0700), the same for every project: queue.json (the jobs), machines.json (the last
+look at each machine), runners.json (the machine list of the project that has one), logs/N.log.
+SMK_QUEUE_DIR names another folder, SMK_QUEUE_SETTINGS a JSON file with the "machine" settings."""
+import json
+import math
+import os
+import time
+
+from smk.base import platform_compat as PC
+from smk.base import timefmt
+from smk.session import home
+from smk.session.home import P
+
+FINAL = ("done", "failed", "cancelled")
+ACTIVE = ("copying", "running")
+DEFAULTS = {"interval": 12.0, "idle_interval": 60.0, "lost_after": 120.0, "lost_max": 3, "keep_days": 7.0, "keep_jobs": 200,
+            "starve_minutes": 10.0, "fresh_seconds": 60.0, "log_mb": 5.0, "minutes": 60.0, "timeout": 30.0, "cache_days": 14.0}
+
+
+def folder():
+	"""The queue's folder, made when missing; OSError when another user owns it."""
+	path = os.environ.get("SMK_QUEUE_DIR")
+	if not path:
+		isolated = P.env_state_dir() and not os.environ.get("SESSION_MASTER_STATE_ROOT")
+		path = os.path.join(home.STATE if isolated else P.state_root(), P.MACHINE_FOLDER, "queue")
+	os.makedirs(os.path.join(path, "logs"), mode=0o700, exist_ok=True)
+	if hasattr(os, "getuid"):
+		if os.stat(path).st_uid != os.getuid():
+			raise OSError("the queue folder belongs to another user: " + path)
+		if os.stat(path).st_mode & 0o077:
+			os.chmod(path, 0o700)
+	return path
+
+
+def path(*parts):
+	return os.path.join(folder(), *parts)
+
+
+def read(name):
+	return PC.state_files().read_json(path(name), {}, dict)
+
+
+def write(name, value):
+	PC.state_files().write_file(path(name), json.dumps(value, ensure_ascii=False))
+
+
+def _machine_config():
+	name = os.environ.get("SMK_QUEUE_SETTINGS")
+	if name:
+		return PC.state_files().read_json(name, {}, dict).get("machine")
+	config = home.CONFIG
+	try:
+		if home.config_changed():	# the service reads an edited machine list without a restart
+			from smk.project import config as project_config
+			config = project_config.load_config(home.PROJECT, home.KIT_DIR)
+	except Exception:
+		pass
+	return config.get("machine")
+
+
+def own_settings():
+	"""(runners, queue settings) of this project's config, both empty when it names no machine."""
+	raw = _machine_config()
+	raw = raw if isinstance(raw, dict) else {}
+	rows = raw.get("runners") if isinstance(raw.get("runners"), list) else []
+	runners, seen = [], set()
+	for row in rows:
+		if not (isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] and row["name"] not in seen):
+			continue
+		ssh = row.get("ssh")
+		if ssh is not None and not (isinstance(ssh, list) and ssh and all(isinstance(a, str) for a in ssh)):
+			continue
+		if ssh is None and not row.get("local"):
+			continue
+		seen.add(row["name"])
+		runners.append(row)
+	runners.sort(key=lambda r: _number(r.get("order"), 100))
+	return runners, raw.get("queue") if isinstance(raw.get("queue"), dict) and runners else {}
+
+
+def _number(value, default):
+	return value if type(value) in (int, float) and 0 <= value <= 1e12 else default
+
+
+def settings():
+	"""(runners, queue settings with defaults): this project's, else those the project with a machine list published."""
+	runners, extra = own_settings()
+	if not runners:
+		shared = read("runners.json")
+		runners, extra = shared.get("runners") or [], shared.get("queue") or {}
+	return runners, {k: _number(extra.get(k), v) for k, v in DEFAULTS.items()}
+
+
+# ---- the jobs ----
+
+def _empty():
+	return {"id": None, "next": 1, "paused": False, "paused_machines": [], "jobs": []}
+
+
+def load():
+	state = read("queue.json")
+	return state if isinstance(state.get("jobs"), list) else _empty()
+
+
+def update(change):
+	"""Change the queue under its lock: CHANGE(state) returns a value for the caller; an exception keeps the file as it was."""
+	result = []
+
+	def apply(state):
+		if not isinstance(state.get("jobs"), list):
+			state = _empty()
+		before = json.dumps(state, sort_keys=True)
+		state["id"] = state.get("id") or os.urandom(4).hex()
+		result.append(change(state))
+		return state if json.dumps(state, sort_keys=True) != before else None
+
+	PC.state_files().update_json(path("queue.json"), apply)
+	return result[0]
+
+
+def job(state, number):
+	return next((j for j in state["jobs"] if j["id"] == number), None)
+
+
+def finish(entry, state, code=None, why=None):
+	entry.update(state=state, exit_code=code, why=why, ended_ts=time.time(), cancel=False)
+
+
+def requeue(entry, why):
+	"""Put the job back for another attempt."""
+	entry.update(state="waiting", machine=None, run=None, unsure=False, exit_code=None, why=why, started_ts=None, ended_ts=None, cancel=False,
+	             attempt=entry["attempt"] + 1, waiting_since=time.time())
+
+
+def log_file(number):
+	return path("logs", "%d.log" % number)
+
+
+def log_text(number, limit=200000):
+	"""The last LIMIT bytes of a job's log as text."""
+	try:
+		with open(log_file(int(number)), "rb") as f:
+			f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
+			return f.read().decode("utf-8", "replace")
+	except (OSError, ValueError):
+		return ""
+
+
+def tidy(state, cfg):
+	"""Drop finished jobs, and their logs, beyond the age and number limits."""
+	old = time.time() - cfg["keep_days"] * 86400
+	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
+	needed = {n for j in state["jobs"] if j["state"] not in FINAL for n in j["after"]}
+	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in needed}
+	state["jobs"] = [j for j in state["jobs"] if j["id"] not in gone]
+	for number in gone:
+		try:
+			os.remove(log_file(number))
+		except OSError:
+			pass
+
+
+# ---- actions ----
+
+def action(name, number=None, machine=None):
+	"""cancel, give_up, retry, first (a job); pause_machine, resume_machine; pause, resume (the queue). Return a line; ValueError when impossible."""
+	def change(state):
+		if name in ("pause", "resume"):
+			state["paused"] = name == "pause"
+			return "queue %sd" % name
+		if name in ("pause_machine", "resume_machine"):
+			if machine not in [r["name"] for r in settings()[0]]:
+				raise ValueError("unknown machine: %s" % machine)
+			rows = set(state.get("paused_machines") or ()) - {machine}
+			state["paused_machines"] = sorted(rows | ({machine} if name == "pause_machine" else set()))
+			return "%s %s" % (machine, "paused: it starts no new job" if name == "pause_machine" else "resumed")
+		entry = job(state, number) if type(number) is int else None
+		if not entry:
+			raise ValueError("no such job: %s" % number)
+		if name == "cancel":
+			if entry["state"] in FINAL:
+				raise ValueError("job %d has ended" % number)
+			if entry["state"] == "waiting":
+				finish(entry, "cancelled")
+				return "job %d cancelled" % number
+			entry["cancel"] = True
+			if entry.get("unsure"):
+				return "job %d: its start on %s is not confirmed; it is cancelled when that machine answers (queue cancel %d --give-up does not wait)" % (
+					number, entry["machine"], number)
+			return "job %d: being cancelled" % number
+		if name == "give_up":
+			if entry["state"] not in ACTIVE or not entry.get("unsure"):
+				raise ValueError("job %d has no unconfirmed start to give up" % number)
+			where = entry["machine"]
+			finish(entry, "cancelled", why="given up: it may still run on %s" % where)
+			entry["unsure"] = False
+			return "job %d given up. If its start reached %s, it may still run there, and a retry can then run it a second time" % (number, where)
+		if name == "retry":
+			if entry["state"] not in FINAL:
+				if entry.get("unsure"):
+					raise ValueError("job %d has not ended: its start on %s is not confirmed. Retry when that machine has answered, or give the "
+					                 "start up with queue cancel %d --give-up" % (number, entry["machine"], number))
+				raise ValueError("job %d has not ended" % number)
+			requeue(entry, None)
+			entry.update(lost=0, tries=0, after=[])
+			return "job %d waits again" % number
+		if name == "first":
+			if entry["state"] != "waiting":
+				raise ValueError("job %d does not wait" % number)
+			others = [j["priority"] for j in state["jobs"] if j is not entry and j["state"] == "waiting"]
+			entry["priority"] = max([p + 1 for p in others] + [entry["priority"]])
+			return "job %d goes first" % number
+		raise ValueError("unknown action: %s" % name)
+
+	return update(change)
+
+
+# ---- the view ----
+
+def _iso(stamp):
+	return timefmt.format_local(stamp) if stamp else None
+
+
+def view():
+	"""The object of `queue status --json` and of GET /api/v2/queue."""
+	from smk.jobqueue import plan
+	runners, cfg = settings()
+	state, seen = load(), read("machines.json")
+	rows = plan.machines(runners, state, seen.get("machines") or {}, cfg)
+	orders = plan.plan(state, rows, cfg)
+	waiting = sorted((j for j in state["jobs"] if j["state"] == "waiting"), key=plan.order)
+	running = [j for j in state["jobs"] if j["state"] in ACTIVE]
+	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
+	now = time.time()
+	jobs = []
+	for j in running + waiting + ended[:30]:
+		refused = plan.refused(j, rows)
+		tail = log_text(j["id"], 4000).rstrip() if j["state"] != "waiting" else ""
+		why = orders["why"].get(j["id"]) if j["state"] == "waiting" else j.get("why")
+		jobs.append({"id": j["id"], "title": j["title"], "project": j["project"], "task": j["task"], "agent": j["agent"], "state": j["state"],
+		             "machine": j["machine"], "allowed": [m["name"] for m in rows if m["name"] not in refused],
+		             "refused": [{"machine": k, "why": v} for k, v in refused.items()], "needs": j["needs"], "cpus": j["cpus"],
+		             "mem_gb": j["mem_gb"] if math.isfinite(j["mem_gb"]) else None, "priority": j["priority"], "after": j["after"], "waiting_for": why,
+		             "position": waiting.index(j) + 1 if j["state"] == "waiting" else None, "attempt": j["attempt"],
+		             "exit_code": j["exit_code"], "added": _iso(j["added_ts"]), "started": _iso(j["started_ts"]), "ended": _iso(j["ended_ts"]),
+		             "expected_s": int(j["minutes"] * 60) if math.isfinite(j["minutes"] * 60) else None, "log_tail": "\n".join(tail.split("\n")[-5:]) or None})
+	day = now - 86400
+	return {"now": _iso(now), "paused": bool(state.get("paused")), "service": service_alive(),
+	        "machines": [{k: v for k, v in m.items() if not k.startswith("_")} for m in rows], "jobs": jobs,
+	        "counts": {"waiting": len(waiting), "running": len(running),
+	                   "done_24h": sum(j["state"] == "done" and (j["ended_ts"] or 0) > day for j in ended),
+	                   "failed_24h": sum(j["state"] == "failed" and (j["ended_ts"] or 0) > day for j in ended)}}
+
+
+def lock_service():
+	"""The held service lock (an open file), or None while a service runs."""
+	f = open(path("service.lock"), "a+")
+	if PC.lock_try(f):
+		return f
+	f.close()
+	return None
+
+
+def service_alive():
+	f = lock_service()
+	if f:
+		PC.lock_un(f)
+		f.close()
+	return f is None

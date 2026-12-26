@@ -37,6 +37,34 @@ def check_model(provider, kind, model):
 			raise ValueError(f"light models are disabled for {provider} {kind} jobs")
 
 
+def kind_effort(provider, kind, config):
+	"""The effort of agent_kind_efforts.<provider>.<kind> ("" = none set)."""
+	setting = config.get("agent_kind_efforts", {})
+	kinds = setting.get(provider, {}) if isinstance(setting, dict) else None
+	if not isinstance(kinds, dict) or not isinstance(kinds.get(kind, ""), str):
+		raise ValueError("agent_kind_efforts must map providers to {job kind: effort}")
+	return kinds.get(kind, "")
+
+
+BRIEF_REASON = re.compile(r"\(reason: (.+)\)\s*$")
+
+
+def model_reason(provider, model, requested, option, brief_line):
+	"""-> (reason, tier) of a top or deep MODEL, ("", None) for other tiers. The reason is OPTION (--model-reason) or the
+	"(reason: ...)" of the brief's MODEL line BRIEF_LINE; ValueError without one of 20 to 500 characters."""
+	P = home.P
+	requested = (requested or "").strip().lower()
+	tiers = P.model_tiers(home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))
+	tier = requested if requested in ("top", "deep") else P.premium_tier(model, provider, tiers) if model else None
+	if not tier:
+		return "", None
+	named = BRIEF_REASON.search(brief_line or "")
+	reason = " ".join((option or (named[1] if named else "")).split())
+	if not 20 <= len(reason) <= 500:
+		raise ValueError(f"{tier} models need --model-reason TEXT (20 to 500 characters), or a brief whose MODEL line has (reason: ...)")
+	return reason, tier
+
+
 def import_session(provider, work):
 	"""Recover a pre-registry session from an explicitly selected work folder. Never execute shell assignments."""
 	path = work / "session.env"
@@ -86,6 +114,11 @@ def check_copy(text, target, root, work, index, status, job, key="home"):
 		text = text.replace(f"{os.path.basename(home.REPO)} repo {home.REPO}.", "")
 		text = text.replace(f"coordination project {home.REPO} holds the status file, registry and hard rules", "")
 	text = text.replace("Read " + os.path.join(home.REPO, submod("hard_rules").rules_file()) + " first", "")
+	for name in (None, key):	# the rules files that a brief names by design
+		for path, _kinds, _files in (submod("hard_rules").areas(name or "home") or {}).values():
+			text = text.replace(path, "")
+		if submod("hard_rules").areas(name or "home") is not None:
+			text = text.replace(submod("hard_rules").rules_path(name or "home"), "")
 	text = PC.posix_path(text)
 	if key != "home":	# the brief of an added project names its folder, its hard rules and the reports of its jobs by design
 		text = text.replace("%s repo %s (" % (os.path.basename(target), PC.posix_path(str(target))), "").replace(PC.posix_path(submod("hard_rules").rules_name(key)), "")
@@ -105,8 +138,9 @@ class QuotaRefused(ValueError):
 
 
 def quota_snapshot(provider):
-	"""Refresh the short Gemini window on each invocation, respecting cache-only mode."""
-	return submod("provider_quota").probe_provider_quota(provider, home.STATE, home.CONFIG, force_refresh=provider == "gemini")
+	"""Probe the quota, anew for a provider with a short window, respecting cache-only mode."""
+	refresh = home.P.get_provider(provider).QUOTA_ALWAYS_REFRESH
+	return submod("provider_quota").probe_provider_quota(provider, home.STATE, home.CONFIG, force_refresh=refresh)
 
 
 def check_quota(provider):
@@ -114,13 +148,9 @@ def check_quota(provider):
 	quota = quota_snapshot(provider)
 	if quota.get("status") == "login_required":
 		raise ValueError(f"{provider}: {quota['detail']}")
-	if provider == "gemini":
-		for window in quota.get("windows") or [quota]:
-			if any(window.get(k) in ("gemini-5h", "5h") for k in ("slot", "window")):
-				pct = window.get("remaining_pct")
-				if pct is not None and pct < 5:
-					reset = window.get("resets_at") or "unknown"
-					raise QuotaRefused(f"Gemini 5h quota {pct:g}% remaining, launch refused below 5%. Reset time {reset}")
+	refusal = home.P.get_provider(provider).agent_quota_refusal(quota)
+	if refusal:
+		raise QuotaRefused(refusal)
 	remaining = quota.get("remaining_pct")
 	if remaining is None:
 		return quota

@@ -270,14 +270,36 @@ def temp_dir(prefix="kit-"):
 	return path
 
 
+# Every variable that names a state, cache, project, ledger or transcript folder (or file) that the kit or a host CLI reads.
+FOLDER_ENVS = (
+	"SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR", "CODEX_MASTER_DIR", "GEMINI_MASTER_DIR", "SESSION_MASTER_STATE_ROOT",
+	"SESSION_MASTER_RAG_DIR", "CLAUDE_RAG_DIR", "CODE_SEARCH_DB", "SESSION_MASTER_SEARCH_COPY", "SESSION_MASTER_SEARCH_PREFIX",
+	"SESSION_MASTER_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "CODEX_PROJECT_DIR", "GEMINI_PROJECT_DIR", "DEVIN_PROJECT_DIR",
+	"SESSION_MASTER_PROJECT_ID", "AGENT_ROOT", "SMK_AGENT_WORK", "TASK_LOOP_WORK_DIR", "FEEDBACK_DIR", "WRITE_GATE_FLAG",
+	"MASTER_LEDGER_FILE", "MASTER_QUESTIONS_FILE", "MASTER_TASKS_FILE", "SMK_QUEUE_DIR", "SMK_QUEUE_SETTINGS",
+	"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "COPILOT_HOME", "KIMI_CODE_HOME", "OLLAMA_MODELS", "SESSION_MASTER_OLLAMA_MODELS",
+	"CLAUDE_TRANSCRIPTS_DIR", "CODEX_TRANSCRIPTS_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR", "ANTIGRAVITY_BRAIN_DIR",
+	"SESSION_MASTER_CLAUDE_SESSIONS_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+)
+
+
 def isolate_home(folder):
 	"""Keep default and machine-wide state in the disposable test home, including for child CLIs."""
 	os.environ["HOME"] = os.environ["USERPROFILE"] = folder
-	for key in ("SESSION_MASTER_STATE_ROOT", "SMK_AGENT_JOB", "SMK_AGENT_RUN"):
+	for key in (*FOLDER_ENVS, "SMK_AGENT_JOB", "SMK_AGENT_RUN"):
 		os.environ.pop(key, None)
+	for key in ("APPDATA", "LOCALAPPDATA"):	# Windows: the profile folders follow the test home
+		if key in os.environ:
+			os.environ[key] = os.path.join(folder, key)
+	os.environ["SMK_TEST_ISOLATED"] = folder
 
 
-if os.path.basename(sys.argv[0]).startswith(("test-kit-", "live_")):
+# Each script that imports this file is isolated, whatever its name. The one that must see the caller's real state sets
+# `sys.SMK_TEST_USES_REAL_STATE = True` before the import (an attribute of its process only: children are isolated again).
+# A child of an isolated process keeps the home and state folders its parent gave it, unless it is a test file itself.
+if not getattr(sys, "SMK_TEST_USES_REAL_STATE", False) and (
+		os.path.basename(sys.argv[0]).startswith(("test-", "test_", "live_"))
+		or not os.path.isdir(os.environ.get("SMK_TEST_ISOLATED", ""))):
 	isolate_home(temp_dir("kit-test-home-"))
 
 

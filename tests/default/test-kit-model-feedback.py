@@ -264,7 +264,7 @@ class Feedback(unittest.TestCase):
 				self.assertNotIn("Start T1", hint())
 
 	def test_handoff(self):
-		"""Continue from a brief saved only in the work folder. The handoff counts as partial."""
+		"""Continue from a brief saved only in the work folder. The hand-off is no verdict."""
 		job = "handoff-20261215"
 		work = self.root / "work"
 		self.cmd("brief", job, "--work-dir", str(work), "--write", str(work / "brief.md"), "--kind", "code")
@@ -272,7 +272,8 @@ class Feedback(unittest.TestCase):
 		(self.docs / "agent-status" / (job + ".md")).write_text("STATUS: HANDOFF\n")
 		self.cmd("agent-done", job, "--tokens", "90")
 		self.cmd("agent-done", job, "--tokens", "90")
-		self.assertEqual(lf.runs(self.ledger)[0]["result"], "partial")
+		row = lf.runs(self.ledger)[0]
+		self.assertEqual((row.get("result"), row.get("verdict"), row["handover"]), (None, None, "handed off"))
 		self.cmd("brief", job, "--continue")
 		text = (self.kit / "briefs" / (job + "-continue.md")).read_text()
 		self.assertIn("work/brief.md", text)
@@ -280,7 +281,73 @@ class Feedback(unittest.TestCase):
 		(self.docs / "agent-status" / (job + ".md")).write_text("STATUS: DONE\n")
 		self.cmd("agent-done", job, "--tokens", "12", "--result", "good")
 		group, = json.loads(self.cmd("models", "--json"))
-		self.assertEqual((group["runs"], group["judged"], group["median_tokens"]), (2, 2, 51))
+		self.assertEqual((group["runs"], group["judged"], group["median_tokens"]), (2, 1, 51))
+
+	def registry(self, *entries):
+		"""Write the process registry: agent entries whose status files lie in the project."""
+		(self.state / "procs.json").write_text(json.dumps([dict(kind="agent", done=True, **e) for e in entries]))
+
+	def status(self, job, text):
+		"""Write the status file of JOB and return its path inside the project."""
+		(self.docs / "agent-status" / (job + ".md")).write_text(text)
+		return "docs/agent-status/" + job + ".md"
+
+	def group(self):
+		"""The only group of the models summary."""
+		group, = json.loads(self.cmd("models", "--json"))
+		return group
+
+	def test_handover_records(self):
+		"""Closing a handed-off job records no verdict and names the successor; a given verdict counts."""
+		first = self.status("first", "STATUS: HANDOFF\n")
+		self.registry(dict(agent="first", status=first), dict(agent="second", status=self.status("second", "x\n"), continues=[first]))
+		known = ("--model", "sonnet", "--kind", "code", "--tokens", "5")
+		self.cmd("agent-done", "first", *known)
+		row = lf.runs(self.ledger)[-1]
+		self.assertEqual((row.get("result"), row["handover"], row["note"]), (None, "continued", "continued by second"))
+		self.cmd("agent-done", "other", *known, "--result", "partial", "--note", "continued by next")
+		row = lf.runs(self.ledger)[-1]
+		self.assertEqual((row.get("result"), row["handover"], row["note"]), (None, "continued", "continued by next"))
+		self.assertEqual((self.group()["judged"], self.group()["handovers"]), (0, 2))
+		self.registry(dict(agent="third", status=self.status("third", "STATUS: HANDOFF\n")))
+		self.cmd("agent-done", "third", *known, "--result", "partial")
+		row = lf.runs(self.ledger)[-1]
+		self.assertEqual((row["result"], row["verdict"], row.get("handover")), ("partial", "given", None))
+		self.assertEqual((self.group()["judged"], self.group()["counts"]["partial"], self.group()["handovers"]), (1, 1, 2))
+
+	def test_old_handover_rows(self):
+		"""Old partial rows of a handover are recognised when read, without a change of the ledger."""
+		base = dict(model="sonnet", kind="code", result="partial")
+		lf.add_runs(self.ledger, [dict(base, agent="noted", note="continued by next"), dict(base, agent="filed"),
+		                          dict(base, agent="finished"), dict(base, agent="reasoned", note="tests were wrong"),
+		                          dict(base, agent="unknown"), dict(base, agent="moved", project_id="other")])
+		self.registry(*(dict(agent=name, status=self.status(name, text)) for name, text in (
+			("filed", "STATUS: HANDOFF\nnext agent\nSTATUS: DONE\n"), ("finished", "no STATUS: HANDOFF here\nSTATUS: DONE\n"),
+			("reasoned", "STATUS: HANDOFF\n"), ("moved", "STATUS: HANDOFF\n"))))
+		before = self.ledger.read_bytes()
+		group = self.group()
+		self.assertEqual((group["runs"], group["judged"], group["handovers"]), (6, 3, 3))
+		self.assertEqual(self.ledger.read_bytes(), before)
+
+	def test_handover_closes_note(self):
+		"""A note whose figures rested on handovers closes by itself; a note with real verdicts stays."""
+		with patch.dict(os.environ, self.env):
+			m = _kit_loader().load("feedback_master", str(self.kit / "master.py"), shared=True)
+			feedback = m._submod("model_feedback")
+			self.seed("sonnet", "partial", "partial", "partial")
+			feedback.maintain(False, time.time())
+			def last():
+				"""The newest note event."""
+				return json.loads(self.notes.read_text().splitlines()[-1])
+			self.assertEqual(last()["event"], "add")
+			self.assertTrue(feedback.maintain(True, time.time()) == [])
+			self.registry(*(dict(agent=str(i), status=self.status(str(i), "STATUS: HANDOFF\n")) for i in range(3)))
+			before = self.notes.read_bytes()
+			self.assertTrue(feedback.maintain(True, time.time()))
+			self.assertEqual(self.notes.read_bytes(), before)
+			feedback.maintain(False, time.time())
+			self.assertEqual((last()["event"], last()["status"]), ("done", "done"))
+			self.assertEqual(feedback.maintain(False, time.time()), [])
 
 	def test_foreign_model(self):
 		"""A model of another provider counts for neither the recommendation nor the note, unless the tiers serve it."""

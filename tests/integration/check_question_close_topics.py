@@ -113,10 +113,10 @@ def _data(f):
 			if title in line:
 				ledger_ids[title] = line.split()[0][1:]
 	f.cli("q-topic", ledger_ids["Still asked"], "Engines", check=True)
-	f.cli("q-topic", ledger_ids["Now waiting"], "Paint", check=True)
+	f.cli("q-topic", ledger_ids["Now waiting"], "Paint", "--new-topic", check=True)
 	f.cli("q-answer", ledger_ids["Now waiting"], "a", check=True)
 	f.cli("q-done", ledger_ids["Now closed"], "finished", check=True)
-	f.cli("t-topic", "1", "Workshop", check=True)
+	f.cli("t-topic", "1", "Workshop", "--new-topic", check=True)
 
 
 def _run():

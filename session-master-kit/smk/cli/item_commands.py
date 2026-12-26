@@ -3,6 +3,7 @@ import re
 import sys
 
 from smk.base import bounds
+from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
 from smk.cli import checks
 from smk.cli import options
@@ -27,7 +28,7 @@ def _check_lengths(*checks):
 		sys.exit(str(ex))
 
 
-_Q_ADD = ("--title", "--board", "--where", "--asked", "--default", "--supersedes", "--topic", "--approval", "--all-pictures", "--task",
+_Q_ADD = ("--title", "--board", "--where", "--asked", "--default", "--supersedes", "--topic", "--new-topic", "--approval", "--all-pictures", "--task",
           "--agent", "--session", "--model", "--source", "--category", "--blocks", "--batch", "--project", "--picture", "--newlines")
 _Q_WRITE = ("--newlines", "--ask", "--default", "--picture", "--project")
 
@@ -67,7 +68,7 @@ def cmd_q_action(name, args):
 def cmd_q_add(name, args):
 	"""q-add --title T [options] "QUESTION": add an open question to the questions file."""
 	usage = ('usage: master.py q-add --title "short title" [--board B] [--where "x,y"] [--asked YYYY-MM-DD] [--default a|TEXT] [--supersedes N]\n'
-	         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--topic LABEL] [--approval [--all-pictures]] [--picture PATH ...] "question"\n'
+	         '        [--task N[,N]] [--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category C] [--blocks N[,N]] [--batch ID] [--project NAME] [--topic LABEL [--new-topic]] [--approval [--all-pictures]] [--picture PATH ...] "question"\n'
 	         '(--title is required; nothing was added)')
 	actions = _actions(args, _Q_ADD)
 	pictures = options._picture_args(args, usage)
@@ -78,6 +79,9 @@ def cmd_q_add(name, args):
 	if "--all-pictures" in args:
 		args.remove("--all-pictures")
 		kw["all_pictures"] = True
+	new_topic = "--new-topic" in args
+	if new_topic:
+		args.remove("--new-topic")
 	pv = {k: options._opt(args, "--" + k, usage=usage) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
 	project = options._opt(args, "--project", usage=usage)	# 10.9.0: validated by q_add
 	question = _message_text(args)
@@ -96,7 +100,7 @@ def cmd_q_add(name, args):
 	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 	kw["pictures"] = pictures
 	_check_lengths(("question title", kw["title"], bounds.QUESTION_TITLE_MAX), ("question text", question, bounds.TEXT_MAX))
-	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, scripts=actions, **{k: v for k, v in kw.items() if v})
+	_submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, scripts=actions, new_topic=new_topic, **{k: v for k, v in kw.items() if v})
 
 
 def cmd_q_picture(name, args):
@@ -183,18 +187,27 @@ def cmd_q_read(name, args):
 
 
 def cmd_q_topic(name, args):
-	"""q-topic [--project NAME] | q-topic N "LABEL": list every topic ever used, or set the topic of a question."""
+	"""q-topic [--project NAME] | q-topic N "LABEL": list every topic ever used, or set the topic of a question.
+	REUSE a topic of the project; --new-topic only when none fits."""
+	new_topic = "--new-topic" in args
+	if new_topic:
+		args.remove("--new-topic")
 	project = options._opt(args, "--project")
 	if not args:
 		print(_submod("question_topics").listing(_submod("ledger")._project_arg(project) if project else None))
 	elif project or len(args) != 2 or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]):
-		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL"')
+		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic]')
 	else:
 		ledger, n = _submod("ledger"), checks.item_number(args[0])
 		if ledger.ledger_mode() and n not in ledger.question_threads(ledger.ledger_events(False)):
 			archived = n in ledger.question_threads(ledger.archived_question_events())
 			sys.exit(f"Q{n} is archived: its topic cannot be changed" if archived else f"Q{n} not found")
-		ledger.chat_write("set", n, topic=args[1])
+		label = args[1]
+		if ledger.ledger_mode() and label.strip():
+			topics = _submod("question_topics")
+			thread = ledger.question_threads(ledger.ledger_events(False))[n]
+			label = topics.reuse(topics.topic_arg(label), thread.get("project_id"), thread.get("project"), new_topic)
+		ledger.chat_write("set", n, topic=label)
 
 
 def cmd_q_list(name, args):
@@ -395,10 +408,13 @@ def cmd_t_add(name, args):
 
 
 def cmd_t_topic(name, args):
-	"""t-topic N "LABEL": set the topic of a task; "" removes it."""
+	"""t-topic N "LABEL": set the topic of a task; "" removes it. REUSE a topic of the project; --new-topic only when none fits."""
+	new_topic = "--new-topic" in args
+	if new_topic:
+		args.remove("--new-topic")
 	if len(args) != 2 or not re.fullmatch(r"[Tt]?[1-9][0-9]*", args[0]):
-		sys.exit('usage: master.py t-topic N "LABEL"')
-	_submod("ledger").t_topic(checks.item_number(args[0]), args[1])
+		sys.exit('usage: master.py t-topic N "LABEL" [--new-topic]')
+	_submod("ledger").t_topic(checks.item_number(args[0]), args[1], new_topic)
 
 
 def cmd_t_list(name, args):
@@ -502,8 +518,8 @@ def cmd_t_release(name, args):
 
 def cmd_t_pause(name, args):
 	"""t-pause N [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON] (and the same for t-resume): paused tasks stay open and are skipped by the task loop."""
-	usage = ('usage: master.py t-pause N [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON]' if name == "t-pause"
-	         else 'usage: master.py t-resume N | t-resume --project NAME | t-resume --unassigned')
+	usage = ('usage: master.py t-pause N[,N] [TN ...] [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON]' if name == "t-pause"
+	         else 'usage: master.py t-resume N[,N] [N ...] | t-resume --project NAME | t-resume --unassigned')
 	lg = _submod("ledger")
 	unassigned = "--unassigned" in args
 	args = [x for x in args if x != "--unassigned"]
@@ -516,12 +532,32 @@ def cmd_t_pause(name, args):
 		if (args and name == "t-resume") or (args and args[0].lstrip("Tt").isdigit()):
 			sys.exit(usage + "\n  --project replaces N")
 		lg.t_pause_project(project, " ".join(args), resume=name == "t-resume")
-	elif not args or not args[0].lstrip("Tt").isdigit() or (name == "t-resume" and len(args) != 1):
-		sys.exit(usage)
-	elif name == "t-pause":
-		lg.t_pause(int(args[0].lstrip("Tt")), " ".join(args[1:]))
 	else:
-		lg.t_resume(int(args[0].lstrip("Tt")))
+		numbers, spaced, joined = [], [], True	# spaced: numbers that could as well be the start of the reason
+		while args and re.fullmatch(r"[Tt]?[0-9]+(,[Tt]?[0-9]+)*,?", args[0]):
+			word = args.pop(0)
+			if not joined and word[:1] not in "Tt":
+				spaced.append(word)
+			numbers += [int(n.lstrip("Tt")) for n in word.split(",") if n]
+			joined = word.endswith(",")
+		if name == "t-pause" and (spaced or args and args[0].startswith(",")):	# a reason never pauses another task
+			sys.exit(f"t-pause: is {(spaced or args)[0]!r} a task number or part of the reason? Nothing was paused. Quote the whole reason "
+			         f'(t-pause 1 "2 days"), or name the tasks with commas or T (t-pause 1,2 REASON, t-pause 1 T2 REASON)\n{usage}')
+		if not numbers or (name == "t-resume" and args):
+			sys.exit(usage)
+		numbers = list(dict.fromkeys(numbers))
+		if len(numbers) == 1:
+			lg.t_pause(numbers[0], " ".join(args)) if name == "t-pause" else lg.t_resume(numbers[0])
+			return
+		failed = []
+		for n in numbers:	# one that cannot be paused does not stop the others
+			try:
+				lg.t_pause(n, " ".join(args)) if name == "t-pause" else lg.t_resume(n)
+			except (KitError, SystemExit) as ex:
+				failed.append(n)
+				print(f"T{n}: {ex}", file=sys.stderr)
+		if failed:
+			sys.exit(f"{name}: failed for " + ", ".join(f"T{n}" for n in failed))
 
 
 def cmd_t_amend(name, args):

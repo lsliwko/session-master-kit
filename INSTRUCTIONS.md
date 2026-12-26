@@ -13,23 +13,25 @@ This manual describes the current version of Session Master Kit: installation, d
 7. [Tasks and questions](#tasks-and-questions)
 8. [Agents, briefs and registry](#agents-briefs-and-registry)
 9. [Several projects in one local kit](#several-projects-in-one-local-kit)
-10. [Guard Git writes at home](#guard-git-writes-at-home)
-11. [Parallel working copies](#parallel-working-copies)
-12. [Master lock, inbox and handover](#master-lock-inbox-and-handover)
+10. [When a safety check cannot run](#when-a-safety-check-cannot-run)
+11. [Guard Git writes at home](#guard-git-writes-at-home)
+12. [Parallel working copies](#parallel-working-copies)
+13. [Master lock, inbox and handover](#master-lock-inbox-and-handover)
     - [Services of the master](#services-of-the-master)
     - [Several projects on one machine](#several-projects-on-one-machine)
-13. [Context limits and compaction](#context-limits-and-compaction)
-14. [Tokens and reports](#tokens-and-reports)
-15. [Search](#search)
-16. [Hooks](#hooks)
-17. [Plugins](#plugins)
-18. [Providers and quotas](#providers-and-quotas)
-19. [Foreground agent jobs](#foreground-agent-jobs)
-20. [Helper LLM (optional local model)](#helper-llm-optional-local-model)
-21. [Task loop and lease locks](#task-loop-and-lease-locks)
-22. [Dashboard](#dashboard)
-23. [Tests and development](#tests-and-development)
-24. [Known limits](#known-limits)
+    - [Job queue for several machines](#job-queue-for-several-machines)
+14. [Context limits and compaction](#context-limits-and-compaction)
+15. [Tokens and reports](#tokens-and-reports)
+16. [Search](#search)
+17. [Hooks](#hooks)
+18. [Plugins](#plugins)
+19. [Providers and quotas](#providers-and-quotas)
+20. [Foreground agent jobs](#foreground-agent-jobs)
+21. [Helper LLM (optional local model)](#helper-llm-optional-local-model)
+22. [Task loop and lease locks](#task-loop-and-lease-locks)
+23. [Dashboard](#dashboard)
+24. [Tests and development](#tests-and-development)
+25. [Known limits](#known-limits)
 
 ## Overview
 
@@ -37,7 +39,7 @@ Long sessions get expensive. Either the host compacts the context and the same s
 
 **Requirements:** Python 3.12+ (standard library only; see [Python version](#python-version)) and the programs of the OS base install (`ps`, `lsof`, `tasklist`/`taskkill`, `caffeinate`, `systemd-inhibit`, `bash`/`sh`). The kit needs no git, pip packages, node, curl or docker. It runs on macOS, Linux and Windows. OS-specific code is in `session-master-kit/smk/base/platform_compat.py` and `platform_optimise.py`.
 
-**Hosts:** 12 providers (Claude Code, Antigravity `agy` / Gemini CLI, GPT / Codex, Cursor, Devin Desktop / Windsurf, Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, Kimi Code, Ollama / local). Cross-session messages between sessions on one machine need the host's agent-messaging calls (Claude Code: `ListAgents` / `SendMessage`).
+**Hosts:** 12 providers (Claude Code, Antigravity `agy`, GPT / Codex, Cursor, Devin Desktop / Windsurf, Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, Kimi Code, Ollama / local). Cross-session messages between sessions on one machine need the host's agent-messaging calls (Claude Code: `ListAgents` / `SendMessage`).
 
 **Version numbers** (file `VERSION`, `master.py version`): MAJOR.MINOR.PATCH. MAJOR = breaking change (state formats, removed commands, hook configuration). MINOR = backward-compatible features. PATCH = fixes and documentation.
 
@@ -74,7 +76,7 @@ smk dashboard
 
 For a temporary environment use `uvx --from /path/to/session-master-kit smk setup .`. Once the package is published, `pipx install session-master-kit` and `uvx session-master-kit setup .` resolve it from a package index. Both console commands (`smk`, and the entry point of the wheel) use the same code; `smk --version` shows the packaged version. Inside a trusted project, `smk version` and the other master commands use the nearest installed `session-master-kit/master.py` up to the repository root. Setup and install use the packaged files. The wheel has no runtime dependencies. Build it from a clean checkout with `python3 -m pip wheel --no-deps .`.
 
-Setup detects candidate hosts from local CLI names and configuration directories. Review the listed paths before answering yes. The default answer for setup is no. A later master claim [installs and refreshes project hooks](#hooks) automatically, even if you skipped setup. `--dry-run` previews without writing and `--yes` approves the listed actions. Repeat `--provider` to replace detection with explicit choices among `claude`, `codex`, `antigravity`, `gemini-cli`, `cursor`, `windsurf`, `devin-desktop` and `copilot`. Before the list of changes, setup prints the resolved `State folder`, `Inbox` and `Copies` folders of the project (nothing is created). `python3 -I examples/tour.py` shows a task history from invented events, rendered like `t-trace`, without touching any folder.
+Setup detects candidate hosts from local CLI names and configuration directories. Review the listed paths before answering yes. The default answer for setup is no. A later master claim [installs and refreshes project hooks](#hooks) automatically, even if you skipped setup. `--dry-run` previews without writing and `--yes` approves the listed actions. Repeat `--provider` to replace detection with explicit choices among `claude`, `codex`, `antigravity`, `cursor`, `windsurf`, `devin-desktop` and `copilot`. Before the list of changes, setup prints the resolved `State folder`, `Inbox` and `Copies` folders of the project (nothing is created). `python3 -I examples/tour.py` shows a task history from invented events, rendered like `t-trace`, without touching any folder.
 
 The installer writes project-local hooks only. It preserves unrelated settings and existing options for matching commands. It refuses malformed JSON, conflicting template versions and linked settings paths. An existing file is backed up as `<file>.old-<time>.bak` in the [side folder](#side-files) of its folder, with the same access rights. Keep backups private. To undo a merge, restore the backup or remove only the newly added entries. Review hooks in the host before trusting them. Setup leaves host trust and global configuration untouched.
 
@@ -96,7 +98,7 @@ Use a trusted update source. The downloaded installer runs with your permissions
 
 **Preview first.** Run `python3 -I <kit checkout>/session-master-kit/master.py install <project> --dry-run`. Review the file list, any planned ledger conversion, local ignore rules and optional hook entries. For upgrades the preview shows the proposed notes path, new blocking hook requirements and up to four release highlights without writing the file.
 
-Omit `--dry-run` to apply the file changes immediately. `install` runs without prompting and merges compaction hooks into existing Antigravity and Gemini CLI settings. For an interactive preview that includes merging hooks, use `installer.py setup <project>`.
+Omit `--dry-run` to apply the file changes immediately. `install` runs without prompting and merges compaction hooks into existing Antigravity settings. For an interactive preview that includes merging hooks, use `installer.py setup <project>`.
 
 **Review project plugin drift.** The preview compares current project files with the checkout's examples and lists absent optional examples. `claim` uses the example hashes saved by the last successful install and reports missing plugins only when configured or recorded as installed. Both skip exact matches and report local files, edits and outdated copies. An outdated file matches an earlier example. An unknown baseline calls for manual comparison. **Save any local edits to `session-master-kit/plugins/task_progress.py` before upgrading.** When this plugin is enabled at its standard path, the installer replaces a differing file with the shipped version, including when you edited it. The dry run previews the replacement. Installation warns before and after replacing the file and keeps no backup after success. Reapply any needed customizations to the updated plugin.
 
@@ -111,6 +113,7 @@ Omit `--dry-run` to apply the file changes immediately. `install` runs without p
 5. Paste [Project rules to paste](#project-rules-to-paste) into the project's `AGENTS.md` or `CLAUDE.md`, and the [Session start](#session-start) lines into the project's start skill or handover instructions.
 6. **Dashboard icon.** The first install looks for the project's own icon and saves it as `dashboard.favicon` in `session-master-kit/session-master-config.json`; the install output names the file (`--dry-run` shows the choice without saving). The search covers the project folder to depth 6 and at most 20,000 entries, in this order: files named `favicon.*`, then `apple-touch-icon`, `app-icon`, `icon` and `logo` (also with a size suffix), then other names containing `icon` or `logo`; for equal names the project root comes before `public`, `static`, `assets`, `docs`, `resources`, `app` and similar folders, and those before other folders. SVG, PNG and ICO files up to 256 KB are considered; a square picture of 32 to 512 px beats other sizes, and for equal names SVG beats PNG and PNG beats ICO. Hidden, dependency, build, cache and backup folders, the kit folder and links out of the project are skipped. When nothing is found or several candidates tie, nothing is saved and the output lists the candidates. An existing `dashboard.favicon` is never replaced, and upgrades do not search again. To choose another icon, set `dashboard: { favicon: "path/in/project.png" }` (png, ico or svg; relative to the project or absolute) and restart the dashboard; the browser may keep the old icon for up to a day. **Installing agent:** when the output says that no icon was found, look through the project yourself (README, web manifests, `package.json`, application resources), pick the picture the project uses as its icon and set `dashboard.favicon` to it; if there is none, leave the setting out.
 7. Optional: project features as plugins in `session-master-kit/plugins/` (see [Plugins](#plugins)).
+8. General tools come with the install in `session-master-kit/tools/` (command log, moving files with their references, cloning identical files, keep-awake, CI logs); [their README](session-master-kit/tools/README.md) names the settings. Do not edit them: an upgrade installs the kit's version again, and own behaviour goes into a plugin.
 
 ### Handover skill
 
@@ -133,7 +136,7 @@ State lives in `~/.cache/claude-master/<project folder name>/`. `claim` and `ins
 The file is `session-master-kit/session-master-config.json` (JSON5; the older names `session-master.json` and `session-master.example.json` and the location `.claude/` are still read). `.claude/` is read first, then `session-master-kit/`; keys of the later file replace the same keys of the earlier one. In each folder the first existing of the three names is used. Every key is optional. The main keys:
 
 - `protected_files`: files only the master writes (default `docs/handover.md`, the questions file, the tasks file and `docs/ledger.jsonl`), under any spelling of their path (letter case on a case-insensitive disk, links, a second mount point).
-- `general_settings.ollama_embed_model` defaults to `qwen3-embedding:4b-q8_0` when omitted, including on upgrade. With Ollama enabled, the dashboard uses the installed model over loopback for Questions search and background indexing of questions. With semantic search for docs on, it also indexes the Markdown in `docs/`. The kit never downloads the model.
+- `general_settings.ollama_embed_model` defaults to `qwen3-embedding:4b-q8_0` when omitted, including on upgrade. With Ollama enabled, the dashboard uses the installed model over loopback for Questions search and background indexing of questions. With semantic search for docs on, it also indexes the Markdown in `docs/`. The kit never downloads the model. Background indexing runs only while a dashboard page is open and shown; changes made meanwhile are indexed when a page is back. Each embedding request asks the server to keep the model loaded for `general_settings.ollama_embed_keep_alive` (default `"30s"`, `""` = the server's default).
 - **SQLite → Semantic search for docs** and **Semantic search for Questions** control each source independently (`general_settings.semantic_docs` and `general_settings.semantic_questions`). Questions default to on, docs to off. Each adds semantic matches when available. Keyword search is always on.
   - **Why docs are off.** Speed: on a real project a docs search took 0.36 s with semantic matches and 0.10 s without. With docs off nothing embeds docs in the background and the daily document consolidation finds nothing to compare. Vectors already cached stay, and `doc-search.py q "question" --hybrid` uses them for one search.
   - **Upgrading with Ollama enabled?** To keep keyword search only, set `ollama_embed_model` to `""` before upgrading. Saved settings under **Providers → Ollama → Questions and docs embedding model** override the file. A saved blank disables embeddings and a custom model stays selected. A `true` or `false` set for either switch is kept. Where `semantic_docs` was never set, docs search uses keywords only.
@@ -266,11 +269,14 @@ All commands run as `python3 -I session-master-kit/master.py CMD ...`. "Master" 
 | Command | Who | What |
 |---|---|---|
 | `claim NAME` | new master | Verify the host process, take the lock and review active sessions and unread posts. Use a distinct session name. Older live masters are listed under the title the host shows for them (Claude Code: the `name` of `~/.claude/sessions/PID.json`; override the folder with `SESSION_MASTER_CLAUDE_SESSIONS_DIR`), followed by the name they claimed with |
-| `status` | anyone | Process state, fence and older sessions |
-| `who --me NAME` | anyone | Return the owner. If the old process is gone, name the youngest detectable project session as the one that would be elected; `who` writes nothing (lock, fence counter and guard file stay as they are), the election is recorded by `claim` (`--me` claims when the caller is that session) or the first protected write. Exit 1 = no session, 3 = elected but unnamed, 4 = verification failed |
+| `status` | anyone | Process state, fence, older sessions and open Antigravity / agy chats with their sub-agents |
+| `who --me NAME` | anyone | Return the owner. If the old process is gone, name the youngest detectable project session as the one that would be elected; `who` writes nothing (lock, fence counter and guard file stay as they are), the election is recorded by `claim` (`--me` claims when the caller is that session) or the first protected write. Exit 1 = no session, 3 = elected but unnamed, 4 = verification failed. Without `--me`, open Antigravity / agy chats are listed on stderr |
 | `am-i` | anyone | Exit 0 = no conflicting owner. Confirm the named owner with `who` before treating it as a claim |
 | `post --from NAME "TEXT"` (`--to B`) | non-master | Durable copy of a report or question. `--from` defaults to the verified master name for the master itself; the master's own post waits in the inbox |
 | `inbox [--for B] [--full]` / `ack N` | master | Unread posts / mark handled up to N, never a post above N. The master's own posts are not unread; 3 or more posts from one sender that differ only in `Tn` fold into one line |
+| `listen [--quiet SECONDS] [inbox-wait options]` | master | The listener: `inbox-wait` that also reports agents. See [The listener](#the-listener). |
+| `agent-tell JOB "TEXT"` \| `--file F` \| `--list` | master | A message (at most 8000 characters) to a running `agent-run` job; `--list` shows when it arrived. |
+| `agent-mail` | agent | Print the messages of the master not read yet. |
 | `inbox-wait [--pid N] [--hours 2] [--other-after S] [--every 5]` | master | Wait in a background shell until the session PID (default: the master lock's) is idle and has posts to deliver, then print all unread ones: dashboard posts, STOP, service failures and allowance or disk alarms count at once, other posts `--other-after` seconds after the first unread one (default: `task_loop.wake_batch_seconds`, see [Collected wake-ups](#collected-wake-ups); 600 when that is 0). A post that was delivered and is still unread comes again after 600 seconds. When `--hours` ends, unread posts not delivered yet are printed at once. Exit 0 posts, 3 nothing within `--hours`, 4 the session ended; start it again after each wake. |
 | `fence`, `archive-state` | master | Monotonic fencing tokens (a stale supplied fence is rejected); archive old ledger records while keeping the `T<n>` / `Q<n>` watermarks and monthly stats rollups |
 | `lock-files JOB PATH...`, `unlock-files JOB`, `file-locks` | any | Advisory file claims between agents. `master.py hook` enforces them; the end of the agent releases them (`agent-done`, final STATUS line, `archive`, session gone) |
@@ -282,7 +288,7 @@ All commands run as `python3 -I session-master-kit/master.py CMD ...`. "Master" 
 | Command | Who | What |
 |---|---|---|
 | `proc-add --from NAME PID "what" [--log F] [--status F]` | anyone | Register a long-running process (PID and start time, so reused PIDs are detected) |
-| `agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES \| --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]` [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]` | anyone | Run a [foreground agent job](#foreground-agent-jobs) and print the exit code, token count and report |
+| `agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--context-limit N\|research\|max] [--model-reason TEXT] [--limit MINUTES \| --no-runtime-limit] [--startup-timeout SECONDS] [--run-id ID]` [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full] [--detach]` | anyone | Run a [foreground agent job](#foreground-agent-jobs) and print the exit code, token count and report |
 | `agent-add --from NAME AGENT "what" --status F [--task N[,N]] [--device NAME]... [--est DURATION] [--context-limit N\|research\|max] [--work-dir DIR \| --no-work-dir]` | anyone | Register a sub-agent. `--context-limit` is required with a top or deep `--model` (see [Context cap for sub-agents](#context-cap-for-sub-agents)). With the task progress plugin, `--est` sets the estimate of the linked tasks that have none, and one hint line names a linked task without an estimate. A task number that does not exist gives a warning, not a refusal. With `tooling.agent_cache_dir` set (or `--work-dir`), `agent-add` and `brief` create `<root>/AGENT` and record it as `work_dir` |
 | `agent-device JOB NAME` or `agent-device JOB --clear` | anyone | Add a manual device to this run or clear all its manual tags. Automatic tags remain visible. |
 | `agent-done AGENT [--tokens N --model M --kind K] [--task N[,N]] [--seconds S \| --duration-ms MS] [--files F --plus P --minus M --assets A]` | master | Finish an agent, write the token ledger line and the task events. See [Tokens and reports](#tokens-and-reports) |
@@ -339,6 +345,8 @@ See [Tasks and questions](#tasks-and-questions) for the commands.
 
 ### Reports and tokens
 
+`perf [--days N] [--json]`: see [Speed log](#speed-log).
+
 `report`, `tokens`, `t-tokens`, `context-tune`, `compact-ready`: see [Tokens and reports](#tokens-and-reports) and [Context limits and compaction](#context-limits-and-compaction).
 
 ### Working copies, helper, plugins, install
@@ -356,6 +364,7 @@ See [Tasks and questions](#tasks-and-questions) for the commands.
 | `maintenance [--dry-run] [--part NAME[,NAME]]` | master (`--dry-run`: anyone) | [Periodic maintenance](#periodic-maintenance) |
 | `recurring [list]`, `recurring dry-run [ID]`, `recurring run ID` | master (`list`, `dry-run`: anyone) | [Recurring tasks](#recurring-tasks) |
 | `heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS \| --no-wait] -- COMMAND...`, `heavy start`, `heavy end`, `heavy list`, `machine [--json]` | anyone | [Several projects on one machine](#several-projects-on-one-machine) |
+| `queue add\|status\|show\|log\|wait\|cancel\|retry\|first\|pause\|resume\|machines\|test\|start\|stop` | anyone | [Job queue for several machines](#job-queue-for-several-machines) |
 | `helper status [--json]`, `helper ask ...`, `helper index [--docs] [--code] [--limit N]` | anyone | [Helper LLM](#helper-llm-optional-local-model) |
 | `plugins [--check]` | anyone | Loaded, failed, skipped and disabled plugins with versions and registrations; `--check` exits 1 on any problem |
 | `install PROJECT [--dry-run] [--prune] [--no-self-test]` | user | Install or upgrade the kit (run from a kit checkout), test it, put the previous version back when it does not work |
@@ -493,6 +502,8 @@ The **Project** selector uses the task project list. When a project filter is ac
 
 Enter an optional **Topic** when asking a question, or edit it in the conversation and select **Save topic**. The Questions panel is one flat list in six classes: green **Answered** (unread reply); blue **Answer** (your decision); other open questions unread; other open questions read; those you wrote or answered that the master has not handled (every row marked **not handled yet**); closed. Inside a class the newest status change comes first (ask, answer, message, reply, reopen, close, handled; not reading, bookmarking or editing title or topic). Search results and the last search keep the search order. **Bookmarks only**, project and quick filters only hide rows. Opening a question marks it as read. A row has a reply as soon as the master has written the latest message: a reply, a reply with `--ask`, or a question the master opened with `q-add`. Its button reads **Answered**, green until the reply is read, then blue. While a decision is yours the button is a blue **Answer** (an unread reply to something you wrote stays **Answered** until you open it), the row also shows **Needs your choice**, keeps its options and default, and stays in `q-list` and the waiting queue. A new author message returns the question to **Waiting for master**. The row limit never cuts the first two classes. The **Export decisions** checkbox is off by default and stands beside the topic in the conversation dialog. Turn it on to generate a Markdown file in the `decisions` folder inside the docs folder of the topic's project (`docs/decisions/` unless the project sets `docs`; created when needed) and refresh it whenever the conversation changes. The file includes answered turns and their prompts, including archived questions. Pending prompts and supersession notices are omitted.
 
+**Reuse topics.** The topic fields of the page offer the topics of the project, and a new one can always be typed there. On the command line (`q-add --topic`, `q-topic`, `t-topic`) a label the project does not have yet is refused: the command lists the project's topics with their question counts, closest first, and writes nothing. Reuse one of them. Only when none fits, repeat the command with `--new-topic`. A label that differs from an existing one only in case or spaces is stored as the existing one. The first topic of a project needs no flag. A topic added or emptied appears in or leaves the Topic selector with the next refresh of the Questions panel.
+
 The kit chooses a filename using the lowest question number when you first enable export, such as `decisions-Q12.md`. It uses a free numbered suffix if the candidate belongs to another file. The name stays fixed as questions join or leave. The next write of an export that an earlier version put at the project root writes it to the decisions folder and removes that one root file, once, and only if it carries the export's ownership marker. A decisions folder that leads into another registered project is refused. Files are built in the kit's state folder and published whole (in the decisions folder only when the state folder is on another volume or mount; a file left by a stopped write is removed at the next one). Settings stored under an old name or alias of a listed project follow their topic, whether or not the projects have folders. A project without a folder shares the home folder: its settings follow it there only while every question of the topic is its own. When such a project gets a folder of its own, the next write there also removes the export's earlier copy from the folder it shared, if that folder is still a listed project's. While questions of the topic are still stored with that folder, the copy stays and a warning names it. With several project folders, settings stored under `home` or an unlisted label follow the one project that has the topic and holds the export's own file. When that is not exactly one, settings under `home` serve the home project's topic. With project names only, settings stored under `home` serve the home project's topic while no other project uses the label. The first question write of any topic also writes the exports found this way.
 
 Of several old settings for one topic, the topic's own are used first, then an enabled one before a disabled one, then the one whose file was written last. A warning names an enabled one that is left over, until the checkbox is set again. When nothing tells which project enabled an export, or its question moved to another project and left the old topic empty, the settings stay where they are and are not written; a warning beside the checkbox of the topics they could belong to names the label they are stored under, until export is set there. An export never turns itself on in a project. One-off exports and other files stay where they are. Changing the last question's topic to a new label in the same project renames the topic and keeps the export. Moving a question to an existing topic updates both topics according to their own settings. Turning export off leaves the file in place. Turn it back on to resume writing to that file. A warning beside the checkbox reports write failures. The conversation is saved and the next change to the topic retries the export.
@@ -521,12 +532,12 @@ The ledger records author conversations as `ask`, `reply`, `followup` and `close
 
 | Command | What |
 |---|---|
-| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME --task N[,N] --topic LABEL --approval [--all-pictures] --picture PATH ...] "QUESTION"` | New question. `--title` is required. Without `--project`, the label follows the same defaults as `t-add`. `--supersedes N` adds the question and moves Q N to Answered as "superseded by Q<new>" (a warning when Q N is not open). Picture approval takes one to three distinct pictures and requires a choice unless `--all-pictures` is set. |
+| `q-add --title T [--board B --where "x,y" --asked D --default D --supersedes N --project NAME --task N[,N] --topic LABEL [--new-topic] --approval [--all-pictures] --picture PATH ...] "QUESTION"` | New question. `--title` is required. Without `--project`, the label follows the same defaults as `t-add`. `--supersedes N` adds the question and moves Q N to Answered as "superseded by Q<new>" (a warning when Q N is not open). Picture approval takes one to three distinct pictures and requires a choice unless `--all-pictures` is set. |
 | `q-handled N[,N] [NOTE]` | Record that the master has acted on the answers to these questions. `claim`, `status-all` and `q-list` show up to ten unhandled answers, newest first. Dashboard answers and answers recorded with `q-answer` start unhandled and post to the inbox. Use `q-handled` after acting on them. An inbox acknowledgement marks the post read. Reopening or asking again retires the previous answer. Tracking covers answers saved in ledger mode by the installed version. The command reports newly handled answers separately from unchanged ones. A repeat leaves the original note intact. If any number lacks a current tracked answer, the entire batch is refused. |
 | `q-list --master [--full] [--project NAME]` | List pending master replies. Use `--unassigned` instead of a project label to select unassigned questions. |
 | `q-reply N [--project NAME] [--ask [--default a\|TEXT]] [--picture PATH ...] "RESPONSE"` | Reply as master. Use `--ask` to request an answer and supply a project if the choice was left to the master. `--picture` names pictures that are new in this round. |
 | `q-reopen N [--default TEXT] [--picture PATH ...] ["QUESTION"]` | Ask the author for more detail after an answer. `--picture` names pictures that are new in this round; with no text it reopens with the pictures only. |
-| `q-topic [--project NAME]` / `q-topic N "LABEL"` | List every topic ever used, closed and archived questions included, per project: number of questions, last use and two titles. With a number, set the topic of that question (`""` removes it). A question without a topic keeps none until the master sets one; its inbox line names this command. |
+| `q-topic [--project NAME]` / `q-topic N "LABEL" [--new-topic]` | List every topic ever used, closed and archived questions included, per project: number of questions, last use and two titles. With a number, set the topic of that question (`""` removes it). Reuse an existing topic; `--new-topic` only when none fits. A question without a topic keeps none until the master sets one; its inbox line names this command. |
 | `q-read N [--undo]` | Mark the latest master message read, or clear the author's receipt with `--undo`. The turn and inbox are unaffected. |
 | `q-list [--all\|--full] [--project NAME] [--unassigned]` | Questions awaiting the author. `--all` includes both directions and closed items. The author queue ends with `ASK NEXT` = the least recently asked; ask it again after every closed demo or review, then `q-asked N` |
 | `q-asked N [--reason TEXT]` | Record that Q N was asked again |
@@ -552,7 +563,7 @@ Question rules:
 - **Pictures by round.** A question is a chat; a round starts with the master message that follows the author's latest answer. The dialog shows only the pictures that are new in the newest round and loads no others. A line "Earlier pictures (N)" opens the rest on demand. A picture is new when its path and content were not part of the question at that answer, when it was overwritten with different content (a touched copy with equal content is not new), or when `--picture` names it in `q-reopen`, `q-reply`, `q-picture` or `q-note`, or `--picture` / `--add-picture` in `q-edit` after that answer. The first round shows everything, and while the author's answer is the last message the round they answered stays visible. A round without new pictures shows only the earlier line. Every question event records the pictures at that moment (relative path, size, content hash) as `snap`. Events without it fall back to the file modification time against the time of the author's latest earlier answer. Picture-approval questions always show every option.
 - Question fields: `[--agent JOB] [--session NAME] [--model ID] [--source chat|demo|review|agent-report] [--category taste|story|technical|rules|spend|release] [--blocks N[,N]]`. The session comes from the master lock, the model from `MASTER_MODEL` or config `master_model` when not given; `asked_at` is recorded; `q-answer` records `answered_at`. `--blocks N` starts an automatic author wait on task N until `q-answer`.
 - `q-add --task N[,N]` records the one or several tasks the question comes from (`task` is a number for one task, a list for several). Views show `- Tasks: T1, T2`, `q-list` appends `tasks T1, T2`, `t-show N` prints `Open questions: Q..` linked through `--task` or `--blocks`, and `report --by questions` counts per task.
-- The Stop hook (`master.py stop-hook`) prints a `systemMessage` "q-add before asking" when the last assistant message has a line ending in "?" (outside code blocks and quotes) and no `Q<n>` anywhere. It does not block and reads only the transcript's tail.
+- The Stop hook (`master.py stop-hook`) prints a `systemMessage` "q-add before asking" when the last assistant message has a line ending in "?" (outside code blocks and quotes) and no `Q<n>` anywhere. A greeting or an open offer of help ("How can I help you today?", "Anything else?") is no question. It does not block and reads only the transcript's tail.
 
 ### Script buttons
 
@@ -645,6 +656,7 @@ A finding of a review (a fault or a missing test) is a record in the ledger with
 - `--repo PATH` names PATH as the work repo, keeps the status file, registry and hard rules in the coordination project (absolute paths) and skips the host project's pitfalls.
 - `--kind K[,K]`: the agent reads only the hard rules for its kinds of job. The brief then says `Run master.py rules --kind K` instead of "Read docs/hard-rules.md first (whole)"; start the agent with that line too. Without `--kind` the agent reads the whole file.
 - Tags in the hard-rules file: `[for: art, board]` anywhere on the first line of a rule or on a heading. The kinds are the task categories (`task_categories`, default `art, board, code, ui, story, voice, video, kit, test, docs, ops`). A rule's own tag wins, then the tag of the rule it belongs to (`8a` follows `8`), then the heading above it. A rule without any of these goes to every agent, and so does a tag with `all`, an unknown kind or no closing bracket. A tag inside `backticks` is ignored. After tagging, check the result with `rules --list`. `--kind` refuses an unknown kind (exit 2).
+- Split rules (optional): `hard_rules_areas` (`projects.KEY.hard_rules_areas`) names a folder such as `docs/rules`. The hard-rules file is then the short core that every job reads, and each `*.md` in the folder is one area. Its first heading says who gets it: `# Dashboard [for: ui] [files: dashboard*, *.css]` (no `[for:]` = every job, also when a job is picked by area name or file name; the kind `master` = the master's own). File names that differ only in case are refused. `--kind` takes kinds and area names, an unknown word gives every file, and `rules --area NAME` prints one area for work met on the way. A brief names the core and its area files. A brief that names none gets them at the start (`agent-run`, `brief-launch`) from the file names in the brief and task, or from `--rules a,b` of `agent-run`; the launcher prints what it chose. Keep each rule in one file.
 - Story, text and docs briefs use a short template with the linked task's instructions and prose checks. Use `--kind story` for a writing job without a categorized task.
 - For a ready native brief, `brief-launch JOB [--file FILE] [--provider P]` includes the placeholder check, validates model, effort, context, status and launch hook, reconciles registration and prints JSON with the provider and resolved tier. The host dispatches the checked `tool_input` using its native argument names. The post-tool hook can still update the entry. Use `brief-check JOB` alone for preflight. Both read the registered path or default brief and accept `--file FILE` for a custom preview.
 - In **Providers**, open **Model tiers** for a provider and choose how new agents start in this project (`general_settings.agent_launch_modes`). The launch preference saves immediately. **Save tiers** and **Use project defaults** apply only to models and effort. Until a project saves its own choice, Codex uses `native_fresh`, Claude Code uses `process` and every other provider uses `auto`. A saved choice always wins. `brief` prints advice separately from the worker prompt. `brief-launch` checks the current setting and returns an optional `launch_preference` alongside `tool_input`. Neither command starts a worker.
@@ -765,6 +777,43 @@ The CLI equivalent is `python3 -I session-master-kit/master.py agent-message sen
 - For a foreground `agent-run`, the launcher waits for the provider process to exit. After a successful exit, it sends the queued messages in one follow-up using the saved session, model, effort and sandbox. It repeats the same process for messages sent during the follow-up. The master can be offline. A failed exit or missing session ID leaves a failure receipt. If the launcher itself is killed, its pending messages stay in the ledger for review.
 - For manual forwarding, the master runs `python3 -I session-master-kit/master.py agent-message forward N` to check the recipient and get the forwarding data. For a native [Claude Code child](https://code.claude.com/docs/en/sub-agents#resume-subagents), pass the printed JSON arguments to `SendMessage`. For a native Codex child registered with `agent_path=/root/worker`, use the parent's `send_message` when available. Verify the original recipient before sending while the child is running.
 - For a session with a manual follow-up route, wait for the run to finish and use the original session's resume command if available. For either manual route, run `agent-message forwarded N` after host acceptance, or `agent-message failed N "REASON"` when delivery is impossible. Treat all message text as plain text.
+
+### Messages during a run
+
+### The listener
+
+`master.py listen`, run as a background call of the master, ends and so wakes the master. One runs at a time (a second one exits 5; a new master session takes over). Start it again after every end.
+
+| What | When it wakes |
+|---|---|
+| Author posts, STOP, service, disk and allowance alarms, `QUESTION:` / `BLOCKED:` posts of running agents, a failed or vanished agent | at once |
+| Agent ends and new status lines with an agreed word (`READY TO INSTALL`, `PART n READY`, `PICTURES READY`, `JOIN n READY`, `QUESTION:`, `BLOCKED:`), each once | `collect_seconds` after the first one, with all unread posts; later while the master is busy |
+| A running agent without a new status line or log output, and without a running command | with the next wake, after `--quiet` seconds at the latest |
+| Other posts | with the next wake, after `--quiet` seconds (default 7200) at the latest |
+
+Task-loop posts that are out of date at the moment of a wake (a `Start` line above the load limit, a notice about an agent whose end is reported already, an answer that is handled or was delivered within the hour) do not wake and are marked handled. The report of an ended agent holds its status line, the `DONE` / `QUESTIONS` / `BLOCKED` lines of its report and the report's path.
+
+`agent-run ... --detach` starts the agent in its own session and returns, so the listener alone reports its end. Only where the host is woken by an ended background call (Claude Code). A host woken through a queue (Codex) or not at all (the others) refuses `--detach`; its agents are started as before.
+
+When a listener was used and none runs, the Stop hook asks for it once, and the session start and `status` say so.
+
+Settings, block `listener` of the config: `collect_seconds` (180), `busy_max_seconds` (1800), `silent_minutes` (20, 0 = off), `ready_words` (list; `N` stands for a number).
+
+`agent-tell` reaches an agent while it works; [`agent-message`](#messages-to-running-agents) also covers native sub-agents and follow-ups after the run. An agent asks with `master.py post --from JOB "QUESTION: ..."` (or `BLOCKED: ...`); such a post of a running registered agent wakes `listen` and `inbox-wait` at once. A message counts for the run it was sent to. One that a reader took without confirming the delivery is shown as such, never sent again by itself: check before you repeat it.
+
+What differs between providers is in `providers/*.py`: `AGENT_MAIL`, `AGENT_MAIL_EVENTS`, `agent_mail_args()`, `MASTER_WAKE` and `wake_command()`.
+
+| Provider | Message to a running agent | Waking the master | Tested live |
+|---|---|---|---|
+| `claude` | hook after each tool call and at the end of the turn (`--settings` file of the run, added to the user's hooks) | a background `listen` that ends | delivery and wake yes (with the hook as first built; the kit form by tests only) |
+| `gpt` (Codex) | mailbox: the agent runs `agent-mail` between steps | `codex queue` (task-progress plugin) | mailbox yes (`gpt-6-luna`); the queue wake by tests only |
+| `gemini` | mailbox | reads the inbox, or a `listen` it starts itself | no |
+| others (no `agent-run`) | none: the default is the mailbox, used once they get `agent-run` | reads the inbox, or a `listen` it starts itself | no |
+
+- A mailbox agent reads only between its steps: one long command delays the message. Codex does not deliver `codex queue` messages into a running `codex exec`, and runs a hook only after the user trusted it.
+- With `agent_ground_rules` false the brief gets no lines about messages: write them in the brief for a mailbox provider.
+- A message that was never read is moved to `WORK/mail/late/` at the next run of the job.
+- An agent the session started itself is reported by `listen` only if it still runs 90 seconds after its `STATUS:` line, on hosts that announce the end of a background call.
 
 ### Status files and registration
 
@@ -1101,6 +1150,24 @@ With a `projects` object or `project_aliases`, every command and the dashboard s
 
 Each key, name, alias and folder name belongs to one project; `home`, `all` and `(master decides)` are reserved. `projects add` refuses a clash and never changes a stored folder. A clash or bad value in the settings file is reported in one line; the unclear label is refused until it is fixed, while exact keys and clear names keep working. Lists and filters go by the stored label, and by the stored project ID for an entry without one. A name without a folder filters tasks and questions; per-folder views do not offer it.
 
+## When a safety check cannot run
+
+The safety checks are the git and write protection: `hook`, `write-gate` and `codex-patch`. When one of them fails to run (the client or its script ends with another code than 0 or 2, is killed or is missing, the kit does not load, no Python 3.12 is found), `hook.sh` / `hook.cmd` and `hook_client.py` refuse the call with exit 2. Every other hook lets the call go on. An error inside a check that runs is logged and lets the call go on, as before.
+
+A time-out, or a launcher that cannot start at all, is decided by the host:
+
+| Host | Safety check fails or takes longer than its time-out |
+|---|---|
+| Claude Code 2.1.295 or later | refused (`"onFailure": "block"` in the templates) |
+| Cursor | refused (`"failClosed": true`) |
+| GitHub Copilot | a failure refuses; a time-out lets the call go on (no setting) |
+| Antigravity | the launcher answers `deny`; a time-out lets the call go on (no setting) |
+| Codex, Windsurf | only exit 2 refuses; a time-out lets the call go on (no setting) |
+
+`setup` and the next `claim` add the two keys to existing hook settings. A value that is already there stays.
+
+**Way out when the kit is broken** (every command or edit is refused): the user, in an editor or terminal outside the session, repairs or reinstalls the kit (`python3 -I <kit checkout>/session-master-kit/master.py install <project>`), or removes the guard entries from the hook settings of the host until the repair is done. A session cannot do this itself. When only the time-out refuses (a slow machine), removing `"onFailure": "block"` (Cursor: `"failClosed": true`) lets such calls go on; it does not unlock a kit that fails with exit 2.
+
 ## Guard Git writes at home
 
 With the PreToolUse hook active, add `"git_guard": true` at the top level of
@@ -1331,7 +1398,7 @@ The dashboard process of a project is also its SMK server: the one writer of `ma
 - **Server down.** The client starts it (waits up to 5 s for it) and sends again with the same id. Still down: the write goes into `<state>/server-waiting/`, the client prints one `QUEUED:` line with the start log path and exits 75. The server runs the waiting writes in name order at its next start, before any new one; the failed ones make one inbox post.
 - **Start log.** Every start attempt writes `<state>/server-start/YYYYMMDD-HHMMSS-PID.log` (last 20 kept). The first line is `RESULT ok: ...` or `RESULT failed: WHAT -- WHAT TO DO`, followed by each step with its duration: Python, kit, state folder (writable, free space), ledger (first damaged line), database check, port and its holder, master lock. A damaged database or a taken remembered port does not stop the start. `GET /api/v2/meta` reports the newest failed start after which none succeeded as `last_failed_start`.
 - **Hooks.** The hook settings of every host run `sh "<kit>/hook.sh" NAME` (Windows without a POSIX shell: `hook.cmd NAME`) with a host timeout of 8 s. The launcher sends the hook input and its environment to `POST /api/v3/hook` with curl (3 tries, same request id, about 5 s in all); the key comes from `<state>/server.curl` (mode 0600), never from the command line. The server's hook process forks one child per call with the caller's environment, folder and process id. Without curl, a server or an answer (a call without a readable environment gets none) the launcher hands over to `hook_client.py` (Python 3.12+), which starts the server, tries again with the same id, and then:
-  - a guard (`hook`, `write-gate`, `agent-brief`) runs here and keeps its check (it can still deny, exit 2);
+  - a guard (`hook`, `write-gate`, `codex-patch`, `agent-brief`) runs here and keeps its check (it can still deny, exit 2);
   - a hook whose records are kept (`agent-hook`, `prompt-hook`, `post-hook`, `session-hook`, `event-hook`) waits in `<state>/server-waiting/` (environment without secret names) and prints one line; the server runs it at its next start, and a running server also takes in waiting `agent-hook` and `event-hook` calls once a minute (the others would mark notices as given);
   - every other hook (status line, context lines) answers nothing.
   Every error is caught and written to `<state>/hook-errors.log` (`guard-local`, `queued`, `skipped`, `timeout`, `server-run`, `client-error`, `retry`); only a guard can fail the host. A repeat of the same call (same id, input and project) within 300 s is answered from memory (`X-SMK-Repeated: 1`) and does not run the hook twice.
@@ -1372,6 +1439,61 @@ The master sessions of different projects, with any provider, share the folder `
 - **Agents.** A positive `machine.max_agents` caps agents across live masters. The task loop subtracts agents of other projects before applying any positive `task_loop.max_parallel` project cap. A quiet run in another project defers new starts and names the run.
 - **Isolated sessions.** A session whose state folder comes from `SESSION_MASTER_DIR` (or a provider alias) takes part only when `SESSION_MASTER_STATE_ROOT` is set too. Otherwise it is not registered, and `heavy run` runs the command at once with a note. When the shared folder cannot be written, `heavy run` does the same with a warning.
 
+### Job queue for several machines
+
+A command that needs a machine (a test pack, a benchmark, a build) is added to one queue. A service starts it on the first
+machine that may run it and has room, so nobody waits in a loop of their own. The queue is shared by every project of the user.
+
+**Set up.** List the machines under `machine.runners` in the project's configuration ([example](examples/queue-settings.json)):
+
+| Key | Meaning |
+|---|---|
+| `name`, `label` | Id used by the commands, and the name shown to people |
+| `local: true` or `ssh: [...]` | This computer, or the argument list of an `ssh` call (options and jump host included). Log-in must work without a question; the machine runs Linux or macOS and has Python 3.8 or newer. A Windows machine is refused: a running job cannot be told from an ended one there |
+| `tags` | Free words a job can ask for (`docker`, `screen`, ...); `linux` or `macos` is added by itself |
+| `slots`, `cpus` | Jobs at once (1) and processors (those the machine reports) |
+| `max_load`, `min_mem_gb`, `min_disk_gb`, `needs_power` | No start above this load (the processor count) or below this free memory (1) and disk (5), or on battery |
+| `work` | Folder for copies and runs (`~/.cache/smk-queue`) |
+| `order` | Lower is tried first |
+| `last_resort`, `last_resort_minutes` | Used only when every other machine that may run the job is offline or paused, or after the job waited that many minutes |
+| `only_kinds`, `never_kinds` | Which `--kind` of job the machine takes |
+| `containers` | `docker` or `podman`: containers whose name starts with the job's `$SMK_QUEUE_NAME` are removed after it |
+| `env` | Extra environment for the jobs; names that look like secrets are dropped |
+
+Then `master.py queue test NAME` for each machine. `claim` starts the service with the other services; `queue start` and
+`queue stop` do it by hand.
+
+**Add a job.**
+
+```
+master.py queue add [--title T] [--task N] [--agent JOB] [--kind K] [--needs TAG,..] [--only M,..] [--not M,..] [--cpus N] [--mem GB]
+                    [--minutes N] [--priority N] [--after ID,..] [--tree DIR] [--out PATH,..] [--retries N] [--wait] -- COMMAND...
+```
+
+The number comes back at once. `--tree` copies a folder, as it is when the job starts, into a new private folder on the machine
+(only changed files travel; `.git`, `__pycache__`, `.state` and `.smk` stay behind); `--out` brings files of that folder back.
+Without `--tree` a local job runs in the current folder. `--wait` passes on the output and ends with the job's exit code: run it
+in the background to be told at the end. Also `queue status [--json]`, `show`, `log`, `wait`, `cancel`, `retry`, `first`,
+`pause [MACHINE]`, `resume [MACHINE]`, `machines`.
+
+**Rules.**
+
+- Highest `--priority` first, then first come. A small job may pass a big one that waits for room; after `starve_minutes` (10)
+  one machine takes no further job until the big one has started. `--mem` and `--cpus` reserve room.
+- A job that no machine may ever run is refused when it is added. `--after` waits for success; a failed one cancels the follower.
+- A job has a time limit (`--minutes`, 60). At the end, at a cancel and at the limit, its whole process group is ended.
+- A machine that stops answering for `lost_after` seconds (120) loses its jobs: they wait again (at most `lost_max`, 3, times).
+  A job counts as done only with the exit code 0 that the machine itself recorded. Jobs survive a restart of the service.
+- A start without an answer may have worked: the job stays with that machine (`copying`) until the machine says what became of
+  it, and never starts on a second one by itself. A cancel holds also when the machine or the connection fails right after it.
+  A job cancelled in this state ends, and can be retried, only when the machine has answered; `queue cancel ID --give-up` ends
+  it at once, and if the start had reached the machine, a retry can then run the job a second time.
+- A job's environment is that of the machine without keys, tokens and passwords; nothing of the caller's environment travels.
+- Only the folders and containers of the queue's own runs are removed. Logs are cut at `log_mb` (5) and, with the finished
+  jobs, dropped after `keep_days` (7).
+- A failed job that nobody waits for is posted into the inbox of its project's master.
+- Timing values go under `machine.queue`: `interval` (seconds between looks, 12) and the names above.
+
 ## Context limits and compaction
 
 Every provider has one hard context limit for the master session, one for sub-agents and one for deep research. Each is valid for all models of the provider, so a new model version needs no new setting. There are no soft limits and no limits per model. At the hard limit the master can compact instead of handing over to a new session. The kit's own session statistics can recommend other values. Code: `smk/providers/limits.py` (`role_limit()`), `context_tuning.py`; hook: `main-context-hook.py`. Without `main_context.auto_compact` the hard limit keeps the new-session banner.
@@ -1402,7 +1524,7 @@ The host compacts 34000 tokens above the kit's limit, so the kit's reminder come
 |---|---|---|
 | Claude Code | top-level `autoCompactWindow` = limit + 34000 (`context-tune --apply-host`) | `claude --autocompact` |
 | Codex | `model_auto_compact_token_limit` in `config.toml` | `codex -c model_auto_compact_token_limit=` |
-| Gemini CLI (not Antigravity, which ignores it) | `model.compressionThreshold` (`context-tune --apply-gemini`) | no setting per run |
+| Antigravity | no setting | no setting per run |
 
 Other hosts have no setting the kit can write. A sub-agent started with the host's own agent tool uses the compaction point of its session.
 
@@ -1460,7 +1582,7 @@ A role with fewer than `min_sessions` (3) sessions gets no recommendation, only 
 
 - Dashboard: the Limits dialog of a provider has one row each for Master, Sub-agent and Deep research: the limit in use, the recommendation with the change in cost per request, and an Apply button. Apply saves that role at once and keeps the dialog open. Typed values are saved with "Save limits"; an empty field returns to the default. Deep research has no recommendation: it takes `max` or a number from the host's smallest limit to the model window.
 - CLI: `master.py context-tune --apply PROVIDER:master` or `--apply PROVIDER:agent` (`--dry-run` shows it only).
-- Both write `provider_rules.<provider>.master_context` or `agent_context` into the saved settings. A master limit of Claude Code or Gemini CLI also moves the compaction window of the host settings file, when the file already holds one. Open sessions need a restart to read it.
+- Both write `provider_rules.<provider>.master_context` or `agent_context` into the saved settings. A master limit of Claude Code also moves the compaction window of the host settings file, when the file already holds one. Open sessions need a restart to read it.
 
 **Commands and monitoring:**
 
@@ -1473,7 +1595,7 @@ A role with fewer than `min_sessions` (3) sessions gets no recommendation, only 
 
 ### Compacting at the hard limit (`main_context.auto_compact`)
 
-No supported provider lets a hook or the model start a compaction; it is either automatic at the provider's own threshold or typed by the user (`/compact`, Gemini CLI `/compress`). With `"auto_compact": {"enabled": true}` the hard-limit line of `main-context-hook.py` changes from the hand-over banner to: rewrite the handover first, then ask the user for exactly that one command and end every output with `TIME TO COMPACT: type /compact` until it is done. Providers without a known command (Cursor, Windsurf, Cline, Aider, Kiro, local models) keep the hand-over banner.
+No supported provider lets a hook or the model start a compaction; it is either automatic at the provider's own threshold or typed by the user (`/compact`). With `"auto_compact": {"enabled": true}` the hard-limit line of `main-context-hook.py` changes from the hand-over banner to: rewrite the handover first, then ask the user for exactly that one command and end every output with `TIME TO COMPACT: type /compact` until it is done. Providers without a known command (Cursor, Windsurf, Cline, Aider, Kiro, local models) keep the hand-over banner.
 
 **Idle and ready (`require_idle`, default true).** The compaction is requested only when the master is between turns and nothing would be lost. `master.py compact-ready [--json] [--transcript FILE]` prints `READY` (exit 0) or `DEFERRED: <reasons>` (exit 1):
 
@@ -1496,7 +1618,6 @@ Provider thresholds (official documentation):
 |---|---|---|---|
 | Claude Code | `autoCompactWindow` (any settings file, at least 100000) or per model `modelSettings.<model>.autoCompactWindow`, which wins over the top-level one; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` wins over both. Compaction runs about 33.5k below the window | `/compact [focus]` | PreCompact (stdout = summary instructions), PostCompact, SessionStart `compact` |
 | Codex | `model_auto_compact_token_limit` in `config.toml` | `/compact` | PreCompact, PostCompact, SessionStart `compact` |
-| Gemini CLI | `model.compressionThreshold` (fraction of the window, restart needed) | `/compress` | PreCompress (advisory); no compact SessionStart |
 | Antigravity | — | `/compact` | PreInvocation |
 | Copilot CLI | not configurable (about 80-95 % of the window) | `/compact` | - |
 | OpenCode | `compaction.auto`, `compaction.buffer` | `/compact` | - |
@@ -1509,11 +1630,9 @@ Provider thresholds (official documentation):
 
 `--only ITEM[,ITEM]` limits `--apply-claude` to some items: `windows` (the top-level compaction window), `output-style`, `builtin-mcp` (all recommended servers) or the name of one server (`claude-in-chrome`, `claude-artifacts`). Without `--only` every recommended item is written. The Context notice names the items it lists.
 
-**Gemini CLI threshold** (Gemini CLI only: Antigravity ignores the setting, and inside an Antigravity session the command writes only with `--settings FILE`). `master.py context-tune --apply-gemini [--settings FILE]` writes `model.compressionThreshold` into FILE (default `auto_compact.gemini_settings`, else `.gemini/settings.json`), preserving the other settings. The threshold is `(master limit + 34000) / model window` for the window of the top-tier model, capped at 1. `--dry-run` previews the change. Restart the CLI to pick up settings changes. Setup for Gemini CLI installs `BeforeAgent` and `PreCompress`; kit install/update merges those two hooks into an existing project `.gemini/settings.json` and backs up the original when it changes.
-
 **Antigravity.** Setup and kit install/update merge `master.py prompt-hook` and `main-context-hook.py` into `PreInvocation` in the project's `.agents/hooks.json` (install/update merges into an existing file). When Antigravity omits the transcript path, the hook uses the conversation ID from the payload or `ANTIGRAVITY_CONVERSATION_ID` to find the transcript in the brain directory (`ANTIGRAVITY_BRAIN_DIR` or `~/.gemini/antigravity/brain`, including the IDE and CLI variants). With auto-compaction enabled, the prompt hook asks for `/compact` and saves the master state at the hard limit because Antigravity has no compaction lifecycle hooks. The next prompt with context below 60 % of the saved snapshot restores the state once.
 
-**State that survives.** The PreCompact hook (`master.py event-hook`; Gemini CLI: PreCompress) of the master session writes `<state>/compact-snapshot.json` (master name, pid, fence token, session id, running agents, handover path, context) and, for Claude Code, prints instructions that make the summary keep them. After the compaction the SessionStart hook with source `compact` (`master.py session-hook`) re-checks the lock live and adds to the compacted context: `Master role: KEPT` (still the lock owner) or `NOT CONFIRMED` (another session holds the lock; no master-only writes), the running agents from the live registry, agents that finished meanwhile, and the handover file to read again. Gemini CLI has no compact SessionStart: `main-context-hook.py` adds the same text once on the next prompt (compaction detected by a PostCompact record or the context falling below 60 % of the snapshot). Sub-agent compactions (hook input with `agent_id`) and sessions that are not the master write nothing. Events are logged to `<state>/compactions.jsonl` (`pre`, `post`, `reinject`). The same file holds `history` rows: one compaction with its kind and provider, written when the dashboard or `context-tune --history` reads it from a transcript.
+**State that survives.** The PreCompact hook (`master.py event-hook`) of the master session writes `<state>/compact-snapshot.json` (master name, pid, fence token, session id, running agents, handover path, context) and, for Claude Code, prints instructions that make the summary keep them. After the compaction the SessionStart hook with source `compact` (`master.py session-hook`) re-checks the lock live and adds to the compacted context: `Master role: KEPT` (still the lock owner) or `NOT CONFIRMED` (another session holds the lock; no master-only writes), the running agents from the live registry, agents that finished meanwhile, and the handover file to read again. Antigravity has no compact SessionStart: `main-context-hook.py` adds the same text once on the next prompt (compaction detected by a PostCompact record or the context falling below 60 % of the snapshot). Sub-agent compactions (hook input with `agent_id`) and sessions that are not the master write nothing. Events are logged to `<state>/compactions.jsonl` (`pre`, `post`, `reinject`). The same file holds `history` rows: one compaction with its kind and provider, written when the dashboard or `context-tune --history` reads it from a transcript.
 
 **Pre-compaction guard** (`precompact_guard.py`). Once the master's context passes the hard limit, the first crossing is stored in `<state>/precompact-guard.json`. Until the handover file (`precompact_guard.handover`, default `handover_file`) and, when configured, the newest file in `precompact_guard.memory_dir` have an mtime newer than that moment, the guard:
 
@@ -1525,7 +1644,7 @@ When the file times are fresh and there is a ledger, the handover file must also
 
 The record is removed when the context falls below the hard limit again. Config: `"precompact_guard": {"enabled": true, "handover": null, "memory_dir": null, "check_note": true}`. It fails open for sub-agents, sessions other than the master, a missing transcript or handover file, and any error. `PRECOMPACT_GUARD_OFF=1` disables it. The host compacts shortly after the hard limit, so keep the handover current before it.
 
-**Hooks.** Claude Code: `examples/hooks/claude.settings.plugin-hooks.example.json` (SessionStart, PreCompact, PostCompact). Codex and Gemini CLI: the compaction entries in `session-master-kit/templates/hooks.codex.example.json` and `session-master-kit/templates/hooks.gemini-cli.example.json`.
+**Hooks.** Claude Code: `examples/hooks/claude.settings.plugin-hooks.example.json` (SessionStart, PreCompact, PostCompact). Codex: the compaction entries in `session-master-kit/templates/hooks.codex.example.json`.
 
 **Configuration** (`session-master-kit/session-master-config.json`; all keys optional, the values shown are the defaults except `enabled` (default false), `auto_compact` (default off) and the `model_windows` example):
 
@@ -1571,7 +1690,7 @@ Most input tokens are cache re-reads, so what matters is the context size multip
 | Small tool outputs | A large result stays in context across later requests until compaction | `stats` shows the biggest results; read by line range |
 | Right model | work that does not need the top model runs on a cheaper tier | brief template, `stats summary`, `stats daily` |
 
-Transcripts are read from `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder) and from the Antigravity (`transcript.jsonl`), Gemini CLI (session JSON) and Codex transcript locations (`session-stats.py --provider claude|gemini|gpt|all`). A session belongs to a project by the working folder in its transcript (`cwd`; Codex `session_meta.payload.cwd`): the project or a folder inside it, the deepest known kit project wins; Gemini CLI by the folder hash. Without a working folder it counts only when it names this project and no other known project. `codex-auto-review` (approval reviewer) rows get kind `review` and are counted apart from sessions and agents.
+Transcripts are read from `~/.claude/projects/<project path>/` (`$CLAUDE_CONFIG_DIR`, or `$CLAUDE_TRANSCRIPTS_DIR` for the exact folder) and from the Antigravity (`transcript.jsonl`) and Codex transcript locations (`session-stats.py --provider claude|gemini|gpt|all`). A session belongs to a project by the working folder in its transcript (`cwd`; Codex `session_meta.payload.cwd`): the project or a folder inside it, the deepest known kit project wins. Without a working folder it counts only when it names this project and no other known project. `codex-auto-review` (approval reviewer) rows get kind `review` and are counted apart from sessions and agents.
 
 Cost weight multiplies estimated result tokens by the number of later requests before the next compaction or the end of the transcript. Claude and Codex supply explicit boundaries. When the transcript has no explicit boundary, a drop of at least 20,000 tokens and 40% between consecutive positive input contexts marks an inferred boundary. Input context includes cached tokens. A result with no later request before its boundary has zero weight.
 
@@ -1763,15 +1882,17 @@ The dashboard shows successful searches, empty reads, result rows, yield and mea
 
 ## Hooks
 
-On a successful master claim or automatic reclaim, SMK installs every hook template for the incoming provider and refreshes the registered hook files already present in the project. Gemini covers Antigravity and Gemini CLI. Windsurf covers Windsurf and Devin Desktop. Codex includes UserPromptSubmit and Stop. Providers without templates get a notice. SMK leaves user-level configuration and host trust unchanged.
+On a successful master claim or automatic reclaim, SMK installs every hook template for the incoming provider and refreshes the registered hook files already present in the project. Gemini covers Antigravity. Windsurf covers Windsurf and Devin Desktop. Codex includes UserPromptSubmit and Stop. Providers without templates get a notice. SMK leaves user-level configuration and host trust unchanged.
 
 When you run a standalone kit outside the project, hook commands include the absolute paths of the kit and the project. Claim again after moving either folder. Check the refreshed paths with `master.py hook-status` and inspect the project settings before sharing them.
 
 Read `master.py inbox` after takeover. The `master-hooks` post identifies the receiving master and fence and lists each settings path, result, command count and events. Inspect the files before trusting them in the host. Changes may require a reload. The old text of each changed file lies in the [side folder](#side-files) of its folder. Invalid or linked settings are reported individually and left alone. A failed merge does not undo the claim.
 
-Hooks connect the kit to the host. Copy the entries from the provider files in `session-master-kit/templates/` (`hooks.claude.example.json`, `hooks.claude.windows.example.json`, `hooks.codex.example.json`, `hooks.antigravity.example.json`, `hooks.gemini-cli.example.json` for older Gemini CLI installs, `hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.devin-desktop.example.json`, `hooks.copilot.example.json`), or use `smk setup`. More examples are in `examples/hooks/` (for example `claude.settings.hooks.example.json` and its `.windows.` variant, which match the Claude Code template). Validate a settings file after editing (a broken file silently disables every hook). Hooks may take effect only in sessions started after the change.
+Hooks connect the kit to the host. Copy the entries from the provider files in `session-master-kit/templates/` (`hooks.claude.example.json`, `hooks.claude.windows.example.json`, `hooks.codex.example.json`, `hooks.antigravity.example.json`, `hooks.cursor.example.json`, `hooks.windsurf.example.json`, `hooks.devin-desktop.example.json`, `hooks.copilot.example.json`), or use `smk setup`. More examples are in `examples/hooks/` (for example `claude.settings.hooks.example.json` and its `.windows.` variant, which match the Claude Code template). Validate a settings file after editing (a broken file silently disables every hook). Hooks may take effect only in sessions started after the change.
 
-The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigravity-cli`). The Gemini CLI settings (`.gemini/settings.json`) stay for older installs: since 2026-06-18 the Gemini CLI serves only Gemini Code Assist Standard or Enterprise and paid API keys ([upstream README](https://github.com/google-gemini/gemini-cli#readme)). Setup proposes its hooks when `gemini` is on PATH, or `~/.gemini` exists and no Antigravity program (`agy`, on PATH or in `~/.gemini/bin`, or `antigravity` on PATH) is found.
+A Gemini master runs `master.py claim`, `who`, `inbox-wait` and `listen` outside Antigravity's restricted terminal, which gives no process access: approve these commands to run unsandboxed. `smk setup` with the host `antigravity` enables the provider in a new installation.
+
+The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigravity-cli`). Setup proposes its hooks when `agy` (on PATH or in `~/.gemini/bin`) or `antigravity` (on PATH) is found. The name `gemini-cli` in a saved setting or in `--provider` means `antigravity`; a `.gemini/settings.json` of an older install is left as it is.
 
 | Hook event | Command | Purpose |
 |---|---|---|
@@ -1787,11 +1908,11 @@ The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigra
 | Stop | `master.py stop-hook`, `feedback-ledger.py stop-hook` | reminder for unnumbered questions, plugin `stop` event, task-loop push, feedback ledger |
 | status line | `statusline.py` | Claude plan allowance for the dashboard |
 
-- Session-start handover: the templates for Claude Code, Codex (matcher `^compact$`), Gemini CLI, Antigravity (`SessionStart`), Copilot CLI, Cursor (`sessionStart`) and Devin Local / Devin CLI (`SessionStart`) run `master.py session-hook` (installs with a `projects` registry get the handover text). Devin also runs the hooks of `.claude/settings.json`: the second `session-hook` call of one session start (same session and source, within 10 s) answers nothing. An existing project gets the Gemini CLI and Antigravity entries at upgrade; for Copilot, Cursor and Devin run `smk setup` again.
+- Session-start handover: the templates for Claude Code, Codex (matcher `^compact$`), Antigravity (`SessionStart`), Copilot CLI, Cursor (`sessionStart`) and Devin Local / Devin CLI (`SessionStart`) run `master.py session-hook` (installs with a `projects` registry get the handover text). Devin also runs the hooks of `.claude/settings.json`: the second `session-hook` call of one session start (same session and source, within 10 s) answers nothing. An existing project gets the Antigravity entries at upgrade; for Copilot, Cursor and Devin run `smk setup` again.
 - Windsurf Cascade has no documented session-start hook: add a line to the project's `AGENTS.md` that tells the agent to read the handover file first.
 - All hooks except the blocking ones fail open and exit 0. `hook` exits 2 with `BLOCKED ...` on stderr when it denies a call. On a Python older than 3.12 with no newer interpreter found, every hook exits 1 with `hook skipped` on stderr ([Python version](#python-version)).
 - A hook has about 10 seconds: plugins must be fast.
-- Hooks read the protocol of their host automatically: Claude Code (`.claude/settings.json`), Codex (`.codex/hooks.json`), Gemini CLI (`.gemini/settings.json`), Antigravity (`.agents/hooks.json`, camelCase protojson), Cursor, Devin Desktop and Copilot. The hook examples for the same host in `templates/` and `examples/hooks/` contain the same hooks.
+- Hooks read the protocol of their host automatically: Claude Code (`.claude/settings.json`), Codex (`.codex/hooks.json`), Antigravity (`.agents/hooks.json`, camelCase protojson), Cursor, Devin Desktop and Copilot. The hook examples for the same host in `templates/` and `examples/hooks/` contain the same hooks.
 - Devin Desktop uses provider key `windsurf`. Set up Devin Local tool hooks with `--provider devin-desktop` (`.devin/hooks.v1.json`). Use `--provider windsurf` for Cascade (`.windsurf/hooks.json`).
 - Codex: the examples match the host's native events. Shell checks match `Bash`; the patch handler checks each edited path and both sides of a move; agent checks and registration read `spawn_agent` messages. Merge the example once in a trusted project (`.codex/hooks.json`) and review changed commands with `/hooks`. Installing the kit leaves hook trust to the user. Codex paths fall back to `$PWD` when `CODEX_PROJECT_DIR` is unset.
 - `main-context-hook.py` surfaces `QUOTA SKIP` and `QUOTA LOW WARNING`, `PROVIDER POLICY`, `PROVIDER ROUTING` and `DELEGATION INSTRUCTIONS` (see [Providers and quotas](#providers-and-quotas)).
@@ -1877,7 +1998,7 @@ The kit ships example plugins in `examples/plugins/` (not loaded until copied): 
 
 **Data routing.** Delegated agents can send briefs and project content to a different provider. Review the enabled providers before assigning work. **Providers → Settings → Master provider only** follows the current host for delegation. The helper LLM has separate routing and can use other installed CLIs in this mode. Set `helper_llm.enabled` to `false` to disable it.
 
-**Providers.** The `session-master-kit/providers/` package holds one file per AI host (`base.py` is the interface). The registry (`providers/__init__.py`, code in `smk/providers/`) lists the ids in `PROVIDERS` (`smk/providers/registry.py`) (detection and display order; the first id is `DEFAULT_PROVIDER`): `claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `kimi`, `ollama`. Each provider has CLI, process and environment detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, tool aliases, hook wire-protocol adapters and transcript parsers. Local Ollama models cost $0. Detected executables: `claude`/`claude-code`, `agy`/`gemini`/`antigravity` (including `--add-dir=<repo>`), `codex`/`@openai/codex`, `kimi` (Kimi Code, config under `~/.kimi-code` or `$KIMI_CODE_HOME`). For Claude Code the nearest ancestor process whose command is `claude` / `claude.exe` (quoted paths with spaces handled) or `node`/`bun` running a claude-code script is the session.
+**Providers.** The `session-master-kit/providers/` package holds one file per AI host (`base.py` is the interface). The registry (`providers/__init__.py`, code in `smk/providers/`) lists the ids in `PROVIDERS` (`smk/providers/registry.py`) (detection and display order; the first id is `DEFAULT_PROVIDER`): `claude`, `gemini`, `gpt`, `cursor`, `windsurf`, `cline`, `opencode`, `aider`, `copilot`, `kiro`, `kimi`, `ollama`. Each provider has CLI, process and environment detection, `PROVIDER_METADATA`, `DEFAULT_MODEL_TIERS`, tool aliases, hook wire-protocol adapters and transcript parsers. Local Ollama models cost $0. Detected executables: `claude`/`claude-code`, `agy`/`antigravity` (including `--add-dir=<repo>`), `codex`/`@openai/codex`, `kimi` (Kimi Code, config under `~/.kimi-code` or `$KIMI_CODE_HOME`). For Claude Code the nearest ancestor process whose command is `claude` / `claude.exe` (quoted paths with spaces handled) or `node`/`bun` running a claude-code script is the session.
 
 **Dashboard settings.** The Providers settings (also `PATCH /api/v2/settings`) manage the allowed session providers, model tiers, provider limits and free-text routing instructions, the global delegation instructions and the quota thresholds. They reach the master through `main-context-hook.py` as `PROVIDER POLICY`, `PROVIDER ROUTING` and `DELEGATION INSTRUCTIONS`. Model discovery uses the OpenAI catalog from Codex `model/list` and Ollama `GET /api/tags`; these checks run no inference. The dashboard caches a complete Codex result for 60 seconds and retries failures after 15 seconds. A missing CLI or failed probe shows an availability warning. Other providers take manual model IDs; configured tiers still guide routing. Each provider has one context limit for the master, one for sub-agents and one for deep research (see [Context limits and compaction](#context-limits-and-compaction)); the next-task loop defaults to enabled. Saving sends only the fields that changed. Settings are stored in `general-settings.json` in the state dir. **Tier question.** `master.py claim` adds one open question for each enabled provider (`enabled_providers`; the session's provider while `follow_master_only` is on) whose tier table has no usable model: a tier with no name, or a name that equals or is contained in none of the provider's model ids when the list (`provider_models` in the configuration, else the built-in known models) is not empty. Aliases and family names match as substrings (`opus` matches `claude-opus-5-5`, `_` reads as `-`). The question lists all missing tiers of the provider, recommends per tier the first listed model of that family (`family_tier`; "no listed model fits" otherwise), defaults to (a) use the recommendation (to (b) keep the names when a tier has none), and names `model_tiers.PROVIDER` in the configuration or the dashboard Providers settings as the place to apply it. Its Where field `tier-models:PROVIDER:TIERS` is the key: no second question while one for the provider is open, none again for the same tier set once answered. A provider without a list gets no question, and the check makes no network call. Nothing is configured automatically.
 
@@ -1936,6 +2057,12 @@ Override individual kinds with a top-level setting such as `"agent_kind_tiers": 
 
 The working directory defaults to the project. With `--root DIR`, keep absolute paths into the original project out of the brief except for the status, work and index paths and the instruction to read the configured hard rules first. Project wrappers can pass `--work-dir DIR`, `--status FILE` and `--ground-rules FILE`. Registered work and status paths must agree with these options. Use `--provider-arg=ARG` once per additional provider argument. The launcher rejects conflicting permission, output and session options.
 
+**Top and deep models** need a reason and a context limit, with every provider: `--model-reason TEXT` (20 to 500 characters; a brief's `MODEL: ... (reason: ...)` line counts) and `--context-limit N|research|max` (the limit of a registered brief or its `CONTEXT:` line counts). `--context-limit` also works on a follow-up.
+
+**Ground rules** are the kit template plus the lines the provider adds. A file or `false` in `agent_ground_rules`, or `--ground-rules FILE`, replaces both. `"agent_kind_efforts": {"gpt": {"sweep": "medium", "code": "high"}}` sets the effort by provider and job kind; `--effort` and a brief's `EFFORT:` line win.
+
+**Claude jobs of an added project** run in its folder with the hooks and permissions of the home's `.claude/settings.json` (and the permission for the MCP servers named for the job) and with the project's `rules` files in the system prompt. Without that settings file the job starts with a warning and uses the project's own settings.
+
 A follow-up uses the saved session ID, model, effort, working directory and sandbox. It reopens the record and sends only the new text. For a job that predates the registry, supply both `--provider P` and `--work-dir DIR` on the first follow-up. The launcher reads quoted assignments from `session.env` as data. If that file is missing, it checks the Codex startup header, the saved `agy.json` response or the Kimi stream in `kimi.log`. The current project sandbox policy applies to imported jobs.
 
 | Provider | Full job | Sandbox |
@@ -1948,13 +2075,13 @@ A follow-up uses the saved session ID, model, effort, working directory and sand
 
 Before starting, the runner checks quota and login state. It warns at 10% remaining or less and refuses at 2% or less. Gemini also requires at least 5% in its five-hour window when available. A low balance returns 4 before registration or changes to job files. Unknown quota permits launch.
 
-For all foreground providers, `--limit MINUTES` accepts positive fractional minutes and defaults to 60. A timeout stops the worker process group and its descendants and returns 124. On POSIX, an inherited launch token also identifies detached descendants. The watchdog warns when an active process tree exceeds 45 minutes and the agent wrote no status line or progress note for 45 minutes, and includes its deepest command. Gemini requires a JSON response with a nonempty answer and a fresh `STATUS: DONE`. A `sweep` job can finish without a status file. On early exit 3 or an unfinished response, Gemini checks quota and resumes the same conversation up to three times within the original deadline. A block, failure or handoff stops continuation. Unfinished jobs return 3 and retain their work. A malformed response or changed conversation ID fails the run.
+For all foreground providers, `--limit MINUTES` accepts positive fractional minutes. Without it Claude Code and Codex jobs have no runtime limit, Gemini jobs 180 minutes and Kimi jobs 60; `--no-runtime-limit` is accepted for the first two. A timeout stops the worker process group and its descendants and returns 124. On POSIX, an inherited launch token also identifies detached descendants. The watchdog warns when an active process tree exceeds 45 minutes and the agent wrote no status line or progress note for 45 minutes, and includes its deepest command. Gemini requires a JSON response with a nonempty answer and a fresh `STATUS: DONE`. A `sweep` job can finish without a status file. On early exit 3 or an unfinished response, Gemini checks quota and resumes the same conversation up to three times within the original deadline. A block, failure or handoff stops continuation. Unfinished jobs return 3 and retain their work. A malformed response or changed conversation ID fails the run.
 
 Kimi Code jobs use the configured CLI model by default. Set `model_tiers.kimi` or `--model` to a configured Kimi model alias to select another model. Prompt mode enables auto permissions itself (the explicit `--auto` flag conflicts with `-p`). The job and index directories are passed with `--add-dir`. To replace auto-discovered skills, use `--provider-arg=--skills-dir --provider-arg=DIR`. Follow-ups use the saved session ID instead of `--continue`, which selects the latest session in the working directory. The final assistant reply and `session.resume_hint` are read from stdout. `kimi doctor` validates the local configuration without an API request. Kimi stream JSON does not report token totals or account allowance, so those values are unknown unless supplied independently.
 
 **Secrets in the environment.** Agents, helper CLIs, the build check, queued commands, `heavy` commands, the test command of `merge-copies` and the kit's test runners start without the variables that look like secrets: the name holds the word KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, CREDENTIAL, CREDENTIALS, PAT, APIKEY, ACCESSKEY, SECRETKEY, PRIVATEKEY, APITOKEN, AUTHTOKEN, PGPASSWORD, PASSPHRASE, SSHPASS, PW, KEYS, TOKENS, SECRETS or PASSWORDS between underscores (`TOKENS` does not count in a name that also holds the word `MAX`, such as `MAX_TOKENS`), or ends in `_PWD` (any case; `PWD` and `OLDPWD` stay), or the value holds a URL with `user:password@`. `PATH`, `KEYBOARD_*` or `SSH_AUTH_SOCK` are not affected. The started CLI keeps its own sign-in variables (Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`; the API key and auth token still need `agent_api_keys.claude`; Codex: `OPENAI_API_KEY`; Gemini: `GEMINI_API_KEY`, `GOOGLE_API_KEY`; Copilot: `COPILOT_GITHUB_TOKEN`; Kimi: `KIMI_MODEL_API_KEY`; Aider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`). Cloud account credentials (`AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`) are never kept by themselves: Claude on Bedrock or Vertex and Gemini on Vertex need them listed in `agent_env`. `GH_TOKEN`, `GITHUB_TOKEN` and a proxy URL with a password (`HTTPS_PROXY`) stay out too unless listed. A project that needs other ones lists their exact names: `agent_env: ["NAME"]` for the home, `projects.KEY.agent_env` for an added project. The first line of an agent's log names what was left out, never a value. This keeps keys out of the environment and the logs; it is no barrier: an agent that may read the user's shell profile or credential files can still find them, and a login shell (`zsh -l`) reads the profile again and so gets the keys back.
 
-Claude Code jobs use the model and effort of the tier (`--model`, `--effort`) or the CLI's own default. The prompt file is named in the message (`Read the instructions in prompt.md and carry them out.`). The JSON result supplies the final reply (written to `report.md`), the session ID for `--resume` and the token count (input, cache and output tokens). A missing result, session ID or reply, or `is_error`, fails the run. `--provider-arg` accepts `--add-dir`, `--max-turns`, `--max-budget-usd` and `--append-system-prompt`; permission, hook, output and session options are refused. The child is an agent: the launcher removes the parent session's variables (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_SESSION_PID`, `CLAUDE_CODE_SESSION_*`, `CLAUDE_CODE_CHILD_*`, `CLAUDE_CODE_MESSAGING_*`, `CLAUDE_CODE_ENTRYPOINT`, `SESSION_MASTER_PID`, `SESSION_MASTER_SESSION_ID`, `SESSION_MASTER_FENCE_TOKEN`, `SESSION_MASTER_PROVIDER`), so it never acts as a second master. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are removed too, so the job uses the subscription login. A project that bills through an API key sets `"agent_api_keys": {"claude": true}` in `session-master-config.json`. The diagnostic output goes to `claude.stderr.log`.
+Claude Code jobs use the model and effort of the tier (`--model`, `--effort`) or the CLI's own default. The prompt file is named in the message (`Read the instructions in prompt.md and carry them out.`). The JSON result supplies the final reply (written to `final.md`, and to `report.md` unless the job wrote that file), the session ID for `--resume` and the token count (input, cache and output tokens). A missing result, session ID or reply, or `is_error`, fails the run. `--provider-arg` accepts `--add-dir`, `--max-turns`, `--max-budget-usd` and `--append-system-prompt`; permission, hook, output and session options are refused. The child is an agent: the launcher removes the parent session's variables (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_SESSION_PID`, `CLAUDE_CODE_SESSION_*`, `CLAUDE_CODE_CHILD_*`, `CLAUDE_CODE_MESSAGING_*`, `CLAUDE_CODE_ENTRYPOINT`, `SESSION_MASTER_PID`, `SESSION_MASTER_SESSION_ID`, `SESSION_MASTER_FENCE_TOKEN`, `SESSION_MASTER_PROVIDER`), so it never acts as a second master. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are removed too, so the job uses the subscription login. A project that bills through an API key sets `"agent_api_keys": {"claude": true}` in `session-master-config.json`. The diagnostic output goes to `claude.stderr.log`.
 
 Claude Code agents start lean: no skills or slash commands (`--disable-slash-commands`), no MCP servers (`--strict-mcp-config --mcp-config '{"mcpServers":{}}'`) and only the built-in tools Bash, Read, Edit and Write (`--tools`). This removes most of the tool and skill descriptions from every request of the job. The project's settings files, hooks, permissions and deny rules, `CLAUDE.md` and the output style still load, because hooks and permissions come from the settings files and none of them depends on a skill or an MCP server. Configure it in `session-master-config.json`:
 
@@ -2001,7 +2128,7 @@ A free model on an Ollama-compatible server (this machine or another one on the 
 | Backend (provider id) | Command | Prompt |
 |---|---|---|
 | `claude` | `claude -p --no-session-persistence --safe-mode --tools= [--model M]` (default model `haiku`) | stdin |
-| `gemini` | `gemini [-m M] -p PROMPT` | argument |
+| `gemini` (`agy`) | `agy [--model M] -p PROMPT` | argument |
 | `gpt` (`codex`) | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral [-m M] -` | stdin |
 | `opencode` | `opencode run [-m M] PROMPT`; only free models (`opencode/...-free` or `...:free`) | argument |
 | `aider` | `aider --no-git --no-auto-commits --no-pretty --no-stream ... [--model M] --message PROMPT` | argument |
@@ -2199,6 +2326,17 @@ a matching server ID and project. A dashboard started before this format may nee
 - **Dialogs.** Dialogs are modal; automatic refresh pauses while one is open, and the page asks the browser's leave-page confirmation on a manual reload.
 - **Environment.** `MASTER_DASHBOARD_TIMEOUT` (seconds, default 120) bounds `dashboard --json`.
 - **Security.** The server listens on `127.0.0.1` only and refuses a foreign `Host` or `Origin`.
+
+### Speed log
+
+The server and the page record how long the dashboard takes. It is on by default; `"dashboard": {"perf_log": false}` in `session-master-config.json` turns all of it off after a restart of the server and a reload of the page.
+
+- **Server.** For each request of the page: the panels, the time to compute each one, the time waited for a lock or another request, the answer size, whether the answer came from memory, and the status. Once a minute: processor time and memory of the server and of the task loop, the 1-minute load and the number of open pages. On Windows the load is not recorded.
+- **Page.** Time to the first data and to all panels, time of each refresh (a refresh with a failed panel is not timed), requests that timed out and the panels they asked for, age of the shown data, and page errors (kind, file and line only). Sent about once a minute and on leaving; a hidden page sends nothing.
+- **Files.** `perf/YYYY-MM-DD.jsonl` in the state folder, one line a minute with values counted together per panel (count, median, 95th percentile, longest). Numbers and fixed names only, at most 2 MB a day, 14 days; the periodic maintenance (`logs`) removes older files. A full disk or an unwritable folder loses lines and nothing else.
+- **Report.** `master.py perf [--days N] [--json]` (default 7 days): the slowest panels, the page, the server load, and a comparison by day and by kit version. The percentile of a period is taken from the minute values, weighted by their counts.
+- **Warning.** When the 95th percentile of the refresh stays over `dashboard.perf_warn_seconds` (default 5) for 10 minutes, or 3 requests time out within 10 minutes, the master gets one post naming the slowest panel: at most one in 6 hours, and one more when it is good again (10 minutes of refreshes under the limit). `0` turns the warnings off.
+- **Panel.** **Speed** is off until it is chosen in the **Panels** menu: the refresh now and over 24 hours, the first load, time-outs and the slowest panels.
 
 ## Tests and development
 

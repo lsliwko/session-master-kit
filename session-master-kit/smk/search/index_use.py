@@ -279,7 +279,7 @@ def emit_hint(proto, text, allow, default):
     result = json.loads(buf.getvalue() or "{}")
     if proto == "cursor":
         result["agentMessage"] = text
-    elif proto in ("antigravity", "gemini-cli"):
+    elif proto == "antigravity":
         result["reason"] = (result.get("reason", "") + " " + text).strip()
     else:
         with contextlib.redirect_stdout(io.StringIO()) as context:

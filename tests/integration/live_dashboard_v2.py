@@ -346,10 +346,12 @@ try:
 	n = str(created["data"]["question_id"])
 	path = "/api/v2/questions/" + n
 	ok("q-reply " + n in cli("inbox")[1], "inbox gives the exact reply command")
+	cli("q-show", n)	# q-reply is refused until the author's message was shown
 	ok(cli("q-reply", n, "--project", "First", "Two")[0] == 0 and call("GET", path)[1]["data"]["turn"] == "answered", "master reply")
 	ok(call("POST", path + "/project", {"project": "Second", "revision": 2}, ORIGIN)[0] == 200
 	   and call("GET", path)[1]["data"]["project"] == "Second", "change project while following up")
 	ok(call("POST", path + "/followup", {"text": "Why?"}, ORIGIN)[0] == 200, "author follows up")
+	cli("q-show", n)	# q-reply is refused until the author's message was shown
 	ok(cli("q-reply", n, "Two rows")[0] == 0, "master replies again")
 	ok(call("POST", path + "/close", {"revision": 2}, ORIGIN)[0] == 409, "stale close rejected")
 	ok(call("POST", path + "/close", {"revision": 5}, ORIGIN)[0] == 200, "close current reply")

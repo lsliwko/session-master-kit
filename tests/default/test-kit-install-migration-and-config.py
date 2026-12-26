@@ -6,7 +6,7 @@ config in the kit folder (+ older .claude/ location, precedence), config state_d
 same output through old and new paths, import through a forwarder, settings hint and --update-settings, idempotent), migrate a fork.
 Usage: python3 test-kit-install-migration-and-config.py KIT_FOLDER_OR_ZIP"""
 import atexit
-import hashlib, importlib.util, json, os, shutil, subprocess, sys, tempfile, zipfile
+import hashlib, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, zipfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -81,7 +81,6 @@ def read(p):
 # ---- 1. install
 PROVIDER_SKILL_PATHS = (
 	".claude/skills/handover-session-master/SKILL.md",
-	".gemini/skills/handover-session-master/SKILL.md",
 	".agents/skills/handover-session-master/SKILL.md",
 	".opencode/skills/handover-session-master/SKILL.md",
 	".aider/handover-session-master.md",
@@ -93,9 +92,9 @@ R = project("repo")
 settings_path = os.path.join(HOME, ".cache", "claude-master", "repo", "general-settings.json")
 rc, out, err = run(KM, "install", R, "--dry-run")
 ok("would enable claude, gpt, ollama" in out and not os.path.exists(settings_path), "preview shows provider choices without saving")
-ok(rc == 0 and "would copy session-master-kit/master.py" in out and out.count("would create ") == len(PROVIDER_SKILL_PATHS) + 3	# and the self-compaction files
+ok(rc == 0 and "would copy session-master-kit/master.py" in out and len(re.findall(r"would create (?!docs/|tools/)", out)) == len(PROVIDER_SKILL_PATHS) + 3	# and the self-compaction files
    and not os.path.exists(os.path.join(R, "session-master-kit")) and not any(os.path.exists(os.path.join(R, p)) for p in PROVIDER_SKILL_PATHS),
-   "install --dry-run lists 8 skill files for 12 providers and the self-compaction files, writes nothing")
+   "install --dry-run lists 7 skill files for 12 providers and the self-compaction files, writes nothing")
 rc, codex_hint, err = run(KM, "install", R, "--dry-run", env=dict(ENV, SESSION_MASTER_PROVIDER="gpt"))
 ok(rc == 0 and "templates/hooks.codex.example.json" in codex_hint and ".codex/hooks.json" in codex_hint and "/hooks" in codex_hint,
    "Codex install guidance points to its native hook file and trust review")
@@ -109,7 +108,7 @@ ok(rc == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-mas
    and os.path.isfile(os.path.join(R, "session-master-kit", "templates", "hooks.codex.example.json"))
    and os.path.isfile(os.path.join(R, "session-master-kit", "templates", "hooks.claude.example.json"))
    and all(os.path.isfile(os.path.join(R, "session-master-kit", "templates", name)) for name in
-           ("hooks.antigravity.example.json", "hooks.gemini-cli.example.json", "hooks.cursor.example.json", "hooks.windsurf.example.json", "hooks.copilot.example.json"))
+           ("hooks.antigravity.example.json", "hooks.cursor.example.json", "hooks.windsurf.example.json", "hooks.copilot.example.json"))
    and os.path.isfile(os.path.join(R, "session-master-kit", "session-procs.py")), "install puts scripts, VERSION, provider hook templates/ into <project>/session-master-kit/")
 SEEDED = os.path.join(R, "session-master-kit", "session-master-config.json")
 ok(not any(os.path.exists(os.path.join(R, "session-master-kit", n)) for n in ("plugins", "briefs"))
@@ -126,7 +125,8 @@ ok(settings["enabled_providers"] == ["claude", "gpt", "ollama"] and settings["fo
 ok(set(settings["model_tiers"]) == {"gpt", "gemini", "opencode", "copilot"}
    and all(set(row) == {"top", "mid", "light", "deep"} for row in settings["model_tiers"].values())
    and settings["model_tiers"]["gpt"]["mid"] == "gpt-6.2-sol", "new projects get four model tiers independent of the installer's local model")
-ok(not os.path.exists(os.path.join(R, "tools")) and not os.path.exists(os.path.join(R, "templates")), "install writes no legacy tools/ or root templates/ directory")
+ok(sorted(os.listdir(os.path.join(R, "tools"))) == ["README.md", "jobs"] and not os.path.exists(os.path.join(R, "templates")),
+   "install writes only the starter files below tools/ and no root templates/ directory")
 rc, out, err = run(M, "install", R)
 ok(rc == 2 and "kit folder itself" in err, "install into the kit folder it runs from is refused (exit 2)")
 rc, out, err = run(KM, "install", os.path.join(T, "nope"))
@@ -211,16 +211,16 @@ gpt_original = read(gpt_skill).replace("docs/tasks/open-tasks.md", "docs/open-ta
 claude_skill = os.path.join(R, ".claude/skills/handover-session-master/SKILL.md")
 with open(claude_skill, "w", encoding="utf-8") as f:
 	f.write("project-authored skill\n")
-gemini_skill = os.path.join(R, ".gemini/skills/handover-session-master/SKILL.md")
-open(gemini_skill, "w").close()
+empty_skill = os.path.join(R, ".opencode/skills/handover-session-master/SKILL.md")
+open(empty_skill, "w").close()
 with open(gpt_skill, "w", encoding="utf-8") as f:
 	f.write("<!-- Generated by session-master-kit; edits may be replaced on kit upgrade. -->\nlocal generated edit\n")
 with open(M, "a", encoding="utf-8") as f:
 	f.write("\n# local edit\n")
 rc, out, err = run(KM, "install", R)
 ok(rc == 0 and "1 updated" in out and "# local edit" not in read(M) and all(read(p) == t for p, t in owned.items())
-   and read(gpt_skill) == gpt_original and read(claude_skill) == "project-authored skill\n" and os.path.getsize(gemini_skill) == 0
-   and "kept    .claude/skills/handover-session-master/SKILL.md" in out and "kept    .gemini/skills/handover-session-master/SKILL.md" in out,
+   and read(gpt_skill) == gpt_original and read(claude_skill) == "project-authored skill\n" and os.path.getsize(empty_skill) == 0
+   and "kept    .claude/skills/handover-session-master/SKILL.md" in out and "kept    .opencode/skills/handover-session-master/SKILL.md" in out,
    "upgrade refreshes generated skills and preserves user-authored and empty provider files")
 rc, out, err = run(M, "mine")
 ok(rc == 0 and out.strip() == "MINE", "a project plugin in session-master-kit/plugins/ loads after the upgrade")

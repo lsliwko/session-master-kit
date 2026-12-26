@@ -91,7 +91,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
     </div></template>
   </div>
 </div>
-<div class="alert alert-warning mb-0 rounded-0 d-flex align-items-start gap-2" role="alert" x-show="timedOut && generatedAt && !timeoutClosed" x-effect="if (!timedOut) timeoutClosed = false"><span class="flex-fill" x-text="'Refresh timed out. Some panels may still show data from ' + generatedAt + '.'"></span><button type="button" class="btn-close flex-shrink-0" aria-label="Close" title="Close" @click.stop="timeoutClosed = true"></button></div>
+<div class="alert alert-warning mb-0 rounded-0 d-flex align-items-start gap-2" role="alert" x-show.important="timedOut && generatedAt && !timeoutClosed" x-effect="if (!timedOut) timeoutClosed = false"><span class="flex-fill" x-text="'Refresh timed out. Some panels may still show data from ' + generatedAt + '.'"></span><button type="button" class="btn-close flex-shrink-0" aria-label="Close" title="Close" @click.stop="timeoutClosed = true"></button></div>
 <section class="container-fluid py-2" x-show="machineKey" aria-label="Project work">
   <p role="status" x-show="!machineData" x-text="error || 'Loading project…'"></p>
   <template x-if="machineData"><div class="row g-3">
@@ -809,6 +809,64 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </div></div>
 </div>
 
+<div data-panel="queue" :class="panelClass('queue')" x-show="!isHidden('queue')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Machines and queue</h3>
+    <div class="card-actions d-flex align-items-center gap-2">
+      <span class="small text-secondary" data-queue-counts x-show="queue.data" x-text="queue.data ? (queue.data.counts?.running ?? 0) + ' running · ' + (queue.data.counts?.waiting ?? 0) + ' waiting' : ''"></span>
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'queue' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <div class="alert alert-warning py-2" role="status" data-queue-fault x-show="queue.error" x-text="queue.data ? 'The queue could not be read. This is what it said at ' + fmtWhen(queue.at / 1000) + '.' : 'The queue could not be read, so there is nothing to show.'" :title="queue.error"></div>
+    <div class="text-secondary" x-show="!queue.data && !queue.error">Loading…</div>
+    <template x-if="queue.data"><div>
+      <div class="alert alert-warning py-2" role="status" data-queue-down x-show="queue.data.service === false">The queue service is not running: no job starts.</div>
+      <div class="alert alert-warning py-2" role="status" data-queue-paused x-show="queue.data.paused">The whole queue is paused: nothing new starts.</div>
+      <h4 class="mb-2">Machines</h4>
+      <div class="text-secondary mb-2" data-queue-nomachines x-show="!queue.data.machines.length">No machine is set up yet.</div>
+      <div class="queue-machines mb-3">
+        <template x-for="m in queue.data.machines" :key="m.name"><section class="border rounded p-2 text-break" :data-machine="m.name">
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            <h4 class="mb-0 me-auto" x-text="m.label || m.name"></h4>
+            <span class="badge" data-state :title="queueHint(m.state)" :class="queueState(m.state)[1]" x-text="queueState(m.state)[0]"></span>
+            <button type="button" class="btn btn-sm" data-pause :disabled="queueStale()" :aria-label="(m.state === 'paused' ? 'Resume ' : 'Pause ') + (m.label || m.name)" @click="queueAction(m.state === 'paused' ? 'resume_machine' : 'pause_machine', { machine: m.name })" x-text="m.state === 'paused' ? 'Resume' : 'Pause'"></button>
+          </div>
+          <div class="small mt-1" data-reason x-show="m.reason" x-text="m.reason"></div>
+          <div class="small text-secondary" x-show="m.last_resort">Used only when no other machine can.</div>
+          <div class="small text-secondary" data-seen x-show="m.state === 'offline' && m.last_seen" x-text="'Last seen ' + fmtWhen(m.last_seen)"></div>
+          <dl class="queue-facts small mb-0 mt-1" x-show="m.state !== 'offline'">
+            <dt>Load</dt><dd data-load :class="m.load1 > m.max_load && 'text-danger'" x-text="(m.load1 ?? '—') + ' of ' + (m.max_load ?? '—') + ' allowed'"></dd>
+            <dt>Memory free</dt><dd data-memory x-text="(m.mem_free_gb ?? '—') + ' of ' + (m.mem_total_gb ?? '—') + ' GB'"></dd>
+            <dt>Disk free</dt><dd data-disk :class="m.disk_free_gb < m.min_disk_gb && 'text-danger'" x-text="(m.disk_free_gb ?? '—') + ' GB (needs ' + (m.min_disk_gb ?? '—') + ')'"></dd>
+            <dt>Places used</dt><dd data-places x-text="(m.slots_used ?? 0) + ' of ' + (m.slots ?? '—')"></dd>
+          </dl>
+          <template x-for="id in (m.running || [])" :key="id"><div class="small mt-1" data-running x-text="'Running: ' + (queueJob(id)?.title || 'job ' + id) + (queueJob(id)?.started ? ' · ' + queueElapsed(queueJob(id).started) : '')"></div></template>
+        </section></template>
+      </div>
+      <h4 class="mb-2">Queue</h4>
+      <div class="text-secondary" data-queue-empty x-show="!queue.data.jobs.length">The queue is empty.</div>
+      <template x-for="part in queueSections()" :key="part.id"><section :data-queue-section="part.id" x-show="part.jobs.length">
+        <div class="subheader mt-2" x-text="part.title"></div>
+        <template x-for="job in part.jobs" :key="job.id"><div class="queue-job d-flex flex-wrap gap-2 align-items-start py-2 border-bottom" :data-job="job.id">
+          <div class="queue-job-text text-break">
+            <div class="d-flex gap-2 align-items-baseline"><span class="badge flex-shrink-0" :title="queueHint(job.state)" :class="queueResult(job)[1]" x-text="queueResult(job)[0]"></span>
+              <button type="button" class="btn btn-link p-0 text-start align-baseline" data-log title="Show the log" @click="openQueueLog(job)" x-text="job.title"></button></div>
+            <div class="small text-secondary" data-when x-text="queueFacts(job) + ' · ' + queueWhen(job)"></div>
+            <template x-if="job.state === 'waiting'"><div class="small">
+              <div data-why x-show="job.waiting_for" x-text="'Waits: ' + job.waiting_for"></div>
+              <div class="text-secondary" data-allowed x-text="job.allowed?.length ? 'May run on: ' + job.allowed.map(n => queueMachineName(n)).join(', ') : 'No machine may run it now.'"></div>
+              <template x-for="no in (job.refused || [])" :key="no.machine"><div class="text-secondary" data-refused x-text="'Not on ' + queueMachineName(no.machine) + ': ' + no.why"></div></template>
+            </div></template>
+          </div>
+          <div class="btn-list ms-auto">
+            <button type="button" class="btn btn-sm" data-first x-show="part.id === 'waiting' && job.id !== part.jobs[0].id" :disabled="queueStale()" @click="queueAction('first', { job: job.id })">To the front</button>
+            <button type="button" class="btn btn-sm btn-outline-danger" data-cancel x-show="part.id !== 'finished'" :disabled="queueStale()" @click="cancelJob(job)">Cancel</button>
+            <button type="button" class="btn btn-sm" data-retry x-show="part.id === 'finished'" :disabled="queueStale()" @click="queueAction('retry', { job: job.id })">Run again</button>
+          </div>
+        </div></template>
+      </section></template>
+    </div></template>
+  </div></div>
+</div>
+
 <div data-panel="ledger" :class="panelClass('ledger')" x-show="!isHidden('ledger')">
   <div class="card"><div class="card-header"><h3 class="card-title">Ledger</h3>
     <div class="card-actions">
@@ -838,6 +896,29 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="small text-secondary" x-text="stats.samples ? stats.samples + ' local samples (latest ' + stats.sample_limit + ' retained)' : 'No local lock samples.'"></div>
       <div class="small text-secondary">Sampled outer ledger file locks only. Excludes timeouts and other guards.</div>
     </section></template>
+  </div></div>
+</div>
+
+<div data-panel="speed" :class="panelClass('speed')" x-show="!isHidden('speed')">
+  <div class="card"><div class="card-header"><h3 class="card-title">Speed</h3>
+    <div class="card-actions">
+      <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'speed' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
+  <div class="card-body panel-body">
+    <div class="text-secondary" x-show="d('speed') && !d('speed').on">The speed log is switched off.</div>
+    <div class="text-secondary" x-show="d('speed')?.on && !d('speed').minutes">No speed data yet. It is written once a minute.</div>
+    <template x-if="d('speed')?.minutes"><div>
+      <dl class="row mb-2">
+        <dt class="col-6">Refresh, last 10 min</dt><dd class="col-6" x-text="speedTimes(d('speed').now)"></dd>
+        <dt class="col-6">Refresh, 24 h</dt><dd class="col-6" x-text="speedTimes(d('speed').day)"></dd>
+        <dt class="col-6">First load, 24 h</dt><dd class="col-6" x-text="speedTimes(d('speed').first)"></dd>
+        <dt class="col-6">Time-outs</dt><dd class="col-6" x-text="d('speed').timeouts_now + ' in 10 min, ' + d('speed').timeouts + ' in 24 h'"></dd>
+      </dl>
+      <table class="table table-sm mb-1 nums-from-2"><thead x-sorting="'speed'"><tr><th>Slowest, 24 h</th><th title="95th percentile of the whole answer">Answer</th><th title="95th percentile of the work for this name alone">Own</th><th>Longest</th><th>Time-outs</th></tr></thead><tbody>
+        <template x-for="r in sorted(d('speed').rows, 'speed')" :key="r.name">
+          <tr><td class="text-break" x-text="r.name"></td><td x-text="speedS(r.p95)"></td><td x-text="speedS(r.own_p95)"></td><td x-text="speedS(r.longest)"></td><td x-text="r.timeouts"></td></tr></template>
+      </tbody></table>
+      <div class="small text-secondary">Refresh and load: median / 95th percentile. All names and days: master.py perf.</div>
+    </div></template>
   </div></div>
 </div>
 
@@ -1135,7 +1216,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <template x-for="p in projectNames(modal.project, true)" :key="p"><option :value="p" :selected="p === modal.project" x-text="projectLabel(p)"></option></template>
       </select>
       <label class="form-label" for="question-topic">Topic (optional)</label>
-      <input id="question-topic" class="form-control mb-3" maxlength="120" x-model="modal.topic">
+      <input id="question-topic" class="form-control mb-3" maxlength="120" list="question-topic-choices" x-model="modal.topic">
+      <datalist id="question-topic-choices"><template x-for="t in topicsFor(modal.project)" :key="t"><option :value="t"></option></template></datalist>
       <label class="form-label required" for="question-text">Question for the master</label>
       <textarea id="question-text" class="form-control" rows="4" required maxlength="4000" placeholder="Use the first line as the title" x-model="modal.answer"
                 @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
@@ -1187,7 +1269,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <form class="mb-3" @submit.prevent="changeQuestionTopic()" x-show="modal.question.can_set_project || modal.question.topic">
         <label for="conversation-topic" class="form-label">Topic</label>
         <div class="d-flex flex-wrap gap-2">
-          <input id="conversation-topic" class="form-control w-auto flex-grow-1" maxlength="120" x-model="modal.topic" :readonly="!modal.question.can_set_project">
+          <input id="conversation-topic" class="form-control w-auto flex-grow-1" maxlength="120" list="conversation-topic-choices" x-model="modal.topic" :readonly="!modal.question.can_set_project">
+          <datalist id="conversation-topic-choices"><template x-for="t in topicsFor(modal.question.project)" :key="t"><option :value="t"></option></template></datalist>
           <button class="btn btn-sm" x-show="modal.question.can_set_project" :disabled="busy || modal.topic.trim() === modal.question.topic">Save topic</button>
           <label class="form-check form-switch small mb-0 py-1 ms-2 me-1 align-self-center flex-shrink-0 text-nowrap" x-show="modal.question.decision_export" :title="decisionExportTitle(modal.question)">
             <input type="checkbox" role="switch" class="form-check-input" :checked="modal.question.decision_export?.enabled" :disabled="busy"
@@ -1267,12 +1350,6 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="small text-secondary mt-1" x-text="item.remaining.length ? 'T' + item.task_id + ' still waits for ' + item.remaining.join(', ') : 'Frees T' + item.task_id + (item.paused ? ' · stays paused' : '')"></div>
       </template>
       </div>
-      <div :class="!modal.question.approval && 'question-composer'">
-      <textarea x-show="canWrite(modal.question) || (!modal.question.approval && modal.answer)" class="form-control mt-3" rows="4" maxlength="4000" aria-label="Message" aria-describedby="question-keys"
-                :placeholder="modal.question.open ? ((modal.question.options || []).length ? 'Answer, or pick an option above' : 'Your answer') : modal.question.turn === 'closed' ? 'Write to reopen this question' : 'Ask a follow-up'"
-                x-model="modal.answer" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
-      <div id="question-keys" class="small text-secondary mt-1" x-show="canWrite(modal.question)">Enter for a new line · Ctrl+Enter or ⌘+Enter to send</div>
-      </div>
       <div class="mt-3" x-show="modal.question.open && modal.question.approval">
         <label for="review-note" class="form-label">Review note (required for redo)</label>
         <textarea id="review-note" class="form-control" rows="3" maxlength="4000" x-model="modal.answer"></textarea>
@@ -1285,6 +1362,14 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div x-show="modal.question.cli"><div class="small text-secondary mt-2">Answer from the command line:</div><pre class="pre-wrap" x-text="modal.question.cli"></pre></div>
 
       </details>
+    </div>
+    <div class="question-dock" x-show="modal.error || canWrite(modal.question) || (!modal.question.approval && modal.answer)">
+      <div :class="!modal.question.approval && 'question-composer'">
+      <textarea x-show="canWrite(modal.question) || (!modal.question.approval && modal.answer)" class="form-control" rows="2" maxlength="4000" aria-label="Message" aria-describedby="question-keys"
+                :placeholder="modal.question.open ? ((modal.question.options || []).length ? 'Answer, or pick an option above' : 'Your answer') : modal.question.turn === 'closed' ? 'Write to reopen this question' : 'Ask a follow-up'"
+                x-model="modal.answer" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
+      <div id="question-keys" class="small text-secondary mt-1" x-show="canWrite(modal.question)">Enter for a new line · Ctrl+Enter or ⌘+Enter to send</div>
+      </div>
       <div class="alert alert-danger mt-2 mb-0" x-show="modal.error" x-text="modal.error"></div>
     </div>
     <div class="modal-footer" x-show="canWrite(modal.question)">
@@ -1305,7 +1390,18 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   <template x-if="modal.kind === 'confirm'"><div class="d-contents">
     <div class="modal-header"><h5 class="modal-title" x-text="modal.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body text-break" x-text="modal.text"></div>
-    <div class="modal-footer"><button class="btn" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary" x-text="modal.okLabel" @click="confirmGo()"></button></div>
+    <div class="modal-footer"><button class="btn" data-bs-dismiss="modal" x-text="modal.backLabel || 'Cancel'">Cancel</button><button class="btn btn-primary" x-text="modal.okLabel" @click="confirmGo()"></button></div>
+  </div></template>
+
+  <template x-if="modal.kind === 'queueLog'"><div class="d-contents">
+    <div class="modal-header"><h5 class="modal-title text-break me-auto" x-text="'Log · ' + modal.title"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="text-danger" role="alert" x-show="modal.error" x-text="modal.error"></div>
+      <div class="text-secondary" x-show="modal.loading">Loading…</div>
+      <div class="text-secondary" x-show="!modal.loading && !modal.error && !modal.text">The log is empty.</div>
+      <pre class="queue-log mb-0" tabindex="0" x-show="modal.text" x-text="modal.text"></pre>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn" data-bs-dismiss="modal">Close</button></div>
   </div></template>
 
   <template x-if="modal.kind === 'tiers'"><form class="d-contents" novalidate @submit.prevent="submitTiers()">

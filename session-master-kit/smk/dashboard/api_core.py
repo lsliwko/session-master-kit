@@ -14,6 +14,7 @@ from smk.dashboard import shared
 from smk.dashboard import snapshot
 from smk.dashboard import snapshot_cache
 from smk.dashboard import snapshot_live
+from smk.upkeep import perf
 
 
 ASSET_DIR = os.path.join(shared.KIT_DIR, "assets", "v2")
@@ -30,6 +31,10 @@ MAX_BODY = 16384
 ROUTE_MAX_BODY = {("PATCH", "/task-loop/nudges"): bounds.REMINDER_ROWS_MAX * (6 * bounds.REMINDER_MAX + 1024)}
 MAX_JSON = 16 * 1024 * 1024
 SNAPSHOT_MAX_AGE_S = 2.0	# requests of one refresh round (aggregate read + chart reads) share one snapshot computation
+# Statistics that take this much CPU time are served from the last computation while the next one runs in the background;
+# the next one starts no sooner than STATS_GAP_FACTOR times that CPU time after the last one ended.
+STATS_SLOW_S = 1.0
+STATS_GAP_FACTOR = 15
 USAGE_RANGES = (("24h", "24 hours", 1), ("7d", "7 days", 7), ("14d", "14 days", 14), ("30d", "30 days", 30))
 TASK_PRIORITIES = ("low", "medium", "high", "critical")
 TASK_OUTCOMES = ("done", "cancelled", "superseded", "duplicate", "failed")
@@ -51,6 +56,10 @@ SETTINGS_KEYS = ("enabled_providers", "follow_master_only", "quota_thresholds", 
                  "suggest_doc_consolidations", "agent_launch_modes", "self_compaction")
 _MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_lock": threading.Lock(), "live_at": 0.0, "live": None,
          "live_done": weakref.WeakKeyDictionary()}	# reader lock -> (live part, time) its last leader collected
+# last = (statistics snapshot, time it was done, CPU seconds it took); epoch advances when `last` must not be served again;
+# other = one earlier result with parts that `last` lacks (two pages with different panels);
+# live = the newest live part; busy is held by the one background computation; views = (state, per-project views) of one snapshot.
+_STATS = {"last": None, "other": None, "epoch": 0, "live": None, "busy": threading.Lock(), "views": None, "views_busy": threading.Lock()}
 
 
 class ApiError(Exception):
@@ -119,7 +128,7 @@ def _provider_list():
 
 def _retire_snapshots():
 	"""Retire both responses and the live reader lock together under the memo lock."""
-	_MEMO["snap"] = _MEMO["live"] = None
+	_MEMO["snap"] = _MEMO["live"] = _STATS["live"] = None
 	_MEMO["live_lock"] = threading.Lock()
 	_MEMO["writes"] = snapshot_cache.invalidate_sources()
 
@@ -131,7 +140,10 @@ def _check_ledger():
 	                               shared.submod("question_topics").state_path(), shared.M.PROCS,
 	                               os.path.join(plugin, "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
 	                               os.path.join(shared.M.STATE, "recurring-nudges.json"))
-	if shared.refresh_projects() or stamp != _MEMO.get("ledger"):	# a changed project list counts like a write
+	projects = shared.refresh_projects()
+	if projects:
+		_drop_stats()
+	if projects or stamp != _MEMO.get("ledger"):	# a changed project list counts like a write
 		_MEMO["ledger"] = stamp
 		_retire_snapshots()
 
@@ -141,19 +153,21 @@ def _memo(name, at):
 	return _MEMO[name] if _MEMO[name] is not None and time.time() - _MEMO[at] < SNAPSHOT_MAX_AGE_S else None
 
 
-def _snapshot():
-	"""The dashboard snapshot, reused for SNAPSHOT_MAX_AGE_S so one refresh round computes it once. The live part read just before
-	is not collected again."""
+def _snapshot(parts=None):
+	"""The dashboard snapshot of the panel PARTS (snapshot.PANEL_WORK; None = all), reused for SNAPSHOT_MAX_AGE_S so one refresh round
+	computes it once. The live part read just before is not collected again."""
 	with _MEMO["lock"]:
 		_check_ledger()
 		snap, live, writes = _memo("snap", "at"), _memo("live", "live_at"), _MEMO["writes"]
-	if snap is not None:
+	if snap is not None and snapshot.covers(snap.get("_parts"), parts):
 		return snap
+	perf.made_new()
 	with snapshot_cache.generation(writes):
+		found = snapshot.shared_snapshot(*(() if live is None and parts is None else (live,) if parts is None else (live, parts)))
 		if live is None:
-			snap = snapshot.shared_snapshot()
+			snap = found
 		else:
-			snap = dict(snapshot.shared_snapshot(live), **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
+			snap = dict(found, **{k: v for k, v in live.items() if k not in ("context", "generated_at") and not k.startswith("_")})
 	with _MEMO["lock"]:
 		if _MEMO["writes"] == writes:	# a write that ran meanwhile makes this snapshot stale: do not keep it
 			_MEMO["snap"], _MEMO["at"] = snap, time.time()
@@ -167,7 +181,7 @@ def _live_snapshot():
 		with _MEMO["lock"]:
 			_check_ledger()
 			lock = _MEMO["live_lock"]
-		with lock:
+		with perf.locked(lock):
 			with _MEMO["lock"]:
 				if lock is not _MEMO["live_lock"]:
 					# Readers queued before the write share their leader's collection instead of queueing behind the next one.
@@ -177,12 +191,13 @@ def _live_snapshot():
 					continue
 				snap, writes = _memo("snap", "at") or _memo("live", "live_at"), _MEMO["writes"]
 			if snap is None:
-				with snapshot_cache.generation(writes):
+				with perf.collecting("data-live"), snapshot_cache.generation(writes):
 					snap = snapshot_live.live_snapshot()
 				with _MEMO["lock"]:
 					_MEMO["live_done"][lock] = snap, time.time()
-					if _MEMO["writes"] == writes:
-						_MEMO["live"], _MEMO["live_at"] = snap, time.time()
+					if _MEMO["writes"] == writes:	# a read from before a write is not published
+						_STATS["live"] = _MEMO["live"] = snap
+						_MEMO["live_at"] = time.time()
 			return snap
 
 
@@ -190,6 +205,93 @@ def _invalidate():
 	"""Drop the reused snapshots after a write so the next read shows the change."""
 	with _MEMO["lock"]:
 		_retire_snapshots()
+		_drop_stats()
+
+
+def _drop_stats():
+	"""Forget the last statistics and the live part; a computation that is running does not publish. The caller holds the memo lock."""
+	_STATS["last"] = _STATS["other"] = None
+	_STATS["epoch"] += 1
+
+
+def _covering(parts):
+	"""The kept statistics result that holds the PARTS, else None."""
+	for kept in (_STATS["last"], _STATS["other"]):
+		if kept is not None and snapshot.covers(kept[0].get("_parts"), parts):
+			return kept
+	return None
+
+
+def _compute_stats(parts=None):
+	"""Collect the statistics snapshot of PARTS with its per-project views and keep it with the CPU time both took."""
+	with _MEMO["lock"]:
+		epoch = _STATS["epoch"]
+		slow = _STATS["last"] is not None and _STATS["last"][2] >= STATS_SLOW_S
+	start = time.thread_time()
+	with perf.collecting("data-stats"):
+		snap = _snapshot() if parts is None else _snapshot(parts)
+		if (slow or time.thread_time() - start >= STATS_SLOW_S) and shared.M.PROJECTS:	# quick ones: project_data keeps them a minute
+			snap = dict(snap, _views=_project_views(snap, epoch))
+	cost = time.thread_time() - start
+	with _MEMO["lock"]:
+		if _STATS["epoch"] == epoch:
+			old = _STATS["last"]
+			if old and old[0].get("generated_at") == snap.get("generated_at"):	# the same collection, waited for: its cost stays
+				cost = max(cost, old[2])
+			if old and old[2] >= STATS_SLOW_S and not snapshot.covers(snap.get("_parts"), old[0].get("_parts")):	# only slow ones are served
+				_STATS["other"] = old
+			elif _STATS["other"] and snapshot.covers(snap.get("_parts"), _STATS["other"][0].get("_parts")):
+				_STATS["other"] = None
+			_STATS["last"] = snap, time.time(), cost
+	return snap
+
+
+def _project_views(snap, epoch):
+	"""The per-project views of SNAP, built once for all requests that hold the same collection."""
+	parts = snap.get("_parts")
+	state = epoch, snap.get("generated_at"), snap.get("_sources"), parts
+	with perf.locked(_STATS["views_busy"]):
+		kept = _STATS["views"]
+		if kept is None or kept[0] != state:
+			keys = tuple(shared.M.PROJECTS.rows)
+			kept = _STATS["views"] = state, snapshot.project_views(snap, keys) if parts is None else snapshot.project_views(snap, keys, parts)
+		return kept[1]
+
+
+def _refresh_stats(parts=None):
+	"""The background computation of PARTS; the caller has taken `busy`."""
+	try:
+		_compute_stats(parts)
+	except Exception as ex:	# nothing stale is served for ever: the next request computes itself and reports the fault
+		internal_error("statistics", ex)
+		with _MEMO["lock"]:
+			_STATS["last"] = _STATS["other"] = None
+	finally:
+		_STATS["busy"].release()
+
+
+def _stats_snapshot(parts=None):
+	"""The snapshot of the statistics panels. Quick statistics, the first ones and those after a write of the page are computed by the
+	request, like _snapshot(). Slow ones are then served from the last computation, with the newer live part, while one background
+	computation makes the next. PARTS: the panels of the request; a kept result that lacks one is not used. Computations start only
+	here, by a request: without one nothing runs."""
+	if parts is not None:	# only the panels of this request, and only known ones
+		parts = frozenset(parts).intersection(snapshot.PANEL_WORK)
+	last = _covering(parts)
+	if last is not None and last[2] >= STATS_SLOW_S:
+		with _MEMO["lock"]:
+			_check_ledger()
+			last, live, writes = _covering(parts), _STATS["live"], _MEMO["writes"]
+	if last is None or last[2] < STATS_SLOW_S:
+		return _compute_stats(parts)
+	if live is None and writes:
+		live = _live_snapshot()	# a kept result alone would show data from before the write
+	if time.time() - last[1] >= STATS_GAP_FACTOR * last[2] and _STATS["busy"].acquire(blocking=False):
+		try:
+			threading.Thread(target=_refresh_stats, args=() if parts is None else (parts,), daemon=True).start()
+		except RuntimeError:
+			_STATS["busy"].release()
+	return snapshot.with_live(last[0], live)
 
 
 def encode_json(data):

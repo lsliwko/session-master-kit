@@ -11,7 +11,7 @@ const charts = new Map();	// chart DOM id -> ECharts instance (kept outside Alpi
 const drawn = new Map();	// panel id -> what its charts last showed: an unchanged refresh skips the redraw
 const narrowed = new WeakMap();	// loaded panel data -> filter choice -> what it shows
 // Loaded rows are never added, moved to another project or given another state in place: a refresh makes a new data object.
-const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'test-timings', 'ledger', 'projects'];	// matches LIVE_PANELS of the API
+const LIVE = ['context', 'tasks', 'questions', 'processes', 'locks', 'refusals', 'speed', 'test-timings', 'ledger', 'projects'];	// matches LIVE_PANELS of the API
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'efficiency', 'usage-recent', 'usage-history', 'task-groups', 'agents', 'activities', 'models', 'processes', 'locks', 'sqlite', 'refusals', 'test-timings'];
 const LABEL_PANELS = ['tasks', 'questions'];	// their rows carry a project name
 const VIEW_FILTERS = [...PROJECT_PANELS.map(id => [id, 'project', '']), ['questions', 'topic', ''], ['activities', 'model', 'all']];
@@ -437,6 +437,7 @@ const PANELS = [
   { id: 'questions', title: 'Questions', height: 'large' },
   { id: 'tasks', title: 'Tasks', height: 'large' },
   { id: 'task-loop', title: 'Task Loop', data: 'tasks', height: 'large', wide: true },
+  { id: 'queue', title: 'Machines and queue', height: 'large', wide: true },
   { id: 'context', title: 'Context window', height: 'large' },
   { id: 'providers', title: 'Providers', height: 'large' },
   { id: 'usage-recent', title: 'Token Usage 1', data: 'usage', chart: true, range: '24h' },
@@ -454,9 +455,20 @@ const PANELS = [
   { id: 'locks', title: 'File locks', height: 'small', hidden: true },
   { id: 'ledger', title: 'Ledger' },
   { id: 'projects', title: 'Projects' },
+  { id: 'speed', title: 'Speed', height: 'medium', optin: true },	// optin: shown only after the user picks it, also with a saved hidden list
 ];
 
-const OVERVIEW = ['context', 'questions', 'tasks', 'providers'];	// panel data behind the strip at the top and the tab title; read also while such a panel is hidden
+// "Machines and queue": its data come from GET /queue, not from /panels.
+const QUEUE_HINTS = { online: 'Ready for work', busy: 'All its places are taken', offline: 'It does not answer', paused: 'Paused: takes no new job', over_limit: 'Over its load or disk limit: takes no new job',
+  done: 'Finished without a fault', failed: 'Ended with a fault', cancelled: 'Stopped before it finished', lost: 'The machine stopped answering while it ran', running: 'Runs now', copying: 'Its files are being copied to the machine', waiting: 'Not started yet' };
+const QUEUE_STATES = { online: ['Free', 'bg-success-lt'], busy: ['Busy', 'bg-primary-lt'], offline: ['Offline', 'bg-secondary-lt'], paused: ['Paused', 'bg-warning-lt'], over_limit: ['Too full', 'bg-danger-lt'] };
+const QUEUE_RESULTS = { done: ['Done', 'bg-success-lt'], failed: ['Failed', 'bg-danger-lt'], cancelled: ['Cancelled', 'bg-secondary-lt'], lost: ['Lost', 'bg-warning-lt'],
+  running: ['Running', 'bg-primary-lt'], copying: ['Copying files', 'bg-primary-lt'], waiting: ['Waiting', 'bg-secondary-lt'] };
+// Panels work on demand: the page asks only for the panels on the screen (PANELS, with SCREEN_MARGIN px around it) and for the small
+// data of the strip at the top and the tab title; a hidden tab asks for nothing. A new panel needs no code here: wantedPanels() is the
+// only place.
+const STRIP = ['context', 'questions', 'tasks'];	// and the providers: the panel's data when it is on the screen, else 'providers:strip'
+const SCREEN_MARGIN = 200;
 
 const LOOP_SECTIONS = [{ kind: 'reminder', label: 'Inbox reminders' }, { kind: 'task', label: 'Scheduled tasks' }];
 // A configured delay in the largest unit that holds it exactly; under two minutes stays in seconds.
@@ -496,6 +508,7 @@ const TABLE_COLUMNS = {
   locks: [r => r.path, r => r.owner, r => r.pid],
   'test-timings': [r => sortTime(r.time), r => r.source, r => r.name, r => r.duration_s, r => r.result],
   ledger: [r => r.name, r => r.avg, r => r.p95],
+  speed: [r => r.name, r => r.p95, r => r.own_p95, r => r.longest, r => r.timeouts],
   sqlite: [r => r.label || r.name, (r, page) => page.dbProject(r), r => r.total_bytes, r => r.total_rows, r => r.wasted_pct || 0,
     r => r.query_count || 0, r => r.avg_query_ms, r => r.p95_query_ms, r => ['ok', 'warn', 'error'].indexOf(r.status)],
   rag: [r => r.tool, r => r.read_count, r => r.yield_pct, r => r.reuse_pct, r => r.avg_command_ms, r => r.last_refresh && sortTime(r.last_refresh)],
@@ -528,6 +541,26 @@ const SORTS = {
     by: { bytes: ['total_bytes', 'desc'], avg_ms: ['avg_query_ms', 'desc'], queries: ['query_count', 'desc'], rows: ['total_rows', 'desc'], name: ['label', 'asc'] },
     cols: { bytes: 2, avg_ms: 6, queries: 5, rows: 3, name: 0 } },
 };
+
+// Speed log: what the user waits for, sent in one small bundle a minute and on leaving. Numbers and fixed names only.
+const ERROR_NAMES = ['Error', 'TypeError', 'ReferenceError', 'RangeError', 'SyntaxError'];
+const measured = { on: false, server: '', page: Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join(''),
+  start: 0, gotData: false, filled: false, first: [], all: [], refresh: [], age: [], timeouts: {}, timedOut: 0, errors: [] };
+function measure(kind, ms) { if (measured.on && Number.isFinite(ms) && ms >= 0 && measured[kind].length < 120) measured[kind].push(Math.round(Math.min(ms, 86400000))); }
+function measureError(error, where) {	// kind and place only, never the message
+  if (measured.errors.length >= 20) return;
+  const found = /(app\.js|dashboard)(?:\?[^:\s]*)?:(\d+)/.exec(where || '');
+  measured.errors.push([ERROR_NAMES.includes(error?.name) ? error.name : 'other', found ? (found[1] === 'app.js' ? 'app.js' : 'index.html') : 'other', found ? Math.min(+found[2], 99999) : 0]);
+}
+window.addEventListener('error', (ev) => measureError(ev.error, ev.filename ? ev.filename + ':' + ev.lineno : ev.error?.stack));
+window.addEventListener('unhandledrejection', (ev) => { if (!(ev.reason instanceof ApiFailure)) measureError(ev.reason, ev.reason?.stack); });
+function sendMeasured() {
+  if (!measured.on) return;
+  const body = { server_id: measured.server, page: measured.page, first: measured.first, all: measured.all, refresh: measured.refresh, age: measured.age,
+    timeouts: measured.timeouts, timed_out: measured.timedOut, errors: measured.errors };
+  Object.assign(measured, { first: [], all: [], refresh: [], age: [], timeouts: {}, timedOut: 0, errors: [] });
+  api('POST', '/perf', body, true).catch(function () {});	// a lost bundle is not sent again
+}
 
 class ApiFailure extends Error {
   constructor(status, code, message, dropped = []) { super(message); this.status = status; this.code = code; this.dropped = dropped; }
@@ -761,7 +794,7 @@ document.addEventListener('alpine:init', function () {
   });
   Alpine.data('dash', function () {
     // Requests and their status belong to this view, one per phase and project.
-    const flights = new Map(), results = new Map(), savedStars = new Map();	// savedStars: task number -> last bookmark saved on this page
+    const flights = new Map(), results = new Map(), wanted = new Map(), savedStars = new Map();	// savedStars: task number -> last bookmark saved on this page
     let request = 0, lastContext = 0, lastMeta = 0;
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', questionQuery: '', showClosed: false,	// quick filter texts of the Tasks and Questions panels, not stored
@@ -773,22 +806,28 @@ document.addEventListener('alpine:init', function () {
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
       panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, timeoutClosed: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
       layout: { order: [], hidden: [], opts: {}, refresh: null },	// null = the server's refresh_seconds (set by loadLayout)
+      queue: { data: null, at: 0, error: '', busy: false, request: 0 },	// Machines and queue panel: the last good answer
       tableSort: {}, rowCount: 0,	// header sorting per table; the counter numbers rows without an identity of their own
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       loop: { rows: null, saved: null, config: null, edits: {}, errors: {}, request: 0 },	// Task Loop panel: rows as edited, as saved, provider switches not saved yet
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
+      shownPanels: [], stripOnly: false,
       pending: false,	// a timed refresh came due while the tab was hidden; done when it becomes visible
       versionCheckedAt: null, newVersion: '', restartError: '',
       machineKey: '', machineData: null,
 
       async init() {
         if (!window.bootstrap || !window.echarts || !window.Sortable) return;
-        if (document.hidden) { document.addEventListener('visibilitychange', () => this.init(), { once: true }); return; }
+        if (document.hidden) { measured.waited = true; document.addEventListener('visibilitychange', () => this.init(), { once: true }); return; }
         this.versionCheckedAt = performance.now();
+        measured.start = measured.waited ? performance.now() : 0;	// a page opened in the background waits from when it is seen
         try { this.meta = await api('GET', '/meta'); } catch (e) { this.toast(e.message, 'danger'); setTimeout(() => this.init(), 5000); return; }	// retry: a failed first load must not leave the page dead
         // The local filter and creation forms only route within the serving ledger.
         for (const key of Object.keys(this.meta.machine_projects || {})) delete this.meta.projects[key];
+        measured.on = !!this.meta.perf_log;
+        measured.server = this.meta.server_id;
+        setInterval(() => { if (!document.hidden) sendMeasured(); }, 60000);
         this.loadLayout();
         this.loadSorting();
         await this.restoreViewFilters().catch(function () {});
@@ -816,7 +855,7 @@ document.addEventListener('alpine:init', function () {
           ev.preventDefault();
           ev.returnValue = '';
         });
-        window.addEventListener('pagehide', () => { this.saveDialog(); this.flushView().catch(() => {}); });
+        window.addEventListener('pagehide', () => { this.saveDialog(); this.flushView().catch(() => {}); sendMeasured(); });
         await this.restoreDialog();
         if (location.hash) this.openDependency(location.hash.slice(1));
         if (this.serverChanged(this.meta)) return;
@@ -954,8 +993,12 @@ document.addEventListener('alpine:init', function () {
         }
         if (changed) this.$nextTick?.(() => this.drawCharts());
       },
-      isHidden(id) { return Array.isArray(this.layout.hidden) && this.layout.hidden.includes(id); },
+      isHidden(id) {
+        if (PANELS.find(p => p.id === id)?.optin) return this.opt(id, 'shown', false) !== true;
+        return Array.isArray(this.layout.hidden) && this.layout.hidden.includes(id);
+      },
       toggleHidden(id) {
+        if (PANELS.find(p => p.id === id)?.optin) { this.setOpt(id, 'shown', this.isHidden(id)); this.refresh(); return; }
         const hidden = Array.isArray(this.layout.hidden) ? this.layout.hidden : [];
         this.layout.hidden = hidden.includes(id) ? hidden.filter((x) => x !== id) : hidden.concat(id);
         this.saveLayout();
@@ -979,11 +1022,13 @@ document.addEventListener('alpine:init', function () {
         const data = this.d('processes');
         return data && !this.runningOnly() ? data.rows.filter(function (r) { return /^DONE/.test(r.state); }).reverse() : [];
       },
+      speedS(ms) { return (ms / 1000).toFixed(2) + ' s'; },
+      speedTimes(v) { return v ? this.speedS(v.median) + ' / ' + this.speedS(v.p95) : 'no data'; },
       panelHeight(p) { const height = this.opt(p.id, 'height'); return HEIGHTS.includes(height) ? height : p.height || 'medium'; },
       panelClass(id) {
         const p = PANELS.find(p => p.id === id);
         return 'panel-' + this.panelHeight(p).replace('_', '-') + (this.isWide(p) ? ' panel-wide' : '') + (p.chart ? ' panel-chart' : '')
-          + (id !== 'tasks' && !this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : '');	// Tasks has its own loading and retry message.
+          + (id !== 'tasks' && id !== 'queue' && !this.error && !this.panels[this.panelKey(p)] ? ' panel-waiting' : '');	// Tasks has its own loading and retry message.
       },
       mountGrid() {
         const grid = document.getElementById('grid');
@@ -995,6 +1040,7 @@ document.addEventListener('alpine:init', function () {
           if (!order.includes(id)) order.splice(order.indexOf(defaults.slice(0, i).reverse().find(p => order.includes(p))) + 1, 0, id);
         });
         new Set(order).forEach(id => { if (panels.has(id)) grid.appendChild(panels.get(id)); });
+        this.watchScreen(panels.values());
         Sortable.create(grid, {
           handle: '.card-header', draggable: '[data-panel]', animation: 150, filter: 'select,input,button,a,label', preventOnFilter: false,
           delay: 250, delayOnTouchOnly: true, touchStartThreshold: 5,	// touch: a swipe over a card header scrolls, a long press drags
@@ -1007,6 +1053,26 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- data refresh ----
+      onScreen(id) {
+        const box = document.querySelector('[data-panel="' + id + '"]')?.getBoundingClientRect();
+        return !!box && box.height > 0 && box.bottom > -SCREEN_MARGIN && box.top < window.innerHeight + SCREEN_MARGIN && !this.isHidden(id);
+      },
+      // shown: ids of the panels on the screen; ids: what a refresh asks for.
+      wantedPanels() {
+        const shown = PANELS.map(p => p.id).filter(id => this.onScreen(id));
+        return { shown, ids: [...new Set([...STRIP, ...shown, shown.includes('providers') ? 'providers' : 'providers:strip'])] };
+      },
+      // A panel that comes onto the screen (scrolled, shown, moved) loads at once.
+      watchScreen(panels) {
+        if (typeof IntersectionObserver === 'undefined') return;	// without it a panel loads at the next refresh
+        const observer = new IntersectionObserver(() => {
+          clearTimeout(this.screenTimer);
+          this.screenTimer = setTimeout(() => {
+            if (this.seq && !this.machineKey && this.wantedPanels().shown.some(id => !this.shownPanels.includes(id))) this.poll();
+          }, 100);
+        }, { rootMargin: SCREEN_MARGIN + 'px 0px' });
+        for (const el of panels) observer.observe(el);
+      },
       async checkVersion() {
         const now = performance.now();
         if (document.hidden || this.planned || (this.versionCheckedAt !== null && now - this.versionCheckedAt < VERSION_CHECK_MS)) return;
@@ -1096,24 +1162,39 @@ document.addEventListener('alpine:init', function () {
         clearTimeout(this.timer);
         results.clear();
         ++this.seq;
-        if (this.machineKey) return this.refreshMachine(this.seq);
+        if (this.machineKey && !document.hidden) return this.refreshMachine(this.seq);
         return this.poll();
       },
       async poll() {
+        if (document.hidden) { this.pending = true; return; }	// asked for when the tab is shown again
         if (this.machineKey) return this.refresh();
-        const specs = PANELS.filter(p => !this.isHidden(p.id) || OVERVIEW.includes(p.id)).map(p => p.id);
+        const { shown, ids } = this.wantedPanels(), specs = ids.filter(id => id !== 'queue');	// the queue has its own read
+        this.shownPanels = shown;
+        this.stripOnly = !shown.includes('providers');
         this.schedule();
+        // Timed only when no earlier read is still under way (this one would not wait for it) and the page stays visible.
+        const start = performance.now(), seq = this.seq, timed = !flights.size && !document.hidden;
+        let hidden = false;
+        const watch = () => { hidden = hidden || document.hidden; };
+        document.addEventListener('visibilitychange', watch);
         await Promise.all([
-          this.loadLoop(),
+          shown.includes('queue') && this.loadQueue(),
+          shown.includes('task-loop') && this.loadLoop(),
           this.load(specs.filter(s => LIVE.includes(s) || s === 'task-loop'), 'live', READ_TIMEOUT_MS),
           this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS),
-          this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop')), 'stats', STATS_TIMEOUT_MS),
+          this.load(specs.filter(s => s === 'context' ? shown.includes(s) : !LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop'), 'stats', STATS_TIMEOUT_MS),
         ]);
+        document.removeEventListener('visibilitychange', watch);
+        if (!timed || hidden || seq !== this.seq || !this.online || ![...results.values()].every(s => s.ok)) return;	// a failed poll has no time
+        if (!measured.filled) { measured.filled = true; measure('all', performance.now() - measured.start); }
+        else measure('refresh', performance.now() - start);
+        measure('age', Date.now() - Date.parse(this.generatedAt));
       },
       async load(ids, phase, timeoutMs) {
+        if (!ids.length) { results.delete(phase); wanted.delete(phase); }	// no panel of this phase on the screen: no old time or error, no waiting read
         const batches = new Map();
         for (const id of ids) {
-          const panel = PANELS.find(p => p.id === id), query = '';	// one entry holds all projects and providers
+          const panel = PANELS.find(p => p.id === id) || { id }, query = '';	// one entry holds all projects and providers
           if (!batches.has(query)) batches.set(query, new Set());
           const specs = batches.get(query);
           specs.add(this.spec(panel));
@@ -1123,18 +1204,24 @@ document.addEventListener('alpine:init', function () {
         await Promise.all(Array.from(batches, async ([query, specs]) => {
           const key = phase + query;
           if (!results.has(key)) results.set(key, {});
-          const previous = flights.get(key);
+          wanted.set(key, specs);
+          let previous = flights.get(key);
           if (previous) {
-            if (previous.seq === seq) return;
-            await previous.promise;
-            if (seq !== this.seq || flights.has(key)) return;
+            if (previous.seq === seq && [...specs].every(s => previous.specs.has(s))) return;
+            do {
+              await previous.promise;
+              if (seq !== this.seq || wanted.get(key) !== specs) return;	// a later poll asks for other panels
+              previous = flights.get(key);
+            } while (previous);
+            // Hidden or scrolled on while waiting: a new poll looks at what is shown now.
+            if (document.hidden || String(this.wantedPanels().shown) !== String(this.shownPanels)) return this.poll();
           }
           const versions = [...specs].filter(s => this.panels[s + query]).map(s => s + '=' + this.panels[s + query].version);
           const result = {};
           const promise = this.loadBatch([...specs], versions, seq, query, timeoutMs, ++request, result);
-          flights.set(key, {seq, promise});
+          flights.set(key, {seq, promise, specs});
           try { result.ok = await promise; } finally { flights.delete(key); }
-          if (seq !== this.seq) return;
+          if (seq !== this.seq || !wanted.has(key)) return;	// outdated, or no panel of this phase is on the screen any more
           results.set(key, result);
           // A fast success must not clear an unrelated error or date the oldest panel as current.
           const states = [...results.values()];
@@ -1177,6 +1264,7 @@ document.addEventListener('alpine:init', function () {
               if (old) p.data = share(Alpine.raw(old).data, p.data);
               this.panels[s + query] = p; this.receivedAt[s + query] = Date.now();
             }
+            if (measured.on && !measured.gotData && this.panels[s + query]) { measured.gotData = true; measure('first', performance.now() - measured.start); }
           });
           if (!failed.includes('questions') && got.questions && !got.questions.unchanged) this.refreshQuestion();
           if (!failed.includes('tasks') && got.tasks) this.refreshTaskStar();
@@ -1193,7 +1281,11 @@ document.addEventListener('alpine:init', function () {
         } catch (e) {
           if (seq !== this.seq) return false;
           if (e.status === 0 && e.code === 'network') result.offline = true;
-          if (e.status === 0 && e.code === 'timeout') result.timedOut = true;
+          if (e.status === 0 && e.code === 'timeout') {
+            result.timedOut = true;
+            ++measured.timedOut;	// one request, whatever it asked for
+            for (const id of new Set(specs.map(s => s.split(':')[0]))) measured.timeouts[id] = (measured.timeouts[id] || 0) + 1;
+          }
           result.error = e.message || 'error';
           if (tasks) this.taskError = result.error;
           return false;
@@ -1225,7 +1317,11 @@ document.addEventListener('alpine:init', function () {
       reloadPage() { location.reload(); },
       loaded(id) {
         const p = PANELS.find(function (x) { return x.id === id; });
-        const entry = this.panels[this.panelKey(p)];
+        let entry = this.panels[this.panelKey(p)];
+        if (id === 'providers') {	// off the screen only the strip's data is refreshed
+          const strip = this.panels['providers:strip'];
+          entry = this.stripOnly ? strip || entry : entry || strip;
+        }
         return entry ? entry.data : null;
       },
       // Panels are loaded for all projects and providers; the panel's filters are applied here.
@@ -1526,6 +1622,84 @@ document.addEventListener('alpine:init', function () {
         if (await this.act(method, path, body, okText)) this.closeModal();
       },
 
+      // ---- machines and queue ----
+      async loadQueue() {
+        if (this.isHidden('queue')) return;
+        const order = ++this.queue.request;
+        try {
+          const data = await api('GET', '/queue');
+          if (order !== this.queue.request) return;	// an older answer must not overwrite a newer one
+          if (!Array.isArray(data?.machines) || !Array.isArray(data?.jobs)) throw new ApiFailure(200, 'incomplete', 'incomplete answer');
+          Object.assign(this.queue, { data: data, at: Date.now(), error: '' });
+        } catch (e) {
+          if (order === this.queue.request) this.queue.error = e.message || 'error';
+        }
+      },
+      // Buttons act only on a current answer.
+      queueStale() { return !!this.queue.error || this.queue.busy; },
+      queueState(state) { return QUEUE_STATES[state] || [cap(state), 'bg-secondary-lt']; },
+      queueHint(state) { return QUEUE_HINTS[state] || cap(state); },
+      queueResult(job) {
+        const [label, tone] = QUEUE_RESULTS[job.state] || [cap(job.state), 'bg-secondary-lt'];
+        return [job.state === 'failed' && job.exit_code != null ? label + ' (code ' + job.exit_code + ')' : label, tone];
+      },
+      queueMachineName(name) { const m = this.queue.data?.machines.find((x) => x.name === name); return m?.label || name || ''; },
+      queueJob(id) { return this.queue.data?.jobs.find((j) => j.id === id); },
+      // Running jobs, then waiting ones in queue order, then the finished ones, newest first.
+      queueSections() {
+        const jobs = this.queue.data?.jobs || [], ended = (j) => Date.parse(j.ended) || 0, place = (j) => j.position ?? Number.MAX_SAFE_INTEGER;
+        return [
+          { id: 'running', title: 'Running', jobs: jobs.filter((j) => j.state === 'running' || j.state === 'copying') },
+          { id: 'waiting', title: 'Waiting', jobs: jobs.filter((j) => j.state === 'waiting').sort((a, b) => (place(a) - place(b)) || (a.id - b.id)) },
+          { id: 'finished', title: 'Finished', jobs: jobs.filter((j) => !['running', 'copying', 'waiting'].includes(j.state)).sort((a, b) => ended(b) - ended(a)) },
+        ];
+      },
+      // Time since START by the queue's clock, running on between refreshes while the queue answers.
+      queueElapsed(start) {
+        const q = this.queue, s = (Date.parse(q.data?.now) - Date.parse(start) + (q.error ? 0 : Math.max(0, this.now - q.at))) / 1000;
+        return isFinite(s) ? fmtDur(Math.max(0, s)) : '—';
+      },
+      queueFacts(job) {
+        const facts = ['#' + job.id];
+        if (job.project) facts.push(job.project);
+        if (job.task != null) facts.push('T' + job.task);
+        if (job.attempt > 1) facts.push('attempt ' + job.attempt);
+        return facts.join(' · ');
+      },
+      queueWhen(job) {
+        if (job.state === 'waiting') return job.added ? 'added ' + fmtWhen(job.added) : '';
+        const where = job.machine ? 'on ' + this.queueMachineName(job.machine) : 'no machine';
+        if (job.state === 'running' || job.state === 'copying') {
+          return where + (job.started ? ' for ' + this.queueElapsed(job.started) : '') + (job.expected_s ? ', usually ' + fmtDur(job.expected_s) : '');
+        }
+        const took = job.started && job.ended ? ', took ' + fmtDur((Date.parse(job.ended) - Date.parse(job.started)) / 1000) : '';
+        return where + took + (job.ended ? ', ended ' + fmtWhen(job.ended) : '');
+      },
+      async queueAction(action, fields) {
+        this.queue.busy = true;
+        try {
+          await api('POST', '/queue/action', { server_id: this.meta.server_id, action: action, ...fields });
+        } catch (e) { this.toast(e.message, 'danger'); }
+        // The panel may be out of sight by now: it then asks when it is seen again.
+        if (document.hidden) this.pending = true;
+        else if (this.onScreen('queue')) await this.loadQueue();
+        else this.shownPanels = (this.shownPanels || []).filter((id) => id !== 'queue');
+        this.queue.busy = false;
+      },
+      cancelJob(job) {
+        const running = job.state !== 'waiting';
+        this.askConfirm('Cancel this job?', '"' + job.title + '" ' + (running ? 'is stopped now.' : 'leaves the queue.'), 'Cancel job', () => this.queueAction('cancel', { job: job.id }));
+        this.modal.backLabel = 'Keep it';
+      },
+      async openQueueLog(job) {
+        this.openModal('queueLog', { id: job.id, title: job.title, text: job.log_tail || '', loading: true });
+        const show = (fields) => { if (this.modal.kind === 'queueLog' && this.modal.id === job.id) Object.assign(this.modal, fields); };
+        try {
+          show({ text: (await api('GET', '/queue/log?job=' + encodeURIComponent(job.id))).text || '', loading: false });
+          this.$nextTick(() => { const el = document.querySelector('#dlg .queue-log'); if (el) el.scrollTop = el.scrollHeight; });
+        } catch (e) { show({ error: 'The log could not be read: ' + e.message, loading: false }); }
+      },
+
       // ---- tasks ----
       // The global value is derived from saved panel choices, including hidden panels.
       projectPanels() { return this.meta.projects?.home ? PROJECT_PANELS : ['tasks', 'questions']; },
@@ -1582,12 +1756,23 @@ document.addEventListener('alpine:init', function () {
       syncTopicSelect(select) {
         const topics = this.questionTopics(), signature = JSON.stringify(topics);
         if (select.dataset.choices !== signature) {
-          select.replaceChildren(new Option('(All topics)', ''), ...topics.map(t => new Option(t, t)));
+          // Options are added and removed one by one: the chosen one, and an open list, stay.
+          const wanted = ['', ...topics];
+          for (const option of [...select.options]) if (!wanted.includes(option.value)) option.remove();
+          wanted.forEach((t, i) => { if (select.options[i]?.value !== t) select.add(new Option(t || '(All topics)', t), i); });
           select.dataset.choices = signature;
         }
         const value = this.topicChoice();
         if (value && this.d('questions') && !topics.includes(value)) this.setOpt('questions', 'topic', '');	// the topic is gone
-        select.value = this.topicChoice();
+        if (select.value !== this.topicChoice()) select.value = this.topicChoice();
+      },
+      // The topics of one project, offered in the topic fields of the dialogs.
+      topicsFor(project) {
+        const d = this.d('questions');
+        if (!d) return [];
+        const name = this.questionProject({ project });
+        const rows = d.open.concat(d.other || []).filter(q => q.topic && this.questionProject(q) === name);
+        return [...new Set(rows.map(q => q.topic))].sort((a, b) => a.localeCompare(b));
       },
       UNDECIDED: '(master decides)',	// ledger.PROJECT_UNDECIDED
       // The server is asked for one project only where the page cannot filter the rows itself (`server`: a search, too).
@@ -1995,6 +2180,15 @@ document.addEventListener('alpine:init', function () {
           for (const part of body.children) sizes.observe(part);
         });
       },
+      // The user's own message is in view after sending.
+      showLastMessage(m) {
+        this.$nextTick(() => {
+          if (this.modal !== m) return;
+          m.stopFollowing?.();
+          const messages = document.querySelectorAll('#dlg .question-message');
+          messages[messages.length - 1]?.scrollIntoView({ block: 'nearest' });
+        });
+      },
       // Script buttons of the question dialog: their state is asked again every few seconds while the dialog is open.
       scriptHint(s) { return 'Runs ' + s.script + '. When it ends, the master gets a message with the result.'; },
       scriptStopNote: 'Stops the script. A program it opened in its own session, such as a game window, stays open.',
@@ -2200,6 +2394,7 @@ document.addEventListener('alpine:init', function () {
         this.busy = true;
         try { await this.refreshQuestion(true); }
         finally { this.busy = false; }
+        this.showLastMessage(m);
       },
       questionPictureUrl(picture) {
         return API + '/questions/' + this.modal.question.id + '/pictures/' + picture.index;

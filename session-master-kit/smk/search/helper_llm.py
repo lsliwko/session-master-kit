@@ -443,7 +443,8 @@ def embed(cfg, texts, model=None, timeout=10.0):
 			raise HelperError("timeout")
 		return _http(method, path, cfg, payload, left)
 
-	vecs = _http_provider().helper_embed(request, texts, model)
+	keep_alive = cfg.get("keep_alive")	# the helper's own, else that of the embedding settings
+	vecs = _http_provider().helper_embed(request, texts, model, keep_alive="30s" if keep_alive is None else keep_alive)
 	if not isinstance(vecs, list) or len(vecs) != len(texts) or not all(isinstance(v, list) and v for v in vecs):
 		raise HelperError("embedding answer has the wrong shape")
 	return [[float(x) for x in v] for v in vecs]

@@ -66,16 +66,16 @@ def _brief_provider(provider, tasks):
 	return provider
 
 
-def _brief_rule_kinds(kind):
+def _brief_rule_kinds(kind, key=None):
 	"""Master and design briefs read the full rules when these roles have no rule tags."""
 	if kind is None:
 		return None
 	rules = _submod("hard_rules")
-	if kind.lower() in ("master", "design") and kind.lower() not in rules.known_kinds():
+	if kind.lower() in ("master", "design") and kind.lower() not in rules.known_kinds() and rules.areas(key) is None:
 		return None
 	if kind.lower() == "text" and "text" not in rules.known_kinds() and "story" in rules.known_kinds():
 		kind = "story"
-	return rules.parse_kinds(kind)
+	return rules.parse_kinds(kind, key)
 
 
 LOW_INSTRUCTIONS = []	# lines quoting the low-reserve instructions of the providers below their floor (set by _recommend_brief)
@@ -431,7 +431,7 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 		n += 1
 		wpath = os.path.join(bdir, "%s-continue-%d.md" % (job, n))
 	kind = kind or next(iter(re.findall(r"rules --kind ([a-z,]+)", first)), None) or old.get("job_kind")
-	kinds = _brief_rule_kinds(kind)
+	kinds = _brief_rule_kinds(kind, key)
 	tasks = list(tasks or old.get("tasks") or [])
 	line = BRIEF_MODEL_LINE.search(first)
 	original_model = line.group(1).split()[0] if line else None
@@ -530,7 +530,7 @@ def _brief_parse(a):
 		if not os.path.exists(cp):
 			raise KitError(f"--continues {c}: no status file {status_files.shown(cp)}")
 		prior_statuses.append(status_files.shown(cp))
-	kinds = _brief_rule_kinds(kind)
+	kinds = _brief_rule_kinds(kind, key)
 	a.context, a.key, a.kinds, a.label, a.manual, a.prior_statuses, a.repo, a.retry, a.tasks = context, key, kinds, label, manual, prior_statuses, repo, retry, tasks
 
 
@@ -859,6 +859,8 @@ def brief_launch(job, path=None, provider=None):
 	hint = BRIEF_EFFORT_LINE.match(text, line.end() + 1)
 	model, _, effort = _brief_model(job, requested, provider, reason, tasks, False, hint[1] if hint else None)
 	text, limit = _brief_run_context(text, provider, model, entry.get("context_limit"))
+	rules = _submod("hard_rules")
+	text = rules.launch_line(text, entry.get("project_id") or "home", None, rules.task_texts(tasks)) + text
 	if not limit and P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0) <= 0:
 		need, need_tier, _ = P.requires_context_limit(provider, model, P.saved_settings(home.STATE, home.CONFIG), home.CONFIG)
 		if need:

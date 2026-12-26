@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """providers/gemini.py behaviour (in-process, temp folders, fakes): CLI detection, `agy` lookup, `agy usage --json` parsing and its
 on-disk cache (TTL, error cache, expired resets, unwritable state), the Antigravity log scan for HTTP 429 cooldowns, session discovery
-(Antigravity brain folders, Gemini CLI chat files, subagent folding), hook payload recognition and normalisation, hook answers, the queued
-nudges (expiry, limits, damaged file) and both transcript formats (damaged lines, missing fields). No network, no real CLI.
+(Antigravity brain folders, subagent folding), hook payload recognition and normalisation, hook answers, the queued
+nudges (expiry, limits, damaged file) and the transcript format (damaged lines, missing fields). No network, no real CLI.
 Usage: python3 -I test-kit-provider-gemini.py [KIT_ROOT]"""
 import atexit
-import hashlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
 import contextlib
 from unittest import mock
 from pathlib import Path
@@ -23,7 +23,7 @@ os.environ["SESSION_MASTER_DIR"] = os.path.join(TMP, "state")
 os.environ["HOME"] = HOME
 os.environ["USERPROFILE"] = HOME
 os.environ["PATH"] = os.path.join(TMP, "nobin")	# no agy / gemini CLI is found
-for _k in ("AGY_BIN", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR", "SMK_QUOTA_CACHE_ONLY"):
+for _k in ("AGY_BIN", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "SMK_QUOTA_CACHE_ONLY"):
 	os.environ.pop(_k, None)
 Q = tkit.load_path("kit_provider_quota_gem", tkit.kit_path("provider_quota", root=ROOT), register=True)
 G = Q.P.get_provider("gemini")
@@ -64,7 +64,7 @@ class Env(unittest.TestCase):
 
 	def setUp(self):
 		"""Reset the folders and variables the provider reads."""
-		for k in ("AGY_BIN", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "GEMINI_CLI_TRANSCRIPTS_DIR", "SMK_QUOTA_CACHE_ONLY"):
+		for k in ("AGY_BIN", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_DIR", "GEMINI_TRANSCRIPTS_DIR", "SMK_QUOTA_CACHE_ONLY"):
 			os.environ.pop(k, None)
 		Q.set_cache_only(False)
 		shutil.rmtree(os.path.join(HOME, ".gemini"), ignore_errors=True)
@@ -85,40 +85,33 @@ class Basics(Env):
 		"""The CLI names, node / bun running a gemini or antigravity script, and python scripts with those stems."""
 		self.assertTrue(G.detect_cmd("agy", [], ""))
 		self.assertTrue(G.detect_cmd("antigravity", [], ""))
-		self.assertTrue(G.detect_cmd("node", ["/usr/lib/node_modules/@google/gemini-cli/dist/index.js"], ""))
-		self.assertTrue(G.detect_cmd("bun", ["/opt/gemini.mjs"], ""))
+		self.assertFalse(G.detect_cmd("node", ["/usr/lib/node_modules/@google/gemini-cli/dist/index.js"], ""))
+		self.assertFalse(G.detect_cmd("bun", ["/opt/gemini.mjs"], ""))
 		self.assertTrue(G.detect_cmd("node", ["/opt/antigravity"], ""))
-		self.assertTrue(G.detect_cmd("python3", [], "gemini-cli"))
+		self.assertFalse(G.detect_cmd("python3", [], "gemini-cli"))
 		self.assertFalse(G.detect_cmd("node", ["/opt/app/server.js"], ""))
 		self.assertFalse(G.detect_cmd("python", [], "other"))
 		self.assertFalse(G.detect_cmd("bash", ["gemini"], "gemini"))
 
 	def test_host_detected(self):
-		"""Antigravity needs agy or antigravity on PATH; the Gemini CLI its program, or without agy a ~/.gemini folder."""
+		"""The one host is Antigravity: agy or antigravity on PATH."""
 		self.assertFalse(G.host_detected("antigravity"))
-		self.assertFalse(G.host_detected("gemini-cli"))
-		os.makedirs(os.path.join(HOME, ".gemini"))
-		self.assertTrue(G.host_detected("gemini-cli"))
-		self.assertFalse(G.host_detected("antigravity"))
-		with mock.patch.object(shutil, "which", lambda n: "/x/antigravity" if n == "antigravity" else None):
-			self.assertTrue(G.host_detected("antigravity"))
-		with mock.patch.object(shutil, "which", lambda n: "/x/agy" if n == "agy" else None):
-			self.assertFalse(G.host_detected("gemini-cli"), "agy keeps its data in ~/.gemini")
-		with mock.patch.object(shutil, "which", lambda n: "/x/" + n if n in ("agy", "gemini") else None):
-			self.assertTrue(G.host_detected("gemini-cli"))
+		for name in ("agy", "antigravity"):
+			with mock.patch.object(shutil, "which", lambda n: "/x/" + n if n == name else None):
+				self.assertTrue(G.host_detected("antigravity"), name)
+		with mock.patch.object(shutil, "which", lambda n: "/x/gemini" if n == "gemini" else None):
+			self.assertFalse(G.host_detected("antigravity"))
 
 	def test_installed_program(self):
 		"""Host detection, the agy lookup and the one-shot sub-agent command agree on which program is there."""
 		suffix = ".cmd" if os.name == "nt" else ""
 		inside = os.path.join(".gemini", "bin", "agy")
-		for n, (on_path, in_home, antigravity, cli, command) in enumerate((
-				(("agy",), False, True, False, "agy -p"),
-				(("gemini",), False, False, True, "gemini -p"),
-				(("agy", "gemini"), False, True, True, "agy -p"),
-				(("antigravity",), False, True, False, ""),
-				((), False, False, True, ""),
-				((), True, True, False, "home"),
-				(("gemini",), True, True, True, "home"))):
+		for n, (on_path, in_home, antigravity, command) in enumerate((
+				(("agy",), False, True, "agy -p"),
+				(("gemini",), False, False, ""),
+				(("antigravity",), False, True, ""),
+				((), False, False, ""),
+				((), True, True, "home"))):
 			base = os.path.join(TMP, "machine-%d" % n)
 			home, path = os.path.join(base, "home"), os.path.join(base, "bin")
 			os.makedirs(os.path.join(home, ".gemini"))
@@ -132,7 +125,6 @@ class Basics(Env):
 			with mock.patch.dict(os.environ, {"PATH": path, "HOME": home, "USERPROFILE": home}):
 				case = (on_path, in_home)
 				self.assertEqual(bool(G.host_detected("antigravity")), antigravity, case)
-				self.assertEqual(bool(G.host_detected("gemini-cli")), cli, case)
 				if command == "home":
 					found = G._find_agy_bin()
 					self.assertTrue(found.startswith(home), case)
@@ -153,11 +145,10 @@ class Basics(Env):
 
 	def test_skill_label(self):
 		"""The takeover skill names Antigravity first."""
-		self.assertEqual(G.SKILL_LABEL, "Antigravity / Gemini CLI")
+		self.assertEqual(G.SKILL_LABEL, "Antigravity")
 
 	def test_hook_file(self):
-		"""The Gemini CLI has its own settings file; every other host uses the default hooks file."""
-		self.assertEqual(G.hook_file("gemini-cli"), ".gemini/settings.json")
+		"""Every host uses the default hooks file."""
 		self.assertEqual(G.hook_file("antigravity"), G.HOOKS_FILE)
 		self.assertEqual(G.hook_file("unknown"), G.HOOKS_FILE)
 
@@ -638,14 +629,6 @@ class Discover(Env):
 		os.environ["ANTIGRAVITY_BRAIN_DIR"] = "/b/two"
 		self.assertEqual(G._brain_dirs(), ["/b/two"])
 
-	def test_cli_chat_dirs(self):
-		"""The override, else ~/.gemini/tmp when it exists, else nothing."""
-		self.assertEqual(G._cli_chat_dirs(), [])
-		os.makedirs(os.path.join(HOME, ".gemini", "tmp"))
-		self.assertEqual(G._cli_chat_dirs(), [os.path.join(HOME, ".gemini", "tmp")])
-		os.environ["GEMINI_CLI_TRANSCRIPTS_DIR"] = "/c/chats"
-		self.assertEqual(G._cli_chat_dirs(), ["/c/chats"])
-
 	def test_subagent_ids(self):
 		"""Conversation ids are found in raw and in JSON-escaped form, once each; short ids and unreadable files are skipped."""
 		p = write(os.path.join(TMP, "t.jsonl"), 'x {"conversationId": "abcdef12-0000"} y \\"conversationId\\": \\"abcdef12-0000\\" '
@@ -669,20 +652,6 @@ class Discover(Env):
 		self.assertEqual(s["main_path"], parent)
 		self.assertEqual([lbl for _, lbl in s["files"]], ["session", "agent:bbbbbbbb"])
 
-	def test_discover_cli_chats(self):
-		"""Chat files are taken when their folder is the project's path hash or their text names the project."""
-		proj = os.path.join(TMP, "proj2")
-		h = hashlib.sha256(os.path.abspath(proj).encode("utf-8")).hexdigest()
-		os.environ["GEMINI_CLI_TRANSCRIPTS_DIR"] = os.path.join(TMP, "chats")
-		a = write(os.path.join(TMP, "chats", h, "chats", "session-1.json"), "{}")
-		b = write(os.path.join(TMP, "chats", "other", "chats", "session-2.json"), '{"cwd": "%s"}' % proj)
-		write(os.path.join(TMP, "chats", "other", "chats", "session-3.json"), '{"cwd": "/elsewhere"}')
-		write(os.path.join(TMP, "chats", "other", "chats", "notes.json"), "{}")
-		found = {s["sid"]: s for s in G.discover(proj)}
-		self.assertEqual(sorted(found), ["session-1", "session-2"])
-		self.assertEqual(found["session-1"]["main_path"], a)
-		self.assertEqual(found["session-2"]["files"], [(b, "session")])
-
 	def test_discover_nothing(self):
 		"""No Gemini folders give an empty list."""
 		self.assertEqual(G.discover(os.path.join(TMP, "p")), [])
@@ -695,14 +664,14 @@ class Protocol(Env):
 		"""Antigravity keys and the Gemini CLI event names are recognised; anything else gives None."""
 		for k in ("toolCall", "hookEventName", "conversationId", "workspacePaths"):
 			self.assertEqual(G.detect_protocol({k: 1}), "antigravity")
-		self.assertEqual(G.detect_protocol({"hook_event_name": "BeforeTool"}), "gemini-cli")
-		self.assertEqual(G.detect_protocol({"hook_event_name": "PreCompress"}), "gemini-cli")
+		self.assertEqual(G.detect_protocol({"hook_event_name": "BeforeTool"}), None)
+		self.assertEqual(G.detect_protocol({"hook_event_name": "PreCompress"}), None)
 		self.assertIsNone(G.detect_protocol({"hook_event_name": "PreToolUse"}))
 		self.assertIsNone(G.detect_protocol({}))
 
 	def test_normalize_other_protocol(self):
 		"""Gemini CLI payloads are left to the shared path."""
-		self.assertIsNone(G.normalize("gemini-cli", {}, {}))
+		self.assertIsNone(G.normalize("claude", {}, {}))
 
 	def test_normalize_run_command(self):
 		"""run_command becomes Bash with command taken from CommandLine; an existing command is kept."""
@@ -725,8 +694,8 @@ class Protocol(Env):
 
 	def test_normalize_fallbacks(self):
 		"""A toolCall that is not an object falls back to tool_name / tool_input; no tool name leaves the tool keys out."""
-		n = G.normalize("antigravity", {"toolCall": "x", "tool_name": "web_fetch", "tool_input": {"url": "u"}}, {})
-		self.assertEqual((n["tool_name"], n["tool_input"]), ("WebFetch", {"url": "u"}))
+		n = G.normalize("antigravity", {"toolCall": "x", "tool_name": "search_web", "tool_input": {"url": "u"}}, {})
+		self.assertEqual((n["tool_name"], n["tool_input"]), ("WebSearch", {"url": "u"}))
 		n = G.normalize("antigravity", {"toolCall": {"args": "bad"}}, {})
 		self.assertNotIn("tool_name", n)
 		n = G.normalize("antigravity", {}, {"tool_name": "Keep"})
@@ -752,28 +721,20 @@ class Protocol(Env):
 		self.assertEqual(pre("antigravity"), {"decision": "allow"})
 		self.assertEqual(pre("antigravity", default_decision="force_ask", allow_reason="why"), {"decision": "force_ask", "reason": "why"})
 		self.assertEqual(pre("antigravity", default_decision="bogus"), {"decision": "allow"})
-		self.assertEqual(pre("gemini-cli", denied_reason="no"), {"decision": "deny", "reason": "no"})
-		self.assertEqual(pre("gemini-cli", default_decision="ask", allow_reason="x"), {"decision": "allow"})
 
 	def test_emit_post_tool_noop(self):
 		"""Antigravity gets {}, Gemini CLI nothing."""
 		self.assertEqual(say(G.emit_post_tool_noop, "antigravity"), (0, "{}\n"))
-		self.assertEqual(say(G.emit_post_tool_noop, "gemini-cli"), (0, ""))
+		self.assertEqual(say(G.emit_post_tool_noop, "claude"), (0, ""))
 
 	def test_emit_context_and_stop(self):
-		"""Antigravity formats; empty text gives {}; Gemini CLI uses the shared format (nothing for empty text)."""
+		"""Antigravity formats; empty text gives {}."""
 		rc, out = say(G.emit_context, "antigravity", "PostToolUse", "hello")
 		self.assertEqual(json.loads(out), {"injectSteps": [{"systemMessage": {"systemMessage": "hello"}}]})
 		self.assertEqual(say(G.emit_context, "antigravity", "PostToolUse", ""), (0, "{}\n"))
-		rc, out = say(G.emit_context, "gemini-cli", "PostToolUse", "hello")
-		self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], "hello")
-		self.assertEqual(say(G.emit_context, "gemini-cli", "PostToolUse", ""), (0, ""))
 		rc, out = say(G.emit_stop, "antigravity", "stop it")
 		self.assertEqual(json.loads(out), {"decision": "continue", "reason": "stop it"})
 		self.assertEqual(say(G.emit_stop, "antigravity", ""), (0, "{}\n"))
-		rc, out = say(G.emit_stop, "gemini-cli", "stop it", block=True)
-		self.assertEqual(json.loads(out)["decision"], "block")
-		self.assertEqual(say(G.emit_stop, "gemini-cli", ""), (0, ""))
 
 	def test_odd_hook_input_never_raises(self):
 		"""A `tool_input` that is no object counts as empty; an `invocationNum` that is no number does not raise."""
@@ -790,11 +751,11 @@ class Protocol(Env):
 		self.assertFalse(G.repeat_invocation("antigravity", {"invocationNum": 0}))
 		self.assertFalse(G.repeat_invocation("antigravity", {}))
 		self.assertFalse(G.repeat_invocation("antigravity", {"invocationNum": None}))
-		self.assertFalse(G.repeat_invocation("gemini-cli", {"invocationNum": 3}))
+		self.assertFalse(G.repeat_invocation("claude", {"invocationNum": 3}))
 		cfg = {"antigravity_shell_default": "ask"}
 		self.assertEqual(G.shell_default("antigravity", {"raw_tool_name": "run_command"}, cfg), "ask")
 		self.assertIsNone(G.shell_default("antigravity", {"raw_tool_name": "read_file"}, cfg))
-		self.assertIsNone(G.shell_default("gemini-cli", {"raw_tool_name": "run_command"}, cfg))
+		self.assertIsNone(G.shell_default("claude", {"raw_tool_name": "run_command"}, cfg))
 		self.assertIsNone(G.shell_default("antigravity", {"raw_tool_name": "run_command"}, {}))
 
 
@@ -875,41 +836,12 @@ class Transcripts(Env):
 
 	def test_sniff(self):
 		"""`.json` files are Gemini CLI documents; Antigravity records are recognised by step_index or type."""
-		self.assertEqual(G.sniff_path("/a/session-1.json"), "gemini-cli")
+		self.assertEqual(G.sniff_path("/a/session-1.json"), None)
 		self.assertIsNone(G.sniff_path("/a/transcript.jsonl"))
 		self.assertEqual(G.sniff_record({"step_index": 3}), "antigravity")
 		for t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
 			self.assertEqual(G.sniff_record({"type": t}), "antigravity")
 		self.assertIsNone(G.sniff_record({"type": "assistant"}))
-
-	def test_doc_messages(self):
-		"""Messages come newest first; a damaged file, a non-object or missing messages give []."""
-		p = write(os.path.join(TMP, "s.json"), json.dumps({"messages": [{"n": 1}, {"n": 2}]}))
-		self.assertEqual(G.doc_messages(p), [{"n": 2}, {"n": 1}])
-		self.assertEqual(G.doc_messages(write(os.path.join(TMP, "b.json"), "{torn")), [])
-		self.assertEqual(G.doc_messages(write(os.path.join(TMP, "l.json"), "[1]")), [])
-		self.assertEqual(G.doc_messages(write(os.path.join(TMP, "n.json"), '{"messages": null}')), [])
-		self.assertEqual(G.doc_messages(os.path.join(TMP, "missing.json")), [])
-		self.assertIsNone(G._read_doc(os.path.join(TMP, "missing.json")))
-
-	def test_record_fields_gemini_cli(self):
-		"""Context, model, time and text of Gemini CLI messages; cached counts are included in the context."""
-		m = {"type": "gemini", "content": "hi", "model": "gemini-2.5-pro", "timestamp": "2026-12-01T10:00:00Z", "tokens": {"input": 1000, "cached": 400}}
-		self.assertEqual(G.ctx_from_record("gemini-cli", m, False), (1000,))
-		self.assertEqual(G.ctx_from_record("gemini-cli", {"tokens": {"input": 10, "cached": 50}}, False), (60,))
-		self.assertIsNone(G.ctx_from_record("gemini-cli", {"tokens": {}}, False))
-		self.assertIsNone(G.ctx_from_record("gemini-cli", {}, False))
-		self.assertEqual(G.model_from_record("gemini-cli", m, False), ("gemini-2.5-pro",))
-		self.assertIsNone(G.model_from_record("gemini-cli", {"model": ""}, False))
-		self.assertIsNone(G.model_from_record("gemini-cli", "text", False))
-		self.assertIsNone(G.model_from_record("antigravity", m, False))
-		self.assertEqual(G.ts_from_record("gemini-cli", m, False), (Q.P._iso_to_epoch("2026-12-01T10:00:00Z"),))
-		self.assertIsNone(G.ts_from_record("gemini-cli", {"tokens": {"input": 1}}, False))
-		self.assertIsNone(G.ts_from_record("gemini-cli", {"timestamp": "2026-12-01T10:00:00Z"}, False))
-		self.assertEqual(G.text_from_record("gemini-cli", m), ("hi",))
-		self.assertEqual(G.text_from_record("gemini-cli", {"type": "assistant", "content": 5}), ("5",))
-		self.assertIsNone(G.text_from_record("gemini-cli", {"type": "user", "content": "x"}))
-		self.assertIsNone(G.text_from_record("gemini-cli", {"type": "gemini", "content": ""}))
 
 	def test_record_fields_antigravity(self):
 		"""Context, time and text of PLANNER_RESPONSE records; other records give None."""
@@ -991,36 +923,6 @@ class Transcripts(Env):
 	def test_parse_antigravity_unreadable(self):
 		"""A missing path gives []."""
 		self.assertEqual(G._parse_antigravity(os.path.join(TMP, "nothing.jsonl")), [])
-
-	def test_parse_gemini_cli(self):
-		"""A request reports uncached input and output with thoughts, followed by its tool results."""
-		doc_ = {"messages": [
-			{"type": "user", "content": "q"},
-			"junk",
-			{"type": "gemini", "timestamp": "t1", "model": "gm", "tokens": {"input": 100, "cached": 30, "output": 10, "thoughts": 5},
-				"toolCalls": [
-					{"name": "run_shell_command", "args": {"command": "ls"}, "result": "abc"},
-					{"name": "read_file", "args": "bad", "result": {"k": 1}},
-					"junk",
-					{"name": "web_fetch"}]},
-			{"type": "assistant", "timestamp": "t2"},
-		]}
-		p = write(os.path.join(TMP, "g", "session-1.json"), json.dumps(doc_))
-		ev = G.parse_events("gemini-cli", p)
-		self.assertEqual([e["kind"] for e in ev], ["request", "tool_result", "tool_result", "tool_result", "request"])
-		self.assertEqual((ev[1]["tool"], ev[1]["chars"], ev[1]["args"]), ("Bash", 3, {"command": "ls"}))
-		self.assertEqual((ev[2]["tool"], ev[2]["args"], ev[2]["chars"]), ("Read", {}, len(json.dumps({"k": 1}))))
-		self.assertEqual((ev[3]["tool"], ev[3]["chars"]), ("WebFetch", 0))
-		req = ev[0]
-		self.assertEqual((req["model"], req["input"], req["cache_read"], req["output"]), ("gm", 70, 30, 15))
-		self.assertEqual(len(req["tool_uses"]), 3)
-		self.assertEqual((ev[4]["input"], ev[4]["output"], ev[4]["tool_uses"]), (0, 0, []))
-
-	def test_parse_gemini_cli_unreadable(self):
-		"""Damaged, missing and message-less documents give []."""
-		self.assertEqual(G.parse_events("gemini-cli", write(os.path.join(TMP, "g", "bad.json"), "{torn")), [])
-		self.assertEqual(G.parse_events("gemini-cli", write(os.path.join(TMP, "g", "none.json"), '{"messages": null}')), [])
-
 
 if __name__ == "__main__":
 	unittest.main(verbosity=1)

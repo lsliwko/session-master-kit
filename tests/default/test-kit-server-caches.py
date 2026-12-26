@@ -557,7 +557,7 @@ class Server(unittest.TestCase):
 			self.assertEqual(agent_metadata._header(path), agent_metadata._header(path))
 			self.assertEqual(len(reads), 1)
 			Path(path).write_text("Model: other\n", encoding="utf-8")
-			os.utime(path, (1000, 1000))
+			os.utime(path, (1001, 1001))	# same size: only the time tells, and ctime stands still within one step of a coarse file clock
 			self.assertEqual(agent_metadata._header(path), {"text": "Model: other\n"})
 
 	def test_statistics_not_rewritten(self):

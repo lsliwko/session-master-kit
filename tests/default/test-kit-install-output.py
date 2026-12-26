@@ -253,7 +253,7 @@ class InstallOutput(unittest.TestCase):
 		from smk.install import retired
 		rows = ["%s %s" % (rel, value) for rel in sorted(retired.RETIRED) for value in sorted(retired.RETIRED[rel])]
 		self.assertEqual((len(rows), hashlib.sha256("\n".join(rows).encode()).hexdigest()),
-		                 (165, "4687b76f06f7748f380bc2af398c569f9ba26604dbcbd036784d8191e52b7637"),
+		                 (169, "f9bceb533344dbc1b92db9bf3ea473ed2f4d67fdad711e724185073f52d288b8"),
 		                 "smk/install/retired.py changed: when a released file was added, put the new count and digest here; never drop a hash")
 
 	def test_failed_removal(self):

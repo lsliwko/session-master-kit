@@ -23,7 +23,7 @@ def write(path, data):
 
 
 class TestCompactAdvice(unittest.TestCase):
-	"""Read-only compaction advice for Claude Code and Gemini CLI masters."""
+	"""Read-only compaction advice for Claude Code masters."""
 	def setUp(self):
 		"""Create a project with a config, a master limit per provider and no host settings files."""
 		temp = tempfile.TemporaryDirectory()
@@ -34,7 +34,6 @@ class TestCompactAdvice(unittest.TestCase):
 		self.saved = self.state / "general-settings.json"
 		self.config = self.project / "session-master-kit" / "session-master.json"
 		self.claude = self.project / ".claude" / "settings.local.json"
-		self.gemini = self.project / ".gemini" / "settings.json"
 		env = mock.patch.dict(os.environ, {"HOME": str(self.root / "home"), "USERPROFILE": str(self.root / "home")}, clear=True)
 		env.start()
 		self.addCleanup(env.stop)
@@ -58,7 +57,6 @@ class TestCompactAdvice(unittest.TestCase):
 		self.assertTrue(any(line.startswith('outputStyle = "Concise"') for line in lines))
 		self.assertIn("Claude Code compaction and output style", result["message"])
 		self.assertNotIn("context-tune", result["message"])	# the lines to change, no command
-		self.assertNotIn("outputStyle", self.advice("gemini", "gemini-cli")["message"])
 
 	def advice(self, name, protocol=None):
 		"""Return the provider's advice for a master of NAME with the claim PROTOCOL."""
@@ -76,7 +74,6 @@ class TestCompactAdvice(unittest.TestCase):
 		        mock.patch("socket.socket", side_effect=AssertionError), mock.patch.object(P, "write_atomic", side_effect=AssertionError):
 			for name, proto, path, key in (
 				("claude", None, ".claude/settings.local.json", "autoCompactWindow = 349000"),
-				("gemini", "gemini-cli", ".gemini/settings.json", "model.compressionThreshold = 0.434"),
 			):
 				result = self.advice(name, proto)
 				self.assertEqual(set(result), {"warning", "message"})
@@ -109,53 +106,21 @@ class TestCompactAdvice(unittest.TestCase):
 		write(self.saved, {"provider_rules": {"claude": {"master_context": 260000}}})
 		self.assertIn("294000 (currently 284000)", self.advice("claude")["message"])
 
-	def test_gemini_threshold_and_project_state(self):
-		"""Gemini advice uses the configured model window and a project-specific state folder."""
-		self.cfg["context_tuning"]["model_windows"] = {"gemini": 800000}
-		write(self.config, self.cfg)
-		state = self.project / "override"
-		write(state / "general-settings.json", {"provider_rules": {"gemini": {"master_context": 206000}}})
-		write(self.gemini, {"model": {"compressionThreshold": 0.4}})
-		with mock.patch.dict(os.environ, {"SESSION_MASTER_DIR": str(state)}):
-			before = self.snapshot()
-			message = self.advice("gemini", "gemini-cli")["message"]
-			self.assertIn("model.compressionThreshold = 0.3 (currently 0.4)", message)
-			self.assertEqual(before, self.snapshot())
-			write(self.gemini, {"model": {"compressionThreshold": 0.3}})
-			self.assertIsNone(self.advice("gemini", "gemini-cli"))
-
-	def test_cli_claim_only(self):
-		"""Gemini advice needs a verified Gemini CLI claim, not Antigravity or another session."""
-		provider = P.get_provider("gemini")
-		for protocol in (None, "antigravity", "gemini"):
-			self.assertIsNone(self.advice("gemini", protocol))
-		with mock.patch.dict(os.environ, {"GEMINI_SESSION_ID": "cli"}):
-			claim = P.env_session_ids(1, provider="gemini")
-			self.assertEqual(claim["protocol"], "gemini-cli")
-			self.assertIsNotNone(provider.applySessionOptimizations(str(self.project), claim))
-			self.assertNotIn("protocol", P.env_session_ids(1, provider="claude"))
-			for key in ("ANTIGRAVITY_CONVERSATION_ID", "SESSION_MASTER_SESSION_ID"):
-				with mock.patch.dict(os.environ, {key: "other"}):
-					claim = P.env_session_ids(1, provider="gemini")
-					self.assertNotIn("protocol", claim)
-					self.assertIsNone(provider.applySessionOptimizations(str(self.project), claim))
-
 	def test_default_limit_or_damaged_settings(self):
 		"""Without a limit of the project's own there is no advice, also with a damaged settings file or a recommendation."""
 		write(self.state / "context-limits.json", {"version": 2, "providers": {"claude": {"master": {"recommended": 400000}}}})
 		for text in (None, "{", "[]", json.dumps({"provider_rules": {"claude": {"master_context": True}, "gemini": {"master_context": 0}}})):
 			self.saved.unlink() if text is None else self.saved.write_text(text, encoding="utf-8")
 			self.assertIsNone(self.advice("claude"))
-			self.assertIsNone(self.advice("gemini", "gemini-cli"))
+			self.assertIsNone(self.advice("gemini", "antigravity"))
 
 	def test_invalid_settings_and_untrusted_values(self):
 		"""Invalid host settings give no advice and never echo untrusted values."""
 		write(self.claude, {"autoCompactWindow": "private"})
 		self.assertNotIn("private", self.advice("claude")["message"])
 		write(self.claude, [])
-		write(self.gemini, {"model": []})
 		self.assertIsNone(self.advice("claude"))
-		self.assertIsNone(self.advice("gemini", "gemini-cli"))
+		self.assertIsNone(self.advice("gemini", "antigravity"))
 
 	def test_linked_settings(self):
 		"""A settings file that is a symbolic link gives no advice."""

@@ -310,7 +310,7 @@ class Project(unittest.TestCase):
 		return p
 
 	def gemini_transcript(self, name, tokens, model="gemini-2.5-pro"):
-		"""Write a Gemini CLI session JSON whose last message had TOKENS context; return its path."""
+		"""Write a session JSON of the gemini family whose last message had TOKENS context; return its path."""
 		p = os.path.join(self.tmp, name + ".json")
 		with open(p, "w") as f:
 			json.dump({"messages": [{"type": "gemini", "model": model, "tokens": {"input": tokens, "cached": 0}}]}, f)
@@ -450,8 +450,7 @@ class TuneCommand(Project):
 		rc, out, err = self.run_k("master.py", "context-tune", "--apply-claude", "--only", "output-style,windows")
 		self.assertEqual(rc, 0, err)
 		self.assertEqual(jload(local), {"autoCompactWindow": 184000, "outputStyle": "Concise"})	# "windows": the one window of all models
-		for bad in (["--apply-claude", "--only", "nothing"], ["--apply-claude", "--only", ","], ["--only", "builtin-mcp"],
-		            ["--apply-gemini", "--only", "builtin-mcp"]):
+		for bad in (["--apply-claude", "--only", "nothing"], ["--apply-claude", "--only", ","], ["--only", "builtin-mcp"]):
 			rc, out, err = self.run_k("master.py", "context-tune", *bad)
 			self.assertEqual(rc, 2, bad)
 			self.assertIn("--only needs --apply-claude", err)
@@ -494,7 +493,7 @@ class HookDefault(Project):
 		self.assertEqual(len(T.read_history(self.state, 0)), 2)
 
 	def test_gemini_hooks_retune_when_stale(self):
-		"""Both Gemini hosts recompute the recommendation from the ledger and leave the configured Gemini CLI settings file alone."""
+		"""Both Gemini hosts recompute the recommendation from the ledger and leave a settings file of the retired program alone."""
 		cfg = {"context_tuning": {"enabled": True}, "main_context": {"auto_compact": {"gemini_settings": ".gemini/settings.json"}}}
 		P.write_atomic(os.path.join(self.proj, "session-master-kit", "session-master-config.json"), json.dumps(cfg))
 		row = session_row("gemini-2.5-pro", 40000, 140000, 50, provider="gemini")
@@ -511,19 +510,18 @@ class HookDefault(Project):
 
 
 class HookCompact(Project):
-	"""With auto_compact on, the hard limit asks for the provider's compaction command (Claude, Codex, Gemini CLI)."""
+	"""With auto_compact on, the hard limit asks for the provider's compaction command (Claude, Codex, Antigravity)."""
 
 	CONFIG = {"main_context": {"auto_compact": {"enabled": True}}}
 
 	def test_compact_message_per_provider(self):
-		"""At the hard limit: Claude and Codex -> /compact, Gemini CLI -> /compress; below it -> nothing."""
+		"""At the hard limit: Claude and Codex -> /compact; below it -> nothing."""
 		out = self.prompt(self.claude_transcript("c", 310000))
 		self.assertIn("COMPACT NOW", out)
 		self.assertIn("type `/compact`", out)
 		self.assertIn("Rewrite the handover first", out)
 		self.assertNotIn("TIME FOR NEW SESSION", out)
 		self.assertIn("type `/compact`", self.prompt(self.codex_transcript("x", 310000)))
-		self.assertIn("type `/compress`", self.prompt(self.gemini_transcript("g", 310000), event="BeforeAgent"))
 		self.assertEqual(self.prompt(self.codex_transcript("y", 100000)), "")
 		self.assertEqual(self.prompt(self.claude_transcript("s", 149000)), "")
 		for path in (self.claude_transcript("u", 150000), self.codex_transcript("v", 150000)):	# one default for every provider
@@ -547,7 +545,6 @@ class HookCompact(Project):
 		self.assertIn("TIME TO COMPACT: type /compact", self.antigravity_prompt("missing", env=env, transcriptPath=p))
 		self.assertIn("TIME TO COMPACT: type /compact", self.prompt(p))	# transcript format when no Gemini hook protocol identifies the host
 		self.assertEqual(T.compact_command("gemini", "antigravity"), "/compact")
-		self.assertEqual(T.compact_command("gemini", "gemini-cli"), "/compress")
 
 	def test_antigravity_provider_limit_and_guard(self):
 		"""The resolved transcript selects the provider's master limit and lets the handover guard see the crossing."""
@@ -663,28 +660,6 @@ class CompactionSafety(Project):
 		self.hook("master.py", {"session_id": "s1", "agent_id": "a1", "transcript_path": self.claude_transcript("sa", 200000),
 		                        "hook_event_name": "PreCompact", "trigger": "auto"}, "event-hook")
 		self.assertEqual(self.snapshot(), {})
-
-	def test_gemini_reinjects_on_the_next_prompt(self):
-		"""Gemini CLI: PreCompress saves the snapshot (no stdout); the next BeforeAgent prompt with a small context adds it back once."""
-		big = self.gemini_transcript("g1", 300000)
-		self.assertIn("SUB-AGENT MODEL TIERS:", self.prompt(big, sid="g1", event="BeforeAgent"))
-		out = self.hook("master.py", {"session_id": "g1", "transcript_path": big, "hook_event_name": "PreCompress", "trigger": "auto"}, "event-hook")
-		self.assertEqual(out.strip(), "")
-		self.assertTrue(self.snapshot()["pending"])
-		ctx = self.prompt(big, sid="g1", event="BeforeAgent")	# not compacted yet
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", ctx)
-		self.assertNotIn("SUB-AGENT MODEL TIERS:", ctx)
-		small = self.gemini_transcript("g1b", 80000)
-		ctx = self.prompt(small, sid="g1", event="BeforeAgent")
-		self.assertIn("SESSION STATE AFTER COMPACTION", ctx)
-		self.assertIn("SUB-AGENT MODEL TIERS:", ctx)
-		self.assertIn("m-compact", ctx)
-		self.assertIn("job-a", ctx)
-		self.assertFalse(self.snapshot()["pending"])
-		ctx = self.prompt(small, sid="g1", event="BeforeAgent")
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", ctx)
-		self.assertNotIn("SUB-AGENT MODEL TIERS:", ctx)
-		self.assertNotIn("SESSION STATE AFTER COMPACTION", self.prompt(small, sid="other", event="BeforeAgent"))
 
 	def test_antigravity_snapshot_and_reinject_without_compaction_hooks(self):
 		"""PreInvocation saves the master state; a context drop below 60% re-injects it once for the same conversation."""

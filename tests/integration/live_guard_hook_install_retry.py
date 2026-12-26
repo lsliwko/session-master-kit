@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Clashes between sessions and between projects on one machine, each with a real second party (processes, files of two projects):
-a nested session of another provider (session id), parallel writers of the Claude settings file, Codex / Gemini CLI / Claude sessions
+a nested session of another provider (session id), parallel writers of the Claude settings file, Codex / Claude sessions
 of projects with nested or look-alike folders, the guard hook during an install, and `~` in the settings path.
 Usage: python3 -I tests/integration/live_guard_hook_install_retry.py [KIT_ROOT]"""
 import atexit

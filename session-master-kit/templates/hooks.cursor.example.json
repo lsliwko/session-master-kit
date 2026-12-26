@@ -5,7 +5,7 @@
       { "command": "sh session-master-kit/hook.sh session-hook" }
     ],
     "beforeShellExecution": [
-      { "command": "sh session-master-kit/hook.sh hook" }
+      { "command": "sh session-master-kit/hook.sh hook", "timeout": 8, "failClosed": true }
     ],
     "afterFileEdit": [
       { "command": "sh session-master-kit/hook.sh post-hook" }

@@ -32,7 +32,7 @@ class TaskTopics(unittest.TestCase):
 		"""A master question of the first project with TOPIC."""
 		n = self.ledger.q_add(title + "?", title=title)
 		if topic:
-			F.cli("q-topic", n, topic, check=True)
+			F.cli("q-topic", n, topic, "--new-topic", check=True)
 		return n
 
 	def task(self, text, *options):
@@ -62,12 +62,12 @@ class TaskTopics(unittest.TestCase):
 		"""A new question topic goes to the linked tasks which still carry the old one, also the first topic."""
 		n = self.question("Gamma", "")
 		follows, own = self.task("first", "--question", n), self.task("second", "--question", n)
-		F.cli("t-topic", own, "Mine", check=True)
-		F.cli("q-topic", n, "Sound", check=True)
+		F.cli("t-topic", own, "Mine", "--new-topic", check=True)
+		F.cli("q-topic", n, "Sound", "--new-topic", check=True)
 		self.assertEqual((self.topic(follows), self.topic(own)), ("Sound", "Mine"))
 		with open(F.ENV["MASTER_TASKS_FILE"], encoding="utf-8") as f:
 			self.assertIn("Sound", f.read())
-		F.cli("q-topic", n, "Music", check=True)
+		F.cli("q-topic", n, "Music", "--new-topic", check=True)
 		self.assertEqual((self.topic(follows), self.topic(own)), ("Music", "Mine"))
 		F.cli("t-topic", own, "", check=True)
 		self.assertEqual(self.topic(own), "")

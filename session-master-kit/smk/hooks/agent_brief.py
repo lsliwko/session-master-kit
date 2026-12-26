@@ -60,6 +60,8 @@ def needs_stop_after(prompt):
 		return False
 	kinds = re.search(r"""master\.py["']?\s+rules\s+(?:""" + PROJECT_OPT + r""")?--kind\s+([\w,-]+)""", prompt)
 	if not kinds:
+		kinds = re.search(r"the hard rules for this job \(kinds: ([\w,-]+)\)", prompt)
+	if not kinds:
 		kinds = re.search(r"(?im)^[ \t]*KIND:[ \t]*([\w,-]+)", prompt)
 	return not kinds or bool({"code", "test", "hard"} & set(kinds[1].lower().split(",")))
 

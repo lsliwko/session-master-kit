@@ -64,7 +64,9 @@ else:
 	print("mcp: session-master-search/search_code started\nmcp: session-master-search/search_code (completed)")
 if not os.environ.get("OMIT"):
 	print("tokens used\n1,234", file=sys.stderr)
-	(work / "report.md").write_text("final answer\n", encoding="utf-8")
+	if os.environ.get("JOB_REPORT"):
+		(work / "report.md").write_text("job report\n", encoding="utf-8")
+	pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("final answer\n", encoding="utf-8")
 sys.exit(int(os.environ.get("RC", 0)))
 '''
 
@@ -89,6 +91,8 @@ class AgentRun(unittest.TestCase):
 		self.env = dict(os.environ, SESSION_MASTER_PROJECT_DIR=str(self.root), SESSION_MASTER_DIR=str(self.state), MASTER_NO_PLUGINS="1",
 		                SESSION_MASTER_RAG_DIR=str(self.root / "index dir"), PATH=str(self.bin) + os.pathsep + str(Path(sys.executable).parent))
 		self.env.pop("OMIT", None)
+		if not PC.has_proc() and shutil.which("ps"):	# the process table needs a system program; the fakes stay in front
+			self.env["PATH"] += os.pathsep + os.path.dirname(shutil.which("ps"))
 		self.env.update(RC="0", FAKE_SESSION=SESSION)
 		self.fake("codex", FAKE)
 		self.fake("git", 'import os, sys\nassert os.environ["GIT_OPTIONAL_LOCKS"] == "0"\nassert sys.argv[1:] == ["status", "--short"]\nsys.exit(7)\n')
@@ -105,6 +109,19 @@ class AgentRun(unittest.TestCase):
 		"""Build the test CLI invocation with the requested configuration."""
 		(self.kit / "session-master-config.json").write_text(json.dumps(dict({"task_loop": {"wake_batch_seconds": 0}}, **(config or {}))), encoding="utf-8")
 		return [sys.executable, "-I", self.kit / "master.py", "agent-run", *args]
+
+	def test_split_rules_are_named_in_the_prompt(self):
+		"""With `hard_rules_areas` the prompt names the core and the areas of the job, or those of --rules."""
+		(self.root / "docs" / "rules").mkdir(parents=True)
+		(self.root / "docs" / "rules" / "dashboard.md").write_text("# D [for: ui] [files: dashboard*]\n", encoding="utf-8")
+		(self.root / "docs" / "rules" / "tests.md").write_text("# T [for: test] [files: test-*]\n", encoding="utf-8")
+		self.brief.write_bytes(b"Change dashboard.py\n")
+		for extra, area in ((), "dashboard"), (("--rules", "test"), "tests"):
+			result = subprocess.run(self.command("job" + area, self.brief, "--provider", "gpt", *extra, config={"hard_rules_areas": "docs/rules"}),
+			                        cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+			self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+			prompt = (self.state / "agents" / ("job" + area) / "prompt.md").read_text(encoding="utf-8")
+			self.assertIn("docs/hard-rules.md, docs/rules/%s.md first" % area, prompt)
 
 	def run_job(self, *args, config=None):
 		"""Run master with the requested config and argv."""
@@ -124,7 +141,9 @@ class AgentRun(unittest.TestCase):
 		"""Check the complete provider argv, prompt and combined log from a real child process."""
 		self.assertEqual(result.returncode, int(self.env["RC"]), result.stderr)
 		rules = (self.kit / "templates" / "agent-ground-rules.md").read_bytes()
-		self.assertEqual((self.work / "prompt.md").read_bytes(), rules + self.brief.read_bytes())
+		prompt, brief = (self.work / "prompt.md").read_bytes(), self.brief.read_bytes()
+		self.assertTrue(prompt.startswith(rules) and prompt.endswith(brief), prompt)
+		self.assertIn(b"agent-mail", prompt[len(rules):-len(brief)])	# how the master's messages reach the agent
 		self.assertIn(b'"%~dp0git" %*\r\n', (self.work / ".git-guard" / "git.cmd").read_bytes())
 		log = (self.work / "codex.log").read_text(encoding="utf-8")
 		self.assertIn("blocked for agents", log)
@@ -137,7 +156,7 @@ class AgentRun(unittest.TestCase):
 			expected += ["-m", model]
 		if effort:
 			expected += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
-		self.assertEqual(args, expected + ["--color", "never", "-o", str(self.work / "report.md"), "-"])
+		self.assertEqual(args, expected + ["--color", "never", "-o", str(self.work / "final.md"), "-"])
 		tokens = "unknown" if self.env.get("OMIT") else "1234"
 		self.assertIn(f'codex exit {result.returncode}, {tokens} tokens', result.stdout)
 
@@ -153,6 +172,20 @@ class AgentRun(unittest.TestCase):
 		result = self.run_job("job", self.brief, "--then", "two", self.brief, "code")
 		self.assertIn("chain:", result.stdout, result.stderr)
 		self.assertNotIn("final answer", result.stdout)
+
+	def test_job_report_is_kept(self):
+		"""The closing message never replaces a report the job wrote; without one it is the report."""
+		self.work = self.root / "cache" / "job"
+		config = {"tooling": {"agent_cache_dir": "cache"}}
+		self.run_job("job", self.brief, config=config)
+		self.assertEqual((self.work / "report.md").read_text(encoding="utf-8"), "final answer\n")
+		self.env["JOB_REPORT"] = "1"
+		text = self.root / "next.md"
+		text.write_text("Go on.\n", encoding="utf-8")
+		r = self.run_job("--follow-up", "job", text, config=config)
+		self.assertEqual((self.work / "report.md").read_text(encoding="utf-8"), "job report\n")
+		self.assertEqual((self.work / "final.md").read_text(encoding="utf-8"), "final answer\n")
+		self.assertIn("final answer", r.stdout)
 
 	def test_workspace(self):
 		"""Default and explicit workspace jobs use the configured work and index folders."""
@@ -340,7 +373,7 @@ class AgentRun(unittest.TestCase):
 		args = json.loads(next(line for line in log.splitlines() if line.startswith("[")))
 		self.assertEqual(args, ["exec", "-c", "model_auto_compact_token_limit=184000", "-c", "allow_login_shell=false", "-C", str(self.state), "--skip-git-repo-check",
 		                       "--sandbox", "danger-full-access", "-m", "actual-model", "--color", "never",
-		                       "-o", str(self.work / "report.md"), "-c", 'model_reasoning_effort="high"', "resume", SESSION, "-"])
+		                       "-o", str(self.work / "final.md"), "-c", 'model_reasoning_effort="high"', "resume", SESSION, "-"])
 		self.assertEqual((self.work / "prompt.md").read_bytes(), b"Continue the job.\r\n")
 		self.assertRegex(status.read_bytes(), rb"STATUS: DONE\r\n\r\n\d{4}-\d\d-\d\d .* Follow-up started\.\r\n$")
 		entry = self.registry()[0]
@@ -440,7 +473,7 @@ print("diagnostic output", file=sys.stderr)
 		self.assertEqual([row["follow_up"] for row in self.stats()], [False, True])
 
 	def test_runtime_limit_validation(self):
-		"""Reject conflicting options, non-Codex jobs and invalid numbers before launching a worker."""
+		"""Reject conflicting options, providers with a default limit and invalid numbers before launching a worker."""
 		for flags in (["--no-runtime-limit", "--limit", "60"], ["--limit", "1", "--no-runtime-limit"],
 		              ["--provider", "gemini", "--no-runtime-limit"], ["--no-runtime-limit", "--startup-timeout", "0"]):
 			with self.subTest(flags=flags):
@@ -451,7 +484,7 @@ print("diagnostic output", file=sys.stderr)
 		"""An uncapped job still polls for stop requests. A finite job still times out."""
 		with mock.patch.dict(os.environ, self.env):
 			runner = tkit.load("master", folder=self.kit, register=True)._submod("agent_run")
-		provider = mock.Mock(NAME="gpt", AGENT_STARTUP="header")
+		provider = mock.Mock(NAME="gpt", AGENT_STARTUP="header", AGENT_DEFAULT_MINUTES=60)
 		with mock.patch.object(runner, "_run_chain", return_value=0) as run:
 			runner.main(["job", str(self.brief)])
 			defaults = run.call_args[0][0]
@@ -465,6 +498,10 @@ print("diagnostic output", file=sys.stderr)
 			opts.limit = value
 			with self.assertRaises(ValueError):
 				runner._runtime_seconds(opts, provider)
+		with self.assertRaises(ValueError):	# a provider with a default limit takes no unlimited run
+			runner._runtime_seconds(uncapped, provider)
+		provider.AGENT_DEFAULT_MINUTES = None
+		self.assertEqual(runner._runtime_seconds(defaults, provider), float("inf"))
 		unlimited = runner._runtime_seconds(uncapped, provider)
 		self.assertEqual(unlimited, float("inf"))
 		proc = mock.Mock()

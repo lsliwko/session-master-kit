@@ -381,6 +381,13 @@ ok(rc == 0 and "GUARD False" in out and "LEDGER False" in out, "a write holds th
 p.write("compactions.jsonl", *[{"event": "pre", "ts": OLD + 300 + i} for i in range(10)], mode="a")
 ok(p.collect("facts.CHUNK = 4; facts.BUDGET = 0") == (4, True), "one portion when the time is up, the rest is left")
 ok(p.collect("facts.CHUNK = 4") == (6, False), "portions until all are written")
+p.write("compactions.jsonl", *[{"event": "pre", "ts": OLD + 350 + i} for i in range(10)], mode="a")
+rc, out = p.run(py="""naps = []
+facts.time.sleep = naps.append
+facts.CHUNK = 4
+written = facts.collect(ST, owner)
+print('NAPS', written, naps.count(facts.YIELD))""")
+ok("NAPS (10, False) 2" in out, "a pause between two portions, none after the last", out)
 
 # ---- the loop: interval, news ----
 p.write("compactions.jsonl", *[{"event": "pre", "ts": OLD + 400 + i} for i in range(3)], mode="a")
@@ -848,6 +855,29 @@ for k, v in want.items():
 ok("Zz81kd" not in out["twice"] + out["open escaped"], "escaped quotes", (out["twice"], out["open escaped"]))
 ok(all(again.values()), "masking twice changes nothing", again)
 ok(out["value"] == {"password": "***", "tokens": "many", "***": [None, None, 1.5, "?"], "secret": "", "token": 5}, "secret names, odd values", out["value"])
+
+# ---- the sources are read while no lock is held ----
+u = start("unlocked")
+u.write("compactions.jsonl", {"session_id": "s1", "ts": OLD})
+WRAP = """from smk.base import platform_compat as PC
+from smk.ledger import store
+sf, real, calls = PC.state_files(), facts.gather, []
+def gather(state, now, seen):
+	calls.append(1)
+	print('HELD', sf.lock_info(m.GUARD) is not None, sf.lock_info(store._ledger_flock_path()) is not None)
+	if len(calls) == 1 and OTHER:	# another run reads the sources on in between
+		moved = dict(places={'another': 1}) if OTHER == 'cursor' else dict(day='1999-01-01')	# 'cursor': only a source moved on
+		sf.write_json(os.path.join(state, facts.SEEN), dict(facts._empty(places.ledger_path()), **moved))
+	return real(state, now, seen)
+facts.gather = gather
+done = facts.collect(ST, owner)
+print('CALLS', len(calls))"""
+for other in (False, True, "cursor"):
+	u.forget()
+	rc, out = u.run(py="OTHER = %r\n%s" % (other, WRAP))
+	held = [l for l in out.splitlines() if l.startswith("HELD")]
+	ok(rc == 0 and bool(held) and set(held) == {"HELD False False"}, "the guard and the ledger lock are free while the sources are read", out)
+	ok("CALLS %d" % (2 if other else 1) in out.splitlines(), "sources that another run has read on are read again", out)
 
 print("ALL PASS" if not tkit.failures() else "%d FAILED" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

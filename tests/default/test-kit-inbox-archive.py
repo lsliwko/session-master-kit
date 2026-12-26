@@ -118,6 +118,7 @@ class InboxArchive(unittest.TestCase):
 	def test_empty_inbox_has_no_hint(self):
 		"""An empty inbox has no acknowledgement or review prompt."""
 		self.live.unlink()
+		self.cursor.unlink()	# a cursor without its rows is an alarm (test-kit-inbox-cursor.py)
 		with contextlib.redirect_stdout(io.StringIO()) as out:
 			self.m.inbox("A")
 			self.m.inbox()

@@ -80,8 +80,9 @@ def _task_progress_api():
 def _services():
 	"""Services of the master above the session layer: the dashboard, then those of the loaded plugins."""
 	from smk.dashboard import service
+	from smk.jobqueue import service as queue
 	from smk.pluginhost import loader
-	return [service.SERVICE] + [svc for rec in loader.loaded_plugins() for svc in rec.get("services") or ()]
+	return [service.SERVICE, queue.service()] + [svc for rec in loader.loaded_plugins() for svc in rec.get("services") or ()]
 
 
 def _dispatch_event(event, **fields):
@@ -150,7 +151,11 @@ def _run_hook(name):
 	try:
 		handler = getattr(import_module("smk.hooks." + mod), func)
 	except Exception:
-		return entry.fail_open(name)
+		rc = entry.fail_open(name)
+		if name != "hook":
+			return rc
+		print("BLOCKED: the safety check 'hook' cannot load.", file=sys.stderr)
+		return 2
 	return entry.run(handler)
 
 

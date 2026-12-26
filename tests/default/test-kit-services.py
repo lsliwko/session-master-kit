@@ -391,7 +391,7 @@ class Environment(unittest.TestCase):
 	def test_service_env(self):
 		"""Session ids, thread ids, session pids, messaging sockets and tokens go; folders, API keys and the owner stay."""
 		base = {"CLAUDE_CODE_SESSION_ID": "a", "CLAUDE_CODE_MESSAGING_TOKEN": "t", "CLAUDE_CODE_MESSAGING_SOCKET": "s", "CLAUDE_PID": "1",
-		        "CLAUDECODE": "1", "CLAUDE_SESSION_PID": "2", "CODEX_SESSION_ID": "c", "CODEX_THREAD_ID": "d", "GEMINI_SESSION_ID": "g",
+		        "CLAUDECODE": "1", "CLAUDE_SESSION_PID": "2", "CODEX_SESSION_ID": "c", "CODEX_THREAD_ID": "d",
 		        "ANTIGRAVITY_CONVERSATION_ID": "x", "SESSION_MASTER_PID": "3", "SESSION_MASTER_SESSION_ID": "s2", "SESSION_MASTER_FENCE_TOKEN": "4",
 		        "SESSION_MASTER_PROJECT_ID": "beta",
 		        "CLAUDE_PROJECT_DIR": "/p", "SESSION_MASTER_PROJECT_DIR": "/p", "ANTHROPIC_API_KEY": "k", "PATH": "/bin",

@@ -31,6 +31,7 @@ SAVINGS = "savings-daily.jsonl"
 SETTINGS = ("general-settings.json", "dashboard-view-settings.json")
 INTERVAL = 300	# seconds between two collect rounds of the task loop
 CHUNK = 100	# facts written under one hold of the ledger lock
+YIELD = 0.05	# seconds without a lock between two chunks
 BUDGET = 60	# seconds of writing in one round; the rest follows in the next one
 QUIET = 6 * 3600	# a session without a change for this long has ended
 FRESH = 60	# a settings file changed this recently may still get its change row
@@ -390,10 +391,9 @@ def _catch_up(path, seen):
 
 # ---- collect ----
 
-def _round(path, state, owner, now):
-	"""Under the ledger lock: write up to CHUNK facts that the ledger does not hold. -> (written, True when some are left, the
-	time at which to look again although no source changed)."""
-	from smk.ledger import busy, database, host, revisions as R, store
+def _seen(path, state):
+	"""Under the ledger lock: SEEN brought up to date with the ledger PATH (not saved)."""
+	from smk.ledger import busy, database, revisions as R
 	sf = PC.state_files()
 	db = R.database_for(path)
 	if db:	# a last line cut off by a crash is completed from the database before it is looked for
@@ -404,12 +404,45 @@ def _round(path, state, owner, now):
 				database.sync(con, path, db)
 			finally:
 				con.close()
-	record = os.path.join(state, SEEN)
-	seen = sf.read_json(record, default=None, kind=dict)
+	seen = sf.read_json(os.path.join(state, SEEN), default=None, kind=dict)
 	if not seen or seen.get("ledger") != os.path.abspath(path):
 		seen = _empty(path)
 	_catch_up(path, seen)
-	facts, places = gather(state, now, seen)
+	return seen
+
+
+def _basis(seen):
+	"""What gather reads from SEEN about the places the sources were read to."""
+	return json.dumps([seen.get(k) for k in ("places", "day", "due")], sort_keys=True)
+
+
+def _locked(fn):
+	"""Run FN under the master guard and the ledger lock."""
+	from smk.ledger import host, store
+	with open(host.up("GUARD"), "a+") as guard:
+		host.up("lock_ex")(guard)
+		return store._with_ledger_lock(fn)
+
+
+def _sources(path, state, now):
+	"""(basis, facts, places) for _round. The sources can be large, so they are read and parsed while no lock is held."""
+	seen = _locked(lambda: _seen(path, state))
+	return (_basis(seen), *gather(state, now, seen))
+
+
+def _round(path, state, owner, now, found=None):
+	"""Under the ledger lock: write up to CHUNK facts of FOUND (_sources; None = read here) that the ledger does not hold.
+	-> (written, True when some are left, the time at which to look again although no source changed), None when another
+	run has read the sources on since FOUND."""
+	from smk.ledger import host, revisions as R, store
+	sf = PC.state_files()
+	seen = _seen(path, state)
+	if found is None:
+		found = (_basis(seen), *gather(state, now, seen))
+	basis, facts, places = found
+	if basis != _basis(seen):
+		return None
+	places = dict(places)
 	written, left = 0, False
 	for kind, fact in facts:
 		key = _ident(kind, fact)
@@ -429,14 +462,14 @@ def _round(path, state, owner, now):
 		due = places.pop("due", seen.get("due", math.inf))
 		seen["places"].update(places)
 		seen.update(day=_day(now), due=due)
-	sf.write_json(record, seen)
+	sf.write_json(os.path.join(state, SEEN), seen)
 	return written, left, min(fresh, seen.get("due", math.inf))
 
 
 def collect(state, owner, now=None):
 	"""Write the new facts of the state folder into the ledger, for the master OWNER (its lock record).
 	-> (number written, True when some are left for the next round)."""
-	from smk.ledger import host, places, store
+	from smk.ledger import places, store
 	path = places.ledger_path()
 	if not (os.path.exists(path) or os.path.isdir(path + ".history")):
 		return 0, False	# facts never start a ledger
@@ -444,14 +477,19 @@ def collect(state, owner, now=None):
 	places.ledger_mode()
 	now = time.time() if now is None else now
 	signature = _signature(state)	# before the reading: what changes meanwhile is news next time
-	total, left, end = 0, True, time.monotonic() + BUDGET
+	total, left, due, found, end = 0, True, now, None, time.monotonic() + BUDGET
 	while left:
-		with open(host.up("GUARD"), "a+") as guard:
-			host.up("lock_ex")(guard)
-			written, left, due = store._with_ledger_lock(lambda: _round(path, state, owner, now))
-		total += written
+		found = found or _sources(path, state, now)
+		done = _locked(lambda: _round(path, state, owner, now, found))
+		if done is None:
+			found = None
+		else:
+			written, left, due = done
+			total += written
 		if time.monotonic() >= end:
 			break
+		if left:
+			time.sleep(YIELD)	# a waiting process gets the locks between two chunks
 	PC.state_files().write_json(os.path.join(state, TIMES),
 	                            {"time": None if left else now, "day": _day(now), "due": due, "signature": signature})
 	return total, left

@@ -27,6 +27,14 @@ def _doc(state):
 	return state.n, list(state.values.items()), dict(state.versions), dict(state.next_ids)
 
 
+def _damage(path, data):
+	"""Write DATA over PATH and move its modification time on: the file clock steps in milliseconds, and an edit of the same size within
+	the step of the kit's own write would keep the whole stat."""
+	before = os.stat(path)
+	path.write_bytes(data)
+	os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+
+
 class RevisionsOnDatabase(revision_tests.Revisions):
 	"""The revision store tests again, with every load and write going through the database."""
 
@@ -64,7 +72,7 @@ class RevisionsOnDatabase(revision_tests.Revisions):
 			self.write("read", {"Q1/read": {"text": "one"}})
 		self.assertEqual(read.load(self.path).values["Q1/1"]["text"], "old")
 		good = self.path.read_bytes()
-		self.path.write_bytes(good.replace(b"one", b"two"))
+		_damage(self.path, good.replace(b"one", b"two"))
 		with self.assertRaisesRegex(KitError, "changed copy of saved event 2"):
 			read.load(self.path)
 		self.path.write_bytes(good)
@@ -247,7 +255,7 @@ class Database(unittest.TestCase):
 		lines = good.splitlines(keepends=True)
 		for bad, why in ((good.replace(b"task 2", b"task X"), "changed copy of saved event 2"), (b"".join(lines[:2]), "lacks saved event 3"),
 		                 (b"", "lacks saved event 1")):
-			self.path.write_bytes(bad)
+			_damage(self.path, bad)
 			with self.assertRaisesRegex(KitError, why):
 				R.load(self.path)
 			with self.assertRaisesRegex(KitError, why):
@@ -421,7 +429,7 @@ class Database(unittest.TestCase):
 			for n in range(1, 6):
 				self.write(n)
 		part = sorted(self.dir.glob("ledger.jsonl.history/*.jsonl"))[0]
-		part.write_bytes(part.read_bytes().replace(b"task 1", b"task X"))
+		_damage(part, part.read_bytes().replace(b"task 1", b"task X"))
 		with self.assertRaisesRegex(KitError, "Damaged ledger history"):
 			R.load(self.path, fresh=True)
 		with self.assertRaisesRegex(KitError, "Damaged ledger history"):

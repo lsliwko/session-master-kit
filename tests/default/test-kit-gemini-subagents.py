@@ -401,19 +401,6 @@ class Texts(Fixture):
 			stop = json.load(f)["session-master"]["Stop"]
 		self.assertTrue(stop[0]["command"].endswith("hook.sh stop-hook"))
 
-	def test_apply_gemini(self):
-		"""Inside Antigravity nothing is written, unless a file is named."""
-		target = os.path.join(self.project, ".gemini", "settings.json")
-		env = dict(self.p.env, ANTIGRAVITY_CONVERSATION_ID=ROOT_ID)
-		rc, out, err = self.p.run(os.path.join(self.kit, "master.py"), "context-tune", "--apply-gemini", env=env)
-		self.assertEqual(rc, 0, err)
-		self.assertIn("Gemini CLI only", out)
-		self.assertFalse(os.path.exists(target))
-		rc, out, err = self.p.run(os.path.join(self.kit, "master.py"), "context-tune", "--apply-gemini", "--settings", "other.json", env=env)
-		self.assertEqual(rc, 0, err)
-		self.assertTrue(os.path.exists(os.path.join(self.project, "other.json")), out)
-		self.assertIn("Gemini CLI only", G.COMPACT_SETTING)
-
 	def test_claim_without_ps(self):
 		"""An unreadable process table is named as the cause; without it the text stays."""
 		from smk.session import master_lock, processes

@@ -3,7 +3,7 @@ stderr and the files of the state folder, equal after times, process ids and tem
 
     SMK_OLD_KIT=<checkout root or kit folder of an older kit> python3 -I tests/integration/check_hook_providers.py
 
-The payloads are made up after the hook formats of Claude Code, Codex, Gemini CLI, Antigravity, Cursor, Copilot and Windsurf. Every payload goes to
+The payloads are made up after the hook formats of Claude Code, Codex, Antigravity, Cursor, Copilot and Windsurf. Every payload goes to
 every hook twice: before the state folder exists and after a master has claimed it. The machinery is that of check_old_kit_commands.py.
 Without SMK_OLD_KIT the check prints SKIP."""
 import os
@@ -33,10 +33,6 @@ PAYLOADS = [
 	("codex-bash", {"codex_session_id": "c1", "session_id": "s-cmp", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}),
 	("codex-spawn", {"turn_id": "t2", "session_id": "s-cmp", "hook_event_name": "PreToolUse", "tool_name": "spawn_agent", "tool_input": {"message": AGENT_PROMPT, "agent_type": "worker"}}),
 	("codex-post", {"turn_id": "t3", "session_id": "s-cmp", "hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {"file_path": "docs/a.md"}, "tool_response": "x"}),
-	("gemini-shell", {"session_id": "s-cmp", "hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {"command": "ls docs"}}),
-	("gemini-write", {"session_id": "s-cmp", "hook_event_name": "BeforeTool", "tool_name": "write_file", "tool_input": {"file_path": "docs/a.md", "content": "x"}}),
-	("gemini-after", {"session_id": "s-cmp", "hook_event_name": "AfterTool", "tool_name": "read_file", "tool_input": {"file_path": "docs/a.md"}, "tool_response": {"output": "x"}}),
-	("gemini-agent", {"session_id": "s-cmp", "hook_event_name": "BeforeAgent", "prompt": "hello"}),
 	("antigravity-run", {"conversationId": "c9", "toolCall": {"name": "run_command", "args": {"CommandLine": "ls docs"}}, "workspacePaths": ["."]}),
 	("antigravity-edit", {"conversationId": "c9", "toolCall": {"name": "edit_file", "args": {"Path": "docs/a.md"}}}),
 	("antigravity-subagent", {"conversationId": "c9", "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "general", "Prompt": AGENT_PROMPT}}}),

@@ -322,19 +322,45 @@ def _context_tuning_module():
 	return mod
 
 
+def price_day(row):
+	"""The date (YYYY-MM-DD) that prices the usage ROW: its own start or time (a text or epoch seconds), else today."""
+	for key in ("start", "time", "ts"):
+		value = row.get(key)
+		if isinstance(value, str) and re.match(r"\d{4}-\d\d-\d\d", value):
+			return value[:10]
+		if isinstance(value, (int, float)) and value > 0:
+			return time.strftime("%Y-%m-%d", time.localtime(value))
+	return time.strftime("%Y-%m-%d")
+
+
+@lru_cache(maxsize=1024)
+def _default_rates(key, day):
+	"""The built-in price row KEY as valid on DAY."""
+	rates = DEFAULT_PRICING[key]
+	for one in providers():
+		if key in one.PRICING:
+			rates = one.prices_on(day)[key]
+	return rates
+
+
 def model_rates(model, pricing_cfg=None):
 	"""Return (input, cache_read, cache_creation, output) USD per 1M tokens for MODEL, or None when no price matches.
 
 	Config "pricing" wins over DEFAULT_PRICING; the longest key contained in the model id matches. A built-in key does not price
 	a Claude model id that continues it with a further version number, nor a "claude-3-" id that only names its family: that model
-	has no price. In a Claude model id a dot between digits reads as a hyphen.
+	has no price. In a Claude model id a dot between digits reads as a hyphen. Dated prices are those of today; estimate_usd prices a row by its own date.
 	"""
+	return _rates_on(model, pricing_cfg, time.strftime("%Y-%m-%d"))
+
+
+def _rates_on(model, pricing_cfg, day):
+	"""model_rates() with the built-in prices of DAY (YYYY-MM-DD)."""
 	model = str(model or "").lower()
 	rates = _config_rates(model, pricing_cfg)
 	if rates is not None:
 		return rates
 	key = _default_price_key(model)
-	return DEFAULT_PRICING[key] if key else None
+	return _default_rates(key, day) if key else None
 
 
 def _config_rates(model, pricing_cfg):
@@ -426,7 +452,8 @@ def estimate_usd(row, pricing_cfg=None):
 	"""Estimate USD spend for a session-stats ledger row using config 'pricing' or DEFAULT_PRICING; 0.0 when the model has no price (10.5.0)."""
 	if not isinstance(row, dict):
 		return 0.0
-	rates = model_rates(row.get("model"), pricing_cfg)
+	day = price_day(row)
+	rates = _rates_on(row.get("model"), pricing_cfg, day)
 	if rates is None:
 		return 0.0
 	r_in, r_cr, r_cc, r_out = rates
@@ -439,15 +466,20 @@ def estimate_usd(row, pricing_cfg=None):
 	if isinstance(extras, (list, tuple)):	# one request (a transcript event): its own model
 		extras = {row.get("model"): extras}
 	for model, extra in extras.items():
-		usd += price_extra_usd(extra, model, pricing_cfg)
+		usd += _extra_on(extra, model, pricing_cfg, day)
 	for model, tokens in (row.get("price_unlisted") or {}).items():	# counted above at the row's model
-		usd += price_extra_usd(tokens, model, pricing_cfg) - price_extra_usd(tokens, row.get("model"), pricing_cfg)
+		usd += _extra_on(tokens, model, pricing_cfg, day) - _extra_on(tokens, row.get("model"), pricing_cfg, day)
 	return usd
 
 
 def price_extra_usd(extra, model, pricing_cfg=None):
 	"""USD of the price EXTRA of requests of MODEL: [input, cache read, cache write, output, 1-hour write] tokens at list price."""
-	rates = model_rates(model, pricing_cfg)
+	return _extra_on(extra, model, pricing_cfg, time.strftime("%Y-%m-%d"))
+
+
+def _extra_on(extra, model, pricing_cfg, day):
+	"""price_extra_usd() with the built-in prices of DAY."""
+	rates = _rates_on(model, pricing_cfg, day)
 	if not extra or rates is None:
 		return 0.0
 	return (sum(t * r for t, r in zip(extra, rates)) + extra[4] * write_1h_extra(model, pricing_cfg)) / 1_000_000.0

@@ -10,15 +10,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from smk.agents import mailbox
 from smk.base import signals, timefmt
 from smk.project import agent_env
 from smk.session import batching
 from smk.session import identity, locking, observations, processes, running
 from smk.agents import chain, launch, registry, results, status_files, test_changes, workdirs
 from smk.project import folders
+from smk.session import detach, home
 
 
-def _ground_rules(outputs, override):
+def _ground_rules(outputs, override, provider):
 	"""Read the configured rules and leave a blank line before the brief."""
 	default = Path(M.KIT_DIR) / "templates" / "agent-ground-rules.md"
 	setting = override or M.CONFIG.get("agent_ground_rules", str(default))
@@ -30,7 +32,10 @@ def _ground_rules(outputs, override):
 	if path.resolve() in outputs:
 		raise ValueError("agent_ground_rules file conflicts with a job output")
 	rules = path.read_bytes()
+	extra = "" if override or "agent_ground_rules" in M.CONFIG else provider.agent_ground_rules()
 	newline = b"\r\n" if b"\r\n" in rules else b"\n"
+	if extra:
+		rules = rules.rstrip(b"\r\n") + newline + extra.encode("utf-8").replace(b"\n", newline)
 	if rules and not rules.endswith(newline * 2):
 		rules += newline if rules.endswith(newline) else newline * 2
 	return rules
@@ -246,19 +251,35 @@ def _launch_selection(opts, provider, brief, registered, kind):
 	if opts.effort is not None or model == brief_model:
 		effort = M.P.validate_effort(pid, model, opts.effort if opts.effort is not None else brief_effort)
 	else:
-		effort = M.P.model_tier_efforts(M.CONFIG, settings).get(pid, {}).get(requested.strip().lower(), "")
+		effort = launch.kind_effort(pid, kind or "code", M.CONFIG)
+		if effort:
+			effort = M.P.validate_effort(pid, model, effort)
+		else:
+			effort = M.P.model_tier_efforts(M.CONFIG, settings).get(pid, {}).get(requested.strip().lower(), "")
 	return (model if opts.model or brief_model or effort or kind or provider.AGENT_REQUIRES_STATUS else None), effort
 
 
 def _runtime_seconds(opts, provider):
 	"""Validate the job limit separately from the startup timeout."""
 	if opts.no_runtime_limit:
-		if provider.NAME != "gpt" or provider.AGENT_STARTUP != "header":
-			raise ValueError("--no-runtime-limit is only supported for Codex")
+		if provider.AGENT_DEFAULT_MINUTES is not None:
+			raise ValueError(f"--no-runtime-limit is not supported for {provider.NAME}")
 		return math.inf
+	if opts.limit is None:
+		minutes = provider.AGENT_DEFAULT_MINUTES
+		return math.inf if minutes is None else minutes * 60
 	if not math.isfinite(opts.limit * 60) or opts.limit <= 0:
 		raise ValueError("--limit requires a positive number of minutes")
 	return opts.limit * 60
+
+
+def _context_option(opts, provider, model):
+	"""-> {"tokens", "reason"} of --context-limit, else None."""
+	value = M._submod("agent_context").manual_limit(opts.context_limit)
+	if value is None:
+		return None
+	tokens, reason = M.P.parse_context_limit(value, provider.NAME, model, M.CONFIG, M.P.saved_settings(M.STATE, M.CONFIG))
+	return {"tokens": tokens, "reason": reason}
 
 
 def _run(opts, queued=(), dry=False):
@@ -366,6 +387,9 @@ def _run(opts, queued=(), dry=False):
 	launch.check_copy(text, target, root, work, index, located(status), opts.job, key)
 	prompt = provider.agent_prompt(work)
 	report = work / "report.md"
+	final = work / "final.md"	# the closing message of the provider; report.md may be written by the job itself
+	recovered = provider.agent_recover_launch(work) if follow_up else {}
+	chosen, reason = None, ""
 	if follow_up:
 		kind = saved.get("job_kind") or entry.get("job_kind")
 		model = saved.get("observed_model") or saved.get("requested_model")
@@ -375,13 +399,27 @@ def _run(opts, queued=(), dry=False):
 				settings = M.P.saved_settings(M.STATE, M.CONFIG)
 				model = M.P.resolve_model_tier(launch.kind_tier(kind, M.CONFIG), provider.NAME, M.CONFIG, settings)
 			effort = M.P.validate_effort(provider.NAME, model, effort)
+		chosen = _context_option(opts, provider, model)
+		reason = " ".join((opts.model_reason or "").split())
 	else:
 		kind = opts.kind or (None if entry.get("agent_run") else entry.get("job_kind"))
 		model, effort = _launch_selection(opts, provider, brief, entry, kind)
 		brief_text = brief.decode("utf-8-sig", errors="replace")
-		launch_text, limit = M._brief_run_context(brief_text, provider.NAME, model, entry.get("context_limit"))
+		chosen = _context_option(opts, provider, model)
+		if chosen:
+			from smk.agents import briefs
+			launch_text, limit = briefs._brief_context_text(brief_text, provider.NAME, model, chosen), chosen
+		else:
+			launch_text, limit = M._brief_run_context(brief_text, provider.NAME, model, entry.get("context_limit"))
+		line = M.BRIEF_MODEL_LINE.search(brief_text)
+		reason, tier = launch.model_reason(provider.NAME, model, opts.model, opts.model_reason, line[1] if line else "")
+		if tier and not limit:
+			raise ValueError(M.P.context_limit_missing(provider.NAME, model, tier))
 		if launch_text != brief_text:
 			brief = launch_text.encode("utf-8")
+		rules_module = M._submod("hard_rules")
+		line = rules_module.launch_line(brief.decode("utf-8-sig", errors="replace"), key, opts.rules, rules_module.task_texts(tasks))
+		brief = line.encode("utf-8") + brief
 	brief_text = "" if follow_up else brief.decode("utf-8-sig", errors="replace")
 	if not kind:
 		_, _, kind = M._submod("agent_metadata").Sources().resolve(
@@ -392,10 +430,15 @@ def _run(opts, queued=(), dry=False):
 	sandbox = provider.agent_sandbox(config, opts.workspace)
 	config = dict(config, agent_sandbox={provider.NAME: sandbox})
 	# A follow-up keeps the start options of the first part; runs saved without them started normally.
-	start = previous.get("start") if previous else None if follow_up else provider.agent_start(
-		M.CONFIG, str(root), opts.with_tools, opts.with_mcp, opts.full)
-	args = provider.agent_command(config, str(root), str(work), str(index), str(report), model, None if follow_up else effort)
-	args = _with_compact(provider, args, (limit if not follow_up else None) or entry.get("context_limit") or (saved or {}).get("context_limit"), model)
+	if follow_up:
+		start = previous["start"] if previous and "start" in previous else recovered.get("start")
+	else:
+		start = provider.agent_start(M.CONFIG, str(root), opts.with_tools, opts.with_mcp, opts.full)
+	args = provider.agent_command(config, str(root), str(work), str(index), str(final), model, None if follow_up else effort)
+	assigned = chosen or (None if follow_up else limit) or entry.get("context_limit") or (saved or {}).get("context_limit")
+	if not assigned and recovered.get("context_limit"):
+		assigned = {"tokens": recovered["context_limit"], "reason": "earlier run"}
+	args = _with_compact(provider, args, assigned, model)
 	if opts.provider_arg:
 		args = provider.agent_extra(args, opts.provider_arg)
 	if session:
@@ -404,9 +447,9 @@ def _run(opts, queued=(), dry=False):
 	if not executable:
 		raise ValueError(f"{args[0]} not found on PATH")
 	log = work / (args[0] + ".log")
-	if provider.NAME == "gpt":
+	if provider.AGENT_KEEPS_LOGS:
 		M.PC.checked_write_path(log)
-	outputs = {p.resolve() for p in (prompt, report, log)}
+	outputs = {p.resolve() for p in (prompt, report, final, log)}
 	outputs.update((work / name).resolve() for name in provider.AGENT_OUTPUTS)
 	if follow_up or status:
 		status_path = Path(located(status) or work / "status.md").resolve()
@@ -419,13 +462,23 @@ def _run(opts, queued=(), dry=False):
 		outputs.add(opts.runs_log.resolve())
 	if not queued and opts.brief.expanduser().resolve() in outputs:
 		raise ValueError("brief file conflicts with a job output")
-	rules = b"" if follow_up else _ground_rules(outputs, opts.ground_rules)
+	rules = b"" if follow_up else _ground_rules(outputs, opts.ground_rules, provider)
+	if rules:
+		rules += mailbox.instructions(provider, opts.job)
 	before = launch.check_quota(provider.NAME)
 	if dry:
 		return None
 	work.mkdir(parents=True, exist_ok=True)
 	index.mkdir(parents=True, exist_ok=True)
 	args = provider.agent_start_args(args, start, str(root), str(work))
+	if provider.AGENT_MAIL:
+		box = mailbox.prepare(work)
+		args = provider.agent_mail_args(args, box, mailbox.hook_command(box, provider.NAME))
+	if M.PROJECTS and key != "home":
+		base = str(root) if copy else str(target)
+		args = provider.agent_project_settings(
+			args, str(root), str(work), str(M.PROJECTS.folder("home")),
+			[os.path.join(base, name) for name in M.PROJECTS.rows[key].get("rules", ["AGENTS.md"])], (start or {}).get("mcp") or ())
 	if status:
 		Path(M.PC.checked_write_path(located(status))).parent.mkdir(parents=True, exist_ok=True)
 	# Never overwrite an earlier report if its results could not be saved.
@@ -449,12 +502,19 @@ def _run(opts, queued=(), dry=False):
 	details = dict(provider=provider.NAME, root=str(root), work=str(work), index=str(index), sandbox=sandbox,
 	               startup=provider.AGENT_STARTUP, follow_up=follow_up, start=start)
 	context = {"context_limit": limit} if not follow_up and (limit or entry.get("context_limit")) else {}
+	if follow_up and (chosen or assigned and not entry.get("context_limit")):
+		context["context_limit"] = assigned
+	if reason:
+		context["model_reason"] = reason
 	if getattr(opts, "wake", None):
 		context["wake"] = opts.wake
+	if detach.detached() or entry.get("detached"):
+		context["detached"] = detach.detached()	# the listener reports the end of a detached run
 	if copied:
 		context["status_root"] = str(root)
 	if M.PROJECTS:
 		context["project_id"] = key
+	context["mail_run"] = mailbox.run_of(box) if provider.AGENT_MAIL else None	# the messages of this run carry it
 	run = _record(opts.job, dict(agent_run=details, owner=owner, tasks=tasks, status=status, worker_rc=None, provider=provider.NAME, work_dir=str(work), log=str(log),
 	                            agent_id=session, requested_model=model, observed_model=model if follow_up or provider.AGENT_REQUIRES_STATUS else None,
 	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
@@ -466,7 +526,7 @@ def _run(opts, queued=(), dry=False):
 	opts.claim = run
 	started = opts.started = time.monotonic()
 	env["SESSION_MASTER_RUN_ID"] = run
-	if provider.NAME == "gpt" and log.is_file():
+	if provider.AGENT_KEEPS_LOGS and log.is_file():
 		# The bounded report archive can skip logs. Keep prior runs outside its *.log selection.
 		fd, saved_log = tempfile.mkstemp(dir=work, prefix=log.name + ".")
 		os.close(fd)
@@ -477,11 +537,12 @@ def _run(opts, queued=(), dry=False):
 			raise
 	M.P.write_atomic(str(prompt), rules + brief)
 	test_changes.keep_brief(work, brief.decode("utf-8-sig", errors="replace"))
-	if provider.AGENT_REQUIRES_STATUS:
-		if report.is_file():
-			report.replace(work / ("report-" + os.urandom(6).hex() + ".md"))
-	else:
-		M.P.write_atomic(str(report), b"")
+	for path in (report, final):
+		if provider.AGENT_REQUIRES_STATUS:
+			if path.is_file():
+				path.replace(work / (path.stem + "-" + os.urandom(6).hex() + ".md"))
+		else:
+			M.P.write_atomic(str(path), b"")
 	M.P.write_atomic(str(log), agent_env.note(left).encode() if left else b"")	# the workers append
 	env.update(SMK_AGENT_JOB=opts.job, SMK_AGENT_RUN=run)
 	M.PC.lower_priority()
@@ -505,7 +566,7 @@ def _run(opts, queued=(), dry=False):
 
 	opts.stop()
 	if provider.AGENT_STARTUP == "response":
-		rc, observed, stats = provider.run_agent(command, root, env, prompt, report, log, located(status),
+		rc, observed, stats = provider.run_agent(command, root, env, prompt, final, log, located(status),
 		                                         kind, session, record, deadline, launch.check_quota, opts.stop)
 		if "tokens" not in stats:
 			stats = dict(_run_stats(provider, log), **stats)
@@ -535,6 +596,7 @@ def _run(opts, queued=(), dry=False):
 		stats = _run_stats(provider, log)
 		stats["status"] = "TIMEOUT" if rc == 124 else "FAILED" if rc else "SUCCESS"
 	opts.stop()
+	_settle_report(report, final)
 	seconds = round(time.monotonic() - started, 3)
 	tokens = stats["tokens"]
 	exit_time = time.time()
@@ -548,8 +610,9 @@ def _run(opts, queued=(), dry=False):
 	_publish(ended, opts.runs_log)
 	_record(opts.job, dict(pending_history=None), expected_run=run)
 	print(f"{args[0]} exit {rc}, {tokens if tokens is not None else 'unknown'} tokens, {M.PC.format_seconds(seconds)}")
-	if report.is_file() and not getattr(opts, "chain", False):	# a chain ends with one line per job
-		print(report.read_text(encoding="utf-8", errors="replace"), end="")
+	shown = final if _has_text(final) else report
+	if shown.is_file() and not getattr(opts, "chain", False):	# a chain ends with one line per job
+		print(shown.read_text(encoding="utf-8", errors="replace"), end="")
 	return rc, ended
 
 
@@ -609,6 +672,16 @@ def _run_chain(opts):
 				                     provider=entry["provider"], kind=entry["job_kind"], tokens=entry.get("worker_tokens"))
 
 
+def _has_text(path):
+	return path.is_file() and bool(path.read_bytes().strip())
+
+
+def _settle_report(report, final):
+	"""The closing message is the report unless the job wrote one itself."""
+	if _has_text(final) and not _has_text(report):
+		M.P.write_atomic(str(report), final.read_bytes())
+
+
 def _job_name(parser, name):
 	M.check_job_name(name)
 	if name == "." or "/" in M.PC.posix_path(name) or ":" in name:
@@ -637,7 +710,7 @@ def _next_options(opts, step, tasks, provider):
 	new = argparse.Namespace(**vars(opts))
 	new.job, new.brief, new.kind, new.task = job, Path(brief), kind, ",".join(map(str, tasks)) or None
 	new.provider = opts.provider or provider
-	new.model = new.effort = new.status = new.run_id = None
+	new.model = new.effort = new.status = new.run_id = new.context_limit = new.model_reason = None
 	new.follow_up, new.claim = False, None
 	if opts.work_dir:
 		first = str(opts.work_dir.expanduser().absolute())
@@ -710,32 +783,49 @@ def _names(value):
 
 
 def main(argv):
+	"""agent-run; in a detached copy a launch that fails late is posted to the inbox (smk.agents.detach)."""
+	if not detach.take():
+		return _main(argv)
+	job = detach.job_name()
+	try:
+		rc = _main(argv)
+	except SystemExit as exc:
+		detach.failed_start(job, exc.code or 1)
+		raise
+	detach.failed_start(job, rc)
+	return rc
+
+
+def _main(argv):
 	"""Parse agent-run arguments and report configuration and launch errors without a traceback."""
 	parser = argparse.ArgumentParser(prog="master.py agent-run", allow_abbrev=False,
 	                                 usage="%(prog)s JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR] [--task N] [--kind K] [--limit MINUTES | --no-runtime-limit]\n"
-	                                       "       [--startup-timeout SECONDS] [--run-id ID]\n"
+	                                       "       [--context-limit N|research|max] [--model-reason TEXT] [--startup-timeout SECONDS] [--run-id ID]\n"
 	                                       "       [--with-tools TOOL[,TOOL]] [--with-mcp NAME[,NAME]] [--full]\n"
 	                                       "       [--then JOB BRIEF_FILE KIND]... [--group NAME]\n"
-	                                       "       %(prog)s --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit]")
+	                                       "       %(prog)s --follow-up JOB TEXT_FILE [--limit MINUTES | --no-runtime-limit] [--context-limit N|research|max]")
 	parser.add_argument("job", metavar="JOB")
 	parser.add_argument("brief", type=Path, metavar="BRIEF_FILE")
 	parser.add_argument("--follow-up", action="store_true")
 	parser.add_argument("--task")
 	parser.add_argument("--kind")
 	runtime = parser.add_mutually_exclusive_group()
-	runtime.add_argument("--limit", type=float, default=60)
-	runtime.add_argument("--no-runtime-limit", action="store_true", help="Codex only, keep the startup timeout and allow unlimited runtime")
+	runtime.add_argument("--limit", type=float, help="minutes; default: the provider's (none for Claude and Codex, 180 for Gemini, else 60)")
+	runtime.add_argument("--no-runtime-limit", action="store_true", help="no runtime limit, for providers without a default one")
 	parser.add_argument("--startup-timeout", type=float, default=60, help="maximum seconds for a startup header")
 	parser.add_argument("--run-id", help="fresh invocation ID supplied by a launch adapter")
 	parser.add_argument("--work-dir", type=Path)
 	parser.add_argument("--status", type=Path)
 	parser.add_argument("--ground-rules")
+	parser.add_argument("--rules", help="kinds or rule areas of this job (projects with `hard_rules_areas`); default: found in the brief and task")
 	parser.add_argument("--workspace", action="store_true", help="require the Codex workspace sandbox")
 	parser.add_argument("--runs-log", type=Path, help="also append each run to this JSONL file")
 	parser.add_argument("--provider-arg", action="append", default=[], help="one additional provider argument")
 	parser.add_argument("--provider", help="gpt (default), gemini, kimi or claude; claude runs `claude -p` on the account's own login")
 	parser.add_argument("--model")
 	parser.add_argument("--effort")
+	parser.add_argument("--context-limit", metavar="N|research|max", help="hard context limit of the job (top and deep models need one)")
+	parser.add_argument("--model-reason", metavar="TEXT", help="why the job needs a top or deep model (required for them)")
 	parser.add_argument("--root", type=Path)
 	parser.add_argument("--with-tools", type=_names, default=[], metavar="TOOL[,TOOL]", help="Claude: built-in tools added to the lean start")
 	parser.add_argument("--with-mcp", type=_names, default=[], metavar="NAME[,NAME]", help="Claude: MCP servers of the project's .mcp.json")
@@ -743,6 +833,8 @@ def main(argv):
 	parser.add_argument("--then", nargs=3, action="append", default=[], metavar=("JOB", "BRIEF_FILE", "KIND"),
 	                    help="start this job after the one before ended with STATUS: DONE (at most 3 times)")
 	parser.add_argument("--group", metavar="NAME", help="wake the master once, when the last job of the group ends")
+	parser.add_argument("--detach", action="store_true",
+	                    help="start in an own session and return; master.py listen reports the end (hosts woken by a background call)")
 	opts = parser.parse_args(argv)
 	M.check_job_name(opts.job)
 	if not math.isfinite(opts.startup_timeout) or opts.startup_timeout <= 0:
@@ -757,6 +849,8 @@ def main(argv):
 		parser.error("--follow-up keeps the start options of the earlier run")
 	if opts.full and (opts.with_tools or opts.with_mcp):
 		parser.error("--full already includes every tool and MCP server")
+	if opts.detach:
+		return detach.start(os.path.join(home.KIT_DIR, "master.py"), ["agent-run"] + [a for a in argv if a != "--detach"], opts.job)
 	joined = finished = False
 	try:
 		plan = chain.chain_plan(opts.job, opts.then, opts.group)

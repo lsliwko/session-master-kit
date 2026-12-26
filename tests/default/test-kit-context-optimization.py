@@ -67,7 +67,7 @@ class ContextAdvice(unittest.TestCase):
 		self.assertEqual((post["from"], post["to"], post["fence"]), ("dashboard", "lead", 7))
 		for word in ("explain", "console", "8", "never", "no approval"):
 			self.assertIn(word, post["text"].lower())
-		self.assertEqual(set(self.inbox.parent.iterdir()), {self.inbox, self.inbox.parent / "guard"})
+		self.assertEqual(set(self.inbox.parent.iterdir()), {self.inbox, self.inbox.with_name(self.inbox.name + ".top"), self.inbox.parent / "guard"})
 
 	def test_local_server_and_body(self):
 		"""A caller cannot supply an inbox message or reuse another dashboard's request."""

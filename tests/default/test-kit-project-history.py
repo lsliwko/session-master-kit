@@ -341,7 +341,10 @@ class Damage(Case):
 			with self.subTest(name):
 				if name == "link" and os.name == "nt":
 					self.skipTest("links need a privilege")
+				written = os.stat(part)
 				damage()
+				if name != "link":	# a later edit has a later time; a coarse file clock (4 ms steps) can give it the time of the last write
+					os.utime(part, ns=(written.st_atime_ns, written.st_mtime_ns + 10 ** 9))
 				before = part.read_bytes()
 				self.assertIn(words, self.write({"T2/check/%d.0" % (8 + 2 * i): note(name), "T1/check/%d.0" % (8 + 2 * i): note(name)}))
 				self.assertEqual(self.write({"T2/check/%d.0" % (9 + 2 * i): note(name)}), "", "reported twice")

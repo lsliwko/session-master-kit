@@ -338,7 +338,7 @@ def _collect_task_usage_by_id(stats_rows=None, *, events=None, runs=None):
 				tokens_output = sum(ev.get("_run_output", 0) for ev in st["charges"])
 			tokens_est_usd = round(max(0.0, sum(
 				ev["_run_usd"] if "_run_usd" in ev else shared.P.estimate_usd(
-					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens")}, pricing)
+					{"model": ev.get("model_id") or ev.get("model") or completed_model, "input": ev.get("tokens"), "ts": ev.get("ts")}, pricing)
 				for ev in st["charges"])), 4)
 			for ev in st["charges"]:
 				shared.P.mark_unpriced(usage_unpriced, ev.get("_run_unpriced") if "_run_usd" in ev else shared.P.unpriced(

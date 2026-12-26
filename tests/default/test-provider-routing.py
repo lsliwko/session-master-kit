@@ -69,6 +69,8 @@ class TestRouting(unittest.TestCase):
             conn.execute("INSERT INTO session_v2 VALUES (?, ?, NULL)", (json.dumps({"id": name, "providerID": "openrouter"}), now))
             conn.execute("INSERT INTO session_v2 VALUES (?, ?, 1)", ('{}', now+1))
             conn.commit()
+        stamp = db.stat().st_mtime_ns + 10**9  # rows are kept while inode, size and time stay: a commit within one clock step keeps all three
+        os.utime(db, ns=(stamp, stamp))
         pc = next(p for p in self.d._read_general_settings()["providers_catalog"] if p["id"] == "opencode")
         self.assertEqual(pc["available_models"], [])
         self.assertIn("openrouter/" + name, self.d._render_provider_model_availability(pc))

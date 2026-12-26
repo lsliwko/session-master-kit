@@ -34,8 +34,8 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 |---|---|---|
 | 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and recovery |
 | 6 | `upkeep`, `pluginhost` | Maintenance, archiving, recurring tasks, plugin loading and compatibility |
-| 5 | `agents`, `copies`, `usage`, `search` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model |
-| 4 | `session` | Project context, master lock, leases, inbox, file locks and handover |
+| 5 | `agents`, `copies`, `usage`, `search`, `jobqueue` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model, job queue of several machines |
+| 4 | `session` | `agent_asks`, Project context, master lock, leases, inbox, file locks and handover |
 | 3 | `ledger` | Task and question events, replay, views, history and token totals |
 | 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
 | 1 | `project` | Folder selection, JSON5 configuration, project registry, stored project names, settings per project and `Project` record |
@@ -60,21 +60,22 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `chain`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `test_changes`, `unregistered`, `workdirs`, `workflows` |
+| `agents` | `briefs`, `chain`, `closing`, `demos`, `devices`, `external`, `hints`, `launch`, `listening`, `mailbox`, `native`, `overview`, `registry`, `results`, `state`, `status_files`, `test_changes`, `unregistered`, `workdirs`, `workflows` |
 | `base` | `bounds`, `entry`, `errors`, `facts_cache`, `flat`, `once`, `platform_compat`, `side_files`, `signals`, `state_files`, `task_waits`, `timefmt` |
-| `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `main`, `options`, `session_commands`, `status`, `table` |
+| `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `helptext`, `item_commands`, `kit_commands`, `mail_commands`, `main`, `options`, `session_commands`, `status`, `table` |
 | `copies` | `copies`, `merge`, `patches` |
-| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `embedding_queue`, `embedding_sources`, `forward`, `hook_api`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `projects_panel`, `provider_limits`, `question_search`, `questions`, `render`, `restart`, `server`, `server_v3`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
+| `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `embedding_queue`, `embedding_sources`, `forward`, `hook_api`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `projects_panel`, `provider_limits`, `question_search`, `queue_api`, `questions`, `render`, `restart`, `server`, `server_v3`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks` |
 | `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `end_by_name`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `write_gate` |
-| `install` | `favicon`, `install_check`, `installer`, `ledger_upgrade`, `master_hooks`, `retired` |
-| `ledger` | `api`, `append`, `archive`, `busy`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `outcomes`, `places`, `progress`, `project_history`, `project_lines`, `question_cmds`, `records`, `replay`, `revisions`, `script_actions`, `seen`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `install` | `favicon`, `install_check`, `installer`, `kit_files`, `ledger_upgrade`, `master_hooks`, `retired`, `scaffold` |
+| `jobqueue` | `agent`, `cli`, `plan`, `service`, `store` |
+| `ledger` | `api`, `append`, `archive`, `busy`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `items`, `outcomes`, `places`, `progress`, `project_history`, `project_lines`, `question_cmds`, `records`, `replay`, `revisions`, `script_actions`, `seen`, `stats`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
 | `pluginhost` | `drift`, `facade`, `loader`, `names` |
 | `project` | `agent_env`, `config`, `folders`, `names`, `record`, `registry`, `settings` |
 | `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
 | `search` | `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_hybrid`, `doc_search`, `helper_llm`, `index_use`, `index_watch`, `moved`, `paths`, `queries`, `scan_pool`, `smk_scan_worker` |
-| `session` | `batching`, `disk_guard`, `file_locks`, `git_commit`, `git_gate`, `git_repos`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `locking`, `master_lock`, `note_check`, `observations`, `processes`, `running`, `script_runs`, `self_compact`, `server_client`, `server_guard`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `write_places` |
-| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `ignored_values`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `recurring_nudges`, `side_cleanup`, `work_sweep`, `facts`, `batch`, `batch_check`, `batch_run`, `batch_review`, `findings` |
+| `session` | `agent_asks`, `agent_commands`, `batching`, `chats`, `detach`, `disk_guard`, `file_locks`, `git_commit`, `git_gate`, `git_repos`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `listener`, `locking`, `master_lock`, `moot`, `note_check`, `observations`, `processes`, `running`, `script_runs`, `self_compact`, `server_client`, `server_guard`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `write_places` |
+| `upkeep` | `agent_completion`, `archiver`, `artifacts`, `doc_consolidate`, `ignored_values`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `nudges`, `perf`, `recurring_nudges`, `side_cleanup`, `work_sweep`, `facts`, `batch`, `batch_check`, `batch_run`, `batch_review`, `findings` |
 | `usage` | `cache_ttl`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_roles`, `session_stats` |
 
 </details>
@@ -97,7 +98,7 @@ publishes the accepted record. A retired server compares its generation before c
 
 ## Foreground agent jobs
 
-`agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID.
+`agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID. What differs between hosts (default runtime, ground rule lines, settings of a job in an added project's folder, files of an earlier launcher, quota refusals) is asked of the provider object; the launcher compares no provider names.
 
 `smk/agents/state.py` resolves a registry attempt for the CLI, dashboard, watchdog and task loop. The worker PID and start time identify execution. The owner and launcher identify responsibility. `smk/session/observations.py` maintains short-lived heartbeat and wait files keyed by job and run ID. The leased task loop writes a fenced verification snapshot in the task progress plugin's state folder. Readers never refresh the stamp.
 

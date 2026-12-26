@@ -17,7 +17,10 @@ HOOKS = {
 	"statusline": ("statusline.py", ()), "feedback-stop": ("feedback-ledger.py", ("stop-hook",)),
 }
 # Guards can deny a tool call: without the server they run here, in the caller's process, so nothing passes unchecked.
-GUARDS = frozenset(("hook", "write-gate", "agent-brief"))
+GUARDS = frozenset(("hook", "write-gate", "agent-brief", "codex-patch"))
+# The safety checks (git and write protection): a call is refused when one of them cannot run. hook.sh, hook.cmd and hook_client.py
+# hold the same names.
+SAFETY = frozenset(("hook", "write-gate", "codex-patch"))
 # Hooks whose records are kept: without the server their input waits in the waiting folder (the others only answer the host;
 # the answer of a Stop hook is worthless later, so it is not kept).
 QUEUED = frozenset(("agent-hook", "prompt-hook", "post-hook", "session-hook", "event-hook"))

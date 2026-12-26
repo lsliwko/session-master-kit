@@ -10,7 +10,7 @@ import socket
 import sys
 import time
 
-from smk.session.hook_calls import GUARDS, HOOKS, NAME_HEADER, QUEUED, join_body, log, recv_msg, send_msg	# noqa: F401 (names of the hook clients)
+from smk.session.hook_calls import GUARDS, HOOKS, NAME_HEADER, QUEUED, SAFETY, join_body, log, recv_msg, send_msg	# noqa: F401 (names of the hook clients)
 
 # Imported once; every child starts with these modules and all they pull in, with the values they read at import (_READ).
 _PRELOAD = ("before_tool", "agent", "stop", "prompt", "after_tool", "session_start", "events", "write_gate", "agent_brief",
@@ -51,9 +51,12 @@ def run_here(kit, name, stdin_bytes, args=()):
 		rc = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
 		if not isinstance(ex.code, (int, type(None))):
 			sys.stderr.write(str(ex.code) + "\n")
-	except BaseException:	# a hook never fails the call: guards answered nothing (the host goes on), the error is logged
+	except BaseException:	# the error is logged; a safety check that could not run refuses the call, every other hook lets it go on
 		from smk.hooks import entry
 		rc = entry.fail_open("served." + name)
+		if name in SAFETY:
+			rc = 2
+			sys.stderr.write("BLOCKED: the safety check '%s' failed to run.\n" % name)
 	finally:
 		for stream in wrappers:
 			try:

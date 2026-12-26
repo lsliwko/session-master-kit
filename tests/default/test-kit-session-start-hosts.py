@@ -15,11 +15,9 @@ import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
 MARK = "HANDOVER-MARK-ONE"
-# host -> (template, example, path to the list of session-start entries, the session-hook entry; timeouts: Gemini CLI ms, others s)
+# host -> (template, example, path to the list of session-start entries, the session-hook entry; timeouts in seconds)
 SH = "sh session-master-kit/hook.sh session-hook"
 HOSTS = {
-	"gemini-cli": ("gemini-cli", "settings.hooks.gemini-cli", ("hooks", "SessionStart", 0, "hooks"),
-	               {"type": "command", "command": 'sh "$GEMINI_PROJECT_DIR/session-master-kit/hook.sh" session-hook', "timeout": 8000}),
 	"antigravity": ("antigravity", "hooks.antigravity", ("session-master", "SessionStart"),
 	                {"type": "command", "command": "sh ../session-master-kit/hook.sh session-hook", "timeout": 8}),
 	"copilot": ("copilot", "hooks.copilot", ("hooks", "sessionStart"), {"type": "command", "bash": SH, "timeoutSec": 8}),
@@ -63,12 +61,6 @@ class SessionStart(unittest.TestCase):
 				for part in path:
 					entries = entries[part]
 				self.assertEqual([e for e in entries if "session-hook" in str(e)], [entry], (host, file))
-
-	def test_gemini_cli(self):
-		"""Gemini CLI reads `hookSpecificOutput.additionalContext`."""
-		out = self.answer({"hook_event_name": "SessionStart", "source": "startup", "session_id": "g", "cwd": str(self.one),
-		                   "transcript_path": str(self.one / "session-1.json")})
-		self.assertIn(MARK, out["hookSpecificOutput"]["additionalContext"])
 
 	def test_antigravity(self):
 		"""Antigravity reads `injectSteps`."""

@@ -25,8 +25,10 @@ mode = os.environ.get("FAKE_MODE", "ok")
 assert args[0] == "-p" and str(work / "prompt.md") in args[1], args
 assert args[args.index("--output-format") + 1] == "json"
 banned = ("--bare", "--safe-mode", "--permission-mode", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
-          "--settings", "--setting-sources", "--no-session-persistence")
+          "--setting-sources", "--no-session-persistence")
 assert not [a for a in args if a in banned], args
+# The delivery hooks of the master's messages, added to the settings of the project and the user
+assert args[args.index("--settings") + 1] == str(work / "mail" / "settings.json"), args
 add = args.index("--add-dir")
 assert args[add + 1] == str(work) and args[add + 2] == os.environ["EXPECT_INDEX"], args
 assert os.environ["SESSION_MASTER_RAG_DIR"] == os.environ["EXPECT_RAG"], "index folder"

@@ -80,6 +80,15 @@ class Provider(object):
 	CACHE_TTL_KEYS = {}	# role (master, agent) -> settings key of the prompt cache lifetime the kit can write
 	CACHE_TTL_NOTE = "no setting known"	# how the cache lifetime is set, or why it cannot be
 	CACHE_TTL_RECOMMENDED = None	# a fixed recommendation where nothing is measured
+	CACHE_LIFETIME_MINUTES = None	# how long an idle session's prompt cache lives (None = not known)
+
+	def prices_on(self, day):
+		"""The PRICING rows valid on DAY (YYYY-MM-DD); a provider with dated price changes returns other rows for other days."""
+		return self.PRICING
+
+	def cache_lifetime_minutes(self, path=None):
+		"""Return the prompt cache lifetime in minutes for the session of transcript PATH, or None when not known."""
+		return self.CACHE_LIFETIME_MINUTES
 	COMPACT_SETTINGS_FILE = ""	# project-relative settings file apply_master_window() writes by default ("" = the host has no such setting)
 	MOVES_COMPACT_WINDOW = False	# True: a saved master limit also moves the window its settings file holds (held_compact_window)
 	COMPACT_MARGIN = 0	# tokens below its configured window at which the host compacts on its own
@@ -104,6 +113,7 @@ class Provider(object):
 	# ---- helper LLM backends ----
 	HELPER_CLI = {}	# one-shot CLI backend: {"bins", "model", "model_flag", "argv", optional "dirs" (as BIN_DIRS), "sub", "free_only"} ({} = none)
 	ALIASES = ()	# other names users write for this provider (helper backends, plugin arguments); providers.canonical_provider()
+	OLD_NAMES = {}	# retired name of a program or format -> the one read instead
 	HELPER_PRIORITY = None	# position in the default backend order (None = not a default backend)
 	HELPER_HTTP = False	# the helper's HTTP backend (local model server API) instead of a CLI
 	EMBED_MODEL_SETTING = ""	# dashboard settings key for local search embeddings, if supported
@@ -120,7 +130,6 @@ class Provider(object):
 	TRANSCRIPT_FORMATS = ()	# transcript formats this provider writes
 	DEFAULT_TRANSCRIPT = False	# the format a transcript with no recognised shape is read as
 	SNIFF_PRIORITY = 50	# order in which providers are asked to recognise a transcript (lower first)
-	DOC_FORMATS = ()	# formats stored as one JSON document (read with doc_messages) instead of JSON lines
 	EVENT_FORMATS = ()	# formats parse_events() turns into normalized events
 	USAGE_LINE_FORMATS = ()	# formats usage_rows() reads line by line, so a growing transcript is read incrementally
 	SESSION_KEY_PREFIX = ""	# transcript file names start with this and end in "-<session id>" ("" = the file name is the session id)
@@ -239,12 +248,31 @@ class Provider(object):
 		"""Answer a PostToolUse hook that has nothing to say (the default format prints nothing); returns the exit code 0."""
 		return 0
 
+	# ---- messages between the master and running agents (smk.agents.mailbox, smk.session.listening) ----
+	AGENT_MAIL = "mailbox"	# how a running agent gets a message: "hook" = injected by hooks, "mailbox" = it reads the file itself, "" = not
+	AGENT_MAIL_EVENTS = ()	# hook events of a run that deliver ("hook" only)
+	MASTER_WAKE = "inbox"	# how an idle master is woken: "background" = a background call ends, "queue" = wake_command, "inbox" = not
+
+	def agent_mail_args(self, args, box, command):
+		"""Return the agent argv ARGS with what delivery needs: COMMAND is the hook command of the mailbox BOX."""
+		return args
+
+	def wake_command(self, thread, message):
+		"""Return the argv that puts MESSAGE into the idle session THREAD (MASTER_WAKE "queue"), else None."""
+		return None
+
 	def emit_context(self, protocol, event_name, text):
 		"""Emit injected context for SessionStart / UserPromptSubmit / PostToolUse; returns the exit code 0."""
 		if not text:
 			return 0
 		print(json.dumps({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}}))
 		return 0
+
+	def live_chats(self, folders):
+		"""Open chats of this provider in the project FOLDERS ({key: folder}) that no process or hook record names: dicts with
+		sid, name, host, model, working (bool), last (epoch seconds), project_id and agents (its sub-agents: sid, name, model,
+		working, last)."""
+		return []
 
 	def emit_stop(self, protocol, text, block=False):
 		"""Emit a Stop-hook reminder TEXT (a blocking reply when BLOCK); returns the exit code 0."""
@@ -324,10 +352,6 @@ class Provider(object):
 	def sniff_record(self, record):
 		"""Return the transcript format of the JSON-lines record RECORD when it is this provider's, else None."""
 		return None
-
-	def doc_messages(self, path):
-		"""Return the messages of a one-document transcript PATH (a DOC_FORMATS format), newest first."""
-		return []
 
 	def ctx_from_record(self, fmt, record, main_only):
 		"""Return (context tokens of the last request,) read from RECORD, or None to look at the previous record."""
@@ -715,6 +739,34 @@ class Provider(object):
 	AGENT_OUTPUTS = ()
 	AGENT_LEAN_TOOLS = ()	# tools of a lean agent start; () = the host has no lean start
 	AGENT_REQUIRES_STATUS = False
+	AGENT_DEFAULT_MINUTES = 60	# runtime limit of a job without --limit; None = no limit (and --no-runtime-limit is allowed)
+	AGENT_KEEPS_LOGS = False	# the worker log of an earlier run is renamed, not overwritten, and its path checked for writing
+	QUOTA_ALWAYS_REFRESH = False	# probe the quota anew for every launch
+
+	def agent_ground_rules(self):
+		"""Return the lines this host adds to the kit's default ground rules ("" = none)."""
+		return ""
+
+	def agent_project_settings(self, args, root, work, home, rules, servers=()):
+		"""Return ARGS for a job that starts in ROOT, the folder of an added project, so that the hooks and permissions of the HOME
+		folder apply and the RULES files are loaded (default: unchanged, the host has no per-run setting)."""
+		return args
+
+	def agent_recover_launch(self, work):
+		"""Return {"start": options, "context_limit": tokens} that an earlier launcher left in WORK and the registry may lack."""
+		return {}
+
+	def agent_quota_refusal(self, quota):
+		"""Return why QUOTA is too low to start a job, beyond the general weekly check ("" = no reason)."""
+		return ""
+
+	def hook_call_id(self, data):
+		"""The id of the tool call of the hook data DATA, "" without one."""
+		return data.get("tool_use_id", "")
+
+	def rejected_tool_calls(self, project):
+		"""(time, tool, tool input) of the calls of the project folder PROJECT that the user rejected; none where the host keeps no record."""
+		return iter(())
 
 	def agent_prompt(self, work):
 		"""Select the prompt file before checking output collisions."""
@@ -802,7 +854,7 @@ class Provider(object):
 		"""Return the answer text of MODEL for PROMPT (None when the answer has no text); CFG holds options, keep_alive and think."""
 		return None
 
-	def helper_embed(self, request, texts, model):
+	def helper_embed(self, request, texts, model, keep_alive=None):
 		"""Return one embedding vector per text of TEXTS (None when the answer has none)."""
 		return None
 

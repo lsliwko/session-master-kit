@@ -10,6 +10,7 @@ import re
 import sys
 import time
 
+from smk.session import agent_asks
 from smk.base import platform_compat as PC
 from smk.session import home
 from smk.session import identity
@@ -44,7 +45,9 @@ def window(config=None):
 def urgent(post):
 	"""True for a post that never waits."""
 	text = str(post.get("text") or "")
-	return bool(post.get("from") in URGENT_SENDERS or post.get("answer_id") or STOP.search(text) or _ALARM.search(text))
+	if post.get("from") in URGENT_SENDERS or post.get("answer_id") or STOP.search(text) or _ALARM.search(text):
+		return True
+	return agent_asks.asks(post)	# reads the registry only for QUESTION: and BLOCKED: posts
 
 
 def age(post, now=None):
@@ -255,10 +258,10 @@ def count(source, nothing=False):
 
 # ---- ended agents ----
 
-def _urgent_since(last):
-	"""(an urgent post newer than number LAST waits, newest number)."""
+def _urgent_since(last, wait=2):
+	"""(an urgent post newer than number LAST waits, newest number); WAIT = seconds for a busy lock, None = as a command."""
 	from smk.session import inbox
-	posts, cursor = inbox.read_inbox(wait=2)
+	posts, cursor = inbox.read_inbox(wait=wait)
 	newest = posts[-1]["inbox_id"] if posts else 0
 	return any(p["inbox_id"] > last and urgent(p) and not p.get("handled") for p in posts[cursor:]), newest
 
@@ -270,16 +273,19 @@ def _master_fence():
 
 
 def newest():
-	"""Number of the newest inbox post."""
-	return _urgent_since(sys.maxsize)[1]
+	"""Number of the newest inbox post. An agent start reads it: a busy lock is waited out like by any command."""
+	return _urgent_since(sys.maxsize, None)[1]
 
 
 def hold_end(job, rc, group=None, lines=(), failed=None):
 	"""Called by an agent launcher after its records are written, as the last step before it exits: wait for the end of the
 	common window, so that the master wakes once. A failed run is not held and releases what waits. A member of GROUP first
 	waits for the others; LINES are its report lines there, FAILED overrides the exit code. Only the launcher of the live master
-	session waits; a signal ends it at once. Never raises."""
+	session waits; a signal ends it at once. A detached launcher never waits: the listener collects. Never raises."""
 	try:
+		from smk.session import detach
+		if detach.detached():
+			return
 		seconds, fence = window(), _master_fence()
 		failed = bool(rc) if failed is None else failed
 		if fence is None:
@@ -339,6 +345,9 @@ def check_group(group):
 def group_join(group, job):
 	"""Register JOB, run by this launcher process, as a member of GROUP. Never raises."""
 	try:
+		from smk.session import detach
+		if detach.detached():
+			return
 		fence = _master_fence()
 		if fence is None or not window():
 			return

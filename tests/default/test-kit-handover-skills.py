@@ -101,7 +101,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			buf = io.StringIO()
 			with contextlib.redirect_stdout(buf):
 				installer.install_provider_handover_skills(root, dry=True)
-			self.assertEqual(buf.getvalue().count("would create "), 11)	# 8 skills, the Claude mod and two self-compaction shims
+			self.assertEqual(buf.getvalue().count("would create "), 10)	# 7 skills, the Claude mod and two self-compaction shims
 			self.assertEqual(os.listdir(root), [])
 
 			manual_rel = installer.PROVIDER_HANDOVER_SKILLS["claude"][0]
@@ -175,7 +175,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 		with tempfile.TemporaryDirectory(prefix="smk-handover-") as root:
 			project = Path(root)
 			paths = {p: v[0] for p, v in installer.PROVIDER_HANDOVER_SKILLS.items()}
-			shared = {"gpt", "cursor", "cline", "windsurf", "ollama"}
+			shared = {"gpt", "gemini", "cursor", "cline", "windsurf", "ollama"}
 			old = []
 			for p, rel in paths.items():
 				legacy = "session-master-handover" + ("-" + p if p in shared else "")
@@ -188,7 +188,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			extra.write_text("keep")
 			self.assertEqual(run(True).count("would remove "), len(old))
 			self.assertTrue(all(path.exists() for path in old))
-			self.assertEqual(run().count("create "), 19)	# 16 skills, the Claude mod and two self-compaction shims
+			self.assertEqual(run().count("create "), 17)	# 14 skills, the Claude mod and two self-compaction shims
 			self.assertFalse(any(path.exists() for path in old))
 			self.assertEqual(extra.read_text(), "keep")
 			for base in (project, self.home):

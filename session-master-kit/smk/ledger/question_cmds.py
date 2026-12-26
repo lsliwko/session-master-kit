@@ -133,9 +133,10 @@ def q_unlabelled_default(text):
 	return bool(later and not first)
 
 
-def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, approval=False, all_pictures=False, scripts=None):
+def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, new_topic=None, approval=False, all_pictures=False, scripts=None):
 	"""prov (10.2.0): provenance flags {task, agent, session_name, model, source, category, blocks}; the session name (master lock) and
 	the model (env MASTER_MODEL / config master_model) are filled in when not given.
+	NEW_TOPIC (command line only) checks TOPIC against the project's topics; True allows a new one.
 	project (10.9.0): target project label with the same default as `t_add`.
 	QUESTION_BLOCK is an optional t-block event written atomically with this question.
 	APPROVAL assigns letters to the supplied pictures in attachment order."""
@@ -158,6 +159,8 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 		raise KitError("--approval needs one to three distinct --picture paths and no --default.")
 	if (topic or approval) and not places.ledger_mode():
 		raise KitError("Topics and approvals need the ledger. Run master.py ledger-import first.")
+	if topic and new_topic is not None:	# given on the command line: reuse the project's topics
+		topic = host.submod("question_topics").reuse(topic, owner.get("project_id"), project, new_topic)
 	_, opn, _ = views.q_load()
 	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
 	extra = {}
@@ -251,7 +254,7 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 			hits += 1
 			print(block if full else f"Q{n} [{entries.q_field(block, 'Status')}] {entries.q_title(block)} · {append.entry_label(block)}")
 			if threads[n]["turn"] == "master":
-				print(chat.reply_hint(n, threads[n]))
+				print(chat.reply_hint(n, threads[n], threads))
 		if master:
 			if not hits:
 				print("No questions waiting for master")

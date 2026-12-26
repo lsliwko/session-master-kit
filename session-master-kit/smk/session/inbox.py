@@ -14,6 +14,7 @@ from smk.session import batching
 from smk.session import home
 from smk.session import locking
 from smk.session import master_lock
+from smk.session import moot
 from smk.session import processes
 from smk.session import running
 from smk.base import signals
@@ -162,14 +163,16 @@ def archive_posts(groups, kept, old_cursor, new_cursor):
 def read_inbox(locked=False, dry_run=False, *, wait=None):
 	"""Read posts and their physical cursor together. Keep corrupt lines as numbered placeholders."""
 	if not locked:
-		if not os.path.exists(master_lock.INBOX):
+		if not os.path.exists(master_lock.INBOX) and not os.path.exists(master_lock.CURSOR):
 			return [], 0
 		with locking.master_guard(master_lock.GUARD, dry_run, wait):
 			return read_inbox(locked=True, dry_run=dry_run)
 	recover_archive(locked=True, dry_run=dry_run)
+	sf = PC.state_files()
+	if not dry_run:
+		sf.heal_inbox(master_lock.INBOX)
 	offset = _offset()
 	posts = []
-	sf = PC.state_files()
 	for i, p, raw in sf.read_jsonl(master_lock.INBOX, sf.is_object, errors="replace"):
 		if p is None:
 			l = raw.decode("utf-8", "replace")
@@ -181,7 +184,11 @@ def read_inbox(locked=False, dry_run=False, *, wait=None):
 			p.setdefault("project_id", "home")
 		p.setdefault("inbox_id", offset + len(posts) + 1)
 		posts.append(p)
-	return posts, _cursor()
+	cur = _cursor()
+	if cur > len(posts):	# only a preview gets here: it repairs nothing
+		print("INBOX ALARM: the read position is past the last row; all rows are shown as unread.", file=sys.stderr)
+		cur, posts = 0, [{k: v for k, v in p.items() if k != "handled"} for p in posts]
+	return posts, cur
 
 
 def _answer_post_id(answer_id):
@@ -212,6 +219,8 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 	os.makedirs(os.path.dirname(master_lock.INBOX), exist_ok=True)
 	entry = {"ts": timefmt.format_local(), "from": sender, "pid": processes.session_pid(), "text": text}
 	entry["project_id"] = project_id or ((home.PROJECTS.selected or running.agent_project(sender) or home.PROJECTS.current()) if home.PROJECTS else "home")
+	if os.environ.get("SMK_AGENT_JOB") == sender and os.environ.get("SMK_AGENT_RUN"):
+		entry["run_id"] = os.environ["SMK_AGENT_RUN"]	# two runs of one job can start and post in the same second
 	ft = master_lock.current_fence_token()
 	if ft > 0:
 		entry["fence"] = ft
@@ -233,10 +242,8 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 			existing = _answer_post_id(answer_id)
 			if existing is not None:
 				return existing
-		offset = _offset()
-		PC.state_files().append_jsonl(master_lock.INBOX, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post
-		with open(master_lock.INBOX, "rb") as cf:	# bytes: one invalid UTF-8 byte must not fail the post after it is stored
-			n = offset + sum(1 for line in cf if line.strip())
+		_offset()	# a damaged offset file refuses the post before it is stored
+		n = PC.state_files().append_inbox(master_lock.INBOX, entry)
 	try:
 		lock = master_lock.read_lock() if owner is not None else master_lock.live_lock()
 	except OSError:	# the post is stored: a busy lock must not make the caller post it again
@@ -268,14 +275,19 @@ def inbox_collapse(unread, full=False, lock=None, merge=None):
 	        for i, e in unread if i not in own]
 	groups = {}
 	for i, e in rest:
+		if "ts" not in e:
+			continue
 		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		groups.setdefault(key, []).append((i, e))
-	merged = batching.merge_state_posts(rest) if (not full if merge is None else merge) else {}
+	merged = batching.merge_state_posts([(i, e) for i, e in rest if "ts" in e]) if (not full if merge is None else merge) else {}
 	lines, done = [], set()
 	for i, e in rest:
 		if i in merged:
 			if merged[i]:
 				lines.append(merged[i])
+			continue
+		if "ts" not in e:
+			lines.append(f"#{i} (inbox line without ts, skipped)")
 			continue
 		key = (e.get("from"), e.get("to"), re.sub(r"\bT\d+\b", "Tn", e.get("text", "")), e.get("project_id", "home"))
 		g = groups[key]
@@ -320,11 +332,72 @@ def inbox(recipient=None, full=False):
 		print(home.msg("inbox_act", n=posts[-1]["inbox_id"]))
 
 
-def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, due=None):
+def drop(ids):
+	"""Mark the posts IDS handled: they need nothing any more (smk.session.moot). Master only; never raises."""
+	ids = set(ids)
+	if not ids or not os.path.exists(master_lock.INBOX):
+		return
+	try:
+		with open(master_lock.GUARD, "a+") as g:
+			locking.lock_ex(g)
+			if master_lock.master_blocks(processes.session_pid(), locked=True):
+				return
+			recover_archive(locked=True)
+			sf = PC.state_files()
+			sf.heal_inbox(master_lock.INBOX)
+			rows = sf.read_jsonl(master_lock.INBOX, sf.is_object)
+			offset, cur = _offset(), max(0, min(_cursor(), len(rows)))
+			posts, updated = [p or {} for _, p, _ in rows], []
+			for i, (_, p, raw) in enumerate(rows):
+				if i >= cur and p and p.get("inbox_id", offset + i + 1) in ids:
+					p["handled"] = True
+					posts[i] = raw = p
+				updated.append(raw)
+			sf.rewrite_jsonl(master_lock.INBOX, updated, ensure_ascii=False)
+			end = _advance_handled(posts, cur)
+			if end != cur:
+				P.write_atomic(master_lock.CURSOR, str(end))
+	except (OSError, KitError) as ex:
+		print(f"Inbox drop unavailable: {ex}", file=sys.stderr)
+
+
+def deliver(pid, lock, unread, reported=()):
+	"""Print UNREAD ((id, post) pairs) as one delivery to the session PID; moot task-loop posts are dropped instead. REPORTED:
+	agent jobs whose end is reported with this delivery. -> True when something was printed."""
+	facts = moot.Facts(reported)
+	gone = [i for i, p in unread if moot.moot(p, facts)]
+	if lock.get("pid") == pid:
+		drop(gone)
+	unread = [(i, p) for i, p in unread if i not in gone]
+	if not unread:
+		return False
+	print(f"{len(unread)} unread post(s), session {pid} was idle:")
+	printed = [line[:300] for line in inbox_collapse(unread, full=True, lock=lock, merge=True)[1]]
+	for line in printed:
+		print(line)
+	sys.stdout.flush()	# recorded only once it is out
+	_note_printed(printed)
+	if lock.get("pid") == pid:
+		batching.mark_delivered(lock.get("fence_token"), [i for i, _p in unread])
+		batching.close_window(lock.get("fence_token"))
+	return True
+
+
+def waiting_posts(pid):
+	"""The unread posts of the session PID that no listener has delivered, as (id, post) pairs."""
+	posts, cur = read_inbox()
+	lock = master_lock.read_lock() or {}
+	done = batching.delivered(lock.get("fence_token"))[1]
+	return lock, [(p["inbox_id"], p) for p in posts[cur:]
+	              if not p.get("handled") and not _inbox_own(p, lock, pid) and str(p["inbox_id"]) not in done]
+
+
+def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, due=None, watch=None):
 	"""inbox-wait: wait until unread posts are there while the session PID is idle (a busy session sees them through its hooks).
 	Urgent posts (smk.session.batching) count at once, others OTHER_AFTER seconds (default: the wake window; off: 600) after the
 	first unread post. A post already delivered and still unread comes again 600 s after this waiter saw it. All unread posts are
 	printed together. A host without activity data counts as idle.
+	WATCH (smk.agents.listening.Watch) gives what it holds along with the posts.
 	Return 0 (posts printed), 3 (nothing within HOURS) or 4 (the session ended)."""
 	import time
 	end, seen = time.monotonic() + hours * 3600, {}
@@ -336,7 +409,7 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, d
 		expired, ends = False, None
 		while not expired:
 			expired = time.monotonic() >= end	# one last look: the limit may end inside a window
-			if not processes.alive(pid):
+			if not processes.alive(pid) and PC.pid_alive(pid) is False:	# an unreadable process table is no proof
 				print(f"session {pid} ended")
 				return 4
 			batching.beat(pid, every)
@@ -354,7 +427,8 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, d
 				unread = [(i, p) for i, p in unread if done.get(str(i), 0) <= first]	# another waiter delivered it meanwhile
 				for i, _p in unread:
 					seen.setdefault(i, now)
-				fresh = [(i, p) for i, p in unread if str(i) not in done]
+				facts = moot.Facts()
+				fresh = [(i, p) for i, p in unread if str(i) not in done and not moot.moot(p, facts)]
 				waited = [max(batching.age(p) if aged else 0, now - seen[i]) for i, p in fresh]
 				hurry = any(batching.urgent(p) for _i, p in fresh)
 				ends, released = None, False
@@ -366,16 +440,10 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, d
 				ready = (hurry or expired and bool(fresh)
 				       or (released or time.time() >= ends if ends else any(w >= delay for w in waited))
 				       or any(now - seen[i] >= again for i, p in unread if str(i) in done))
-				if unread and ready and P.session_activity(pid, provider) != "busy":
-					print(f"{len(unread)} unread post(s), session {pid} was idle:")
-					printed = [line[:300] for line in inbox_collapse(unread, full=True, lock=lock, merge=True)[1]]
-					for line in printed:
-						print(line)
-					sys.stdout.flush()	# recorded only once it is out
-					_note_printed(printed)
+				if unread and ready and P.session_activity(pid, provider) != "busy" and deliver(pid, lock, unread):
+					if watch:
+						watch.flush()
 					if lock.get("pid") == pid:
-						batching.mark_delivered(lock.get("fence_token"), [i for i, _p in unread])
-						batching.close_window(lock.get("fence_token"))
 						batching.count("inbox-wait")
 					return 0
 			if not expired:
@@ -408,6 +476,7 @@ def ack_matching(sender, ref, locked=False):
 			return
 		recover_archive(locked=True)
 		sf = PC.state_files()
+		sf.heal_inbox(master_lock.INBOX)
 		rows = sf.read_jsonl(master_lock.INBOX, sf.is_object)
 		posts = [p or {} for _, p, _ in rows]
 		cur = max(0, min(_cursor(), len(posts)))

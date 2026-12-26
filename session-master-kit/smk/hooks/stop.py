@@ -7,7 +7,7 @@ import time
 
 from smk.hooks import common
 from smk.pluginhost import loader
-from smk.session import home, self_compact
+from smk.session import home, listener, master_lock, processes, self_compact
 from smk.session.home import P
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -15,22 +15,44 @@ open = PC.text_open  # text files are UTF-8 on every OS
 
 
 Q_REF = re.compile(r"\bQ\d+\b")
+# Greetings and open offers of help ask for no decision. Matched against one whole question sentence.
+OPEN_OFFER = re.compile(
+	r"(?:(?:hi|hello|hey)(?: there)?,? )?(?:"
+	r"how are you(?: doing)?(?: today)?"
+	r"|(?:how|what) (?:can|may) i (?:do for you|(?:help|assist)(?: you)?(?: with)?)(?: today| next)?"
+	r"|what (?:would you like|do you want) (?:me )?to (?:work on|do|start with|look at|tackle)(?: today| next| first)?"
+	r"|(?:is there )?anything else(?: (?:i can|you(?:'d| would) like me to) (?:help (?:you )?with|do(?: for you)?))?"
+	r"|(?:can|may) i help(?: you)? with (?:anything|something)(?: else)?"
+	r"|would you like (?:any )?(?:help|assistance) with (?:anything|something)(?: else)?"
+	r")\?", re.IGNORECASE)
+# An open offer that asks what to do is one only when nothing was offered before it: then it asks for a choice.
+ASKS_TASK = re.compile(r"\bwhat (?:would you like|do you want)\b|\bnext\b", re.IGNORECASE)
+OFFERED = re.compile(r"\b(?:or|either|options?|alternatively)\b|^\s*(?:[-*+]|\d{1,2}[.)]|\(?[a-z]\))\s", re.IGNORECASE)
 
 
 def asks_unnumbered_question(text):
 	"""True when the text has a question line (outside code blocks / quotes) and no Q<n> anywhere."""
 	if not text or Q_REF.search(text):
 		return False
-	fence = False
+	fence = offered = False
 	for line in text.splitlines():
 		s = line.strip()
 		if s.startswith("```"):
 			fence = not fence
 			continue
-		if fence or s.startswith(">") or len(s) < 8:
+		if fence or s.startswith(">"):
 			continue
-		if s.rstrip("*_`) ").endswith("?"):
-			return True
+		if len(s) < 8:
+			offered = offered or bool(OFFERED.search(line))
+			continue
+		s = s.rstrip("*_`) ")
+		if s.endswith("?"):
+			asked = (p.strip("*_`#- ") for p in re.split(r"(?<=[.!?])\s+", s) if p.rstrip("*_`) ").endswith("?"))
+			for part in asked:
+				before = s[:s.find(part)]
+				if not OPEN_OFFER.fullmatch(part) or ASKS_TASK.search(part) and (offered or OFFERED.search(before)):
+					return True
+		offered = offered or bool(OFFERED.search(line))
 	return False
 
 
@@ -95,6 +117,10 @@ def _stop_nudge_text(data):
 	import types
 	ro = types.MappingProxyType(dict(data))
 	texts = common.question_reminders(data)
+	if not master_lock.master_blocks(processes.session_pid()):
+		asked = listener.ask_once()	# once per missing listener, so a stop chain cannot loop on it
+		if asked:
+			texts.append(asked)
 	for rec in loader.loaded_plugins():
 		for f in rec["stop"]:
 			try:

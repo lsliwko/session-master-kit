@@ -227,7 +227,7 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None, own=None):
 			est = e.get("_run_usd")	# dashboard transcript or native message cost, including cache and output
 			names = e.get("_run_unpriced")
 			if est is None:
-				usage = {"model": e.get("model"), "input": int(num(e.get("tokens")))}
+				usage = {"model": e.get("model"), "input": int(num(e.get("tokens"))), "ts": e.get("ts")}
 				est = M.P.estimate_usd(usage, M.CONFIG.get("pricing"))
 				names = M.P.unpriced(usage, M.CONFIG.get("pricing"))
 			M.P.mark_unpriced(sec["task"].setdefault("unpriced", {}), names, label(n))

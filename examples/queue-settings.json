@@ -1,0 +1,11 @@
+{
+  "machine": {
+    "queue": {"interval": 12},
+    "runners": [
+      {"name": "server", "label": "Test server", "order": 1, "ssh": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "test-server"],
+       "tags": ["docker"], "slots": 3, "max_load": 10, "min_mem_gb": 2, "min_disk_gb": 10, "containers": "docker"},
+      {"name": "laptop", "label": "This laptop", "order": 2, "local": true, "last_resort": true, "tags": ["screen", "sound"],
+       "slots": 1, "max_load": 6, "min_mem_gb": 4}
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import threading
+import time
 import urllib.parse
 
 from smk.dashboard import api_actions
@@ -14,8 +15,10 @@ from smk.dashboard import api_reads
 from smk.dashboard import api_views
 from smk.dashboard import machine
 from smk.dashboard import projects_panel
+from smk.dashboard import queue_api
 from smk.dashboard import shared
 from smk.dashboard import snapshot_live
+from smk.upkeep import perf
 
 
 _INDEX_LOCK = threading.Lock()
@@ -128,6 +131,9 @@ ROUTES = (
 	("POST", r"/providers/" + _SEG + r"/context-limits-seen", api_actions.post_context_limits_seen),
 	("POST", r"/notes/" + _SEG + r"/comments", api_actions.post_note_comment),
 	("GET", r"/inbox", api_reads.get_inbox),
+	("GET", r"/queue", queue_api.get_queue),
+	("GET", r"/queue/log", queue_api.get_log),
+	("POST", r"/queue/action", queue_api.post_action),
 	("GET", r"/compactions", api_reads.get_compactions),
 	("GET", r"/agents/" + _SEG + r"/output", api_reads.get_agent_output),
 	("GET", r"/agents/" + _SEG + r"/messages", api_reads.get_agent_messages),
@@ -142,11 +148,14 @@ ROUTES = (
 	("POST", r"/context/ask-master", api_actions.post_context_advice),
 	("POST", r"/sqlite/ask-master", api_actions.post_search_setup),
 	("POST", r"/server/(restart|shutdown)", api_actions.post_server_action),
+	("POST", r"/perf", api_actions.post_perf),
 )
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup,
                   api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
                   api_actions.patch_question_title, api_actions.post_context_advice, api_actions.post_question_script, post_ledger_snapshot,
-                  projects_panel.post_git_setting)
+                  projects_panel.post_git_setting, api_actions.post_perf)
+
+_NEEDS_HANDLER += (queue_api.post_action,)
 
 
 def _match(method, route):
@@ -165,6 +174,7 @@ def _match(method, route):
 
 def _send_headers(handler, status, length, content_type, headers):
 	"""Send the common headers for a fixed-length response."""
+	perf.note("status", status)
 	handler.send_response(status)
 	handler.send_header("Content-Type", content_type)
 	handler.send_header("Content-Length", str(length))
@@ -177,6 +187,7 @@ def _send_headers(handler, status, length, content_type, headers):
 
 def _send(handler, status, body, content_type, headers=None):
 	"""Write one complete response."""
+	perf.note("size", len(body))
 	_send_headers(handler, status, len(body), content_type, headers)
 	if body:
 		handler.wfile.write(body)
@@ -282,7 +293,10 @@ def _project_read(fn, ctx, query, args):
 @contextlib.contextmanager
 def _question_lock(lock):
 	"""Bound the queue before a question writer even starts."""
-	if not lock.acquire(timeout=2):
+	start = time.monotonic()
+	free = lock.acquire(timeout=2)
+	perf.waited(time.monotonic() - start)
+	if not free:
 		raise api_core.ApiError(503, "busy", "Not saved. The dashboard is busy. Try again shortly.")
 	try:
 		yield
@@ -291,6 +305,16 @@ def _question_lock(lock):
 
 
 def handle(handler, method, ctx):
+	"""Answer one request and log how long it took."""
+	marks, start = perf.begin(), time.monotonic()
+	try:
+		_handle(handler, method, ctx)
+	finally:
+		perf.end()
+		perf.request(marks, time.monotonic() - start)
+
+
+def _handle(handler, method, ctx):
 	"""Answer one request for the v2 page or API. CTX: server_id, command, write_lock, restarting, shutting_down.
 
 	The caller has already checked the Host header. After a successful restart or shutdown the server is stopped here."""
@@ -310,6 +334,8 @@ def handle(handler, method, ctx):
 			_serve_page(handler, route)
 			return
 		fn, args = _match(method, route[len(api_core.PREFIX):] or "/")
+		if fn is not api_actions.post_perf:	# the log does not log itself
+			perf.note("name", fn.__name__)
 		if method == "GET":
 			if fn is get_ledger_file:
 				return fn(handler, split.query, *args)
@@ -335,12 +361,16 @@ def handle(handler, method, ctx):
 		body = _read_body(handler, api_core.ROUTE_MAX_BODY.get((method, route[len(api_core.PREFIX):])))
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
+		if fn is api_actions.post_perf:	# changes nothing: no writer lock, the snapshots stay
+			status, data = fn(ctx, body, handler=handler)
+			_send_json(handler, status, {"ok": True, "data": data})
+			return
 		call_ctx = dict(ctx)
 		lock = _index_write() if fn is api_actions.post_consolidation_check else ctx["write_lock"]
 		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_task_bookmark, api_actions.patch_question_read,
 		          api_actions.patch_question_title):
 			lock = _question_lock(lock)
-		with lock:
+		with perf.locked(lock):
 			if ctx["restarting"].is_set():
 				raise api_core.ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}

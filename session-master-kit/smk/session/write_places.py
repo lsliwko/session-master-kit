@@ -593,6 +593,41 @@ def names_file(command, commands, cwd, files, root):
 	return False
 
 
+def _holds(path, file):
+	"""True when PATH, whose parts may be patterns, names a folder that holds FILE. A pattern does not reach a name with a leading dot."""
+	parts, wanted = path.rstrip(os.sep).split(os.sep), file.split(os.sep)
+	return len(parts) < len(wanted) and all(p == w or fnmatch.fnmatchcase(w, p) and (p[:1] == "." or w[:1] != ".") for p, w in zip(parts, wanted))
+
+
+def writes_to(writes, files, root):
+	"""True when one of WRITES (shell_writes) reaches one of FILES: by its path or a pattern of it, or by removing or moving a folder that
+	holds it (a folder below ROOT: what holds ROOT itself is judged by the other guards). FILES are compared without letter case."""
+	below = os.path.realpath(root).casefold() + os.sep
+	for write in writes:
+		if not write.path:
+			continue
+		path = os.path.realpath(shell_commands.plain(write.path)).casefold()
+		for file in (f.casefold() for f in files):
+			if path == file or _matches(path, file) or write.whole and not write.only and path.startswith(below) and _holds(path, file):
+				return True
+	return False
+
+
+def expands_to(commands, cwd, files):
+	"""True when a word of one of COMMANDS, with the line's own variables filled in as they were read, names one of FILES: by a path or pattern
+	that matches it, or as a folder of one with an index that only the running shell knows (`cat $DIR[$(id)]`)."""
+	holders = {os.path.dirname(f) for f in files}
+	for one in commands:
+		start = shell_commands.plain(one.cwd) if one.cwd else cwd
+		for word in one.words[1:]:
+			at = word.find("[")
+			if at > 0 and shell_commands.UNKNOWN in word[at:] and os.path.realpath(os.path.join(start or "", word[:at])) in holders:
+				return True
+			if os.sep in word and start and any(_matches(os.path.realpath(os.path.join(start, word)), f) for f in files):
+				return True
+	return False
+
+
 def _plain_read(words, folders):
 	"""True for a program of the short list of plain reads, one that _reads_file() knows, `find` without an action, a `git` command that
 	only reads, or one of the kit's own commands."""
@@ -615,6 +650,83 @@ def _plain_read(words, folders):
 		files = [w for w in rest[2:] if not re.fullmatch(r"--[a-z][a-z-]*(=\d+)?", w)]
 		return isolated and len(files) <= 1 and (rest[2:] == ["-"] or not any(w.startswith("-") for w in files)) and not any(re.search(r"[$*?\[]", w) for w in rest[2:])	# one word each
 	return rest[:1] != [] and _kit_file(rest[0], folders, ("master.py",))
+
+
+# Programs without any option that writes or runs: variables and patterns in their words cannot make them do more than read.
+_PURE_READS = ("cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "cut", "ls", "stat", "echo", "cd", "pwd", "true", "du", "diff")
+# sort and file have options that write (-o, -C): only these options, and no word that a pattern could turn into an option
+_SAFE_OPTIONS = {"sort": re.compile(r"-[bcdfghiMmnrRsuVz]*(?:[kt].*)?"), "file": re.compile(r"-[bhiLNrsz]+|--(?:brief|mime(?:-type)?)")}
+_USE = r"\$[A-Z]{1,2}(?![\w\[{(])"	# a short upper-case variable; no index or modifier in brackets, which zsh computes
+_PURE = re.compile(r"""(?P<blank>[ \t]+|2>&1(?![^ \t\n;|&])|[12]?>[ \t]?/dev/null(?![^ \t\n;|&]))|(?P<join>&&|\|\||\||;|&|\n)"""
+                   r"""|(?P<word>(?:'[^'\n]*'|"(?:[^"$`\\\n]|\\.|%(use)s)*"|%(use)s|\\[^\n]|(?<![^ \t\n;|&])~(?=/)"""
+                   r"""|[^ \t\n;|&<>()$`{}\[\]\\'"~#]|(?<=[^ \t\n;|&])#)+)""" % {"use": _USE})
+_PURE_VALUE = re.compile(r"""([A-Z]{1,2})=(["']?)([\w./][\w./+-]*)\2""")
+
+
+def _copies_out(words):
+	"""True for `cp [-p] SOURCE... DESTINATION` whose destination is a plain path that lies in /tmp on the disk: it writes there only."""
+	files = [w for w in words[1:] if w != "-p"]
+	if len(files) < 2 or any(w.startswith(("-", '"-', "'-")) for w in files) or not re.fullmatch(r"/tmp/[\w./+-]*", files[-1]):
+		return False
+	temp = os.path.realpath("/tmp") + os.sep
+	ends = [files[-1]] + [os.path.join(files[-1], os.path.basename(w.strip("'\""))) for w in files[:-1]]	# a link in /tmp leads elsewhere
+	return all((os.path.realpath(end) + os.sep).startswith(temp) for end in ends)
+
+
+def sure_reads(command):
+	"""True when the shell COMMAND is sure to only read: programs of _PURE_READS, `sed -n` that prints lines, `sort`, `file`,
+	`python3 -m json.tool` of one file named through a variable, and `cp` into /tmp, joined by `;`, `&&`, `&`, `||`, `|` or lines, with variables that the command sets to a plain path. No redirect but to /dev/null, no substitution, no loop.
+	Anything else is not sure."""
+	at, statements, words = 0, [], []
+	while at < len(command):
+		found = _PURE.match(command, at)
+		if not found:
+			return False
+		at = found.end()
+		if found.lastgroup == "word":
+			words.append(found["word"])
+		elif found.lastgroup == "join":
+			statements.append((words, found["join"]))
+			words = []
+	assigned, ran = set(), False
+	for words, joined in statements + [(words, "")]:
+		if not words:
+			continue
+		value = _PURE_VALUE.fullmatch(words[0])
+		if value and len(words) == 1:
+			if joined not in ("&", "|"):	# those run it in a shell of its own
+				assigned.add(value[1])
+			continue
+		if any(name not in assigned for word in words for name in re.findall(r"(?<!\\)\$([A-Z]{1,2})", re.sub(r"'[^'\n]*'", "", word))):
+			return False
+		if words[0] == "sed":
+			if not (len(words) > 2 and words[1] == "-n" and _PRINT_LINES.fullmatch(words[2].strip("'\""))
+			        and not any(w.startswith(("-", "*", "?", '"-', "'-")) for w in words[3:])):
+				return False
+		elif words[0] in _SAFE_OPTIONS:
+			if any(w.startswith(("*", "?", '"-', "'-", '"$', "'$")) or w.startswith("-") and not _SAFE_OPTIONS[words[0]].fullmatch(w) for w in words[1:]):
+				return False
+		elif words[0] == "cp":
+			if not _copies_out(words):
+				return False
+		elif words[0] in ("python3", "python"):
+			rest = words[2:] if words[1:2] == ["-I"] else words[1:]
+			if not (len(rest) == 3 and rest[:2] == ["-m", "json.tool"] and rest[2].lstrip('"').startswith("$") and not set(rest[2]) & set("*?[")):
+				return False
+		elif words[0] not in _PURE_READS:
+			return False
+		ran = True
+	return ran
+
+
+def only_writes_text(command, cwd, files):
+	"""True when the whole COMMAND is `cat > FILE <<'END'`, its text and END: nothing of the text runs, and FILE (a literal path) is none of FILES."""
+	lines = command.strip().split("\n")
+	first = re.fullmatch(r"cat[ \t]*>[ \t]*([\w./+-]+)[ \t]*<<[ \t]*'(\w+)'", lines[0])
+	if not first or first[2] not in lines[1:] or lines[1:].index(first[2]) != len(lines) - 2:
+		return False
+	target = os.path.realpath(os.path.join(cwd or os.getcwd(), first[1])).casefold()
+	return target not in {f.casefold() for f in files}
 
 
 def plain_reads(command, cwd=None):
@@ -680,9 +792,13 @@ def permits_itself(command, name="write-allow"):
 		for word in words[1:])
 
 
+_TEST_FILE = re.compile(r"(?<![^\s'\"])(?:[\w./-]*/)?test-kit-[\w-]+\.py(?![\w.-])")
+
+
 def names_code(command, name, cwd=None):
 	"""True when the shell COMMAND holds NAME (a module that only a command of the master uses) and may run what it holds."""
-	return name in _QUOTING.sub("", command) and not _only_text(command, _reads_file, cwd)
+	command = _TEST_FILE.sub("TEST", command)	# the file name of a test of the kit is no use of the module
+	return name in _QUOTING.sub("", command) and not _only_text(command, _reads_file, cwd) and not sure_reads(command)
 
 
 Write = collections.namedtuple("Write", "path whole source only packed", defaults=(False, "", (), None))

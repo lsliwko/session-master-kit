@@ -168,7 +168,7 @@ Effect: **observe** = return value ignored; **context** = returned text is added
 | `stop` | `stop-hook` (Stop), before the built-in reminder | Claude Code hook fields: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `stop_hook_active`, ... | observe | session activity log |
 | `session_start` | `session-hook` (SessionStart) | hook fields incl. `source`, `transcript_path` | observe | record session starts |
 | `subagent_stop` | `event-hook` (SubagentStop) | hook fields incl. `stop_hook_active`, `transcript_path` | observe | check a finished agent's status file |
-| `pre_compact` | `event-hook` (PreCompact; Gemini CLI: PreCompress) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | copy the transcript before compaction |
+| `pre_compact` | `event-hook` (PreCompact) | hook fields incl. `trigger` (`manual`/`auto`), `custom_instructions`, `transcript_path` | observe | copy the transcript before compaction |
 | `post_compact` | `event-hook` (PostCompact: Claude Code, Codex) | hook fields incl. `trigger`, `compact_summary` (Claude Code), `transcript_path` | observe | log the summary size |
 | `notification` | `event-hook` (Notification) | hook fields incl. `message`, `transcript_path` | observe | forward permission/idle notices |
 | `session_end` | `event-hook` (SessionEnd) | hook fields incl. `reason`, `transcript_path` | observe | clean up the session's temp files |

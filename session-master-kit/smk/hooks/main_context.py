@@ -28,7 +28,7 @@ BANNER = CFG.get("banner", "TIME FOR NEW SESSION!")
 IDLE_CFG = CFG.get("idle_cold_cache") if isinstance(CFG.get("idle_cold_cache"), dict) else {}
 IDLE_ENABLED = IDLE_CFG.get("enabled", True) is not False
 IDLE_MIN_CTX = P.safe_int(IDLE_CFG.get("min_context"), 120000)
-IDLE_MINUTES = P.safe_float(IDLE_CFG.get("idle_minutes"), 10.0)
+IDLE_MINUTES = P.safe_float(IDLE_CFG.get("idle_minutes"), 0.0)	# 0 = the cache lifetime of the session's provider
 LOCAL_PROBE_TIMEOUT = 2.0	# seconds for the local model check: a loopback server on a busy machine can take ~0.5 s, a stopped one refuses at once
 
 
@@ -60,7 +60,7 @@ def level_of(ctx, hard=None):
 
 
 def compact_mode(prov, protocol=None, path=None):
-	"""Return the compaction command (`/compact`, `/compress`) when the hard limit compacts this provider's session, else None.
+	"""Return the compaction command (`/compact`) when the hard limit compacts this provider's session, else None.
 
 	None (new-session hand-over as before) when `main_context.auto_compact` is false / mode "new_session", or the provider has no
 	known compaction command.
@@ -221,7 +221,7 @@ def reinject_after_compaction(sid, ctx):
 	"""Return the state text once after a compaction of session SID when no SessionStart(compact) hook added it, else None.
 
 	A compaction counts as done when the PostCompact hook recorded it, or when the context CTX fell below 60 % of the context the
-	snapshot recorded (Gemini CLI and Antigravity have no PostCompact or compact SessionStart).
+	snapshot recorded (Antigravity has no PostCompact or compact SessionStart).
 	"""
 	try:
 		snap = T.read_snapshot(STATE)
@@ -284,7 +284,11 @@ def idle_cold_cache_message(ctx, path=None, now=None):
 		return None
 	now_ts = time.time() if now is None else float(now)
 	idle_min = (now_ts - last_ts) / 60.0
-	if idle_min >= IDLE_MINUTES:
+	limit = IDLE_MINUTES
+	if limit <= 0:
+		prov = P.get_provider(provider_for(path))
+		limit = (prov.cache_lifetime_minutes(path) if prov else None) or 10.0
+	if idle_min >= limit:
 		return ("COLD CACHE WARNING (main-context-hook): session is at %dk context after %.0f min idle "
 		        "(prompt cache expired). Continuing burns ~%dk fresh input tokens; prefer starting a fresh handover session (~16k)."
 		        % (ctx // 1000, idle_min, ctx // 1000))
@@ -518,21 +522,24 @@ def _lock_names(session_id):
 def unread_inbox_notice(session_id=None):
 	"""Surface unread master-inbox.jsonl posts (e.g. dashboard-submitted tasks) on the master's next turn; nothing for other sessions."""
 	inbox_path = os.path.join(STATE, "master-inbox.jsonl")
-	if not os.path.isfile(inbox_path) or not _is_master_session(session_id):
+	cursor_path = os.path.join(STATE, "master-inbox.cursor")
+	if not (os.path.isfile(inbox_path) or os.path.isfile(cursor_path)) or not _is_master_session(session_id):
 		return None
 	try:
 		sf = P.PC.state_files()
 		with sf.locked(os.path.join(STATE, "master.json"), sf.HOOK_WAIT, suffix=".flock"):
 			if os.path.exists(inbox_path + ".pending"):
 				return "MASTER INBOX: run `master.py inbox` to finish archive recovery and check unread posts."
+			sf.heal_inbox(inbox_path)	# a cursor past the last row: all unread again
 			posts = [p or {} for _, p, _ in sf.read_jsonl(inbox_path, sf.is_object, errors="replace")]
-			cur = sf.read_json(os.path.join(STATE, "master-inbox.cursor"), 0, int)
+			cur = sf.read_json(cursor_path, 0, int)
 			offset = sf.read_json(inbox_path + ".offset", 0, int)
 	except OSError:
 		return None
 	if len(posts) <= cur:
 		return None
 	unread = [(i, p) for i, p in enumerate(posts[cur:], offset + cur + 1) if not p.get("handled")]
+	unread = _wanted(unread)
 	if not unread:
 		return None
 	first_id, last_id = unread[0][0], unread[-1][0]
@@ -541,6 +548,28 @@ def unread_inbox_notice(session_id=None):
 	snip = " ".join(str(latest.get("text") or "").split())[:100]
 	ids = f"#{last_id}, " if len(unread) == 1 else f"#{first_id}..#{last_id}, latest "
 	return f'MASTER INBOX: {len(unread)} unread ({ids}{sender}: "{snip}"): `master.py inbox`, then `master.py ack {last_id}`.'
+
+
+def _wanted(unread):
+	"""UNREAD without the moot task-loop posts; unchanged when that cannot be told."""
+	try:
+		from smk.session import moot
+		facts = moot.Facts()
+		return [(i, p) for i, p in unread if not moot.moot(p, facts)]
+	except Exception:
+		return unread
+
+
+def inbox_key(text):
+	"""What of the MASTER INBOX line matters for showing it again: who waits, and the newest post that never waits."""
+	try:
+		from smk.session import batching, inbox
+		posts, cur = inbox.read_inbox(wait=2)
+		unread = _wanted([(p["inbox_id"], p) for p in posts[cur:] if not p.get("handled")])
+		urgent = max((i for i, p in unread if batching.urgent(p)), default=0)
+		return "%s|%d" % (",".join(sorted({str(p.get("from")) for _i, p in unread})), urgent)
+	except Exception:
+		return text
 
 
 def shared_rag_notice():
@@ -563,8 +592,17 @@ UPDATE_PART = 240	# characters per changed line in the PROVIDER UPDATE line
 
 
 def _kind(line):
-	"""Notice kind of a provider block line: its label before the first colon."""
-	return line.split(":", 1)[0][:60]
+	"""Notice kind of a provider block line: its label before the first colon, without a list of files in brackets."""
+	return line.split(":", 1)[0].split(" (", 1)[0][:60]
+
+
+def _meaning(kind, text):
+	"""TEXT of a provider block line as it is compared: without quota figures and the order of its parts; the search line matters
+	only by being there, not by which project's index files it names."""
+	if kind == "SHARED SQLITE RAG":
+		return kind
+	text = text.replace(kind + ":", " ")
+	return " ".join(sorted(x for x in re.split(r"\s*[|,;]\s*", PCT_LEFT.sub("left", text).strip()) if x))
 
 
 def provider_block(sid, text, group="provider"):
@@ -575,7 +613,7 @@ def provider_block(sid, text, group="provider"):
 	kinds = {}
 	for line in lines:
 		kinds.setdefault(_kind(line), []).append(line)
-	fresh, changed = tier_notice.deliver(STATE, sid, group, {k: PCT_LEFT.sub("left", "\n".join(v)) for k, v in kinds.items()})
+	fresh, changed = tier_notice.deliver(STATE, sid, group, {k: _meaning(k, "\n".join(v)) for k, v in kinds.items()})
 	if fresh:
 		return "\n".join(lines) or None
 	parts = []
@@ -585,9 +623,9 @@ def provider_block(sid, text, group="provider"):
 	return "PROVIDER UPDATE: " + " | ".join(parts) if parts else None
 
 
-def changed_only(sid, group, text):
-	"""TEXT when it differs from what this session was last shown for GROUP (or after a compaction), else None."""
-	fresh, changed = tier_notice.deliver(STATE, sid, group, {"text": text})
+def changed_only(sid, group, text, key=None):
+	"""TEXT when it (or its KEY) differs from what this session was last shown for GROUP (or after a compaction), else None."""
+	fresh, changed = tier_notice.deliver(STATE, sid, group, {"text": text if key is None or not text else key})
 	return text if text and (fresh or changed) else None
 
 
@@ -682,7 +720,9 @@ def main():
 		agent_process = os.environ.get("SMK_AGENT_JOB")
 		if agent_process and data.get("session_id"):
 			agent_process = not _lock_names(data["session_id"])
-		inbox_msg = None if agent_process else changed_only(tier_sid, "inbox", unread_inbox_notice(data.get("session_id")))
+		inbox_msg = None if agent_process else unread_inbox_notice(data.get("session_id"))
+		if not agent_process:
+			inbox_msg = changed_only(tier_sid, "inbox", inbox_msg, inbox_key(inbox_msg) if inbox_msg else None)
 		policy_msg = _time_boxed(provider_policy_notice, _policy_budget())
 		if policy_msg is not None:	# None = no policy or over its time budget: the recorded block stays as it is
 			lines = policy_msg.splitlines()

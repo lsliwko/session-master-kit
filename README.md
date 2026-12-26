@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.4.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.5.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -43,7 +43,7 @@ python3 -I session-master-kit/session-master-kit/installer.py setup /path/to/pro
 <br>
 
 - **Global command.** `pipx install /path/to/session-master-kit` adds `smk`. Run `smk setup . --dry-run` to preview, `smk setup .` to apply, and `smk dashboard` to open the dashboard.
-- **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Gemini CLI and Antigravity settings. **Upgrades replace the enabled `plugins/task_progress.py` at its standard path, including local edits.** Save customizations before installing. The installer warns before and after replacement and keeps no backup after success. Other plugins, `briefs/` and `session-master-config.json` are preserved. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
+- **Manual install.** Run `python3 -I <kit>/session-master-kit/master.py install <project> --dry-run` to preview changes. Omit `--dry-run` to install into `<project>/session-master-kit/` and merge compaction hooks into existing Antigravity settings. **Upgrades replace the enabled `plugins/task_progress.py` at its standard path, including local edits.** Save customizations before installing. The installer warns before and after replacement and keeps no backup after success. Other plugins, `briefs/` and `session-master-config.json` are preserved. Each master claim or reclaim automatically installs the [incoming provider’s hooks](#supported-agents) and refreshes existing hook files. Review the `master-hooks` inbox notice.
 - **Configuration.** Copy only the settings you want to override from the [JSON5 template](session-master-config.json) into `<project>/session-master-kit/session-master-config.json`. Some examples differ from the built-in defaults.
 - **Search.** Agents query the SQLite indexes with `doc-search.py` and `code-search.py`.
 - **Read-only tour.** `python3 -I examples/tour.py` prints a sample task trace without touching project files.
@@ -191,14 +191,13 @@ In **Providers**, open **Model tiers** for a provider to choose how its agents s
 | **Claude Code** | `hooks.claude.example.json`, `hooks.claude.windows.example.json` | `.claude/settings.json` |
 | **OpenAI Codex** | `hooks.codex.example.json` | `.codex/hooks.json` |
 | **Antigravity** (`agy`) | `hooks.antigravity.example.json` | `.agents/hooks.json` |
-| **Gemini CLI** (older installs) | `hooks.gemini-cli.example.json` | `.gemini/settings.json` |
 | **Cursor** | `hooks.cursor.example.json` | `.cursor/hooks.json` |
 | **Devin Local in Devin Desktop** | `hooks.devin-desktop.example.json` | `.devin/hooks.v1.json` |
 | **Windsurf / Cascade** | `hooks.windsurf.example.json` | `.windsurf/hooks.json` |
 | **GitHub Copilot CLI** | `hooks.copilot.example.json` | `.github/hooks/session-master.json` |
 | **Kimi Code**, **Cline / Roo Code**, **OpenCode**, **Kiro / Amazon Q**, **Aider**, **Ollama** | None (CLI workflow) | |
 
-For Gemini models install Antigravity CLI, program `agy` (macOS: `brew install --cask antigravity-cli`). The Gemini CLI [no longer serves](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/) Google AI Pro, Ultra and free individual accounts (since 2026-06-18); Gemini Code Assist Standard or Enterprise licences and paid API keys keep it ([upstream README](https://github.com/google-gemini/gemini-cli#readme)). Homebrew [disabled its `gemini-cli` formula](https://formulae.brew.sh/formula/gemini-cli) on 2026-12-18.
+For Gemini models install Antigravity CLI, program `agy` (macOS: `brew install --cask antigravity-cli`).
 
 Setup (`installer.py setup`) configures project hooks for hosts with templates. Features such as enforcement checks, context banners, and compaction recovery depend on the hook events each host exposes, and CLI-only hosts run `master.py` directly. Measurement depends on the transcripts or local databases each host writes. `install` creates `handover-session-master` takeover skills (in Aider, load `.aider/handover-session-master.md` with `/read`). See [Hooks](INSTRUCTIONS.md#hooks) and [Providers and quotas](INSTRUCTIONS.md#providers-and-quotas).
 
@@ -234,7 +233,7 @@ Run each as `python3 -I session-master-kit/master.py COMMAND`. Use `help COMMAND
 | `context-tune` | Recommend [context limits](INSTRUCTIONS.md#context-limits-and-compaction) for master and sub-agents from recorded sessions |
 | `helper status` | Check the [optional local model](INSTRUCTIONS.md#helper-llm-optional-local-model) via `master.py helper status` |
 
-Full list in the [command reference](INSTRUCTIONS.md#command-reference).
+Full list in the [command reference](INSTRUCTIONS.md#command-reference). [General tools](session-master-kit/tools/README.md) (command log, moving files, disk clones, keep-awake, CI logs) come with every install.
 
 ## Extend it
 

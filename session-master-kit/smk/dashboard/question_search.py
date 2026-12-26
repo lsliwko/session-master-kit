@@ -6,7 +6,7 @@ import threading
 import time
 
 from smk.dashboard import shared
-from smk.search import embedding_model, helper_llm, paths, semantic_switches as switches
+from smk.search import embed_keep_alive, embedding_model, helper_llm, paths, semantic_switches as switches
 
 _BUDGET = 5.0
 _busy = threading.Lock()
@@ -105,7 +105,7 @@ def local_vectors(key, texts, deadline, query=None, *, refresh=False):
 	def embed(_cfg, texts, timeout=None):
 		"""Reject incomplete, empty or non-finite output before it reaches the shared cache."""
 		nonlocal dimension
-		vectors = provider.helper_embed(request, texts, model)
+		vectors = provider.helper_embed(request, texts, model, keep_alive=keep_alive)
 		if not vectors or len(vectors) != len(texts):
 			raise ValueError("Invalid embedding count")
 		for v in vectors:
@@ -115,6 +115,7 @@ def local_vectors(key, texts, deadline, query=None, *, refresh=False):
 		return vectors
 
 	dimension = None
+	keep_alive = embed_keep_alive(shared.P.saved_settings(state, shared.M.CONFIG))
 	reference = helper_llm.unit_vector(embed(None, [query])[0]) if query is not None else None
 	cfg = {"embed_model": tag, "embed_db": paths.embedding(shared.M.PROJECT, shared.M.CONFIG, state)}
 	vectors = helper_llm.cached_embeddings(cfg, state, texts, deadline, batch=32, embed_fn=embed, db_timeout=0, compact=True,

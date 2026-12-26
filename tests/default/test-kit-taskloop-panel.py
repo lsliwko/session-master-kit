@@ -107,6 +107,8 @@ const stub = {window: win, MutationObserver: class { observe() {} }, console, Te
   crypto: require('crypto').webcrypto, localStorage: {getItem: () => null, setItem() {}},
   document: {querySelector: () => null, getElementById: id => ({focus: () => focused.push(id)}), addEventListener(n, f) { hooks[n] = f; }, documentElement: {dataset: {}, setAttribute() {}}},
   Alpine: {data(n, f) { if (n === 'dash') factory = f; }, store() {}, directive() {}, magic() {}, raw: x => x}};
+stub.performance = performance;	// a refresh is timed
+stub.document.removeEventListener = () => {};
 vm.createContext(stub);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), stub);
 hooks['alpine:init']();
@@ -122,6 +124,7 @@ function page() {
   const p = factory();
   p.$nextTick = f => f();
   p.toast = t => toasts.push(t); p.refresh = () => calls.push(['refresh']);
+  p.onScreen = id => !p.isHidden(id);	// no page is drawn: every shown panel is on the screen
   p.panels.providers = {data: {providers: [{id: 'a', task_loop_enabled: true}, {id: 'b', task_loop_enabled: false}]}};
   return p;
 }

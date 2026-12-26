@@ -156,7 +156,8 @@ class TestKimiQuota(unittest.TestCase):
 		        "kimi = kit.load_path('p', kit.kit_path('providers', folder=sys.argv[2])).get_provider('kimi')\n"
 		        "assert 'urllib.request' not in sys.modules\n"
 		        "print(kimi._request_quota(None, float(sys.argv[3])))\n")
-		env = dict(os.environ, https_proxy="http://127.0.0.1:1", SYSTEMROOT=os.environ.get("SYSTEMROOT", ""))
+		env = dict(os.environ, https_proxy="http://127.0.0.1:1", SYSTEMROOT=os.environ.get("SYSTEMROOT", ""),
+		           SMK_TEST_ISOLATED=str(self.home))	# a fixture child: tests/kit.py keeps this environment
 		done = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "tests"), str(ROOT / "session-master-kit"), str(NOW)],
 		                      env=env, capture_output=True, text=True, timeout=60)
 		self.assertEqual((done.returncode, done.stdout.strip()), (0, "(None, [])"), done.stderr)

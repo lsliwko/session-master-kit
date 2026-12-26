@@ -6,15 +6,9 @@ from smk.base import platform_compat as PC, timefmt
 
 
 def successors(entry, rows):
-	"""Find explicit, same-project successors by the predecessor's status path, live or archived."""
+	"""status_files.successors for the upkeep modules."""
 	from smk.agents import status_files
-	path = entry.get("status")
-	if not path:
-		return []
-	key = PC.path_key(status_files._norm_status(entry))
-	return [other for other in rows if other.get("kind") == "agent" and other.get("agent") != entry.get("agent")
-	        and (path in (other.get("continues") or []) or key in map(PC.path_key, status_files.continued(other)))
-	        and status_files.entry_key(other) == status_files.entry_key(entry)]
+	return status_files.successors(entry, rows)
 
 
 def active(entry, commands):

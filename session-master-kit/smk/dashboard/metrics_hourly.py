@@ -145,7 +145,6 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 		return cache["data"]
 
 	reg = metrics_sqlite._registry()
-	rates = {}
 	cuts = (("24h", now_ts - 86400), ("7d", now_ts - 7 * 86400))
 	window_rows = {}
 	charts = {"main": (cutoff, bucket_seconds, {})}
@@ -162,10 +161,8 @@ def _collect_hourly_tokens_24h(stats_rows, now=None, window_days=1, agent_rows=N
 		p = str(prov or reg.DEFAULT_PROVIDER).lower()
 		inp, cc, out, cr, reqs = int(inp or 0), int(cc or 0), int(out or 0), int(cr or 0), int(reqs or 0)
 		if measured is not None and ts_epoch >= cuts[-1][1]:
-			if model not in rates:
-				rates[model] = reg.model_rates(model, pricing) or (0, 0, 0, 0)
-			r_in, r_cr, r_cc, r_out = rates[model]
-			cost = (inp * r_in + cr * r_cr + cc * r_cc + out * r_out + hour * reg.write_1h_extra(model, pricing)) / 1_000_000 + reg.price_extra_usd(extra, model, pricing)
+			cost = reg.estimate_usd(dict(model=model, input=inp, cache_read=cr, cache_creation=cc, output=out, cache_creation_1h=hour, price_extra=extra,
+			                             time=ts_epoch), pricing)
 			for key, lo in cuts:
 				if ts_epoch >= lo:
 					part = measured[key]

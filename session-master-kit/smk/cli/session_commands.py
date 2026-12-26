@@ -1,4 +1,5 @@
 """Handlers of the commands about the master session: claim, status, who, posts and inbox, hooks, keep-awake, demos, file locks, handover, context."""
+import json
 import sys
 
 from smk.base import signals, timefmt
@@ -25,6 +26,7 @@ from smk.session import master_lock
 from smk.session import processes
 from smk.session import self_compact
 from smk.session import write_places
+from smk.upkeep import perf
 
 
 def cmd_claim(name, a):
@@ -45,6 +47,8 @@ def cmd_who(name, a):
 	and --me is given, it claims at once. Exit 0 = name printed, 3 = elected but unnamed, 1 = no session."""
 	me_name = a[1] if len(a) == 2 and a[0] == "--me" else None
 	lock = master_lock.live_lock(record=False)	# read-only: the election is recorded by `claim` or a protected write
+	if me_name is None:	# stdout stays the one name line that callers read
+		status.print_chats(out=sys.stderr)
 	if not lock:
 		print("NONE")
 		sys.exit(1)
@@ -72,6 +76,16 @@ def cmd_git_gate(name, args):
 		return table.NO_MATCH
 	git_gate.open_gate(scope, minutes)
 	print(f"Home Git gate open for one {scope if scope != 'both' else 'commit or push'} within {minutes} min.")
+
+
+def cmd_perf(name, args):
+	"""perf [--days N] [--json]: the report of the speed log of the dashboard."""
+	days, flags = options._opt(args, "--days", "1"), [a for a in args if a == "--json"]
+	rest = len(args) - len(flags) - (2 if "--days" in args else 0)
+	if rest or not days.isdecimal() or not 1 <= int(days) <= perf.KEEP_DAYS:
+		return table.NO_MATCH
+	got = perf.report(home.STATE, int(days))
+	print(json.dumps(got) if flags else "\n".join(perf.lines(got)))
 
 
 def cmd_git_commit(name, args):
@@ -140,7 +154,7 @@ def _batches_due():
 		return []
 
 
-def cmd_inbox_wait(name, a):
+def cmd_inbox_wait(name, a, due=None):
 	"""inbox-wait [--pid N] [--hours H] [--other-after S] [--every S]: end when posts wait and the session is idle."""
 	import argparse
 	parser = argparse.ArgumentParser(prog="master.py inbox-wait", allow_abbrev=False)
@@ -156,7 +170,7 @@ def cmd_inbox_wait(name, a):
 	if not pid:
 		sys.exit("inbox-wait: no master pid found; give --pid N")
 	provider = lock.get("provider") if not args.pid or args.pid == lock.get("pid") else processes.session_provider()
-	sys.exit(inbox.wait_for_posts(pid, provider, args.hours, args.other_after, args.every, due=_batches_due))
+	sys.exit(inbox.wait_for_posts(pid, provider, args.hours, args.other_after, args.every, due=due or _batches_due, watch=getattr(due, "watch", None)))
 
 
 def cmd_ack(name, a):

@@ -32,6 +32,7 @@ class OllamaProvider(Provider):
 	LOCAL = True	# a local model server: no per-token price, models come from the server
 	CACHE_TTL_NOTE = "OLLAMA_KEEP_ALIVE on the server sets how long a model stays loaded; keep the default of 5 minutes"
 	CACHE_TTL_RECOMMENDED = "5m"
+	CACHE_LIFETIME_MINUTES = 5
 	TIERS = {"top": "qwen2.5-coder:32b", "mid": "qwen2.5-coder:14b", "light": "qwen2.5-coder:7b", "deep": "deepseek-r1:32b"}
 	PRICING = {
 		"qwen": (0.0, 0.0, 0.0, 0.0),
@@ -370,17 +371,29 @@ class OllamaProvider(Provider):
 		msg = d.get("message") if isinstance(d, dict) else None
 		return msg.get("content") if isinstance(msg, dict) else None
 
-	def helper_embed(self, request, texts, model):
+	def helper_embed(self, request, texts, model, keep_alive=None):
 		"""Return the vectors of POST /api/embed, or of the older /api/embeddings (one request per text)."""
+		keep = {} if keep_alive is None else {"keep_alive": keep_alive}
+
+		def post(path, payload):
+			"""One embedding request with keep_alive; a server that refuses the field gets it without."""
+			try:
+				return request("POST", path, {**payload, **keep})
+			except Exception as ex:
+				if not keep or not str(ex).startswith("400"):
+					raise
+				keep.clear()
+				return request("POST", path, payload)
+
 		try:
-			d = request("POST", "/api/embed", {"model": model, "input": list(texts)})
+			d = post("/api/embed", {"model": model, "input": list(texts)})
 			return d.get("embeddings") if isinstance(d, dict) else None
 		except Exception as ex:
 			if not self._no_endpoint(ex):
 				raise
 		out = []
 		for t in texts:
-			d = request("POST", "/api/embeddings", {"model": model, "prompt": t})
+			d = post("/api/embeddings", {"model": model, "prompt": t})
 			out.append(d.get("embedding") if isinstance(d, dict) else None)
 		return out
 

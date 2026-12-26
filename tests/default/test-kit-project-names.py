@@ -757,7 +757,7 @@ const vm = require('vm'), fs = require('fs');
 let factory;
 const hooks = {};
 const win = {addEventListener() {}, matchMedia: () => ({matches: false, addEventListener() {}}), location: {hash: '', search: '', pathname: '/'},
-  crypto: {subtle: {digest: async (_, data) => new TextEncoder().encode('hash:' + new TextDecoder().decode(data)).buffer}}};
+  crypto: {subtle: {digest: async (_, data) => new TextEncoder().encode('hash:' + new TextDecoder().decode(data)).buffer}, getRandomValues: bytes => bytes}};
 const stub = {window: win, MutationObserver: class { observe() {} }, console, TextEncoder, TextDecoder, location: win.location, crypto: win.crypto, localStorage: {getItem: () => null, setItem() {}},
   setTimeout, clearTimeout, setInterval() {}, document: {querySelector: () => null, addEventListener(n, f) { hooks[n] = f; }, documentElement: {dataset: {}, setAttribute() {}}},
   Alpine: {data(n, f) { if (n === 'dash') factory = f; }, store() {}, directive() {}, magic() {}, raw: x => x}};

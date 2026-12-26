@@ -204,6 +204,23 @@ def lock_try(f):
 		return False
 
 
+def lock_held(path):
+	"""True when another process holds a lock on the file PATH: a shared, non-blocking probe that changes nothing. False for a
+	missing or unreadable file and on Windows."""
+	if is_windows():
+		return False
+	import fcntl
+	try:
+		with open(path, "rb") as f:
+			try:
+				fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+			except BlockingIOError:
+				return True
+	except OSError:
+		pass
+	return False
+
+
 def lock_un(f):
 	"""Release the lock taken by lock_ex / lock_try on F."""
 	if is_windows():
@@ -243,6 +260,59 @@ def subprocess_error(exc):
 	if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
 		return "timed out after " + format_seconds(exc.timeout)
 	return str(exc)
+
+
+def cpu_rss(pid):
+	"""(CPU seconds used so far, resident bytes) of the process PID, or None."""
+	if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+		return None
+	try:
+		if os.name == "nt":
+			return _cpu_rss_windows(pid)
+		if has_proc():
+			with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+				stat = f.read()
+			fields = stat[stat.rfind(")") + 2:].split()
+			with open("/proc/%d/statm" % pid, encoding="ascii") as f:
+				pages = int(f.read().split()[1])
+			return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), pages * os.sysconf("SC_PAGE_SIZE")
+		out = subprocess.run(["ps", "-p", str(pid), "-o", "time=,rss="], capture_output=True, text=True, timeout=5,
+		                     env=dict(os.environ, LC_ALL="C")).stdout.split()
+		whole, _, part = out[0].partition(".")
+		return etime_seconds(whole) + float("0." + (part or "0")), int(out[1]) * 1024
+	except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+		return None
+
+
+def _cpu_rss_windows(pid):
+	"""cpu_rss through the Win32 API."""
+	import ctypes
+
+	class Memory(ctypes.Structure):
+		_fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong)] + [(n, ctypes.c_size_t) for n in
+		            ("peak_set", "working_set", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile")]
+
+	kernel = ctypes.WinDLL("kernel32")
+	kernel.OpenProcess.restype = ctypes.c_void_p
+	handle = kernel.OpenProcess(0x1000, False, pid)	# PROCESS_QUERY_LIMITED_INFORMATION
+	if not handle:
+		return None
+	handle = ctypes.c_void_p(handle)
+	try:
+		times, memory = [ctypes.c_uint64() for _ in range(4)], Memory()
+		memory.cb = ctypes.sizeof(memory)
+		if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+			return None
+		if not ctypes.WinDLL("psapi").GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb):
+			return None
+		return (times[2].value + times[3].value) / 1e7, memory.working_set
+	finally:
+		kernel.CloseHandle(handle)
+
+
+def load_average():
+	"""The 1-minute load, or None where the system has none."""
+	return round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None
 
 
 def etime_seconds(s):
@@ -1582,6 +1652,15 @@ def link_readonly(src, dst, st):
 	return False
 
 
+def clone_or_raise(src, dst):
+	"""macOS clonefile(2): DST becomes a copy-on-write clone of SRC; OSError with the errno of the system when it cannot."""
+	import ctypes
+	libc = ctypes.CDLL(None, use_errno=True)
+	if libc.clonefile(os.fsencode(src), os.fsencode(dst), 1) != 0:	# 1 = CLONE_NOFOLLOW
+		e = ctypes.get_errno()
+		raise OSError(e, os.strerror(e), src)
+
+
 def clone_file(src, dst):
 	"""Clone a regular file into a new DST. Return False on failure and remove any output created by this call."""
 	created = False
@@ -1845,6 +1924,30 @@ def keepawake_argv(seconds):
 		return ["systemd-inhibit", "--what=idle:sleep", "--who=session-master", "--why=agents working",
 		        sys.executable, "-I", "-c", "import time;time.sleep(%d)  # %s" % (seconds, KEEPAWAKE_MARKER)]
 	return None
+
+
+_POWERSHELL_AWAKE = ("Add-Type -Name P -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint "
+                     "SetThreadExecutionState(uint e);'; [W.P]::SetThreadExecutionState(2147483651) | Out-Null; Start-Sleep -Seconds %d")
+
+
+def system_awake_argv(seconds):
+	"""Command of the system's own program that blocks sleep for SECONDS (caffeinate, systemd-inhibit, PowerShell), None without one."""
+	if PLATFORM == "darwin":
+		program, rest = "caffeinate", ["-dimsu", "-t", str(seconds)]
+	elif is_windows():
+		program, rest = "powershell", ["-NoProfile", "-NonInteractive", "-Command", _POWERSHELL_AWAKE % seconds]
+	else:
+		program, rest = "systemd-inhibit", ["--what=idle:sleep", "--who=keep-awake", "--why=long run", "sleep", str(seconds)]
+	path = shutil.which(program)
+	return [path] + rest if path else None
+
+
+def end_group(pid):
+	"""End the process PID that this kit started detached, with its own process group where the system has them."""
+	if is_windows():
+		terminate(pid)
+	else:
+		os.killpg(int(pid), signal.SIGTERM)
 
 
 def keepawake_python_argv(seconds):

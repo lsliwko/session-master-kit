@@ -47,7 +47,9 @@ async function waitFor(expr, ms) {
 }
 const PANEL = `document.querySelector('[data-panel="projects"]')`;
 const BOX = key => `${PANEL}.querySelector('[data-project="${key}"] input')`;
-const ready = () => waitFor(`!!window.Alpine && !!${PANEL} && ${PANEL}.querySelectorAll('[data-project]').length === 4 && !${PANEL}.textContent.includes('reading')`, 30000);
+// A panel off the screen asks for nothing: bring it onto the screen first.
+const onScreen = () => waitFor(`!!window.Alpine && !!${PANEL}`, 30000).then(() => js(`${PANEL}?.scrollIntoView()`));
+const ready = async () => (await onScreen(), waitFor(`!!window.Alpine && !!${PANEL} && ${PANEL}.querySelectorAll('[data-project]').length === 4 && !${PANEL}.textContent.includes('reading')`, 30000));
 async function shot(name, selector) {
   if (!shots) return;
   await sleep(500);

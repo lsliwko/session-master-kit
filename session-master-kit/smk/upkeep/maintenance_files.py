@@ -29,6 +29,7 @@ from smk.base import side_files
 from smk.base import timefmt
 from smk.project import folders
 from smk.session import home
+from smk.upkeep import perf
 from smk.upkeep import side_cleanup
 
 M = globals().get("M")	# injected by master._submod()
@@ -372,6 +373,9 @@ def part_logs(conf, dry, now):
 	"""Rotate the kit's log files above log_max_mb; keep log_keep compressed generations next to each file. Remove old output files of
 	plugin commands."""
 	actions, warnings = [], []
+	dropped = perf.prune(M.STATE, now, dry)
+	if dropped:
+		actions.append("%s %d old day(s) of the speed log" % ("would remove" if dry else "removed", len(dropped)))
 	old, failed = _old_run_outputs(now), []
 	for path in [] if dry else old:
 		try:

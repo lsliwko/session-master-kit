@@ -4,8 +4,20 @@
 # `env -0` ends every variable with a zero byte, so a value of several lines stays one value; the server refuses a call without it.
 # The server key is read from the curl config file of the state folder (owner-only), never from the command line.
 # No curl, no server or no answer: hook_client.py (starts the server, runs guards here, keeps the records of the other hooks
-# in the waiting folder). Errors never fail the host: only a guard can deny (exit 2).
+# in the waiting folder). Errors of other hooks never fail the host. The safety checks (git and write protection) refuse the call
+# (exit 2) when they cannot run. Way out when the kit is broken: INSTRUCTIONS.md, "When a safety check cannot run".
 N=$1
+case "$N" in hook|write-gate|codex-patch) G=1 ;; *) G= ;; esac	# the safety checks (smk/session/hook_calls.py)
+finish() {	# $1 = the exit code of the hook
+	[ -n "$G" ] && [ "$1" != 0 ] || exit "$1"
+	W="the safety check '$N' refused the call or could not run (exit code $1). If the kit is broken, the user removes this hook from the hook settings of the host."
+	if grep -q '"toolCall"' "$T" 2>/dev/null; then	# Antigravity ignores a failed hook: only an answer refuses the call
+		echo "{\"decision\":\"deny\",\"reason\":\"BLOCKED: the safety check could not run. If the kit is broken, the user removes this hook from the hook settings.\"}"
+		exit 0
+	fi
+	[ "$1" = 2 ] || echo "BLOCKED: $W" >&2
+	exit 2
+}
 case "$0" in */*) K=${0%/*} ;; *) K=. ;; esac	# no subshells or extra programs: every process start costs time
 umask 077
 set -C	# the temp files are new files of this user: an existing name (another user's link) is never written through
@@ -13,7 +25,7 @@ D="$K/../.smk"	# the project's temporary folder, when the kit has made it; built
 if [ -d "$D/tmp" ] && [ -w "$D/tmp" ] && [ -s "$D/.gitignore" ] && [ ! -L "$D" ] && [ ! -L "$D/tmp" ]; then D="$D/tmp"; else D=${TMPDIR:-/tmp}; fi
 T="$D/smk-hook.$$"
 trap '[ "$T" = - ] || rm -f "$T" "$T.h" "$T.o"' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'finish 1' HUP INT TERM
 if ! cat > "$T" 2>/dev/null; then
 	T=$(mktemp "${TMPDIR:-/tmp}/smk-hook.XXXXXX" 2>/dev/null) || T=-	# no temp file (disk full): the Python client reads the input itself
 	[ "$T" = - ] || cat >| "$T"
@@ -60,7 +72,7 @@ if [ -n "$Z" ] && [ "$T" != - ] && { [ -n "$W" ] || kill -0 "$Z" 2>/dev/null; } 
 		elif [ "${O:-0}" -gt 0 ]; then
 			cat "$T.o"
 		fi
-		exit "$R"
+		finish "$R"
 	fi
 	# the server took the whole budget (or, on Windows, curl waited for a dead port): the client only asks once more (same id)
 	{ [ "$E" = 28 ] || [ -n "$W" ]; } && export SMK_HOOK_BUDGET=1
@@ -68,8 +80,14 @@ fi
 for P in python3.14 python3.13 python3.12 python3 python; do
 	if command -v "$P" >/dev/null 2>&1 && "$P" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
 		"$P" -I "$K/hook_client.py" "$N" "$I" "$T"
-		exit $?
+		E=$?
+		if [ "$E" != 0 ] && [ ! -f "$K/hook_client.py" ]; then	# Python's own exit code for a missing file is 2, without a reason
+			[ -z "$G" ] || finish 127
+			exit 0
+		fi
+		finish "$E"
 	fi
 done
 echo "SMK hooks: no Python 3.12 or newer found; hook $N did not run" >&2
+[ -z "$G" ] || finish 127
 exit 0

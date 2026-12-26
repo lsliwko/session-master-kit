@@ -13,14 +13,14 @@ from smk.base.flat import submod as _submod
 
 
 def _compaction_event(name, proto, data):
-	"""PreCompact / PreCompress / PostCompact of the main session: snapshot + summary instructions, or record the finished compaction.
+	"""PreCompact / PostCompact of the main session: snapshot + summary instructions, or record the finished compaction.
 
 	PreCompact writes the snapshot only for the master session and prints the summary instructions (Claude Code uses a
-	PreCompact hook's stdout as instructions for the summary; Codex ignores plain stdout; Gemini CLI's PreCompress is advisory).
+	PreCompact hook's stdout as instructions for the summary; Codex ignores plain stdout).
 	"""
 	T = _submod("context_tuning")
 	sid = str(data.get("session_id") or "")
-	if name in ("PreCompact", "PreCompress"):
+	if name == "PreCompact":
 		is_master, snap = common.compaction_snapshot(data)
 		T.log_compaction(home.STATE, {"event": "pre", "session_id": sid, "trigger": snap["trigger"], "context": snap["context"],
 		                         "master": is_master})
@@ -40,7 +40,7 @@ def _compaction_event(name, proto, data):
 def event_hook():
 	"""Observe lifecycle events in HOOK_EVENT_NAMES.
 
-	PreCompact / PreCompress / PostCompact of the main session (no agent_id) also run the compaction safety (_compaction_event).
+	PreCompact / PostCompact of the main session (no agent_id) also run the compaction safety (_compaction_event).
 	SubagentStop records a possible end, since another hook may keep the native agent running.
 	"""
 	raw = common._read_hook_json()
@@ -61,7 +61,7 @@ def event_hook():
 		if reasons:
 			print(json.dumps({"decision": "block", "reason": _submod("precompact_guard").critical_text(reasons)}))
 			return 0
-	if name in ("PreCompact", "PreCompress", "PostCompact") and not data.get("agent_id"):
+	if name in ("PreCompact", "PostCompact") and not data.get("agent_id"):
 		try:
 			_compaction_event(name, proto, data)
 		except Exception:

@@ -207,9 +207,9 @@ def check_weekly_chart_labels():
 	usage = D.api("/usage/tokens?range=7d")
 	labels, rows = [b["label"] for b in usage["series"]], usage["heatmap"]["rows"]
 	assert labels and rows, (labels, rows)
-	today = time.strftime("%b %d")
+	today, label = time.strftime("%Y-%m-%d"), time.strftime("%b %d")	# the heatmap rows are dates, the bar labels short days
 	assert rows[0] == today, "heatmap newest day %s is not today %s" % (rows[0], today)
-	assert labels[-1] == rows[0], "BUG weekly series labels %s end at %s but the heatmap's newest day is %s" % (labels, labels[-1], rows[0])
+	assert labels[-1] == label, "BUG weekly series labels %s end at %s but the heatmap's newest day is %s" % (labels, labels[-1], rows[0])
 	return "PASS", "series %s..%s" % (labels[0], labels[-1])
 
 

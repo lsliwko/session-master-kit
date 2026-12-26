@@ -15,6 +15,7 @@ from smk.agents import workdirs
 from smk.agents import workflows
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
+from smk.cli import status
 from smk.cli import checks
 from smk.cli import options
 from smk.cli import table
@@ -229,6 +230,7 @@ def cmd_status_all(name, args):
 	if args not in ([], ["--full"]):
 		sys.exit("usage: master.py status-all [--full]")
 	status_all(full=bool(args))
+	status.print_chats()
 
 
 def cmd_archive(name, args):
@@ -284,6 +286,12 @@ def cmd_wait_load(name, args):
 def cmd_machine_runs(name, args):
 	"""heavy ... | machine [--json]: heavy runs and the live masters of all projects on this machine."""
 	sys.exit(_submod("machine_runs").cli(name, args))
+
+
+def cmd_queue(name, args):
+	"""queue ...: the job queue of the machines."""
+	from smk.jobqueue import cli
+	sys.exit(cli.cli(args))
 
 
 def cmd_copies(name, args):

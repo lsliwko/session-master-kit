@@ -7,6 +7,14 @@ def embedding_model(settings):
 	return value.strip() if isinstance(value, str) else ""
 
 
+def embed_keep_alive(settings):
+	"""How long the server keeps the embedding model loaded after a request: `ollama_embed_keep_alive`, a blank = its own default."""
+	value = settings.get("ollama_embed_keep_alive", "30s")
+	if isinstance(value, str):
+		return value.strip() or None
+	return value if isinstance(value, (int, float)) and not isinstance(value, bool) else "30s"
+
+
 SEMANTIC_DEFAULTS = {"semantic_docs": False, "semantic_questions": True}
 
 

@@ -297,6 +297,8 @@ class SideFiles(unittest.TestCase):
 			self.assertNotIn(beside, side_cleanup.clean(os.path.dirname(self.docs), kit, self.file, self.file + "-quality", (), ()))
 			place = self.S.adopt(self.file, ".decision-exports.json")
 			tkit.write(place, "changed")
+			step = os.stat(beside).st_mtime_ns	# written within the same step of the file clock as the old file
+			os.utime(place, ns=(step, step))
 			for _ in range(2):
 				self.assertEqual(tkit.read(self.S.adopt(self.file, ".decision-exports.json")), "changed")
 		self.assertTrue(os.path.exists(beside))

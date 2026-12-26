@@ -2,6 +2,7 @@
 import re
 import sys
 from smk.base.errors import KitError
+from smk.ledger import items
 from smk.ledger import entries
 from smk.ledger import host
 from smk.ledger import places
@@ -21,7 +22,10 @@ def archived_question_events(ids=None):
 	wanted = {int(k[9:]) for k in state.values if k.startswith("archive/Q")}
 	if ids is not None:
 		wanted.intersection_update(ids)
-	return [ev for ev in records.facts(state) if ev["kind"] == "q" and ev["id"] in wanted] if wanted else []
+	if not wanted:
+		return []
+	facts = records.facts(state) if ids is None else items.all_events(["Q%d" % n for n in wanted])
+	return [ev for ev in facts if ev["kind"] == "q" and ev["id"] in wanted]
 
 
 def archived_questions(ids, threads=None):

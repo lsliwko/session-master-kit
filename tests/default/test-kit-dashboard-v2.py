@@ -219,7 +219,7 @@ ok(all(f'value="{mode}" :disabled="!(modal.pc.native_agent_modes || []).includes
 # --- static: the panel table defines the default order and widths
 panels = re.search(r"const PANELS = \[([\s\S]*?)\n\];", APP).group(1)
 panel_ids = re.findall(r"\bid: '([a-z-]+)'", panels)
-expected = ("questions tasks task-loop context providers usage-recent usage-history models efficiency task-groups "
+expected = ("questions tasks task-loop queue context providers usage-recent usage-history models efficiency task-groups "
             "sqlite activities refusals agents notes test-timings processes locks ledger projects").split()
 ok(all(key in PAGE for key in ("stats.active_bytes", "stats.lines?", "stats.snapshot_mtime", "stats.since_snapshot",
                                "stats.lines_per_second", "stats.interval_s", "stats.samples", "No local lock samples.",
@@ -234,7 +234,7 @@ ok('@click="createSnapshot(stats)"' in PAGE and ':disabled="!canSnapshot(stats)"
 ok(panel_ids[:len(expected)] == expected and len(panel_ids) == len(set(panel_ids))
    and "const ORDER" not in APP and "const defaults = PANELS.map(p => p.id)" in APP,
    "the panel table supplies the default order and names each panel once")
-strip = re.findall(r"'([a-z-]+)'", re.search(r"const OVERVIEW = \[(.*?)\]", APP).group(1))
+strip = re.findall(r"'([a-z-]+)'", re.search(r"const STRIP = \[(.*?)\]", APP).group(1)) + ["providers"]
 bindings = re.findall(r'''<div data-panel="([^"]+)" :class="panelClass\('([^']+)'\)"''', PAGE)
 chart_ids = re.findall(r"id: '([^']+)'[^\n]+chart: true", panels)
 ok(all(id == binding for id, binding in bindings) and sorted(id for id, _ in bindings) == sorted(set(panel_ids) - set(chart_ids))
@@ -245,13 +245,13 @@ ok(re.findall(r"id: '([^']+)'[^\n]*hidden: true", panels) == ["models", "refusal
    and "const hidden = Array.isArray(this.layout.hidden) ? this.layout.hidden : [];" in APP,
    "six panels start hidden from the panel table; a saved hidden list, also an empty one, wins")
 heights = dict(re.findall(r"id: '([^']+)'[^\n]*?height: '([a-z_]+)'", panels))
-ok(heights == {"questions": "large", "tasks": "large", "task-loop": "large", "context": "large", "providers": "large", "notes": "small",
-               "test-timings": "small", "processes": "small", "locks": "small"},
-   "default heights: questions, tasks, context and providers large; usage history medium; processes and test timings small")
-ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["task-loop", "sqlite"]
+ok(heights == {"questions": "large", "tasks": "large", "task-loop": "large", "queue": "large", "context": "large", "providers": "large", "notes": "small",
+               "test-timings": "small", "processes": "small", "locks": "small", "speed": "medium"},
+   "default heights: questions, tasks, context and providers large; usage history and speed medium; processes and test timings small")
+ok(re.findall(r"id: '([^']+)'[^\n]+wide: true", panels) == ["task-loop", "queue", "sqlite"]
    and re.search(r"id: 'usage-recent'[^\n]+range: '24h'", panels)
    and re.search(r"id: 'usage-history'[^\n]+range: '14d'", panels),
-   "Task Loop and SQLite are full width and usage defaults to 24 hours and 14 days")
+   "Task Loop, Machines and queue and SQLite are full width and usage defaults to 24 hours and 14 days")
 ok("this.opt('tasks', 'recentOpen', true)" in APP and ':open="onlyTaskBookmarks() || recentOpen()"' in PAGE
    and "this.opt('processes', 'runningOnly', true)" in APP and ':checked="runningOnly()"' in PAGE
    and "id === 'tasks' ? 0 : 25" in APP and "rowLimit(modal.pid)" in PAGE,

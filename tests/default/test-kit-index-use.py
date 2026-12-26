@@ -49,7 +49,7 @@ class IndexUse(unittest.TestCase):
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), SESSION_MASTER_DIR=str(self.state),
                         SESSION_MASTER_PROJECT_DIR=str(self.project), MASTER_NO_STATS="1", MASTER_NO_CAFFEINE="1",
                         SESSION_MASTER_HELPER_LLM="0", CLAUDE_TRANSCRIPTS_DIR=str(self.logs),
-                        CODEX_TRANSCRIPTS_DIR=str(self.logs / "codex"), GEMINI_CLI_TRANSCRIPTS_DIR=str(self.logs / "gemini"),
+                        CODEX_TRANSCRIPTS_DIR=str(self.logs / "codex"),
                         ANTIGRAVITY_BRAIN_DIR=str(self.logs / "brain"))
         (self.project / "docs").mkdir()
         (self.project / "src").mkdir()
@@ -114,7 +114,7 @@ class IndexUse(unittest.TestCase):
         self.assertIn("greps 10, whole-file reads 0 WARNING", out)
 
     def test_other_formats(self):
-        """Codex launch links, Gemini CLI JSON and Antigravity agent logs use the statistics parsers."""
+        """Codex launch links and Antigravity agent logs use the statistics parsers."""
         cwd = str(self.project)
         self.transcript("codex/rollout-time-parent.jsonl", {"type": "session_meta", "payload": {"cwd": cwd}},
                         {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent",
@@ -124,14 +124,11 @@ class IndexUse(unittest.TestCase):
         self.transcript("codex/rollout-time-child.jsonl", {"type": "session_meta", "payload": {"cwd": cwd}},
                         {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
                          "arguments": json.dumps({"cmd": "python3 -I doc-search.py q hello"})}})
-        self.transcript("gemini/hash/chats/session-xyz.json", {"cwd": cwd, "messages": [{"type": "gemini", "toolCalls": [
-            {"name": "search_code"}, {"name": "run_shell_command", "args": {"command": "rg a src"}}]}]})
         self.transcript("brain/parent/.system_generated/logs/transcript.jsonl", {"cwd": cwd, "conversationId": "abcd1234"})
         self.transcript("brain/abcd1234/.system_generated/logs/transcript.jsonl", {"type": "PLANNER_RESPONSE", "cwd": cwd,
                         "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cat a"}},
                                        {"name": "read_file", "args": {"StartLine": 1, "EndLine": 3}}]})
         self.assertIn("index searches 1 (CLI 1", self.call("index-use", "task"))
-        self.assertIn("MCP 1), greps 1", self.call("index-use", "xyz"))
         self.assertIn("whole-file reads 1", self.call("index-use", "abcd1234"))
         self.assertEqual({r["job"] for r in json.loads(self.call("index-use", "--json"))}, {"task", "abcd1234"})
 
@@ -179,10 +176,9 @@ class IndexUse(unittest.TestCase):
         gemini.write_text('{"mcpServers":{"other":{}}}')
         for _ in range(2):
             self.call(*args, script="installer.py")
-        self.assertIn("hooks", json.loads(gemini.read_text()))
-        self.assertEqual(json.loads(gemini.read_text())["mcpServers"], {"other": {}})
+        self.assertEqual(gemini.read_text(), '{"mcpServers":{"other":{}}}')
         self.assertEqual(sorted(p.name for p in gemini.parent.iterdir()), ["settings.json"])
-        self.assertEqual(len(tkit.kept(gemini, "old", self.env)), 1)
+        self.assertIn("session-hook", (self.project / ".agents/hooks.json").read_text())
         self.assertFalse((self.project / ".mcp.json").exists())
 
     def test_detection(self):

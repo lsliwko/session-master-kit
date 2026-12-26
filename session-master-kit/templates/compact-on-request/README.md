@@ -19,7 +19,6 @@ A waiting request is dropped when the turn is stopped or another compaction come
 | OpenCode 2.5.1 | yes | `POST /api/session/{sessionID}/compact` on its server |
 | Kimi 2.10.1 | yes | `POST /api/v1/sessions/{session_id}:compact` on its server (`kimi web`) |
 | Copilot CLI 1.0.125 | yes, experimental | `session.rpc.history.compact()` from an extension |
-| Gemini CLI | no | its ACP server has six commands, `/compress` is not one of them; an `AfterAgent` hook can only clear the history |
 | Kiro 3.10.3 | probably | the program holds a `compact` command for its ACP server (`_kiro.dev/commands/execute`); the docs do not say so |
 | Cursor | no | `preCompact` only watches; a `stop` hook can only send a new message |
 | Aider 0.86.2 | not needed | shortens its history itself (`--max-chat-history-tokens`); no compact command |
@@ -30,6 +29,5 @@ A waiting request is dropped when the turn is stopped or another compaction come
 
 ### Providers without a call: typing the command
 
-- Terminal programs (Gemini CLI, Cursor, Cline, Kiro): typing would be possible when the kit starts the program in a pseudo terminal of its own; then it can type `/compact` or `/compress` into exactly that program. In a sign-in menu Enter chooses an entry, so type only when the program is known to wait at an empty prompt (its stop hook fired, no menu, no draft).
-- Gemini CLI, second way: write the handover, then its `AfterAgent` hook answers `clearContext: true` (documented, not tried).
+- Terminal programs (Cursor, Cline, Kiro): typing would be possible when the kit starts the program in a pseudo terminal of its own; then it can type `/compact` into exactly that program. In a sign-in menu Enter chooses an entry, so type only when the program is known to wait at an empty prompt (its stop hook fired, no menu, no draft).
 - Chat panels in an editor window (Antigravity's own agent, Devin Desktop, Cursor's editor): no. Key presses go to whatever window is in front.

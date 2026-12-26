@@ -3,6 +3,7 @@ import json
 import re
 import sys
 from smk.base.errors import KitError
+from smk.ledger import items
 from smk.ledger import host
 from smk.ledger import places
 from smk.ledger import store
@@ -16,10 +17,14 @@ from smk.ledger import outcomes
 TITLE_MAX = 120
 
 
-def reply_hint(n, thread):
+def reply_hint(n, thread, threads=None):
 	"""Keep message and project text out of hook commands, including when the master must choose a project."""
 	choose = " --project NAME" if thread["project"] == entries.PROJECT_UNDECIDED else ""
-	topic = "" if thread.get("topic") else ' No topic: master.py q-topic lists them, q-topic N "LABEL" sets one.'
+	topic = ""
+	if not thread.get("topic"):
+		known = host.submod("question_topics").hint(threads or {}, thread)
+		topic = (' No topic: q-topic %d "LABEL" sets one; REUSE one of %s.' % (n, known) if known
+		         else ' No topic: master.py q-topic lists them, q-topic N "LABEL" sets one.')
 	return (f"Author question Q{n} (revision {thread['revision']}): read master.py q-show {n}, "
 	        f'reply with python3 -I {host.up("KIT_REL")}/master.py q-reply {n}{choose} "response"{topic}')
 
@@ -28,14 +33,15 @@ def pending_questions():
 	"""Pending master turns survive inbox acknowledgement and a change of master."""
 	events = store.ledger_events(False)
 	hints = []
-	for n, thread in replay.question_threads(events).items():
+	threads = replay.question_threads(events)
+	for n, thread in threads.items():
 		if thread["turn"] != "master":
 			continue
 		latest = next((m["text"] for m in reversed(thread["messages"]) if m["side"] == "author"), "")
 		preview = " ".join(latest.split())
 		if len(preview) > 400:
 			preview = preview[:397] + "..."
-		hints.append(reply_hint(n, thread) + f" — author: {preview}")
+		hints.append(reply_hint(n, thread, threads) + f" — author: {preview}")
 	return hints + host.message_reminders(events)
 
 
@@ -81,8 +87,9 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 				if ev["project"] == entries.PROJECT_UNDECIDED:
 					notice += f" Choose a project with master.py q-reply {n} --project NAME."
 			else:
-				turn = replay.question_threads(store.ledger_events(False))[n]
-				notice = reply_hint(n, turn) + f" (project: {turn['project']})"
+				threads = replay.question_threads(store.ledger_events(False))
+				turn = threads[n]
+				notice = reply_hint(n, turn, threads) + f" (project: {turn['project']})"
 			host.up("post")("dashboard", notice, quiet=True, project_id=store.project_ids(store.ledger_events(False)).get(("q", str(n))))
 		except OSError as ex:
 			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
@@ -171,9 +178,10 @@ def _project_arg(value):
 		raise KitError(f"usage: {ex}", code=2)
 
 
-def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include_exports=False):
-	"""Read conversation blocks and turns, optionally including requested or bookmarked archives."""
-	events = store.ledger_events()
+def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include_exports=False, only=None):
+	"""Read conversation blocks and turns, optionally including requested or bookmarked archives. ONLY = one question number: read
+	just that conversation, from its own records."""
+	events = store.ledger_events() if only is None else items.events(["Q%d" % only])
 	author = {}
 	threads = replay.question_threads(events)
 	opened, answered = replay.ledger_replay("q", events, author=author, threads=threads)
@@ -185,7 +193,9 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 	answered.extend(archived.values())
 	for n in archived:
 		threads[n]["archived"] = True
-	exports = host.submod("question_topics").statuses(threads) if include_exports else {}
+	exports = {}
+	if include_exports:	# the file of a topic is named after its lowest question, so ONLY needs the labels of all of them
+		exports = host.submod("question_topics").statuses(threads, items.question_labels() if only is not None else None)
 	for n, thread in threads.items():
 		if n in exports:
 			thread["decision_export"] = exports[n]

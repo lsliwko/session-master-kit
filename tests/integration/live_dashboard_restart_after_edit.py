@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as project:
 			# Panel collection is independent of listener readiness.
 			snapshot = kit / "smk/dashboard/snapshot.py"
 			with snapshot.open("a", encoding="utf-8") as target:
-				target.write('\ndef collect_snapshot(live=None):\n\traise RuntimeError("panel unavailable")\n')
+				target.write('\ndef collect_snapshot(live=None, parts=None):\n\traise RuntimeError("panel unavailable")\n')
 			template = kit / "assets/v2/index.html"
 			template.write_text(template.read_text(encoding="utf-8").replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
 			restart(origin, current, 202)

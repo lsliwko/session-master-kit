@@ -9,6 +9,7 @@ from smk.providers.protocol import audit_ids
 from smk.session import handover
 from smk.session import home
 from smk.session import inbox
+from smk.session import listener
 from smk.session import locking
 from smk.session import master_lock
 from smk.session import processes
@@ -116,7 +117,14 @@ def session_hook():
 		except Exception:	# a session never ends up without a handover
 			own = "home"
 		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home"))
+	if not sub and source != "compact":
+		try:
+			extra.append(_submod("install_check").differ_line(home.KIT_DIR, home.KIT_REL))
+		except Exception:
+			pass
 	loader.plugin_hook_event("session_start", data)
+	if not sub and not master_lock.master_blocks(processes.session_pid()):
+		extra.append(listener.state_line())
 	if source == "compact" and not sub:
 		try:
 			extra.append(common.compaction_reinject_text(data))

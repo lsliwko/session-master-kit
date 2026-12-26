@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from smk.search import embedding_model, helper_llm, paths, semantic_switches
+from smk.search import embed_keep_alive, embedding_model, helper_llm, paths, semantic_switches
 
 _BUDGET = 5.0
 
@@ -116,7 +116,8 @@ def rank(c, query, k, keyword_rows, *, project, config, state, prepared=None, fo
 		request = provider._local_embedding_request(url, deadline)
 		if reuse and provider._local_embedding_tag(request, model) != tag:
 			return fallback
-		reference, = provider.helper_embed(request, [query], model)
+		keep_alive = embed_keep_alive(helper_llm._providers().saved_settings(state, config))
+		reference, = provider.helper_embed(request, [query], model, keep_alive=keep_alive)
 		semantic = heapq.nlargest(k, _scores(rows, reference, deadline), key=operator.itemgetter(5))
 		if semantic and time.monotonic() < deadline:
 			return semantic, _fuse(keyword, semantic, k)

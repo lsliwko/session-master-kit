@@ -13,7 +13,7 @@ Cline / Roo Code, OpenCode, Aider, GitHub Copilot CLI, Kiro / Amazon Q, Kimi Cod
 Python 3.8+ standard library only. Keeps Claude Code 100% backward compatible while enabling:
   - Process, CLI, and environment detection across all 12 coding-agent providers
   - Hook wire-protocol auto-detection, tool-call normalization, and native response formatting
-  - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Gemini CLI JSON, Codex/GPT JSONL)
+  - Transcript discovery and parsing (Claude JSONL, Antigravity `transcript.jsonl`, Codex/GPT JSONL)
   - Provider-aware model tiering (`top`, `mid`, `light`, `deep`) and neutral environment variable aliases
 """
 import json
@@ -100,7 +100,7 @@ from smk.providers.discovery import (  # noqa: F401
 from smk.providers.transcripts import (  # noqa: F401
 	agent_transcript_path, context_over_since, detect_transcript_format, has_event_parser, has_session_prefix, has_usage_lines, hook_agent_id,
 	_inclusive_input, is_agent_transcript, is_session_key, _iso_to_epoch, last_assistant_text, last_context_tokens, last_model, _last_record,
-	last_request_timestamp, parse_antigravity_transcript, parse_codex_transcript, parse_gemini_cli_transcript, parse_transcript, provider_id_of_format,
+	last_request_timestamp, parse_antigravity_transcript, parse_codex_transcript, parse_transcript, provider_id_of_format,
 	provider_of_format, provider_of_transcript, record_items, _records_newest_first, transcript_agent_id,
 )
 from smk.providers.limits import (  # noqa: F401

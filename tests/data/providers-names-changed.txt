@@ -11,6 +11,7 @@ _running_owner # project registry moved to the package smk.project
 _same_project # project registry moved to the package smk.project
 _applied_limits # per-model limits were removed: one limit per provider and role
 _tuned_limits # per-model limits were removed: one limit per provider and role
+parse_gemini_cli_transcript # the reader of the retired program's session files was removed
 [new]
 _LAZY # standard modules read on demand
 _OwnPackage # finder of the modules smk.providers.* of this folder

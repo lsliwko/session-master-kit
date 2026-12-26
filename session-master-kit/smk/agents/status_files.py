@@ -325,6 +325,17 @@ def _found(e, archive):
 	return [], _default_path(keys[0], p)
 
 
+def successors(entry, rows):
+	"""Find explicit, same-project successors by the predecessor's status path, live or archived."""
+	path = entry.get("status")
+	if not path:
+		return []
+	key = PC.path_key(_norm_status(entry))
+	return [other for other in rows if other.get("kind") == "agent" and other.get("agent") != entry.get("agent")
+	        and (path in (other.get("continues") or []) or key in map(PC.path_key, continued(other)))
+	        and entry_key(other) == entry_key(entry)]
+
+
 def status_abspath(p, strict=False):
 	"""Absolute path of a status file, or None. P is a path or a registry entry.
 	A relative path is one of the home. That of an entry can be older than the move of its project (see _found): it is found in the

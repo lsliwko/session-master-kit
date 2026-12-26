@@ -51,6 +51,11 @@ def claim(name):
 	handover.handover_stale_line()
 	handover.start_load_line()
 	_submod("maintenance").hook_warning_line()
+	try:	# folders a project misses and changed kit files: reported, never written
+		for line in _submod("install_check").report_lines(home.PROJECT_RECORD):
+			print(line)
+	except Exception as ex:
+		print("Kit file and folder check: unavailable (%s)" % ex)
 	# A damaged plugin record or an inaccessible folder must not interrupt takeover.
 	try:
 		from smk.pluginhost import drift

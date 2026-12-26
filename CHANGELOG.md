@@ -8,6 +8,76 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.5.0 - 2026-12-26
+
+### Removed
+
+- Support for the program `gemini-cli` (command `gemini`): the Gemini program is Antigravity CLI `agy`. Gone: its hook templates, `context-tune --apply-gemini`, the setting `main_context.auto_compact.gemini_settings`, the variables `GEMINI_SESSION_ID` and `GEMINI_CLI_TRANSCRIPTS_DIR`, and the reading of its session files (token statistics already recorded stay).
+- Upgrade: nothing to do. The name `gemini-cli` in a saved setting or in `--provider` is read as `antigravity`. An existing `.gemini/settings.json` and `.gemini/skills/` are left as they are; the handover skill for Antigravity is now `.agents/skills/handover-session-master/SKILL.md`, and `helper ask` with the backend `gemini` runs `agy`.
+
+### Added
+
+- Job queue for several machines: `queue add` puts a command into a queue shared by all projects, a service runs it on the first of the machines of `machine.runners` (local or over ssh) that may run it and has room, with `GET /api/v2/queue` for the dashboard. See INSTRUCTIONS.md, Job queue for several machines.
+- Hard rules can be split into a short core and one file per design area (`hard_rules_areas`): agents get the core and the areas of their job; `master.py rules --area`, `agent-run --rules`. One file works as before.
+- Reuse of topics: `q-add --topic`, `q-topic` and `t-topic` refuse a label the project does not have and list its topics; `--new-topic` creates one. Case and spaces are ignored. The topic fields of the page offer the project's topics, the hint for a question without a topic names them, and the Topic selector changes its options one by one.
+- Messages to a running agent: `agent-tell JOB TEXT` (delivered by a hook for Claude Code, by a mailbox the agent reads with `agent-mail` for Codex and Gemini). See INSTRUCTIONS.md, Messages during a run.
+- `listen`: `inbox-wait` that also reports the STATUS line or silent end of each agent.
+- Provider fields and methods for message delivery and waking the master.
+- `agent-run --context-limit N|research|max` and `--model-reason TEXT`; setting `agent_kind_efforts`.
+- Provider fields and methods of a launch: ground rule lines, default runtime, settings of a job in another project folder, recovery of an earlier launcher's files, quota refusal.
+- Claude jobs of an added project get the home's hooks and permissions and the project's rules files.
+- Listener: agent ends and READY lines of status files are collected for 180 s and printed with the unread posts; silent agents are noticed once; out-of-date task-loop posts are dropped; one listener at a time, asked for by the Stop hook when missing; `agent-run --detach`; settings block `listener`.
+- Prompt hook lines repeat only for a change that matters: not for a new load figure, the order of providers or the search index of another project; the inbox line when the senders or an urgent post change.
+- A provider names the lifetime of its prompt cache (`cache_lifetime_minutes`); for Claude Code it is read from the latest cache write of the session (5 or 60 minutes).
+- Starter files for `docs/` and `tools/`: the install adds the missing ones to the project; `master.py scaffold [--project KEY] [--dry-run]` does the same for the home or a registered project. An existing file, folder or link is never changed. `claim` names a project without `docs/`, `tools/` or its rules file.
+- The install records a checksum and a copy of every kit file. `master.py kit-check` names changed, missing and added files, the session start and `claim` report them in one line, and `master.py kit-restore PATH ... | --all` puts originals back after saving the changed file.
+- An upgrade saves a changed kit file before it replaces it and names it.
+- General tools in `session-master-kit/tools/`: `cmd-log.py` with the plugin `plugins/cmd_log.py` (log of shell commands and permission prompts), `move-files.py` (move files and correct the references, with undo), `dedupe.py` (identical files become APFS clones; settings `dedupe.folders`, `dedupe.skip`), `keep-awake.py`, `ci-logs.py` (GitHub Actions runs, logs and waiting; setting `ci_repo`). Python standard library only.
+- `t-pause` and `t-resume` take several task numbers (`1,2` or `1 T2`). `t-pause` refuses a further number without a comma or `T` (`t-pause 1 2`, `t-pause 1 2 days`) and pauses nothing, as it could be the reason: quote the reason (`t-pause 1 "2 days"`).
+- Dashboard panel "Machines and queue": one card per machine with pause and resume; running, waiting and finished jobs with their log, cancel, to the front and run again.
+- Speed log of the dashboard: per panel the time to compute and to wait, the answer size and failures; from the page the first data, all panels, each refresh, time-outs, age of the data and page errors (kind and place only); once a minute the load of the server and the task loop. Numbers and fixed names only, in `perf/` of the state folder, one file a day, at most 2 MB a day, 14 days. Setting `dashboard.perf_log` (default on).
+- `master.py perf [--days N] [--json]`: median, 95th percentile, longest and time-outs per panel, the page's load and refresh, server load, by day and by kit version.
+- A post to the master when the refresh stays slow for 10 minutes or time-outs repeat (at most one in 6 hours, one more when it is good again). Setting `dashboard.perf_warn_seconds` (default 5, 0 = off).
+- Panel **Speed**, shown after it is chosen in the Panels menu.
+- Setting `general_settings.ollama_embed_keep_alive` (default `30s`): how long the model server keeps the embedding model loaded after a request.
+
+### Changed
+
+- Dashboard panels work on demand: the page asks only for the panels on the screen and the small data of the top strip, a panel scrolled into view loads at once and a background tab asks for nothing. The server computes only what the panels of a request need (`providers:strip` is the light provider read), so a single panel no longer builds every statistic and project view.
+- The safety checks (git and write protection) refuse the call when the check itself fails: a time-out, a killed or missing program, no Python 3.12. The Claude templates set `"onFailure": "block"` (Claude Code 2.1.295 or later) and the Cursor template `"failClosed": true`; `setup` and the next claim add the keys to existing hook settings. All other hooks let calls through as before. Way out when the kit is broken: INSTRUCTIONS.md, "When a safety check cannot run".
+- An agent can run only the `master.py` commands it needs (reading records, `post`, file locks, `brief`, waiting, copies, shared machines); the commands that change the records or the master lock are refused to it; of `queue`, `start`, `stop`, `serve`, `pause`, `resume` and `first` are the master's.
+- A refused git command names the reason.
+- A post of a running registered agent that starts with `QUESTION:` or `BLOCKED:` is urgent: it wakes `inbox-wait`, `listen` and a queued Codex master at once.
+- `agent-run` without `--limit`: Claude Code and Codex jobs have no runtime limit, Gemini jobs 180 minutes, others 60 (before: 60).
+- `agent-run` refuses a top or deep model without a reason and a context limit.
+- `agent-run` adds the lines about messages to the agent's rules; Claude agents get a `--settings` file with the delivery hooks.
+- The cold cache warning starts after the cache lifetime of the provider instead of a fixed 10 minutes; `idle_cold_cache.idle_minutes`, when set, still wins (the starter configuration no longer sets it). Upgrade: a configuration written by an earlier starter still holds `"idle_minutes": 10` under `idle_cold_cache`; remove that line to get the lifetime of the provider.
+- Gemini prices follow the price page of 2026-12-25, with its dated changes of 2027-01-01 (3.8 and 3.6 Flash) and 2027-01-12 (Gemini 4 cache writes at 1.25 times the input price).
+- The closing message of an agent is written to `final.md` in its work folder, and to `report.md` only when the job wrote none itself.
+- Questions are embedded in one batch, and background indexing runs only while a dashboard page is open and shown; a manual rebuild runs at once.
+
+### Fixed
+
+- A handover is no verdict about a model. `agent-done` of a handed-off job no longer records `partial`, older rows of that kind are not counted by `models`, and model notes that rested on them close. `--result partial` given by hand counts.
+- Dashboard: the notice "Refresh timed out" is shown only after a refresh timed out.
+- An inbox whose read position is past its last post (the file was overwritten or cut) no longer counts posts as read: all of them are unread again, one post says so, and post numbers go on above the old ones.
+- Tests: each script that imports `tests/kit.py` uses its own home and state folders, whatever its name.
+- The question reminder of the Stop hook lets greetings and open offers of help pass ("How can I help you today?").
+- `status`, `who` and the Processes panel list open Antigravity window chats and terminal agy chats with their sub-agents (`status-all` too); they are read only when asked.
+- The server process of the Antigravity window (`agy --hub`) is never elected master.
+- Dashboard: long question conversations with pictures scroll in one place: the message box stands below the conversation and covers no message or button, pictures have no scroll box of their own, and a sent message is in view.
+- Dashboard: the conversation of an open question loads as fast as that of an answered one, also right after a write to the ledger: it reads the records of the items which concern the question instead of replaying the whole ledger.
+- Dashboard: statistics panels that take more than 1 second of CPU time to compute are answered from the last result, with the current live data, while one background computation makes the next; computations are spaced by 15 times their CPU time. A write from the page still gives a new computation at once.
+- The git settings are also protected from a sub-agent's command that reaches them through a variable it sets itself: a pattern, an index, a redirect, or removing the folder that holds them.
+- Commands that only read (with plain variables or patterns) and a test file of the kit that is run by name are no longer refused as a change of the git setting.
+- Without the SMK server the patch check of Codex runs in the caller's process, like the other guards.
+- `inbox-wait` and `listen` no longer report a session or an agent as ended when its process cannot be verified (restricted terminal).
+- `inbox` names a line without a time stamp and goes on.
+- `smk setup` with the host `antigravity` enables the Gemini provider in a new installation; existing settings stay.
+- The Antigravity self-compaction note states what `agy -p "/compact"` can do.
+- The task loop reads large sources without holding the master guard and the ledger lock; a command that waits for a lock waits longer, and the time-out message names the command of the holder.
+- The test suite drops inherited variables that name state, record and transcript folders.
+
 ## 15.4.0 - 2026-12-25
 
 ### Added

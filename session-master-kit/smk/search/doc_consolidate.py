@@ -21,7 +21,7 @@ def _guide(path):
         return False
     p = Path(path.lower())
     if set(p.parts) & {"agent-status", "archive", "archives", "decisions", "generated", "history",
-                       "logs", "memory", "reports", "status", "templates"}:
+                       "logs", "memory", "reports", "rules", "status", "templates"}:
         return False
     return p.stem not in {"changelog", "decisions", "handover", "hard-rules", "index", "open-questions",
                           "open-tasks", "readme", "status", "tasks", "template"}

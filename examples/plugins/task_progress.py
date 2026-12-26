@@ -1760,7 +1760,8 @@ WAKE_MESSAGE = ("[SMK automatic wake] Check the live master identity, task-loop 
 
 def _wake_posts(posts, cursor, owner):
 	"""Select unread notices for this claim, ignoring every message body."""
-	return [p["inbox_id"] for p in posts[cursor:] if p.get("from") in ("task-loop", "dashboard")
+	from smk.session import agent_asks
+	return [p["inbox_id"] for p in posts[cursor:] if (p.get("from") in ("task-loop", "dashboard") or agent_asks.asks(p))
 	        and type(p.get("fence")) is int and p["fence"] == owner["fence_token"] and not p.get("handled")
 	        and p.get("to") in (None, owner.get("name")) and type(p.get("inbox_id")) is int and p["inbox_id"] > 0]
 
@@ -2407,7 +2408,7 @@ def register(api):
 				if (M.read_lock() or {}).get("fence_token") != expected_fence:
 					return False
 				entry["fence"] = expected_fence
-			_pc().state_files().append_jsonl(M.INBOX, [entry], ensure_ascii=False)
+			_pc().state_files().append_inbox(M.INBOX, entry)
 		return True
 
 	def _finished_due(line):
@@ -2470,7 +2471,8 @@ def register(api):
 		"""Observe one fenced batch and queue at most one fixed reminder from the live loop."""
 		M = _main()
 		owner = M.read_lock() or {}
-		if owner.get("provider") != "gpt" or owner.get("unreadable"):
+		host = M.P.get_provider(owner.get("provider"))
+		if not host or host.MASTER_WAKE != "queue" or owner.get("unreadable"):
 			return
 		thread, fence = owner.get("thread_id"), owner.get("fence_token")
 		if (not isinstance(thread, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread)
@@ -2533,7 +2535,7 @@ def register(api):
 			wake = dict(fence=fence, thread=thread, turn=turn, posts=pending, attempted_at=now,
 			            queue="uncertain", stalled=False)
 			_pc().state_files().write_json(path, wake)
-		result = api.run(["codex", "queue", "--thread", thread, "--message", WAKE_MESSAGE], timeout=8)
+		result = api.run(host.wake_command(thread, WAKE_MESSAGE), timeout=8)
 		if result["ok"]:
 			wake.update(queue="accepted", receipt_at=time.time())
 		elif not result["timed_out"]:

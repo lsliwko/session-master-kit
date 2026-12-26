@@ -188,10 +188,10 @@ class Buttons(unittest.TestCase):
 		from smk.hooks.before_tool import _changes_buttons
 		for head, part in (("master.py ", ",-a"), ("master.py ", " -a b"), ("master.py", " -a,-b,c"), ("", "master.py "), ("master.py ", "$a")):
 			command = head + part * (100_000 // len(part))
-			start = time.monotonic()
+			start = time.process_time()	# the work of the check itself: a busy machine does not count
 			self.assertFalse(_changes_buttons(command), part)
 			self.assertTrue(_changes_buttons(command + " master.py q-action"), part)
-			self.assertLess(time.monotonic() - start, 1, part)
+			self.assertLess(time.process_time() - start, 1, part)
 
 	def test_limits(self):
 		script = self.script("lim.sh")

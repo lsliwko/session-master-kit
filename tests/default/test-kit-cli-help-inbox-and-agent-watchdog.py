@@ -307,6 +307,7 @@ class TestDriftAndNudge(Fx):
 		other = os.path.join(self.T, "installed")
 		tkit.copy_kit(os.path.join(other, "session-master-kit"), KIT, skip=("__pycache__", "briefs", "plugins", ".state", ))
 		kit2 = os.path.join(other, "session-master-kit")
+		shutil.copytree(os.path.join(KIT, "tools", "plugins"), os.path.join(kit2, "tools", "plugins"), ignore=shutil.ignore_patterns("__pycache__"))
 		buf = io.StringIO()
 		with redirect_stdout(buf):
 			self.assertEqual(inst.drift_report(other), 0)

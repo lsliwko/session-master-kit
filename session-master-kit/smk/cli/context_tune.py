@@ -11,7 +11,7 @@ from smk.session.home import P
 from smk.base.flat import submod as _submod
 
 
-CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply PROVIDER:master|agent] [--apply-host | --apply-claude [--only ITEM[,ITEM]] | --apply-gemini] [--settings FILE]\n"
+CONTEXT_TUNE_USAGE = ("usage: master.py context-tune [--json] [--dry-run] [--ledger FILE] [--apply PROVIDER:master|agent] [--apply-host | --apply-claude [--only ITEM[,ITEM]]] [--settings FILE]\n"
                       "       master.py context-tune --history [N] [--provider PROVIDER] [--json]\n")
 APPLY_ITEMS = ("windows", "output-style", "builtin-mcp")	# what `--apply-claude --only` selects; a built-in server name selects that server
 
@@ -119,7 +119,7 @@ def _context_tune_apply(T, doc, target, dry):
 	return 0
 
 
-ROLE_PROVIDERS = ("claude", "gpt", "gemini")	# providers with a host compaction setting; the role lines list these
+ROLE_PROVIDERS = ("claude", "gpt", "gemini")	# providers whose role limits the lines list
 
 
 def _role_lines(T, doc):
@@ -205,20 +205,18 @@ def context_tune_cmd(args):
 	main_context.auto_compact.claude_settings, else .claude/settings.local.json); when that file is the project's
 	.claude/settings.local.json it also sets `outputStyle` to the recommended style unless a settings level already chooses another one
 	(apply_output_style of the provider "claude"), and switches off the built-in MCP servers the provider recommends (apply_builtin_mcp).
-	`--only ITEM[,ITEM]` limits --apply-claude to some of these items (APPLY_ITEMS, or the name of one built-in server). --apply-gemini
-	writes model.compressionThreshold for the Gemini master limit (default file: main_context.auto_compact.gemini_settings, else
-	.gemini/settings.json).
+	`--only ITEM[,ITEM]` limits --apply-claude to some of these items (APPLY_ITEMS, or the name of one built-in server).
 	Returns the exit code (2 = bad arguments or unwritable settings file).
 	"""
 	T = _submod("context_tuning")
-	known = ("--json", "--dry-run", "--apply", "--apply-host", "--apply-claude", "--apply-gemini", "--ledger", "--settings", "--history", "--provider", "--only")
+	known = ("--json", "--dry-run", "--apply", "--apply-host", "--apply-claude", "--ledger", "--settings", "--history", "--provider", "--only")
 	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
 	if bad:
 		sys.stderr.write(CONTEXT_TUNE_USAGE + "  unknown option: %s\n" % bad[0])
 		return 2
 	if "--history" in args:
 		return _context_tune_history(T, args)
-	if sum(1 for o in ("--apply-host", "--apply-claude", "--apply-gemini") if o in args) > 1:
+	if sum(1 for o in ("--apply-host", "--apply-claude") if o in args) > 1:
 		sys.stderr.write(CONTEXT_TUNE_USAGE + "  select one provider to apply\n")
 		return 2
 	dry = "--dry-run" in args
@@ -233,12 +231,6 @@ def context_tune_cmd(args):
 		unknown = sorted(only - set(APPLY_ITEMS) - set(servers))
 		if "--apply-claude" not in args or not only or unknown:
 			sys.stderr.write(CONTEXT_TUNE_USAGE + "  --only needs --apply-claude and items of: %s\n" % ", ".join(APPLY_ITEMS + tuple(servers)))
-			return 2
-	gemini_target = None
-	if "--apply-gemini" in args:
-		gemini_target = options._opt(args, "--settings", usage=CONTEXT_TUNE_USAGE)
-		if gemini_target and gemini_target.startswith("--"):
-			sys.stderr.write(CONTEXT_TUNE_USAGE + "  missing: a value after --settings\n")
 			return 2
 	old = T.old_tuned(home.STATE)	# read before the new result replaces it
 	doc = T.run_tune(home.STATE, home.CONFIG, P, ledger=ledger, save=not dry)
@@ -282,20 +274,4 @@ def context_tune_cmd(args):
 		rc = _apply_host(target if os.path.isabs(target) else os.path.join(home.PROJECT, target), dry)
 		if rc:
 			return rc
-	if "--apply-gemini" in args:
-		if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") and not gemini_target:
-			print("apply-gemini: Gemini CLI only; Antigravity ignores compressionThreshold, nothing written (--settings FILE writes a Gemini CLI file)")
-			return 0
-		target = os.path.expanduser(gemini_target or T.compact_config(main_cfg)["gemini_settings"] or P.provider("gemini").COMPACT_SETTINGS_FILE)
-		path = target if os.path.isabs(target) else os.path.join(home.PROJECT, target)
-		hard = P.role_limit("gemini", "master", home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))["tokens"]
-		try:
-			changes = P.provider("gemini").apply_master_window(path, hard, home.CONFIG, P.write_atomic, dry_run=dry)
-		except (OSError, ValueError) as ex:
-			sys.stderr.write("context-tune: %s not changed: %s\n" % (path, ex))
-			return 2
-		for model, before, new in changes:
-			print("apply-gemini: %s compressionThreshold %s -> %s%s" % (model, before if before is not None else "unset", new, " (dry run)" if dry else ""))
-		if not changes:
-			print("apply-gemini: %s already up to date" % path)
 	return 0

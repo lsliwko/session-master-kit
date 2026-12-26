@@ -9,9 +9,10 @@ import re
 import sys
 
 os.environ.setdefault("DASHFIX_PLUGINS", "task_progress")
-os.environ.setdefault("SESSION_MASTER_NO_TASK_LOOP", "1")	# a live loop would run the recurring entries these tests write for a moment
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ledger_fixture as lf
+# after the import of the test helper, which starts a direct run with a clean environment
+os.environ.setdefault("SESSION_MASTER_NO_TASK_LOOP", "1")	# a live loop would run the recurring entries these tests write for a moment
 import dashfix as F  # noqa: E402
 
 XFAIL = {}	# T145 #10 is fixed: its test is a regular check now

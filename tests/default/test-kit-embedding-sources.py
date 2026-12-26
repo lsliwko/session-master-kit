@@ -107,7 +107,8 @@ class EmbeddingSources(unittest.TestCase):
 		self.assertEqual(len(before), len(old))
 		for saved, expected in (({}, questions), ({"semantic_docs": False}, []), ({"semantic_questions": False}, []),
 		                        ({"semantic_docs": True}, new)):
-			with self.subTest(saved), patch.object(queue, "Thread") as thread, queue.running():
+			with self.subTest(saved), patch.object(queue, "page_open", return_value=True), patch.object(queue, "Thread") as thread, \
+			     queue.running():
 				self.api.save(**saved)
 				self.api.sent.clear()
 				self.api.transport.reset_mock()

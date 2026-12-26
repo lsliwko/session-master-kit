@@ -422,9 +422,35 @@ def _panel_notes(snap, _args):
 	        "fence": (snap.get("master") or {}).get("fence_token")}
 
 
+def _chat_rows():
+	"""The open chats and their sub-agents as rows of the Processes panel, looked up only when that panel is asked for."""
+	from smk.session import chats
+	rows = []
+	for chat in chats.live_chats():
+		common = {"source": "chat", "owner": "", "devices": [], "status": "",
+		          **({"project_id": chat["project_id"]} if shared.M.PROJECTS else {})}
+		if not chat["master"]:
+			rows.append(dict(common, kind="chat", name=chat["name"], state="RUNNING" if chat["working"] else "WAITING",
+			                 what=("working" if chat["working"] else "idle") + ", " + chats.chat_facts(chat)))
+		rows += [dict(common, kind="agent", name="\u21b3 " + agent["name"], native_key=agent["sid"],
+		              state="RUNNING" if agent["working"] else "DONE",
+		              what="sub-agent of " + ("the master chat " if chat["master"] else "") + chat["name"] + ", "
+		                   + chats.agent_facts(chat, agent)) for agent in chat["agents"]]
+	return rows
+
+
+def _with_chats(rows):
+	"""ROWS and the chat rows. A provider's own observation of a listed sub-agent gives way; a registration stays instead."""
+	chats = _chat_rows()
+	listed = {row["native_key"] for row in chats if "native_key" in row}
+	registered = {row.get("native_id") for row in rows if row.get("source") != "native" and row.get("native_id")}
+	return ([row for row in rows if row.get("source") != "native" or row.get("native_id") not in listed]
+	        + [row for row in chats if row.get("native_key") not in registered])
+
+
 def _panel_processes(snap, _args):
 	"""Registered processes and agents, grouped by busy device after project filtering."""
-	rows = snap.get("procs") or []
+	rows = _with_chats(list(snap.get("procs") or []))
 	busy = {}
 	for row in rows:
 		for device in row.get("devices", []):

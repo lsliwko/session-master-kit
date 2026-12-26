@@ -199,7 +199,7 @@ ok(step(at + 600 * 24 * H) == "None" and count_posts() == n, "very large min_age
 os.mkdir(os.path.join(T, "other"))
 projects = {"other": {"folder": "../other"}}
 config(project_name="First", projects=projects)
-run("q-add", "--title", "Before rename", "--topic", "Plan", "Keep the plan?")
+run("q-add", "--title", "Before rename", "--topic", "Plan", "--new-topic", "Keep the plan?")
 config(project_name="other", projects=projects)
 run("q-add", "--title", "After rename", "--topic", "Plan", "Change the plan?")
 rc, out = run("q-add", "--title", "Other project", "--topic", "Plan", "--project", "other", "Which plan?")

@@ -54,7 +54,9 @@ try {
   await send('Page.enable');
   await send('Page.navigate', { url: process.argv[2] });
   for await (const line of createInterface({ input: process.stdin })) {
-    const out = await send('Runtime.evaluate', { expression: JSON.parse(line), awaitPromise: true, returnByValue: true });
+    const asked = JSON.parse(line);	// JavaScript to evaluate, or {method, params} of the browser itself
+    if (asked.method) { await send(asked.method, asked.params); console.log(JSON.stringify({ value: null })); continue; }
+    const out = await send('Runtime.evaluate', { expression: asked, awaitPromise: true, returnByValue: true });
     const failed = out.result?.exceptionDetails;
     console.log(JSON.stringify(failed ? { error: failed.exception?.description || failed.text } : { value: out.result?.result?.value ?? null }));
   }
@@ -90,6 +92,10 @@ class Page:
 		answer = json.loads(self.process.stdout.readline())
 		assert "error" not in answer, answer["error"]
 		return answer["value"]
+
+	def resize(self, width, height):
+		"""Show the page on a screen of this size."""
+		self.js({"method": "Emulation.setDeviceMetricsOverride", "params": {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600}})
 
 	def wait(self, what, expression, expected, seconds=10):
 		"""Poll EXPRESSION until it gives EXPECTED."""
@@ -359,6 +365,20 @@ def _long_question(page, f):
 	page.wait("all messages", SHOWN, ["q0", "r0", "q1", "r1"] + five + ["again", "more"])
 	time.sleep(0.5)
 	assert abs(page.js(first) - before) <= 2, "unfolding keeps the reader at the same message: %s, was %s" % (page.js(first), before)
+	page.js(f"({BODY}.scrollTop = 0, true)")
+	_send(page, "sent with everything unfolded")
+	last = f"""((b, m) => m.textContent.includes('everything unfolded') && m.getBoundingClientRect().top < b.bottom - 10 && m.getBoundingClientRect().bottom > b.top + 10)(
+		{BODY}.getBoundingClientRect(), [...document.querySelectorAll('#dlg.show .question-message')].pop())"""
+	page.wait("the sent message is in view", last, True)
+	typed = "(t => { t.value = %s; t.dispatchEvent(new Event('input', {bubbles: true})); return true; })(document.querySelector('#dlg.show textarea[aria-label=Message]'))"
+	room = f"""(() => {{ const t = document.querySelector('#dlg.show textarea[aria-label=Message]').getBoundingClientRect();
+		const send = [...document.querySelectorAll('#dlg.show .btn-primary')].find(b => b.innerText.trim() === 'Send').getBoundingClientRect();
+		return [t.height <= innerHeight * 0.3 + 2, send.height > 0 && send.bottom <= innerHeight, {BODY}.getBoundingClientRect().height > 80]; }})()"""
+	for size in ((390, 700), (1280, 900)):
+		page.resize(*size)
+		page.js(typed % json.dumps("a long answer line\n" * 210))
+		page.wait("room beside a long answer at %d px" % size[0], room, [True, True, True])
+	page.js(typed % json.dumps(""))
 	_close(page)
 	_open(page, n)	# a second opening starts folded and at the end again
 	page.wait("folded again", EARLIER, ["Show earlier messages (6)"])

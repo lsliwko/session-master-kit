@@ -77,6 +77,12 @@ class Wake(unittest.TestCase):
 		self.assertIn("queue accepted, next turn observed, inbox acknowledged", self.run_in(self.cmds["task-loop"], ["status"])[1])
 		self.api.run.assert_called_once()
 
+	def test_no_queue_for_a_host_that_wakes_itself(self):
+		"""Only a host whose wake is a queue gets one."""
+		self.owner["provider"] = "claude"
+		self.tick()
+		self.api.run.assert_not_called()
+
 	def test_archived_ack_and_missing_inbox(self):
 		"""A missing file proves nothing, while a durable archive offset covers the batch."""
 		self.tick()

@@ -226,6 +226,8 @@ def _result_reason(job):
 		runs = [p for p in registry.agent_runs() if M._job_key(str(p.get("agent") or "")) == key]
 	except Exception:
 		return None
+	if runs and runs[-1].get("handover") and not runs[-1].get("verdict"):
+		return "handed over (job not finished)"
 	result = runs[-1].get("result") if runs else None
 	return "result %s (job not finished)" % result if result in ("partial", "bad") else None
 

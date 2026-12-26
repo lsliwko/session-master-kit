@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import json
 import os
+import re
 import statistics
 import time
 from smk.base import platform_compat as PC
@@ -12,11 +13,45 @@ M = globals().get("M")
 RESULTS = ("good", "fixed", "partial", "bad")
 
 
+def handover_test():
+	"""Return a test telling whether a run row is a handover to a successor, which is no verdict about the model."""
+	entries, seen = {}, {}
+	def handed_off(entry):
+		"""True when the status file of ENTRY holds a hand-off line (a successor may have appended lines after it)."""
+		path = M.status_abspath(entry)
+		if path not in seen:
+			lines = M._status_lines(path, 65536)
+			seen[path] = any(re.match(r"STATUS: HANDOFF\b", line) for line in lines)
+		return seen[path]
+	def test(row):
+		"""A given verdict counts; else the row's own mark, its note, or (rows without both) the status file of its job."""
+		if row.get("verdict"):
+			return False
+		if row.get("handover"):
+			return True
+		if row.get("result") != "partial":
+			return False
+		note = str(row.get("note") or "")
+		if note:
+			return note.startswith("continued by ")
+		if not entries:
+			entries[None] = []
+			for e in M.read_procs():
+				for key in (e.get("run_id"), (e.get("project_id", "home"), e.get("agent")), e.get("agent")):
+					entries.setdefault(key, []).append(e)
+		found = entries.get(row.get("run_id")) if row.get("run_id") else None
+		found = found or entries.get((row.get("project_id", "home"), row.get("agent"))) or entries.get(row.get("agent"), [])
+		# By name last: an older entry can lack the project that its row has.
+		return any(handed_off(e) for e in found if e.get("status"))
+	return test
+
+
 def table(kind=None, stats_rows=None, runs=None):
 	"""Group the supplied project runs or the entire ledger before computing shares and medians."""
 	groups = {}
 	metadata = M._submod("agent_metadata")
 	sources = metadata.Sources(stats_rows)
+	handed_over = handover_test()
 	for index, row in enumerate(M._jsonl(M.LEDGER) if runs is None else runs):
 		if kind and metadata.known(row.get("kind")) not in ("", kind):
 			continue
@@ -25,9 +60,11 @@ def table(kind=None, stats_rows=None, runs=None):
 			continue
 		key = provider, model, job
 		group = groups.setdefault(key, dict(provider=provider, model=model, kind=job, runs=0, judged=0,
-		                                   counts=dict.fromkeys(RESULTS, 0), notes=[], tokens=[], seconds=[], last=-1))
+		                                   counts=dict.fromkeys(RESULTS, 0), handovers=0, notes=[], tokens=[], seconds=[], last=-1))
 		group["runs"] += 1
-		if row.get("result") in RESULTS:
+		if handed_over(row):
+			group["handovers"] += 1
+		elif row.get("result") in RESULTS:
 			group["counts"][row["result"]] += 1
 			group["judged"] += 1
 			group["last"] = index
@@ -143,7 +180,22 @@ def maintain(dry, now):
 	with nullcontext() if dry else mi._locked(path, lock):
 		events = mi._read_rows(path)
 		notes = {v["feedback_key"]: v for v in mi._replay(events).values() if v.get("feedback_key")}
-		for key, r, details, proposal in patterns(table(), config):
+		rows = table()
+		found = list(patterns(rows, config))
+		# A note whose figures rested on handovers, with too few verdicts left to propose anything, is closed.
+		judged = {key for key, *_ in found}
+		for r in rows:
+			key = json.dumps([r["provider"], r["model"], r["kind"]])
+			old = notes.get(key, {})
+			if r["handovers"] and key not in judged and old.get("status") in mi.OPEN_STATUSES:
+				event = dict(ts=stamp, note_id=old["note_id"], master="model-feedback", event="done", status="done",
+				             details=f"{r['provider']}/{r['model']} on {r['kind']} jobs has {r['judged']} judged runs; {r['handovers']} runs were handovers.",
+				             result="Handovers are no verdicts; too few judged runs remain.")
+				if not dry:
+					mi._append(path, event)
+				events.append(event)
+				actions.append(f"done {old['note_id']} ({event['details']})")
+		for key, r, details, proposal in found:
 			old = notes.get(key, {})
 			active = old.get("status") in mi.OPEN_STATUSES
 			if not proposal and not active:

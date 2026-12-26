@@ -20,6 +20,7 @@ from smk.dashboard import restart
 from smk.dashboard import settings
 from smk.dashboard import shared
 from smk.session import script_runs
+from smk.upkeep import perf
 
 
 def _open_task_or_404(tid):
@@ -297,6 +298,17 @@ def post_note_comment(ctx, body, note_id, handler=None):
 	if result.returncode:
 		raise api_core.ApiError(409, "conflict", "cannot save; check the master lock, note id and master_notes plugin")
 	return 201, {"note_id": note_id}
+
+
+def post_perf(ctx, body, handler=None):
+	"""One bundle of measurements of a page for the speed log; anything the page does not send refuses the whole bundle."""
+	api_core._require_server(ctx, handler, body)
+	try:
+		if perf.LOG:
+			perf.LOG.bundle({k: v for k, v in body.items() if k != "server_id"})
+	except (ValueError, TypeError, OverflowError):
+		raise api_core.ApiError(400, "bad_request", "invalid measurement bundle")
+	return 200, {}
 
 
 def post_server_action(ctx, body, action, handler=None):

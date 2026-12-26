@@ -1,5 +1,6 @@
 """Validate question topics and export their recorded decisions to Markdown."""
 import contextlib
+import difflib
 import errno
 import json
 import os
@@ -18,6 +19,74 @@ def topic_arg(value):
 	if not isinstance(value, str) or len(value.strip()) > 120 or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value.strip()):
 		raise KitError("Topic must be a single line of up to 120 characters.")
 	return value.strip()
+
+
+def _fold(label):
+	"""Labels that differ only in case or spaces are the same topic."""
+	return "".join(label.split()).casefold()
+
+
+def _bucket(project_id, label):
+	"""The project a topic belongs to, from the ID and the label an entry carries."""
+	if M.PROJECTS:
+		return project_id or M._submod("ledger").label_key(label)
+	return label or M.P.home_project_name(M.PROJECT, M.CONFIG)
+
+
+def _counts(threads, bucket):
+	"""{topic: number of questions} of one project."""
+	counts = {}
+	for thread in threads.values():
+		if thread.get("topic") and _bucket(thread.get("project_id"), thread.get("project")) == bucket:
+			counts[thread["topic"]] = counts.get(thread["topic"], 0) + 1
+	return counts
+
+
+def _task_topics(bucket):
+	"""Topics of the tasks of one project; a topic used by tasks only exists too."""
+	ledger = M._submod("ledger")
+	opened, done = ledger.t_load()[1:]
+	ids = ledger.project_ids(ledger.ledger_events(False))
+	return {ledger.q_field(e, "Topic") for e in opened + done
+	        if ledger.q_field(e, "Topic") and _bucket(ids.get(("t", str(ledger.t_num(e)))), ledger.q_field(e, "Project")) == bucket}
+
+
+def reuse(label, project_id, project, allow_new=False):
+	"""The spelling a topic given on the command line is stored with. An unknown label of a project that has topics is
+	refused unless ALLOW_NEW. Writes made on the dashboard page do not come here."""
+	if not label:
+		return label
+	bucket = _bucket(project_id, project)
+	counts = _counts(_threads(), bucket)
+	for topic in _task_topics(bucket):
+		counts.setdefault(topic, 0)
+	if label in counts:
+		return label
+	same = [topic for topic in counts if _fold(topic) == _fold(label)]
+	if same:
+		return max(same, key=counts.get)
+	if allow_new or not counts:
+		return label
+	ranked = sorted(counts, key=lambda t: (-difflib.SequenceMatcher(None, _fold(label), _fold(t)).ratio(), -counts[t], t))
+	raise KitError('The project has no topic "%s". Nothing was changed. Its topics (questions), closest first:\n%s\n'
+	               "REUSE one of these: too many topics make the list useless. Only if NONE of them fits, repeat the command with --new-topic."
+	               % (label, "\n".join("  %s (%d)" % (t, counts[t]) for t in ranked)))
+
+
+def hint(threads, thread, limit=5):
+	"""Short list of the most used topics of the project of THREAD, for a one-line hint; "" without any."""
+	counts = _counts(threads, _bucket(thread.get("project_id"), thread.get("project")))
+	shown = []
+	for topic in sorted(counts, key=lambda t: (-counts[t], t)):
+		if len(topic) > 60:	# a cut name would be a new topic: counted in "more"
+			continue
+		if len(shown) == limit or shown and len(", ".join(shown + [topic])) > 100:
+			break
+		shown.append(json.dumps(topic, ensure_ascii=False))
+	if not shown:
+		return ""
+	more = len(counts) - len(shown)
+	return ", ".join(shown) + (" (+%d more: master.py q-topic)" % more if more else "")
 
 
 def _literal(text):
@@ -365,8 +434,9 @@ def _status(record, project, preview="", warning=""):
 	        "warning": record.get("warning") or warning}
 
 
-def statuses(threads):
-	"""Return export controls for a question snapshot, with suggested names for new exports."""
+def statuses(threads, others=None):
+	"""Return export controls for a question snapshot, with suggested names for new exports. OTHERS = the topic and project of every
+	question, archived ones included, for a snapshot that holds only some conversations."""
 	keys = {n: key for n, thread in threads.items() if (key := _key(thread))}
 	if not keys:
 		return {}
@@ -375,7 +445,12 @@ def statuses(threads):
 	except OSError as ex:
 		rows, warning = {}, f"Could not read decision export settings: {ex}"
 	lowest = {}
-	if any(_index(key) not in rows for key in keys.values()) or names.of(M.CONFIG, M.PROJECT):
+	if others is not None:
+		threads = {**others, **threads}
+		for n, thread in others.items():
+			if key := _key(thread):
+				lowest[key] = min(n, lowest.get(key, n))
+	elif any(_index(key) not in rows for key in keys.values()) or names.of(M.CONFIG, M.PROJECT):
 		ledger = M._submod("ledger")
 		archived = ledger.question_threads(ledger.archived_question_events())
 		for n, thread in archived.items():

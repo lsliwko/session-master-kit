@@ -264,7 +264,7 @@ class DashboardCommands(unittest.TestCase):
 		"""Empty names avoid refresh and full names with a common prefix select distinct sources."""
 		prefix = "x" * 48
 		sources = {prefix + suffix: {"transcript": suffix, "status": "status"} for suffix in ("a", "b")}
-		with patch.object(D, "_AGENT_SOURCES", sources), patch.object(D, "shared_snapshot", side_effect=lambda: sources.update(
+		with patch.object(D, "_AGENT_SOURCES", sources), patch.object(D, "shared_snapshot", side_effect=lambda **_: sources.update(
 			worker={"transcript": "transcript", "status": "status"})) as refresh, \
 		     patch.object(D._metrics, "agent_output_tail", return_value={"lines": ["ok"]}) as tail:
 			self.assertIsNone(D.agent_output(""))

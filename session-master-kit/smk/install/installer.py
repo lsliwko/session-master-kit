@@ -820,7 +820,7 @@ def _project_upgrade(target, dest):
 	return Upgrade(target, dest, config, folders.state_dir(target, config, use_environment=False))
 
 
-def _seed_provider_settings(project, dry=False):
+def _seed_provider_settings(project, dry=False, hosts=()):
 	"""Initialize an unconfigured project's Providers settings once, in the target's own state folder."""
 	from smk.project import folders
 	from smk.search import embedding_model
@@ -833,6 +833,8 @@ def _seed_provider_settings(project, dry=False):
 	if owner and not folders._same_project(owner, project.root):
 		return
 	enabled = ["claude", "gpt", "ollama"]
+	if any(_HOOK_HOSTS.get(host) == "gemini" for host in hosts):
+		enabled.insert(2, "gemini")
 	if dry:
 		print(f"Providers: would enable {', '.join(enabled)} in {path}")
 		return
@@ -945,7 +947,24 @@ def _seed_list_places(project, dry=False):
 		print("Lists: kept in docs/ (%s: %s)" % (type(ex).__name__, ex))
 
 
-def _install_checked(target, dest, prune, self_test, marker):
+def _starter_files(target, dest, project, dry=False):
+	"""Add the missing starter files of docs/ and tools/ to TARGET and name what registered projects miss. Never fails the install."""
+	try:
+		from smk.install import install_check, scaffold
+		config = M.P.load_config(target, dest)
+		if dry and not kit_payload(dest) and not _used_before(project):	# as _seed_list_places will set it
+			config = dict(config, tooling=dict(config.get("tooling") or {}, tasks_file="docs/tasks/open-tasks.md"))
+		record = Project(target, dest, config, folders.state_dir(target, config, use_environment=False))
+		scaffold.run(record, dry=dry, show_kept=False)
+		for text in install_check.report_lines(record, kit=False):
+			if not (dry and "project home:" in text):
+				print(text)
+	except Exception as ex:
+		print("WARNING: starter files of docs/ and tools/ were not made (%s: %s): python3 -I %s/master.py scaffold" % (
+			type(ex).__name__, ex, M.KIT_FOLDER))
+
+
+def _install_checked(target, dest, prune, self_test, marker, hosts=()):
 	"""Keep legacy writers out of the snapshot until code and data have switched together."""
 	from smk.project import folders
 	with ExitStack() as stack:
@@ -970,13 +989,13 @@ def _install_checked(target, dest, prune, self_test, marker):
 		except (Exception, KeyboardInterrupt) as ex:
 			print(f"install: cannot prepare ledger upgrade: {ex}", file=sys.stderr)
 			return 1
-		code = _install_files(target, dest, prune, self_test, marker, upgrade, project)
+		code = _install_files(target, dest, prune, self_test, marker, upgrade, project, hosts)
 		if code == 0:
 			project.cleanup_progress()
 		return code
 
 
-def _install_files(target, dest, prune, self_test, marker, upgrade, project):
+def _install_files(target, dest, prune, self_test, marker, upgrade, project, hosts=()):
 	"""Copy the kit to DEST, test it and put the previous version back when that fails -> exit code (see install_kit).
 
 	MARKER: open file install.pending in kit_loader.kit_state(DEST). It holds "first" or "upgrade" from the first copied file until DEST is complete
@@ -1023,6 +1042,8 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 	marker.write("first" if first else "upgrade")
 	marker.flush()
 	try:
+		from smk.install import kit_files
+		kit_files.save_changed(dest, M.KIT_DIR, new)
 		_copy_kit(dest, prune=prune, retire=retire)
 		failed = M._submod("install_check").run(dest, kit_payload(dest)) if self_test else []
 		if self_test and not failed:
@@ -1030,7 +1051,7 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project):
 		if not failed and upgrade:
 			upgrade.apply()
 		if not failed and first:
-			_seed_provider_settings(project)
+			_seed_provider_settings(project, hosts=hosts)
 			_seed_list_places(project)	# before the icon: that one adds to the file
 			_choose_favicon(target, dest)
 	except (Exception, KeyboardInterrupt) as ex:
@@ -1092,12 +1113,13 @@ def _with_marker(dest, action):
 	files = [os.path.join(state, M.INSTALL_MARKER)]
 	if os.path.isdir(old):	# a kit before 15.1.0: its installer and its running services look there
 		files.append(os.path.join(old, M.INSTALL_MARKER))
+	from smk.install import kit_files
 	held, owned = [], False
 	try:
 		os.makedirs(state, exist_ok=True)
 		for path in files:
-			held.append(open(path, "a+", encoding="utf-8"))
-			if not M.lock_try(held[-1]):
+			held.append(kit_files.lock_marker(path))
+			if held[-1] is None:
 				print("install: another install into %s is running" % dest, file=sys.stderr)
 				return 2
 		if len(held) > 1:
@@ -1110,20 +1132,30 @@ def _with_marker(dest, action):
 	finally:
 		if not owned:
 			for f in held:
-				f.close()
+				if f:
+					f.close()
 	try:
 		return action(held[0])
 	finally:
 		held[0].seek(0)
 		done = not held[0].read()	# text in it: DEST is not complete
-		for f in held:
-			f.close()
-		if done:
+		def remove_markers():
 			for path in files:
 				try:
 					os.remove(path)
 				except OSError:	# opened by another install; an empty marker means nothing
 					pass
+
+		# Removed while still locked, so that nobody locks a marker that is about to go. Windows cannot remove an open file, and after
+		# closing it another install may already have written into it: there the markers stay, empty (an empty marker means nothing).
+		if done and not PC.is_windows():
+			remove_markers()
+		elif done:
+			for f in held[1:]:	# held[0] is empty; the one in the old place still says that an install runs
+				f.truncate(0)
+		for f in held:
+			f.close()
+		if done:
 			for folder in (state, old, dest):	# only when the install leaves them empty
 				try:
 					os.rmdir(folder)
@@ -1265,7 +1297,7 @@ def clean_side_files(upgrade):
 		print("%s cannot be removed; its copy %s is used" % (exports, side_files.path(upgrade.path, ".decision-exports.json")))
 
 
-def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=True):
+def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=True, hosts=()):
 	"""Install or upgrade the kit into TARGET/session-master-kit/ from this folder. Kit files are copied (changed ones replaced
 	atomically; PRUNE moves installed files that are no longer part of the kit into kit_loader.kit_state()/pruned-<time>/ instead of only listing them);
 	plugins/, briefs/ and the configuration file (session-master-config.json or the older session-master.json) of the target are never touched.
@@ -1286,6 +1318,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		      "install: applying changes without prompting. Use --dry-run first to preview changes.")
 	if dry:
 		_remove_stale_temp_files(dest, True)
+		from smk.install import kit_files
+		kit_files.save_changed(dest, M.KIT_DIR, kit_payload(), dry=True)
 		_copy_kit(dest, True, prune)
 	else:
 		had_temp = os.path.lexists(os.path.join(target, folders.TEMP))
@@ -1298,17 +1332,22 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 					print(M.P.shared_state_warning(target, folder, other), file=sys.stderr)
 			except OSError as ex:	# the next `claim` records it
 				print("WARNING: the owner of the state folder was not recorded (%s)" % ex, file=sys.stderr)
-		code = _with_marker(dest, lambda marker: _install_checked(target, dest, prune, self_test, marker))
+		code = _with_marker(dest, lambda marker: _install_checked(target, dest, prune, self_test, marker, hosts))
 		if code == 1 and not had_temp:	# the project is as before again, so without the folder this run made
 			_remove_empty_temp(os.path.join(target, folders.TEMP))
 		if code:
 			return code
+		try:
+			from smk.install import kit_files
+			kit_files.record(dest, kit_payload())
+		except Exception as ex:	# the install stands; without a record changed kit files are not named
+			print("WARNING: the installed files were not recorded (%s: %s)" % (type(ex).__name__, ex), file=sys.stderr)
 		if folder:
 			M._submod("machine_runs").register_project(target, folder)
 	upgrade = _project_upgrade(target, dest)
 	if dry:
 		if not kit_payload(dest):
-			_seed_provider_settings(upgrade, dry=True)
+			_seed_provider_settings(upgrade, dry=True, hosts=hosts)
 			_choose_favicon(target, dest, dry=True)
 			_seed_list_places(upgrade, dry=True)
 		from smk.base.errors import KitError
@@ -1324,6 +1363,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 			print(f"WARNING: cannot preview ledger conversion ({ex})", file=sys.stderr)
 	if not dry:
 		clean_side_files(upgrade)
+	_starter_files(target, dest, upgrade, dry)
 	for level, text in python_report(dest, record=True, dry=dry):
 		print("python: %s %s" % (level, text))
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
@@ -1619,7 +1659,8 @@ def _broader_matcher(current, expected):
 	        and re.fullmatch(literal, expected) and set(expected.split("|")) < set(current.split("|")))
 
 
-_OLD_TIMEOUTS = (10, 5, 10000)	# hook timeouts of the templates before 15.0.0 (seconds; Gemini CLI: ms)
+_ON_FAILURE = ("onFailure", "failClosed")	# hook keys that refuse the call when the hook fails (Claude Code, Cursor)
+_OLD_TIMEOUTS = (10, 5)	# hook timeouts of the templates before 15.0.0 (seconds)
 
 
 def _merge_hooks(settings, template):
@@ -1645,12 +1686,16 @@ def _merge_hooks(settings, template):
 		for new in additions:
 			field = "bash" if "bash" in new else "command"
 			olds = [old for group in items for old in group]
-			if any(old.get(field) == new[field] for old in olds):
+			exact = [old for old in olds if old.get(field) == new[field]]
+			if exact:
+				for old in exact:	# 15.5.0: the safety checks refuse on failure; a value that the user set stays
+					old.update({k: new[k] for k in _ON_FAILURE if k in new and k not in old})
 				continue
 			nid = _kit_hook_id(new[field])
 			same = [old for old in olds if nid and _kit_hook_id(old.get(field)) == nid]
 			if same:
 				same[0][field] = new[field]	# the kit's own hook with a changed command line is updated in place; hooks of the user are not touched
+				same[0].update({k: new[k] for k in _ON_FAILURE if k in new and k not in same[0]})
 				for key in ("timeout", "timeoutSec"):	# 15.0.0: with the launcher comes its hard timeout (8 s); a timeout of the user stays
 					if key in new and same[0].get(key, _OLD_TIMEOUTS[0]) in _OLD_TIMEOUTS:
 						same[0][key] = new[key]
@@ -1700,11 +1745,10 @@ def _save_hooks(path, original, data):
 
 
 def _sync_gemini_compaction_hooks(target, dry=False):
-	"""Merge the session-start and compaction hooks into existing Gemini CLI and Antigravity settings during install/upgrade."""
+	"""Merge the session-start and compaction hooks into existing Antigravity settings during install/upgrade."""
 	from pathlib import Path
 	prov = _PM.provider("gemini")
-	for host, key, names in (("gemini-cli", "hooks", ("SessionStart", "BeforeAgent", "PreCompress")),
-	                         ("antigravity", "session-master", ("SessionStart", "PreInvocation", "Stop"))):
+	for host, key, names in (("antigravity", "session-master", ("SessionStart", "PreInvocation", "Stop")),):
 		path = Path(target).resolve() / prov.hook_file(host)
 		if not path.exists():
 			continue
@@ -1748,7 +1792,8 @@ def _setup(args, kit):
 	parser = argparse.ArgumentParser(prog="smk setup", description="Install the kit and merge project hooks in a trusted project.")
 	parser.add_argument("project", nargs="?", default=".")
 	choices = sorted(_HOOK_HOSTS)
-	parser.add_argument("--provider", action="append", choices=choices, help="repeat to select hosts instead of detection")
+	parser.add_argument("--provider", action="append", choices=choices, help="repeat to select hosts instead of detection",
+	                    type=lambda host: _PM.provider("gemini").OLD_NAMES.get(host, host))
 	parser.add_argument("--dry-run", action="store_true")
 	parser.add_argument("--yes", action="store_true", help="approve all listed changes without prompting")
 	opts = parser.parse_args(args)
@@ -1775,7 +1820,7 @@ def _setup(args, kit):
 		for path in [dest / rel for rel in kit_payload()] + [root / rel for rel, _ in PROVIDER_HANDOVER_SKILLS.values()]:
 			if path.resolve() != path:
 				parser.error("refusing linked install path: " + str(path))
-		if install_kit(str(root), dry=True, report_hooks=False):
+		if install_kit(str(root), dry=True, report_hooks=False, hosts=hosts):
 			return 2
 	changes = {}
 	for host in hosts:
@@ -1801,7 +1846,7 @@ def _setup(args, kit):
 	if not opts.yes and input("Apply changes? [y/N] ").strip().lower() not in ("y", "yes"):
 		print("Cancelled")
 		return 1
-	if dest != kit and install_kit(str(root), report_hooks=False):
+	if dest != kit and install_kit(str(root), report_hooks=False, hosts=hosts):
 		return 2
 	for path, (original, data) in changes.items():
 		_save_hooks(path, original, data)

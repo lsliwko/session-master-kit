@@ -100,7 +100,8 @@ for rel, txt in (("session-stats.jsonl", '{"provider": 5, "start": 5, "fresh": "
 		panels = body["data"]["panels"]
 		ok(status == 200 and body["ok"] is True and set(panels) == {"efficiency", "providers"}
 		   and all(panel_failed(entry) for entry in panels.values()), "D6 %s: each requested panel reports the failure" % rel)
-		status, _, raw = F.request("/api/v2/panels/efficiency")
+		# a panel is computed only from what it needs: efficiency does not read the settings
+		status, _, raw = F.request("/api/v2/panels/" + ("providers" if rel == "general-settings.json" else "efficiency"))
 		body = json.loads(raw)
 		ok(status == 500 and body["ok"] is False and body["error"]["code"] == "internal_error",
 		   "D6 %s: single panel returns HTTP 500 with a JSON error" % rel)
@@ -271,7 +272,7 @@ ok("const LIVE = %s;" % json.dumps(list(V2.LIVE_PANELS)).replace('"', "'") in js
 refresh = js.partition("async refresh() {")[2].partition("async load(")[0]
 ok("await Promise.all([" in refresh and "this.load(specs.filter(s => LIVE.includes(s) || s === 'task-loop'), 'live', READ_TIMEOUT_MS)" in refresh
    and "this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS)" in refresh
-   and "this.load(specs.filter(s => s === 'context' || (!LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop')), 'stats', STATS_TIMEOUT_MS)" in refresh,
+   and "this.load(specs.filter(s => s === 'context' ? shown.includes(s) : !LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop'), 'stats', STATS_TIMEOUT_MS)" in refresh,
    "T274 the page refreshes live panels, SQLite and statistics independently")
 ok("this.online = e.status > 0" in js, "T274 only a missing answer means offline; a failed statistics request shows its error text")
 

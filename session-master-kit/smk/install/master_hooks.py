@@ -34,7 +34,7 @@ def _definitions(root, kit, host, provider):
 					python = command.split(" ", 1)[0]
 					script, args = installer._kit_hook_id(command) or ("", "")
 					locations = ("session-master-kit/%s", "../session-master-kit/%s", '"$CLAUDE_PROJECT_DIR/session-master-kit/%s"',
-					             '"$GEMINI_PROJECT_DIR/session-master-kit/%s"', '"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/%s"')
+					             '"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/%s"')
 					forms = {("%s -I %s %s" % (python, loc % script, args)).rstrip() for loc in locations}
 					if python == "sh":	# 15.0.0 launcher form of the template: a standalone kit keeps its Python launcher
 						name = command.rsplit(" ", 1)[-1]

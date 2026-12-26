@@ -128,22 +128,6 @@ class SessionStatsWeight(unittest.TestCase):
 		self.assertEqual(row["activities"]["shell other"]["cost_weight"], 0)
 		self.assertEqual(row["activities"]["reading code"]["cost_weight"], 20)
 
-	def test_gemini_fallback(self):
-		"""Infer a boundary using total context and count results after the request that produced the calls."""
-		def request(context, command=None):
-			"""One request record with the given context size."""
-			calls = [] if command is None else [{"name": "Bash", "args": {"command": command}, "result": "x" * 80}]
-			return {"type": "gemini", "tokens": {"input": context, "cached": context // 2}, "toolCalls": calls}
-
-		path = self.folder / "session-001.json"
-		path.write_text(json.dumps({"messages": [
-			request(100000, "cat main.py"), request(85000, "cat notes.md"),
-			request(25000, "git log"), request(15000, "echo done"),
-		]}), encoding="utf-8")
-		row = stats.analyse(str(path), "session")
-		self.assertEqual({k: v["cost_weight"] for k, v in row["activities"].items()},
-		                 {"reading code": 20, "reading docs": 0, "git": 20, "shell other": 0})
-
 	def test_legacy_ledger(self):
 		"""Report a legacy row without changing it, then replace it through normal recording."""
 		row = self.jsonl([claude_request("one", 1000)])

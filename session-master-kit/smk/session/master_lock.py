@@ -212,6 +212,7 @@ def take_lock(name, session_id=None):
 	return me, start, prov, prev
 
 
+_HUB = re.compile(r"(?:^|[\s/\\])agy(?:\.exe)?\s+--hub(?:\s|$)")
 _AGENT_MARK = re.compile(r"(?:^|[\s\0])SMK_AGENT_(JOB|RUN)=([^\s\0]*)")
 
 
@@ -236,7 +237,7 @@ def repo_sessions():
 	            for pid, start in ((e.get("launcher_pid"), e.get("launcher_lstart")), (e.get("worker_pid"), e.get("worker_lstart")))
 	            if type(pid) is int and pid > 1 and pid in by_pid and (not start or processes.same_start(start, by_pid[pid]["start"]))}
 	for r in rows:
-		if not processes.is_agent_session_cmd(r["cmd"]):
+		if not processes.is_agent_session_cmd(r["cmd"]) or _HUB.search(r["cmd"]):	# a hub serves the window: it is no session
 			continue
 		up, hops = r, 0
 		while up and up["pid"] not in launched and up["ppid"] > 1 and hops < 30:

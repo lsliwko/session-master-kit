@@ -159,8 +159,7 @@ class TestProviderDetection(unittest.TestCase):
 		self.assertEqual(P.detect_provider_cmd("/usr/local/bin/claude --resume"), "claude")
 		self.assertEqual(P.detect_provider_cmd("node /opt/lib/claude-code/cli.js"), "claude")
 		self.assertEqual(P.detect_provider_cmd("/Users/u/.gemini/bin/agy --hub --add-dir=/repo"), "gemini")
-		self.assertEqual(P.detect_provider_cmd("gemini --model gemini-2.5-pro"), "gemini")
-		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@google/gemini-cli/dist/index.js"), "gemini")
+		self.assertEqual(P.detect_provider_cmd("agy --model gemini-2.5-pro"), "gemini")
 		self.assertEqual(P.detect_provider_cmd("/opt/homebrew/bin/codex --full-auto"), "gpt")
 		self.assertEqual(P.detect_provider_cmd("node /usr/lib/@openai/codex/bin/codex.js"), "gpt")
 		# Additional coding-agent providers (10.7.0)
@@ -209,7 +208,6 @@ class TestProviderDetection(unittest.TestCase):
 		cases = (
 			("claude", {"session_id": "claude-1", "hook_event_name": "PreToolUse"}, "claude-1"),
 			("codex", {"codex_session_id": "codex-1"}, "codex-1"),
-			("gemini-cli", {"session_id": "gemini-1", "hook_event_name": "BeforeTool"}, "gemini-1"),
 			("antigravity", {"conversationId": "gravity-1"}, "gravity-1"),
 			("cursor", {"conversation_id": "cursor-1", "cursor_version": "0.50"}, "cursor-1"),
 			("windsurf", {"trajectory_id": "windsurf-1", "agent_action_name": "pre_run_command"}, "windsurf-1"),
@@ -312,7 +310,6 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		         "hooks.cursor.example.json": "hooks.cursor.example.json", "hooks.windsurf.example.json": "hooks.windsurf.example.json",
 		         "hooks.devin-desktop.example.json": "hooks.devin-desktop.example.json",
 		         "hooks.codex.example.json": "settings.hooks.codex.example.json",
-		         "hooks.gemini-cli.example.json": "settings.hooks.gemini-cli.example.json",
 		         "hooks.claude.example.json": "claude.settings.hooks.example.json",
 		         "hooks.claude.windows.example.json": "claude.settings.hooks.windows.example.json"}
 		tdir, ddir = os.path.join(KIT_DIR, "templates"), os.path.join(PROJECT_DIR, "examples", "hooks")
@@ -396,13 +393,8 @@ class TestMultiProtocolHooks(unittest.TestCase):
 		self.assertEqual(res.returncode, 0)
 		self.assertEqual(json.loads(res.stdout)["decision"], "allow")
 
-	def test_gemini_cli_and_codex_normalization(self):
-		"""Check: gemini cli and codex normalization."""
-		proto_g, norm_g = P.normalize_hook_payload({"hook_event_name": "BeforeTool", "tool_name": "run_shell_command", "tool_input": {"command": "ls"}})
-		self.assertEqual(proto_g, "gemini-cli")
-		self.assertEqual(norm_g["tool_name"], "Bash")
-		self.assertEqual(norm_g["tool_input"]["command"], "ls")
-
+	def test_codex_normalization(self):
+		"""Check: codex normalization."""
 		proto_x, norm_x = P.normalize_hook_payload({"provider": "gpt", "tool_name": "apply_patch", "tool_input": {"path": "docs/handover.md"}})
 		self.assertEqual(proto_x, "codex")
 		self.assertEqual(norm_x["tool_name"], "Edit")
@@ -510,29 +502,6 @@ class TestMultiProviderTranscripts(unittest.TestCase):
 			req = evs[0]
 			self.assertEqual((req["input"], req["cache_read"], req["cache_creation"], req["output"]), (5000, 45000, 0, 300))
 			self.assertEqual(req["input"] + req["cache_read"] + req["output"], 50300)	# == total_tokens
-		finally:
-			os.unlink(path)
-
-	def test_gemini_cli_transcript_parse_and_context(self):
-		"""A Gemini CLI transcript is detected, with cached input split from fresh input and thoughts added to the output."""
-		with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-			json.dump({
-				"messages": [
-					{"type": "user", "content": "hi", "timestamp": "2026-12-10T20:00:00Z"},
-					{"type": "gemini", "model": "gemini-2.5-pro", "content": "done", "timestamp": "2026-12-10T20:00:02Z",
-					 "tokens": {"input": 20000, "cached": 16000, "output": 200, "thoughts": 50},
-					 "toolCalls": [{"name": "run_shell_command", "args": {"command": "ls"}, "result": "ok"}]},
-				]
-			}, f)
-			path = f.name
-		try:
-			self.assertEqual(P.detect_transcript_format(path), "gemini-cli")
-			self.assertEqual(P.last_context_tokens(path), 20000)
-			self.assertEqual(P.last_assistant_text(path), "done")
-			evs = P.parse_gemini_cli_transcript(path)
-			self.assertEqual(len(evs), 2)
-			req = [e for e in evs if e.get("kind") == "request"][0]
-			self.assertEqual((req["input"], req["cache_read"], req["output"]), (4000, 16000, 250))	# input includes cached; thoughts added
 		finally:
 			os.unlink(path)
 

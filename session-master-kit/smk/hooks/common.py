@@ -186,16 +186,17 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 
 
 PERCENT = re.compile(r"\d+(?:\.\d+)?%")
+LOAD = re.compile(r"\bload \d+(?:\.\d+)?")
 
 
 def changed_lines(data, texts):
-	"""The lines of TEXTS this session was not shown on its previous prompt (a moving percentage is no change): reminders, task
+	"""The lines of TEXTS this session was not shown on its previous prompt (a moving percentage or load figure is no change): reminders, task
 	loop and plugin lines repeat only when their content changes, and in full again after a compaction. Fails open."""
 	from smk.providers.protocol import audit_ids
 	from smk.session import tier_notice
 	import hashlib
 	lines = [l for t in texts for l in str(t).splitlines() if l.strip()]
-	keys = [hashlib.sha1(PERCENT.sub("%", l).encode("utf-8", "replace")).hexdigest()[:16] for l in lines]
+	keys = [hashlib.sha1(LOAD.sub("load", PERCENT.sub("%", l)).encode("utf-8", "replace")).hexdigest()[:16] for l in lines]
 	sid, agent = audit_ids(data)[:2]
 	try:
 		fresh, changed = tier_notice.deliver(home.STATE, sid and (sid + ("#" + agent if agent else "")), "prompt", dict.fromkeys(keys, "1"))

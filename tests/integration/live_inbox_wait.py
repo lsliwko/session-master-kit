@@ -56,8 +56,9 @@ try:
 	rc, out, _ = wait("--hours", "0.0003")
 	ok(rc == 3 and "nothing new" in out, "empty inbox: exit 3 after --hours (rc %d): %s" % (rc, out[-200:]))
 	ok(run("post", "--from", "agent-x", "worker note")[0] == 0, "post from an agent")
-	rc, out, _ = wait("--hours", "0.0003", "--other-after", "600")
-	ok(rc == 3, "an agent post waits for --other-after (rc %d): %s" % (rc, out[-200:]))
+	rc, out, took = wait("--hours", "0.0006", "--other-after", "600")	# posts that wait are printed when --hours ends, not before
+	ok(rc == 0 and took >= 2, "an agent post waits for --other-after or the end of --hours (rc %d, %.1f s): %s" % (rc, took, out[-200:]))
+	ok(run("post", "--from", "agent-x", "worker note")[0] == 0, "post from an agent")
 	rc, out, _ = wait("--hours", "0.01", "--other-after", "0")
 	ok(rc == 0 and "worker note" in out, "--other-after 0 wakes on the agent post (rc %d): %s" % (rc, out[-200:]))
 	ok(run("post", "--from", "dashboard", "author answer")[0] == 0, "post from the dashboard")

@@ -34,6 +34,9 @@
 
 	// File every sub-agent brief must tell its agent to read first (checked by the brief hook). Default: docs/hard-rules.md.
 	hard_rules_file: "docs/hard-rules.md",
+	// Optional split rules (also projects.KEY.hard_rules_areas): a folder of area files, e.g. "docs/rules". The file above is then the short
+	// core every agent reads; an area file is added by its heading tags `[for: ui] [files: dashboard*]`. Default: one file.
+	// hard_rules_areas: "docs/rules",
 
 	// Handover file size limits; the session-start check warns above either one.
 	handover: { max_lines: 60, max_chars: 5000 },
@@ -117,7 +120,8 @@
 	// provider_rules: { claude: { master_context: 150000, agent_context: 150000, research_context: "max" } },
 
 	// Context size of the main session: hard = compact or ask for a new session (default 150000); banner = text printed at the limit.
-	// idle_cold_cache: after idle_minutes without activity and at least min_context tokens, warn that the cache is cold.
+	// idle_cold_cache: after the provider's cache lifetime (or idle_minutes, when set) without activity and at least min_context
+	// tokens, warn that the cache is cold.
 	// by_provider: per-provider values. Env MAIN_CONTEXT_HARD overrides; MAIN_CONTEXT_OFF=1 disables.
 	// mcp_warn_tokens: the Context window panel warns when MCP tool names, server instructions and always-loaded tool schemas
 	// add more than this many estimated tokens to every master request (0 = no warning).
@@ -125,11 +129,11 @@
 	// session. require_idle: only once `master.py compact-ready` says READY (no running agents/processes, no unread inbox, handover
 	// not stale when check_handover, no merge/rebase, no model request for idle_seconds); until then one "compaction deferred" line.
 	// ready_timeout: seconds the hook waits for the check (error or timeout = READY). claude_settings: file for --apply-host and
-	// --apply-claude. gemini_settings: file for --apply-gemini (default .gemini/settings.json).
+	// --apply-claude.
 	//   auto_compact: { enabled: false, require_idle: true, check_handover: true, idle_seconds: 30, ready_timeout: 6 },
 	main_context: {
 		hard: 150000, enabled: true, banner: "TIME FOR NEW SESSION!", mcp_warn_tokens: 3000,
-		idle_cold_cache: { enabled: true, min_context: 120000, idle_minutes: 10 },
+		idle_cold_cache: { enabled: true, min_context: 120000 },
 		// by_provider: { gemini: { hard: 200000 } },
 	},
 

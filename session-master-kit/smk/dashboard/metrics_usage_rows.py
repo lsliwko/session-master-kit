@@ -91,7 +91,18 @@ def _parsed_events(path, fmt, parser):
 		hit = _PARSED_EVENTS_CACHE.get(path)
 	if hit and hit[0] == key:
 		return hit[1]
-	events = list(parser(path))	# read more than once: a generator would be empty the second time
+	# The hourly chart and agent context share these rows. Only a child launch needs tool arguments.
+	events = []
+	for event in parser(path):
+		match event:
+			case {"kind": "tool_use_only"}:
+				continue
+			case {"kind": "tool_result"} if not event.get("agent_id"):
+				continue
+			case {"kind": "request", "tool_uses": _}:
+				event = event.copy()
+				del event["tool_uses"]
+		events.append(event)
 	with _USAGE_ROWS_LOCK:
 		_PARSED_EVENTS_CACHE[path] = (key, events)
 	return events
@@ -242,7 +253,7 @@ def _store_usage_totals(events, pricing, now=None):
 		names = []
 		if usd is None:
 			names = metrics_sqlite._registry().unpriced(dict(model=model, provider=provider, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing)
-			usd = metrics_sqlite._registry().estimate_usd(dict(model=model, input=inp, cache_creation=cc, output=out, cache_read=cr), pricing)
+			usd = metrics_sqlite._registry().estimate_usd(dict(model=model, input=inp, cache_creation=cc, output=out, cache_read=cr, time=stamp), pricing)
 		for key, length in windows:
 			if not 0 <= now - stamp <= length:
 				continue

@@ -126,11 +126,8 @@ def _inclusive_input(inp, cached):
 def _records_newest_first(path, prov, fmt, nbytes):
 	"""Yield the records of the transcript PATH (format FMT of provider PROV), newest first; nothing when it cannot be read.
 
-	A format that is one JSON document (DOC_FORMATS) is walked message by message, any other as JSON lines of the last NBYTES.
+	The file is read as JSON lines of the last NBYTES.
 	"""
-	if fmt in prov.DOC_FORMATS:
-		yield from prov.doc_messages(path)
-		return
 	try:
 		with open(path, "rb") as fh:
 			fh.seek(0, 2)
@@ -227,11 +224,6 @@ def last_assistant_text(path, nbytes=262144):
 def parse_antigravity_transcript(path):
 	"""Return the list of normalized events of an Antigravity transcript.jsonl for session-stats.py (empty when unreadable)."""
 	return parse_transcript("antigravity", path)
-
-
-def parse_gemini_cli_transcript(path):
-	"""Return the list of normalized events of a Gemini CLI session-*.json file (empty when unreadable)."""
-	return parse_transcript("gemini-cli", path)
 
 
 def parse_codex_transcript(path, include_timing=False, include_agents=False):

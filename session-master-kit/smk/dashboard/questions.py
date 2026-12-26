@@ -4,6 +4,7 @@ import re
 
 from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
+from smk.ledger import items
 from smk.dashboard import question_search
 
 
@@ -142,27 +143,42 @@ def _question_task_links():
 		"""One pass over the live and archived events. A raw `blocks` value is a list of task numbers (ledger.parse_tasks), `task` is read with
 		ledger.task_ids; both are read the way ledger.task_facts reads them (int() or skipped)."""
 		adds = [ev for ev in ledger.archived_question_events() if ev["event"] == "add"]
-		events = adds + list(ledger.ledger_events(False))
-		provenance = {}
-		for ev in events:
-			if ev.get("kind") == "q" and ev.get("event") == "add":
-				for t in list(ev.get("blocks") or []) + list(ledger.task_ids(ev.get("task"))):
-					try:
-						provenance.setdefault(int(ev["id"]), set()).add(int(t))
-					except (TypeError, ValueError, KeyError):
-						continue
-		links = {}
-		for t, facts in ledger.task_facts(events).items():
-			for q in facts["q"]:
-				if str(q).isdigit():
-					links.setdefault(int(q), {})[t] = "provenance" if t in provenance.get(int(q), ()) else "link"
-		return {q: [{"id": t, "source": s} for t, s in sorted(rows.items())] for q, rows in links.items()}
+		return _task_links(adds + list(ledger.ledger_events(False)))
 
 	try:
 		paths = [ledger.ledger_path(), *ledger.archived_question_paths()]
 		return snapshot_cache._cached_part("question_task_links", snapshot_cache._file_sig(*paths), build)
 	except Exception:
 		return None
+
+
+def question_links(n):
+	"""_question_task_links for one question N, from the facts which concern it."""
+	if not shared.ledger.ledger_mode():
+		return None
+	try:
+		return _task_links(items.link_events(n))
+	except Exception:
+		return None
+
+
+def _task_links(events):
+	"""The links which EVENTS tell, see _question_task_links."""
+	ledger = shared.ledger
+	provenance = {}
+	for ev in events:
+		if ev.get("kind") == "q" and ev.get("event") == "add":
+			for t in list(ev.get("blocks") or []) + list(ledger.task_ids(ev.get("task"))):
+				try:
+					provenance.setdefault(int(ev["id"]), set()).add(int(t))
+				except (TypeError, ValueError, KeyError):
+					continue
+	links = {}
+	for t, facts in ledger.task_facts(events).items():
+		for q in facts["q"]:
+			if str(q).isdigit():
+				links.setdefault(int(q), {})[t] = "provenance" if t in provenance.get(int(q), ()) else "link"
+	return {q: [{"id": t, "source": s} for t, s in sorted(rows.items())] for q, rows in links.items()}
 
 
 def _question_detail(block, impact=(), links="unloaded"):

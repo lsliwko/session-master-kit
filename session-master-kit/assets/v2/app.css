@@ -59,10 +59,11 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .question-message { max-width: 92%; }
 /* Buttons that run a script: an outline colour used nowhere else, so they do not read as answer buttons. */
 .question-script { border: 2px solid var(--tblr-pink, #d6336c); white-space: normal; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
-/* The message box of a conversation stays at the bottom edge of the dialog while the text above scrolls. */
-/* Not on phones or low screens: there it would cover the answer buttons and the end of the last message. */
-@media (min-width: 576px) and (min-height: 760px) { .question-composer { position: sticky; bottom: -1rem; z-index: 2; padding-bottom: .5rem; background: var(--tblr-bg-surface); } }
-.question-composer textarea { margin-top: .5rem !important; }
+/* The message box and the error line stand under the scrolling conversation, not in it: they never cover a message or a button. */
+.question-dock { flex: 0 0 auto; padding: .5rem 1.5rem; border-top: 1px solid var(--tblr-border-color); }
+/* The box grows with the text; a long text scrolls in it. */
+.question-composer textarea { field-sizing: content; min-height: 3.75rem; max-height: 30vh; }
+@media (max-width: 575.98px), (max-height: 600px) { .question-dock { padding: .5rem 1rem; } #question-keys { display: none; } }
 .agent-history { max-height: 32vh; overflow: auto; }
 /* Match the action button's height and extend the hit area below the star, away from the topic above. */
 .btn.question-bookmark { position: relative; width: 2.75rem; min-height: 2rem; padding: 0; font-size: 1.5rem; line-height: 1; }
@@ -105,13 +106,10 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .question-picture a { display: block; padding: .25rem; border: 1px solid var(--tblr-border-color); border-radius: var(--tblr-border-radius); }
 .question-picture img { display: block; width: 100%; height: auto; max-height: 26vh; object-fit: contain; }
 .question-pictures:has(> .question-picture ~ .question-picture) {
-  --question-picture-height: min(16vh, 8rem);
-  max-height: calc(2 * var(--question-picture-height) + 1.5rem + 4px);
-  overflow: auto;
+  --question-picture-height: min(16vh, 8rem);	/* no scroll box of its own: the wheel always moves the conversation */
 }
 .question-pictures:has(> .question-picture .btn) {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
-  max-height: none;
 }
 .question-picture:has(.btn) .d-flex { flex-wrap: wrap; }
 .question-pictures:has(> .question-picture ~ .question-picture) img { height: var(--question-picture-height); }
@@ -239,3 +237,12 @@ th[aria-sort="descending"]::after { content: "\00a0\25BC"; }
 	.md.md table tr td::before { content: none; }
 }
 @media (max-width: 576px) { .topic-select { flex-basis: 100%; max-width: 100%; } }
+
+/* Machines and queue */
+.queue-machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr)); gap: .5rem; align-items: start; }
+.queue-facts { display: grid; grid-template-columns: auto 1fr; gap: 0 .75rem; }
+.queue-facts dt { font-weight: 400; color: var(--tblr-secondary); }
+.queue-facts dd { margin: 0; }
+.queue-job-text { flex: 1 1 14rem; min-width: 0; }
+.queue-job .btn-link { white-space: normal; }
+.queue-log { max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

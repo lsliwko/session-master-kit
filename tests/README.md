@@ -8,7 +8,7 @@ Agent work directories (`SMK_AGENT_WORK` or a checkout under `agents/JOB/`) allo
 
 On a shared Unix host set `SMK_TEST_MAX_LOAD` to a positive one-minute load threshold to hold new test starts while the host is busy. Running checks finish normally. The wait counts toward the outer pack timeout.
 
-A file in `tests/default` can also run on its own (`python3 -I tests/default/FILE.py`). Importing the shared helper `tests/kit.py` drops the caller's state, project and index folder variables and gives the run its own home and temporary folder, so a direct run never writes into live state. Every default file imports the helper (directly or through `ledger_fixture` or `windows_fixture`) before any kit module; `test-kit-parallel-test-runner.py` checks this.
+A file in `tests/default` can also run on its own (`python3 -I tests/default/FILE.py`). Importing the shared helper `tests/kit.py`, from a script of any name, drops the caller's state, project and index folder variables and gives the run its own home, so it never writes into live state (a default file run directly gets its own temporary folder too). A child of an isolated process keeps the folders its parent gave it. A script that must see the caller's real state sets `sys.SMK_TEST_USES_REAL_STATE = True` before the import; only `run-packs.py` does. Every default file imports the helper (directly or through `ledger_fixture` or `windows_fixture`) before any kit module; `test-kit-parallel-test-runner.py` checks this.
 
 ## RAM-backed temporary storage
 

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Clashes between sessions and between projects on one machine, each with a real second party (processes, files of two projects):
-a nested session of another provider (session id), parallel writers of the Claude settings file, Codex / Gemini CLI / Claude sessions
+a nested session of another provider (session id), parallel writers of the Claude settings file, Codex / Claude sessions
 of projects with nested or look-alike folders, the guard hook during an install, and `~` in the settings path.
 Usage: python3 -I tests/default/test-kit-session-and-project-isolation.py [KIT_ROOT]"""
 import atexit
-import hashlib
 import importlib.util
 import json
 import os
@@ -113,19 +112,6 @@ got = sorted(s["sid"] for s in gpt.discover(proj))
 ok(got == ["rollout-nocwd-one", "rollout-own", "rollout-sub"], "3 Codex sessions of app: own + sub folder + an unambiguous mention only, got %s" % got)
 got = sorted(s["sid"] for s in gpt.discover(nested))
 ok(got == ["rollout-nested"], "3 Codex sessions of app/b: only its own, got %s" % got)
-
-# 4. Gemini CLI: the folder hash decides
-gem = P.get_provider("gemini")
-gdir = os.path.join(HOME, ".gemini", "tmp")
-h = lambda path: hashlib.sha256(os.path.abspath(path).encode("utf-8")).hexdigest()
-write(os.path.join(gdir, h(proj), "chats", "session-own.json"), json.dumps({"id": "own"}))
-write(os.path.join(gdir, h(other), "chats", "session-other.json"), json.dumps({"id": "other", "text": os.path.join(proj, "f.txt")}))
-write(os.path.join(gdir, "named", "chats", "session-named.json"), json.dumps({"id": "n", "text": os.path.join(proj, "f.txt")}))
-try:
-	got = sorted(s["sid"] for s in gem.discover(proj))
-except Exception as e:
-	got = [repr(e)]
-ok(got == ["session-named", "session-own"], "4 Gemini CLI sessions of app: its hash folder + an unambiguous mention, not the other project's hash folder, got %s" % got)
 
 # 5. Claude: `app-b`, `app_b` and `app/b` share one encoded folder name
 base = os.path.join(TMP, "enc")

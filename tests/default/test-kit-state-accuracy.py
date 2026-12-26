@@ -170,7 +170,7 @@ class Reads(unittest.TestCase):
 		"""Live and SQLite reads finish before the two usage charts share one delayed calculation."""
 		from concurrent.futures import ThreadPoolExecutor
 		entered, release = threading.Event(), threading.Event()
-		def collect(live):
+		def collect(live, parts=None):
 			"""Hold the first usage read until the other chart joins it."""
 			entered.set()
 			self.assertTrue(release.wait(10))
@@ -184,7 +184,7 @@ class Reads(unittest.TestCase):
 			first = pool.submit(api_reads.get_panel, {}, {}, "usage:24h:all")
 			try:
 				self.assertTrue(entered.wait(10))
-				event = snapshot_cache._SNAP_FLIGHT["events"][snapshot_cache.current_generation()]
+				event, = snapshot_cache._SNAP_FLIGHT["events"].values()	# the one computation in flight
 				with patch.object(event, "wait", side_effect=AssertionError("fast panel waited on statistics")):
 					self.assertIs(api_reads._panel_snapshot({}, ["tasks", "questions", "context", "ledger"], {}), live)
 					self.assertEqual(api_reads._panel_snapshot({}, ["sqlite"], {})["sqlite"]["db_count"], 3)

@@ -12,6 +12,7 @@ from smk.dashboard import shared
 from smk.dashboard import snapshot
 from smk.dashboard import snapshot_cache
 from smk.upkeep import facts
+from smk.upkeep import perf
 
 
 PANELS = (
@@ -34,11 +35,12 @@ PANELS = (
 	("test-timings", "Test and CI durations", api_panels._panel_test_timings),
 	("ledger", "Ledger", lambda snap, args: {"files": snap.get("ledger_metrics") or []}),
 	("projects", "Projects", projects_panel.panel),
+	("speed", "Speed", lambda snap, args: perf.view(shared.M.STATE, *perf.settings(shared.M.CONFIG))),
 )
 _PANEL_BY_ID = {pid: fn for pid, _title, fn in PANELS}
-LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "test-timings", "ledger", "projects")
-_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history", "task-loop"}
-_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes", "ledger", "task-loop", "projects"}
+LIVE_PANELS = ("context", "tasks", "questions", "processes", "locks", "refusals", "speed", "test-timings", "ledger", "projects")
+_VIEW_PANELS = (set(_PANEL_BY_ID) - {"usage", "savings"}) | {"usage-recent", "usage-history", "task-loop", "queue"}
+_PROJECT_PANELS = _VIEW_PANELS - {"providers", "notes", "ledger", "task-loop", "projects", "speed", "queue"}
 _VIEW_OPTIONS = {
 	"height": ("small", "medium", "large", "extra_large"), "wide": bool, "limit": int,
 	"sortBy": ("weekly", "daily", "group", "agent", "provider", "est_usd", "fresh", "total_in", "sessions",
@@ -56,6 +58,7 @@ _PANEL_VIEW_OPTIONS = {
 	          "onlyJoint": bool},
 	"questions": {"onlyBookmarks": bool, "topic": "digest"},
 	"processes": {"runningOnly": bool, "doneOpen": bool},
+	"speed": {"shown": bool},
 }
 
 
@@ -213,7 +216,7 @@ def project_data(snap, ids, ctx):
 
 		def one(key):
 			"""Build the wanted panels of one project."""
-			view = snapshot.project_snapshot(snap, key, wanted - {"sqlite"})
+			view = (snap.get("_views") or {}).get(key) or snapshot.project_snapshot(snap, key, wanted - {"sqlite"})
 			return dict(view, sqlite=sqlite_probe(ctx.get("sqlite_probes", (None, {}))[1], key)) if sqlite else view
 		for key in keys:
 			views = {"view": {}}

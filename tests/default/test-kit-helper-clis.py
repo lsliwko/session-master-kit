@@ -39,7 +39,7 @@ print("\\x1b[1manswer from " + os.path.basename(sys.argv[0]) + "\\x1b[0m")
 """
 
 ENV_KEYS = ("SESSION_MASTER_HELPER_LLM", "SESSION_MASTER_OLLAMA_HOST", "OLLAMA_HOST", "SESSION_MASTER_DIR", "CLAUDE_MASTER_DIR",
-            "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "PATH") + tuple("FAKE_MODE_" + n.upper() for n in ("claude", "gemini", "codex", "opencode", "copilot", "aider"))
+            "GEMINI_MASTER_DIR", "CODEX_MASTER_DIR", "PATH") + tuple("FAKE_MODE_" + n.upper() for n in ("claude", "agy", "codex", "opencode", "copilot", "aider"))
 
 
 def cap(fn, *a):
@@ -67,7 +67,7 @@ class HelperClis(unittest.TestCase):
 				os.environ.pop(k, None)
 		os.environ["FAKE_LOG"] = self.log
 		os.environ["PATH"] = self.bin
-		for name in ("claude", "gemini", "codex", "opencode", "copilot", "aider"):
+		for name in ("claude", "agy", "codex", "opencode", "copilot", "aider"):
 			self.fake(name)
 		H._WHICH.clear()
 
@@ -110,7 +110,7 @@ class HelperClis(unittest.TestCase):
 
 	def test_detection_and_status(self):
 		"""Installed CLIs are found on PATH (cached per PATH), missing ones are not; status lists every provider."""
-		os.remove(os.path.join(self.bin, "gemini"))
+		os.remove(os.path.join(self.bin, "agy"))
 		H._WHICH.clear()
 		self.assertTrue(H.cli_path("claude").endswith("claude"))
 		self.assertIsNone(H.cli_path("gemini"))
@@ -181,7 +181,7 @@ class HelperClis(unittest.TestCase):
 		self.assertEqual(by["claude"]["stdin"], "SYS\n\nPROMPT")
 		self.assertEqual(by["codex"]["argv"], ["exec", "-m", "mini-x", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-"])
 		self.assertEqual(by["codex"]["stdin"], "SYS\n\nPROMPT")
-		self.assertEqual(by["gemini"]["argv"], ["-m", "flash-x", "-p", "SYS\n\nPROMPT"])
+		self.assertEqual(by["agy"]["argv"], ["--model", "flash-x", "-p", "SYS\n\nPROMPT"])
 		self.assertIn("--deny-tool=shell", by["copilot"]["argv"])
 		self.assertIn("SYS\n\nPROMPT", by["copilot"]["argv"])
 		self.assertEqual(by["aider"]["argv"][-2:], ["--message", "SYS\n\nPROMPT"])
@@ -232,7 +232,7 @@ class HelperClis(unittest.TestCase):
 
 	def test_default_needs_an_available_backend(self):
 		"""No CLI on PATH and no model: the helper stays off; a model turns it on; opencode counts only with a free model."""
-		for name in ("claude", "gemini", "codex", "copilot", "aider"):
+		for name in ("claude", "agy", "codex", "copilot", "aider"):
 			os.remove(os.path.join(self.bin, name))
 		H._WHICH.clear()
 		self.assertFalse(H.helper_config({}, self.state)["enabled"])

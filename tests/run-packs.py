@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "session-master-kit"))
 from smk.base import platform_compat as pc  # noqa: E402
 sys.path.pop(0)
 sys.path.insert(0, str(ROOT / "tests"))
+sys.SMK_TEST_USES_REAL_STATE = True	# records pack timings in the checkout's state; reads SMK_AGENT_WORK
 import kit as tkit  # noqa: E402
 sys.path.pop(0)
 

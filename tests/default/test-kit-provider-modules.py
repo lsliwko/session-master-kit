@@ -247,7 +247,7 @@ def test_provider_formats_stay_in_provider_files():
 def test_os_calls_stay_in_platform_compat():
 	"""No file but platform_compat.py and its companion platform_optimise.py asks for the OS, imports an OS-only module or uses a call that differs between systems."""
 	hits = []
-	for rel, tree in _kit_sources(("smk/base/platform_compat.py", "platform_optimise.py", "smk/session/shared_queue.py")):	# shared_queue.py runs alone on a remote machine
+	for rel, tree in _kit_sources(("smk/base/platform_compat.py", "platform_optimise.py", "smk/session/shared_queue.py", "smk/jobqueue/agent.py")):	# both run alone on a remote machine
 		for node in ast.walk(tree):
 			found = []
 			if isinstance(node, ast.Import):

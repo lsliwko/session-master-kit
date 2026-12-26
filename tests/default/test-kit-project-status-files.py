@@ -1135,7 +1135,7 @@ class Projects(unittest.TestCase):
 	def test_copy_leaves_out(self):
 		"""A copy leaves out the status folder of its own project only, not a folder of that name somewhere else."""
 		copies = self.m._submod("copies")
-		names = lambda top, source=None: sorted(rel for rel, _ in copies._walk(str(top), source=source and str(source)) if rel.startswith("src/") or "agent-status" in rel)  # noqa: E731
+		names = lambda top, source=None: sorted(rel for rel, _ in copies._walk(str(top), source=source and str(source)) if rel.startswith("src/") or "agent-status" in rel and not rel.startswith("session-master-kit/"))  # noqa: E731
 		for repo in (self.home, self.alpha, self.beta):
 			self.addCleanup(shutil.rmtree, repo / "src", True)
 			for rel in ("src/docs/agent-status/a.py", "src/agent-status/b.py", "docs/agent-status/x.md", "docs/agent-status-old/x.md", "handbook/agent-status/x.md"):

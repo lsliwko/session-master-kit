@@ -29,6 +29,7 @@ def _kit_loader():
 
 
 KIT = os.path.dirname(os.path.abspath(__file__))
+SAFETY = ("hook", "write-gate", "codex-patch")	# as smk/session/hook_calls.py, which a broken kit may not load
 INPUT = []	# the hook input once read: a guard still checks it after an error of this client
 
 
@@ -168,13 +169,13 @@ def main(argv):
 
 
 if __name__ == "__main__":
+	_name = sys.argv[1] if len(sys.argv) > 1 else ""
 	try:
 		code = main(sys.argv[1:])
-	except BaseException as ex:	# a hook never breaks the host: the error goes to the hook log
-		if isinstance(ex, SystemExit):
+	except BaseException as ex:	# the error goes to the hook log; only a safety check that could not run refuses the call
+		if isinstance(ex, SystemExit) and _name not in SAFETY:
 			raise
-		code = 0
-		_name = sys.argv[1] if len(sys.argv) > 1 else ""
+		code = 2 if _name in SAFETY else 0
 		try:
 			from smk.hooks import served
 			state = os.environ.get("SESSION_MASTER_DIR") or _KL.kit_state(KIT)	# no smk.session.home here: it may be what failed
@@ -184,10 +185,14 @@ if __name__ == "__main__":
 			except Exception:
 				pass
 			log(state, "client-error", "%s: %s: %s" % (_name, type(ex).__name__, ex))
-			if _name in served.GUARDS and INPUT:	# a guard keeps its check: its script runs here with the input
+			# a guard keeps its check: its script runs here with the input (not a second time after it ran out of time)
+			if _name in served.GUARDS and INPUT and type(ex).__name__ != "TimeoutExpired":
 				code, _out, _err = _run_local(_name, INPUT[0])
 				sys.stdout.buffer.write(_out)
 				sys.stderr.buffer.write(_err)
 		except Exception:
 			pass
+	if _name in SAFETY and code not in (0, 2):
+		sys.stderr.write("BLOCKED: the safety check '%s' could not run (exit code %s).\n" % (_name, code))
+		code = 2
 	sys.exit(code)

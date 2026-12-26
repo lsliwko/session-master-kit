@@ -76,7 +76,8 @@ def move_kit_state(kit, state=None):
 	for name in sorted(os.listdir(old)):
 		path, target = os.path.join(old, name), os.path.join(new, name)
 		try:
-			if name == INSTALL_MARKER and os.path.getsize(path):	# an unfinished install: the next one takes it over
+			# an unfinished install: the next one takes it over. Windows cannot remove a file under its lock, so an empty one stays too
+			if name == INSTALL_MARKER and (os.path.getsize(path) or PC.is_windows()):
 				continue
 			if name.startswith(keep) and not name.endswith(".log"):
 				continue

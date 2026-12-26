@@ -1,6 +1,7 @@
 """Dashboard REST API v2: GET handlers."""
 import os
 import re
+import time
 import urllib.parse
 
 from smk.base import timefmt
@@ -21,8 +22,9 @@ from smk.dashboard import snapshot
 from smk.dashboard import snapshot_live
 from smk.dashboard import task_tokens
 from smk.dashboard import tasks
-from smk.ledger import records, revisions
+from smk.ledger import items, records, revisions
 from smk.session import server_client
+from smk.upkeep import perf
 
 
 def _project_lists():
@@ -50,6 +52,7 @@ def get_meta(ctx, _query):
 		"projects": {**lists["projects"], **installed} if rows else lists["projects"], "machine_projects": installed, "machine_home": home,
 		"project_key": api_views._project_key(), "kit_version": ctx["kit_version"],
 		"server_id": ctx["server_id"], "page_version": api_core._page_assets()[0], "restart_error": ctx.get("restart_error", ""),
+		"perf_log": perf.settings(shared.M.CONFIG)[0],
 		"repository_url": render.REPOSITORY_URL,
 		"refresh_seconds": provider_limits.REFRESH_SECONDS, "providers": api_core._provider_list(),
 		"panels": [{"id": pid, "title": title} for pid, title, _fn in api_views.PANELS],
@@ -90,6 +93,7 @@ def _folder_of(row, panels):
 def _panel_snapshot(query, ids, ctx):
 	"""Read database metrics without waiting for unrelated usage statistics."""
 	panels = {spec.partition(":")[0] for spec in ids}
+	parts = {snapshot.panel_part(spec) for spec in ids}
 	row = shared.listed_row(query.get("project", [""])[0])
 	if row:
 		_folder_of(row, panels)
@@ -99,11 +103,11 @@ def _panel_snapshot(query, ids, ctx):
 		elif panels.difference(api_views.LIVE_PANELS) == {"sqlite"}:
 			base = api_core._live_snapshot()
 		else:
-			base = api_core._snapshot()
+			base = api_core._snapshot(parts)
 		snap = _scope(base, query, panels - {"sqlite"})
 		project = snap.get("_project_id")
 		# A new read probe changes panel versions. Reuse it for the lifetime of the aggregate snapshot.
-		source = base.get("sqlite")
+		source = base.get("sqlite", base if "_parts" in base else None)	# the live part alone keeps no probe
 		previous, probes = ctx.get("sqlite_probes", (None, {}))
 		if source is not previous:
 			probes = {}
@@ -113,7 +117,7 @@ def _panel_snapshot(query, ids, ctx):
 		if "general_settings" not in snap:
 			snap = dict(snap, general_settings=settings._read_general_settings(search_only=True))
 		return dict(snap, sqlite=sqlite)
-	return _scope(api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._snapshot(), query, panels)
+	return _scope(api_core._live_snapshot() if all(spec in api_views.LIVE_PANELS for spec in ids) else api_core._stats_snapshot(parts), query, panels)
 
 
 def _projects_version():
@@ -144,24 +148,33 @@ def get_panels(ctx, query):
 	every = query.get("projects", [""])[0] == "all" and "project" not in query
 	panels, ready, found = {}, {}, None
 	for spec in ids:
+		name = spec.partition(":")[0] if spec.partition(":")[0] in api_views._PANEL_BY_ID else None
+		start = time.monotonic()
 		try:
 			if snap is None:
 				raise failure
 			data = api_views.panel_data(snap, spec)
 			if every:
 				if found is None:
-					found = api_views.project_data(snap, ids, ctx) if shared.M.PROJECTS else {}
+					own = time.monotonic() - start
+					with perf.collecting("data-projects"):
+						found = api_views.project_data(snap, ids, ctx) if shared.M.PROJECTS else {}
+					start = time.monotonic() - own
 				data = api_views.by_project(found, spec, data)
 		except api_core.ApiError as ex:
 			if spec != "projects":
 				raise
 			panels[spec] = {"version": "error", "error": ex.message}	# a broken settings file must not take the whole page
+			perf.panel(name, time.monotonic() - start, 0, True)
 			continue
 		except Exception as ex:	# one broken panel gets its own error entry; the others still answer
 			panels[spec] = {"version": "error", "error": api_core.internal_error("panel", ex)}
+			if name:
+				perf.panel(name, time.monotonic() - start, 0, True)
 			continue
 		body = api_core.encode_json(data)
 		ver = api_core.version_tag(body)
+		perf.panel(name, time.monotonic() - start, 0 if known.get(spec) == ver else len(body))
 		if known.get(spec) == ver:
 			panels[spec] = {"version": ver, "unchanged": True}
 		else:
@@ -175,12 +188,16 @@ def get_panels(ctx, query):
 def get_panel(_ctx, _query, spec):
 	"""One panel's data."""
 	spec = urllib.parse.unquote(spec)
-	return api_views.panel_data(_panel_snapshot(_query, [spec], _ctx), spec)
+	snap = _panel_snapshot(_query, [spec], _ctx)
+	start = time.monotonic()
+	data = api_views.panel_data(snap, spec)
+	perf.panel(spec.partition(":")[0], time.monotonic() - start, 0)
+	return data
 
 
 def get_usage(_ctx, query):
 	"""Token usage of ?range=24h|7d|14d|30d&provider=all|<provider id>."""
-	return api_panels._usage(_scope(api_core._snapshot(), query, {"usage"}), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
+	return api_panels._usage(_scope(api_core._snapshot({"usage"}), query, {"usage"}), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
 
 
 def _find_task(snap, tid):
@@ -248,7 +265,7 @@ def _find_question(qid, detail=None, *, include_exports=False):
 	"""Reload an open, answered or archived question by number."""
 	n = api_core._parse_id(qid, "Q")
 	ledger = shared.ledger
-	opened, answered, author, threads = ledger.question_snapshot(archive_ids=(n,), include_exports=include_exports)
+	opened, answered, author, threads = ledger.question_snapshot(archive_ids=(n,), include_exports=include_exports, only=n)
 	if detail is not None:
 		detail.update(threads.get(n, {}))
 	if n in author:
@@ -276,7 +293,7 @@ def _scripts(n):
 		return [], False
 	from smk.session import script_runs	# here: the module needs the kit's loader, which a reader of the panels may lack
 	try:
-		return script_runs.view(shared.ledger.ledger_events(False), n)
+		return script_runs.view(items.events(["Q%d" % n]), n)
 	except (KitError, OSError) as ex:
 		raise api_core.ApiError(503, "unavailable", str(ex)) from ex
 
@@ -293,8 +310,9 @@ def get_question(_ctx, query, qid):
 	thread = {}
 	block, is_open = _find_question(qid, thread, include_exports=query is not None)
 	ledger = shared.ledger
-	impact = ledger.question_task_waits().get(shared.ledger.q_num(block), ()) if is_open else ()
-	q = questions._question_detail(block, impact)
+	n = shared.ledger.q_num(block)
+	impact = ledger.question_task_waits(only=n).get(n, ()) if is_open else ()
+	q = questions._question_detail(block, impact, questions.question_links(n))
 	if shared.M.PROJECTS:
 		q["project_id"] = thread.get("project_id", "home")
 	shared.name_rows([q])
@@ -323,7 +341,7 @@ def get_question(_ctx, query, qid):
 		if ledger.q_field(block, "All pictures") == "yes":
 			q["all_pictures"] = True
 	elif found:
-		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found)
+		pictures, earlier, q["picture_round"] = ledger.q_picture_split(block, found, items.events(["Q%d" % n]))
 	options = []
 	if not q["approval"] and (is_open or (q["turn"] == "answered" and q["chat"])):
 		prompt = q["question"] if is_open else q["messages"][-1]["text"]

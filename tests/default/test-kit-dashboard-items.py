@@ -241,13 +241,16 @@ class Page(unittest.TestCase):
 		self.assertIn('id="conversation-topic"', folded)
 		self.assertIn("</div></details>", folded)
 		self.assertIn('<details class="mb-3"><summary class="small text-secondary text-break" x-text="\'Project and topic', PAGE)
-		composer = PAGE[PAGE.index(":class=\"!modal.question.approval && 'question-composer'\""):PAGE.index('for="review-note"')]
+		composer = PAGE[PAGE.index(":class=\"!modal.question.approval && 'question-composer'\""):PAGE.index('@click="sendQuestion(true)"')]
 		self.assertLess(composer.index('aria-label="Message"'), composer.index('id="question-keys"'))
 		self.assertRegex(composer, r'id="question-keys"[^\n]*</div>\n      </div>\n')
-		# Sticky only where it covers neither the answer buttons nor the end of the last message.
-		self.assertIn("\n@media (min-width: 576px) and (min-height: 760px) { .question-composer { position: sticky; bottom: -1rem; z-index: 2; padding-bottom: .5rem; background: var(--tblr-bg-surface); } }\n", CSS)
-		self.assertEqual(CSS.count("position: sticky; bottom: -1rem"), 1)
-		self.assertIn(".question-composer textarea { margin-top: .5rem !important; }", CSS)
+		# The message box stands between the scrolling text and the buttons: it covers no message and no button.
+		self.assertLess(PAGE.index('for="review-note"'), PAGE.index('class="question-dock"'))
+		self.assertIn(".question-dock { flex: 0 0 auto;", CSS)
+		self.assertNotIn("position: sticky; bottom", CSS)
+		pictures = CSS[CSS.index(".question-pictures {"):CSS.index(".console {")]
+		self.assertNotIn("overflow", pictures)
+		self.assertNotIn("max-height: calc", pictures)
 
 	def test_10_phone_title_has_its_own_row(self):
 		"""On a phone the question title wraps to its own row."""

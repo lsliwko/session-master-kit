@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from smk.upkeep import ignored_values
 from smk.base.errors import KitError
 from smk.upkeep import facts
+from smk.upkeep import perf
 from smk.session import identity
 from smk.dashboard import embedding_queue
 from smk.dashboard import metrics_sqlite
@@ -235,6 +236,8 @@ def serve(port=None, args=()):
 				server_v3.handle(self, "GET")
 				return
 			if api_v2.owns(self.path):
+				if str(self.headers.get("User-Agent")).startswith("Mozilla"):	# a browser, not a probe of the kit
+					embedding_queue.page_seen()
 				api_v2.handle(self, "GET", v2_ctx)
 				return
 			if self.path == "/api/server-id":
@@ -293,6 +296,19 @@ def serve(port=None, args=()):
 		del args[i:i + 2]
 		if os.path.basename(os.path.dirname(os.path.dirname(ready_file))) == ".state":	# the parent, of a kit before 15.1.0, publishes there
 			state = ownership.folders(home.KIT_DIR)[1]
+
+	def loop_pid():
+		"""The pid in the record of the task loop, or None."""
+		try:
+			with open(os.path.join(shared.M.STATE, "plugins", "task_progress", "task-loop.pid.json"), encoding="utf-8") as f:
+				return json.load(f).get("pid")
+		except (OSError, ValueError, AttributeError):
+			return None
+
+	from smk.dashboard import api_views	# late: the panel ids, after the server's own modules are set up
+	on, limit = perf.settings(shared.M.CONFIG)
+	perf.LOG = perf.Log(shared.M.STATE, kit_version, on, limit, post=lambda text: shared.M.post("speed-watch", text, quiet=True),
+	                    loop=loop_pid, names=api_views._PANEL_BY_ID)
 
 	def remember():
 		"""Publish the port only after the generation is accepted."""
@@ -359,6 +375,7 @@ def serve(port=None, args=()):
 			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
 				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
 			threading.Thread(target=lambda: script_runs.watch(shutting_down), daemon=True).start()
+			perf.LOG.start()
 			with embedding_queue.running():
 				srv.serve_forever()
 		except KeyboardInterrupt:
@@ -366,6 +383,7 @@ def serve(port=None, args=()):
 		finally:
 			srv.server_close()
 			srv.drain()
+			perf.LOG.stop()
 			server_v3.stopped(server_id)
 			if not restarting.is_set() or shutting_down.is_set():
 				with ownership.transition(home.KIT_DIR):

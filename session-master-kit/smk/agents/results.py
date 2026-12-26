@@ -182,8 +182,16 @@ def _done_registry(a):
 	if not tasks:
 		tasks = next((list(e["tasks"]) for e in reversed(reg) if e.get("tasks")), [])
 	handoff = next((e for e in reversed(reg) if not e.get("archived") and registry.agent_state(e) == "HANDOFF"), None)	# a successor continues its job
-	if handoff:
-		result = "partial"
+	# A hand-over is no verdict: neither a hand-off nor the closing note "continued by ..." judges the run.
+	automatic = result == "partial" and str(a.note or "").startswith("continued by ")
+	if automatic:
+		result = None
+	a.handover = None
+	if result is None and (handoff or automatic):
+		successors = status_files.successors(handoff, running.read_procs()) if handoff else []
+		if successors and a.note is None:
+			a.note = "continued by %s" % successors[-1].get("agent")
+		a.handover = "continued" if successors or automatic else "handed off"
 	stopped = status_files._status_mtime(handoff) if handoff else None
 	if seconds is None:
 		ent = next((e for e in reversed(reg) if e.get("added") and (not e.get("ended") or e.get("done_by") == "status file" or e.get("orphaned"))), None)
@@ -232,7 +240,7 @@ def _done_record(a, *, guarded=False):
 	a.saved = {}
 	size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", a.files), ("plus", a.plus),
 	        ("minus", a.minus), ("assets", a.assets)) if v is not None}
-	record = any(v is not None for v in (tokens, seconds, model, result, note, rework)) or size or tasks or a.run_id
+	record = any(v is not None for v in (tokens, seconds, model, result, note, rework, a.handover)) or size or tasks or a.run_id
 	if record:
 		row = {"project_id": entry.get("project_id") or registry.project_for_tasks(tasks),
 		       "time": timefmt.format_local(), "agent": name, "provider": provider or "?",
@@ -246,6 +254,10 @@ def _done_record(a, *, guarded=False):
 			row["tokens"] = int(tokens)
 		if result:
 			row["result"] = result
+		if result == "partial":
+			row["verdict"] = "given"
+		if a.handover:
+			row["handover"] = a.handover
 		if rework is not None:
 			row["rework"] = int(rework)
 		if note is not None:

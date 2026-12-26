@@ -1,4 +1,5 @@
 """The PreToolUse hook."""
+import fnmatch
 import functools
 import json
 import os
@@ -12,6 +13,7 @@ from smk.hooks import end_by_name
 from smk.hooks import entry
 from smk.hooks import common
 from smk.pluginhost import loader
+from smk.session import agent_commands
 from smk.session import disk_guard
 from smk.session import file_locks
 from smk.session import git_gate
@@ -225,7 +227,7 @@ def _project_git(caller, commands):
 		paths = [command.cwd or "/"] + [shell_commands.joined(command.cwd, w.split("=", 1)[-1]) or "/" for w in words]
 		for key in sorted({home.PROJECTS.on_disk(p) for p in paths} - {None}):
 			if (key != "home" or caller.key not in (None, "home")) and (home.PROJECTS.rows[key].get("git") == "deny" or not reads):
-				return "git policy for " + key
+				return "git policy for %s (`git %s` is not allowed here)" % (key, next((w for w in words if not w.startswith("-") and "/" not in w), ""))
 	return None
 
 
@@ -337,6 +339,19 @@ def _project_shell(caller, command, commands, writes, away=None):
 	return False, None
 
 
+def _git_reason(command, args, agent):
+	"""Why the git call with the words ARGS of the shell COMMAND is refused, as a text for the refusal."""
+	name = next((a for a in args if not a.startswith("-") and "/" not in a and "~" not in a), "")
+	if agent:
+		return "agents may only read; `git %s` is not a plain read" % name if name else "agents may only read with git"
+	bare = re.sub(r"'[^']*'|" + r'"[^"]*"', "", command)
+	if "~" in bare:
+		return "~ is not allowed, write the full path"
+	if sign := re.search(r"[;&|<>()$`\\*?\n]", bare):
+		return "%r is not allowed: one plain git command per call" % sign[0]
+	return "`git %s` in this form is not allowed" % name
+
+
 def _home_git(data, command, agent):
 	"""Apply the home policy to every call of git that COMMAND makes, after other checks. Only a single direct call can spend a permit."""
 	denied, guard = "BLOCKED: git policy for home", _submod("git_guard")
@@ -347,9 +362,9 @@ def _home_git(data, command, agent):
 	allowed, why = (False, None) if agent else git_repos.check(command, data.get("session_id"))
 	if allowed:
 		return None
-	if wrong := why or git_repos.problem():
-		denied += " (git_write_repos: %s)" % wrong
 	call, args = calls[0]
+	wrong = why or git_repos.problem()
+	denied += " (git_write_repos: %s)" % wrong if wrong else " (%s)" % _git_reason(command, args, agent)
 	if (agent or len(commands) != 1 or call.writes or call.reads or call.text or "$(" in command or "`" in command
 	    or not re.match(r"\s*['\"]?(?:[\w.:/\\-]*[/\\])?git(?:\.exe)?['\"]?\s", command, re.I) or re.search(r"[;&|()]\s*$", command)):
 		return denied
@@ -413,6 +428,12 @@ def _hook_builtin_reason(data):
 	words = re.sub(r"\\\n|[\"'\\]", "", str((data.get("tool_input") or {}).get("command", "")))	# quoting does not hide a word
 	if not reason and data.get("tool_name") == "Bash" and (agent or data.get("agent_id") or data.get("agentId")) and _changes_buttons(words):
 		return "BLOCKED (agent): only the master attaches, changes or removes script buttons of a question."
+	# a sub-agent is named by the host. A started agent is known by its variables: master.py checks them too, but a command can take
+	# them away (`env -u`, `unset`) before it starts master.py
+	if not reason and data.get("tool_name") == "Bash" and (agent or data.get("agent_id") or data.get("agentId") or agent_commands.started_agent()):
+		commands = shell_commands.read(str((data.get("tool_input") or {}).get("command", "")), common._hook_cwd(data), os.environ)
+		if name := _master_command(data, commands):
+			return agent_commands.text(name)
 	if reason or data.get("tool_name") != "Bash" or not git_gate.enabled():
 		return reason
 	cmd = (data.get("tool_input") or {}).get("command", "")
@@ -467,8 +488,10 @@ def _writes_git_setting(data, cmd, commands, writes):
 	files = {os.path.realpath(os.path.join(folder, name)) for folder in folders for name in home.P.CONFIG_NAMES}
 	folded = {p.casefold() for p in files}	# some disks do not tell letter cases apart
 	if data.get("tool_name") == "Bash":
-		return (any(os.path.realpath(shell_commands.plain(w.path)).casefold() in folded for w in writes)
-		        or write_places.names_file(cmd, commands, common._hook_cwd(data), files, home.REPO) and not write_places.plain_reads(cmd, common._hook_cwd(data)))
+		cwd = common._hook_cwd(data)
+		return (write_places.writes_to(writes, files, home.REPO)
+		        or (write_places.names_file(cmd, commands, cwd, files, home.REPO) or write_places.expands_to(commands, cwd, files))
+		        and not write_places.plain_reads(cmd, cwd) and not write_places.sure_reads(cmd) and not write_places.only_writes_text(cmd, cwd, files))
 	for path in (os.path.realpath(p) for p in common._edit_paths(data)):
 		if path.casefold() not in folded:
 			continue
@@ -480,6 +503,41 @@ def _writes_git_setting(data, cmd, commands, writes):
 		if new is None or _git_values(new) != _git_values(old):
 			return True
 	return False
+
+
+def _master_command(data, commands):
+	"""The first master-only command that one of COMMANDS runs with the installed master.py, else None."""
+	mine = os.path.realpath(os.path.join(home.KIT_DIR, "master.py"))
+	for command in commands:
+		raw = command.words
+		if raw and len(raw[0].split()) > 1:	# `M="python3 master.py"; $M ...`: bash splits the value into words
+			raw = raw[0].split() + raw[1:]
+		words = [shell_commands.plain(w) for w in raw]
+		at = next((i for i, w in enumerate(raw) if _may_be_master(w)), None)
+		if command.remote or at is None or not (at == 0 or os.path.basename(words[0]).lower().startswith("py")):
+			continue
+		place = os.path.join(command.cwd or common._hook_cwd(data), os.path.expanduser(words[at]))
+		if shell_commands.UNKNOWN not in raw[at]:
+			place = os.path.join(os.path.dirname(place), "master.py")	# a pattern stands for the file name
+			if os.path.realpath(place) != mine:
+				continue	# another copy of the kit, such as that of a test
+		if at + 1 >= len(words):
+			if command.fed:	# xargs gives the command name
+				return "COMMAND"
+			continue
+		name, rest = words[at + 1], words[at + 2:]
+		if shell_commands.UNKNOWN in name:
+			return "COMMAND"
+		for one in name[1:-1].split(",") if name[:1] == "{" and name[-1:] == "}" else [name]:	# the values of a loop variable
+			if not agent_commands.allowed(one, rest):
+				return one
+	return None
+
+
+def _may_be_master(word):
+	"""True for a shell WORD, quoted characters still marked, that names a file master.py: by its name or a pattern of it."""
+	name = os.path.basename(word)
+	return shell_commands.plain(name) == "master.py" or "." in name and fnmatch.fnmatchcase("master.py", name)
 
 
 def _tool_restriction(data, agent):

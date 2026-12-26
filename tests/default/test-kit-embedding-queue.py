@@ -36,6 +36,10 @@ class EmbeddingQueue(unittest.TestCase):
 		                 patch.object(dashboard, "embedding_sources", self.sources, create=True)):
 			override.start()
 			self.addCleanup(override.stop)
+		page = patch.object(queue, "_page", None)
+		page.start()
+		self.addCleanup(page.stop)
+		queue.page_seen()
 		self.addCleanup(queue._report, None)
 		self.work = queue._Queue("model", self.stop)
 
@@ -71,6 +75,29 @@ class EmbeddingQueue(unittest.TestCase):
 		self.assertEqual(len(self.calls), 3)
 		self.work.step(queue._SWEEP)
 		self.assertEqual(self.calls[-1], self.calls[0])
+
+	def test_one_saved_question_is_one_batch(self):
+		"""All passages of a saved question go to the cache together."""
+		self.work.step(0)
+		self.sources.question_texts.side_effect = lambda ids=None: [f"p{i}" for i in range(40)]
+		self.write("Q3")
+		self.work.step(5)
+		self.assertEqual(len(self.calls[-1][1]), 40)
+		self.assertEqual(len(self.calls), 2)
+
+	def test_closed_page(self):
+		"""Without a page nothing is planned or embedded; a request of a page wakes the worker."""
+		queue._page -= queue._PAGE + 1
+		self.assertFalse(queue.page_open())
+		with patch.object(queue.question_search, "embedding_plan") as plan, \
+		     patch.object(self.wake, "wait", side_effect=lambda delay: self.stop.set()):
+			queue._run(self.stop, self.wake)
+		plan.assert_not_called()
+		self.assertEqual(self.calls, [])
+		with patch.object(queue, "_wake", self.wake):
+			self.wake.clear()
+			queue.page_seen()
+			self.assertTrue(self.wake.is_set() and queue.page_open())
 
 	def test_seal(self):
 		"""A shorter active ledger starts at byte zero."""

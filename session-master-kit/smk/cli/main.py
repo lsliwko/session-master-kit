@@ -9,6 +9,7 @@ from smk.cli import helptext
 from smk.cli import options
 from smk.cli import table
 from smk.pluginhost import loader
+from smk.session import agent_commands
 from smk.session import home
 from smk.session import inbox
 from smk.session import keepawake
@@ -157,6 +158,8 @@ def main():
 			home.PROJECTS.selected = key
 		elif not (lst and key == "home"):
 			sys.exit("unknown project: " + str(key) + ("; known: " + ", ".join(lst.known()) if lst else ""))
+	if c is not None and not c.hook and (why := agent_commands.refusal(c.name, args[1:])):
+		sys.exit(why)
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
 	if c is not None and not c.hook and server_client.enabled(cmd, args[1:]):	# a write: the server runs it (one writer)

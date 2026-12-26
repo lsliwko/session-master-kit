@@ -12,6 +12,7 @@ from smk.base import once
 from smk.base import platform_compat as PC
 from smk.base import side_files
 from smk.ledger import host
+from smk.ledger import items
 from smk.ledger import places
 from smk.ledger import store
 from smk.ledger import entries
@@ -21,8 +22,11 @@ from smk.project import folders
 open = PC.text_open  # text files are UTF-8 on every OS
 
 
-def question_task_waits(dependencies=None):
-	"""Map each open question to its waiting tasks and the dependencies that would remain after answering it."""
+def question_task_waits(dependencies=None, *, only=None):
+	"""Map each open question to its waiting tasks and the dependencies that would remain after answering it. ONLY = one question
+	number: replay just the tasks that concern it; the result is complete for that question."""
+	if only is not None:
+		dependencies = items.waits_for(only)
 	if dependencies is None:
 		dependencies = {}
 		t_load(dependencies=dependencies)

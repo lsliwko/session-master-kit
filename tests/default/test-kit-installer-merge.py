@@ -112,38 +112,14 @@ except ValueError:
 ok(json.loads('{"a": {"b": 1}, "c": [{"b": 2}]}', object_pairs_hook=inst._unique_object) == {"a": {"b": 1}, "c": [{"b": 2}]},
    "_unique_object keeps unique and repeated nested keys in different objects")
 
-# Gemini CLI upgrade merges just the compaction hooks into existing settings.
+# Antigravity sync leaves the settings file of the retired program alone.
 root = project("gemini upgrade")
 inst.bind(SimpleNamespace(KIT_DIR=str(KIT)))
-gemini = root / ".gemini/settings.json"
+old = root / ".gemini/settings.json"
+old.parent.mkdir()
+old.write_bytes(b'{"hooks": {}}')
 inst._sync_gemini_compaction_hooks(str(root))
-ok(not gemini.parent.exists(), "Gemini sync leaves projects without Gemini settings alone")
-gemini.parent.mkdir()
-original = {"model": {"name": "gemini-2.5-pro", "compressionThreshold": 0.345}, "extra": 23,
-            "hooks": {"PreCompress": [{"hooks": [{"type": "command", "command": "custom", "timeout": 123}]}],
-                      "BeforeTool": [{"hooks": [{"command": "other"}]}]}}
-raw = json.dumps(original).encode()
-gemini.write_bytes(raw)
-inst._sync_gemini_compaction_hooks(str(root), True)
-ok(gemini.read_bytes() == raw and not backups(gemini), "Gemini sync dry run leaves settings and backups alone")
-inst._sync_gemini_compaction_hooks(str(root))
-merged = json.loads(gemini.read_bytes())
-ok(merged["model"] == original["model"] and merged["extra"] == 23 and merged["hooks"]["BeforeTool"] == original["hooks"]["BeforeTool"],
-   "Gemini sync preserves unrelated settings and hooks")
-pre = merged["hooks"]["PreCompress"][0]["hooks"]
-ok(pre[0] == original["hooks"]["PreCompress"][0]["hooks"][0] and "hook.sh\" event-hook" in pre[1]["command"],
-   "Gemini sync adds the PreCompress hook alongside the custom hook")
-ok(sorted(p.name for p in gemini.parent.iterdir()) == ["settings.json"], "Gemini sync leaves no lock or backup beside the settings")
-ok("hook.sh\" main-context" in merged["hooks"]["BeforeAgent"][0]["hooks"][0]["command"], "Gemini sync adds the BeforeAgent hook")
-ok("hook.sh\" session-hook" in merged["hooks"].get("SessionStart", [{"hooks": [{"command": ""}]}])[0]["hooks"][0]["command"],
-   "Gemini sync adds the SessionStart hook")
-installed = gemini.read_bytes()
-inst._sync_gemini_compaction_hooks(str(root))
-ok(gemini.read_bytes() == installed and [b.read_bytes() for b in backups(gemini)] == [raw],
-   "Gemini sync backs up the original once and is idempotent")
-gemini.write_bytes(b'{"hooks": []}')
-inst._sync_gemini_compaction_hooks(str(root))
-ok(gemini.read_bytes() == b'{"hooks": []}' and len(backups(gemini)) == 1, "Gemini sync keeps malformed settings")
+ok(old.read_bytes() == b'{"hooks": {}}' and not backups(old), "sync leaves .gemini/settings.json alone")
 
 # Antigravity setup and upgrade both install the two PreInvocation hooks.
 ag = root / ".agents/hooks.json"

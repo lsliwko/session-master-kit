@@ -63,7 +63,10 @@ def record_lock(f, identity):
 				# A failed first write may have left only the reserved byte.
 				if os.read(fd, 1 + len(_LOCK_MARK)) not in (b"\0", b"\0" + _LOCK_MARK):
 					return
-			raw = json.dumps(dict(pid=identity[0], lstart=identity[1], acquired=time.time())).encode("ascii")
+			rec = dict(pid=identity[0], lstart=identity[1], acquired=time.time())
+			if LOCK_COMMAND != "unknown":
+				rec["command"] = LOCK_COMMAND[:64]	# a registered command name, never its arguments
+			raw = json.dumps(rec).encode("ascii")
 			os.ftruncate(fd, 1)
 			os.lseek(fd, 1, os.SEEK_SET)
 			os.write(fd, _LOCK_MARK + raw)
@@ -114,8 +117,12 @@ def lock_details(record, waited=None):
 				state = "alive" if current == start else "recycled"
 		except Exception:
 			pass	# Inaccessible process information is inconclusive.
-	return dict(pid=pid, lstart=start, acquired=acquired, owner_state=state,
+	info = dict(pid=pid, lstart=start, acquired=acquired, owner_state=state,
 	            held_seconds=now - acquired if acquired else None, waited_seconds=waited)
+	command = record.get("command")
+	if isinstance(command, str) and 0 < len(command) <= 64 and command.isprintable():
+		info["command"] = command
+	return info
 
 
 def lock_info(path):
@@ -162,6 +169,8 @@ def lock_timeout(path, began, guard=None, lease=None, *, log_master=False):
 	message += " (waited %s)" % PC.format_seconds(waited)
 	if info["pid"]:
 		message += " recorded owner pid=%d (%s)" % (info["pid"], info["owner_state"])
+		if info.get("command"):
+			message += " command=%s" % info["command"]
 		if info["lstart"]:
 			message += " lstart=%s" % info["lstart"]
 	if info["acquired"]:
@@ -498,6 +507,47 @@ def append_jsonl(path, rows, fsync=False, **dumps):
 		if fsync:
 			f.flush()
 			os.fsync(f.fileno())
+
+
+def _inbox_number(path):
+	"""The number a file beside an inbox holds (cursor, offset, top); 0 when it is missing or damaged."""
+	try:
+		return max(0, int(_read_bytes(path).strip() or 0))
+	except (FileNotFoundError, ValueError):
+		return 0
+
+
+def heal_inbox(path):
+	"""Repair the master inbox PATH when its read cursor is past the last row (the file was overwritten or cut): every row is unread again,
+	post numbers go on above all given ones and one alarm post says so. The caller holds the guard of the inbox. True when repaired."""
+	cursor = os.path.splitext(path)[0] + ".cursor"
+	cur = _inbox_number(cursor)
+	if not cur or os.path.exists(path + ".pending"):	# an interrupted archive is finished first
+		return False
+	rows = read_jsonl(path, is_object, errors="replace")
+	if cur <= len(rows):
+		return False
+	out = [row if row is not None and row.pop("handled", None) is not None else raw for _, row, raw in rows]
+	out.append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "inbox", "pid": None,
+	            "text": "INBOX ALARM: the read position (%d) was past the %d row(s) of %s: it was overwritten or cut, posts may be lost. "
+	                    "All rows are unread again." % (cur, len(rows), path)})
+	write_file(path + ".offset", str(max(_inbox_number(path + ".offset") + cur, _inbox_number(path + ".top"))))
+	write_file(cursor, "0")	# before the rows: a stop in between never leaves them read
+	rewrite_jsonl(path, out, ensure_ascii=False)
+	return True
+
+
+def append_inbox(path, entry):
+	"""Append the post ENTRY to the master inbox PATH (repaired first) and return its number. The caller holds the guard of the inbox."""
+	heal_inbox(path)
+	append_jsonl(path, [entry], ensure_ascii=False)	# a cut last line (writer killed mid-append) does not swallow this post
+	with open(path, "rb") as f:	# bytes: one invalid UTF-8 byte must not fail the post after it is stored
+		n = _inbox_number(path + ".offset") + sum(1 for line in f if line.strip())
+	try:	# the highest number given, for a later repair
+		write_file(path + ".top", str(max(n, _inbox_number(path + ".top"))), fsync=False)
+	except OSError:
+		pass
+	return n
 
 
 def rewrite_jsonl(path, rows, fsync=True, **dumps):

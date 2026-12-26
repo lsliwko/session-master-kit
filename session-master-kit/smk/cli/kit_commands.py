@@ -101,6 +101,48 @@ def cmd_install(name, a):
 	                     self_test="--no-self-test" not in a))
 
 
+def cmd_scaffold(name, a):
+	"""scaffold [--project KEY] [--dry-run]: create the missing starter files of docs/ and tools/."""
+	rest, key = [x for x in a if x != "--dry-run"], "home"
+	if len(rest) == 2 and rest[0] == "--project":
+		key = rest[1]
+		if key != "home" and not (home.PROJECTS and key in home.PROJECTS.rows):
+			sys.exit("unknown project: " + key)
+	elif rest:
+		sys.exit("usage: master.py scaffold [--project KEY] [--dry-run]")
+	sys.exit(1 if _submod("install_check").make_starter_files(home.PROJECT_RECORD, key, "--dry-run" in a) else 0)
+
+
+def cmd_kit_check(name, a):
+	"""kit-check: name the kit files that differ from the install; exit 1 when there is one."""
+	if a:
+		sys.exit("usage: master.py kit-check")
+	found = _submod("install_check").differences(home.KIT_DIR)
+	if found is None:
+		why = _submod("install_check").record_mismatch(home.KIT_DIR)
+		if why:
+			print("kit-check: " + why)
+			sys.exit(1)
+		print("kit-check: no record of the installed files (a checkout, or installed by an older version)")
+		return
+	for label, names in zip(("changed", "missing", "added"), found):
+		for path in names:
+			print("%s %s" % (label, path))
+	if not any(found):
+		print("kit-check: every kit file is as installed")
+		return
+	print("Originals: master.py kit-restore PATH | --all. Own behaviour belongs in a plugin.")
+	sys.exit(1)
+
+
+def cmd_kit_restore(name, a):
+	"""kit-restore PATH ... | --all [--dry-run]: put original kit files back; a changed file is saved first."""
+	rest = [x for x in a if x not in ("--all", "--dry-run")]
+	if bool(rest) == ("--all" in a) or any(x.startswith("-") for x in rest):
+		sys.exit("usage: master.py kit-restore PATH ... | --all [--dry-run]")
+	sys.exit(_submod("install_check").restore_files(home.KIT_DIR, rest, "--all" in a, "--dry-run" in a))
+
+
 def cmd_migrate(name, a):
 	"""migrate [--from DIR] [--update-settings] [--dry-run]: move an older install into this folder."""
 	rest = [x for x in a if x not in ("--dry-run", "--update-settings")]

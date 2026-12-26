@@ -170,6 +170,24 @@ class Helpers(unittest.TestCase):
 		self.assertEqual(DM._parsed_events(self.path, "codex", parser), [2])
 		self.assertEqual(DM._parsed_events(self.path + ".missing", "codex", parser), [3])
 
+	def test_dashboard_cache_skips_tool_payloads(self):
+		"""Growing transcripts keep the same request and agent attribution without retaining unrelated tool calls."""
+		request = dict(kind="request", input=7, output=3, model="m")
+		start = dict(kind="agent_started", agent_id="child", agent_path="/child")
+		launch = dict(kind="tool_result", agent_id="child", args={"task_name": "job"})
+		events = [dict(kind="session_meta", session_id="parent"), dict(kind="turn_context", model="m"), start, launch]
+		for i in range(32):
+			self.write("x", "a")
+			args = {"cmd": "x" * 4096}
+			events.extend([dict(kind="tool_use_only", args=args), dict(kind="tool_result", args=args)])
+			rows = DM._parsed_events(self.path, "codex", lambda p: iter([*events, dict(request, tool_uses=[("run", args)])]))
+		self.assertEqual(DM._PARSED_EVENTS_CACHE[self.path][1], events[:4] + [request])
+		contexts, launches, bindings = {}, {}, {}
+		DM._agent_context(rows, contexts, launches, bindings, "parent", "gpt")
+		self.assertEqual(contexts["parent"]["fresh"], 10)
+		self.assertEqual(launches, {"child": "job"})
+		self.assertEqual(bindings["parent", "/child"]["agent_id"], "child")
+
 	def test_iso_epoch(self):
 		"""Z, offsets, naive, space separated, minute precision, garbage."""
 		z = DM._iso_to_utc_epoch("2026-12-14T10:00:00Z")

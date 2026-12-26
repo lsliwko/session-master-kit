@@ -234,7 +234,7 @@ class Registry:
 				raise ValueError("overlapping project folders: " + key)
 			if any(inside(p, root) for p in (canonical(state), self.rag)):
 				raise ValueError("shared state and indexes must stay outside project " + key)
-			for field in ("name", "handover", "hard_rules", "brief_template", "docs", "tools"):
+			for field in ("name", "handover", "hard_rules", "hard_rules_areas", "brief_template", "docs", "tools"):
 				if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
 					raise ValueError("expected nonempty text for " + field)
 			settings.checked("git", entry.get("git"), "projects.%s." % key)	# names a wrong value

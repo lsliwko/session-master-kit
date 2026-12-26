@@ -113,6 +113,44 @@ def load_package(kit):
 	return bad
 
 
+def report_lines(record, kit=True):
+	"""Lines for claim and the installer: projects without docs/, tools/ or rules, and with KIT the kit files that differ from the install."""
+	from smk.install import scaffold
+	out = scaffold.missing_lines(record)
+	differ = differ_line(record.kit_dir, record.kit_rel) if kit else ""
+	return out + ([differ] if differ else [])
+
+
+def differ_line(dest, kit_rel):
+	"""kit_files.line for the layers above smk.install: the session start names changed kit files."""
+	from smk.install import kit_files
+	return kit_files.line(dest, kit_rel)
+
+
+def differences(dest):
+	"""kit_files.check for `master.py kit-check`."""
+	from smk.install import kit_files
+	return kit_files.check(dest)
+
+
+def record_mismatch(dest):
+	"""kit_files.mismatch for `master.py kit-check`."""
+	from smk.install import kit_files
+	return kit_files.mismatch(dest)
+
+
+def restore_files(dest, names, everything, dry):
+	"""kit_files.restore for `master.py kit-restore`."""
+	from smk.install import kit_files
+	return kit_files.restore(dest, names, everything=everything, dry=dry)
+
+
+def make_starter_files(record, key, dry):
+	"""scaffold.run for `master.py scaffold`."""
+	from smk.install import scaffold
+	return scaffold.run(record, key, dry=dry)
+
+
 def hook_commands(kit, rels):
 	"""[(script, [arguments])] of every hook NAME started in the hook templates among the files RELS of the folder KIT, each once. A name
 	that hook_calls.HOOKS does not know stays its own script, so its check fails."""

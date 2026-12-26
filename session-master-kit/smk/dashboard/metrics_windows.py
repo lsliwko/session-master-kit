@@ -138,7 +138,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, ev
 		provider = metrics_sqlite._registry().canonical_provider(row.get("provider"))
 		if provider in ("", "?"):
 			provider = metrics_sqlite._registry().infer_provider_from_model(model) or "unknown"
-		cost = metrics_sqlite._registry().estimate_usd({"model": model, "input": tokens}, shared.M.CONFIG.get("pricing"))
+		cost = metrics_sqlite._registry().estimate_usd({"model": model, "input": tokens, "time": row.get("time")}, shared.M.CONFIG.get("pricing"))
 		names = shared.P.unpriced({"model": model, "provider": provider, "input": tokens}, shared.M.CONFIG.get("pricing"))
 		if tokens and week_lo <= ts <= now:
 			ledger_fallback.append(dict(start=datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),

@@ -4,8 +4,8 @@
     "PreToolUse": [
       { "matcher": "Edit|Write|MultiEdit|Bash",
         "hooks": [
-          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" hook", "timeout": 8 },
-          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" write-gate", "timeout": 8 }
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" hook", "timeout": 8, "onFailure": "block" },
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" write-gate", "timeout": 8, "onFailure": "block" }
         ] },
       { "matcher": "Agent",
         "hooks": [

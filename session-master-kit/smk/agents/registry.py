@@ -438,9 +438,9 @@ def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guar
 			if not old or not run.get("tasks"):
 				run["tasks"] = list(tasks or data["tasks"])
 		known = _submod("agent_metadata").known
-		for key in ("provider", "model", "model_id", "kind", "effort", "result", "rework", "note"):
+		for key in ("provider", "model", "model_id", "kind", "effort", "result", "rework", "note", "handover", "verdict"):
 			target = "agent_kind" if key == "kind" else key
-			if data.get(key) is not None and (not old or key in ("result", "rework", "note") or not known(run.get(target))):
+			if data.get(key) is not None and (not old or key in ("result", "rework", "note", "handover", "verdict") or not known(run.get(target))):
 				run[target] = data[key]
 		if charge and run.get("tasks") and not old:
 			missing = [n for n in run["tasks"] if f"T{n}" not in state.values]

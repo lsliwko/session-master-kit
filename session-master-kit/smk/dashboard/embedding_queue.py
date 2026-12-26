@@ -12,6 +12,8 @@ from smk.dashboard import question_search, shared
 _POLL = 5
 _SWEEP = 15 * 60
 _BATCH = 16
+_PAGE = 150	# a shown page asks at least every 60 s; without a request this long, no page is open
+_page = None
 _lock = Lock()
 _progress = None
 _question_progress = None
@@ -94,6 +96,18 @@ def settings_changed():
 		wake.set()
 
 
+def page_seen():
+	"""A page of the dashboard asked for something: the worker may embed."""
+	global _page
+	closed, _page = not page_open(), time.monotonic()
+	if closed:
+		settings_changed()
+
+
+def page_open():
+	return _page is not None and time.monotonic() - _page < _PAGE
+
+
 def docs_progress():
 	"""Copy the live file counts without making the panel wait for scanning or inference."""
 	with _lock:
@@ -169,7 +183,6 @@ class _Queue:
 		self.cursor = None
 		self.poll = self.sweep = 0
 		self.pending = set()
-		self.priority = iter(())
 		self.bulk = iter(())
 
 	def step(self, now):
@@ -185,11 +198,10 @@ class _Queue:
 			self.cursor = cursor
 			self.pending.update(changes)
 			self.poll = now + _POLL
-		batch = list(islice(self.priority, _BATCH))
-		if not batch and self.pending:
-			self.priority = iter(sources.question_texts(self.pending))
+		batch = []
+		if self.pending:	# saved questions: all their passages at once, the new ones go out in one request
+			batch = list(sources.question_texts(self.pending))
 			self.pending = set()
-			batch = list(islice(self.priority, _BATCH))
 		if not batch:
 			batch = list(islice(self.bulk, _BATCH))
 			if not batch and now >= self.sweep:
@@ -215,6 +227,10 @@ def _run(stop, wake):
 		if requested is not None:
 			_report(stop)
 			_rebuild_all(requested, stop, wake)
+			continue
+		if not page_open():	# panels work on demand: changes are taken up when a page is back
+			_report(stop)
+			wake.wait(_POLL)
 			continue
 		try:
 			key, questions, docs = question_search.embedding_plan()

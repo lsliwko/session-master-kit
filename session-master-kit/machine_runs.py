@@ -211,7 +211,7 @@ def _tell(text):
 		try:
 			with open(os.path.join(e["state"], "master.json.flock"), "a+") as guard:	# the lock that `post` of that project uses
 				if M.PC.lock_ex(guard, 5):
-					M.PC.state_files().append_jsonl(os.path.join(e["state"], "master-inbox.jsonl"), [entry], ensure_ascii=False)
+					M.PC.state_files().append_inbox(os.path.join(e["state"], "master-inbox.jsonl"), entry)
 		except OSError:
 			continue
 

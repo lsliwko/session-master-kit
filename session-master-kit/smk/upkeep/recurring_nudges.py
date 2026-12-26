@@ -304,7 +304,7 @@ def provider_report(entry):
 	return used, left
 
 
-MCP_CONFIGS = (".mcp.json", ".codex/config.toml", ".gemini/settings.json", ".cursor/mcp.json", "opencode.json", ".kiro/settings/mcp.json",
+MCP_CONFIGS = (".mcp.json", ".codex/config.toml", ".cursor/mcp.json", "opencode.json", ".kiro/settings/mcp.json",
                ".roo/mcp.json")	# project MCP configurations: their servers load tools into every session
 
 

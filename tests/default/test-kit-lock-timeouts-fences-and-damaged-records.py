@@ -662,6 +662,45 @@ class LockGaps(Case):
 		self.assertEqual(quiet(M.forward_done_reports)[0], 1)
 
 
+class LockWaits(unittest.TestCase):
+	"""An agent start waits out a busy master guard, and a timeout names the command of the holder."""
+
+	def test_timeout_names_the_command_of_the_holder(self):
+		"""The owner record carries the registered command name."""
+		path = os.path.join(tempfile.mkdtemp(dir=T), "state")
+		with mock.patch.object(SF, "LOCK_COMMAND", "task-loop"), SF.locked(path, suffix=".flock") as owner:
+			self.assertEqual(SF.lock_info(owner.path)["command"], "task-loop")
+			with self.assertRaises(SF.LockTimeout) as error, SF.locked(path, wait=0, suffix=".flock"):
+				self.fail("entered")
+		self.assertIn("command=task-loop", str(error.exception))
+		with mock.patch.object(SF, "LOCK_COMMAND", "unknown"), SF.locked(path, suffix=".flock") as owner:
+			self.assertNotIn("command", SF.lock_info(owner.path))
+
+	def test_newest_post_of_a_start_waits_out_the_guard(self):
+		"""A guard held for 5 (virtual) seconds does not end the read that an agent start makes."""
+		from smk.session import batching, master_lock
+		os.makedirs(os.path.dirname(M.GUARD), exist_ok=True)
+		inbox = os.path.join(tempfile.mkdtemp(dir=T), "inbox.jsonl")  # without a file the read takes no lock
+		open(inbox, "w").close()
+		patch = mock.patch.object(master_lock, "INBOX", inbox)
+		patch.start()
+		self.addCleanup(patch.stop)
+		owner = open(M.GUARD, "a+")
+		self.addCleanup(owner.close)
+		self.assertTrue(PC.lock_try(owner))
+		clock = [100.0]
+
+		def advance(delay):
+			"""Advance a virtual clock; the holder releases after 5 seconds."""
+			clock[0] += delay
+			if clock[0] >= 105:
+				owner.close()
+
+		with mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(time, "sleep", side_effect=advance):
+			self.assertEqual(batching.newest(), 0)
+		self.assertTrue(owner.closed)
+
+
 if __name__ == "__main__":
 	try:
 		unittest.main(verbosity=2)

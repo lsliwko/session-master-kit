@@ -47,6 +47,8 @@ class QuestionDecisions(unittest.TestCase):
 
 	def add(self, title, prompt, *flags):
 		"""Create a master question and return its assigned number."""
+		if "--topic" in flags:	# these tests are about exports, not about reuse
+			flags += ("--new-topic",)
 		_, out = F.cli("q-add", "--title", title, *flags, prompt, check=True)
 		return int(re.search(r"added Q(\d+)", out)[1])
 

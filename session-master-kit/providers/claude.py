@@ -58,7 +58,8 @@ class ClaudeProvider(Provider):
 	EFFORT_FLAG = "--effort"
 	AGENT_STARTUP = "response"
 	AGENT_SESSION_KEY = "SESSION"
-	AGENT_OUTPUTS = ("claude.stderr.log", "claude-mcp.json")
+	AGENT_OUTPUTS = ("claude.stderr.log", "claude-mcp.json", "claude-settings.json", "claude-rules.md")
+	AGENT_DEFAULT_MINUTES = None
 	AGENT_LEAN_TOOLS = ("Bash", "Read", "Edit", "Write")
 	_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 	PROJECT_DIRS = (".claude",)
@@ -111,6 +112,48 @@ class ClaudeProvider(Provider):
 	HELPER_PRIORITY = 2
 	SKILL_PATH = ".claude/skills/handover-session-master/SKILL.md"
 	SKILL_LABEL = "Claude Code"
+	AGENT_MAIL = "hook"
+	AGENT_MAIL_EVENTS = ("PostToolUse", "PostToolUseFailure", "Stop")
+	MASTER_WAKE = "background"
+
+	def rejected_tool_calls(self, project):
+		"""The rejected calls, read from the transcripts of the project."""
+		home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+		base = glob.escape(os.path.join(home, "projects", re.sub(r"[^A-Za-z0-9]", "-", project)))
+		rejected = re.compile(r"doesn.t want to proceed")
+		for path in glob.glob(os.path.join(base, "*.jsonl")) + glob.glob(os.path.join(base, "*", "subagents", "*.jsonl")):
+			uses = {}
+			try:
+				with open(path, encoding="utf-8", errors="replace") as f:
+					lines = f.readlines()
+			except OSError:
+				continue
+			for line in lines:
+				if '"tool_use"' not in line and "want to proceed" not in line:
+					continue
+				try:
+					row = json.loads(line)
+					content = row["message"]["content"]
+				except (ValueError, KeyError, TypeError):
+					continue
+				for part in content if isinstance(content, list) else []:
+					if not isinstance(part, dict):
+						continue
+					if part.get("type") == "tool_use":
+						uses[part.get("id")] = part
+					elif part.get("type") == "tool_result" and part.get("is_error") and rejected.search(json.dumps(part.get("content"))):
+						use = uses.get(part.get("tool_use_id")) or {}
+						yield row.get("timestamp", ""), use.get("name", "?"), use.get("input") or {}
+
+	def agent_mail_args(self, args, box, command):
+		"""A settings file of the run; --settings adds its hooks to those of the project and the user."""
+		path = os.path.join(str(box), "settings.json")
+		run = {"command": command[0], "args": command[1:]} if isinstance(command, list) else {"command": command}
+		hooks = {event: [{"hooks": [dict(run, type="command", timeout=10)]}] for event in self.AGENT_MAIL_EVENTS}
+		with open(path, "w", encoding="utf-8") as f:
+			json.dump({"hooks": hooks}, f, indent="\t")
+		return args + ["--settings", path]
+
 	COMPACT_COMMAND = "/compact"
 	SELF_COMPACT = "mod"
 	SELF_COMPACT_REASON = ""
@@ -137,6 +180,30 @@ class ClaudeProvider(Provider):
 	CACHE_TTL_KEYS = {"master": "promptCacheTtl", "agent": "subagentPromptCacheTtl"}
 	CACHE_TTL_NOTE = ("settings keys promptCacheTtl (master) and subagentPromptCacheTtl (sub-agents), Claude Code 2.1.242 or later; the variables "
 	                  "CLAUDE_CODE_PROMPT_CACHE_TTL, CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL and FORCE_PROMPT_CACHING_5M override them")
+	CACHE_LIFETIME_MINUTES = 5
+
+	def cache_lifetime_minutes(self, path=None):
+		"""The lifetime the latest cache write of the main session really had (60 or 5); without one, 5."""
+		try:
+			with open(path, "rb") as f:
+				f.seek(max(0, f.seek(0, os.SEEK_END) - 262144))
+				lines = f.read().decode("utf-8", "replace").splitlines()
+		except (OSError, TypeError):
+			return self.CACHE_LIFETIME_MINUTES
+		for line in reversed(lines):
+			if "ephemeral_" not in line:
+				continue
+			try:
+				row = json.loads(line)
+				written = None if row.get("isSidechain") else row["message"]["usage"]["cache_creation"]
+				if written and written.get("ephemeral_1h_input_tokens"):
+					return 60
+				if written and written.get("ephemeral_5m_input_tokens"):
+					return 5
+			except (ValueError, KeyError, TypeError, AttributeError):
+				continue
+		return self.CACHE_LIFETIME_MINUTES
+
 	MIN_CONTEXT_LIMIT = 100000	# smallest autoCompactWindow Claude Code accepts, so also the smallest limit
 	COMPACT_SETTINGS_FILE = os.path.join(".claude", "settings.local.json")
 	MOVES_COMPACT_WINDOW = True
@@ -1521,6 +1588,71 @@ class ClaudeProvider(Provider):
 			self.P.write_atomic(mcp, json.dumps({"mcpServers": servers}, indent="\t").encode("utf-8"))
 		return args + ["--disable-slash-commands", "--strict-mcp-config", "--mcp-config", mcp, "--tools", ",".join(start["tools"])]
 
+	def agent_ground_rules(self):
+		return ("- You run in a separate `claude -p` process, not as a native sub-agent: you cannot SendMessage the master. Report\n"
+		        "  through the status file of the brief and your final message, which is saved as report.md in your work folder (as final.md when you wrote report.md yourself).\n")
+
+	def agent_project_settings(self, args, root, work, home, rules, servers=()):
+		"""Claude Code reads the settings of its start folder: pass the home's settings file instead (with the hooks of an
+		earlier --settings of this run, and the permission for the MCP SERVERS of the job) and the project's RULES files."""
+		source = os.path.join(home, ".claude", "settings.json")
+		try:
+			with open(source, encoding="utf-8-sig") as src:
+				text = src.read()
+		except FileNotFoundError:
+			print(f"agent-run: {source} is missing: the job runs without the hooks and permissions of the home", file=sys.stderr)
+			return args
+		settings = json.loads(text.replace("$CLAUDE_PROJECT_DIR", self.P.PC.posix_path(str(home))))
+		if not isinstance(settings, dict):
+			raise ValueError(f"{source}: not an object")
+		if "--settings" in args:	# one --settings per run: the message hooks move into this file
+			at = args.index("--settings")
+			with open(args[at + 1], encoding="utf-8") as src:
+				for event, groups in json.load(src)["hooks"].items():
+					hooks = settings.setdefault("hooks", {})
+					hooks[event] = hooks.get(event, []) + groups
+			args = args[:at] + args[at + 2:]
+		if servers:
+			permissions = settings.setdefault("permissions", {})
+			permissions["allow"] = permissions.get("allow", []) + [f"mcp__{name}__*" for name in servers]
+		path = os.path.join(work, self.AGENT_OUTPUTS[2])
+		self.P.write_atomic(path, json.dumps(settings, indent="\t").encode("utf-8"))
+		args = args + ["--setting-sources", "user", "--settings", path]
+		texts = []
+		for name in rules:	# without the project's settings the host does not load its instruction files
+			try:
+				with open(name, encoding="utf-8-sig", errors="replace") as src:
+					texts.append(f"Contents of {name}:\n\n{src.read()}")
+			except OSError:
+				print(f"agent-run: rules file {name} cannot be read", file=sys.stderr)
+		if texts:
+			path = os.path.join(work, self.AGENT_OUTPUTS[3])
+			self.P.write_atomic(path, "\n\n".join(texts).encode("utf-8"))
+			args += ["--append-system-prompt-file", path]
+		return args
+
+	@staticmethod
+	def _saved_line(work, name):
+		"""Return the text of the file NAME in WORK ("" without one)."""
+		try:
+			return (work / name).read_text(encoding="utf-8").strip()
+		except (OSError, ValueError):
+			return ""
+
+	def agent_recover_launch(self, work):
+		"""Read claude-start.json and claude-context-limit of a job that another launcher started in WORK."""
+		out = {}
+		try:
+			start = json.loads(self._saved_line(work, "claude-start.json"))
+		except ValueError:
+			start = None
+		if isinstance(start, dict) and isinstance(start.get("tools"), list) and isinstance(start.get("mcp", []), list):
+			out["start"] = start
+		tokens = self._saved_line(work, "claude-context-limit")
+		if tokens.isdecimal() and int(tokens) > 0:
+			out["context_limit"] = int(tokens)
+		return out
+
 	def agent_environment(self, env, config):
 		"""Return ENV for a child agent: no session identity of the parent, and no API key unless config agent_api_keys.claude is true.
 		Command output is cut at BASH_MAX_OUTPUT_LENGTH characters (10000 unless a value is set)."""
@@ -1563,7 +1695,10 @@ class ClaudeProvider(Provider):
 		return doc
 
 	def recover_session(self, work):
-		"""Recover the saved session ID from a previous result."""
+		"""Recover the saved session ID from claude-session-id (with claude-model) or from a previous result."""
+		sid = self._saved_line(work, "claude-session-id")
+		if identity.normalize_session_id(sid):
+			return {"agent_id": sid, "observed_model": self._saved_line(work, "claude-model") or None}
 		path = work / "claude.log"
 		if not path.is_file():
 			return {}

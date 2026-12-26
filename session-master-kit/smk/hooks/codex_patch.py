@@ -40,7 +40,8 @@ def main():
 		master.attach_facade(master)
 		hook = master.hook
 	except Exception:
-		return 0	# fail open if the master package cannot load
+		print("BLOCKED: the safety check 'codex-patch' cannot load.", file=sys.stderr)
+		return 2
 	# A successful check must not emit multiple JSON decisions or pre-approve a later file.
 	with contextlib.redirect_stdout(io.StringIO()):
 		for path in paths:

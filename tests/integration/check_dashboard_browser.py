@@ -75,7 +75,10 @@ async function open(w, h) {
   await send('Page.navigate', { url });
   for (let t = 0; t < 20000 && loads < 1; t += 100) await sleep(100);
   // the data panels are drawn once the first refresh finished
-  return await waitFor(`!!document.querySelector('[data-panel="tasks"]') && document.querySelectorAll('[data-panel="tasks"] .list-group-item').length > 0`, 15000);
+  const drawn = await waitFor(`!!document.querySelector('[data-panel="tasks"]') && document.querySelectorAll('[data-panel="tasks"] .list-group-item').length > 0`, 15000);
+  // These checks read panels all over the page: every shown panel counts as on the screen (check_dashboard_on_demand.py covers the rule).
+  await js(`(() => { const v = Alpine.$data(document.body); v.onScreen = id => !v.isHidden(id); return v.poll(); })()`);
+  return drawn;
 }
 const PANELS = `Array.from(document.querySelectorAll('[data-panel]')).filter(e => e.offsetParent !== null)`;
 
@@ -91,6 +94,7 @@ async function checkView() {
       window.Alpine = { data: (_, factory) => { window.view = factory(); }, raw: x => x };	// no proxies without Alpine: raw is the value itself
       document.dispatchEvent(new Event('alpine:init'));
       view.meta = (await (await fetch('/api/v2/meta')).json()).data;
+      view.onScreen = id => !view.isHidden(id);	// no page is drawn here: every shown panel is on the screen
       view.loadLayout();
       return [view.theme, view.layout.refresh, view.layout.hidden, localStorage.getItem('smk-v2-theme')];
     })()`);
@@ -452,11 +456,11 @@ async function checkPanels() {
   const notice = await js(`(() => { const n = document.getElementById('cdn-notice'); return n && !n.hidden ? n.textContent : ''; })()`);
   if (notice) { console.log('NOCDN ' + notice); return; }
   const defaultLayout = {
-    order: await js(`Alpine.$data(document.body).PANELS.filter(p => !p.hidden).map(p => p.id)`),
+    order: await js(`Alpine.$data(document.body).PANELS.filter(p => !p.hidden && !p.optin).map(p => p.id)`),
     hidden: ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'].sort(),
-    heights: {questions: 'large', tasks: 'large', 'task-loop': 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
+    heights: {questions: 'large', tasks: 'large', 'task-loop': 'large', queue: 'large', context: 'large', providers: 'large', 'usage-recent': 'medium', 'usage-history': 'medium',
       efficiency: 'medium', 'task-groups': 'medium', sqlite: 'medium', activities: 'medium', agents: 'medium', ledger: 'medium', projects: 'medium'},
-    wide: ['task-loop', 'sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
+    wide: ['task-loop', 'queue', 'sqlite'], ranges: ['24h', '14d'], taskGroup: 'active', recentOpen: true, taskLimit: 0, nonClosedOnly: false,
     runningOnly: true, showAll: false, onlyBookmarks: false, refreshConfigured: true, filtersClear: true,
   };
   const fresh = await readLayout();
@@ -470,7 +474,7 @@ async function checkPanels() {
     const L = `${w}x${h}`;
     const ok = (w === 1280 && h === 720) ? loaded : await open(w, h);
     check(`${L}: page loads and fills the panels`, ok, ok ? '' : 'no task rows within 15 s');
-    const ids = JSON.parse(await js(`JSON.stringify(Alpine.$data(document.body).PANELS.map(p => p.id))`));
+    const ids = JSON.parse(await js(`JSON.stringify(Alpine.$data(document.body).PANELS.filter(p => !p.optin).map(p => p.id))`));
     const shown = JSON.parse(await js(`JSON.stringify(${PANELS}.map(e => e.dataset.panel))`));
     const startHidden = ['models', 'refusals', 'test-timings', 'locks', 'processes', 'notes'];
     const missing = ids.filter(id => !shown.includes(id) && !id.startsWith('usage-') && !startHidden.includes(id));
@@ -598,7 +602,7 @@ async function readLayout() {
 
 async function checkLayoutReset(defaultLayout) {
   const layout = {
-    order: (await js(`Alpine.$data(document.body).PANELS.map(p => p.id)`)).reverse(), hidden: ['models'], refresh: 0,
+    order: (await js(`Alpine.$data(document.body).PANELS.filter(p => !p.optin).map(p => p.id)`)).reverse(), hidden: ['models'], refresh: 0,
     opts: {tasks: {wide: true, limit: 10, group: 'all', recentOpen: false, showRecent: false},
       'usage-history': {range: '7d'}, processes: {runningOnly: false}},
   };
@@ -661,9 +665,10 @@ async function checkHiddenDefaults(defaultLayout) {
     const boxes = Array.from(document.querySelectorAll('.dropdown-menu label.dropdown-item'));
     const off = boxes.filter(l => !l.querySelector('input').checked).map(l => l.textContent.trim()).sort();
     return boxes.length === Alpine.$data(document.body).PANELS.length &&
-      JSON.stringify(off) === JSON.stringify(Alpine.$data(document.body).PANELS.filter(p => p.hidden).map(p => p.title).sort());
+      JSON.stringify(off) === JSON.stringify(Alpine.$data(document.body).PANELS.filter(p => p.hidden || p.optin).map(p => p.title).sort());
   })()`));
   await js(`(() => { const l = Array.from(document.querySelectorAll('.dropdown-menu label.dropdown-item')).find(l => l.textContent.trim() === 'Processes'); l.querySelector('input').click(); })()`);
+  await js(`new Promise(r => setTimeout(() => { document.querySelector('[data-panel="processes"]')?.scrollIntoView({behavior: 'instant'}); r(); }, 100))`);	// it loads on the screen only
   const one = await waitFor(`!!document.querySelector('[data-panel="processes"]')?.offsetParent && !document.querySelector('[data-panel="processes"]').classList.contains('panel-waiting')`, 8000);
   const afterOne = await shownIds();
   const expectOne = [...visible, 'processes'].sort();
@@ -685,7 +690,7 @@ async function checkHiddenDefaults(defaultLayout) {
       body: JSON.stringify({layout: {hidden: []}})})).ok;
   })()`);
   await open(1280, 720);
-  const everything = await js(`Alpine.$data(document.body).PANELS.map(p => p.id).sort()`);
+  const everything = await js(`Alpine.$data(document.body).PANELS.filter(p => !p.optin).map(p => p.id).sort()`);
   const all = await shownIds();
   const stored = await savedHidden();
   check('default layout: a saved empty hidden list shows every panel', seeded && JSON.stringify(all) === JSON.stringify(everything) && Array.isArray(stored) && stored.length === 0, JSON.stringify(all));

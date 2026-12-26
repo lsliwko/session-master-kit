@@ -40,6 +40,10 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    master's registry marks you done from it (master.py procs/proc-wait/status-all). While you wait for a shared machine or another
    job, write `STATUS: WAITING <what>` (no stall alarm); `STATUS: RUNNING` ends the wait.
 
+   Messages between you and the master: a message of the master counts (the brief stays valid unless it changes it); how it
+   reaches you is said at the top of your run. To ask: `python3 -I session-master-kit/master.py post --from <job> "QUESTION: ..."`
+   (or "BLOCKED: ..."), then go on with the work that does not depend on the answer.
+
 1. USER'S WORDS (verbatim, with date; screenshots / marked pictures / feedback files by path):
    "<exact quote>"  (<paths>)
 

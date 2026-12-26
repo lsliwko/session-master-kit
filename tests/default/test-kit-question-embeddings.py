@@ -96,6 +96,24 @@ class LocalQuestions(unittest.TestCase):
 		self.assertEqual(code, 200, result)
 		return json.loads(result)["data"]["items"]
 
+	def test_keep_alive(self):
+		"""Every embedding request carries the setting; a server that refuses the field is asked without it."""
+		seen = []
+
+		def request(method, path, payload=None, refuse=()):
+			seen.append(payload.get("keep_alive"))
+			if refuse and "keep_alive" in payload:
+				raise ValueError("400")
+			return {"embeddings": [[1, 0]] * len(payload["input"])}
+		self.provider.helper_embed(request, ["a"], "m", keep_alive="30s")
+		old = self.provider.helper_embed(lambda *a: request(*a, refuse=True), ["a"], "m", keep_alive="30s")
+		self.assertEqual((seen, old), (["30s", "30s", None], [[1, 0]]))
+		with patch.object(self.provider, "helper_embed", wraps=self.provider.helper_embed) as embed:
+			self.search()
+			self.save(ollama_embed_keep_alive="2m")
+			self.search("another car")
+		self.assertEqual({embed.call_args_list[0].kwargs["keep_alive"], embed.call_args_list[-1].kwargs["keep_alive"]}, {"30s", "2m"})
+
 	def test_switches(self):
 		"""Questions always retain keyword matches, while setup follows whichever source is enabled."""
 		from smk.dashboard import api_panels, question_search

@@ -350,7 +350,7 @@ class Guard(unittest.TestCase):
 	def test_git_setting_refusal_names_the_cause(self):
 		"""An unclear command is told so; a real edit of the field is told whose it is."""
 		path = "session-master-kit/session-master-config.json"
-		unclear = self.reason("K=1; grep git " + path)
+		unclear = self.reason("for f in 1; do grep git %s; done" % path)
 		self.assertIn("is not a plain read", unclear)
 		self.assertIn("report your wish to the master", unclear)
 		data = json.loads(self.settings.read_text(encoding="utf-8"))
