@@ -239,6 +239,28 @@ def old_service():
 			with open(os.path.join(other, "service.json"), "w") as f:
 				json.dump({"pid": sleeper.pid}, f)
 			ok(Q.service.stop_old(other) and sleeper.poll() is None, "a recorded pid that holds nothing is not ended")
+			# the record of a service that ended names a process that is now another one; the new one holds the lock
+			os.makedirs(store.folder(), exist_ok=True)
+			with open(os.path.join(env.place, "lock.py"), "w") as f:
+				f.write(HOLDER)
+			new = subprocess.Popen([sys.executable, "-I", os.path.join(env.place, "lock.py"), store.folder()], stdout=subprocess.PIPE, text=True)
+			programs.append(new)
+			new.stdout.readline()
+			for record in ({"pid": sleeper.pid, "start": "another"}, {"pid": stranger.pid}):
+				store.write("service.json", record)
+				other_one = sleeper if "start" in record else subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+				programs.append(other_one)
+				store.write("service.json", dict(record, pid=other_one.pid))
+				with mock.patch.object(Q.service.PC, "terminate") as ended:
+					try:
+						Q.service.stop()
+						ok(False, "stop says that it does not know the service")
+					except OSError:
+						ok(True, "stop says that it does not know the service")
+				ok(not ended.called and other_one.poll() is None, "a reused pid in the record is not ended", str(record))
+			new.kill()
+			new.wait()
+			os.remove(store.path("service.json"))
 			old = holder("master.py", ["queue", "serve"])
 			Q.service.stop()
 			ok(old.wait(10) is not None, "queue stop ends the service of the other folder")
@@ -557,6 +579,26 @@ with fx.Env(Q) as env:
 		worker.start_job(job_)
 		ok(one(job_["id"])["state"] == "waiting", "a start the machine refuses waits again at once", str(one(job_["id"])))
 		store.action("cancel", job_["id"])
+
+		# a job that only holds room for work run outside: it ends with the code of that work
+		def held():
+			job_ = dispatched("sh", "-c", "echo HELD; sleep 60")
+			worker.start_job(job_)
+			return settle(job_["id"], "running")["id"]
+		for code, state in ((0, "done"), (3, "failed")):
+			number = held()
+			out = env.cli("finish", str(number), str(code))[:2]
+			now = settle(number, "done", "failed", "cancelled")
+			ok(out[0] == 0 and now["state"] == state and now["exit_code"] == code, "finish %d ends the job as %s" % (code, state), str((out, now)))
+		number = held()
+		store.action("cancel", number)
+		out = env.cli("finish", str(number), "0")[:2]
+		now = settle(number, "done", "failed", "cancelled")
+		ok(out[0] == 2 and now["state"] == "cancelled", "a cancelled job stays cancelled", str((out, now)))
+		ok(env.cli("finish", str(number), "0")[0] == 2, "an ended job is not finished again")
+		store.action("retry", number)
+		ok(env.cli("finish", str(number), "0")[0] == 2 and "end_code" not in one(number), "a waiting job has no work to finish")
+		store.action("cancel", number)
 
 		# files that come back
 		worker.link.open()

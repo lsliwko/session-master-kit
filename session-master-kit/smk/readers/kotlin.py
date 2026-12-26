@@ -8,6 +8,7 @@ class KotlinReader(LineReader):
     """Identify Kotlin declarations in source order."""
     NAME, LABEL = 'kotlin', 'Kotlin'
     SYNTAX = TRIPLE_QUOTES
+    METHOD_REFS = True
     EXTENSIONS = ('.kt', '.kts')
     MODIFIERS = ('internal', 'open', 'abstract', 'data', 'sealed', 'enum', 'inline', 'suspend', 'override', 'private', 'protected', 'public', 'actual', 'expect')
     PATTERNS = (

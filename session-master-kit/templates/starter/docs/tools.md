@@ -1,5 +1,7 @@
 # Tools
 
+Keywords: scripts, commands, master.py, utilities, usage
+
 ## General tools (part of the Session Master Kit)
 List and use: `session-master-kit/tools/README.md`. Commands: `python3 -I session-master-kit/master.py --help`.
 

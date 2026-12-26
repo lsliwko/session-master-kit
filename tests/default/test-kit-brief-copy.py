@@ -161,7 +161,7 @@ class BriefCopy(unittest.TestCase):
 			result = self.master("release-check", root, "--forbid", "unrelated")
 			self.assertIn("PASS forbidden terms", result.stdout)
 			self.assertEqual(git.call_count, 3)
-			self.assertEqual(git.call_args_list[0].args[0][:3], ["git", "diff", "--check"])
+			self.assertEqual(git.call_args_list[0].args[0][:7], ["git", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "diff", "--check"])
 			self.assertEqual(git.call_args_list[1].args[0][-1], "--cached")
 		with patch("subprocess.run", side_effect=[clean, clean, listing]):
 			result = self.master("release-check", root, "--forbid", "private FIXTURE", expected=1)

@@ -11,7 +11,8 @@ from smk.session.home import P
 from smk.base import platform_compat as PC
 
 
-LOCK_WAIT = None	# seconds lock_ex waits; None = state_files.COMMAND_WAIT, master.main() sets HOOK_WAIT for the hook commands
+LOCK_WAIT = float(os.environ.get("SESSION_MASTER_LOCK_WAIT") or 0) or None	# seconds lock_ex waits; None = state_files.COMMAND_WAIT.
+# The dashboard sets the variable for its commands, master.main() sets HOOK_WAIT for the hook commands.
 
 
 def lock_ex(f, wait=None, *, record=True):

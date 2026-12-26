@@ -40,7 +40,7 @@ def live_snapshot():
 
 def _with_proc_table(build):
 	"""BUILD() with one process-table read for all its PID lookups and one task replay per ledger state."""
-	with once.reads(), facts_cache.on():
+	with once.reads(files=True), facts_cache.on():
 		if hasattr(shared.M, "proc_table_snapshot"):
 			with shared.M.proc_table_snapshot():
 				return build()

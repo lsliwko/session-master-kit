@@ -240,7 +240,7 @@ class PluginDrift(unittest.TestCase):
 					stack.enter_context(patch.object(claim, name))
 				claim.master_lock.take_lock.return_value = (123, 1, "fixture", [])
 				claim.inbox.read_inbox.return_value = ([], 0)
-				services = {name: Mock() for name in ("machine_runs", "ledger", "maintenance")}
+				services = {name: Mock() for name in ("machine_runs", "ledger", "maintenance", "handover")}
 				stack.enter_context(patch.object(claim, "_submod", side_effect=services.get))
 				stack.enter_context(patch.multiple(claim.home, PROJECT=str(self.root), KIT_DIR=str(self.kit),
 				                                   CONFIG={}, STATE=str(self.record.parent)))

@@ -162,6 +162,7 @@ class Watch:
 		self.own_seen = {}
 		self.collect = None	# seconds; None = GROUP
 		self.busy = None	# () -> the master is at work
+		self.stopped_by = None	# (registry row of an ended run) -> the line of the queued jobs it stops
 		self.before = None	# (reported jobs) -> prints the unread posts, ahead of the report
 		self.quiet_since = None
 		self._files = {}	# status file -> (stamp, run, lines)
@@ -292,7 +293,7 @@ class Watch:
 				text = head + "process gone without a STATUS line%s" % ("" if rc is None else " (exit %s)" % rc) \
 					+ ("\n  last line: " + _shown(before) if before else "")
 				kind = "alarm"
-			text += report_of(e)
+			text += report_of(e) + (self.stopped_by(e) if self.stopped_by else "")
 			if left:
 				text += "\n  %d message(s) of the master never reached it (master.py agent-tell %s --list)" % (left, job)
 			if lost:

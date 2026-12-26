@@ -56,6 +56,8 @@ def event_hook():
 			common._record_native_stop(data)
 		except Exception:
 			pass
+	if name == "PreCompact" and not P.hook_agent_id(data):
+		_submod("handover").auto_refresh(data)
 	if name == "PreCompact" and P.protocol_has(proto, "precompact") and not data.get("agent_id"):
 		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: no compaction before the handover is rewritten
 		if reasons:

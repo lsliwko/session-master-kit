@@ -418,6 +418,17 @@ def _facts_step(now):
 		print("facts: not collected (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
 
 
+def _keywords_step(now):
+	"""The task loop's part of the Keywords lines of the documents (smk.search.doc_keywords); a failure never stops the round."""
+	try:
+		from smk import project
+		from smk.search import doc_keywords
+		doc_keywords.loop_step(project.current, M.STATE, M._submod("ledger"),
+		                       lambda text, key: M.post("keywords", text, quiet=True, project_id=key), now)
+	except (Exception, SystemExit) as ex:
+		print("keywords: not checked (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
+
+
 def _close_idle_step(now):
 	"""Once a day close the questions which are finished; return a line naming them, or None. A failure never stops the round."""
 	try:
@@ -446,6 +457,7 @@ def loop_step(now=None):
 	except Exception:
 		pass
 	_facts_step(now)
+	_keywords_step(now)
 	closed = _close_idle_step(now)
 	conf = settings()
 	if not conf["enabled"]:

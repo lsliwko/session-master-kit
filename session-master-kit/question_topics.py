@@ -51,7 +51,7 @@ def _task_topics(bucket):
 	        if ledger.q_field(e, "Topic") and _bucket(ids.get(("t", str(ledger.t_num(e)))), ledger.q_field(e, "Project")) == bucket}
 
 
-def reuse(label, project_id, project, allow_new=False):
+def reuse(label, project_id, project, allow_new=False, *, warn=False):
 	"""The spelling a topic given on the command line is stored with. An unknown label of a project that has topics is
 	refused unless ALLOW_NEW. Writes made on the dashboard page do not come here."""
 	if not label:
@@ -65,12 +65,38 @@ def reuse(label, project_id, project, allow_new=False):
 	same = [topic for topic in counts if _fold(topic) == _fold(label)]
 	if same:
 		return max(same, key=counts.get)
-	if allow_new or not counts:
+	if not counts:
 		return label
-	ranked = sorted(counts, key=lambda t: (-difflib.SequenceMatcher(None, _fold(label), _fold(t)).ratio(), -counts[t], t))
+	scores = {t: difflib.SequenceMatcher(None, _fold(label), _fold(t)).ratio() for t in counts}
+	ranked = sorted(counts, key=lambda t: (-scores[t], -counts[t], t))
+	if allow_new:
+		if warn and scores[ranked[0]] >= 0.8:
+			print('WARNING: new topic "%s" is similar to %s (questions: %d).' % (label, ranked[0], counts[ranked[0]]), file=sys.stderr)
+		return label
 	raise KitError('The project has no topic "%s". Nothing was changed. Its topics (questions), closest first:\n%s\n'
 	               "REUSE one of these: too many topics make the list useless. Only if NONE of them fits, repeat the command with --new-topic."
 	               % (label, "\n".join("  %s (%d)" % (t, counts[t]) for t in ranked)))
+
+
+def merge(old, new, project):
+	"""Move the active questions of one exact label in one revision-checked ledger append."""
+	ledger = M._submod("ledger")
+	old, new = topic_arg(old), topic_arg(new)
+	if not old or not new or old == new:
+		raise KitError("Choose two different, nonempty topics.")
+	threads = ledger.question_threads(ledger.ledger_events(False))
+	bucket = _bucket(None, project)
+	counts = _counts(threads, bucket)
+	if old not in counts or (new not in counts and new not in _task_topics(bucket)):
+		raise KitError("Choose existing topics of this project. See q-topic --project NAME.")
+	if old in _counts(ledger.question_threads(ledger.archived_question_events()), bucket):
+		raise KitError("The source topic includes archived questions. Their topics cannot be changed.")
+	changes = [{"kind": "q", "id": n, "event": "set", "topic": new, "_revision": thread["revision"], "topic_merge": True}
+	           for n, thread in threads.items() if thread["topic"] == old and _bucket(thread.get("project_id"), thread["project"]) == bucket]
+	ledger.ledger_append(changes)
+	ledger.write_view("q")
+	ledger.write_view("t")
+	return f'Merged {len(changes)} questions from "{old}" into "{new}".'
 
 
 def hint(threads, thread, limit=5):
@@ -684,14 +710,28 @@ def refresh(events, saved=(), archived=()):
 			mine, _ = _find(rows, key, was)
 			if mine and mine[0] != _index(key) and rows[mine[0]].get("enabled"):
 				_sync(rows, mine[0], key, was)
+		merged = {int(ev["id"]) for ev in saved if ev.get("topic_merge")}
 		affected, renamed = set(), set()
 		for n in sorted(ids):
 			old, new = _key(previous.get(n)), _key(after.get(n))
 			affected.update(key for key in (old, new) if key)
 			# An edit to a new label renames the topic when no other conversation retains it. Only settings of its own stop that.
-			if old and new and old != new and old[0] == new[0] and old not in now and len(now[new]) == 1:
-				mine, _ = _find(rows, old, was)
-				if mine and old not in renamed and _index(new) not in _find(rows, new, now)[0]:
+			if not (old and new and old != new and old[0] == new[0] and old not in now) or old in renamed:
+				continue
+			mine, _ = _find(rows, old, was)
+			if n in merged:
+				# Retire the old label before refresh can publish an empty group. Keep a live destination's file.
+				renamed.add(old)
+				target, _ = _find(rows, new, now)
+				if mine:
+					if target and rows[target[0]].get("enabled"):
+						for index in mine:
+							rows[index]["enabled"] = False
+					else:
+						_put(rows, _index(new), rows.pop(mine[0]))
+					_save(rows)
+			elif len(now[new]) == 1:
+				if mine and _index(new) not in _find(rows, new, now)[0]:
 					_put(rows, _index((_pair(mine[0])[0], new[1])), rows.pop(mine[0]))
 					_save(rows)
 					renamed.add(old)

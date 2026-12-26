@@ -19,10 +19,10 @@ def get_log(ctx, query):
 def post_action(ctx, body, handler=None):
 	api_core._require_server(ctx, handler, body)
 	name = body.get("action")
-	if name not in ("cancel", "retry", "first", "pause_machine", "resume_machine", "pause", "resume"):
+	if name not in ("cancel", "retry", "first", "pause_machine", "resume_machine", "pause", "resume", "move", "hold", "release"):
 		raise api_core.ApiError(400, "bad_request", "unknown action")
 	try:
-		return 200, {"message": store.action(name, body.get("job"), body.get("machine"))}
+		return 200, {"message": store.action(name, body.get("job"), body.get("machine"), body.get("where"))}
 	except ValueError as ex:
 		raise api_core.ApiError(409, "conflict", str(ex))
 	except OSError:

@@ -8,6 +8,48 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.6.0 - 2026-12-26
+
+### Added
+
+- Keywords line of documents: the rules, brief, handover and starter templates ask for `Keywords: a, b, c` in every `.md` and `.txt` file below `docs/`. `doc-search.py keywords [--check] [--changed]` lists those without a good line as `path:line: warning: text`; the task loop keeps one task per project and reminds the master once a day until none is left; after a new document without the line the after-tool hook says so once. Setting `doc_keywords`. Editor tasks for VS Code in `templates/ide/`.
+- Start queue for agent jobs: `queue agent JOB BRIEF --task N --when LIST` hands a job in, and the queue service starts it once its conditions hold and load, memory, disk, number of agents and quota allow it. `queue next` reminds the master once; `queue status --agents` says why each one waits; `queue move`, `hold` and `release` change order and holds. Off until `machine.agents.enabled` is set.
+- The panel Machines and queue lists waiting agent jobs and reminders under Next agents, with buttons for order, hold and removal. The word "stop" in the user's message to the master holds the waiting agent jobs.
+- `agent-run --check`: only the checks before a start (exit 0, 2 refused, 4 no quota now).
+- `batch fit [PATCH...]`: whether finished patches fit the project and each other (conflicts, join order, patches made on top of others, removed or renamed names that another patch uses); the task loop runs it when a listed patch file changed.
+- `query "SELECT ..."`: read-only SQL on a copy of the records, with promised views, `--json`, `--csv`, `--views` and limits on time, rows and size. Paths are shortened, keys and e-mail addresses masked.
+- `doc-search.py vectors export PROJECT FILE` and `vectors import FILE`: the cached embeddings of one project move to another computer in one checked file; a project set `private` is refused.
+- `q-topic --merge OLD NEW [--project NAME]` moves a project's questions to an existing topic in one ledger write, and automatic decision exports follow. `q-add --new-topic` warns when a similar topic exists.
+- `handover-refresh --add-block` keeps a short summary of agents, questions, blocked or paused tasks and services in the handover, refreshed at claim, turn end and before compaction.
+- The brief template lists the kinds of fault that reviews find most often, for jobs that write code.
+- `code-search.py def|callers|refs|uses` take several names; the output is grouped by name.
+- `code-search.py uses NAME` lists the places that use a field or constant, with the method around each.
+- After a broad grep for a class or method of the code index, the after-tool hook names the matching index command: at most once per name and three times per session, and not for plain text, logs or documents.
+- `code-search.py --project KEY` also works with `SESSION_MASTER_SEARCH_COPY`.
+- After an edit of a `.py` or `.json` file, `post-hook` and `context-cap-hook.py` parse it and report a syntax error, else nothing (not for JSON with comments). Only files of the project, of a registered project or of the agent's own work folder and copy are read, at most 1 MiB per call (skipped files are named). The Claude and Codex hook templates run `post-hook` after edits; upgrade: merge that entry, or nothing to do where `context-cap-hook.py` is installed. The installer adds no hook that a group without a matcher or with a broader one already runs.
+
+### Changed
+
+- Fewer file checks: `t-list`, `status-all` and the dashboard list each status folder once.
+- Size warnings for the handover name the longest paragraphs.
+- Clean-up of finished agents' folders is faster: kept folders are no longer read through, `sweep-work --dry-run` prints each folder as it is decided, and one round of the task loop removes at most `work_sweep.per_round` (25) folders.
+- `code-search.py refs` prints `file:line` and the enclosing method; `--source` (`-s`) adds the source line.
+- The first search on a working copy takes over the whole index file of the project (also while it is being written) and reads only what differs.
+- The dashboard server keeps up to 128 connections waiting (was 5).
+- The kit's git calls, the agents' launcher included, pass `-c core.fsmonitor=false -c safe.bareRepository=explicit`: no monitor program named by a repository runs, and a bare repository is not picked up from the current folder.
+
+### Fixed
+
+- A message that a running agent did not read before its run ended starts one follow-up run, or the master is told that it was NOT delivered.
+- A follow-up run started for messages no longer empties or replaces the job's `report.md`; its closing message is in `final.md`.
+- Imported questions without a project line show their topics in question views and decision lists.
+- Job queue: a job that only held room for work run elsewhere was shown as cancelled with exit code 130 when that work ended. `queue finish ID CODE` ends it as done or failed with the work's exit code.
+- Dashboard: a save that fails because the writer is busy, the connection is lost or the server answers 502, 504 or 503 (not `unavailable`) is sent again after 1 s and 3 s, then offers "Try again". One request id per save makes the server write it once, also after a restart. A resend older than the kept records is refused. A task action that meets a busy ledger answers `503 busy` after 5 s instead of running into its time limit.
+- A working copy is searched with the project whose files it holds. A copy that matches no project is refused with the reason, instead of an empty answer.
+- `callers` lists method references (`X::name`, Java and Kotlin); `X::new` counts as `new X`.
+- `def` gives the line of a Java declaration, not of its annotation.
+- `hier` lists the classes that extend or implement a class from a library.
+
 ## 15.5.1 - 2026-12-26
 
 ### Fixed
@@ -25,6 +67,7 @@ Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases befo
 ### Upgrade notes
 
 - Restart a running queue service (`master.py queue stop`, then `queue start`) and the dashboard.
+- Empty the job queue (`queue status`) before going back to 15.5.1: that version does not know the agent jobs and reminders of the queue.
 
 ## 15.5.0 - 2026-12-26
 

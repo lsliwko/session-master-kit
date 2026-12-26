@@ -239,7 +239,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 			entry["added"] = prev[0].get("added", entry["added"])
 			# A task link updates the same run. Keep the launch evidence used by model resolution and liveness checks.
 			for key in ("manual_devices", "agent_run", "launcher_pid", "launcher_lstart", "worker_pid", "worker_lstart", "worker_exit",
-			            "worker_rc", "worker_seconds", "worker_tokens", "pending_history", "external", "log", "followup_from", "requested_model", "observed_model", "launch_effort", "observed_effort"):
+			            "worker_rc", "worker_seconds", "worker_tokens", "pending_history", "external", "log", "followup_from", "followups", "requested_model", "observed_model", "launch_effort", "observed_effort"):
 				if key in prev[0]:
 					entry[key] = prev[0][key]
 			if entry.get("external") or entry.get("agent_run") or run_id:

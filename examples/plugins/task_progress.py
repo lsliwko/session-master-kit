@@ -1703,9 +1703,19 @@ def _loop_tasks(titles, rows, now, stall_seconds=1200, agents=None, project_dir=
 	return {"pending": [tid for _, tid in sorted(pending)], "stalled": sorted(stalled), "unclosed": sorted(unclosed)}
 
 
+def _queued_tasks():
+	"""Tasks with an agent job in the start queue: a queued task is not free."""
+	try:
+		from smk.jobqueue import store
+		from smk.session import home
+		return {j["task"] for j in store.load()["jobs"] if j["kind"] == "agent" and j["state"] not in store.FINAL and j["state_dir"] == home.STATE}
+	except Exception:	# no queue on this computer
+		return set()
+
+
 def _busy_tasks(agents, project_dir):
-	"""Tasks reserved for a current or interrupted run need a decision before another start."""
-	return {t for e in agents if _facts(e, project_dir)["state"] not in ("DONE", "ARCHIVED", "ORPHANED") for t in _tasks_of(e)}
+	"""Tasks reserved for a current, queued or interrupted run need a decision before another start."""
+	return _queued_tasks() | {t for e in agents if _facts(e, project_dir)["state"] not in ("DONE", "ARCHIVED", "ORPHANED") for t in _tasks_of(e)}
 
 
 def _agents_done_tasks(titles, rows, agents, project_dir):

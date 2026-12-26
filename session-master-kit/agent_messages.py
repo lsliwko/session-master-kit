@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+from smk.agents import mailbox
 from smk.base.errors import KitError
 
 M = globals().get("M")
@@ -29,7 +30,7 @@ def _route(entry):
 	target = host.agent_message_target(entry) if host and "agent_run" not in entry else None
 	if target:
 		return dict(mode="live", tool=target[0], argument=target[1], target=target[2])
-	if "launcher_pid" in entry:
+	if "launcher_pid" in entry and entry.get("followups"):	# only a launcher that says it delivers
 		return dict(mode="followup", tool="", target="", automatic=True)
 	return dict(mode="followup", tool="", target=entry.get("agent_id") or "")
 
@@ -142,12 +143,44 @@ def pending_followups(job, run):
 	        and (r["job"], r["run_id"]) == (job, run)]
 
 
+def followups(job, run, work):
+	"""-> what reached no agent in the run RUN: its queued messages, then the leftovers of the mailbox in WORK (claimed)."""
+	rows = pending_followups(job, run)
+	if work:
+		box = mailbox.box_of(work)
+		token = (_entry(job) or {}).get("mail_run") or mailbox.run_of(box)
+		rows += [dict(r, run_id=run, job=job) for r in mailbox.carry(box, token)]
+	return rows
+
+
+def followup_refusal(rc, entry):
+	"""-> why no follow-up run may carry messages after the run of ENTRY that ended with RC, else ""."""
+	if rc:
+		return f"Provider exited with code {rc}."
+	if not entry.get("agent_id"):
+		return "The run did not report a resumable session ID."
+	status = M.status_last(entry).upper().split()
+	if entry.get("archived") or status[:2] in (["STATUS:", "STOPPED"], ["STATUS:", "CANCELLED"]):
+		return "The agent was stopped or archived."
+	return ""
+
+
 def finish_followups(rows, reason=""):
-	"""Record the launcher outcome without depending on the current master session."""
-	if rows:
+	"""Record the launcher outcome without depending on the current master session; tell the master what did not arrive."""
+	queued = [r for r in rows if "id" in r]
+	if queued:
 		M._submod("ledger").ledger_append(
-			[dict(kind="agent_message", event="failed" if reason else "forwarded", id=r["id"], reason=reason) for r in rows],
+			[dict(kind="agent_message", event="failed" if reason else "forwarded", id=r["id"], reason=reason) for r in queued],
 			automatic_receipt=True)
+	mailbox.settle([r for r in rows if "mail" in r], not reason)
+	if rows and reason:
+		job = rows[0]["job"]
+		try:
+			M.post("launcher", f"{len(rows)} message(s) to agent {job} NOT delivered. {reason} "
+			       f"See python3 -I {M.KIT_REL}/master.py agent-tell {job} --list and agent-message list {job}.",
+			       quiet=True, project_id=M.agent_project(job) or "home")
+		except OSError as exc:
+			print(f"agent message: {len(rows)} not delivered to {job}, inbox unavailable: {exc}")
 
 
 def _hint(n, mode, job, automatic=False):

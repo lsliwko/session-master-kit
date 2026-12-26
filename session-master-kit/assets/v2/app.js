@@ -566,13 +566,67 @@ class ApiFailure extends Error {
   constructor(status, code, message, dropped = []) { super(message); this.status = status; this.code = code; this.dropped = dropped; }
 }
 
-const READ_TIMEOUT_MS = 30000;	// a read that has not finished (headers and body) by then is aborted; writes are never timed out or retried
+const READ_TIMEOUT_MS = 30000;	// a read that has not finished (headers and body) by then is aborted
+const WRITE_TIMEOUT_MS = 60000;
+const SAVE_WAITS_MS = [1000, 3000];	// before the second and the third try of a save
 const STATS_TIMEOUT_MS = 90000;	// the statistics phase of a refresh can read every transcript on a cold start
 
-async function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEOUT_MS) {
+// A read and the timing log are sent once; every other request is a save.
+function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEOUT_MS) {
+  if (method === 'GET' || path === '/perf') return request(method, path, body, keepalive, timeoutMs);
+  return save(method, path, body, keepalive);
+}
+
+// The request id of a save that got no answer, by request: sent again, the server writes it once.
+const heldIds = new Map();
+let saveUi = null;	// the page's note and "Try again" message
+// `unavailable` can follow a write, so it is never sent again.
+const passingFailure = (e) => e.code === 'network' || e.code === 'timeout' || [502, 504].includes(e.status) || (e.status === 503 && e.code !== 'unavailable');
+const backgroundSave = (path) => path === '/view-settings' || path.endsWith('/context-limits-seen');
+
+async function save(method, path, body, keepalive) {
+  const route = method + ' ' + path + ' ', key = route + JSON.stringify(body);
+  for (const held of heldIds.keys()) if (held !== key && held.startsWith(route)) heldIds.delete(held);	// changed in between
+  const held = heldIds.get(key);
+  const [id, made] = held || [Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''), performance.now()];
+  heldIds.set(key, [id, made]);
+  let resend = !!held;	// later tries say how old the save is
+  const ui = backgroundSave(path) ? null : saveUi;
+  const button = ui && document.activeElement?.tagName === 'BUTTON' ? document.activeElement : null;
+  ui?.cancel(route);
+  for (;;) {
+    let failure;
+    for (let attempt = 1; attempt <= SAVE_WAITS_MS.length + 1; attempt++) {
+      if (attempt > 1) {
+        ui?.trying(attempt, button);
+        await new Promise((resolve) => setTimeout(resolve, SAVE_WAITS_MS[attempt - 2]));
+      }
+      try {
+        const age = resend ? Math.max(1, Math.round(performance.now() - made)) : 0;
+        resend = true;
+        const data = await request(method, path, body, keepalive, WRITE_TIMEOUT_MS, id, age);
+        heldIds.delete(key);
+        // After another save, an older one that got no answer is a new wish when it is sent again.
+        if (!backgroundSave(path)) for (const held of heldIds.keys()) if (!held.startsWith('PATCH /view-settings ')) heldIds.delete(held);
+        ui?.trying(0, button);
+        return data;
+      } catch (e) {
+        failure = e;
+        if (!passingFailure(e)) { heldIds.delete(key); ui?.trying(0, button); throw e; }
+      }
+    }
+    ui?.trying(0, button);
+    failure.message = 'Saving failed after 3 tries: ' + failure.message;
+    if (!ui || !await ui.ask(route, failure.message)) throw failure;
+  }
+}
+
+async function request(method, path, body, keepalive, timeoutMs, id, age) {
   const init = { method: method, headers: { Accept: 'application/json' }, keepalive: keepalive };
+  if (id) init.headers['X-SMK-Request-Id'] = id;
+  if (age) init.headers['X-SMK-Request-Age'] = String(age);
   if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
-  const control = method === 'GET' && typeof AbortController === 'function' ? new AbortController() : null;
+  const control = typeof AbortController === 'function' && path !== '/perf' ? new AbortController() : null;
   const timer = control ? setTimeout(function () { control.abort(); }, timeoutMs) : 0;
   if (control) init.signal = control.signal;
   try {
@@ -809,6 +863,7 @@ document.addEventListener('alpine:init', function () {
       queue: { data: null, at: 0, error: '', busy: false, request: 0 },	// Machines and queue panel: the last good answer
       tableSort: {}, rowCount: 0,	// header sorting per table; the counter numbers rows without an identity of their own
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
+      saveTry: '', saveFail: null,	// a save being tried again, or one that failed three times
       loop: { rows: null, saved: null, config: null, edits: {}, errors: {}, request: 0 },	// Task Loop panel: rows as edited, as saved, provider switches not saved yet
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
@@ -820,6 +875,7 @@ document.addEventListener('alpine:init', function () {
       async init() {
         if (!window.bootstrap || !window.echarts || !window.Sortable) return;
         if (document.hidden) { measured.waited = true; document.addEventListener('visibilitychange', () => this.init(), { once: true }); return; }
+        this.watchSaves();
         this.versionCheckedAt = performance.now();
         measured.start = measured.waited ? performance.now() : 0;	// a page opened in the background waits from when it is seen
         try { this.meta = await api('GET', '/meta'); } catch (e) { this.toast(e.message, 'danger'); setTimeout(() => this.init(), 5000); return; }	// retry: a failed first load must not leave the page dead
@@ -1477,6 +1533,23 @@ document.addEventListener('alpine:init', function () {
       },
 
       // ---- feedback ----
+      // The running try shows on the pressed button and in a quiet note. After the third failure the text stays where it is,
+      // the other buttons work again and the message offers another round.
+      watchSaves() {
+        saveUi = {
+          trying: (attempt, button) => {
+            this.saveTry = attempt ? 'Saving, try ' + attempt + ' of 3' : '';
+            if (attempt) button?.setAttribute('data-saving', 'try ' + attempt + ' of 3'); else button?.removeAttribute('data-saving');
+          },
+          ask: (route, text) => new Promise((resolve) => {
+            this.saveFail?.answer(false);
+            const busy = this.busy;
+            this.busy = false;
+            this.saveFail = { route, text, answer: (again) => { this.saveFail = null; if (again) this.busy = busy; resolve(again); } };
+          }),
+          cancel: (route) => { if (this.saveFail?.route === route) this.saveFail.answer(false); },
+        };
+      },
       // Same text = one message with a count. Errors stay until closed; success messages go away after 6 s.
       toast(text, kind) {
         kind = kind || 'success';
@@ -1643,7 +1716,7 @@ document.addEventListener('alpine:init', function () {
         const [label, tone] = QUEUE_RESULTS[job.state] || [cap(job.state), 'bg-secondary-lt'];
         return [job.state === 'failed' && job.exit_code != null ? label + ' (code ' + job.exit_code + ')' : label, tone];
       },
-      queueMachineName(name) { const m = this.queue.data?.machines.find((x) => x.name === name); return m?.label || name || ''; },
+      queueMachineName(name) { if (name === '@agents') return 'agents'; const m = this.queue.data?.machines.find((x) => x.name === name); return m?.label || name || ''; },
       // The reason of a machine, or those of a waiting job ("Label: reason; ..."), with two decimals in every measured number.
       // The free disk and the total memory are the card's own values: the text has them rounded. Load and free memory arrive with two
       // decimals, rounded as on the card.
@@ -1698,6 +1771,20 @@ document.addEventListener('alpine:init', function () {
         else if (this.onScreen('queue')) await this.loadQueue();
         else this.shownPanels = (this.shownPanels || []).filter((id) => id !== 'queue');
         this.queue.busy = false;
+      },
+      // The agent jobs and reminders that wait ("Next agents").
+      queueAgentFacts(row) {
+        const facts = ['#' + row.id];
+        if (row.project) facts.push(row.project);
+        if (row.task != null) facts.push('T' + row.task);
+        if (row.providers?.length) facts.push(row.providers.join(' or '));
+        return facts.join(' · ');
+      },
+      queueAgentHeld(row) { return String(row.why || '').startsWith('held: '); },
+      queueAgentWhy(row) { return String(row.why || '').replace(/^./, (c) => c.toUpperCase()) + (this.queueAgentHeld(row) && !row.by_hand ? '. The master must release it.' : ''); },
+      removeAgent(row) {
+        this.askConfirm('Remove from the queue?', '"' + row.title + '" leaves the queue.', 'Remove', () => this.queueAction('cancel', { job: row.id }));
+        this.modal.backLabel = 'Keep it';
       },
       cancelJob(job) {
         const running = job.state !== 'waiting';

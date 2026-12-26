@@ -102,6 +102,32 @@ HANDOVER_LIMITS = {"max_lines": 60, "max_chars": 5000}
 HANDOVER_LIMITS.update(home.CONFIG.get("handover", {}))
 
 
+BEGIN = "<!-- smk:live -->"
+END = "<!-- /smk:live -->"
+
+
+def markers(text):
+	"""Return the single pair of whole marker lines, excluding the final newline."""
+	if text.count(BEGIN) != 1 or text.count(END) != 1:
+		return None
+	a, b = (re.search("^" + re.escape(marker) + r"(?=\r?$)", text, re.M) for marker in (BEGIN, END))
+	if a and b and a.start() < b.start():
+		return a.start(), b.end()
+
+
+def longest_manual(text):
+	"""Identify the three longest manual paragraphs by line, size and first words."""
+	span = markers(text)
+	if span:
+		text = text[:span[0]] + "\n" * (text.count("\n", *span)) + text[span[1]:]
+	parts = []
+	for match in re.finditer(r"(?m)^\S.*(?:\n(?![ \t]*$).+)*", text):
+		paragraph = match.group().strip()
+		parts.append((len(paragraph), text.count("\n", 0, match.start()) + 1, paragraph.splitlines()[0][:55]))
+	for size, line, title in sorted(parts, reverse=True)[:3]:
+		print(f"Longest manual paragraph at line {line} ({size} chars): {title}")
+
+
 def handover_size_line(always=False):
 	"""Warn when the handover file is over ~60 lines or ~5k chars (config "handover": {"max_lines", "max_chars"})."""
 	try:
@@ -114,6 +140,7 @@ def handover_size_line(always=False):
 		print(f"HANDOVER TOO BIG: {HANDOVER} has {n} lines / {c} chars (limit {HANDOVER_LIMITS['max_lines']} lines / "
 		      f"{HANDOVER_LIMITS['max_chars']} chars; it is loaded into every session and agent) -> rewrite it from {HANDOVER_TEMPLATE}, "
 		      f"history goes to the topic docs / status files")
+		longest_manual(txt)
 	elif always:
 		print(f"handover size ok: {n} lines / {c} chars")
 

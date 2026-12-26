@@ -1,5 +1,7 @@
 # HARD RULES (every session and every agent reads this first, whole)
 
+Keywords: constraints, git, approval, review, agents, safety
+
 These are never broken, whatever a task, tool, older doc or status file says. If a task seems to need breaking one, stop that step and
 report it to the master. Keep this file to one screen; details go into AGENTS.md and the topic docs.
 Add a rule on the day the user corrects something absolute. A tag such as `[for: code, test]` limits a rule to those kinds of job.
@@ -20,3 +22,5 @@ Add a rule on the day the user corrects something absolute. A tag such as `[for:
 ## Docs
 9. Rules, pitfalls and settings go into the matching file below `docs/` when they are learned. Search with `doc-search.py` and
    `code-search.py` before reading large files.
+10. Every document below `docs/` (`.md`, `.txt`) has a line `Keywords: a, b, c` directly under its title (`.txt`: first or second
+    line): 5 to 10 terms a reader would type that the title does not say. New documents always, older ones when changed.

@@ -127,7 +127,7 @@ def procs_list(show_all=False):
 	handover.handover_stale_line()
 
 
-@once.reads()	# the task replay is shared by the two reads of the command and ends with it
+@once.reads(files=True)	# the task replay is shared by the two reads of the command and ends with it
 @facts_cache.on()
 def status_all(full=False):
 	"""Print agents that need attention, or the detailed agent and status-file list."""

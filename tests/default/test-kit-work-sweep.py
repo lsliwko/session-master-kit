@@ -180,7 +180,9 @@ for job, what in (("done-old", "REMOVE"), ("running-job", "KEEP"), ("keepme", "K
                   ("orphaned", "KEEP"), ("archived-job", "KEEP"), ("linked", "KEEP"), ("process-inside", "KEEP"),
                   ("has-symlink-inside", "REMOVE")):
 	line = verdict(job)
-	ok(line.startswith(what) and " MB" in line, "dry run: %s -> %s (with size and reason)" % (job, what), line or dry)
+	# a folder kept without a walk has no size
+	ok(line.startswith(what) and (" MB" in line if what == "REMOVE" or job == "recent-change" else " -  " in line),
+	   "dry run: %s -> %s (with size and reason)" % (job, what), line or dry)
 ok("not finished (UNKNOWN)" in verdict("running-job"), "reason: agent not finished", verdict("running-job"))
 ok("keep-list" in verdict("keepme"), "reason: keep-list", verdict("keepme"))
 ok("T1" in verdict("task-open"), "reason: linked task open", verdict("task-open"))
@@ -299,9 +301,9 @@ ok(alive(os.path.join(ROOT, "t-ho")), "a last status HANDOFF keeps the folder in
 agent("locked-1")
 agent("locked-2")
 snippet = ("import os\nreal = m.remove_work_dir\n"
-           "def bad(path, root=None, job=None):\n"
+           "def bad(path, root=None, job=None, **kw):\n"
            "\tif path.endswith('locked-1'):\n\t\traise PermissionError('file is locked')\n"
-           "\treturn real(path, root=root, job=job)\n"
+           "\treturn real(path, root=root, job=job, **kw)\n"
            "m.remove_work_dir = bad\n"
            "print(m._submod('work_sweep').loop_step(now=%r))\n" % (NOW + 300 * 3600))
 rc, out = run(py=snippet)
@@ -309,6 +311,100 @@ ok(rc == 0 and "removed 1 folder(s)" in out and "1 delete(s) failed" in out and 
    and not alive(os.path.join(ROOT, "locked-2")), "a failing delete keeps that folder, the others go, the loop step returns normally", out)
 rc, out = run("sweep-work")
 ok(not alive(os.path.join(ROOT, "locked-1")), "the next sweep tries the kept folder again", out)
+
+# --- rounds: at most per_round removals, the others wait ---
+write_config(per_round=2)
+for n in range(5):
+	agent("round-%d" % n)
+
+
+def rounds(at):
+	"""One loop step at AT; return (its output, the number of round-N folders left)."""
+	out = run(py="print(m._submod('work_sweep').loop_step(now=%r))" % at)[1]
+	return out, sum(alive(os.path.join(ROOT, "round-%d" % n)) for n in range(5))
+
+
+first = rounds(NOW + 400 * 3600)
+ok(first[1] == 3 and "removed 2 folder(s)" in first[0], "a round removes at most per_round folders", first)
+rc, out = run(py="print(m._submod('work_sweep').pending())")
+ok(out.strip() == "True", "the others wait: pending() is true", out)
+later = rounds(NOW + 401 * 3600)
+ok(later[1] == 1, "the next round inside the interval goes on", later)
+later = rounds(NOW + 402 * 3600)
+ok(later[1] == 0, "the last one goes", later)
+rc, out = run(py="print(m._submod('work_sweep').pending())")
+ok(out.strip() == "False", "nothing waits any more", out)
+write_config()
+
+# --- the dry run prints each folder when it is decided ---
+rc, out = run(py="s = m._submod('work_sweep')\n"
+                "seen = []\n"
+                "real = s.decide\n"
+                "def spy(*a, **k):\n"
+                "\tseen.append('decide'); return real(*a, **k)\n"
+                "s.decide = spy\n"
+                "s.run(dry=True, out=lambda line: seen.append('line'))\n"
+                "print(seen.index('line'), seen.count('decide'))")
+first_line, decisions = map(int, out.split()) if rc == 0 else (99, 0)
+ok(rc == 0 and decisions > 1 and first_line == 1, "dry run: the first line is out before the second folder is decided", out)
+
+# --- the audit stops at the first unarchived file, in the order of the paths; kept folders are not walked for their size ---
+audit_dir = agent("audit-job", files=("x.txt",))
+os.makedirs(os.path.join(audit_dir, "a"))
+for rel in ("a/z.py", "a.py", "b.py"):
+	open(os.path.join(audit_dir, rel), "w").write("unique " + rel)
+os.makedirs(os.path.join(audit_dir, "c"))
+open(os.path.join(audit_dir, "c", "late.py"), "w").write("unique late")
+age(audit_dir, 4)
+rc, out = run(py="import os\n"
+                "s = m._submod('work_sweep')\n"
+                "ctx = s.Context()\n"
+                "walked, listed = [], []\n"
+                "real_scan, real_list = s._scan, os.scandir\n"
+                "def scan(p): walked.append(p); return real_scan(p)\n"
+                "def scandir(p='.'): listed.append(str(p)); return real_list(p)\n"
+                "s._scan, os.scandir = scan, scandir\n"
+                "print(s.decide(ctx, 'work', 'audit-job', %r)[1])\n"
+                "print(len(walked), sum(x.endswith(os.sep + 'c') for x in listed))" % audit_dir)
+ok(out.splitlines()[0:1] == ["unarchived artifact: a.py"], "audit: the first path in string order is named (a.py before a/z.py)", out)
+ok(out.splitlines()[1:] == ["0 0"], "a folder kept by the audit is not walked further", out)
+
+# --- --disposable never touches a folder inside the grace time ---
+grace = agent("grace-dispo", ended_days=3, file_days=4)
+os.makedirs(os.path.join(grace, "scratch"))
+open(os.path.join(grace, "u.py"), "w").write("unique")
+open(os.path.join(grace, "scratch", "data.bin"), "w").write("x")
+age(grace, 4)
+open(os.path.join(grace, "late.txt"), "w").write("later")
+json.dump(dict(json.load(open(CONF)), work_sweep={"disposable": ["scratch"]}), open(CONF, "w"))
+rc, out = run("sweep-work", "--dry-run", "--disposable")
+ok(rc == 0 and "grace-dispo" not in out, "--disposable: a recently changed folder with an unarchived file is left alone", out)
+age(grace, 4)
+rc, out = run("sweep-work", "--dry-run", "--disposable")
+ok(rc == 0 and "would remove " + os.path.join(grace, "scratch") in out, "--disposable: the same folder after the grace time", out)
+write_config()
+
+# --- the registry lock is not held while results are saved; what changed meanwhile keeps the folder ---
+late = agent("late-change")
+rc, out = run(py="import fcntl, json\n"
+                "s = m._submod('work_sweep')\n"
+                "jr = m._submod('job_results')\n"
+                "real = jr.save\n"
+                "def save(*a, **k):\n"
+                "\twith open(m.GUARD, 'a+') as f:\n"
+                "\t\ttry:\n"
+                "\t\t\tfcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print('lock free'); fcntl.flock(f, fcntl.LOCK_UN)\n"
+                "\t\texcept OSError:\n"
+                "\t\t\tprint('lock held')\n"
+                "\trows = m.read_procs()\n"
+                "\tfor e in rows:\n"
+                "\t\tif e.get('agent') == 'late-change': e['what'] = 'registered again'\n"
+                "\tm.write_procs(rows)\n"
+                "\treturn real(*a, **k)\n"
+                "jr.save = save\n"
+                "print(s._remove_if_finished('late-change', %r))" % late) if os.name == "posix" else (0, "lock free recheck")
+ok("lock free" in out, "results are saved without the registry lock", out)
+ok("recheck" in out and alive(late), "an entry changed during the save keeps the folder", out)
 
 # --- master only, usage ---
 rc, out = run("sweep-work", "--bogus")

@@ -55,3 +55,7 @@ Agents: write the line `Hard rules read: docs/hard-rules.md` at the top of your 
     - `docs/memory/`: lasting notes
     - `tools/agents/` (start, watch and record agents), `tools/build/`, `tools/release/`, `tools/test/`, `tools/search/`, `tools/checks/` (read-only checks), `tools/maintenance/` (clean-up, disk, repairs), `tools/jobs/T1234-short-name/` (scripts made for one task only). Nothing loose in `tools/`; each folder has a line in `docs/tools.md`.
     A project may add its own folders, each with a line in `docs/index.md` or `docs/tools.md`. New files follow this at once. Existing files move only after the user's yes, together with every link and caller; nothing is deleted in a move.
+23. KEYWORDS LINE IN EVERY DOCUMENT OF docs/: `Keywords: a, b, c` directly under the title of a `.md` file (after front matter), in the
+    first or second line of a `.txt` file. 5 to 10 terms a reader would type that the title does not say: other names, tool and command
+    names, error texts, abbreviations; no filler, no sentences. Every new document; an existing one when it is changed.
+    Check: `python3 -I session-master-kit/doc-search.py keywords --check`.

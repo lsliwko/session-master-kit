@@ -88,11 +88,21 @@ try {
     check('P04 a warn value below skip is refused and the field shows the saved one', now.warn_below_pct === 95 && await a.value('#quota-warn') === '95' && /Skip below/.test(await a.toasts()), JSON.stringify(now) + await a.value('#quota-warn'));
   });
   await group('P11 unreachable', async () => {
+    const offline = (on) => a.send('Network.emulateNetworkConditions', { offline: on, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    const asked = async () => { for (let i = 0; i < 40 && !await a.js(`!!${APP}.saveFail`); i++) await sleep(250); return a.js(`${APP}.saveFail?.text || ''`); };
+    const press = async (text) => { await a.js(`[...document.querySelectorAll('[x-show=saveFail] button')].find(b => b.textContent === '${text}').click()`); await sleep(900); };
     await a.clear();
-    await a.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await offline(true);
     await a.type('#quota-warn', '96');
-    await a.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    check('P11 the field shows the saved value when the server is not reached', await a.value('#quota-warn') === '95' && /not saved/.test(await a.toasts()), await a.value('#quota-warn'));
+    let text = await asked();
+    check('P11 after three tries the page asks and the typed value stays', /Saving failed after 3 tries/.test(text) && await a.value('#quota-warn') === '96', text + await a.value('#quota-warn'));
+    await press('Dismiss');
+    check('P11 the field shows the saved value when the server is not reached', await a.value('#quota-warn') === '95' && /not saved/.test(await a.toasts()), await a.value('#quota-warn') + await a.toasts());
+    await a.type('#quota-warn', '96');
+    text = await asked();
+    await offline(false);
+    await press('Try again');
+    check('P11 Try again saves the typed value', (await settings()).quota_thresholds.warn_below_pct === 96 && await a.value('#quota-warn') === '96', text + await a.value('#quota-warn'));
   });
   await group('P09 typed text', async () => {
     await a.type('#quota-warn', '97', true);

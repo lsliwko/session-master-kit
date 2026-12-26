@@ -7,6 +7,7 @@ from smk.base import timefmt
 from smk.ledger import host
 from smk.ledger import store
 from smk.ledger import entries
+from smk.ledger.entries import _with_topic
 from smk.ledger import format
 from smk.ledger import timing
 from smk.ledger import token_sums
@@ -271,6 +272,8 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 			state[n] = "open"
 			if ev.get("raw"):	# imported entry kept verbatim (ledger_import)
 				blocks[n] = ev["raw"]
+				if kind == "q" and ev.get("topic") and not entries.q_field(blocks[n], "Topic"):
+					blocks[n] = _with_topic(blocks[n], ev["topic"])
 				if ev.get("raw_closed"):
 					rawc.add(n)
 		elif kind == "q" and e == "reply" and n in waiting and n not in author_ids and item_facts._asks_author(ev):
@@ -523,12 +526,6 @@ def q_attached_pictures(e):
 	except ValueError:
 		return []
 	return [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else []
-
-
-def _with_topic(block, topic):
-	"""Replace or clear the topic in the Markdown view."""
-	block = re.sub(r"(?m)^- Topic: .*\n", "", block, count=1)
-	return block.replace("\n", "\n- Topic: " + topic + "\n", 1) if topic else block
 
 
 def _with_pictures(block, paths, replace=False):

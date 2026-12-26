@@ -205,6 +205,15 @@ def q_field(e, name):
 	return m.group(1).strip() if m else ""
 
 
+def _with_topic(block, topic):
+	"""Replace or clear the topic in the Markdown view."""
+	block = re.sub(r"(?m)^- Topic: .*(?:\n|$)", "", block, count=1)
+	if not topic:
+		return block
+	heading, _, body = block.partition("\n")
+	return heading + "\n- Topic: " + topic + "\n" + body
+
+
 def _question_text(e, field="Question"):
 	"""Read the Question or Answer field, including indented continuation lines."""
 	m = re.search(r"(?m)^- " + field + r": (.*(?:\n[ \t].*)*)", e)

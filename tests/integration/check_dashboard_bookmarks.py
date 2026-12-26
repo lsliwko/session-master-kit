@@ -25,7 +25,7 @@ const later = [];
 function openPage(tasks) {
   const page = { calls: [], reply: null, parts: {}, read: null, late: null };	// read: data of a GET as the server has it when asked; late: a promise that holds the answer back
   const ctx = {
-    console, setTimeout: (f, ms) => { later.push(setTimeout(f, ms)); return later.at(-1); }, clearTimeout, setInterval() {}, addEventListener() {},
+    console, performance, setTimeout: (f, ms) => { later.push(setTimeout(f, ms)); return later.at(-1); }, clearTimeout, setInterval() {}, addEventListener() {},
     URLSearchParams, URL, TextEncoder, AbortController, crypto: globalThis.crypto, MutationObserver: class { observe() {} },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, location: { hash: '', reload() {} }, navigator: {},
     document: { hidden: false, activeElement: null, documentElement: { dataset: { bsTheme: 'dark' } },
@@ -210,11 +210,12 @@ async function main() {
   check('dialog star of a completed task: its row follows', [stars(12), p.all(DONE_STAR).map(s => s.text)], [[false, false], ['☆', '☆', '☆', '★', '★']]);
   p.app.modal.task = task(1);
   p.reply = 'T1 not saved. The writer is busy. Try again shortly.';
+  const shown = 'Saving failed after 3 tries: ' + p.reply;
   await click(p.all(OPEN_STAR)[0]);
-  check('failed save: nothing changes, the dialog shows why', [stars(1), p.app.modal.error, p.app.busy], [[false, false], p.reply, false]);
+  check('failed save: nothing changes, the dialog shows why', [stars(1), p.app.modal.error, p.app.busy], [[false, false], shown, false]);
   p.app.modal = { kind: null };
   await click(p.all(OPEN_STAR)[0]);
-  check('failed save without a dialog: a message stays', [stars(1)[0], p.app.toasts.at(-1).kind, p.app.toasts.at(-1).text], [false, 'danger', p.reply]);
+  check('failed save without a dialog: a message stays', [stars(1)[0], p.app.toasts.at(-1).kind, p.app.toasts.at(-1).text], [false, 'danger', shown]);
   p.reply = null;
   p.app.busy = true;
   check('no second save while one runs', [await click(p.all(OPEN_STAR)[0]), p.all(OPEN_STAR)[0].disabled, p.all(DONE_STAR)[0].disabled], [[], true, true]);

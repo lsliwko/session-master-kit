@@ -841,6 +841,24 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <template x-for="id in (m.running || [])" :key="id"><div class="small mt-1" data-running x-text="'Running: ' + (queueJob(id)?.title || 'job ' + id) + (queueJob(id)?.started ? ' · ' + queueElapsed(queueJob(id).started) : '')"></div></template>
         </section></template>
       </div>
+      <template x-if="queue.data.agents?.rows.length"><section class="mb-3" data-queue-agents>
+        <h4 class="mb-2">Next agents</h4>
+        <div class="alert alert-warning py-2" role="status" data-agents-held x-show="queue.data.agents.hold" x-text="'All agent jobs are held: ' + queue.data.agents.hold + '. The master must release them.'"></div>
+        <template x-for="(row, i) in queue.data.agents.rows" :key="row.id"><div class="queue-job d-flex flex-wrap gap-2 align-items-start py-2 border-bottom" :data-agent-row="row.id">
+          <div class="queue-job-text text-break">
+            <div><span class="badge bg-secondary-lt" x-show="row.kind === 'next'" title="Wakes the master with this text when its conditions hold; it starts nothing">Reminder</span> <span data-title x-text="row.title"></span></div>
+            <div class="small text-secondary" data-facts x-text="queueAgentFacts(row)"></div>
+            <div class="small" data-agent-why x-text="queueAgentWhy(row)"></div>
+          </div>
+          <div class="btn-list ms-auto">
+            <button type="button" class="btn btn-sm" data-up :disabled="queueStale() || i === 0" :aria-label="'Up: ' + row.title" @click="queueAction('move', { job: row.id, where: 'up' })">Up</button>
+            <button type="button" class="btn btn-sm" data-down :disabled="queueStale() || i === queue.data.agents.rows.length - 1" :aria-label="'Down: ' + row.title" @click="queueAction('move', { job: row.id, where: 'down' })">Down</button>
+            <button type="button" class="btn btn-sm" data-top :disabled="queueStale() || i === 0" :aria-label="'To the top: ' + row.title" @click="queueAction('move', { job: row.id, where: 'top' })">To the top</button>
+            <button type="button" class="btn btn-sm" data-hold x-show="row.by_hand || !queueAgentHeld(row)" :disabled="queueStale()" :aria-label="(row.by_hand ? 'Release: ' : 'Hold: ') + row.title" @click="queueAction(row.by_hand ? 'release' : 'hold', { job: row.id })" x-text="row.by_hand ? 'Release' : 'Hold'"></button>
+            <button type="button" class="btn btn-sm btn-outline-danger" data-remove :disabled="queueStale()" :aria-label="'Remove: ' + row.title" @click="removeAgent(row)">Remove</button>
+          </div>
+        </div></template>
+      </section></template>
       <h4 class="mb-2">Queue</h4>
       <div class="text-secondary" data-queue-empty x-show="!queue.data.jobs.length">The queue is empty.</div>
       <template x-for="part in queueSections()" :key="part.id"><section :data-queue-section="part.id" x-show="part.jobs.length">
@@ -1609,6 +1627,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 </div>
 
 <div class="toast-container position-fixed bottom-0 end-0 p-3 smk-toasts">
+  <div class="alert alert-info mb-2 shadow" role="status" x-show="saveTry" x-text="saveTry"></div>
+  <div class="alert alert-danger mb-2 shadow" role="alert" x-show="saveFail">
+    <div class="text-break mb-2" x-text="saveFail?.text"></div>
+    <button type="button" class="btn btn-danger btn-sm" @click="saveFail.answer(true)">Try again</button>
+    <button type="button" class="btn btn-sm" @click="saveFail.answer(false)">Dismiss</button></div>
   <template x-for="t in toasts" :key="t.id"><div class="alert mb-2 shadow d-flex gap-2 align-items-start" :class="'alert-' + t.kind" :role="t.kind === 'danger' ? 'alert' : 'status'">
     <span class="flex-fill text-break" x-text="t.text + (t.count > 1 ? ' (x' + t.count + ')' : '')"></span>
     <button type="button" class="btn-close" aria-label="Dismiss" @click="dismissToast(t.id)"></button></div></template>

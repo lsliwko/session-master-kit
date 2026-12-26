@@ -179,6 +179,35 @@ def _keep_both(base, ours, hunks, style):
 	return None if conflicts else b"".join(merged)
 
 
+def is_applied(target, name):
+	"""True when the patch file NAME is in the folder TARGET: it can be taken back there as a whole, and not be applied again."""
+	target, again = Path(target), True
+	try:
+		for old, new, _, hunks in _file_patches(Path(name).read_bytes()):
+			current = _read(_target_file(target, old or new))
+			data = current and current[0]
+			back, shift = [], 0
+			for start, before, after in hunks:
+				back.append((start + shift, after, before))
+				shift += len(after) - len(before)
+			if (data is None) != (new is None):
+				return False
+			if new is not None:
+				rest = _apply(data, back)
+				if old is None and rest:
+					return False
+			if (data is None) != (old is None):
+				again = False
+			elif old is not None:
+				try:
+					_apply(data, hunks)
+				except PatchError:
+					again = False
+	except (OSError, UnicodeError, PatchError):
+		return False
+	return not again
+
+
 def _plan(target, patches):
 	"""Build the original and resulting file states without modifying the target."""
 	original, result, sources = {}, {}, {}

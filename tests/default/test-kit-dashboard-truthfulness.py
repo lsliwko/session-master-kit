@@ -94,12 +94,12 @@ class RecurringUnavailable(unittest.TestCase):
 
 
 class PageSource(unittest.TestCase):
-	"""The client bounds reads, keeps writes untimed and does not invent progress."""
+	"""The client bounds reads and saves and does not invent progress."""
 
-	def test_reads_are_bounded_writes_are_not(self):
-		"""Only GET gets an abort signal; the timer is cleared in all paths."""
-		api = APP[APP.index("async function api("):APP.index("async function viewDigest(")]
-		self.assertIn("method === 'GET'", api)
+	def test_reads_and_saves_are_bounded(self):
+		"""Every request but the timing log gets an abort signal; the timer is cleared in all paths."""
+		api = APP[APP.index("function api("):APP.index("async function viewDigest(")]
+		self.assertIn("path !== '/perf' ? new AbortController()", api)
 		self.assertIn("init.signal = control.signal", api)
 		self.assertIn("finally { clearTimeout(timer); }", api)
 		self.assertIn("control.signal.aborted", api)	# a body that never finishes is a timeout too

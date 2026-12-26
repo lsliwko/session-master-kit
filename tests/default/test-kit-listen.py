@@ -172,6 +172,10 @@ class Mailbox(Base):
 		return subprocess.run([sys.executable, "-I", str(PROJECT / "session-master-kit" / "master.py")] + list(args), capture_output=True,
 		                      text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8", **env))
 
+	def test_tell_of_a_delivering_launcher(self):
+		mailbox.prepare(self.agent("j", provider="gpt", followups=True)[2])
+		self.assertIn("else in a follow-up run", self.cli("agent-tell", "j", "x").stdout)
+
 	def test_tell_and_read(self):
 		p, _status, work = self.agent("j", provider="gpt")
 		self.assertIn("no mailbox", self.cli("agent-tell", "j", "x").stderr)
@@ -180,6 +184,7 @@ class Mailbox(Base):
 		self.assertIn("only the master", self.cli("agent-tell", "j", "x", SMK_AGENT_JOB="other").stderr)
 		sent = self.cli("agent-tell", "j", "Zürich now")
 		self.assertIn("when the agent next reads", sent.stdout, sent.stderr)
+		self.assertIn("if the run ends first it is NOT delivered", sent.stdout)
 		self.assertIn("Zürich now", self.cli("agent-mail", SMK_AGENT_WORK=str(work)).stdout)
 		self.assertEqual(self.cli("agent-mail", SMK_AGENT_WORK=str(work)).stdout, "")
 		self.assertIn("read by the agent", self.cli("agent-tell", "j", "--list").stdout)
@@ -335,6 +340,48 @@ class Repairs(Base):
 				self.assertRaises(SystemExit) as stop:
 			mail_commands.cmd_agent_tell("agent-tell", ["j", "too late"])
 		self.assertIn("NOT delivered", str(stop.exception))
+		box = mailbox.box_of(work)
+		self.assertEqual(mailbox.carry(box, mailbox.run_of(box)), [])	# what was reported so never arrives later
+
+	def test_carry_leaves_what_someone_else_took(self):
+		box = mailbox.prepare(self.agent("j")[2])
+		mailbox.send(box, "taken")
+		with mock.patch.object(mailbox.os, "rename", side_effect=FileNotFoundError()):
+			self.assertEqual(mailbox.carry(box, mailbox.run_of(box)), [])
+
+	def test_read_before_the_end_is_not_reported_as_lost(self):
+		_p, _status, work = self.agent("j", provider="gpt")
+		box = mailbox.prepare(work)
+		send = mailbox.send
+
+		def read_at_once(*args):
+			name = send(*args)
+			mailbox.take(box, lambda text: None, "x")
+			return name
+		with mock.patch.object(agent_asks, "alive", side_effect=[True, False]), mock.patch("sys.stdout", io.StringIO()) as out, \
+				mock.patch.dict(os.environ, SMK_AGENT_JOB=""), mock.patch.object(mail_commands.master_lock, "master_blocks", return_value=None), \
+				mock.patch.object(mail_commands.mailbox, "send", read_at_once):
+			mail_commands.cmd_agent_tell("agent-tell", ["j", "in time"])
+		self.assertIn("sent to j", out.getvalue())
+
+	def test_carried_messages(self):
+		box = mailbox.prepare(self.agent("j")[2])
+		mailbox.send(box, "of the run before", "earlier")
+		(box / "new" / "20260101-000000-000000-0000.msg").write_bytes(b"\xff\xfe")
+		(box / "new" / "20260101-000000-000000-0001.msg").write_bytes(b"  ")
+		(box / "next").rmdir()	# a box of an earlier kit
+		mailbox.send(box, "first")
+		mailbox.send(box, "second")
+		rows = mailbox.carry(box, mailbox.run_of(box))
+		self.assertEqual([r["text"].rsplit("\n", 1)[1] for r in rows], ["first", "second"])
+		self.assertEqual(len(list((box / "bad").iterdir())), 2)
+		self.assertEqual(len([r for r in mailbox.listing(box) if "held for a follow-up run" in r]), 2)
+		mailbox.prepare(box.parent)	# the start of the follow-up
+		mailbox.settle(rows[:1], True)
+		mailbox.settle(rows[1:], False)
+		listed = mailbox.listing(box)
+		self.assertEqual(len([r for r in listed if "in a follow-up run" in r and "first" in r]), 1)
+		self.assertEqual(len([r for r in listed if "NOT delivered" in r and "second" in r]), 1)
 
 	def test_own_agent_with_lost_message_is_reported(self):
 		with mock.patch.object(listening.processes, "session_pid", return_value=4242):

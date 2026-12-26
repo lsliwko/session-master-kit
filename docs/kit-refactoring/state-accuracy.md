@@ -1,5 +1,7 @@
 # Consistent question, agent and task state
 
+Keywords: accuracy, records, drift, state-rebuild, facts
+
 ## Authority and resolution order
 
 1. Replay the ledger for task lifecycle, explicit waits, project identity and question turns. Use the editable task file only in legacy mode. An answer can satisfy a dependency before the master has acted. Keep its receipt separate from delivery, read state and inbox acknowledgment.

@@ -16,6 +16,10 @@
       { "matcher": "Agent",
         "hooks": [
           { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" agent-hook", "timeout": 8 }
+        ] },
+      { "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/session-master-kit/hook.sh\" post-hook", "timeout": 8 }
         ] }
     ],
     "SessionStart": [

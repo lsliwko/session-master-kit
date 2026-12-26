@@ -14,6 +14,12 @@ Indexing the home directory or one of its ancestors requires --force-root.
   doc-search.py usage PATH [-n 8]                         tool header and documented examples
   doc-search.py local ADAPTER TEXT [-k 10]                project-defined records
   doc-search.py stats                                     db path, size, chunk count
+  doc-search.py keywords [--check] [--changed] [--project KEY|all] [PATH...]
+                                                          .md and .txt files of docs/ without a good `Keywords:` line, as
+                                                          path:line: warning: text (--check: exit 1 when one is listed;
+                                                          --changed: only those changed in the last day or since the last check)
+  doc-search.py vectors export PROJECT FILE               the cached vectors of one project's docs and code, for another computer
+  doc-search.py vectors import FILE                       add the vectors of such a file (project key without a list: home)
 
 q/section/toc first run a quiet incremental index when the last index is older than 15 s (~0.3 s; same root and globs as the
 last explicit `index`); `--no-index` skips it. A db that was never built is not built automatically: run `index` once.
@@ -67,8 +73,13 @@ def find_project():
     return PROJECTS.folder(PROJECTS.current()) if PROJECTS else _registry().find_project()
 
 
-copy_index.select_project(PROJECTS)
-COPY = copy_index.target(find_project, KIT_DIR)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
+COPY = copy_index.target(find_project, KIT_DIR, PROJECTS, sys.argv if __name__ == "__main__" else None)	# SESSION_MASTER_SEARCH_COPY: index and search an agent's working copy
+if __name__ == "__main__" and sys.argv[1:2] == ["keywords"]:	# opens no index; its own --project: `all` must exit 1 for any project
+    from smk import project as smk_project
+    from smk.search import doc_keywords
+    record = smk_project.make(KIT_DIR)
+    state = PROJECTS.state if PROJECTS else _registry().state_dir(record.path, record.config)
+    raise KitError(code=doc_keywords.cli(sys.argv[2:], record, state))
 if PROJECTS and __name__ == "__main__" and not COPY:
     PROJECTS.search_cli(os.path.join(KIT_DIR, "doc-search.py"), sys.argv)
 
@@ -332,6 +343,13 @@ def copy_prepare():
     """Copy mode, first use: seed the copy index from the project's index, then index the copy."""
     if copy_index.built(COPY.db("docs")):
         return
+    with PC.state_files().locked(COPY.db("docs") + ".seed", 300):	# one first call makes the index, others wait for it
+        if not copy_index.built(COPY.db("docs")):
+            _copy_first()
+
+
+def _copy_first():
+    """Take the project's index over into the copy and index what differs."""
     t0 = time.time()
     from contextlib import closing
     with closing(connect()):
@@ -451,6 +469,16 @@ def cmd_stats(a, c=None):
           c.execute("select count(*) from chunks").fetchone()[0], "chunks")
 
 
+def cmd_vectors(a):
+    """`vectors export|import`: move cached vectors between computers (see vector_share); returns the number of vectors."""
+    from smk.search import vector_share
+    if COPY:
+        raise KitError("vectors belong to a project, not to a working copy: unset SESSION_MASTER_SEARCH_COPY", code=2)
+    home = PROJECTS.folder("home") if PROJECTS else PROJECT
+    return vector_share.command(a, project=home, config=PROJECTS.search_config("home") if PROJECTS else _CONF,
+                                state=STATE, rag=RAG_DIR, projects=PROJECTS)
+
+
 def _record_sqlite_metric(op, ms, ok=True, result_count=None, index_metrics=None):
     """Record timing and counts only; never persist the search text or returned documentation (nothing with SMK_SEARCH_NO_METRICS set)."""
     if os.environ.get("SMK_SEARCH_NO_METRICS"):
@@ -491,6 +519,10 @@ def parse_args(argv=None):
     for name, default in (("tool", 8), ("usage", 8), ("local", 10)):
         queries.add(sp, name, cmd_catalog, default)
     p = sp.add_parser("stats"); p.set_defaults(f=cmd_stats)
+    ways = sp.add_parser("vectors").add_subparsers(dest="action", required=True)
+    p = ways.add_parser("export"); p.add_argument("project"); p.add_argument("file")
+    p = ways.add_parser("import"); p.add_argument("file")
+    sp.choices["vectors"].set_defaults(f=cmd_vectors)
     for name in queries.QUERY_OPS["docs"]:
         sp.choices[name].add_argument("--no-index", action="store_true", help="skip the automatic quick index before the query")
     return ap.parse_args(argv)
@@ -511,6 +543,8 @@ def main():
         if a.cmd == "index":
             if COPY:
                 copy_prepare()
+            result_count = a.f(a)
+        elif a.cmd == "vectors":	# opens no index of its own
             result_count = a.f(a)
         else:
             from contextlib import closing

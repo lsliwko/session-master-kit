@@ -123,7 +123,7 @@ class Panel(unittest.TestCase):
 		with mock.patch.dict(os.environ, GIT_DIR="/elsewhere", GIT_WORK_TREE="/elsewhere"):
 			self.assertEqual(self.p.read_repository(str(self.one)), ("ok", DATE))
 		call = self.calls()[-1]
-		self.assertEqual(call["args"], ["-c", "log.showSignature=false", "log", "-1", "--format=%cI"])
+		self.assertEqual(call["args"], ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-c", "log.showSignature=false", "log","-1", "--format=%cI"])
 		self.assertEqual((call["cwd"], call["alone"], call["stdin"]), (str(self.one), True, ""))
 		self.assertEqual(call["env"], {"LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"})
 		for answer, status in ((dict(rc=128, err="fatal: your current branch 'main' does not have any commits yet"), "no commits"),

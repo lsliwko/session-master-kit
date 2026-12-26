@@ -8,6 +8,7 @@ from .syntax import CALL_RE, KEYWORDS, NEW_RE, QUAL_RE
 
 _SKIP = KEYWORDS.union("function func fn fun def class struct enum interface typeof await async import from export require console".split())
 _BASE = re.compile(r"\bextends\s+([\w.]+)")
+_METHOD_REF = re.compile(r"::\s*([A-Za-z_]\w*)")
 _INTERFACES = re.compile(r"\bimplements\s+([\w., ]+)")
 
 
@@ -16,6 +17,7 @@ class LineReader(Reader):
     SYNTAX = C_STYLE
     SUPPORTS = Reader.SUPPORTS + ("callers", "callees", "hier")
     RULES = ()
+    METHOD_REFS = False	# `X::name` refers to a method
 
     def declarations(self, line: str, original: str) -> Iterable[Tuple[str, str]]:
         """Match anchored grammar rules or a leading keyword and name."""
@@ -61,4 +63,6 @@ class LineReader(Reader):
                         refs.append(Reference(n, "call", name, current))
                 for kind, pattern in (("new", NEW_RE), ("qual", QUAL_RE)):
                     refs.extend(Reference(n, kind, m.group(1), current) for m in pattern.finditer(text))
+                if self.METHOD_REFS:
+                    refs.extend(Reference(n, "mref", m.group(1), current) for m in _METHOD_REF.finditer(text) if m.group(1) != "class")
         return Result(tuple(rows), tuple(refs), tuple(bases))

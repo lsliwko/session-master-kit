@@ -56,7 +56,7 @@ class SearchCopy(unittest.TestCase):
 		shutil.copytree(os.path.join(self.proj, rel), dest, copy_function=shutil.copy, ignore=shutil.ignore_patterns(".claude"))
 		return dest
 
-	def run_tool(self, script, *args, copy=None, prefix=None):
+	def run_tool(self, script, *args, copy=None, prefix=None, code=(0, 1)):
 		"""Run a search tool from the project folder; return (stdout, stderr)."""
 		env = dict(self.env)
 		if copy:
@@ -65,7 +65,7 @@ class SearchCopy(unittest.TestCase):
 			env["SESSION_MASTER_SEARCH_PREFIX"] = prefix
 		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), cwd=self.proj, env=env,
 		                   capture_output=True, text=True, timeout=60)
-		self.assertIn(r.returncode, (0, 1), r.stdout + r.stderr)	# 1 = nothing found
+		self.assertIn(r.returncode, code, r.stdout + r.stderr)	# 1 = nothing found
 		return r.stdout, r.stderr
 
 	def snapshot(self):
@@ -119,9 +119,12 @@ class SearchCopy(unittest.TestCase):
 		self.assertEqual(self.snapshot(), self.main)
 
 	def test_prefix_change_starts_again(self):
-		"""Another prefix for the same copy folder drops the old copy index."""
+		"""A prefix that does not fit the copy is refused; another one that fits drops the old copy index."""
 		copy = self.copy("mod", "modcopy")
 		self.run_tool("code-search.py", "def", "module_function", copy=copy, prefix="mod")
+		_, err = self.run_tool("code-search.py", "def", "module_function", copy=copy, prefix="src", code=(2,))
+		self.assertIn("cannot tell which project", err)
+		self.write(self.proj, "src/sub/c.py", "def module_function():\n    return 3\n")
 		_, err = self.run_tool("code-search.py", "def", "module_function", copy=copy, prefix="src")
 		self.assertIn("0 files from the project index", err)
 		with open(os.path.join(copy, ".state", "search", "copy.json"), encoding="utf-8") as f:

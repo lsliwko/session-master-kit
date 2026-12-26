@@ -47,6 +47,16 @@
             "timeout": 8
           }
         ]
+      },
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CODEX_PROJECT_DIR:-$PWD}/session-master-kit/hook.sh\" post-hook",
+            "timeout": 8
+          }
+        ]
       }
     ],
     "SessionStart": [

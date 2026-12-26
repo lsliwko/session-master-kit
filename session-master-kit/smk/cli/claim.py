@@ -48,6 +48,7 @@ def claim(name):
 	for line in services.take_over("claim"):	# programs the master owns: restarted from this session when a former master started them
 		print(line)
 	unregistered.unreg_lines(claim_view=True)
+	_submod("handover").auto_refresh()
 	handover.handover_stale_line()
 	handover.start_load_line()
 	_submod("maintenance").hook_warning_line()
@@ -66,6 +67,13 @@ def claim(name):
 	other = _submod("machine_runs").other_masters_line()
 	if other:
 		print(other)
+	try:
+		from smk.jobqueue import cli as queue_cli
+		line = queue_cli.claim_line()
+		if line:
+			print(line)
+	except Exception as ex:
+		print("Agent jobs in the queue: unavailable (%s)" % ex)
 	lessons_claim_lines()	# 9.6.0: close-status hints, context-cap check, build hint
 	signals.show("claim")	# 9.10.0: plugin claim lines (load problems: stderr, printed by main)
 	if os.environ.get("MASTER_NO_STATS") != "1":

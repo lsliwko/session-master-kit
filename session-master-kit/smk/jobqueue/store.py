@@ -19,6 +19,8 @@ FINAL = ("done", "failed", "cancelled")
 ACTIVE = ("copying", "running")
 DEFAULTS = {"interval": 12.0, "idle_interval": 60.0, "lost_after": 120.0, "lost_max": 3, "keep_days": 7.0, "keep_jobs": 200,
             "starve_minutes": 10.0, "fresh_seconds": 60.0, "log_mb": 5.0, "minutes": 60.0, "timeout": 30.0, "cache_days": 14.0}
+AGENTS = {"max": 8, "min_free_mem_pct": 35, "min_disk_gb": 10, "gap_seconds": 90, "settle_seconds": 300, "load_per_agent": 2,
+          "mem_per_agent_gb": 0.5, "min_quota_pct": 10}	# "machine": {"agents": {...}}: the start queue of agent jobs (starts.py)
 
 
 def _throwaway():
@@ -156,6 +158,9 @@ def _machine_config():
 	return config.get("machine")
 
 
+PLACE = "@agents"	# the built-in place of this computer where agent jobs run; no machine of the settings may have this name
+
+
 def own_settings():
 	"""(runners, queue settings) of this project's config, both empty when it names no machine."""
 	raw = _machine_config()
@@ -163,7 +168,7 @@ def own_settings():
 	rows = raw.get("runners") if isinstance(raw.get("runners"), list) else []
 	runners, seen = [], set()
 	for row in rows:
-		if not (isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] and row["name"] not in seen):
+		if not (isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] and row["name"] != PLACE and row["name"] not in seen):
 			continue
 		ssh = row.get("ssh")
 		if ssh is not None and not (isinstance(ssh, list) and ssh and all(isinstance(a, str) for a in ssh)):
@@ -178,6 +183,19 @@ def own_settings():
 
 def _number(value, default):
 	return value if type(value) in (int, float) and 0 <= value <= 1e12 else default
+
+
+def agent_settings():
+	"""The settings of the agent rows, of this project only: another project's service does not start this one's agents."""
+	raw = _machine_config()
+	raw = raw.get("agents") if isinstance(raw, dict) else None
+	raw = raw if isinstance(raw, dict) else {}
+	tooling = home.CONFIG.get("tooling")
+	load = _number(tooling.get("max_load") if isinstance(tooling, dict) else None, home.TOOLING["max_load"])
+	out = {k: _number(raw.get(k), v) for k, v in AGENTS.items()}
+	launchers = raw.get("launchers") if isinstance(raw.get("launchers"), dict) else {}
+	return dict(out, max_load=_number(raw.get("max_load"), load), enabled=raw.get("enabled") is True, hold_on_stop=raw.get("hold_on_stop") is not False,
+	            launchers={k: v for k, v in launchers.items() if isinstance(v, list) and v and all(isinstance(a, str) for a in v)})
 
 
 def settings():
@@ -195,9 +213,20 @@ def _empty():
 	return {"id": None, "next": 1, "paused": False, "paused_machines": [], "jobs": []}
 
 
+def _old_place(state):
+	"""STATE with the agent rows of an earlier queue, which named their place "agents", moved to PLACE."""
+	for row in state["jobs"]:
+		if "start" in row:
+			if row["only"] == ["agents"]:
+				row["only"] = [PLACE]
+			if row["machine"] == "agents":
+				row["machine"] = PLACE
+	return state
+
+
 def load():
 	state = read("queue.json")
-	return state if isinstance(state.get("jobs"), list) else _empty()
+	return _old_place(state) if isinstance(state.get("jobs"), list) else _empty()
 
 
 def update(change):
@@ -208,6 +237,7 @@ def update(change):
 		if not isinstance(state.get("jobs"), list):
 			state = _empty()
 		before = json.dumps(state, sort_keys=True)
+		_old_place(state)
 		state["id"] = state.get("id") or os.urandom(4).hex()
 		result.append(change(state))
 		return state if json.dumps(state, sort_keys=True) != before else None
@@ -221,6 +251,10 @@ def job(state, number):
 
 
 def finish(entry, state, code=None, why=None):
+	# `queue finish`: the job was ended here only because its work, run outside, had ended
+	ended = entry.pop("end_code", None)
+	if state == "cancelled" and ended is not None:
+		state, code, why = "done" if ended == 0 else "failed", ended, None if ended == 0 else "exit code %d" % ended
 	entry.update(state=state, exit_code=code, why=why, ended_ts=time.time(), cancel=False)
 
 
@@ -249,19 +283,54 @@ def tidy(state, cfg):
 	old = time.time() - cfg["keep_days"] * 86400
 	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
 	needed = {n for j in state["jobs"] if j["state"] not in FINAL for n in j["after"]}
+	needed |= {int(ref[4:]) for j in state["jobs"] if j["state"] not in FINAL and "start" in j for ref in j["start"]["when"] if ref.startswith("job ")}
 	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in needed}
 	state["jobs"] = [j for j in state["jobs"] if j["id"] not in gone]
 	for number in gone:
-		try:
-			os.remove(log_file(number))
-		except OSError:
-			pass
+		for name in (log_file(number), path("logs", "%d.base" % number)):
+			try:
+				os.remove(name)
+			except OSError:
+				pass
 
 
 # ---- actions ----
 
-def action(name, number=None, machine=None):
-	"""cancel, give_up, retry, first (a job); pause_machine, resume_machine; pause, resume (the queue). Return a line; ValueError when impossible."""
+def _move(state, entry, where, other):
+	"""Give ENTRY another place among the waiting jobs of its group (agent rows and reminders, or jobs for machines): the pairs of
+	priority and rank stay where they are in the list, the jobs move below them."""
+	from smk.jobqueue import plan
+	if entry["state"] != "waiting":
+		raise ValueError("job %d does not wait" % entry["id"])
+	group = sorted((j for j in state["jobs"] if j["state"] == "waiting" and ("start" in j) == ("start" in entry)), key=plan.order)
+	places, at = [(j["priority"], j.get("rank", j["id"])) for j in group], group.index(entry)
+	group.pop(at)
+	if where in ("up", "down"):
+		at += 1 if where == "down" else -1
+		if not 0 <= at <= len(group):
+			raise ValueError("job %d is %s already" % (entry["id"], "last" if where == "down" else "first"))
+	elif where == "before":
+		target = job(state, other)
+		if target not in group:
+			raise ValueError("no such waiting job beside it: %s" % other)
+		at = group.index(target)
+	else:
+		raise ValueError("move takes up, down, top or before ID")
+	group.insert(at, entry)
+	for j, (priority, rank) in zip(group, places):
+		j.update(priority=priority, rank=rank)
+	return "job %d is number %d of %d" % (entry["id"], at + 1, len(group))
+
+
+def action(name, number=None, machine=None, where=None, other=None, code=None):
+	"""cancel, finish (with CODE), give_up, retry, first, move (a job; WHERE: up, down, top, before OTHER); hold, release (an agent row, by hand);
+	pause_machine, resume_machine; pause, resume (the queue). Return a line; ValueError when impossible."""
+	if name == "move" and where == "top":
+		name = "first"
+	old = name in ("finish", "move") and old_service()
+	if old:
+		raise ValueError(old)
+
 	def change(state):
 		if name in ("pause", "resume"):
 			state["paused"] = name == "pause"
@@ -286,13 +355,18 @@ def action(name, number=None, machine=None):
 				return "job %d: its start on %s is not confirmed; it is cancelled when that machine answers (queue cancel %d --give-up does not wait)" % (
 					number, entry["machine"], number)
 			return "job %d: being cancelled" % number
+		if name == "finish":
+			if entry["state"] != "running" or entry["cancel"] or "start" in entry:
+				raise ValueError("job %d is not a running job that can be finished" % number)
+			entry.update(cancel=True, end_code=code)
+			return "job %d: ending with exit code %d" % (number, code)
 		if name == "give_up":
 			if entry["state"] not in ACTIVE or not entry.get("unsure"):
 				raise ValueError("job %d has no unconfirmed start to give up" % number)
-			where = entry["machine"]
-			finish(entry, "cancelled", why="given up: it may still run on %s" % where)
+			place = entry["machine"]
+			finish(entry, "cancelled", why="given up: it may still run on %s" % place)
 			entry["unsure"] = False
-			return "job %d given up. If its start reached %s, it may still run there, and a retry can then run it a second time" % (number, where)
+			return "job %d given up. If its start reached %s, it may still run there, and a retry can then run it a second time" % (number, place)
 		if name == "retry":
 			if entry["state"] not in FINAL:
 				if entry.get("unsure"):
@@ -301,7 +375,20 @@ def action(name, number=None, machine=None):
 				raise ValueError("job %d has not ended" % number)
 			requeue(entry, None)
 			entry.update(lost=0, tries=0, after=[])
+			if "start" in entry:
+				from smk.jobqueue import starts
+				entry["start"].update(begun=None, told=[], later=None, run_seen=starts.newest_run(entry["start"].get("job")))
 			return "job %d waits again" % number
+		if name == "move":
+			return _move(state, entry, where, other)
+		if name in ("hold", "release"):
+			if "start" not in entry or entry["state"] != "waiting":
+				raise ValueError("job %d is no waiting agent job or reminder" % number)
+			held = entry["start"]["held"]
+			if name == "release" and (held or {}).get("by") != "hand":
+				raise ValueError("the master must release job %d" % number if held else "job %d is not held by hand" % number)
+			entry["start"]["held"] = held or {"by": "hand", "why": "by hand"} if name == "hold" else None
+			return "job %d %s" % (number, "held" if name == "hold" else "released")
 		if name == "first":
 			if entry["state"] != "waiting":
 				raise ValueError("job %d does not wait" % number)
@@ -322,21 +409,22 @@ def _iso(stamp):
 def view():
 	"""The object of `queue status --json` and of GET /api/v2/queue."""
 	from smk.jobqueue import plan
+	from smk.jobqueue import starts
 	runners, cfg = settings()
 	state, seen = load(), read("machines.json")
 	rows = plan.machines(runners, state, seen.get("machines") or {}, cfg)
 	orders = plan.plan(state, rows, cfg)
-	waiting = sorted((j for j in state["jobs"] if j["state"] == "waiting"), key=plan.order)
+	waiting = sorted((j for j in state["jobs"] if j["state"] == "waiting" and "start" not in j), key=plan.order)
 	running = [j for j in state["jobs"] if j["state"] in ACTIVE]
 	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
 	now = time.time()
 	jobs = []
 	for j in running + waiting + ended[:30]:
-		refused = plan.refused(j, rows)
+		refused = plan.refused(j, rows) if "start" not in j else {}
 		tail = log_text(j["id"], 4000).rstrip() if j["state"] != "waiting" else ""
 		why = orders["why"].get(j["id"]) if j["state"] == "waiting" else j.get("why")
 		jobs.append({"id": j["id"], "title": j["title"], "project": j["project"], "task": j["task"], "agent": j["agent"], "state": j["state"],
-		             "machine": j["machine"], "allowed": [m["name"] for m in rows if m["name"] not in refused],
+		             "machine": j["machine"], "allowed": [m["name"] for m in rows if m["name"] not in refused] if "start" not in j else [starts.PLACE],
 		             "refused": [{"machine": k, "why": v} for k, v in refused.items()], "needs": j["needs"], "cpus": j["cpus"],
 		             "mem_gb": j["mem_gb"] if math.isfinite(j["mem_gb"]) else None, "priority": j["priority"], "after": j["after"], "waiting_for": why,
 		             "position": waiting.index(j) + 1 if j["state"] == "waiting" else None, "attempt": j["attempt"],
@@ -345,7 +433,7 @@ def view():
 	day = now - 86400
 	other = elsewhere()
 	return {**({"other_queues": other} if other else {}), "now": _iso(now), "paused": bool(state.get("paused")), "service": service_alive(),
-	        "machines": [{k: v for k, v in m.items() if not k.startswith("_")} for m in rows], "jobs": jobs,
+	        "machines": [{k: v for k, v in m.items() if not k.startswith("_")} for m in rows], "jobs": jobs, "agents": starts.section(state),
 	        "counts": {"waiting": len(waiting), "running": len(running),
 	                   "done_24h": sum(j["state"] == "done" and (j["ended_ts"] or 0) > day for j in ended),
 	                   "failed_24h": sum(j["state"] == "failed" and (j["ended_ts"] or 0) > day for j in ended)}}
@@ -358,6 +446,15 @@ def lock_service(other=None):
 		return f
 	f.close()
 	return None
+
+
+def old_service():
+	"""The sentence that refuses what the running service would not understand, or None. A service since 15.6.0 names its version."""
+	rec = read("service.json")
+	if rec.get("version") or not rec.get("pid") or not service_alive():
+		return None
+	return ("the queue service that runs (pid %s) is of an earlier version, which does not know this: `master.py queue stop`, then "
+	        "`master.py queue start`" % rec["pid"])
 
 
 def service_alive():

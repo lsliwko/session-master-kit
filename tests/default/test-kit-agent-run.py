@@ -48,6 +48,11 @@ if os.environ.get("PAUSE"):
 	while not (work / "release").exists():
 		assert time.monotonic() < deadline, "test did not release fake provider"
 		time.sleep(0.02)
+if os.environ.get("TELL") and not resume:	# sent after the last time the agent read its mailbox
+	(work / "report.md").write_text("job report\n", encoding="utf-8")
+	sys.path.insert(0, os.environ["TELL_KIT"])
+	from smk.agents import mailbox
+	mailbox.send(mailbox.box_of(work), os.environ["TELL"])
 git = shutil.which("git")
 assert pathlib.Path(git).parent == work / ".git-guard", git
 assert subprocess.call([git, "status", "--short"]) == 7
@@ -95,7 +100,7 @@ class AgentRun(unittest.TestCase):
 			self.env["PATH"] += os.pathsep + os.path.dirname(shutil.which("ps"))
 		self.env.update(RC="0", FAKE_SESSION=SESSION)
 		self.fake("codex", FAKE)
-		self.fake("git", 'import os, sys\nassert os.environ["GIT_OPTIONAL_LOCKS"] == "0"\nassert sys.argv[1:] == ["status", "--short"]\nsys.exit(7)\n')
+		self.fake("git", 'import os, sys\nassert os.environ["GIT_OPTIONAL_LOCKS"] == "0"\nassert sys.argv[1:] == ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "status", "--short"]\nsys.exit(7)\n')
 
 	def fake(self, name, source):
 		"""Write a Python executable and its cmd launcher."""
@@ -127,6 +132,36 @@ class AgentRun(unittest.TestCase):
 		"""Run master with the requested config and argv."""
 		return subprocess.run(self.command(*args, config=config), cwd=self.root,
 		                      capture_output=True, env=self.env, timeout=30, encoding="utf-8")
+
+	def told_job(self, rc):
+		"""Run a job during which a message is sent that the agent never reads."""
+		self.env.update(RC=rc, TELL="late words", TELL_KIT=str(self.kit))
+		for name in ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID", "SESSION_MASTER_PROJECT_ID"):
+			self.env.pop(name, None)
+		result = self.run_job("job", self.brief, "--provider", "gpt")
+		self.assertEqual(result.returncode, int(rc), result.stdout + result.stderr)
+		listed = subprocess.run([sys.executable, "-I", self.kit / "master.py", "agent-tell", "job", "--list"], cwd=self.root,
+		                        env=self.env, capture_output=True, text=True, timeout=30).stdout
+		posts = "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*inbox*"))
+		return listed, posts
+
+	def test_an_unread_message_starts_a_follow_up(self):
+		"""The message is carried into one follow-up; the job's own report stays, the closing message is in final.md."""
+		listed, posts = self.told_job("0")
+		self.assertIn("late words", (self.work / "prompt.md").read_text(encoding="utf-8"))
+		self.assertEqual([row["follow_up"] for row in self.stats()], [False, True])
+		self.assertIs(self.registry()[-1]["followups"], True)	# what promises automatic delivery to a queued message
+		self.assertIn("in a follow-up run", listed)
+		self.assertNotIn("NOT delivered", posts)
+		self.assertEqual((self.work / "report.md").read_text(encoding="utf-8"), "job report\n")
+		self.assertEqual((self.work / "final.md").read_text(encoding="utf-8"), "final answer\n")
+
+	def test_an_unread_message_of_a_failed_run_is_reported(self):
+		"""No follow-up after a failed run; the master is told."""
+		listed, posts = self.told_job("3")
+		self.assertEqual(len(self.stats()), 1)
+		self.assertIn("NOT delivered before the run ended", listed)
+		self.assertIn("1 message(s) to agent job NOT delivered. Provider exited with code 3.", posts)
 
 	def registry(self):
 		"""Return the registry list, or an empty list before its first write."""

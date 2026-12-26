@@ -3,6 +3,7 @@ import fnmatch
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 
@@ -40,6 +41,41 @@ def files(root, excluded=()):
 				yield path, st
 
 
+def ordered_files(root, excluded, wanted):
+	"""The files of `files` whose name WANTED accepts, in the order of their relative posix paths, one folder at a time: a caller that
+	needs only the first one does not walk the rest."""
+	root = Path(root)
+	if not root.is_dir() or root.resolve() != root or os.path.ismount(root):
+		raise ValueError(f"unsafe folder {root}")
+	seen = 0
+
+	def walk(folder, device):
+		"""Yield the wanted files below FOLDER; DEVICE is that of FOLDER."""
+		nonlocal seen
+		with os.scandir(folder) as found:
+			entries = list(found)
+		seen += len(entries)
+		if seen > 300000:
+			raise ValueError("artifact scan limit reached")
+		# "name/" for a folder: a file "a.py" comes before the files of the folder "a", as their paths compare.
+		for entry in sorted(entries, key=lambda e: e.name + "/" if e.is_dir(follow_symlinks=False) else e.name):
+			path = folder / entry.name
+			if entry.is_dir(follow_symlinks=False):
+				if path in excluded:
+					continue
+				st = os.lstat(path)
+				if st.st_dev != device or PC.is_windows() and (os.path.ismount(path) or path.resolve() != path):
+					raise ValueError(f"unsafe subtree {path}")
+				if entry.name != ".git":
+					yield from walk(path, st.st_dev)
+			elif wanted(entry.name):
+				st = path.lstat()
+				if stat.S_ISREG(st.st_mode):
+					yield path, st
+
+	yield from walk(root, os.lstat(root).st_dev)
+
+
 def digest(path):
 	"""Hash a regular file without following a replacement link."""
 	h = hashlib.sha256()
@@ -59,9 +95,10 @@ class Audit:
 		self.cfg = cfg if isinstance(cfg, dict) else {}
 		self.excluded = {Path(c["path"]).resolve() for c in copies.values() if c.get("path")}
 		self.sources = None
+		self.digests = {}	# of the project files, each one read once per sweep
 
-	def scan(self, path):
-		"""Return (relative file, matching project file or None) for every candidate."""
+	def _rules(self):
+		"""Return (name test, source roots, size limit) of the configured artifacts."""
 		patterns = self.cfg.get("artifact_patterns", ["*.py", "*.sh", "*.ps1", "*.prompt", "prompt*.md"])
 		roots = self.cfg.get("source_roots", ["tools", "docs"])
 		mb = self.cfg.get("artifact_max_mb", 2)
@@ -69,24 +106,30 @@ class Audit:
 		    or not all(isinstance(p, str) and p for p in patterns + roots)
 		    or type(mb) not in (int, float) or not 0 < mb < float("inf")):
 			raise ValueError("invalid work_sweep artifact configuration")
-		limit = mb * 1048576
+		match = re.compile("|".join(fnmatch.translate(pat.lower()) for pat in patterns) or r"(?!)").match
+		return (lambda name: match(name.lower())), roots, mb * 1048576
+
+	def _match(self, item, st, roots, limit):
+		"""Return the project file with the content of ITEM, or None."""
+		if self.sources is None:
+			self.sources = self._index(roots, limit)
+		if st.st_size <= limit and st.st_nlink == 1:
+			candidates = self.sources.get(st.st_size, ())
+			checksum = digest(item) if candidates else None
+			for candidate in candidates:
+				if candidate != item:
+					if candidate not in self.digests:
+						self.digests[candidate] = digest(candidate)
+					if self.digests[candidate] == checksum:
+						return candidate
+		return None
+
+	def scan(self, path):
+		"""Return (relative file, matching project file or None) for every candidate."""
+		wanted, roots, limit = self._rules()
 		work = Path(path)
-		matches = []
-		for item, st in files(work, self.excluded):
-			if not any(fnmatch.fnmatchcase(item.name.lower(), pat.lower()) for pat in patterns):
-				continue
-			if self.sources is None:
-				self.sources = self._index(roots, limit)
-			match = None
-			if st.st_size <= limit and st.st_nlink == 1:
-				candidates = self.sources.get(st.st_size, ())
-				checksum = digest(item) if candidates else None
-				for candidate in candidates:
-					if candidate != item and digest(candidate) == checksum:
-						match = candidate
-						break
-			matches.append((item.relative_to(work).as_posix(), match))
-		return matches
+		return [(item.relative_to(work).as_posix(), self._match(item, st, roots, limit))
+		        for item, st in files(work, self.excluded) if wanted(item.name)]
 
 	def _index(self, roots, limit):
 		"""Group potential matches by size before reading file contents."""
@@ -104,15 +147,24 @@ class Audit:
 		return index
 
 	def protect(self, path):
-		"""Preserve unique artifacts unless the normal results save already covers them."""
+		"""Preserve unique artifacts unless the normal results save already covers them. Stops at the first such file."""
 		try:
-			unique = {name for name, match in self.scan(path) if not match}
-			if unique:
-				results = self.master._submod("job_results")
-				_, limit, _, _, patterns = results.settings()
-				unique.difference_update(name for name, _ in results._selected(Path(path), limit, patterns))
-			if unique:
-				return "unarchived artifact: " + min(unique)
+			wanted, roots, limit = self._rules()
+			work, saved = Path(path), None
+			for item, st in ordered_files(work, self.excluded, wanted):
+				if self._match(item, st, roots, limit):
+					continue
+				name = item.relative_to(work).as_posix()
+				if saved is None:
+					results = self.master._submod("job_results")
+					_, most, _, _, patterns = results.settings()
+					# The results save takes what RESULTS lists and top-level files of its patterns: any other file is not read for it.
+					if not os.path.lexists(work / "RESULTS") and ("/" in name or not any(
+					        fnmatch.fnmatchcase(name.lower(), pat.lower()) for pat in results.REQUIRED + patterns)):
+						return "unarchived artifact: " + name
+					saved = {kept for kept, _ in results._selected(work, most, patterns)}
+				if name not in saved:
+					return "unarchived artifact: " + name
 		except (ValueError, OSError) as exc:
 			return "artifact audit incomplete: " + str(exc)
 

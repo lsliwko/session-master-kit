@@ -69,6 +69,45 @@ class QuestionDecisions(unittest.TestCase):
 		"""Simulate an interrupted export while preserving the file's ownership marker."""
 		path.write_text(self.text(path).splitlines()[0] + "\nStale\n", encoding="utf-8")
 
+	def test_imported_topic(self):
+		"""An imported question without a project line shows its latest topic throughout its lifetime."""
+		ledger = self.client.api.D.M._submod("ledger")
+		n = max((int(e["id"]) for e in ledger.ledger_events(False) if e.get("kind") == "q" and str(e.get("id")).isdigit()), default=0) + 1
+		ledger.ledger_append([{"kind": "q", "id": n, "event": "add", "title": "Imported", "text": "Choose?",
+		                     "raw": f"### Q{n} | Imported\n- Question: Choose?\n- Status: open\n", "imported": True}])
+		F.cli("q-topic", n, "Imported label", "--new-topic", check=True)
+		self.assertIn("- Topic: Imported label", F.cli("q-show", n, check=True)[1])
+		self.assertEqual(self.request(f"/{n}")["topic"], "Imported label")
+		self.assertEqual(next(q for q in self.request()["open"] if q["id"] == n)["topic"], "Imported label")
+		F.cli("q-answer", n, "Yes", check=True)
+		self.assertEqual(next(q for q in self.request()["other"] if q["id"] == n)["topic"], "Imported label")
+
+	def test_merge(self):
+		"""A batch keeps the original file and includes existing decisions at the destination."""
+		a, b = [self.add(title, "Choose?", "--topic", "Source") for title in ("First merged", "Second merged")]
+		c = self.add("Existing", "Choose?", "--topic", "Target")
+		file = Path(F.PROJ) / self.auto(a, "on")["path"]
+		for n in (a, b, c):
+			F.cli("q-answer", n, f"Choice {n}", check=True)
+		F.cli("q-topic", "--merge", "Source", "Target", check=True)
+		for n in (a, b, c):
+			self.assertEqual(self.request(f"/{n}")["topic"], "Target")
+			self.assertIn(f"> Choice {n}", self.text(file))
+		self.assertIn("# Decisions for Target", self.text(file))
+		self.assertIn(self.shown(file), F.cli("q-show", c, check=True)[1])
+		self.assertNotIn("Source", self.settings().read_text(encoding="utf-8"))
+
+	def test_merge_two_exports(self):
+		"""The destination remains live and the old file keeps its decisions."""
+		a, b = [self.add(label, "Choose?", "--topic", label) for label in ("Earlier", "Later")]
+		old, new = [Path(F.PROJ) / self.auto(n, "on")["path"] for n in (a, b)]
+		F.cli("q-answer", a, "Preserve this", check=True)
+		before = old.read_bytes()
+		F.cli("q-topic", "--merge", "Earlier", "Later", check=True)
+		self.assertEqual(old.read_bytes(), before)
+		self.assertIn("> Preserve this", self.text(new))
+		self.assertFalse(self.record(a)["enabled"])
+
 	def test_auto_toggle(self):
 		"""Default off, foreign file protection, CLI and REST state, and resuming the same file."""
 		topic = "Toggle"

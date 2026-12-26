@@ -5,6 +5,7 @@ import re
 import sys
 import time
 
+from smk.hooks import edit_paths
 from smk.hooks.entry import run as fail_open
 from smk.agents import overview
 from smk.agents import registry
@@ -116,22 +117,14 @@ def _hook_agent_owns(data, fl):
 
 def _hook_cwd(data):
 	"""Resolve relative tool paths against the host's real working directory."""
-	inp = data.get("tool_input") or {}
-	cwd = inp.get("workdir") or inp.get("cwd") or data.get("cwd") or os.getcwd()
-	return os.path.realpath(os.path.join(home.REPO, cwd)) if isinstance(cwd, str) else home.REPO
+	return edit_paths.cwd(data, home.REPO)
 
 
 def _edit_paths(data):
 	"""Include every patch target and rename destination, even for a pathless tool call."""
 	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
 		return []
-	inp = data.get("tool_input") or {}
-	path = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
-	paths = [path] if isinstance(path, str) and path else []
-	patch = inp.get("patch") or inp.get("input") or inp.get("command")
-	if isinstance(patch, str):
-		paths.extend(re.findall(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", patch, re.M))
-	return [real(os.path.join(_hook_cwd(data), PC.posix_path(p.strip()))) for p in paths]
+	return [real(path) for path, _ in edit_paths.targets(data, home.REPO)]
 
 
 

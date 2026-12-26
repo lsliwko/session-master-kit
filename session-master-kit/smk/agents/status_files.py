@@ -102,7 +102,7 @@ def entry_key(e):
 		return e.get("project_id") or "home"
 	owner = _owner(e)
 	path = None if owner else status_abspath(e)
-	return owner or (file_project(path) if path and os.path.isfile(path) else None) or "home"
+	return owner or (file_project(path) if path and once.isfile(path) else None) or "home"
 
 
 def same_status(a, b):
@@ -184,7 +184,7 @@ def _present(kind):
 	out = [("home", _place("home", kind))]
 	for key in _added():
 		try:
-			if os.path.isdir(home.PROJECTS.folder(key)):
+			if once.isdir(home.PROJECTS.folder(key)):
 				out.append((key, _place(key, kind)))
 			else:
 				_warn_once("project %s: no folder %s: its agent files are skipped" % (key, home.PROJECTS.folder(key)), key)
@@ -277,14 +277,14 @@ def _in_project(key, p, archive):
 		paths.append((live, live))
 		if archive:
 			paths += [(path, live) for path in _archive_places(live)]
-	return next((found for found in paths if os.path.isfile(found[0])), None)
+	return next((found for found in paths if once.isfile(found[0])), None)
 
 
 def _archive_places(live):
 	"""Paths that the status file LIVE can have in the archive of its folder, the newest month first."""
 	folder, name = os.path.split(live)
 	archive = os.path.join(folder, "archive")
-	return [os.path.join(archive, month, name) for month in once.once(("archive-months", archive), None, lambda: _months(archive))]
+	return [os.path.join(archive, month, name) for month in once.shared(("archive-months", archive), lambda: _months(archive))]
 
 
 def _months(archive):
@@ -297,9 +297,9 @@ def _months(archive):
 
 def _archived(p):
 	"""The archived file of the absolute status path P when P itself is gone from a project's status folder, else None."""
-	if os.path.lexists(p) or PC.path_key(os.path.dirname(p)) not in [PC.path_key(folder) for _, folder in status_dirs()]:
+	if once.isfile(p, link=True) or PC.path_key(os.path.dirname(p)) not in [PC.path_key(folder) for _, folder in status_dirs()]:
 		return None
-	return next(filter(os.path.isfile, _archive_places(p)), None)
+	return next(filter(once.isfile, _archive_places(p)), None)
 
 
 def _default_path(key, p):
@@ -313,7 +313,7 @@ def _found(e, archive):
 	The folder noted at the registration decides, then the live file at the home, then the project of the entry, then the home's archive.
 	Only an entry that does not tell its project is looked for in the other projects."""
 	p, base, owner = e["status"], _base_key(e), _owner(e)
-	if base is None and os.path.isfile(os.path.join(home.REPO, p)):
+	if base is None and once.isfile(os.path.join(home.REPO, p)):
 		base = "home"
 	keys = [base] if base else [k for k in dict.fromkeys((owner, "home")) if k in home.PROJECTS.rows]
 	for key in keys:
@@ -412,7 +412,7 @@ def find_status(job, key=None):
 def find_brief(job, key=None):
 	"""Brief of JOB: in the briefs folder of its project KEY, else at the home (written before the project was added), else None. For a job of
 	unknown project (no KEY) the one project that has it."""
-	found = {k: path for k, folder in briefs_dirs() for path in [os.path.join(folder, job + ".md")] if os.path.isfile(path)}
+	found = {k: path for k, folder in briefs_dirs() for path in [os.path.join(folder, job + ".md")] if once.isfile(path)}
 	if key is None and len(found) > 1:
 		_warn_once("brief %s.md is in several projects: none is used" % job)
 	return found.get(key) or found.get("home") if key else next(iter(found.values())) if len(found) == 1 else None
@@ -713,6 +713,7 @@ def collect_status(job, root, status, *, key="home", force=False, dry=False):
 
 	if not dry:
 		PC.state_files().write_file(dst, data, replace=None if force else exclusive)
+		once.forget_files()	# a status file is new in its folder
 	return True
 
 

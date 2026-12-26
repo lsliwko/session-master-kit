@@ -378,7 +378,8 @@ class SideFiles(unittest.TestCase):
 		tkit.write(self.file + ".exports.json", "first")
 		place = self.S.adopt(self.file, ".exports.json")
 		self.assertEqual(tkit.read(place), "first")
-		tkit.write(self.file + ".exports.json", "second")
+		newer = os.stat(place).st_mtime + 5  # two writes in one clock tick have the same time
+		os.utime(tkit.write(self.file + ".exports.json", "second"), (newer, newer))
 		self.S.adopt(self.file, ".exports.json")
 		self.assertEqual(tkit.read(place), "second")
 		self.assertEqual([tkit.read(n) for n in tkit.kept(self.file, "exports.json")], ["first"])

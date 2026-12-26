@@ -60,6 +60,85 @@ class Handover(unittest.TestCase):
 			                                            "T3 Task 3 (PAUSED: Deferred)", "T6 Task 6 (review)"],
 			                                "Next": ["Q10 Explain result (reply)", "T5 Task 5"]})
 
+			from smk.session import services
+			with patch.object(services, "status_lines", return_value=["queue running"]):
+				live = H.live_rows()
+			self.assertEqual(live[3][2], ["queue running"])
+			self.assertIn("T1 worker worker.md", live[0][2])
+			self.assertEqual(live[1][2], ["Q9 Approve output"])
+			self.assertEqual(live[2][2], ["T2 BLOCKED: waits for Q9", "T3 PAUSED: Deferred"])
+
+	def test_block(self):
+		"""Opt in once, preserve manual bytes and refuse ambiguous markers."""
+		with tempfile.TemporaryDirectory() as tmp:
+			path = Path(tmp) / "note"
+			before = b"Notes\r\nmanual"
+			path.write_bytes(before)
+			with patch.multiple(M, REPO=tmp, HANDOVER="note", GUARD=str(Path(tmp) / "guard")), \
+			     patch.object(H, "_require_master"), patch.object(H, "live_rows", create=True, return_value=[
+			         ("Agents", "procs", ["T1 worker worker.md"]), ("Questions", "q-list", ["Q2 Decide"]),
+			         ("Held", "t-list", ["T3 paused"]), ("Services", "services", ["queue alive"])]) as rows:
+				H.refresh()
+				rows.assert_not_called()
+				H.cli(["--add-block"])
+				first = path.read_bytes()
+				self.assertTrue(first.startswith(before + b"\r\n<!--"))
+				self.assertIn(b"Q2 Decide", first)
+				self.assertNotIn(b"\n", first.replace(b"\r\n", b""))
+				with patch.object(H, "_publish", side_effect=AssertionError("needless write")):
+					H.refresh()
+				rows.return_value[1][2].append("Q4 Added")
+				path.write_bytes(first + b"Tail")
+				stamp = path.stat().st_mtime_ns
+				H.refresh()
+				self.assertEqual(path.stat().st_mtime_ns, stamp)
+				self.assertEqual(path.read_bytes(), first.replace(b"Q2 Decide", b"Q2 Decide\r\n- Q4 Added") + b"Tail")
+				with patch.object(H, "_require_master", side_effect=PermissionError):
+					rows.return_value[1][2].append("Q5 Latest")
+					H.auto_refresh()
+					self.assertNotIn(b"Q5 Latest", path.read_bytes())
+				bad = first + first
+				path.write_bytes(bad)
+				H.refresh()
+				self.assertEqual(path.read_bytes(), bad)
+
+	def test_conflict(self):
+		"""An editor save during rendering wins. A failed publication leaves the original."""
+		with tempfile.TemporaryDirectory() as tmp:
+			path = Path(tmp) / "note"
+			note = b"Manual\n<!-- smk:live -->\nold\n<!-- /smk:live -->\n"
+			path.write_bytes(note)
+
+			def save():
+				path.write_bytes(b"Edit " + note)
+				return []
+
+			with patch.multiple(M, REPO=tmp, HANDOVER="note", GUARD=str(Path(tmp) / "guard")), \
+			     patch.object(H, "_require_master"), patch.object(H, "live_rows", side_effect=save):
+				with self.assertRaises(OSError):
+					H.refresh()
+				self.assertEqual(path.read_bytes(), b"Edit " + note)
+				with patch.object(H, "live_rows", return_value=[]), patch.object(os, "fsync", side_effect=OSError):
+					with self.assertRaises(OSError):
+						H.refresh()
+				self.assertEqual(path.read_bytes(), b"Edit " + note)
+
+	def test_size_hints(self):
+		"""A long generated list must never crowd manual paragraphs out of the warning."""
+		from smk.session import handover
+		note = "Top\n\n<!-- smk:live -->\n" + "Generated" * 100 + "\n<!-- /smk:live -->\n\nEditor note\n  continued\n\nLast"
+		with redirect_stdout(io.StringIO()) as out:
+			handover.longest_manual(note)
+		self.assertNotIn("Generated", out.getvalue())
+		self.assertIn("line 7 (23 chars): Editor note", out.getvalue())
+
+	def test_budget(self):
+		"""Every category gets space and an exact overflow count."""
+		block = H.live_block([(str(i), cmd, ["x" * 500] * 100) for i, cmd in enumerate(("procs", "q-list", "t-list", "services"))], "\r\n")
+		self.assertLessEqual(len(block), 1800)
+		self.assertEqual(block.count("and 98 more"), 4)
+		self.assertIn("more: q-list", block)
+
 	def test_refresh_preserves_manual_text(self):
 		"""Only a named live master can write. Preview and repeated refresh are safe."""
 		before = (b"# State\r\n\r\n```md\r\n## Running\r\nexample\r\n```\r\n\r\n"

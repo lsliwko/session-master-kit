@@ -62,6 +62,66 @@ class TopicReuse(unittest.TestCase):
 		self.assertIn("REUSE", out)
 		return out
 
+	def test_merge_scope(self):
+		"""Move only the selected project's questions, refusing unknown and empty destinations."""
+		a = self.ask("Scope", "Former")[0]
+		b = self.ask("Scope", "Current", "--new-topic")[0]
+		c = self.ask("Outside", "Former")[0]
+		before = self.ledger_bytes()
+		for target in ("", "Former", "Typo"):
+			self.assertNotEqual(F.cli("q-topic", "--merge", "Former", target, "--project", "Scope")[0], 0)
+			self.assertEqual(self.ledger_bytes(), before)
+		F.cli("q-topic", "--merge", "Former", "Current", "--project", "Scope", check=True)
+		self.assertEqual([self.topic(n) for n in (a, b, c)], ["Current", "Current", "Former"])
+
+	def test_merge_batch(self):
+		"""Only one ledger append, regardless of question count."""
+		ids = [self.ask("Batch", "First")[0] for _ in range(2)]
+		self.ask("Batch", "Last", "--new-topic")
+		topics = self.client.api.D.M._submod("question_topics")
+		with patch.object(self.ledger, "ledger_append") as append, patch.object(self.ledger, "write_view") as write:
+			topics.merge("First", "Last", "Batch")
+		append.assert_called_once()
+		self.assertEqual([ev["id"] for ev in append.call_args.args[0]], ids)
+		self.assertEqual(sorted(call.args[0] for call in write.call_args_list), ["q", "t"])
+
+	def test_similar_warning(self):
+		"""An explicit new spelling close to a known topic earns a reminder."""
+		self.ask("Near", "Keyboard")
+		n, out = self.ask("Near", "Keyboards", "--new-topic")
+		self.assertIn("WARNING", out)
+		self.assertIn("Keyboard (", out)
+		self.assertNotIn("WARNING", self.ask("Near", "Weather", "--new-topic")[1])
+		self.assertNotIn("WARNING", self.ask("Near", "Keyboards", "--new-topic")[1])
+		self.assertEqual(self.topic(n), "Keyboards")
+
+	def test_old_block(self):
+		"""An imported block with no project line shows the topic after a set, even with just a heading."""
+		event = {"kind": "q", "event": "add", "id": 14, "raw": "### Q14 | Choice", "imported": True}
+		change = {"kind": "q", "event": "set", "id": 14, "topic": "Shown"}
+		block = self.ledger.ledger_replay("q", [event, change])[0][0]
+		self.assertEqual(block, "### Q14 | Choice\n- Topic: Shown\n")
+		event["raw"] += "\n- Question: Choose?\n- Topic: Previous"
+		block = self.ledger.ledger_replay("q", [event, change])[0][0]
+		self.assertEqual(block, "### Q14 | Choice\n- Topic: Shown\n- Question: Choose?\n")
+		event["raw"] = "### Q14 | Choice\n- Question: Choose?\n- Status: open\n"
+		block = self.ledger.ledger_replay("q", [dict(event, topic="Shown")])[0][0]
+		self.assertEqual(self.ledger.q_field(block, "Topic"), "Shown")
+
+	def test_imported_decision(self):
+		"""A closed import gained a project, moved to its folder and only then received its topic."""
+		raw = "### Q14 | Choice\n- Question: Choose?\n- Status: answered\n- Answer: Yes\n"
+		rows = [{"event": "add", "raw": raw, "raw_closed": True, "imported": True, "project_id": "home", "title": "Choice"},
+		        {"event": "answer", "imported": True, "text": "Yes"},
+		        {"event": "set", "project": "Group", "project_id": "home"},
+		        {"event": "rekey", "project_id": "group"},
+		        {"event": "set", "project_id": "group", "topic": "Shown"}]
+		events = [dict(row, kind="q", id=14) for row in rows]
+		block = self.ledger.ledger_replay("q", events)[1][0]
+		self.assertEqual(self.ledger.q_field(block, "Topic"), "Shown")
+		self.assertEqual(self.ledger.q_field(block, "Project"), "Group")
+		self.assertEqual(self.ledger.q_field(block, "Answer"), "Yes")
+
 	def test_first_topic_needs_no_flag(self):
 		self.assertEqual(self.topic(self.ask("FirstQ", "Sound")[0]), "Sound")
 		n = self.ask("FirstSet")[0]

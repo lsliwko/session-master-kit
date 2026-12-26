@@ -133,14 +133,40 @@ def main():
 		pass
 	raw = json.load(sys.stdin)
 	proto, data = P.normalize_hook_payload(raw)
+	note = None
+	if data.get("tool_name") in ("Edit", "Write", "MultiEdit", "apply_patch"):	# imported for edits only: this hook runs after every tool
+		try:
+			from smk.hooks import syntax_check
+			note = syntax_check.nudge(data, _REC)
+		except Exception:	# a failed syntax check must not stop the cap
+			pass
+		try:
+			from smk.hooks import edit_paths
+			from smk.search import doc_keywords
+			from smk.session import tier_notice
+			sid = str(data.get("session_id") or "default") + (":" + str(data["agent_id"]) if data.get("agent_id") else "")
+			note = "\n".join(filter(None, (note, doc_keywords.after_edit(data, [p for p, gone in edit_paths.targets(data, PROJECT) if not gone],
+			                                                             _REC, STATE, lambda kind: tier_notice.once(STATE, sid, kind))))) or None
+		except Exception:	# nor a failed reminder
+			pass
+		if note and P.protocol_has(proto, "queued_nudges"):
+			P.queue_nudge(proto, STATE, data.get("session_id") or "default", note)
+			note = None
+
+	def reply():
+		"""Answer with the syntax note alone, or with nothing."""
+		if note:
+			P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", note)
+		else:
+			P.emit_post_tool_noop(proto)
 	path, key = is_agent_transcript(data)
 	if not path:
-		P.emit_post_tool_noop(proto)
+		reply()
 		return
 	ctx = last_context(path)
 	cap, factor = cap_for(path, data.get("agent_id"))
 	if ctx < cap:
-		P.emit_post_tool_noop(proto)
+		reply()
 		return
 	level = 2 if ctx >= cap * factor else 1
 	sf = os.path.join(STATE, "context-cap.json")
@@ -157,7 +183,7 @@ def main():
 		return st
 	P.locked_json_update(sf, mark)	# read-modify-write under a file lock: parallel agents neither repeat a message nor lose each other's levels
 	if not fresh:
-		P.emit_post_tool_noop(proto)
+		reply()
 		return
 	k = int(round(ctx / 1000.0))
 	if level == 1:
@@ -170,5 +196,5 @@ def main():
 	if P.protocol_has(proto, "queued_nudges"):	# a host that cannot inject text after a tool call: a no-op reply
 		P.emit_post_tool_noop(proto)
 	else:
-		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", msg)
+		P.emit_context_injection(proto, data.get("hook_event_name") or "PostToolUse", "\n".join(filter(None, (note, msg))))
 		P.record_guard_event(STATE, "context", data, over_cap=ctx - cap)

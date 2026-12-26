@@ -1,5 +1,7 @@
 # Token benchmark: with and without the Session Master Kit
 
+Keywords: compare.py, live_ab.py, offline.py, measurement, savings, A/B
+
 Two scripts, Python 3.12+, standard library only. Every number in the reports is labelled `measured` (taken from recorded `usage` or Claude's own result) or `estimated` (needs an assumption).
 Text sizes use one estimator everywhere: `tokens = ceil(chars / 4)` (the same as the kit's `providers.record_guard_event`).
 Caches and results go to a per-user bench folder outside the kit checkout: `$SESSION_MASTER_BENCH_DIR`, else `$XDG_CACHE_HOME/session-master-kit/bench`, else `~/.cache/session-master-kit/bench` (below called `<bench dir>`). Output of older runs in `bench/.cache/` and `bench/results/` stays ignored by git.

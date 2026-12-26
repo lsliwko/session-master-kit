@@ -80,7 +80,7 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"q-action": """python3 -I session-master-kit/master.py q-action N (--clear | --action 'LABEL' SCRIPT [ARGS...] [--action ...])   # master-only: the script buttons of a question in the dashboard; also as `--action ...` at the end of q-add and q-write
                                                # replaces the whole list. Stored: label, script path, arguments, SHA-256 of the script (bash, sh or Python, inside the question's project or the state folder, at most 100 kB; a changed script is refused until attached again)
                                                # the page runs it (one run at a time, Stop button); at its end one post from script-button and one line in the question's chat""",
-	"q-topic": """python3 -I session-master-kit/master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic]  # list every topic ever used (questions, last use, two titles), or set the topic of a question; "" removes it
+	"q-topic": """python3 -I session-master-kit/master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic] | q-topic --merge OLD NEW [--project NAME]  # list every topic ever used (questions, last use, two titles), set the topic of a question ("" removes it), or merge two existing topics of one project
   Topic: REUSE a topic of the project (q-topic lists them); --new-topic only when none fits, never to reword one""",
 	"q-read": """python3 -I session-master-kit/master.py q-read N [--undo]  # mark the latest master message read or unread""",
 	"q-show": """python3 -I session-master-kit/master.py q-show N [--full] | t-show N | q-history N | t-history N | t-reopen N | t-trace N [--md|--json] | ledger-stats | ledger-import   # 9.9.0: append-only ledger (docs/ledger.jsonl) is the source of truth; the .md files are views""",
@@ -131,7 +131,7 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # Archive hides agents but keeps their records visible in procs --all.
                                                # It may delete job work folders unless you use --keep-dir.""",
 	"start-load": """python3 -I session-master-kit/master.py start-load [--agents] [--days N]    # 9.7.0: chars / ~tokens of every file loaded at session start (CLAUDE.md chain, handover, hard rules, skills, memory index) + total""",
-	"handover-refresh": """python3 -I session-master-kit/master.py handover-refresh [--preview] # generate Running, Waiting and Next from current project state""",
+	"handover-refresh": """python3 -I session-master-kit/master.py handover-refresh [--preview|--add-block] # generate sections or opt in to an automatic summary""",
 	"ci-timings-import": """python3 -I session-master-kit/master.py ci-timings-import JOBS.json [JOBS.json ...] # add exported CI job durations to the dashboard""",
 	"archive-state": """python3 -I session-master-kit/master.py archive-state [--older-than DAYS] [--dry-run] [--only inbox,ledger,stats,procs,files]   # master-only: move old closed records into archive/""",
 	"agent-hook": """python3 -I session-master-kit/master.py agent-hook   # PostToolUse hook on the Agent tool: auto agent-add (fails open)""",
@@ -186,17 +186,21 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # batch review N | batch review N --done JOB=PLANTED/CAUGHT... | batch fault N JOB PLACE TEXT | batch fault N --file FILE
                                                # batch repair N | batch fixed N FAULT... | batch drop N FAULT REASON (not confirmed)
                                                # batch passed N [--full CMD] | batch install N | batch check JOB [--harmless ID REASON]
+                                               # batch fit [PATCH...]: do the patch files (else the listed changes) fit the project and each
+                                               # other, in which order; removed names another one uses. Exit 1: not all join
                                                # finished changes of a project are joined, tested and reviewed together; a batch starts
                                                # batch.quiet_minutes (10) after the last change while no coding agent works, at the
-                                               # latest after batch.max_minutes (60). All but `batch` and `batch check`: master only""",
+                                               # latest after batch.max_minutes (60). All but `batch`, `batch fit` and `batch check`: master only""",
 	"finding": """python3 -I session-master-kit/master.py finding add FILE --job REVIEW_JOB [--change JOB] [--task N[,N]] [--by NAME] | finding verdict ID[,ID] accepted|rejected "REASON"
                                                # finding list [--task N] [--job JOB] [--without-verdict]; FILE: `CHANGE | fault or missing-test | PLACE | what is wrong` per line
                                                # (`-` = the job of --change). verdict: master only; every verdict is kept""",
+	"query": """python3 -I session-master-kit/master.py query "SELECT ..." [--json | --csv] | query --views [--json]   # read-only SQL on a copy of the records
+                                               # (views v_*, made at most once a minute); 5 s, 10,000 rows, 5 MB, one query per person""",
 	"optimize": """python3 -I session-master-kit/master.py optimize [--list|--dry-run|--apply|--undo]  # system optimisations (config "system_optimisations", opt-in; applied at session start)""",
 	"sweep-work": """python3 -I session-master-kit/master.py sweep-work [--dry-run] [--grace-hours H] [--audit | --disposable | --dedupe]
                                                # removes work folders and project copies of finished agents (also at agent-done and once per
                                                # interval by the master's task loop); --dry-run lists every folder with size and reason;
-                                               # config "work_sweep": enabled, interval_hours (24), grace_hours (24); master-only unless --dry-run""",
+                                               # config "work_sweep": enabled, interval_hours (24), grace_hours (24), per_round (25); master-only unless --dry-run""",
 	"results": """python3 -I session-master-kit/master.py results [JOB] [--run N]     # list saved job results and dated runs, or show one run""",
 	"recurring": """python3 -I session-master-kit/master.py recurring [list] | recurring dry-run [ID] | recurring run ID
                                                # opt-in recurring tasks of the task loop (config task_loop.recurring: id, every_hours (at least 0.0833 = 5 minutes,
@@ -218,7 +222,11 @@ python3 -I session-master-kit/master.py archive --orphaned-before YYYY-MM-DD [--
                                                # holds the slot for this session until `heavy end`; after twice its announced time (60 min) it may be taken""",
 	"queue": """python3 -I session-master-kit/master.py queue add [--needs TAG,..] [--only M,..] [--tree DIR] [--out PATH,..] [--wait] -- COMMAND...
                                                # queues a command for the machines of "machine": {"runners": [...]}; also queue status|show|log|wait|
-                                               # cancel|retry|first|pause|resume|machines|test|start|stop""",
+                                               # cancel|finish ID CODE|retry|first|pause|resume|machines|test|start|stop
+                  python3 -I session-master-kit/master.py queue agent JOB BRIEF --task N [--when LIST] [--provider P,..] [--base DIR] [...]   # master only: an
+                                               # agent job that starts by itself when its conditions hold and there is room; all options: `queue agent`
+                  python3 -I session-master-kit/master.py queue next "TEXT" --when LIST   # wakes the master once; LIST: T5, Q8=a, agent JOB, job N, date
+                                               # ISO, version X.Y.Z, file PATH, patch FILE in DIR; also queue move|hold|release|status --agents""",
 	"machine": """python3 -I session-master-kit/master.py machine [--json]   # live masters of all projects on this machine, their running agents and the heavy runs;
                                                # config "machine": max_heavy_runs (1), max_agents (0 = off), heavy_commands (regexes for the hook)""",
 	"helper": """python3 -I session-master-kit/master.py helper status [--json] | helper ask [--backend auto|B] [--model M] [--timeout S] [--system TEXT] [--json] PROMPT|- | helper index [--docs] [--code] [--limit N]

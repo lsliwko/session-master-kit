@@ -6,17 +6,20 @@ import sys
 import time
 
 from smk.base import platform_compat as PC
+from smk.jobqueue import agent_job
 from smk.jobqueue import plan
 from smk.jobqueue import service
+from smk.jobqueue import starts
 from smk.jobqueue import store
 from smk.session import agent_commands
 from smk.session import home
 
 USAGE = """usage: master.py queue add [--title T] [--task N] [--agent JOB] [--kind K] [--needs TAG,..] [--only M,..] [--not M,..] [--cpus N] [--mem GB]
                              [--minutes N] [--priority N] [--after ID,..] [--tree DIR] [--out PATH,..] [--retries N] [--wait] -- COMMAND...
-       master.py queue status [--json] | show ID | log ID | wait ID | cancel ID [--give-up] | retry ID | first ID
+       master.py queue status [--json] | show ID | log ID | wait ID | cancel ID [--give-up] | finish ID CODE | retry ID | first ID
        master.py queue pause [MACHINE] | resume [MACHINE] | machines | test MACHINE | start | stop
-"""
+       master.py queue move ID up|down|top | move ID before OTHER | hold ID|agents | release ID|all | status --agents
+""" + agent_job.USAGE.replace("usage:", "      ")
 _TEXT = ("title", "agent", "kind", "tree")
 _LIST = ("needs", "only", "not", "after", "out")
 _WHOLE = ("task", "cpus", "priority", "retries")
@@ -129,7 +132,7 @@ def status_lines(view):
 		" PAUSED" if view["paused"] else "", "" if view["service"] else " (SERVICE NOT RUNNING)", counts["waiting"], counts["running"],
 		counts["done_24h"], counts["failed_24h"])]
 	lines += [store.elsewhere_line(row) for row in view.get("other_queues", ())]
-	lines += machine_lines(view)
+	lines += machine_lines(view) + agent_lines(view)
 	for j in view["jobs"]:
 		extra = j["waiting_for"] or ""
 		if j["state"] in store.FINAL and j["exit_code"] is not None and not extra.startswith("exit code"):
@@ -137,6 +140,26 @@ def status_lines(view):
 		lines.append("%4d %-9s %-10s %s%s" % (j["id"], j["state"], j["machine"] or "-", j["title"][:60],
 		                                      "  [%s]" % extra.strip() if extra else ""))
 	return lines
+
+
+def agent_lines(view):
+	part = view["agents"]
+	if not part["rows"] and not part["hold"]:
+		return []
+	return ["agents, in this order%s:" % (" (HELD: %s)" % part["hold"] if part["hold"] else "")] + [
+		"%4d %-9s %-10s %s%s  [%s]" % (r["id"], "reminder" if r["kind"] == "next" else "agent", ",".join(r["providers"]) or "-", r["title"][:60],
+		                               " T%s" % r["task"] if r["task"] else "", r["why"]) for r in part["rows"]]
+
+
+def claim_line():
+	"""What a new master must know of the waiting agent rows, or None."""
+	rows, lock = [j for j in store.load()["jobs"] if j["state"] == "waiting" and "start" in j and j["state_dir"] == home.STATE], starts.live_lock()
+	agents = [j for j in rows if j["kind"] == "agent"]
+	if not rows:
+		return None
+	need = sum(bool(starts.held_all() or j["start"]["held"] or not lock or lock["fence_token"] != j["start"]["fence"]) for j in agents)
+	return "queue: %d agents and %d reminders wait%s (`queue status --agents`)" % (
+		len(agents), len(rows) - len(agents), ", %d need your release" % need if need else "")
 
 
 def machine_lines(view):
@@ -170,6 +193,28 @@ def cli(args):
 	try:
 		if sub == "add":
 			return add(rest)
+		if sub == "agent":
+			return agent_job.hand_in(rest)
+		if sub == "next":
+			return agent_job.remind(rest)
+		if sub == "run-agent" and len(rest) == 1:
+			return agent_job.run_agent(int(rest[0]))
+		if sub == "release" and len(rest) == 1:
+			print(agent_job.release(rest[0]))
+			return 0
+		if sub == "hold" and rest == ["agents"]:
+			starts.hold_all("by hand")
+			print("all agent jobs are held (`queue release all`)")
+			return 0
+		if sub == "move" and (len(rest) == 2 or len(rest) == 3 and rest[1] == "before"):
+			print(store.action("move", int(rest[0]), where=rest[1], other=int(rest[2]) if len(rest) == 3 else None))
+			return 0
+		if sub == "status" and rest == ["--agents"]:
+			print("\n".join(agent_lines(store.view()) or ["no agent job or reminder waits"]))
+			return 0
+		if sub == "finish" and len(rest) == 2:
+			print(store.action("finish", int(rest[0]), code=int(rest[1])))
+			return 0
 		if sub == "cancel" and len(rest) == 2 and rest[1] == "--give-up":
 			print(store.action("give_up", int(rest[0])))
 			return 0
@@ -180,9 +225,11 @@ def cli(args):
 			else:
 				print("\n".join(status_lines(view) if sub == "status" else machine_lines(view)))
 			return 0
-		if sub in ("show", "log", "wait", "cancel", "retry", "first") and len(rest) == 1:
+		if sub in ("show", "log", "wait", "cancel", "retry", "first", "hold") and len(rest) == 1:
 			number = int(rest[0])
-			if sub in ("cancel", "retry", "first"):
+			if sub in ("cancel", "retry") and agent_commands.started_agent() and "start" in (store.job(store.load(), number) or ()):
+				raise ValueError("only the master cancels or retries an agent job")
+			if sub in ("cancel", "retry", "first", "hold"):
 				print(store.action(sub, number))
 				return 0
 			entry = store.job(store.load(), number)
@@ -204,7 +251,7 @@ def cli(args):
 		if sub == "serve" and not rest:
 			return service.serve()
 		if sub == "start" and not rest:
-			if not store.settings()[0]:
+			if not store.settings()[0] and not store.agent_settings()["enabled"]:
 				raise ValueError("no machine is set up")
 			service.start()
 			print("queue service runs")

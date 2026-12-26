@@ -189,7 +189,7 @@ def _blocker_note_labels(notes):
 		return {}
 	previous, labels = {}, {}
 	today = timefmt.format_local(fmt="%Y-%m-%d")
-	for revision in revisions.history(places.ledger_path()):
+	for revision in revisions.history(places.ledger_path(), holding=b'/progress"'):
 		for key in wanted.keys() & revision["put"].keys():
 			tid = wanted[key]
 			note = revision["put"][key].get("note") or ""

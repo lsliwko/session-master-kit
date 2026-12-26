@@ -1742,8 +1742,8 @@ class Projects(unittest.TestCase):
 		runner = self.m._submod("agent_run")
 		entry, _ = self.decoy("t9-job", "STATUS: STOPPED by the master\n", run_id="run-1", agent_id="native-1")
 		sent = []
-		messages = types.SimpleNamespace(finish_followups=lambda rows, reason="": sent.append((rows, reason)), pending_followups=lambda job, run: ["message"],
-		                                 _entry=lambda job: {})
+		messages = types.SimpleNamespace(finish_followups=lambda rows, reason="": sent.append((rows, reason)), followups=lambda job, run, work: ["message"],
+		                                 followup_refusal=self.m._submod("agent_messages").followup_refusal, _entry=lambda job: {})
 		opts = types.SimpleNamespace(job="t9-job", claim=None, stop=lambda: None)
 		stubs = dict(_run=mock.Mock(side_effect=[(0, entry)]))	# a second run is an error
 		real = runner.M._submod

@@ -517,7 +517,7 @@ def _run(opts, queued=(), dry=False):
 	context["mail_run"] = mailbox.run_of(box) if provider.AGENT_MAIL else None	# the messages of this run carry it
 	run = _record(opts.job, dict(agent_run=details, owner=owner, tasks=tasks, status=status, worker_rc=None, provider=provider.NAME, work_dir=str(work), log=str(log),
 	                            agent_id=session, requested_model=model, observed_model=model if follow_up or provider.AGENT_REQUIRES_STATUS else None,
-	                            launcher_pid=os.getpid(), launcher_lstart=M.proc_start_time(os.getpid()),
+	                            launcher_pid=os.getpid(), followups=True, launcher_lstart=M.proc_start_time(os.getpid()),
 	                            worker_pid=None, worker_lstart=None, worker_exit=None, followup_from=source_run,
 	                            observed_effort=effort, launch_effort=effort, job_kind=kind, **context),
 	              reopen=follow_up or bool(entry.get("agent_run") or entry.get("done") or (entry and status_files.status_final(located(status)))),
@@ -537,7 +537,7 @@ def _run(opts, queued=(), dry=False):
 			raise
 	M.P.write_atomic(str(prompt), rules + brief)
 	test_changes.keep_brief(work, brief.decode("utf-8-sig", errors="replace"))
-	for path in (report, final):
+	for path in (final,) if queued else (report, final):	# a message follow-up never takes the job's report away
 		if provider.AGENT_REQUIRES_STATUS:
 			if path.is_file():
 				path.replace(work / (path.stem + "-" + os.urandom(6).hex() + ".md"))
@@ -627,14 +627,10 @@ def _run_chain(opts):
 				rc, ended = _run(opts, queued)
 			reason = f"Provider exited with code {rc}." if rc else ""
 			messages.finish_followups(queued, reason)
-			queued = messages.pending_followups(opts.job, ended["run_id"])
+			queued = messages.followups(opts.job, ended["run_id"], ended.get("work_dir"))
 			if not queued:
 				return rc
-			if not reason and not ended.get("agent_id"):
-				reason = "The run did not report a resumable session ID."
-			status = M.status_last(ended).upper().split()
-			if not reason and (ended.get("archived") or status[:2] in (["STATUS:", "STOPPED"], ["STATUS:", "CANCELLED"])):
-				reason = "The agent was stopped or archived."
+			reason = messages.followup_refusal(rc, ended)
 			if reason:
 				messages.finish_followups(queued, reason)
 				print(f"Automatic follow-up skipped. {reason}", file=sys.stderr)
@@ -656,6 +652,7 @@ def _run_chain(opts):
 			pending = messages.pending_followups(opts.job, run)
 			if entry.get("followup_from"):
 				pending.extend(messages.pending_followups(opts.job, entry["followup_from"]))
+			pending.extend(row for row in queued if "mail" in row and row["mail"].exists())
 			messages.finish_followups(pending, f"Foreground run interrupted: {exc}" if str(exc) else "Foreground run interrupted.")
 		raise
 	finally:
@@ -835,6 +832,7 @@ def _main(argv):
 	parser.add_argument("--group", metavar="NAME", help="wake the master once, when the last job of the group ends")
 	parser.add_argument("--detach", action="store_true",
 	                    help="start in an own session and return; master.py listen reports the end (hosts woken by a background call)")
+	parser.add_argument("--check", action="store_true", help="only the checks before a start: exit 0, 2 refused, 4 no quota now")
 	opts = parser.parse_args(argv)
 	M.check_job_name(opts.job)
 	if not math.isfinite(opts.startup_timeout) or opts.startup_timeout <= 0:
@@ -855,6 +853,9 @@ def _main(argv):
 	try:
 		plan = chain.chain_plan(opts.job, opts.then, opts.group)
 		opts.claim = None
+		if opts.check:
+			_run(opts, dry=True)
+			return 0
 		opts.chain = bool(opts.then)
 		opts.wake = " ".join((["chain " + " > ".join([opts.job] + [s[0] for s in opts.then])] if opts.then else [])
 		                     + (["group " + opts.group] if opts.group else [])) or None

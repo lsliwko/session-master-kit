@@ -170,6 +170,7 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 /* T273: dialogs, messages */
 .smk-toasts { max-width: min(30rem, 100vw); max-height: 60vh; overflow-y: auto; }
 .smk-toasts > .alert { pointer-events: auto; }
+button[data-saving]::after { content: " \00b7  " attr(data-saving); }
 /* Phones, token charts: the gear beside the title, the filters in two equal columns below. */
 @media (max-width: 576px) {
   [data-panel^="usage-"] .card-header { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }

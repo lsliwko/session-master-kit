@@ -39,7 +39,7 @@ def read_repository(folder):
 	env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 	env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0")
 	try:
-		done = subprocess.run([git, "-c", "log.showSignature=false", "log", "-1", "--format=%cI"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+		done = subprocess.run([git, *PC.GIT_SAFE, "-c", "log.showSignature=false", "log", "-1", "--format=%cI"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
 		                      capture_output=True, timeout=GIT_SECONDS, **PC.detach_kwargs())
 	except (OSError, subprocess.TimeoutExpired):
 		return "not readable", ""

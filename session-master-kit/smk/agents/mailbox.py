@@ -1,7 +1,8 @@
 """Messages of the master to a running agent, one file per message in the mailbox WORK/mail of its job.
 
 new/ waits, done/ reached the agent (NAME.at = when and how), bad/ unreadable, late/ left over at the next start, unconfirmed/
-taken by a reader that ended before it confirmed the delivery. `run` names the present run; a message is for one run only. How an agent gets
+taken by a reader that ended before it confirmed the delivery,
+next/ held by the launcher for a follow-up run. `run` names the present run; a message is for one run only. How an agent gets
 them is a property of its provider (AGENT_MAIL): "hook" = the host runs this file after tool calls and at the end of a turn,
 "mailbox" = the agent runs `master.py agent-mail` between its steps, "" = not at all.
 
@@ -32,7 +33,7 @@ def box_of(work):
 def prepare(work):
 	"""-> the mailbox of WORK, ready for a new run: what the run before never got is moved to late/."""
 	box = box_of(work)
-	for name in ("new", "tmp", "done", "bad", "late", "unconfirmed"):
+	for name in ("new", "tmp", "done", "bad", "late", "unconfirmed", "next"):
 		(box / name).mkdir(parents=True, exist_ok=True)
 	token = box / "tmp" / "run"
 	token.write_text(os.urandom(6).hex(), encoding="utf-8")
@@ -95,6 +96,37 @@ def undelivered(box, run):
 def unconfirmed(box, run):
 	"""-> the messages for the run RUN that a reader took and never confirmed."""
 	return [p for p in _of(box, "done", "", run) if not os.path.exists(str(p) + ".at")] + _of(box, "unconfirmed", run)
+
+
+def carry(box, run):
+	"""-> [{"text", "mail"}] of the messages for the run RUN that reached no reader, each claimed (moved to next/) for a follow-up run."""
+	rows = []
+	for path in sorted(undelivered(box, run), key=lambda p: p.name):
+		held = box / "next" / path.name
+		try:
+			held.parent.mkdir(exist_ok=True)	# a box of an earlier kit
+			os.rename(path, held)
+		except OSError:
+			continue	# a reader or the sender took it
+		try:
+			text = held.read_bytes().decode("utf-8")
+			if not text.strip() or _size(text) > MAX_MESSAGE:
+				raise ValueError("empty or too long")
+		except (OSError, ValueError):
+			PC.replace_atomic(held, box / "bad" / path.name)
+			continue
+		rows.append(dict(text=HEAD % (sent_at(path.name), text), mail=held))
+	return rows
+
+
+def settle(rows, delivered):
+	"""Record what became of the messages that carry() claimed."""
+	for row in rows:
+		held = row["mail"]
+		target = held.parent.parent / ("done" if delivered else "late") / held.name
+		PC.replace_atomic(held, target)
+		if delivered:
+			Path(str(target) + ".at").write_text("%s in a follow-up run\n" % time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
 
 
 def send(box, text, run=None):
@@ -175,7 +207,8 @@ def listing(box):
 	"""-> one line per message, oldest first."""
 	rows = []
 	for folder, state in (("new", "waiting"), ("done", "delivered"), ("bad", "UNREADABLE, not delivered"),
-	                      ("late", "NOT delivered before the run ended"), ("unconfirmed", "taken, delivery not confirmed")):
+	                      ("late", "NOT delivered before the run ended"), ("unconfirmed", "taken, delivery not confirmed"),
+	                      ("next", "held for a follow-up run")):
 		for path in (box / folder).glob("*.msg"):
 			note = state
 			if folder == "done":

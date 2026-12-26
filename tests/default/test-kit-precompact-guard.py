@@ -134,6 +134,23 @@ reset(250)
 check("written before the crossing request: blocked", blocked(hook("event-hook", turns((300, 90000), (200, 101000), (50, 120000)))[1]))
 reset(250)
 check("an earlier run over the limit does not count", blocked(hook("event-hook", turns((400, 150000), (300, 30000), (200, 101000)))[1]))
+# Generated state must be current even when the guard blocks the turn.
+ENV.update(HOME=TMP, SESSION_MASTER_SESSION_ID="S1")
+reset(500)
+note = "Manual\n<!-- smk:live -->\nold\n<!-- /smk:live -->\n"
+for command, event in (("claim", None), ("stop-hook", "Stop"), ("event-hook", "PreCompact")):
+	with open(HANDOVER, "w") as f:
+		f.write(note)
+	os.utime(HANDOVER, (time.time() - 500,) * 2)
+	if event:
+		rc, out = hook(command, payload(120000, event))
+		check(event + " still requires manual rewrite", blocked(out))
+	else:
+		rc = subprocess.call([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "claim", "test"], env=ENV, cwd=PROJ)
+	with open(HANDOVER) as f:
+		current = f.read()
+	check(command + " refreshed", rc == 0 and "Agents:" in current and "old" not in current)
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL OK" if not bad else "%d FAILED" % bad)
 sys.exit(1 if bad else 0)

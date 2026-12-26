@@ -136,6 +136,24 @@ async function run(w, h, theme) {
   const sent = JSON.stringify(posted.map(p => [p.action, p.job ?? p.machine, !!p.server_id]));
   check(name + ' one action per click', sent === JSON.stringify([['cancel', 11, true], ['first', 14, true], ['retry', 10, true], ['pause_machine', 'box', true], ['resume_machine', 'spare', true]]), sent);
 
+  const agents = await js(`Array.from(${PANEL}.querySelectorAll('[data-agent-row]'), r => r.dataset.agentRow + ':' + Array.from(r.querySelectorAll('.btn-list button')).filter(b => b.getClientRects().length).map(b => b.innerText + (b.disabled ? '-' : '')).join('+')).join()`);
+  check(name + ' next agents: order and buttons', agents === '21:Up-+Down+To the top-+Hold+Remove,22:Up+Down+To the top+Hold+Remove,23:Up+Down+To the top+Release+Remove,24:Up+Down-+To the top+Remove', agents);
+  check(name + ' next agents: why each waits', (await text('[data-agent-row="21"]')).includes('Load 11.8 with 1 young agent, limit 11') && (await text('[data-agent-row="22"]')).startsWith('Reminder')
+    && (await text('[data-agent-row="24"]')).includes('The master must release it.') && !await js(seen('[data-agents-held]')), await text('[data-queue-agents]'));
+  const wideAgents = await js(`Array.from(${PANEL}.querySelectorAll('[data-agent-row], [data-agent-row] *')).filter(e => e.scrollWidth > e.clientWidth + 1 && e.clientWidth).length`);
+  check(name + ' next agents: nothing sticks out', wideAgents === 0, String(wideAgents));
+  posted = [];
+  for (const [row, sel] of [[22, 'up'], [21, 'down'], [23, 'top'], [21, 'hold'], [23, 'hold']]) {
+    await waitFor(`!${IN(`[data-agent-row="${row}"] [data-${sel}]`)}.disabled`, 5000);
+    await button(`[data-agent-row="${row}"] [data-${sel}]`);
+  }
+  await waitFor(`!${IN('[data-agent-row="24"] [data-remove]')}.disabled`, 5000);
+  await button('[data-agent-row="24"] [data-remove]');
+  await dialogButton('.modal-footer .btn-primary');
+  await sleep(500);
+  const moved = JSON.stringify(posted.map(p => [p.action, p.job, p.where ?? '']));
+  check(name + ' next agents: one action per click', moved === JSON.stringify([['move', 22, 'up'], ['move', 21, 'down'], ['move', 23, 'top'], ['hold', 21, ''], ['release', 23, ''], ['cancel', 24, '']]), moved);
+
   // Keyboard: Tab reaches the job title, Enter opens the log, Escape closes it and the focus comes back.
   await js(`${IN('[data-job="10"] [data-retry]')}.focus()`);
   await key('Tab', 'Tab', 9);
@@ -153,6 +171,8 @@ async function run(w, h, theme) {
   await refresh();
   check(name + ' empty queue in words', await waitFor(seen('[data-queue-nomachines]'), 5000) && await js(seen('[data-queue-empty]')) && await js(seen('[data-queue-paused]'))
     && await js(`${PANEL}.querySelectorAll('[data-job], [data-machine]').length`) === 0, await text('.card-body'));
+  answer = structuredClone(example); answer.agents.hold = 'the word stop in the chat'; await refresh();
+  check(name + ' next agents: all held', await waitFor(seen('[data-agents-held]'), 5000), await text('[data-queue-agents]'));
   answer = { ...structuredClone(example), service: false }; await refresh();
   check(name + ' service not running: said, buttons still work', await waitFor(seen('[data-queue-down]'), 5000) && await js(`!!${IN('[data-job="11"] [data-cancel]')} && !${IN('[data-job="11"] [data-cancel]')}.disabled`) === true, await text('.card-body'));
   answer = structuredClone(example); await refresh();

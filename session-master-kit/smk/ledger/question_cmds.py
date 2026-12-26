@@ -160,7 +160,7 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	if (topic or approval) and not places.ledger_mode():
 		raise KitError("Topics and approvals need the ledger. Run master.py ledger-import first.")
 	if topic and new_topic is not None:	# given on the command line: reuse the project's topics
-		topic = host.submod("question_topics").reuse(topic, owner.get("project_id"), project, new_topic)
+		topic = host.submod("question_topics").reuse(topic, owner.get("project_id"), project, new_topic, warn=True)
 	_, opn, _ = views.q_load()
 	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
 	extra = {}

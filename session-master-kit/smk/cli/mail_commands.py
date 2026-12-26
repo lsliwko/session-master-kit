@@ -7,6 +7,7 @@ from smk.agents import listening
 from smk.agents import mailbox
 from smk.base import flat
 from smk.cli import session_commands
+from smk.jobqueue import starts
 from smk.session import agent_asks, batching, home, inbox, listener, master_lock, processes
 
 
@@ -40,7 +41,7 @@ def cmd_listen(name, a):
 		def before(reported):
 			now, unread = inbox.waiting_posts(pid)
 			inbox.deliver(pid, now, unread, reported)
-		watch.before = before
+		watch.before, watch.stopped_by = before, starts.stopped_by
 
 	def due():
 		if mine and pid and listener.superseded():
@@ -120,7 +121,20 @@ def cmd_agent_tell(name, a):
 	except (ValueError, OSError) as exc:
 		sys.exit("agent-tell: %s" % exc)
 	ended = mailbox.run_of(box) != run or not agent_asks.alive(flat.submod("agent_messages")._entry(job) or {})
-	if ended and ((box / "new" / sent).exists() or (box / "late" / sent).exists()):
+	if ended and _withdrawn(box, sent):
 		sys.exit("agent-tell: %s ended meanwhile, the message was NOT delivered" % job)
-	print("sent to %s; it arrives %s (check: master.py agent-tell %s --list)" % (
-		job, "after its next tool call or at its end" if way == "hook" else "when the agent next reads its mailbox", job))
+	print("sent to %s; it arrives %s%s (check: master.py agent-tell %s --list)" % (
+		job, "after its next tool call or at its end" if way == "hook" else "when the agent next reads its mailbox",
+		", else in a follow-up run when this one ends well" if entry.get("followups")
+		else "; if the run ends first it is NOT delivered", job))
+
+
+def _withdrawn(box, sent):
+	"""True when the message SENT was still unread and is now taken back: what is reported as not delivered never arrives later."""
+	for folder in ("new", "late"):
+		try:
+			os.unlink(box / folder / sent)
+			return True
+		except FileNotFoundError:
+			pass
+	return False

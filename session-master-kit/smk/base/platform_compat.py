@@ -26,8 +26,9 @@ PLATFORM = sys.platform  # tests monkeypatch this ("win32", "linux", "darwin")
 
 KEEPAWAKE_MARKER = "master-keep-awake"
 KEEPAWAKE_NAMES = ("caffeinate", "systemd-inhibit", KEEPAWAKE_MARKER)	# command-line fragments of the kit's keep-awake processes
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit")	# as SAFE of git_guard.py, which runs on its own
 
-_WIN_NEW_GROUP = 0x00000200		# CREATE_NEW_PROCESS_GROUP
+_WIN_NEW_GROUP = 0x00000200	# CREATE_NEW_PROCESS_GROUP
 _WIN_DETACHED = 0x00000008		# DETACHED_PROCESS
 _WIN_NO_WINDOW = 0x08000000		# CREATE_NO_WINDOW
 
@@ -1700,6 +1701,34 @@ def mode_bits(st):
 	return 0 if os.name == "nt" else st.st_mode & 0o777
 
 
+def exchange_files(tmp, dst):
+	"""Put the file TMP in the place of DST in one step; return the path that now holds what DST had. OSError where the system cannot."""
+	import ctypes
+	backup = tmp + ".previous"
+	if os.name == "nt":
+		if not ctypes.windll.kernel32.ReplaceFileW(dst, tmp, backup, 0, None, None):
+			raise ctypes.WinError()
+		return backup
+	lib = ctypes.CDLL(None, use_errno=True)
+	os.rename(tmp, backup)
+	src, dest = os.fsencode(backup), os.fsencode(dst)
+	if sys.platform == "darwin":
+		rc = lib.renamex_np(src, dest, 2)  # RENAME_SWAP
+	elif hasattr(lib, "renameat2"):
+		rc = lib.renameat2(-100, src, -100, dest, 2)  # AT_FDCWD, RENAME_EXCHANGE
+	else:
+		raise OSError("atomic exchange unavailable")
+	if rc:
+		raise OSError(ctypes.get_errno(), "file exchange failed")
+	return backup
+
+
+def move_to_new(tmp, dst):
+	"""Move TMP to DST only when DST does not exist."""
+	os.link(tmp, dst)
+	os.unlink(tmp)
+
+
 def apply_mode(path, mode):
 	"""chmod PATH to MODE (not on Windows)."""
 	if mode and os.name != "nt":
@@ -1882,6 +1911,26 @@ def load_average():
 	try:
 		return os.getloadavg()[0]
 	except (AttributeError, OSError):
+		return None
+
+
+def memory_percent():
+	"""The free memory in percent as the system itself judges it, or None."""
+	try:
+		if PLATFORM == "darwin":
+			return float(subprocess.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"], capture_output=True, text=True, timeout=20).stdout)
+		with open("/proc/meminfo") as f:
+			rows = dict((line.split(":")[0], int(line.split()[1])) for line in f if len(line.split()) > 1)
+		return 100.0 * rows["MemAvailable"] / rows["MemTotal"]
+	except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+		return None
+
+
+def memory_total():
+	"""The memory of this computer in GB, or None."""
+	try:
+		return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30
+	except (OSError, ValueError, AttributeError):
 		return None
 
 

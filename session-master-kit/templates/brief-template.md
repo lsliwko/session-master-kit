@@ -32,6 +32,8 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    Run test suites and other long commands in the foreground with a timeout long enough for them; a command started in the background is waited for until the host's completion notice. Never poll with sleep and never leave sleep watchers running. Send the final report exactly once.
    Use the project’s shared indexes for each new topic or symbol. Run `python3 -I` with
    `session-master-kit/doc-search.py` (`q`, `section`) or `session-master-kit/code-search.py` (`q`, `callers`, `def`, `outline`, `uses`, `hier`).
+   A document you write or change below docs/ (`.md`, `.txt`) gets a `Keywords: a, b, c` line under its title: 5 to 10 terms the
+   title does not say. Check: `python3 -I session-master-kit/doc-search.py keywords --check FILE`.
    Run the affected `index` command after edits and rerun a focused query.
    Tests with a temp repo set `CLAUDE_RAG_DIR` to a temp folder.
    Then read: <the matching HOW TO(s); earlier status files of this job/area>.
@@ -80,6 +82,17 @@ For isolated edits, add `--copy [SOURCE]`. Keep the copy path, source and merge 
    For several commands, acquire a slot with `heavy start --what TEXT` (optional `--wait SECONDS`) and release it with `heavy end`.
    Review items only for the user into <review folder>/<job>/.
    PITFALL: source edits go through the Edit tool. Use scripted rewrites only for byte-safe data files.
+
+   COMMON REVIEW FAULTS (jobs that write code; check each before you report):
+   - Plant a fault in each new line and guard; a test must fail.
+   - Try odd input: letter case, links, spaces, empty, huge, other encodings.
+   - Try an unreadable, damaged, full or locked file; the rest must go on.
+   - Check each sentence of docs, messages and change log against a run.
+   - Check and write under one lock; try two processes at once.
+   - Stop it between any two steps; the next start must finish or undo.
+   - Run it on the data, settings and installed files of the version before.
+   - Before a remove or overwrite, check that the target is yours.
+   - See each new test fail on the old code; do not mock what it checks.
 
 7. REPORT: exactly this 6-line format, one line each, no extra prose (details go into the status file):
    DONE: <what changed / installed, files>

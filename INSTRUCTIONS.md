@@ -1,5 +1,7 @@
 # Session Master Kit manual
 
+Keywords: master.py, claim, install, hooks, settings, configuration, dashboard, doc-search
+
 This manual describes the current version of Session Master Kit: installation, daily commands, project rules, hooks, context handling, search, plugins, providers, the dashboard and the tests. For a first project, follow [Install into a project](#install-into-a-project) and then [Quick start](#quick-start). Use the other sections as reference. Plugin development is in [PLUGINS.md](PLUGINS.md), the dashboard REST API in [DASHBOARD-API.md](DASHBOARD-API.md) and the code layout in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Contents
@@ -20,6 +22,7 @@ This manual describes the current version of Session Master Kit: installation, d
     - [Services of the master](#services-of-the-master)
     - [Several projects on one machine](#several-projects-on-one-machine)
     - [Job queue for several machines](#job-queue-for-several-machines)
+    - [Start queue for agent jobs](#start-queue-for-agent-jobs)
 14. [Context limits and compaction](#context-limits-and-compaction)
 15. [Tokens and reports](#tokens-and-reports)
 16. [Search](#search)
@@ -150,7 +153,7 @@ The file is `session-master-kit/session-master-config.json` (JSON5; the older na
 - `tooling`: `busy` (rules for "a demo is open": `{"exe": "java|node|...", "regex": "...", "arg": N?, "game": true?, "scope": "machine"?}`; `exe` = basename of the program, `regex` searched in its arguments or only in argument N; a process of another project does not count, except for a rule with `"scope": "machine"`, meant for programs that load the whole machine; a process belongs to the project when its command line or working folder lies in the project, its state folder, `agent_cache_dir` or a working copy, and it counts when its working folder cannot be read, always so on Windows), `template` (brief template path, default `session-master-kit/templates/brief-template.md`), `briefs_dir` (default `session-master-kit/briefs`), `brief_write` (false = `brief` prints the skeleton and writes no file), `status_dir`, `questions_file`, `tasks_file`, `ledger_file`, `pitfalls` (lines added to every `brief`), `handover_template`, `agent_cache_dir`, `skip_dirs`, `max_load`, `max_heavy_agents`, `watchdog_minutes`, `watchdog_live_minutes`, `build_check`, `build_cmd`, `code_exts`, `close_show`, `close_scan_days`, `project_history` (default false: [ledger copies in the project folders](#ledger-copies-in-the-project-folders)).
 - `folders`: places of single kinds of files, see [Folders of a project](#folders-of-a-project).
 - `takeover_skills`: providers whose takeover skill `install` creates, for example `["claude", "gpt"]` (default: all at the first install, then only the files that are still there).
-- `work_sweep`: `enabled` (default true), `interval_hours` (default 24) and `grace_hours` (default 24) of the [folder clean-up](#clean-up-of-finished-agents-folders).
+- `work_sweep`: `enabled` (default true), `interval_hours` (default 24), `grace_hours` (default 24) and `per_round` (default 25) of the [folder clean-up](#clean-up-of-finished-agents-folders).
 - `system_optimisations`: `enabled` (default off), `disabled` (item names), `disk_warn_pct` (10) and `disk_warn_gb` (20) of the [system optimisations](#system-optimisations).
 - `maintenance`: switches and limits of the [periodic maintenance](#periodic-maintenance).
 - `machine`: `max_heavy_runs` (default 1), `max_agents` (default 0 = off) and `heavy_commands` (default none) of the [coordination of all projects on one machine](#several-projects-on-one-machine).
@@ -354,17 +357,20 @@ See [Tasks and questions](#tasks-and-questions) for the commands.
 | Command | Who | What |
 |---|---|---|
 | `copy JOB [--source DIR] [--dest DIR]`, `copies [--overlap]`, `copy-refresh JOB [...]`, `merge-copies JOB... [...]` | `copy`, `copies`, `copy-refresh`: anyone, `merge-copies`: master | [Parallel working copies](#parallel-working-copies) |
-| `batch [--project KEY]`, `batch add JOB [--task N[,N]] [--patch FILE] [--urgent]`, `batch start --now`, `batch delay MINUTES [REASON]` | The batch list: finished changes of one project that are to be tested and reviewed together. `batch`: anyone; the others: master. A batch starts `batch.quiet_minutes` (10) after its last change while no coding agent of the project works (kinds `review`, `audit`, `research`, `lookup` do not count), at the latest `batch.max_minutes` (60) after its first change, at once for an urgent change or `start --now`; `delay` sets the start time, also past the latest one. Both settings are per project (`projects.KEY.batch`). A start closes the list; a waiting `inbox-wait` notices a due batch. `t-list` shows the joint review state of each task. |
+| `batch [--project KEY]`, `batch add JOB [--task N[,N]] [--patch FILE] [--urgent]`, `batch start --now`, `batch delay MINUTES [REASON]` | The batch list: finished changes of one project that are to be tested and reviewed together. `batch`, `batch fit`, `batch check`: anyone; the others: master. A batch starts `batch.quiet_minutes` (10) after its last change while no coding agent of the project works (kinds `review`, `audit`, `research`, `lookup` do not count), at the latest `batch.max_minutes` (60) after its first change, at once for an urgent change or `start --now`; `delay` sets the start time, also past the latest one. Both settings are per project (`projects.KEY.batch`). A start closes the list; a waiting `inbox-wait` notices a due batch. `t-list` shows the joint review state of each task. |
 | `batch run N [--again]`, `batch test N [--all]` | Master. Joins the changes of the started batch on a new copy `batch-N` of the project and runs each test command once (the `--test` of `batch add`, else `copies.test`). A change that does not fit is listed with file and line. A change that alone makes a test fail is set aside into the next batch. Above `batch.max_lines` (2000) changed lines the batch is split; changes to the same files stay together. `test` reruns the commands that have not passed on the present files of the joint copy, `--all` every one; tests run on a throw-away copy, and any change of the joint copy makes every result invalid. `--again` joins an already joined batch once more on the present project; conflicts become open faults. One batch command runs on a batch at a time. |
 | `batch review N`, `batch review N --done JOB=PLANTED/CAUGHT...`, `batch fault N JOB PLACE TEXT`, `batch fault N --file FILE`, `batch repair N`, `batch fixed N FAULT...`, `batch drop N FAULT REASON` | Master. `review` (only with `batch.review` on) writes one review order per group of at most `batch.review_group` (4) changes, `review.md` or `review-1.md`, `review-2.md`, ..., which can run beside each other. Each has a row with files and test per change, asks for planted faults per change and carries the text of `templates/review-strict.md`. `--done` records the faults planted and caught per change; it takes whole groups and refuses a call that leaves out a change of a group it names, naming the missing ones. A change with 0 planted is printed. A fault is recorded as a [finding](#review-findings) of the review job `batch-N`; `--file` takes one finding per line. A review order asks the reviewer to hand the findings file and the counts to the master. `drop` closes an open review fault that was not confirmed and rejects its finding for REASON (`fixed` then refuses that fault); `fixed` accepts the finding. `repair` writes one fault list for one repair agent that works on the joint copy; a place that failed before is marked "simplify or take out", and a change still faulty after its second repair is taken out into the next batch. `fixed` closes repaired faults; test faults close by passing `batch test`. |
 | `batch passed N [--full CMD]`, `batch install N` | Master. `passed` needs no open fault, no open conflict markers in a changed file, passed tests and, with `batch.review` on, recorded counts for every change in the joint copy; it optionally runs the full pack once, and records the hashes of the files. `install` writes exactly these into the project and can finish an install that stopped half-way; a later change in the joint copy or in the project refuses it and names `batch run N --again`. |
 | `finding add FILE --job REVIEW_JOB [--change JOB] [--task N[,N]] [--by NAME]`, `finding verdict ID[,ID] accepted\|rejected "REASON"`, `finding list [--task N] [--job JOB] [--without-verdict]` | `add`, `list`: anyone; `verdict`: master. [Review findings](#review-findings) |
+| `batch fit [PATCH...]` | Anyone. Tries each patch file, without `PATCH` each change on a batch that is not installed, on the project and, for two that change the same file, one after the other, in temporary copies; the project is only read. Lines are applied as by `merge-patches` (exact context). Names the conflicting files and lines, says which patch is made on top of which, suggests the join order and warns when one change removes or renames a function, class or constant that another one adds a use of (found by name, so a warning, not a proof). Exit 1 when not all of them join. The task loop runs it for the listed changes when one of their patch files is new or changed, and prints the report when there is something to act on. |
 | `batch check JOB [--harmless ID REASON]` | Anyone. Breaks each new or changed line of the change on a copy and runs the tests that belong to the changed files (`batch.check_test` with `{test}` for another runner or a test machine); lists the breaks no test notices, within `batch.check_minutes` (10). `batch add` starts it in the background (`batch.auto_check`). |
 | `sweep-work [--dry-run] [--grace-hours H] [--audit | --disposable | --dedupe]` | master (anyone can use `--dry-run` or `--audit`) | [Clean-up of finished agents' folders](#clean-up-of-finished-agents-folders) |
 | `maintenance [--dry-run] [--part NAME[,NAME]]` | master (`--dry-run`: anyone) | [Periodic maintenance](#periodic-maintenance) |
 | `recurring [list]`, `recurring dry-run [ID]`, `recurring run ID` | master (`list`, `dry-run`: anyone) | [Recurring tasks](#recurring-tasks) |
 | `heavy run [--what TEXT] [--minutes N] [--quiet] [--wait SECONDS \| --no-wait] -- COMMAND...`, `heavy start`, `heavy end`, `heavy list`, `machine [--json]` | anyone | [Several projects on one machine](#several-projects-on-one-machine) |
-| `queue add\|status\|show\|log\|wait\|cancel\|retry\|first\|pause\|resume\|machines\|test\|start\|stop` | anyone | [Job queue for several machines](#job-queue-for-several-machines) |
+| `query "SELECT ..." [--json\|--csv]`, `query --views [--json]` | anyone | [SQL on a copy of the records](#sql-on-a-copy-of-the-records) |
+| `queue add\|status\|show\|log\|wait\|cancel\|finish\|retry\|first\|pause\|resume\|machines\|test\|start\|stop` | anyone | [Job queue for several machines](#job-queue-for-several-machines) |
+| `queue agent\|next\|move\|hold\|release` | master | [Start queue for agent jobs](#start-queue-for-agent-jobs) |
 | `helper status [--json]`, `helper ask ...`, `helper index [--docs] [--code] [--limit N]` | anyone | [Helper LLM](#helper-llm-optional-local-model) |
 | `plugins [--check]` | anyone | Loaded, failed, skipped and disabled plugins with versions and registrations; `--check` exits 1 on any problem |
 | `install PROJECT [--dry-run] [--prune] [--no-self-test]` | user | Install or upgrade the kit (run from a kit checkout), test it, put the previous version back when it does not work |
@@ -402,6 +408,12 @@ or agent registry. A live named master with the current claim can refresh the co
 open questions for the user and held tasks. **Next** shows replies the master owes and unassigned open tasks in task-number order.
 Each section shows up to six entries and an overflow count. Existing `## Waiting for the user` headings are updated to
 `## Waiting`. Use the other sections for summaries, decisions and pitfalls.
+
+**Live summary block.** `handover-refresh --add-block`, run once by the master, adds a block between `<!-- smk:live -->` and
+`<!-- /smk:live -->` to the handover: agents, questions, blocked or paused tasks and services, each list cut at about 350
+characters with the command that shows the rest. `claim`, the end of a turn and the check before a compaction refresh it; it
+does not count as a rewrite of the handover. Text outside the markers is not changed, and a handover without them is left as
+it is. When the handover is over its size limit, the warning names its three longest paragraphs.
 
 ### Correctness of delegated work
 
@@ -640,6 +652,36 @@ A finding of a review (a fault or a missing test) is a record in the ledger with
 - The health part of the periodic maintenance warns in one line about findings without a verdict whose review is over (the agent ended; for a batch review: the batch passed or was installed).
 - The records are ledger keys `V:<id>` and `V:<id>/<n>` in revisions `op: finding`. In the project copies of the ledger history they belong to the projects of their tasks. The task and question views ignore them, and so do earlier versions of the kit, which keep them in the ledger.
 
+### SQL on a copy of the records
+
+`master.py query "SELECT ..."` answers one reading statement about tasks, questions, tokens, runs and review findings; `--json` gives `{"columns": [...], "rows": [[...]]}`, `--csv` a header and rows. `query --views` lists the views and their columns. The live ledger database is never queried: at most once a minute the command takes a snapshot of it (`VACUUM INTO`) and builds plain tables from it in `query/` of the state folder (files readable by the user only). `v_about.built_at` says how old they are.
+
+| View | Rows |
+|---|---|
+| `v_about` | View version (columns are only added; a removal needs a major version), build time, ledger revision, project |
+| `v_tasks` | Tasks with state (`open`, `in_progress`, `review`, `blocked`, `paused`, `prerelease`, `postrelease`, `closed`), priority, who last set the progress, times |
+| `v_questions` | Questions with topic, state (`open`, `answered`, `closed`), who has to act (`to_whom`), times and `waited_seconds` for an answer |
+| `v_question_texts` | The turns of the questions |
+| `v_task_links` | What a task waits for, its questions and demos |
+| `v_tokens` | Tokens and seconds per day, project, task, model and agent kind |
+| `v_runs` | Agent runs per task with model, provider, seconds, tokens and result |
+| `v_findings` | Review findings with their last verdict |
+
+Times are local (`YYYY-MM-DD HH:MM:SS`). Chats, transcripts, logs and messages are in no view. In every text, absolute paths are shortened to `…/name` and strings that look like keys or passwords become `[key]`, e-mail addresses `[email]`; this is pattern matching, so read question texts before passing them on. Only reading is possible: writing, `ATTACH`, `PRAGMA`, extensions and several statements are refused. A query ends after 5 seconds, a result holds at most 10,000 rows and 5 MB, and one person runs one query at a time.
+
+```sql
+-- tokens per project and day
+SELECT day, project, sum(tokens) AS tokens FROM v_tokens GROUP BY day, project ORDER BY day DESC, project;
+-- open tasks by age
+SELECT number, project, priority, state, round(julianday('now', 'localtime') - julianday(created_at), 1) AS days, title
+FROM v_tasks WHERE state != 'closed' AND archived = 0 ORDER BY days DESC LIMIT 20;
+-- questions which waited longest
+SELECT number, project, title, state, round(waited_seconds / 3600.0, 1) AS hours
+FROM v_questions WHERE waited_seconds IS NOT NULL ORDER BY waited_seconds DESC LIMIT 20;
+```
+
+A program that gives others read access calls `smk.upkeep.query.run(sql, person, project)`: with a project, the database it reads holds the rows of that project only (the others are left out of the file, not filtered in the query), and links to entries of other projects are left out. An unknown name is refused as `unknown project`.
+
 ## Agents, briefs and registry
 
 ### Briefs
@@ -707,9 +749,9 @@ A folder is kept when:
 - a registered process (not an agent) logs into it or, where the OS tells (not Windows), has it as working folder;
 - it changed after the agent finished (more than 5 minutes after) and that change is younger than `work_sweep.grace_hours`.
 
-A removed folder is first renamed to `.smk-removing-<pid>-...` in the same root while the master lock is held and deleted after the lock is released; the periodic sweep deletes such leftovers when their process has exited. A kept folder is tried again by the next sweep. A delete that fails (a locked file on Windows) keeps the folder and does not stop the loop. A sweep that removed something writes `task loop: work sweep: removed N folder(s), X MB` to `<state dir>/plugins/task_progress/plugin.log`. The same log records periodic maintenance results and background task-loop diagnostics. `--dry-run` prints `REMOVE` or `KEEP` for every folder with size, reason and path, and deletes nothing.
+A removed folder is first renamed to `.smk-removing-<pid>-...` in the same root while the master lock is held and deleted after the lock is released (the checks and the saving of results run before, without the lock); the periodic sweep deletes such leftovers when their process has exited. A kept folder is tried again by the next sweep. A delete that fails (a locked file on Windows) keeps the folder and does not stop the loop. A sweep that removed something writes `task loop: work sweep: removed N folder(s), X MB` to `<state dir>/plugins/task_progress/plugin.log`. The same log records periodic maintenance results and background task-loop diagnostics. `--dry-run` prints `REMOVE` or `KEEP` for every folder with size, reason and path, each line when the folder is decided, and deletes nothing. A folder is read through for its size and age only when no other reason keeps it; the size of another one is `-`. One round of the task loop removes at most `work_sweep.per_round` folders; the others wait for the next round.
 
-Config (`session-master-config.json`): `"work_sweep": {"enabled": true, "interval_hours": 24, "grace_hours": 24}`. `enabled: false` switches off the removal at `agent-done` and the periodic sweep; the command still works by hand. `--grace-hours` overrides `grace_hours` for one run.
+Config (`session-master-config.json`): `"work_sweep": {"enabled": true, "interval_hours": 24, "grace_hours": 24, "per_round": 25}`. `enabled: false` switches off the removal at `agent-done` and the periodic sweep; the command still works by hand. `--grace-hours` overrides `grace_hours` for one run.
 
 Three additional modes operate separately from the full sweep.
 
@@ -774,11 +816,13 @@ Open a running agent in **Context**. The dialog shows when the message can be de
 
 The CLI equivalent is `python3 -I session-master-kit/master.py agent-message send JOB "TEXT"`. Use an argument array for arbitrary text. Both interfaces accept 1–4000 characters of nonblank plain text. The ledger assigns a message number under its write lock. The master inbox and reminders use that number without including the text. Run `master.py agent-message list` for pending commands or `master.py agent-message list JOB` for the job's history across runs.
 
-- For a foreground `agent-run`, the launcher waits for the provider process to exit. After a successful exit, it sends the queued messages in one follow-up using the saved session, model, effort and sandbox. It repeats the same process for messages sent during the follow-up. The master can be offline. A failed exit or missing session ID leaves a failure receipt. If the launcher itself is killed, its pending messages stay in the ledger for review.
+- For a foreground `agent-run`, the launcher waits for the provider process to exit. After a successful exit, it sends the queued messages (and the undelivered ones of `agent-tell`) in one follow-up using the saved session, model, effort and sandbox. It repeats the same process for messages sent during the follow-up. The master can be offline. A failed exit or missing session ID leaves a failure receipt. If the launcher itself is killed, its pending messages stay in the ledger for review.
 - For manual forwarding, the master runs `python3 -I session-master-kit/master.py agent-message forward N` to check the recipient and get the forwarding data. For a native [Claude Code child](https://code.claude.com/docs/en/sub-agents#resume-subagents), pass the printed JSON arguments to `SendMessage`. For a native Codex child registered with `agent_path=/root/worker`, use the parent's `send_message` when available. Verify the original recipient before sending while the child is running.
 - For a session with a manual follow-up route, wait for the run to finish and use the original session's resume command if available. For either manual route, run `agent-message forwarded N` after host acceptance, or `agent-message failed N "REASON"` when delivery is impossible. Treat all message text as plain text.
 
 ### Messages during a run
+
+A message of `agent-tell` that reaches no reader before the run ends is carried into one follow-up run of the same session, together with queued `agent-message` messages. If no follow-up can run (failed run, stopped agent, no session ID), the master gets a post that names the job and says that the messages were NOT delivered. A launcher of your own gets this by recording `followups` and calling `agent_messages.followups`, `followup_refusal` and `finish_followups` after each run; without that, `agent-tell` says that a late message is not delivered and `agent-message` waits for a manual forward. A follow-up started for messages keeps the job's `report.md`; its closing message is in `final.md`.
 
 ### The listener
 
@@ -1480,6 +1524,8 @@ The number comes back at once. `--tree` copies a folder, as it is when the job s
 Without `--tree` a local job runs in the current folder. `--wait` passes on the output and ends with the job's exit code: run it
 in the background to be told at the end. Also `queue status [--json]`, `show`, `log`, `wait`, `cancel`, `retry`, `first`,
 `pause [MACHINE]`, `resume [MACHINE]`, `machines`.
+A program that queued a job only to hold room for work it runs itself ends it with `queue finish ID CODE`: the job is shown
+as done (CODE 0) or failed with that exit code, not as cancelled. A job that was cancelled before stays cancelled.
 
 **Rules.**
 
@@ -1499,6 +1545,53 @@ in the background to be told at the end. Also `queue status [--json]`, `show`, `
   jobs, dropped after `keep_days` (7).
 - A failed job that nobody waits for is posted into the inbox of its project's master.
 - Timing values go under `machine.queue`: `interval` (seconds between looks, 12) and the names above.
+
+### Start queue for agent jobs
+
+The master hands in agent jobs with their conditions; the service of the job queue starts each one on this computer when its
+conditions hold and there is room. Off by default. Switch it on in the project's configuration, then `queue start`:
+
+```json
+"machine": {"agents": {"enabled": true, "max": 8}}
+```
+
+| Command (master only) | Meaning |
+|---|---|
+| `queue agent JOB BRIEF --task N [--when LIST] [--provider P,..] [--kind K] [--model M] [--model-reason T] [--context-limit N] [--effort E] [--limit MIN] [--follow-up] [--priority N] [--base DIR] [--expect PATH,..]` | An agent job. The brief is checked now and must not change until the start. Several providers: the first one with quota is taken. `--base DIR` remembers the state of a folder: a job whose base changed waits for a release. `--expect` names files of the brief that an earlier job will write |
+| `queue next "TEXT" --when LIST [--task N]` | A reminder: the text comes into the master's inbox once, when the conditions hold |
+| `queue status --agents` | Every waiting job and reminder, in order, with the reason why it waits |
+| `queue move ID up\|down\|top\|before ID`, `queue first ID` | Another place in the order |
+| `queue hold ID\|agents`, `queue release ID\|all` | Hold one or all; let them start again |
+| `queue cancel ID`, `queue retry ID` | Remove a waiting job, end a running one; start it again |
+
+`--when` is a comma separated list, and all of it must hold: `T5` (task done), `Q8` (answered), `Q8=a` (answered with choice a and
+nothing else), `agent JOB` (ended well: exit code 0, `STATUS: DONE`, no question), `job N` (a job of the queue), `date ISO`,
+`version X.Y.Z` (installed), `file PATH`, `patch FILE in DIR` (the patch is in that folder).
+
+**Room.** Before each start the load, the free memory, the free disk and the number of running agents are read. An agent that
+started a short time ago does not show in the load yet, so a share is added for it. A value that cannot be read counts as "no
+room"; after 10 minutes the master is told. The keys of `machine.agents`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max` | 8 | Agents at the same time, those started by hand included |
+| `max_load`, `min_free_mem_pct`, `min_disk_gb` | `tooling.max_load`, 35, 10 | No start above this load or below this free memory and disk |
+| `gap_seconds` | 90 | Time between two starts |
+| `settle_seconds`, `load_per_agent`, `mem_per_agent_gb` | 300, 2, 0.5 | The share added for each agent younger than this |
+| `min_quota_pct` | 10 | A provider with less left is passed over |
+| `hold_on_stop` | true | The word "stop" in the user's message to the master, or in a post from outside the kit, holds all agent jobs |
+| `launchers` | {} | Another start command per provider, as an argument list: `{"claude": ["tools/start.sh"]}`. It gets the options, JOB and BRIEF, must know `--check` (checks only; exit 0, 2 refused, 4 no quota now), and must keep its process id (`exec`). Default: `agent-run` |
+
+**Rules.**
+
+- Only the live master hands in, moves, holds and releases; the user can move, hold by hand and remove on the dashboard. A new
+  master releases the jobs of the one before (`queue release all`); `claim` says how many wait.
+- One agent job is started at most once. The start is written down before the launcher runs; a start with an unknown end is told
+  to the master and never repeated by itself.
+- When an agent fails, asks or is ended, only the jobs that wait for it stay; the listener names them. The others go on.
+- A held job says why. A changed brief, a missing file or a changed base needs `queue release ID`; `release all` leaves them held.
+- An agent runs without the time limit and the clean-up of other jobs: a restart of the service or the end of its watcher does
+  not end it.
 
 ## Context limits and compaction
 
@@ -1775,11 +1868,59 @@ Check the measured and estimated counts before interpreting changes in the workl
 
 All search tools use only the standard library (SQLite full-text index). A query first runs a quiet incremental index when the last index is older than 15 s (`--no-index` skips it; an unbuilt database is not built automatically). Put in the project rules: "`doc-search q` before reading any doc above 20 KB; `code-search` before `grep -rn` over source; use `show` to read a definition and `refs` to trace a name".
 
+### Keywords line of documents
+
+Every `.md` and `.txt` file below a project's `docs/` folder has one line of search terms: in a `.md` file directly under the title (the first heading, after front matter where there is some), in a `.txt` file as the first or second line. It holds 5 to 10 terms a reader would type that the title does not already say: other names for the thing, tool and command names, error texts, abbreviations.
+
+Good:
+
+```markdown
+# Restoring the records after a crash
+Keywords: state-rebuild, ledger.jsonl, corrupt, "database disk image is malformed", recovery
+```
+
+Bad (repeats the title, filler, a sentence):
+
+```markdown
+# Restoring the records after a crash
+Keywords: restoring records, crash, document, information, this explains how to restore
+```
+
+`doc-search.py keywords [--check] [--changed] [--project KEY|all] [PATH...]` lists documents without the line, with an empty one, or with fewer than 3 or more than 15 terms, as `path:line: warning: text`. `--check` exits 1 when one is listed; `--changed` keeps those changed in the last day or since the task loop's last check. Left out below `docs/`: `agent-status/`, `briefs/`, `tasks/`, `handovers/`, `decisions/`, `task-outcomes/`, `archive/`, `records/`, ledger history copies and the task and question lists. A `PATH` in another registered project is checked by that project's folders.
+
+The task loop checks every registered project once a day, and in its next round after an agent or the master edited a document. A project with documents to repair has one task `Keywords lines: N documents` (the first 25 paths, those changed in the last day first) and the master gets one inbox reminder a day, at once for a new or changed document. The task is closed when none is left. After a new document without the line, the after-tool hook says so once per file and session; it never blocks.
+
+Setting (home configuration): `"doc_keywords": {"check": true, "interval_hours": 24, "remind": true, "exclude": [...]}`. `check` switches the task loop's part, `remind` the hook's line; `exclude` replaces the left-out patterns (relative to `docs/`, `*` matches any characters).
+
+#### Keywords check in an editor
+
+VS Code and editors based on it: copy `session-master-kit/templates/ide/vscode-tasks.json` to `.vscode/tasks.json`, or add its entries to the `tasks` list you have; the installer never writes that file. The tasks check the changed documents, all documents or the open file, and their problem matcher makes each line clickable. On Windows the entries run `python`.
+
+JetBrains IDEs: under Settings, Tools, External Tools add a tool with program `python3`, arguments `-I session-master-kit/doc-search.py keywords --check "$FilePath$"`, working directory `$ProjectFileDir$`, and under Output Filters the filter `$FILE_PATH$:$LINE$:.*`. Use the arguments without `"$FilePath$"` for all documents, or with `--changed` for the changed ones.
+
 ### Docs (`doc-search.py`)
 
 `python3 -I session-master-kit/doc-search.py index` builds the initial index. Use `q "question" [-k 3] [--cap 1500] [--hybrid|--no-hybrid]`, `section FILE "Heading"`, `toc FILE` or `stats`. Configure `doc_search.globs` and `doc_search.exclude` to select files.
 
 Ordinary docs queries use BM25 alone, for speed. `--hybrid` combines BM25 and local semantic ranks for one search. With **Semantic search for docs** on, every query does so and `--no-hybrid` gives BM25 alone. Hybrid search uses cached section embeddings and falls back to BM25 if the model or cache is unavailable. With the switch off, only sections embedded earlier or by **Force rebuild embeddings** can match. See [Configuration](#configuration). One-line table rows come back whole.
+
+### Vectors on another computer
+
+The embeddings of docs sections and code symbols take hours to make. They can move to a second computer:
+
+    python3 -I session-master-kit/doc-search.py vectors export PROJECT FILE    # on the computer that has them
+    python3 -I session-master-kit/doc-search.py vectors import FILE            # on the other one
+
+PROJECT is a key of `projects`, or `home` (the only one without a list). The export takes the cached vectors of the texts that the
+project's own docs and code indexes hold, from files that are unchanged since the index read them. Run both `index` commands first;
+the export makes no embedding, so it holds what is cached. Vectors of other projects and of questions are never in the file. A project with `"private": true`
+(in its `projects.KEY` entry; for `home` at the top level of the configuration) is refused.
+
+The file holds the keys (a hash of the model name, its digest and the text), the vectors as 8-bit numbers (error of a similarity about
+0.001), the model names and digests, a format version and a checksum. Treat it like the source itself. The import checks the whole file
+before it writes, writes in one transaction and never replaces a vector that is already there; take files only from a computer you
+trust, as the vectors cannot be checked against their texts. A vector is used only with the same model and digest; otherwise the
+search goes on by words.
 
 ### Project catalog
 
@@ -1854,9 +1995,16 @@ syntax. Source displayed by `show` and `refs` comes from the current files at in
 
 XML = one entry per file (named by the file stem, type from the root tag via `xml.files`) plus one per configured element; `.properties` = one entry per key; JSON, JSON5 and YAML = scalars and top keys by dotted path. `q` and `def` search code and data (`--code` / `--data` restrict); `outline data/file.xml` lists a file's entries. Broken or oversized files are counted in the `index` summary.
 
+- `def`, `callers`, `refs` and `uses` take several names (`callers open close`); each group starts with `== name ==`.
+- `callers` also lists method references (`X::name`).
+- `refs` prints `file:line` and the enclosing method, grouped as defined, set, tested and used; `--source` adds the source line.
+- `uses NAME` lists the places that use a type, field or constant (by name; comments and strings left out for fields).
+- `hier NAME` also answers for a class from a library: the classes that extend or implement it.
+- After a broad grep for a class or method of the index, the after-tool hook (`post-hook`) names the matching command, at most once per name and three times per session.
+
 ### Search in a working copy
 
-`SESSION_MASTER_SEARCH_COPY=DIR` makes `code-search.py` and `doc-search.py` (run from the project folder) index and search the working copy DIR instead of the project. The copy's index lives in `DIR/.state/search/` (`copy`, `merge-copies` and the change patch skip `.state`). With several projects the settings and the index are those of the selected project, else of the project that the registered copy was made from. The first query takes the rows of the files that exist in the copy from the project's index, when that index was made by the same parser with the same settings, and then re-reads only the files whose size or content differs (timestamps are ignored in a copy), adds new files and drops deleted ones. The project's index is opened read-only. `SESSION_MASTER_SEARCH_PREFIX=P` says that DIR holds the project folder P: paths in the copy are relative to DIR, and roots, globs and exclude patterns still apply to `P/<path>`. Both values are kept in `DIR/.state/search/copy.json`; another prefix starts the copy index again. `brief JOB --copy` writes the ready command into the brief.
+`SESSION_MASTER_SEARCH_COPY=DIR` makes `code-search.py` and `doc-search.py` (run from the project folder) index and search the working copy DIR instead of the project. The copy's index lives in `DIR/.state/search/` (`copy`, `merge-copies` and the change patch skip `.state`). With several projects the settings and the index are those of `--project KEY`, else of the project that the registered copy was made from, else of the project whose files the copy holds (at least a quarter of a sample of them at the same place). A copy that matches none is refused with the reason: there is no empty answer and no line of the project itself. The first query takes over the index of the project, when that index was made by the same parser with the same settings (a copy of the whole tree gets a consistent copy of the database file, a prefix copy the rows of its files), and then re-reads only the files whose size or content differs (timestamps are ignored in a copy), adds new files and drops deleted ones. The project's index is opened read-only. `SESSION_MASTER_SEARCH_PREFIX=P` says that DIR holds the project folder P: paths in the copy are relative to DIR, and roots, globs and exclude patterns still apply to `P/<path>`. Both values are kept in `DIR/.state/search/copy.json`; another prefix starts the copy index again. `brief JOB --copy` writes the ready command into the brief.
 
 ### Switching search implementations
 
@@ -1906,7 +2054,7 @@ The Gemini program is Antigravity CLI `agy` (macOS: `brew install --cask antigra
 | PreToolUse on `Agent` | `agent-brief-hook.py` | blocks agent calls whose prompt names neither the hard-rules file nor `master.py rules --kind K` |
 | PreToolUse | `write-gate-hook.py` | install gate (only while its flag file exists) |
 | PostToolUse on `Agent` | `master.py agent-hook` | registers the agent |
-| PostToolUse | `master.py post-hook` | plugin `on_post_tool` observers, large-output nudge, optional auto-reindex |
+| PostToolUse | `master.py post-hook` | syntax check of an edited `.py` / `.json` file (also in `context-cap-hook.py`), plugin `on_post_tool` observers, large-output nudge, optional auto-reindex |
 | PostToolUse | `context-cap-hook.py`, `reread-guard-hook.py` | opt-in context cap and duplicate-read guard |
 | UserPromptSubmit | `master.py prompt-hook`, `main-context-hook.py` | plugin context texts; master role of a restarted session; master context limits, provider policy and quota banners |
 | SessionStart | `master.py session-hook` | plugin context texts; master role of a restarted session; master state after a compaction |

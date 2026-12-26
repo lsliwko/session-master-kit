@@ -1,5 +1,7 @@
 # Running the test packs
 
+Keywords: run-packs.py, smoke, integration, coverage, tmpfs, run-parallel.py
+
 Run `python3 -I -X utf8 tests/run-packs.py --smoke` (on Windows `python`) for the fast CI checks. Without options the runner runs the smoke and default packs. Add `--integration` to include the manual checks. `--pack NAME` runs one pack and `--jobs N` sets the number of Python test workers. For example, run `tests/run-packs.py --integration --jobs 8` on an eight-thread machine.
 
 The default budget follows available CPUs and process affinity, capped at 12 on Unix and 8 on Windows. Use a lower number on a busy machine. With one worker the packs run in sequence. With multiple workers smoke can run alongside the file tests. When both larger packs run, default gets a third of the slots (at least one) and integration gets the remainder. The shell checks and smoke have their own lightweight supervisors. Integration waits for both other packs before starting the checks in `SOLO`. The parent writes pack history once, in selection order, when the checkout already owns its state directory.

@@ -18,10 +18,11 @@ folder holds a kept copy; a registered process (not an agent) runs in it; or it 
 is younger than the grace time.
 
 Config (project config file):
-  "work_sweep": {"enabled": true, "interval_hours": 24, "grace_hours": 24}
+  "work_sweep": {"enabled": true, "interval_hours": 24, "grace_hours": 24, "per_round": 25}
+  per_round is the most folders one round of the task loop removes; the others wait for the next round.
   enabled=false switches off the removal at agent-done and the periodic sweep (the command still works when called by hand).
 Python standard library only."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ from smk.upkeep import agent_completion, artifacts
 
 M = globals().get("M")	# injected by master._submod()
 
-DEFAULTS = {"enabled": True, "interval_hours": 24.0, "grace_hours": 24.0}
+DEFAULTS = {"enabled": True, "interval_hours": 24.0, "grace_hours": 24.0, "per_round": 25}
 WALK_LIMIT = 300000	# entries scanned per folder for size and newest change
 TOLERANCE_S = 300	# changes up to this long after the end of the agent belong to its final writes
 
@@ -52,6 +53,9 @@ def settings():
 		val = raw.get(key)
 		if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= val < float("inf") and (key == "grace_hours" or val > 0):
 			out[key] = float(val)
+	val = raw.get("per_round")
+	if type(val) is int and val > 0:
+		out["per_round"] = val
 	return out
 
 
@@ -179,6 +183,7 @@ class Context:
 		self.audit = artifacts.Audit(M, self.copies)
 		self.kept_copy_paths = []
 		self.sizes = {}
+		self.grace_first = False	# True: walk every candidate for the grace time before the other folder checks
 
 	def entries_of(self, job):
 		"""Agent registry entries whose name is JOB (a copy job `foo` also belongs to the agent `foo-YYYYMMDD`)."""
@@ -247,7 +252,7 @@ def _reference_reason(ctx, e, seen):
 	job = e["agent"]
 	if job in seen:
 		return "cyclic handoff"
-	children = agent_completion.successors(e, (row for rows in ctx.agents.values() for row in rows))
+	children = agent_completion.successors(e, _continuing(ctx))
 	if e.get("held"):
 		if M.PC.latest_agent_status(M.status_abspath(e), decorated=True) != e.get("held_status"):
 			return "held status changed"
@@ -326,20 +331,23 @@ def _process_reason(procs, path):
 def _copy_reason(ctx, job, entry, path):
 	"""Return a reason to keep the copy at PATH (unmerged changes, unresolved conflict, unreadable base), or None."""
 	cm = ctx.copies_mod
+	merge = entry.get("merge") or {}
+	first = merge.get("state") != "applied"	# only an applied merge needs the whole list, to compare it with what was merged
 	try:
 		info = cm.copy_info(job, ctx.copies)
-		changes = cm.scan_changes(info)
+		changes = cm.scan_changes(info, first=first)
 	except cm.MergeStop as ex:
 		return "copy cannot be checked (%s)" % ex
 	except Exception as ex:
 		return "copy cannot be checked (%s)" % (str(ex) or type(ex).__name__)
 	if not changes:
 		return None
-	merge = entry.get("merge") or {}
 	if merge.get("state") in ("conflict", "tests-failed"):
 		return "merge has an unresolved conflict or failed tests (%s)" % merge.get("state")
 	if merge.get("state") == "applied" and merge.get("sha") == cm.changes_sha(changes):
 		return None
+	if first:
+		return "changed path(s) not merged (%s)" % changes[0]["path"]
 	return "%d changed path(s) not merged" % len(changes)
 
 
@@ -351,13 +359,29 @@ def _real(ctx, path):
 	return memo[path]
 
 
+def _continuing(ctx):
+	"""The agent entries that continue another one (only these can be a successor), listed once per sweep context."""
+	memo = ctx.__dict__
+	if "continuing" not in memo:
+		memo["continuing"] = [e for es in ctx.agents.values() for e in es if e.get("continues")]
+	return memo["continuing"]
+
+
+def _jobs_in(ctx, path):
+	"""The names of the agents, in registry order, that have the folder PATH as their work folder."""
+	memo = ctx.__dict__
+	if "by_dir" not in memo:
+		memo["by_dir"] = {}
+		for name, es in ctx.agents.items():
+			for rp in {_real(ctx, e["work_dir"]) for e in es if e.get("work_dir")}:
+				memo["by_dir"].setdefault(rp, []).append(name)
+	return memo["by_dir"].get(_real(ctx, path), [])
+
+
 def _shared_reason(ctx, job, path):
 	"""Return a reason to keep the work folder PATH of JOB when another registered job (other name) uses the same folder and is kept."""
-	rp = _real(ctx, path)
-	for name, es in ctx.agents.items():
+	for name in _jobs_in(ctx, path):
 		if M._job_key(name) == M._job_key(job):
-			continue
-		if not any(e.get("work_dir") and _real(ctx, e["work_dir"]) == rp for e in es):
 			continue
 		_, why = _agent_reason(ctx, name)
 		if why:
@@ -389,11 +413,11 @@ def decide(ctx, kind, job, path, entries=None):
 			return False, "no work root configured"
 		if not _inside(path, root):
 			return False, "not strictly inside the work root"
-	size, newest = _scan(path)
-	ctx.sizes[path] = size
-	why = _grace_reason(ctx, entries, newest)
-	if why:
-		return False, why
+	# The walk for the grace time and the size reads the whole folder: it is last, so that a folder kept for another reason is not walked.
+	if ctx.grace_first:
+		why = _walk_reason(ctx, entries, path)
+		if why:
+			return False, why
 	why = _process_reason(ctx.procs, path)
 	if why:
 		return False, why
@@ -402,14 +426,24 @@ def decide(ctx, kind, job, path, entries=None):
 		if why:
 			ctx.kept_copy_paths.append(path)
 			return False, why
-		return True, "finished, merged or unchanged, %s" % _mb(size)
-	for cp in ctx.kept_copy_paths:
-		if _inside(cp, path):
-			return False, "holds a kept copy (%s)" % cp
-	why = ctx.audit.protect(path)
-	if why:
-		return False, why
-	return True, "finished, not kept, %s" % _mb(size)
+	else:
+		for cp in ctx.kept_copy_paths:
+			if _inside(cp, path):
+				return False, "holds a kept copy (%s)" % cp
+		why = ctx.audit.protect(path)
+		if why:
+			return False, why
+	if not ctx.grace_first:
+		why = _walk_reason(ctx, entries, path)
+		if why:
+			return False, why
+	return True, "finished, %s, %s" % ("merged or unchanged" if kind == "copy" else "not kept", _mb(ctx.sizes[path]))
+
+
+def _walk_reason(ctx, entries, path):
+	"""Walk PATH: remember its size and return the grace time reason to keep, or None."""
+	ctx.sizes[path], newest = _scan(path)
+	return _grace_reason(ctx, entries, newest)
 
 
 def _copies_roots(ctx):
@@ -428,19 +462,33 @@ def _copies_root_of(ctx, path):
 	return next((r for r in _copies_roots(ctx) if os.path.isdir(r) and _inside(path, r)), None)
 
 
-def collect(ctx, job_keys=None):
+def collect(ctx, job_keys=None, on_item=None):
 	"""Return (items, unknown) for all folders or the selected job keys. Only a full sweep lists unknown folders.
-	Decide copies before work folders and retain the full registries for protection checks."""
+	Decide copies before work folders and retain the full registries for protection checks. ON_ITEM is called with each item as soon as
+	it is decided."""
+	with M.proc_table_snapshot():	# one `ps` for all worker checks; every removal checks its folder again
+		return _collect(ctx, job_keys, on_item)
+
+
+def _collect(ctx, job_keys, on_item):
+	"""The body of `collect`."""
 	items, seen = [], set()
+
+	def add(kind, job, path):
+		"""Decide one folder."""
+		ok, why = decide(ctx, kind, job, path)
+		items.append({"kind": kind, "job": job, "path": path, "ok": ok, "reason": why, "bytes": ctx.sizes.get(path)})
+		seen.add(os.path.realpath(path))
+		if on_item:
+			on_item(items[-1])
+
 	for job in sorted(ctx.copies):
 		if job_keys is not None and M._job_key(job) not in job_keys:
 			continue
 		path = (ctx.copies[job] or {}).get("path")
 		if not path or not os.path.lexists(path):
 			continue
-		ok, why = decide(ctx, "copy", job, path)
-		items.append({"kind": "copy", "job": job, "path": path, "ok": ok, "reason": why})
-		seen.add(os.path.realpath(path))
+		add("copy", job, path)
 	root = M._work_root()
 	work = {}
 	for name, entries in ctx.agents.items():
@@ -453,60 +501,84 @@ def collect(ctx, job_keys=None):
 		path = work[name]
 		if not os.path.lexists(path):
 			continue
-		ok, why = decide(ctx, "work", name, path)
-		items.append({"kind": "work", "job": name, "path": path, "ok": ok, "reason": why})
-		seen.add(os.path.realpath(path))
+		add("work", name, path)
 	unknown = []
 	if job_keys is None and root and os.path.isdir(root):
 		unknown = [os.path.join(root, n) for n in sorted(os.listdir(root)) if os.path.realpath(os.path.join(root, n)) not in seen]
-	for it in items:
-		it["bytes"] = ctx.sizes.get(it["path"], 0)
 	return items, unknown
 
 
+def _related(rows, job, path):
+	"""The agent entries of JOB and those whose work folder is PATH or lies inside it."""
+	key = M._job_key(job)
+	rp = os.path.realpath(path)
+	return [e for e in rows if e.get("kind") == "agent" and
+	        (M._job_key(e.get("agent")) == key or
+	         (e.get("work_dir") and (os.path.realpath(e["work_dir"]) == rp or _inside(e["work_dir"], rp))))]
+
+
+def _live_reason(rows, copies, path, root):
+	"""A reason to keep PATH because a registered process works in it or, for a work folder, because a copy lies in it."""
+	rp = os.path.realpath(path)
+	with M.proc_table_snapshot():
+		procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
+	why = _process_reason(procs, rp)
+	if why:
+		return why
+	if root is None and any(c.get("path") and os.path.lexists(c["path"]) and
+	                        (_inside(c["path"], path) or os.path.realpath(c["path"]) == rp) for c in copies.values()):
+		return "nested copy"
+	return None
+
+
 def _remove_if_finished(job, path, root=None):
-	"""Recheck agent and process activity under the registry lock before deleting PATH; the delete runs after the lock is released."""
-	with workdirs.deferred_removal(), open(M.GUARD, "a+") as guard:
-		M.lock_ex(guard)
-		rows = M.read_procs()
-		key = M._job_key(job)
-		rp = os.path.realpath(path)
-		entries = [e for e in rows if e.get("kind") == "agent" and
-		           (M._job_key(e.get("agent")) == key or
-		            (e.get("work_dir") and (os.path.realpath(e["work_dir"]) == rp or _inside(e["work_dir"], rp))))]
-		current = Context(guarded_rows=rows)
-		if root is not None:
-			owned = (current.copies.get(job) or {}).get("path") == path
-		else:
-			owned = any(M._job_key(e.get("agent")) == key and
-			            (e.get("work_dir") or os.path.join(M._work_root() or "", e["agent"])) == path for e in entries)
-		if not owned or not entries or any(_agent_reason(current, e["agent"])[1] for e in entries):
-			return "work dir kept during recheck (agent state): %s" % path
-		with M.proc_table_snapshot():
-			procs = [e for e in rows if e.get("kind") != "agent" and e.get("pid") is not None and M.proc_alive(e)]
-		why = _process_reason(procs, rp)
-		if why:
-			return "work dir kept during recheck (%s): %s" % (why, path)
-		if root is None and any(c.get("path") and os.path.lexists(c["path"]) and
-		                        (_inside(c["path"], path) or os.path.realpath(c["path"]) == rp)
-		                        for c in current.copies.values()):
-			return "work dir kept during recheck (nested copy): %s" % path
-		if root is None:
-			why = current.audit.protect(path)
-			if why:
-				return "work dir kept during recheck (%s): %s" % (why, path)
-		line = M.remove_work_dir(path, root=root, job=job)
-		if line.startswith("work dir removed"):
+	"""Recheck PATH, then delete it. The full recheck and the saving of results run without the registry lock; under the lock only what
+	can have changed since is compared before the folder is renamed. The delete runs after the lock is released."""
+	rows = M.read_procs()
+	key = M._job_key(job)
+	entries = _related(rows, job, path)
+	current = Context(guarded_rows=rows)
+	if root is not None:
+		owned = (current.copies.get(job) or {}).get("path") == path
+	else:
+		owned = any(M._job_key(e.get("agent")) == key and
+		            (e.get("work_dir") or os.path.join(M._work_root() or "", e["agent"])) == path for e in entries)
+	if not owned or not entries or any(_agent_reason(current, e["agent"])[1] for e in entries):
+		return "work dir kept during recheck (agent state): %s" % path
+	why = _live_reason(rows, current.copies, path, root)
+	if not why and root is None:
+		why = current.audit.protect(path)
+	if why:
+		return "work dir kept during recheck (%s): %s" % (why, path)
+
+	@contextmanager
+	def guard():
+		"""Hold the registry lock for the rename; yield the refusal line when something changed, else None."""
+		with open(M.GUARD, "a+") as lock:
+			M.lock_ex(lock)
+			latest = M.read_procs()
+			now = _related(latest, job, path)
+			copies = M.PC.state_files().load_json(current.copies_mod.registry_path(), dict)[1] or {}
+			with M.proc_table_snapshot():
+				same = now == entries and all(_agent_state(e) == "DONE" for e in now)
+			if root is not None:
+				same = same and (copies.get(job) or {}).get("path") == path
+			why = _live_reason(latest, copies, path, root) if same else "agent state"
+			yield "work dir kept during recheck (%s): %s" % (why, path) if why else None
+			if why or os.path.lexists(path):
+				return
 			changed = False
-			for e in entries:
-				if e.get("held") and not M._submod("archiver")._has_folder(e, current.copies):
+			for e in now:
+				if e.get("held") and not M._submod("archiver")._has_folder(e, copies):
 					del e["held"]
 					e.pop("held_status", None)
 					e["released"] = timefmt.format_local()
 					changed = True
 			if changed:
-				M.write_procs(rows)
-		return line
+				M.write_procs(latest)
+
+	with workdirs.deferred_removal():
+		return M.remove_work_dir(path, root=root, job=job, guard=guard)
 
 
 def _remove_copy(ctx, item):
@@ -535,14 +607,12 @@ def _remove_copy(ctx, item):
 	return line
 
 
-def apply(ctx, items):
-	"""Delete eligible items that still pass the activity check. A failed delete keeps the folder for the next sweep.
-	Return (removed count, removed bytes, failed count, lines)."""
+def apply(ctx, items, limit=None):
+	"""Delete eligible items that still pass the activity check, at most LIMIT of them. A failed delete keeps the folder for the next
+	sweep. Return (removed count, removed bytes, failed count, lines)."""
 	n = size = failed = 0
 	lines = []
-	for it in items:
-		if not it["ok"]:
-			continue
+	for it in [i for i in items if i["ok"]][:limit]:
 		try:
 			line = _remove_copy(ctx, it) if it["kind"] == "copy" else _remove_if_finished(it["job"], it["path"])
 		except Exception as ex:
@@ -551,7 +621,7 @@ def apply(ctx, items):
 			continue
 		lines.append(line)
 		if line.startswith("work dir removed"):
-			n, size = n + 1, size + it.get("bytes", 0)
+			n, size = n + 1, size + (it.get("bytes") or 0)
 		elif not line.startswith(("work dir already gone", "work dir kept during recheck")):
 			failed += 1
 	return n, size, failed, lines
@@ -567,14 +637,19 @@ def summary_line(n, size, failed):
 def run(dry=False, grace_hours=None, out=print):
 	"""The sweep over all known folders. Dry: print every folder with size and reason, delete nothing. Return the log line or None."""
 	ctx = Context(grace_hours=grace_hours)
-	items, unknown = collect(ctx)
+
+	def show(it):
+		"""Print one decided folder at once; a folder that was not walked has no size."""
+		size = "-" if it["bytes"] is None else _mb(it["bytes"])
+		out("%s %-4s %-40s %9s  %s | %s" % ("REMOVE" if it["ok"] else "KEEP  ", it["kind"], it["job"], size, it["reason"], it["path"]))
+		sys.stdout.flush()
+
+	items, unknown = collect(ctx, on_item=show if dry else None)
 	if dry:
-		for it in items:
-			out("%s %-4s %-40s %9s  %s | %s" % ("REMOVE" if it["ok"] else "KEEP  ", it["kind"], it["job"], _mb(it["bytes"]), it["reason"], it["path"]))
 		for p in unknown:
 			out("KEEP   dir  %-40s %9s  unknown folder: no registry knows it (never deleted) | %s" % (os.path.basename(p), "", p))
 		out("dry run: %d of %d folder(s) would be removed (%s); %d unknown folder(s); nothing deleted" % (
-			sum(1 for i in items if i["ok"]), len(items), _mb(sum(i["bytes"] for i in items if i["ok"])), len(unknown)))
+			sum(1 for i in items if i["ok"]), len(items), _mb(sum(i["bytes"] or 0 for i in items if i["ok"])), len(unknown)))
 		return None
 	n, size, failed, lines = apply(ctx, items)
 	for l in lines:
@@ -594,6 +669,17 @@ def _notices(st, agents):
 		saved = {}
 	noticed = {n: ids for n, ids in runs.items() if saved.get(n) == ids}
 	return runs, noticed
+
+
+def _queue(st):
+	"""The job keys that wait for a later round."""
+	queue = st.get("queue")
+	return [k for k in queue if isinstance(k, str)] if isinstance(queue, list) else []
+
+
+def pending():
+	"""True when an earlier round left folders to remove."""
+	return bool(_queue(_read_state()))
 
 
 def complete(name, out=print):
@@ -627,7 +713,8 @@ def complete(name, out=print):
 
 def loop_step(now=None):
 	"""One round of the master's task loop: try the folders of agents seen finished for the first time, then run the periodic sweep when
-	its interval is over. Return a log line when something was removed (else None). Never raises; a failed delete never stops the loop."""
+	its interval is over. One round removes at most `per_round` folders, the jobs of the others wait in the state file. Return a log line
+	when something was removed (else None). Never raises; a failed delete never stops the loop."""
 	try:
 		cfg = settings()
 		if not cfg["enabled"]:
@@ -638,7 +725,8 @@ def loop_step(now=None):
 		runs, noticed = _notices(st, agents)
 		fresh = {n: runs[n] for n, es in agents.items() if n not in noticed and all(_agent_state(e) == "DONE" for e in es)}
 		due = now - float(st.get("last") or 0) >= cfg["interval_hours"] * 3600
-		if not fresh and not due:
+		queue = [] if due else _queue(st)	# a due sweep decides everything again
+		if not fresh and not due and not queue:
 			if agents and isinstance(st.get("noticed"), list):
 				st["noticed"] = noticed
 				_write_state(st)
@@ -651,9 +739,14 @@ def loop_step(now=None):
 		ctx = Context(now=now)
 		if due:	# folders renamed for deletion by a process that ended before deleting them
 			workdirs.purge_removals([M._work_root(), *_copies_roots(ctx)])
-		keys = None if due else {M._job_key(name) for name in fresh}
+		per_round = cfg["per_round"]
+		keys = None if due else {M._job_key(name) for name in fresh} | set(queue[:per_round])
 		items, _ = collect(ctx, job_keys=keys)
-		n, size, failed, lines = apply(ctx, items)
+		left = [M._job_key(i["job"]) for i in items if i["ok"]][per_round:]
+		st = _read_state()
+		st["queue"] = list(dict.fromkeys(left + queue[per_round:]))
+		_write_state(st)
+		n, size, failed, lines = apply(ctx, items, limit=per_round)
 		results = [line if line.startswith("work dir kept (results save failed:") else line.partition("\n")[2] for line in lines]
 		return "\n".join(filter(None, [summary_line(n, size, failed), *results])) or None
 	except Exception:
@@ -669,6 +762,8 @@ def _special(mode, dry, grace, out):
 			if M.master_blocks(M.session_pid(), locked=True):
 				return 1
 		ctx = Context(grace_hours=grace)
+		# --disposable acts on "unarchived artifact": that reason must only name a folder that is past the grace time.
+		ctx.grace_first = mode == "--disposable"
 		if ctx.copy_error:
 			raise ValueError("unreadable copies registry")
 		items, _ = collect(ctx)

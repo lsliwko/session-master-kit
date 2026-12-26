@@ -1364,6 +1364,10 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 	if not dry:
 		clean_side_files(upgrade)
 	_starter_files(target, dest, upgrade, dry)
+	from smk.search import doc_keywords
+	hint = doc_keywords.ide_hint(target, M.KIT_FOLDER)
+	if hint:
+		print(hint)
 	for level, text in python_report(dest, record=True, dry=dry):
 		print("python: %s %s" % (level, text))
 	old = [d for d in ("tools/session-master",) if os.path.isfile(os.path.join(target, d, "master.py"))
@@ -1652,11 +1656,22 @@ def _kit_hook_id(command):
 	return (m.group(1), m.group(2).strip()) if m else None
 
 
+def _matched_tools(matcher):
+	"""The tool names that MATCHER runs for: None for every tool, False when it is no plain list of names (anchors allowed)."""
+	if matcher in (None, "", "*", ".*", "^.*$"):
+		return None
+	m = isinstance(matcher, str) and re.fullmatch(r"\^?(?:\((?:\?:)?(\w+(?:\|\w+)*)\)|(\w+(?:\|\w+)*))\$?", matcher)
+	return set((m.group(1) or m.group(2)).split("|")) if m else False
+
+
 def _broader_matcher(current, expected):
-	"""Only a strict superset of literal tool names covers another matcher across groups."""
-	literal = r"\w+(?:\|\w+)*"
-	return (isinstance(current, str) and isinstance(expected, str) and re.fullmatch(literal, current)
-	        and re.fullmatch(literal, expected) and set(expected.split("|")) < set(current.split("|")))
+	"""True when another group's matcher CURRENT runs for every tool of EXPECTED: its hooks are not added a second time."""
+	if current == expected:
+		return False
+	have, want = _matched_tools(current), _matched_tools(expected)
+	if have is None:
+		return True
+	return bool(have and want) and want <= have
 
 
 _ON_FAILURE = ("onFailure", "failClosed")	# hook keys that refuse the call when the hook fails (Claude Code, Cursor)

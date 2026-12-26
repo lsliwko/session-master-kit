@@ -1,5 +1,7 @@
 # Plugins: developing and adopting
 
+Keywords: on_post_tool, api.post, hook events, extensions, custom commands
+
 A plugin is a Python file that adds a project's own features beside an unmodified `master.py`: commands, lines printed by `claim` and `status`, handlers for lifecycle events and Claude Code hook events, text added to the session context (user prompt, session start), extra pitfall lines in briefs, allow/deny decisions in the PreToolUse hook, and kit actions (inbox post, numbered question or task, registered process, after-demo queue, lock, private SQLite database, desktop notification). The project keeps `master.py` identical to the kit copy, so installing a newer kit is a plain copy.
 
 **Plugins never start agents.** The API has no call that starts a Claude agent or session; a plugin that needs work done asks the master with `api.post` or `api.ask`.

@@ -72,7 +72,7 @@ class _Repository:
 			args += ("--pathspec-from-file=-", "--pathspec-file-nul")
 		data = b"" if paths is None else b"".join(os.fsencode(p) + b"\0" for p in paths)
 		try:	# a session of its own has no terminal: git and ssh fail instead of asking
-			done = subprocess.run([self.git, *args], cwd=self.folder, env=self.env, input=data, capture_output=True, timeout=seconds, **PC.detach_kwargs())
+			done = subprocess.run([self.git, *PC.GIT_SAFE, *args], cwd=self.folder, env=self.env, input=data, capture_output=True, timeout=seconds, **PC.detach_kwargs())
 		except (OSError, subprocess.TimeoutExpired) as error:
 			if isinstance(error, subprocess.TimeoutExpired):
 				_ended()

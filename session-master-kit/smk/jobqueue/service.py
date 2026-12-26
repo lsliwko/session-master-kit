@@ -14,7 +14,10 @@ import time
 
 from smk.base import platform_compat as PC
 from smk.base import timefmt
+from smk.base.errors import KitError
+from smk.jobqueue import agent_job
 from smk.jobqueue import plan
+from smk.jobqueue import starts
 from smk.jobqueue import store
 from smk.project import agent_env
 from smk.session import home
@@ -222,7 +225,7 @@ class Worker(threading.Thread):
 
 		def change(state):
 			for j in state["jobs"]:
-				if j["machine"] == self.machine and j["state"] in store.ACTIVE:
+				if j["machine"] == self.machine and j["state"] in store.ACTIVE and "start" not in j:	# an agent row stays: its agent may run
 					why = "the machine does not answer; what is left is removed when it does"
 					_lose(j, why if j["cancel"] else "lost: %s stopped answering" % self.machine, self.cfg)
 		store.update(change)
@@ -239,6 +242,10 @@ class Worker(threading.Thread):
 		if data:
 			with open(store.log_file(job["id"]), "ab") as f:
 				f.write(data)
+		if "start" in job and row["state"] in ("done", "gone"):
+			if agent_job.settle(job["id"], run, row["state"] == "gone", (row["result"] or {}).get("code"), row["offset"], self.cfg):
+				self.remove(run)
+			return
 		code, reason = None, None
 		if row["state"] == "done":
 			code, reason = row["result"]["code"], row["result"]["reason"]
@@ -326,7 +333,7 @@ class Worker(threading.Thread):
 			self.link.call("start", 600, run=run, files=files, links=links, argv=job["argv"],
 			               env=dict(self.runner.get("env") or {}), marks=job.get("marks") or {},
 			               minutes=job["minutes"], cwd=None if job["tree"] or self.runner.get("ssh") else job["cwd"],
-			               log_cap=int(self.cfg["log_mb"] * 1048576))
+			               log_cap=int(self.cfg["log_mb"] * 1048576), grace=agent_job.GRACE if "start" in job else 5)
 		except ValueError as ex:
 			reason = str(ex)
 			store.update(lambda s: _while_copying(s, number, run, lambda j: store.finish(j, "cancelled" if j["cancel"] else "failed", why=reason)))
@@ -344,6 +351,8 @@ class Worker(threading.Thread):
 				else:
 					_lose(j, why, self.cfg)
 			store.update(lambda s: _while_copying(s, number, run, fail))
+			if "start" in job:
+				_tell(store.job(store.load(), number))
 			return
 		store.update(lambda s: _while_copying(s, number, run, lambda j: j.update(state="running", unsure=False, started_ts=time.time())))
 
@@ -402,13 +411,13 @@ def _waiter_alive(job):
 	return bool(w and PC.pid_alive(w["pid"]) and PC.lock_process_start(w["pid"]) == w["start"])
 
 
-def dispatch(workers, cfg):
-	"""Give the waiting jobs that fit to their machines."""
-	runners = [w.runner for w in workers.values()]
+def dispatch(workers, cfg, agents=None):
+	"""Give the waiting jobs that fit to their machines, and to the place of the agent jobs what AGENTS (starts.decide) names."""
+	runners = [w.runner for w in workers.values() if w.machine != starts.PLACE]
 
 	def change(state):
 		for j in state["jobs"]:	# a machine taken out of the list no longer reports
-			if runners and j["state"] in store.ACTIVE and j["machine"] not in workers:
+			if runners and j["state"] in store.ACTIVE and j["machine"] not in workers and "start" not in j:
 				_lose(j, "lost: %s is no longer in the machine list" % j["machine"], cfg)
 		rows = plan.machines(runners, state, {n: w.look for n, w in workers.items()}, cfg)
 		orders = plan.plan(state, rows, cfg)
@@ -420,6 +429,9 @@ def dispatch(workers, cfg):
 			j.update(state="copying", machine=machine, run="smk-q-%s-%d-%s" % (state["id"], number, os.urandom(3).hex()),
 			         offset=0, why=None, started_ts=time.time())
 			workers[machine].starts.append(dict(j))	# before the file is written: see Worker.round
+		row = agents and agent_job.Starter.apply(state, agents)
+		if row:
+			workers[starts.PLACE].starts.append(dict(row))
 		store.tidy(state, cfg)
 
 	store.update(change)
@@ -429,6 +441,15 @@ def _changed():
 	try:
 		return os.stat(store.path("queue.json")).st_mtime_ns
 	except OSError:
+		return None
+
+
+def _agents(starter, enabled):
+	"""The decision for the agent rows; a fault in it does not stop the other jobs."""
+	try:
+		return starter.look(enabled)
+	except Exception as ex:
+		print("%s agent jobs: %s: %s" % (timefmt.format_local(), type(ex).__name__, ex), flush=True)
 		return None
 
 
@@ -445,17 +466,22 @@ def serve():
 		owner = json.loads(os.environ.get("SESSION_MASTER_SERVICE_OWNER") or "null")
 	except ValueError:
 		owner = None
-	store.write("service.json", {"pid": os.getpid(), "project": home.PROJECT, "owner": owner, "since": timefmt.format_local()})
+	store.write("service.json", {"pid": os.getpid(), "project": home.PROJECT, "owner": owner, "since": timefmt.format_local(),
+	                              "version": home.kit_version(), "start": PC.lock_process_start(os.getpid())})
 	retire_old()
 	for row in store.elsewhere():
 		print("%s %s" % (timefmt.format_local(), store.elsewhere_line(row)), flush=True)
-	workers, last, stamp, saved = {}, -1e9, None, None
+	workers, last, stamp, saved, starter = {}, -1e9, None, None, agent_job.Starter()
 	while not stop.is_set():
 		runners, extra = store.own_settings()
 		if runners and (runners, extra) != saved:
 			saved = (runners, extra)
 			store.write("runners.json", {"runners": runners, "queue": extra})
 		runners, cfg = store.settings()
+		jobs = store.load()["jobs"]
+		agents = store.agent_settings()["enabled"] and all(r["name"] != starts.PLACE for r in runners)
+		if agents or any("start" in j and j["kind"] == "agent" and j["state"] in store.ACTIVE for j in jobs) and all(r["name"] != starts.PLACE for r in runners):
+			runners = runners + [{"name": starts.PLACE, "local": True}]
 		for name in [n for n, w in workers.items() if w.runner not in runners]:
 			workers[name].quit = True
 			workers[name].wake.set()
@@ -465,13 +491,14 @@ def serve():
 				workers[r["name"]] = Worker(r, cfg)
 				workers[r["name"]].start()
 		changed = _changed()
-		busy = any(j["state"] not in store.FINAL for j in store.load()["jobs"])
+		busy = any(j["state"] not in store.FINAL for j in jobs)
 		now = time.monotonic()
 		if now - last >= (cfg["interval"] if busy else cfg["idle_interval"]) or changed != stamp and now - last >= min(1.0, cfg["interval"]):
 			try:
-				dispatch(workers, cfg)
-				store.write("machines.json", {"at": time.time(), "machines": {n: w.look for n, w in workers.items()}})
-			except OSError as ex:	# a busy or unwritable file: the next look tries again
+				dispatch(workers, cfg, _agents(starter, agents))
+				store.write("machines.json", {"at": time.time(), "machines": {n: w.look for n, w in workers.items() if n != starts.PLACE}})
+				agent_job.deliver()
+			except (OSError, KitError) as ex:	# a busy or unwritable file: the next look tries again
 				print("%s %s" % (timefmt.format_local(), ex), flush=True)
 			for w in workers.values():
 				w.wake.set()
@@ -489,14 +516,23 @@ def serve():
 
 # ---- start and stop ----
 
+def _is_service(pid, start=None):
+	"""True when the process PID is the queue service of a record: the one that began at START, else (a record without it) a `queue serve`."""
+	if type(pid) is not int or pid <= 1:
+		return False
+	if start:
+		return PC.lock_process_start(pid) == start
+	row = PC.fresh_process_row(pid)
+	return bool(re.search(r"master\.py\W+queue\W+serve\b", ((row or {}).get("cmd") or "").replace("\0", " ")))
+
+
 def stop_old(folder):
 	"""Stop the service that holds the other queue folder FOLDER: only the process named in its service.json, and only when that is a
 	queue service. True when nothing holds the folder (any more)."""
 	held = store.lock_service(folder)
 	if not held:
 		pid = PC.state_files().read_json(os.path.join(folder, "service.json"), {}, dict).get("pid")
-		row = PC.fresh_process_row(pid) if type(pid) is int and pid > 1 else None
-		if not re.search(r"master\.py\W+queue\W+serve\b", ((row or {}).get("cmd") or "").replace("\0", " ")):
+		if not _is_service(pid):
 			return False
 		try:
 			PC.terminate(pid)
@@ -558,9 +594,13 @@ def stop(on_purpose=False):
 	held = [folder for folder in store.old_folders() if not stop_old(folder)]
 	if held:
 		raise OSError("a queue service on %s does not stop; stop it by hand" % ", ".join(held))
-	rec = store.read("service.json")
-	if not store.service_alive() or type(rec.get("pid")) is not int:
+	if not store.service_alive():
 		return
+	rec = store.read("service.json")	# after the look at the lock: a service that started in between has written its own
+	if type(rec.get("pid")) is not int:
+		return
+	if not _is_service(rec["pid"], rec.get("start")):
+		raise OSError("the process named in service.json (pid %d) is not the queue service; stop it by hand" % rec["pid"])
 	PC.terminate(rec["pid"])
 	for _ in range(150):
 		if not store.service_alive():
@@ -582,5 +622,5 @@ def check():
 
 
 def service():
-	"""The queue as a service of the master: used when the project's config names machines."""
-	return services.Service("queue", check, start, stop, lambda: bool(store.own_settings()[0]))
+	"""The queue as a service of the master: used when the project's config names machines or lets the queue start agent jobs."""
+	return services.Service("queue", check, start, stop, lambda: bool(store.own_settings()[0]) or store.agent_settings()["enabled"])

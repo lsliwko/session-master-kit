@@ -5,12 +5,15 @@ from smk.dashboard import shared
 from smk.dashboard import task_tokens
 
 
+LOCK_WAIT = 5	# seconds a command of the page waits for a lock: less than its time limit, so that it answers "busy"
+
 def _master_env(allow_offline=False):
 	"""Environment for running master.py from the dashboard: project and state folders, the claimed session, no keep-awake, no stats; returns (env, lock)."""
 	env = shared.P.child_env(shared.M.PROJECT, shared.M.STATE)
 	env["MASTER_NO_CAFFEINE"] = "1"
 	env["MASTER_NO_STATS"] = "1"
 	env["SESSION_MASTER_DASHBOARD_WRITE"] = "1"
+	env["SESSION_MASTER_LOCK_WAIT"] = str(LOCK_WAIT)
 	lock = shared.M.read_lock()
 	if allow_offline and shared.M.owner_state(lock) == "dead":
 		return env, None	# do not borrow a dead session's PID, identity or fence

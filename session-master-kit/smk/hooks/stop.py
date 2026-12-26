@@ -65,6 +65,7 @@ def stop_hook():
 	if P.hook_agent_id(data):	# an Antigravity sub-agent: handover, questions and the stop chain are the master's
 		P.emit_stop_reminder(proto, None)
 		return
+	_submod("handover").auto_refresh(data)
 	if not data.get("stop_hook_active"):
 		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: block the end of the turn once until the handover is rewritten
 		if reasons:

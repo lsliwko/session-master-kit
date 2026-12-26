@@ -193,10 +193,12 @@ def cmd_q_topic(name, args):
 	if new_topic:
 		args.remove("--new-topic")
 	project = options._opt(args, "--project")
-	if not args:
+	if args[:1] == ["--merge"] and len(args) == 3 and not new_topic:
+		print(_submod("question_topics").merge(args[1], args[2], _submod("ledger")._project_arg(project)))
+	elif not args:
 		print(_submod("question_topics").listing(_submod("ledger")._project_arg(project) if project else None))
 	elif project or len(args) != 2 or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]):
-		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic]')
+		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic] | q-topic --merge OLD NEW [--project NAME]')
 	else:
 		ledger, n = _submod("ledger"), checks.item_number(args[0])
 		if ledger.ledger_mode() and n not in ledger.question_threads(ledger.ledger_events(False)):

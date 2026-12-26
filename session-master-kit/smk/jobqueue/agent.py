@@ -83,7 +83,7 @@ while proc.poll() is None:
 			write(("\n[%s: the job is ended]\n" % ("time limit" if reason == "timeout" else "cancelled")).encode())
 			since = time.monotonic()
 			stop(proc, False)
-	elif time.monotonic() - since > 5:
+	elif time.monotonic() - since > spec.get("grace", 5):
 		stop(proc, True)
 	time.sleep(0.2)
 stop(proc, True)  # nothing the job started in its group stays behind
@@ -218,7 +218,7 @@ class Machine:
 		try:
 			load = os.getloadavg()[0]
 		except (OSError, AttributeError):
-			load = 0.0
+			load = None	# not known: no room
 		return {"os": {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux"), "cpus": os.cpu_count() or 1, "load1": load,
 		        "mem_total_gb": total, "mem_free_gb": free, "disk_free_gb": shutil.disk_usage(self.work).free / 2 ** 30, "power": on_power()}
 
@@ -273,7 +273,8 @@ class Machine:
 			env.pop(name, None)
 		env.update(req.get("marks") or {})
 		env.update(SMK_QUEUE_RUN=req["run"], SMK_QUEUE_NAME=req["run"])
-		spec = {"argv": req["argv"], "cwd": req.get("cwd") or tree, "env": env, "minutes": req["minutes"], "log_cap": req.get("log_cap")}
+		spec = {"argv": req["argv"], "cwd": req.get("cwd") or tree, "env": env, "minutes": req["minutes"], "log_cap": req.get("log_cap"),
+		        "grace": req.get("grace", 5)}
 		with open(os.path.join(run, "spec.json"), "w", encoding="utf-8") as f:
 			json.dump(spec, f)
 		extra = {"start_new_session": True, "pass_fds": (alive.fileno(),)}

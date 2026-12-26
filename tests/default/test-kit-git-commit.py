@@ -25,6 +25,8 @@ FAKE = r'''import hashlib, json, os, stat, sys, time
 with open(os.environ["FAKE_GIT"], encoding="utf-8") as f:
 	state = json.load(f)
 args = sys.argv[1:]
+assert args[:4] == ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"], args
+args = args[4:]
 data = sys.stdin.buffer.read().decode("utf-8").split("\0")[:-1]
 with open(os.environ["FAKE_GIT"] + ".log", "a", encoding="utf-8") as f:
 	f.write(json.dumps(dict(args=args, paths=data, cwd=os.getcwd(), alone=os.getsid(0) == os.getpid(),

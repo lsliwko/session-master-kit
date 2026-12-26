@@ -39,7 +39,7 @@ hosts = {h["host"]: h for h in json.loads(out)["hosts"]}
 ok(hosts["claude"]["configured"] == "unknown" and hosts["codex"]["configured"] == "yes",
    "invalid settings do not hide valid peers")
 rows = hosts["codex"]["hooks"]
-ok(len(rows) == 10 and all(r["trusted"] == r["enabled"] == r["observed"] == "unknown" for r in rows),
+ok(len(rows) == 11 and all(r["trusted"] == r["enabled"] == r["observed"] == "unknown" for r in rows),
    "installation alone proves neither trust nor execution")
 rc, out, err = case.run(master, "hook-status", "--help")
 ok(rc == 0 and "--host-report" in out, "focused diagnostic help", out + err)

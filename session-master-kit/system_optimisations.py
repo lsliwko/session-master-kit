@@ -437,7 +437,7 @@ def _sweep_due(ctx):
 		ws = M._submod("work_sweep")
 		conf = ws.settings()
 		last = float((M._read_state_json(ws._state_path(), dict)).get("last") or 0)
-		return conf["enabled"] and ctx.now - last >= conf["interval_hours"] * 3600
+		return conf["enabled"] and (ctx.now - last >= conf["interval_hours"] * 3600 or ws.pending())
 	except Exception:
 		return False
 

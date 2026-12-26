@@ -603,6 +603,7 @@ class Served(unittest.TestCase):
 		# every variable read at import, by name: one that differs between callers gives each of them a hook process of its own
 		self.assertLessEqual(set(read), {"AFTER_DEMO_BUSY", "CLAUDE_RAG_DIR", "CODEX_HOME", "HOME", "MAIN_CONTEXT_HARD", "MASTER_LEDGER_FILE",
 		                                 "MASTER_QUESTIONS_FILE", "REREAD_GUARD_LARGE_LINES", "REREAD_GUARD_THRESHOLD", "SESSION_MASTER_DIR",
+		                                 "SESSION_MASTER_LOCK_WAIT",	# set by the dashboard for its commands only
 		                                 "SESSION_MASTER_PROJECT_ID", "SESSION_MASTER_RAG_DIR", "SESSION_MASTER_STATE_ROOT", "WRITE_GATE_FLAG"})
 
 	@FORK

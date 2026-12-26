@@ -12,11 +12,11 @@ ALLOWED = frozenset("""
 	copy copy-prewarm copy-refresh copies merge-copies merge-patches finding batch index-use agent-message agent-device agent-mail
 	dashboard perf release-check plugin-api plugins platform-check helper hook-status compact-ready self-compact self-compaction context-tune
 	hook agent-hook stop-hook prompt-hook post-hook event-hook session-hook
-	git-commit q-action kit-check queue
+	git-commit q-action kit-check queue query
 """.split())	# the last two refuse an agent themselves
 # the subcommands that stay with the master
 _MASTER_SUBS = {"finding": ("verdict",), "batch": ("start", "delay"),
-                "queue": ("start", "stop", "serve", "pause", "resume", "first")}
+                "queue": ("start", "stop", "serve", "pause", "resume", "first", "agent", "next", "move", "hold", "release")}
 MARKS = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID")	# set in the processes of a started agent
 
 

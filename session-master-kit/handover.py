@@ -18,7 +18,7 @@ def _line(text):
 	return text if len(text) <= LINE_LIMIT else text[:LINE_LIMIT - 1] + "…"
 
 
-def sections():
+def sections(live=None):
 	"""Return current work, outstanding decisions and the remaining queue."""
 	L = M._submod("ledger")
 	def tag(key):
@@ -41,8 +41,11 @@ def sections():
 			ids = row.get("tasks") or M.infer_tasks(row["agent"], row.get("what") or "")[0]
 			assigned.update(ids)
 			prefix = (" / ".join(f"T{n}" for n in ids) + " · ") if ids else ""
+			if live:
+				live[0].append(" ".join(filter(None, [prefix.rstrip(" ·"), row["agent"], row.get("status")])))
+				continue
 			name = prefix + row["agent"]
-		elif M.proc_alive(row):
+		elif not live and M.proc_alive(row):
 			name = f"PID {row['pid']}"
 		else:
 			continue
@@ -50,12 +53,21 @@ def sections():
 		running.append(tag(row.get("project_id", "home")) + " · ".join(filter(None, details)))
 	waiting.extend(tag(L.entry_project(q)) + f"Q{L.q_num(q)} {L.q_title(q)}" for q in questions)
 	next_up.extend(tag(t.get("project_id", "home")) + f"Q{n} {t['title']} (reply)" for n, t in sorted(master_turns.items()))
-	progress = L.progress_states(include_terminal=True)
+	notes = {}
+	progress = L.progress_states(include_terminal=True, blocked_notes=notes)
+	if live:
+		live[1].extend(waiting)
 	providers = {}
 	for task in tasks:
 		n = L.t_num(task)
 		title = tag(L.entry_project(task)) + f"T{n} {L.q_title(task)}"
 		status = re.sub(r" \(\d{4}-\d\d-\d\d\)$", "", L.q_field(task, "Status"))
+		if live:
+			if status.lower().startswith(("blocked", "paused")) or L.is_paused(task):
+				live[2].append(f"T{n} {status}")
+			elif progress.get(n) == "blocked":
+				live[2].append(f"T{n} {notes.get(n) or 'blocked'}")
+			continue
 		if L.is_held(task):
 			waiting.append(f"{title} ({status})")
 		elif n in assigned:
@@ -131,10 +143,110 @@ def _require_master(me):
 		raise PermissionError(f"Handover refresh is master-only. Master is {other}.")
 
 
+def live_rows():
+	"""The four bounded lists and their full-list commands."""
+	from smk.session import services
+	agents, questions, held = [], [], []
+	sections(live=(agents, questions, held))
+	return [("Agents", "procs", agents), ("Questions", "q-list", questions),
+	        ("Blocked or paused", "t-list", held), ("Services", "procs", services.status_lines())]
+
+
+def live_block(rows, nl):
+	"""Reserve space for all four lists, including markers and CRLF."""
+	from smk.session.handover import BEGIN, END
+	lines = [BEGIN]
+	for label, command, items in rows:
+		lines.append(label + (":" if items else ": none"))
+		used = 0
+		for i, item in enumerate(items):
+			line = "- " + _line(item).replace("<!--", "&lt;!--")
+			if used + len(line) + len(nl) > 350:
+				lines.append(f"- and {len(items) - i} more: {command}")
+				break
+			lines.append(line)
+			used += len(line) + len(nl)
+	return nl.join(lines + [END])
+
+
+def _publish(path, before, after, stamp):
+	"""Swap in a complete file, retaining a racing editor's version on conflict."""
+	from smk.base import platform_compat as PC
+
+	def publish(tmp, dst):
+		# A generated list update cannot certify a manual rewrite to the compaction guard.
+		os.utime(tmp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+		if path.is_symlink() or path.read_bytes() != before:
+			raise OSError("handover edited during refresh")
+		# A plain replace after the comparison could discard a save between the two.
+		backup = PC.exchange_files(tmp, dst)
+		# Keep the displaced file out of write_file's error cleanup.
+		if Path(backup).read_bytes() != before:
+			print(f"Concurrent handover edit saved at {backup}", file=sys.stderr)
+		else:
+			os.unlink(backup)
+
+	PC.state_files().write_file(str(path), after, replace=publish, mode=stat.S_IMODE(stamp.st_mode))
+
+
+def refresh(add=False, data=None, preview=False):
+	"""Read under the master guard. Hooks leave a missing or malformed block alone."""
+	from smk.session import locking
+	from smk.session.handover import BEGIN, END, markers
+	path = Path(M.REPO) / M.HANDOVER
+	if not add and (not path.is_file() or BEGIN.encode() not in path.read_bytes()):
+		return
+	me = M.session_pid()
+	with locking.master_guard(M.GUARD, preview, wait=1):
+		if not preview:
+			_require_master(me)
+		if data and M._owner_mismatch(M.read_lock(), me, session_id=data.get("session_id")):
+			return
+		if path.is_symlink():
+			raise ValueError("Refusing a linked handover.")
+		stamp = path.stat() if path.exists() else None
+		before = path.read_bytes() if stamp else b""
+		text = before.decode("utf-8")
+		nl = "\r\n" if "\r\n" in text else "\n"
+		span = markers(text)
+		if span:
+			left, right = text[:span[0]], text[span[1]:]
+		elif add and BEGIN not in text and END not in text:
+			left = text + (nl if text and not text.endswith("\n") else "")
+			right = nl
+		elif add:
+			raise ValueError("Expected one ordered pair of handover markers.")
+		else:
+			return
+		after = (left + live_block(live_rows(), nl) + right).encode()
+		if preview:
+			sys.stdout.write(after.decode())
+			return
+		if before != after:
+			_require_master(me)
+			if stamp:
+				_publish(path, before, after, stamp)
+			else:
+				from smk.base import platform_compat as PC
+				PC.state_files().write_file(str(path), after, replace=PC.move_to_new)
+		return before != after
+
+
+def auto_refresh(data=None):
+	"""Keep hook stdout clean and let the normal startup and guards run on failure."""
+	try:
+		refresh(data=data)
+	except PermissionError:
+		pass
+	except Exception as ex:
+		print(f"Handover refresh skipped: {ex}", file=sys.stderr)
+
+
 def cli(args):
-	"""Preview the document or update it atomically while holding the master guard."""
-	if args not in ([], ["--preview"]):
-		raise KitError("usage: master.py handover-refresh [--preview]")
+	"""Preview or update either the live block or the original manual sections."""
+	from smk.session.handover import BEGIN, END
+	if args not in ([], ["--preview"], ["--add-block"]):
+		raise KitError("usage: master.py handover-refresh [--preview|--add-block]")
 	path = Path(M.REPO) / M.HANDOVER
 
 	def read():
@@ -145,8 +257,14 @@ def cli(args):
 			return "# Handover\n"
 
 	try:
+		text = read()
+		if args == ["--add-block"] or BEGIN in text or END in text:
+			refresh(add=args == ["--add-block"], preview=args == ["--preview"])
+			if args != ["--preview"]:
+				M.handover_size_line()
+			return
 		if args:
-			sys.stdout.write(render(read(), sections()))
+			sys.stdout.write(render(text, sections()))
 			return
 		me = M.session_pid()
 		_require_master(me)
@@ -155,6 +273,8 @@ def cli(args):
 			M.lock_ex(guard)
 			_require_master(me)
 			before = read()
+			if BEGIN in before or END in before:
+				raise ValueError("Handover changed during section refresh.")
 			after = render(before, values)
 			if before != after:
 				mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None

@@ -253,6 +253,24 @@ print({asked, calls, said: p.said, busy: p.queue.busy});
 		self.assertEqual(out["said"], [["already finished", "danger"]])
 		self.assertFalse(out["busy"])
 
+	def test_next_agents(self):
+		"""What a row says, who may release it, and the actions of its buttons."""
+		out = self.node("""
+const p = view();
+await p.loadQueue(); sent.length = 0;
+const rows = p.queue.data.agents.rows;
+const said = rows.map(r => [p.queueAgentFacts(r), p.queueAgentWhy(r)]);
+p.removeAgent(rows[0]);
+const asked = [p.modal.text, p.modal.okLabel, sent.length];
+await p.modal.go();
+await new Promise(r => setTimeout(r, 20));
+print({said, asked, sent: sent[0][2]});
+""")
+		self.assertEqual(out["said"], [["#21 · Demo project · T42 · claude or gpt", "Load 11.8 with 1 young agent, limit 11"], ["#22 · Demo project", "Waits for T42"],
+		                               ["#23 · Demo project · T42 · claude", "Held: by hand"],
+		                               ["#24 · Demo project · T43 · claude", "Held: the brief changed since it was queued. The master must release it."]])
+		self.assertEqual((out["asked"], out["sent"]), (['"parser-fix" leaves the queue.', "Remove", 0], {"server_id": "s1", "action": "cancel", "job": 21}))
+
 	def test_log(self):
 		"""The log is read for the job of the dialog; an empty one and a refusal are shown."""
 		out = self.node("""
@@ -311,6 +329,30 @@ class Server(unittest.TestCase):
 		self.assertEqual(status, 200)
 		state = self.q.store.load()
 		self.assertEqual((state["paused_machines"], state["paused"]), (["one"], False))
+
+	def test_order_and_holds_of_agent_rows(self):
+		"""Move, hold and release through the page; a hold that is not by hand needs the master."""
+		from unittest.mock import patch
+		from smk.jobqueue import agent_job
+		for name in ("a", "b", "c"):
+			agent_job._hand_in(agent_job._row("agent", name, 1, {"job": name, "brief": "/x", "sha": "", "providers": [], "fence": 1}))
+		first = self.q.store.load()["jobs"][0]["id"]
+
+		def act(name, number, **more):
+			with patch.object(self.core, "_require_server"):
+				try:
+					return self.api.post_action(None, dict({"action": name, "job": number}, **more))[0]
+				except self.core.ApiError as ex:
+					return ex.status
+		order = lambda: [r["title"] for r in self.api.get_queue(None, {})["agents"]["rows"]]
+		row = lambda: self.api.get_queue(None, {})["agents"]["rows"]
+		self.assertEqual((act("move", first, where="down"), order()), (200, ["b", "a", "c"]))
+		self.assertEqual((act("move", first + 2, where="top"), order()), (200, ["c", "b", "a"]))
+		self.assertEqual((act("move", first, where="up"), order()), (200, ["c", "a", "b"]))
+		self.assertEqual((act("move", first, where="aside"), act("move", first + 2, where="up")), (409, 409))
+		self.assertEqual((act("hold", first), row()[1]["by_hand"], act("release", first), row()[1]["held"]), (200, True, 200, False))
+		self.q.store.update(lambda s: self.q.store.job(s, first)["start"].update(held={"by": "brief", "why": "the brief changed"}))
+		self.assertEqual((act("release", first), row()[1]["held"]), (409, True))
 
 
 if __name__ == "__main__":

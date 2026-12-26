@@ -132,7 +132,7 @@ class Messages(unittest.TestCase):
 
 	def test_automatic_receipts(self):
 		"""Only the launcher can resolve its own queued messages after its child exits."""
-		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid())
+		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid(), followups=True)
 		self.master.write_procs([self.entry])
 		self.assertIn("automatic follow-up", self.command("send", "worker", "First"))
 		self.command("send", "worker", "Second")
@@ -155,7 +155,7 @@ class Messages(unittest.TestCase):
 
 	def test_missing_resume_session(self):
 		"""Record why an ended run cannot resume and never launch a replacement."""
-		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid(), agent_id=None)
+		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid(), followups=True, agent_id=None)
 		self.master.write_procs([self.entry])
 		self.command("send", "worker", "Keep this in the history")
 		ended = dict(self.entry, worker_exit=1)
@@ -166,6 +166,41 @@ class Messages(unittest.TestCase):
 			run.assert_called_once()
 		row = self.messages.history()[1]
 		self.assertEqual((row["state"], row["reason"]), ("failed", "The run did not report a resumable session ID."))
+
+	def test_launcher_that_does_not_deliver(self):
+		"""Automatic delivery is promised only for a launcher that records that it delivers."""
+		self.entry.update(agent_run={"provider": "gpt"}, launcher_pid=os.getpid())
+		self.master.write_procs([self.entry])
+		self.assertNotIn("automatic", self.command("send", "worker", "First"))
+		self.assertFalse(self.messages.detail("worker")["automatic"])
+		self.assertEqual(self.messages.pending_followups("worker", "a"), [])
+
+	def test_followups_take_the_messages_of_the_registered_run(self):
+		"""The token of the run is the registered one, also when the mailbox names a later one by now."""
+		from smk.agents import mailbox
+		with tempfile.TemporaryDirectory() as work:
+			box = mailbox.prepare(work)
+			token = mailbox.run_of(box)
+			mailbox.send(box, "mine")
+			(box / "run").write_text("later")
+			self.master.write_procs([dict(self.entry, mail_run=token)])
+			self.assertEqual(len(self.messages.followups("worker", "a", work)), 1)
+
+	def test_interrupted_follow_up_reports_its_mail(self):
+		"""A follow-up that breaks off records the carried messages as not delivered, also without an inbox."""
+		from smk.agents import mailbox
+		with tempfile.TemporaryDirectory() as work:
+			box = mailbox.prepare(work)
+			mailbox.send(box, "carried")
+			ended = dict(self.entry, agent_id="native", worker_exit=1, work_dir=work, launcher_pid=os.getpid())
+			self.master.write_procs([ended])
+			runner = self.master._submod("agent_run")
+			with patch.object(runner, "_run", side_effect=[(0, ended), RuntimeError("broke")]), \
+					patch.object(self.master, "post", side_effect=OSError("full")), redirect_stdout(io.StringIO()) as out, \
+					self.assertRaises(RuntimeError):
+				runner._run_chain(SimpleNamespace(job="worker", stop=lambda: None, claim="a"))
+			self.assertEqual([p.parent.name for p in box.glob("*/*.msg")], ["late"])
+			self.assertIn("1 not delivered to worker", out.getvalue())
 
 	def test_limits(self):
 		"""Message text and failure reasons use the same limit."""

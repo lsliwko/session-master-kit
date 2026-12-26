@@ -89,6 +89,15 @@ for matcher in ("Edit|Write", group["matcher"] + ".*"):
 	narrow = dict(group, matcher=matcher)
 	pre = inst._merge_hooks({"hooks": {"PreToolUse": [deepcopy(narrow)]}}, tmpl)["hooks"]["PreToolUse"]
 	ok(pre == [narrow] + merged["hooks"]["PreToolUse"], "keep a narrower or regex matcher separate: " + matcher)
+for host, matchers in (("claude", (None, "", ".*", "*", "Edit|Write|MultiEdit|Read")),
+                       ("codex", (None, ".*", "^(apply_patch|exec_command)$", "apply_patch|exec_command"))):
+	template = json.loads((KIT / "templates" / ("hooks.%s.example.json" % host)).read_text(encoding="utf-8"))
+	post = [h for g in template["hooks"]["PostToolUse"] for h in g["hooks"] if h["command"].endswith("post-hook")]
+	for matcher in matchers:
+		own = dict({} if matcher is None else {"matcher": matcher}, hooks=deepcopy(post))
+		twice = inst._merge_hooks(inst._merge_hooks({"hooks": {"PostToolUse": [own]}}, template), template)
+		count = sum(h["command"].endswith("post-hook") for g in twice["hooks"]["PostToolUse"] for h in g["hooks"])
+		ok(count == 1, "%s: no second post-hook beside the matcher %r" % (host, matcher), count)
 mixed = inst._merge_hooks(json.loads(json.dumps(FOREIGN)), tmpl)
 pre = mixed["hooks"]["PreToolUse"]
 ok(sum(1 for g in pre if g.get("matcher") == "Edit|Write|MultiEdit|Bash") == 1, "a group with the same matcher is extended, not duplicated")

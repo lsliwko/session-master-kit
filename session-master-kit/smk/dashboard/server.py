@@ -40,6 +40,7 @@ SOCKET_TIMEOUT = 10
 class _DashboardServer(ThreadingHTTPServer):
 	"""ThreadingHTTPServer whose port bind is exclusive on every platform (Windows would otherwise let two servers share a port)."""
 	allow_reuse_address = not shared.PC.is_windows()
+	request_queue_size = 128	# waiting connections (default 5): hooks of several sessions connect at the same time
 
 	def __init__(self, address, handler):
 		"""Track requests independently of the daemon threads so restart can drain them with a deadline."""

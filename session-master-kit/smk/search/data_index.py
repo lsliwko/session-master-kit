@@ -323,14 +323,14 @@ def find_source_refs(root, paths, name, positions, max_bytes, extra=None):
     return groups
 
 
-def print_source_refs(groups, limit):
-    """Print the reference GROUPS in fixed order, at most LIMIT lines each (all when None); returns the number of references printed."""
+def print_source_refs(groups, limit, place):
+    """Print the reference GROUPS in fixed order, at most LIMIT lines each (all when None), each written by PLACE(path, line, text); returns the number of references printed."""
     total = 0
     for category in REF_GROUPS:
         matches = groups[category]
         print(f"-- {category} ({len(matches)}) --")
         for (path, line), text in list(matches.items())[:limit]:
-            print(f"{path}:{line}  {text.strip()[:240]}")
+            print(place(path, line, text))
         if limit is not None and len(matches) > limit:
             print(f"... {len(matches) - limit} more (raise -n)")
         total += len(matches) if limit is None else min(len(matches), limit)

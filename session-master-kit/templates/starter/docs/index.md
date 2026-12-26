@@ -1,5 +1,7 @@
 # Documents of this project
 
+Keywords: table of contents, list of docs, where is, map, navigation
+
 Every new document gets one line here.
 
 - [hard-rules.md](hard-rules.md): rules read first by every session and agent

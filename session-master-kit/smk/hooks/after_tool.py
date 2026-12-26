@@ -7,6 +7,7 @@ import time
 
 from smk.agents import status_files
 from smk.hooks import common
+from smk.hooks import syntax_check
 from smk.pluginhost import loader
 from smk.session import home
 from smk.session import locking
@@ -150,6 +151,37 @@ def _maybe_auto_reindex(tool, tool_input):
 		pass
 
 
+def _grep_hint(data, tool, tool_input):
+	"""After a broad grep for a method or class: the index command for it (advice only, never fails the hook)."""
+	command = str(tool_input.get("command") or tool_input.get("cmd") or "") if isinstance(tool_input, dict) else ""
+	if tool != "Grep" and not (tool == "Bash" and ("grep" in command or "rg " in command)):
+		return None
+	try:
+		from smk.project import folders
+		from smk.search import grep_hint, paths
+
+		def database():
+			"""The code index of the current project."""
+			projects = home.PROJECTS
+			rag = folders.index_folder(home.PROJECT, home.STATE)
+			return paths.indexes(home.PROJECT, home.CONFIG, rag, projects, projects.current() if projects else "home")["code"]
+		search_dir = (home.CONFIG.get("reread_guard") or {}).get("search_dir") or home.KIT_REL
+		return grep_hint.hint(data, tool, tool_input, home.STATE, database, search_dir) or None
+	except Exception:
+		return None
+
+
+def _keywords_nudge(data):
+	"""After a new document without its Keywords line: one reminder (advice only, never fails the hook)."""
+	if data.get("tool_name") not in ("Edit", "Write", "MultiEdit", "apply_patch"):
+		return None
+	try:
+		from smk.search import doc_keywords
+		return doc_keywords.after_edit(data, common._edit_paths(data), home.PROJECT_RECORD, home.STATE, lambda kind: _tip_once(data, kind))
+	except Exception:
+		return None
+
+
 def _tip_once(data, kind):
 	"""True the first time this session (or sub-agent) gets the tip KIND; a failed check shows the tip."""
 	sid = str(data.get("session_id") or "default")
@@ -162,7 +194,7 @@ def _tip_once(data, kind):
 
 
 def post_hook():
-	"""Run PostToolUse callbacks, agent draft and large-output nudges, and optional auto-reindex."""
+	"""Run PostToolUse callbacks, syntax, agent draft and large-output nudges, and optional auto-reindex."""
 	import types
 	raw = common._read_hook_json()
 	if raw is None:
@@ -189,7 +221,8 @@ def post_hook():
 	lg = home.CONFIG.get("large_output_guard")
 	lg_enabled = (lg.get("enabled", True) is not False) if isinstance(lg, dict) else (lg is not False)
 	lg_bytes = int(lg.get("threshold_bytes", 16384)) if isinstance(lg, dict) else 16384
-	nudges = [_agent_draft_nudge(data, raw), _copy_head_nudge()]
+	nudges = [syntax_check.nudge(data, home.PROJECT_RECORD), _agent_draft_nudge(data, raw), _copy_head_nudge(),
+	          _grep_hint(data, tool, ti), _keywords_nudge(data)]
 	if lg_enabled and tool in ("Bash", "Read") and lg_bytes > 0:
 		out_sz = _tool_output_bytes(data, raw)
 		path = (ti.get("file_path") or ti.get("Path") or "") if isinstance(ti, dict) and tool == "Read" else ""

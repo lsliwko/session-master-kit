@@ -27,7 +27,7 @@ from smk.session import running
 USAGE = ("usage: master.py batch [--project KEY] | batch add JOB [--task N[,N]] [--patch FILE] [--urgent] | "
          "batch start --now | batch delay MINUTES [REASON] | batch run N [--again] | batch test N [--all] | batch review N | "
          "batch review N --done JOB=PLANTED/CAUGHT... | batch fault N JOB PLACE TEXT | batch fault N --file FILE | batch drop N FAULT REASON | batch repair N | batch fixed N FAULT... | batch passed N [--full CMD] | batch install N | "
-         "batch add JOB ... [--test CMD] | batch check JOB [--harmless ID REASON]")
+         "batch add JOB ... [--test CMD] | batch check JOB [--harmless ID REASON] | batch fit [PATCH...]")
 LOCK_WAIT = 10
 # job kinds of agents that only read: nothing of theirs is waited for
 READ_ONLY_KINDS = ("review", "audit", "research", "lookup")
@@ -181,7 +181,8 @@ def pending():
 
 def loop_lines():
 	"""The lines of the task loop."""
-	return ["batch %d started: run `master.py batch run %d`" % (n, n) for n in pending()]
+	from smk.upkeep import batch_fit
+	return ["batch %d started: run `master.py batch run %d`" % (n, n) for n in pending()] + batch_fit.loop_lines()
 
 
 def add(key, job, tasks, patch, urgent, test=None):
@@ -317,6 +318,9 @@ def cli(_name, args):
 	verb = args.pop(0)
 	if verb == "check":
 		return batch_check.cli(args)	# no master lock: the writer of the change runs it too and marks harmless breaks
+	if verb == "fit":	# no master lock: it only reads
+		from smk.upkeep import batch_fit
+		return batch_fit.cli(selected or (home.PROJECTS.current() if home.PROJECTS else "home"), args)
 	if verb not in ("add", "start", "delay") and verb not in batch_run.VERBS:
 		raise KitError(USAGE)
 	if verb in batch_run.VERBS:

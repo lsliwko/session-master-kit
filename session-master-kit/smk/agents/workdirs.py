@@ -160,12 +160,13 @@ def purge_removals(roots):
 	return n
 
 
-def remove_work_dir(path, root=None, job=None):
+def remove_work_dir(path, root=None, job=None, guard=None):
 	"""Delete the agent work folder PATH when it is a real folder strictly inside the configured root (never the root, never through a
 	symlink, never the root of the filesystem, the home, the project or the state folder). Returns the line to print.
-	The caller holds GUARD. ROOT replaces the configured work root for project copies. Inside deferred_removal() the folder is
-	renamed into ROOT and deleted when that block ends."""
-	from contextlib import ExitStack
+	The caller holds GUARD, or passes `guard`: a function that returns a context manager entered only around the rename, after the size count
+	and the saving of results; it yields a refusal line (the folder stays) or None. ROOT replaces the configured work root for project
+	copies. Inside deferred_removal() the folder is renamed into ROOT and deleted when that block ends."""
+	from contextlib import ExitStack, nullcontext
 
 	copy_only = root is not None
 	root = root or _work_root()
@@ -190,17 +191,20 @@ def remove_work_dir(path, root=None, job=None):
 		except Exception as ex:
 			return f"work dir kept (results save failed: {ex}): {path}"
 		try:
-			later = getattr(_DEFERRED, "paths", None)
-			if later is None:
-				shutil.rmtree(rp)
-			else:
-				tomb = os.path.join(rr, "%s%d-%s-%s" % (REMOVING, os.getpid(), os.urandom(4).hex(), os.path.basename(rp)))
-				try:
-					os.rename(rp, tomb)
-				except OSError:
-					shutil.rmtree(rp)	# for example a folder with open files on Windows: delete in place as before
+			with guard() if guard else nullcontext() as refused:
+				if refused:
+					return refused
+				later = getattr(_DEFERRED, "paths", None)
+				if later is None:
+					shutil.rmtree(rp)
 				else:
-					later.append(tomb)
+					tomb = os.path.join(rr, "%s%d-%s-%s" % (REMOVING, os.getpid(), os.urandom(4).hex(), os.path.basename(rp)))
+					try:
+						os.rename(rp, tomb)
+					except OSError:
+						shutil.rmtree(rp)	# for example a folder with open files on Windows: delete in place as before
+					else:
+						later.append(tomb)
 		except OSError as ex:
 			return f"work dir kept (delete failed: {ex}): {path}\n{saved}"
 	return f"work dir removed: {path} ({text})\n{saved}"

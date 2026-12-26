@@ -188,7 +188,7 @@ HOME_ONLY = (
 	"context_tuning", "end_by_name_check", "large_output_guard", "precompact_guard", "index_hints", "auto_reindex", "antigravity_shell_default", "feedback_ledger",
 	"ollama_host", "backends", "helper_llm", "plugins", "plugin_command_log", "task_categories", "question_categories", "kind_aliases",
 	"kind_categories", "questions_head", "tasks_head", "pricing", "report_dir", "report", "model_quality", "provider_quotas", "dashboard", "work_sweep",
-	"system_optimisations", "takeover_skills", "machine", "services", "task_loop", "recurring", "maintenance", "projects",
+	"system_optimisations", "doc_keywords", "takeover_skills", "machine", "services", "task_loop", "recurring", "maintenance", "projects",
 	# fields of the group "tooling", written beside it
 	"max_load", "max_heavy_agents", "agent_cache_dir", "keep_days", "watchdog_minutes", "status_dir", "briefs_dir")
 _WARNED = set()

@@ -16,6 +16,7 @@ from smk.dashboard import api_views
 from smk.dashboard import machine
 from smk.dashboard import projects_panel
 from smk.dashboard import queue_api
+from smk.dashboard import receipts
 from smk.dashboard import shared
 from smk.dashboard import snapshot_live
 from smk.upkeep import perf
@@ -304,6 +305,14 @@ def _question_lock(lock):
 		lock.release()
 
 
+def _busy(ex):
+	"""The 503 answer for a lock that stayed busy, raised here or reported by a command; None for any other error."""
+	if isinstance(ex, shared.PC.state_files().LockTimeout) or \
+	   isinstance(ex, api_core.ApiError) and ex.status == 422 and "is locked by another process (waited" in ex.message:
+		return api_core.ApiError(503, "busy", "Not saved. The writer is busy. Try again shortly.")
+	return None
+
+
 def handle(handler, method, ctx):
 	"""Answer one request and log how long it took."""
 	marks, start = perf.begin(), time.monotonic()
@@ -374,8 +383,25 @@ def _handle(handler, method, ctx):
 			if ctx["restarting"].is_set():
 				raise api_core.ApiError(409, "conflict", "dashboard is restarting")
 			extra = {"handler": handler} if fn in _NEEDS_HANDLER else {}
+			rid = handler.headers.get("X-SMK-Request-Id") or ""
+			if not receipts.ID.fullmatch(rid) or fn is api_views.patch_view_settings:	# the same view patch can be applied twice
+				rid = ""
+			age = handler.headers.get("X-SMK-Request-Age") or ""	# milliseconds since the first try; none on that one
+			kept = receipts.begin(rid, receipts.mark(method, route, body), int(age) / 1000 if age.isdecimal() else 0) if rid else None
+			if kept:	# saved before: the same answer, nothing runs
+				_send_json(handler, kept[0], {"ok": True, "data": kept[1]})
+				return
 			try:
 				status, data = fn(call_ctx, body, *args, **extra)
+			except Exception as ex:
+				err = _busy(ex) or ex
+				# A refusal and a busy lock wrote nothing; after any other fault the id stays without an answer.
+				if rid and isinstance(err, api_core.ApiError) and (err.status < 500 or err.code == "busy"):
+					receipts.drop(rid)
+				raise err
+			else:
+				if rid:
+					receipts.done(rid, status, data)
 			finally:	# a secondary write can fail after the ledger committed
 				if fn is not api_views.patch_view_settings:
 					api_core._invalidate()

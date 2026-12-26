@@ -14,6 +14,20 @@ WRITE_RE = re.compile(r"(?<![\w$])(?!(?:return|yield|else|do|assert)\b)([\w$]+)"
 PREVIOUS = re.compile(r"([\w$]+|]|(?<!-)>)\s*$")
 
 
+ANNOTATION = re.compile(r"@(?!interface\b)[\w.]+(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?")
+METHOD_REF = re.compile(r"([\w$\]>)]*)\s*::\s*(?:<[^<>]*>\s*)?([A-Za-z_]\w*)")
+
+
+def method_references(text, enclosing, line_of):
+    """`X::name` references of masked Java; `X::new` counts as a `new X`."""
+    for match in METHOD_REF.finditer(text):
+        name, kind = match[2], "mref"
+        if name == "new":
+            name, kind = re.sub(r"\W+$", "", match[1]), "new"
+        if name and name[0].isalpha():
+            yield Reference(line_of(match.start(2)), kind, name, enclosing(match.start(2)))
+
+
 def assignments(text, enclosing, line_of):
     """Find named writes in masked Java. A preceding type distinguishes a declaration initializer."""
     for match in WRITE_RE.finditer(text):
@@ -61,8 +75,8 @@ def _parse(reader, src, limit):
         return key
 
     def header_pos(h, base):
-        """Offset of the first non-blank character of the declaration header H that starts at BASE."""
-        m = re.search(r"\S", h)
+        """Offset of the first non-blank character of the declaration header H that starts at BASE, annotations left out."""
+        m = re.search(r"\S", ANNOTATION.sub(lambda a: " " * len(a[0]), h)) or re.search(r"\S", h)
         return base + (m.start() if m else 0)
 
     def calls(a, b, key):
@@ -169,6 +183,7 @@ def _parse(reader, src, limit):
     for mm in TYPE_RE.finditer(text):
         refs.append(Reference(line_of(mm.start()), "type", mm.group(1), enclosing(mm.start())))
     refs.extend(assignments(text, enclosing, line_of))
+    refs.extend(method_references(text, enclosing, line_of))
     refs.extend(reader.extra(text, enclosing, line_of))
     seen = set()
     for mm in QUAL_RE.finditer(text):

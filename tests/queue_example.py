@@ -21,6 +21,12 @@ def _job(number, title, state, **fields):
 	                 started=None, ended=None, expected_s=None, log_tail=None), **fields)
 
 
+def _agent(number, title, **fields):
+	"""One waiting agent job; FIELDS replace the defaults."""
+	return dict(dict(id=number, kind="agent", title=title, project="Demo project", task=None, job=title, providers=["claude"], when=[], why="", priority=0,
+	                 held=False, by_hand=False, base_pinned=False), **fields)
+
+
 def queue():
 	"""Five machines (one per state) and jobs of every state."""
 	machines = [
@@ -43,4 +49,10 @@ def queue():
 		_job(8, "Old mini trial", "lost", machine="mini", started=_iso(9000), ended=_iso(8000)),
 		_job(7, "Dropped run", "cancelled", ended=_iso(9500)),
 	]
-	return copy.deepcopy(dict(now=_iso(0), paused=False, service=True, machines=machines, jobs=jobs, counts=dict(waiting=3, running=2, done_24h=1, failed_24h=1)))
+	agents = [
+		_agent(21, "parser-fix", why="load 11.8 with 1 young agent, limit 11", task=42, providers=["claude", "gpt"]),
+		_agent(22, "Look at the measurement", kind="next", job=None, providers=[], why="waits for T42"),
+		_agent(23, "parser-review", why="held: by hand", held=True, by_hand=True, task=42),
+		_agent(24, "docs-check", why="held: the brief changed since it was queued", held=True, task=43),
+	]
+	return copy.deepcopy(dict(now=_iso(0), paused=False, service=True, machines=machines, jobs=jobs, agents=dict(enabled=True, hold=None, rows=agents), counts=dict(waiting=3, running=2, done_24h=1, failed_24h=1)))

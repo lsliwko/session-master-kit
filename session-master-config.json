@@ -279,8 +279,8 @@
 
 	// enabled: false switches off the removal at agent-done and the periodic sweep of the task loop (the command still works).
 	// interval_hours: pause between two periodic sweeps (default 24). grace_hours: a folder changed after its agent finished
-	// stays that long (default 24).
-	work_sweep: { enabled: true, interval_hours: 24, grace_hours: 24 },
+	// stays that long (default 24). per_round: the most folders one round removes, the others wait (default 25).
+	work_sweep: { enabled: true, interval_hours: 24, grace_hours: 24, per_round: 25 },
 
 	// ---- System optimisations at the session start (`optimize --list`) ---------------------------------------------------
 

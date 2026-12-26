@@ -272,7 +272,7 @@ def _walk(top, exclude=(), source=None):
 		rel_dir = os.path.relpath(dp, top).replace(os.sep, "/")
 		rel_dir = "" if rel_dir == "." else rel_dir
 		dn[:] = sorted(d for d in dn if not _ignored((rel_dir + "/" + d).lstrip("/"), d, cfg, status)
-		               and os.path.normcase(os.path.realpath(os.path.join(dp, d))) not in excl and not os.path.islink(os.path.join(dp, d)))
+		               and not (excl and os.path.normcase(os.path.realpath(os.path.join(dp, d))) in excl) and not os.path.islink(os.path.join(dp, d)))
 		for n in sorted(fn):
 			p = os.path.join(dp, n)
 			rel = (rel_dir + "/" + n).lstrip("/")
@@ -714,8 +714,9 @@ def _link_in_path(top, rel):
 	return False
 
 
-def scan_changes(info, exclude=(), where="the copy"):
+def scan_changes(info, exclude=(), where="the copy", first=False):
 	"""Return the changes of a copy against its manifest as [{"path", "kind" A/M/D, "sha", "mode"}] sorted by path.
+	FIRST: stop at the first added or changed file and return it alone, for a caller that only asks whether there is a change.
 
 	INFO "path" may also name another folder (copy-refresh scans the target): WHERE names it in messages, EXCLUDE lists folders to skip.
 	"""
@@ -730,7 +731,9 @@ def scan_changes(info, exclude=(), where="the copy"):
 		st = os.stat(p)
 		e = files.get(rel)
 		if e is None:
-			out.append({"path": rel, "kind": "A", "sha": _sha_file(p), "mode": _mode(st)})
+			out.append({"path": rel, "kind": "A", "sha": None if first else _sha_file(p), "mode": _mode(st)})
+			if first:
+				return out
 			continue
 		identity = man.get("hardlinks", {}).get(rel)
 		if not identity and st.st_size == e[1] and st.st_mtime_ns == e[2] and e[2] < racy_ns and _mode(st) == e[3]:
@@ -743,6 +746,8 @@ def scan_changes(info, exclude=(), where="the copy"):
 				sys.stderr.write("WARNING: " + msg + "\n")
 				raise MergeStop(msg)
 			out.append({"path": rel, "kind": "M", "sha": sha, "mode": _mode(st)})
+			if first:
+				return out
 	status = _status_folder(info.get("source"))
 	for rel in files:
 		if rel not in seen and rel not in reports and not _ignored(rel, rel.rsplit("/", 1)[-1], cfg, status):

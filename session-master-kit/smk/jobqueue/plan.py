@@ -4,7 +4,7 @@ import time
 
 def order(job):
 	"""Highest priority first, then first come."""
-	return -job["priority"], job["id"]
+	return -job["priority"], job.get("rank", job["id"]), job["id"]
 
 
 def _two(value):
@@ -42,7 +42,9 @@ def machines(runners, state, seen, cfg, now=None):
 			row["state"], row["reason"] = "busy", "all %d places are taken" % row["slots"]
 		else:
 			over = []
-			if load >= row["max_load"]:
+			if look.get("load1", 0) is None:
+				over.append("the load cannot be read")
+			elif load >= row["max_load"]:
 				over.append("load %.2f, limit %g" % (load, row["max_load"]))
 			if mem is not None and mem < r.get("min_mem_gb", 1):
 				over.append("%.2f GB memory free, at least %g" % (mem, r.get("min_mem_gb", 1)))
@@ -99,7 +101,7 @@ def plan(state, rows, cfg, now=None):
 	out = {"start": [], "cancel": {}, "why": {}}
 	states = {j["id"]: j["state"] for j in state["jobs"]}
 	taken, held_for = set(), {}
-	for job in sorted((j for j in state["jobs"] if j["state"] == "waiting"), key=order):
+	for job in sorted((j for j in state["jobs"] if j["state"] == "waiting" and "start" not in j), key=order):	# agent rows: starts.py
 		number = job["id"]
 		bad = [n for n in job["after"] if states.get(n) in ("failed", "cancelled")]
 		if bad:

@@ -17,6 +17,8 @@ BRANCH_FLAGS = frozenset("--show-current --list --all --remotes --verbose --no-c
 # options with which `apply --check` still changes nothing
 APPLY_CHECKS = re.compile(r"--(check|reverse|verbose|quiet|stat|numstat|summary|recount|ignore-whitespace|ignore-space-change)|-[Rvq]|-[pC]\d+|"
                           r"--(directory|include|exclude|whitespace)=.*|--|[^-].*", re.S)
+# before every git call: a repository names no file-system monitor program and no bare repository is picked up from the folder
+SAFE = ("-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit")
 BRANCH_VALUES = ("--sort=", "--format=", "--color=", "--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=")
 
 
@@ -82,7 +84,7 @@ def main(args):
 	if not git or os.path.dirname(git) not in rest.split(os.pathsep):
 		print("git: no git found outside the agent guard on PATH", file=sys.stderr)
 		return 127
-	return subprocess.call([git, *args], env=dict(os.environ, PATH=rest, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"))
+	return subprocess.call([git, *SAFE, *args], env=dict(os.environ, PATH=rest, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"))
 
 
 if __name__ == "__main__":

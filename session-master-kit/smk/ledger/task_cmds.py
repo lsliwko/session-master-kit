@@ -126,7 +126,7 @@ def list_task_waits():
 
 
 @facts_cache.on()
-@once.reads()	# one token summary for the view check, the replay and the list
+@once.reads(files=True)	# one token summary for the view check, the replay and the list
 def t_list(show_all=False, full=False, project=None, paused_only=False, unassigned=False, only_provider=None, flat=False, active=False, no_prerelease=False, joint={}):	# joint: {task number: state of its joint review}, read only
 	"""Print the open tasks (active first, then the paused ones) and, with show_all, the done tasks.
 

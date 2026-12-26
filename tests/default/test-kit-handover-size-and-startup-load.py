@@ -52,6 +52,7 @@ ok("HANDOVER TOO BIG" in out and "81 lines" in out, "claim: 81 lines -> HANDOVER
 w("docs/handover.md", "x" * 6000 + "\n")
 rc, out = run("master.py", "claim", "slim-test")
 ok("HANDOVER TOO BIG" in out and "6001 chars" in out, "claim: 6001 chars -> HANDOVER TOO BIG")
+ok("Longest manual" in out and "6000" in out, "claim names the longest manual paragraph")
 json.dump({"handover": {"max_lines": 500, "max_chars": 10000}}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 rc, out = run("master.py", "claim", "slim-test")
 ok("TOO BIG" not in out, "config handover limits raise the limit")
