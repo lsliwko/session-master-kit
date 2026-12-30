@@ -120,11 +120,15 @@ configuration (PLUGINS.md).
    else a hook, else a test, each tried with a planted breach. A rule names its check by path or exact command (`Check: PATH or COMMAND`)
    or `Check: none, WHY`. Check: session-master-kit/plugins/project_checks.py (setting `rule_checks`: claim and status name the rules
    without one).
+30. EVERY TEXT OUTPUT IS COMPRESSED BY DEFAULT: logs, reports, traces, tables, JSON and other text which a program, a test or an agent writes
+   is stored compressed as soon as it is closed, by the file system where it can (macOS: `ditto --hfsCompression`, the file reads as
+   before) or with gzip. A new tool that writes text does this itself. Left plain: a file still being written to, files kept in git,
+   databases, and files of up to 4 KB, where nothing is saved. Check: none, the kit does not compress a job's output yet.
 
 ## This project's rules
 <!-- Fill in your project's rules, for things that are expensive or impossible to undo and things agents got wrong before.
      Give each a `Check:` line like those above. -->
-30. <e.g. Generated images: only the generator's pixels; locally only stitch, scale, crop, encode. No hand fixes. Check: none, WHY>
-31. <e.g. Never change public API names, serialized class names or database migrations without asking. Check: PATH or COMMAND>
-32. <e.g. Never delete results which cannot be made again. Check: PATH or COMMAND>
-33. <e.g. Builds and long test runs only on the test machines. Check: none, WHY>
+31. <e.g. Generated images: only the generator's pixels; locally only stitch, scale, crop, encode. No hand fixes. Check: none, WHY>
+32. <e.g. Never change public API names, serialized class names or database migrations without asking. Check: PATH or COMMAND>
+33. <e.g. Never delete results which cannot be made again. Check: PATH or COMMAND>
+34. <e.g. Builds and long test runs only on the test machines. Check: none, WHY>
