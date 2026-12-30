@@ -508,6 +508,9 @@ def publish(path, db, row=None, **fields):
 		light = R.State()
 		light.n, light.next_ids = top, _ids(con)
 		if row is None:
+			for key in fields["put"]:
+				for saved, in con.execute("SELECT value FROM vals WHERE key=?", (key,)):
+					light.values[key] = R._decode(saved)
 			row = R.entry(_state(con) if any(k.startswith("T") and k[1:].isdigit() for k in fields["put"]) else light, **fields)
 		if con.execute("SELECT 1 FROM vals WHERE key='gap'").fetchone():
 			raise KitError("Incomplete ledger history, restore missing revisions before writing")

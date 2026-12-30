@@ -558,7 +558,7 @@ class CompletionRuns(unittest.TestCase):
 		"""Late tokens for an older run must not update a newer row with the same job."""
 		from smk.agents import registry
 		row = dict(agent=self.job, time="2026-01-01T12:00:00Z", run_id="first", result="partial")
-		registry.token_ledger_append(self.job, row, run_id="first")
+		lf.put(self.path, {"R:first": dict(row, project_id="home", time="2026-01-01 12:00:00")})
 		registry.token_ledger_append(self.job, dict(row, run_id="second", tokens=19), run_id="second")
 		registry.token_ledger_append(self.job, dict(row, tokens=11, result="good"), run_id="first")
 		rows = registry.agent_runs([json.loads(line) for line in Path(registry.LEDGER).read_text().splitlines()])

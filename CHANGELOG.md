@@ -8,6 +8,12 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.15.1 - 2026-12-30
+
+### Fixed
+
+- Agent runs, tasks and questions written by older versions can be changed again: 15.15.0 refused records whose times had no time zone. The old time is kept and gets the offset of this machine.
+
 ## 15.15.0 - 2026-12-30
 
 ### Added

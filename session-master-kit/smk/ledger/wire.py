@@ -300,7 +300,23 @@ def validate(key, value, n):
 		raise KitError(f"ledger.jsonl revision {n}, {label}: {exc}") from exc
 
 
-def encode_put(values, put):
+def _local_time(row, field, previous):
+	"""Attach the offset at the recorded local instant only to a carried-over wall clock."""
+	value = row.get(field)
+	if not isinstance(value, str) or value != previous.get(field):
+		return
+	value = value.removesuffix(" (backfill)")
+	if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?)?", value):
+		return
+	from datetime import datetime
+	try:
+		# Older run reports compare the wall clock with a space-separated local cutoff.
+		row[field] = datetime.fromisoformat(value).astimezone().isoformat(sep=" " if field == "time" else "T")
+	except (ValueError, OverflowError, OSError):
+		pass	# Leave invalid data for the usual field check.
+
+
+def encode_put(values, put, previous=None):
 	"""Prepare complete replacements after plugins have staged all companion changes."""
 	out = {}
 	for key, original in put.items():
@@ -315,6 +331,12 @@ def encode_put(values, put):
 		if not isinstance(original, dict):
 			raise KitError("Invalid ledger value for " + name)
 		v = out[key] = dict(schema=1, **original)
+		old = previous.get(key) if previous is not None and key not in values else None
+		if name in ("R:a1", "T7", "Q8/1") and isinstance(old, dict) and "schema" not in old:
+			_local_time(v, "time" if name == "R:a1" else "ts", old)
+			if name == "T7" and isinstance(v.get("dependency"), dict) and v["dependency"] == old.get("dependency"):
+				v["dependency"] = dict(v["dependency"])
+				_local_time(v["dependency"], "ts", old["dependency"])
 		if name == "T7":
 			if v.get("project") is None:
 				v.pop("project", None)

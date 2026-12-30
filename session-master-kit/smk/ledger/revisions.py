@@ -34,7 +34,7 @@ def encode(row):
 def entry(state, *, by, project, ts, op, put, **metadata):
 	"""Build one revision from the complete values produced by a checked command."""
 	from smk.ledger import wire
-	return dict(v=3, n=state.n + 1, by=by, project=project, ts=ts, op=op, put=wire.encode_put(state.stored, put), **metadata)
+	return dict(v=3, n=state.n + 1, by=by, project=project, ts=ts, op=op, put=wire.encode_put(state.stored, put, state.values), **metadata)
 
 
 class State:
