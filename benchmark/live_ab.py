@@ -207,7 +207,9 @@ def check_find(project, answer):
 
 def check_tax(project, answer):
     """Succeed when TAX_RATE is 0.25 in the catalog module and the unit tests still pass."""
-    return bool(re.search(r"^TAX_RATE\s*=\s*0\.25\s*$", _read(project, "shop/catalog.py"), re.M)) and _tests_pass(project)
+    code = ("from shop.catalog import TAX_RATE\n"
+            "assert abs(TAX_RATE - 0.25) < 1e-9\n")
+    return _py(project, code) and _tests_pass(project)
 
 
 def check_shipping(project, answer):
