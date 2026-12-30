@@ -687,9 +687,9 @@ def _earlier_orders(key, tasks, ledger):
 	       "--project", key, "--limit", "8", *("T%d" % n for n in tasks)]
 	try:
 		env = dict(os.environ, MASTER_LEDGER_FILE=os.path.abspath(ledger.ledger_path()))
-		result = subprocess.run(cmd, cwd=home.REPO, env=env, capture_output=True, encoding="utf-8", timeout=2, check=True)
+		result = subprocess.run(cmd, cwd=home.REPO, env=env, capture_output=True, encoding="utf-8", timeout=10, check=True)
 	except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-		reason = "2 second timeout" if isinstance(error, subprocess.TimeoutExpired) else "log index unavailable"
+		reason = "10 second timeout" if isinstance(error, subprocess.TimeoutExpired) else "log index unavailable"
 		print(f"# master.py brief: omitted earlier orders ({reason})", file=sys.stderr)
 		return ""
 	lines = result.stdout.splitlines()[:8]

@@ -8,6 +8,12 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.14.1 - 2026-12-30
+
+### Fixed
+
+- `master.py brief` now allows 10 seconds for the earlier orders search so that larger ledgers can return matches before the timeout.
+
 ## 15.14.0 - 2026-12-30
 
 ### Added

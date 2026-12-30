@@ -2200,7 +2200,7 @@ indexes, readable by the user only) keeps entries after the programs delete thei
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `in_briefs` | `true` | With `log_search` configured, `master.py brief JOB --task N` searches the task project's earlier orders once using words from the title and text. Up to eight matches appear under **Earlier orders of the author**. The section is omitted when no dated match has a Q or T number. A missing or locked index or a two-second timeout gives one warning on stderr and the brief is still written. |
+| `in_briefs` | `true` | With `log_search` configured, `master.py brief JOB --task N` searches the task project's earlier orders once using words from the title and text. Up to eight matches appear under **Earlier orders of the author**. The section is omitted when no dated match has a Q or T number. A missing or locked index or a ten-second timeout gives one warning on stderr and the brief is still written. |
 | `exclude_projects` | `[]` | project keys or folders, with every project below such a folder: left out, also texts with a path into their folder |
 | `exclude_topics` | `[]` | regular expressions (case ignored) for texts, job names and folders which are left out; also per project (`projects.KEY.log_search`). The title and the topic of a question count as text of its answers |
 | `all_folders` | `false` | `true` also reads sessions of folders outside the registered projects |
