@@ -2,6 +2,7 @@
 import os
 import re
 import shlex
+from smk.base import platform_compat as PC
 from smk.base.errors import KitError
 from smk.ledger import host
 from smk.project import folders
@@ -141,10 +142,7 @@ def _moved_list(kind):
 
 def rel_repo(path):
 	"""Path relative to the repo for messages; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
-	try:
-		return os.path.relpath(path, host.up("REPO"))
-	except ValueError:
-		return os.path.abspath(path)
+	return PC.relative_path(path, host.up("REPO"))
 
 
 def t_path():

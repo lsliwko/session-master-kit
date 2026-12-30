@@ -11,9 +11,9 @@ try:
 	import smk_kit_loader as _KL
 except ImportError:
 	import kit_loader as _KL
-from smk.providers.environment import env_state_dir, path_inside, state_owner, state_root
-from smk.providers.files import write_atomic
-from smk.providers.registry import PROVIDERS, provider, providers
+from .environment import env_state_dir, path_inside, state_owner, state_root
+from .files import write_atomic
+from .registry import PROVIDERS, provider, providers
 
 
 # ---- Multi-Provider Transcript Discovery & Normalization ----

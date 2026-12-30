@@ -1,6 +1,7 @@
 """Discover independent installations and read their work without loading their code or plugins."""
 import os
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.dashboard import api_core, questions, shared
 
@@ -9,7 +10,8 @@ def catalog():
 	"""Map stable, namespaced IDs to private routing data. The serving project needs no registration."""
 	home = "machine:" + shared.P.project_id(shared.M.PROJECT)
 	rows = {}
-	for key, project, state in shared.submod("machine_runs").projects():
+	from smk.jobqueue import machine_runs
+	for key, project, state in for_master(machine_runs, shared.submod).projects():
 		key = "machine:" + key
 		if key != home:
 			config = shared.P.load_config(project, os.path.join(project, shared.M.KIT_FOLDER))

@@ -834,13 +834,17 @@ def mark_reinjected(state, write_atomic, now=None, snapshot=None):
 
 
 def log_compaction(state, row):
-	"""Append ROW (pre/post compaction event) to <state>/compactions.jsonl; errors are ignored."""
+	"""Record the event without interrupting the caller."""
+	from smk.base.errors import KitError
 	try:
 		os.makedirs(state, exist_ok=True)
-		with open(os.path.join(state, COMPACTIONS_FILE), "a", encoding="utf-8") as f:
-			f.write(json.dumps(dict(row, ts=row.get("ts") or time.time())) + "\n")
-	except (OSError, TypeError, ValueError):
-		pass
+		fresh = dict(row, ts=row.get("ts") or time.time())
+		if fresh.get("trigger") is None:
+			fresh.pop("trigger", None)
+		PC.state_files().append_jsonl(os.path.join(state, COMPACTIONS_FILE), [fresh])
+	except (OSError, TypeError, ValueError, KitError) as ex:
+		import sys
+		print("Compaction record not saved (%s)" % type(ex).__name__, file=sys.stderr)
 
 
 def summary_instructions(snap):

@@ -4,6 +4,8 @@ import re
 import shlex
 import sys
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.agents import registry, status_files
 from smk.base import platform_compat as PC
 from smk.base.flat import submod
@@ -40,7 +42,8 @@ def check_model(provider, kind, model):
 def weekly_left(provider):
 	"""Percent left of the weekly allowance of PROVIDER, the smallest of its weekly windows; None = unknown."""
 	try:
-		quota = submod("provider_quota").probe_provider_quota(provider, home.STATE, home.CONFIG)
+		from smk.usage import provider_quota
+		quota = for_master(provider_quota, submod).probe_provider_quota(provider, home.STATE, home.CONFIG)
 		rows = [w["remaining_pct"] for w in quota.get("windows") or [] if w.get("window") == "weekly" and w.get("remaining_pct") is not None]
 		if rows:
 			return min(rows)
@@ -113,7 +116,7 @@ def tasks_for(job, requested, entry, follow_up):
 	value = requested or (None if follow_up else os.environ.get("TASK"))
 	linked = entry.get("tasks") or []
 	prefix = re.sub(r"^(t\d+)[a-z]+-", r"\1-", job, flags=re.I)
-	tasks = submod("ledger").parse_tasks(value) if value else linked or registry.infer_tasks(prefix)[0]
+	tasks = access.current(submod).parse_tasks(value) if value else linked or registry.infer_tasks(prefix)[0]
 	if linked and set(tasks) != set(linked):
 		raise ValueError("task assignment conflicts with registered job")
 	if not tasks:
@@ -126,7 +129,8 @@ def check_copy(text, target, root, work, index, status, job, key="home"):
 	if os.path.realpath(root) == os.path.realpath(target):
 		return
 	originals = {str(target), os.path.realpath(target)}
-	copy = submod("copies").read_registry().get(job) or {}
+	from smk.copies import copies
+	copy = for_master(copies, submod).read_registry().get(job) or {}
 	if copy.get("path") and os.path.realpath(copy["path"]) == os.path.realpath(root):
 		from smk.agents import briefs
 		source = copy.get("source")
@@ -136,15 +140,17 @@ def check_copy(text, target, root, work, index, status, job, key="home"):
 		text = text.replace("\r\n", "\n").replace(briefs._brief_copy_text(job, copy["path"], source), "")
 		text = text.replace(f"{os.path.basename(home.REPO)} repo {home.REPO}.", "")
 		text = text.replace(f"coordination project {home.REPO} holds the status file, registry and hard rules", "")
-	text = text.replace("Read " + os.path.join(home.REPO, submod("hard_rules").rules_file()) + " first", "")
+	from smk.agents import hard_rules as hard_rules_module
+	hard_rules = for_master(hard_rules_module, submod)
+	text = text.replace("Read " + os.path.join(home.REPO, hard_rules.rules_file()) + " first", "")
 	for name in (None, key):	# the rules files that a brief names by design
-		for path, _kinds, _files in (submod("hard_rules").areas(name or "home") or {}).values():
+		for path, _kinds, _files in (hard_rules.areas(name or "home") or {}).values():
 			text = text.replace(path, "")
-		if submod("hard_rules").areas(name or "home") is not None:
-			text = text.replace(submod("hard_rules").rules_path(name or "home"), "")
+		if hard_rules.areas(name or "home") is not None:
+			text = text.replace(hard_rules.rules_path(name or "home"), "")
 	text = PC.posix_path(text)
 	if key != "home":	# the brief of an added project names its folder, its hard rules and the reports of its jobs by design
-		text = text.replace("%s repo %s (" % (os.path.basename(target), PC.posix_path(str(target))), "").replace(PC.posix_path(submod("hard_rules").rules_name(key)), "")
+		text = text.replace("%s repo %s (" % (os.path.basename(target), PC.posix_path(str(target))), "").replace(PC.posix_path(hard_rules.rules_name(key)), "")
 		text = re.sub(re.escape(PC.posix_path(status_files.status_dir(key))) + r"/[\w.-]+\.md", "", text, flags=PC.regex_flags())
 	end = r"""(?=$|[\s\x60"',;)\]]|\.(?:\s|$))"""
 	for path in (root, work, index):
@@ -163,7 +169,8 @@ class QuotaRefused(ValueError):
 def quota_snapshot(provider):
 	"""Probe the quota, anew for a provider with a short window, respecting cache-only mode."""
 	refresh = home.P.get_provider(provider).QUOTA_ALWAYS_REFRESH
-	return submod("provider_quota").probe_provider_quota(provider, home.STATE, home.CONFIG, force_refresh=refresh)
+	from smk.usage import provider_quota
+	return for_master(provider_quota, submod).probe_provider_quota(provider, home.STATE, home.CONFIG, force_refresh=refresh)
 
 
 def check_quota(provider):

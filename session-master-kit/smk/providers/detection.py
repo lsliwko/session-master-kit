@@ -2,11 +2,11 @@
 import os
 
 from smk.base import platform_compat as PC
-from smk.providers.registry import DEFAULT_PROVIDER, PROVIDERS, PROVIDER_METADATA, _provider_obj, get_provider, model_installed, provider, providers
+from .registry import DEFAULT_PROVIDER, PROVIDERS, PROVIDER_METADATA, _provider_obj, get_provider, model_installed, provider, providers
 
 
-# ---- Ollama: the code lives in providers/ollama.py; these are the public names other kit modules, plugins and tests use ----
-# Without providers/ollama.py (a trimmed kit copy) the registry still loads: probes answer "unavailable", the rest raises when called.
+# ---- Ollama: the code lives in smk/providers/ollama.py; these are the public names other kit modules, plugins and tests use ----
+# Without smk/providers/ollama.py (a trimmed kit copy) the registry still loads: probes answer "unavailable", the rest raises when called.
 _OL = provider("ollama")
 OLLAMA_PROBE_TTL = getattr(_OL, "_OLLAMA_PROBE_TTL", 60)
 OLLAMA_PROBE_FAIL_TTL = getattr(_OL, "_OLLAMA_PROBE_FAIL_TTL", 15)

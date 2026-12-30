@@ -202,7 +202,7 @@ time.sleep(14)
 ok(a.server_id() == sid1, "after the restart the kit is unchanged: no second restart")
 
 # a changed module that fails its startup check: the old server keeps answering
-bad = os.path.join(a.kit, "reporting.py")
+bad = os.path.join(a.kit, "smk", "usage", "reporting.py")
 with open(bad, encoding="utf-8", newline="") as f:
 	good = f.read()
 with open(bad, "w", encoding="utf-8", newline="") as f:

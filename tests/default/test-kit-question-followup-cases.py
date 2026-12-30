@@ -44,7 +44,10 @@ class FollowupCases(unittest.TestCase):
 
 	def post(self, n, verb, status=200, **body):
 		"""POST VERB on Q N for its current revision."""
-		return self.send("POST", f"questions/{n}/{verb}", dict(body, revision=self.get(n)["revision"]), status)
+		current = self.get(n)
+		if verb == "answer":
+			body.update(prompt=current["prompt"], chosen=None)
+		return self.send("POST", f"questions/{n}/{verb}", dict(body, revision=current["revision"]), status)
 
 	def row(self, n):
 		"""The list row of Q N."""

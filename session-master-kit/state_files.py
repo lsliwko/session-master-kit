@@ -22,7 +22,7 @@ def _install():
 _install()
 import importlib  # noqa: E402
 
-_real = importlib.import_module("smk.base.platform_compat").state_files()	# platform_compat loads it with the reference it needs
+_real = importlib.import_module("smk.base.state_files")
 _me = sys.modules.get(__name__)
 globals().update({k: v for k, v in vars(_real).items() if k not in ("__name__", "__file__", "__spec__", "__loader__", "__package__", "__doc__", "__builtins__", "__cached__")})
 if _me is not None and vars(_me) is globals():	# registered by the loader: everybody who asks for this name gets the module of the package

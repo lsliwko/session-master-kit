@@ -2,6 +2,7 @@
 import os
 import time
 
+from smk.base.binding import for_master
 from smk.agents import overview
 from smk.hooks import common
 from smk.pluginhost import loader
@@ -33,7 +34,8 @@ def resume_master(data):
 		with contextlib.redirect_stdout(io.StringIO()):	# the stdout of a hook is its JSON answer
 			me, start, prov, _prev = master_lock.take_lock(lock.get("name"), session_id=sid)	# inside a hook: no hints, little time
 			overview.adopt(lock.get("name"))
-			_submod("machine_runs").register(lock.get("name"), me, start, prov)
+			from smk.jobqueue import machine_runs
+			for_master(machine_runs, _submod).register(lock.get("name"), me, start, prov)
 	except (Exception, SystemExit):	# refused, or stopped after the lock was written: the lock tells
 		pass
 	new = master_lock.read_lock() or {}
@@ -109,7 +111,8 @@ def session_hook():
 		rg_ignore.session_shell(os.environ)
 	if source != "compact" and not sub:
 		try:
-			extra.append(_submod("system_optimisations").session_line())	# opt-in, time-limited, fails open
+			from smk.upkeep import system_optimisations
+			extra.append(for_master(system_optimisations, _submod).session_line())	# opt-in, time-limited, fails open
 		except Exception:
 			pass
 	agent_of = os.environ.get("SESSION_MASTER_PROJECT_ID")	# set for a launched agent; read per call: a served hook keeps the server's modules
@@ -121,7 +124,8 @@ def session_hook():
 		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home"))
 	if not sub and source != "compact":
 		try:
-			extra.append(_submod("install_check").differ_line(home.KIT_DIR, home.KIT_REL))
+			from smk.install import install_check
+			extra.append(for_master(install_check, _submod).differ_line(home.KIT_DIR, home.KIT_REL))
 		except Exception:
 			pass
 	loader.plugin_hook_event("session_start", data)

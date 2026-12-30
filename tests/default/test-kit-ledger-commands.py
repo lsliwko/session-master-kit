@@ -50,6 +50,22 @@ class Commands(unittest.TestCase):
 			mock.start()
 			self.addCleanup(mock.stop)
 
+	def test_mixed_prompt_versions(self):
+		"""A choice survives the wire exactly and an unsupported value stops the next write."""
+		old = self.store.encode(dict(v=2, n=1, by="test", project="home", op="reserve", ts="2026-01-01", put={"next/Q": 2}))
+		self.path.write_bytes(old)
+		text = "Keep (both); [west]\n- Open"
+		self.ledger.q_add("Which?", proposed_answers=[dict(id="a", text=text)], default="a")
+		self.ledger.q_answer(2, text, prompt="Q2/1@2", chosen="a")
+		before = self.path.read_bytes()
+		self.assertTrue(before.startswith(old))
+		self.assertEqual(self.store.replay(before.splitlines()).values["Q2/2"]["text"], text)
+		bad = json.loads(before.splitlines()[-1])
+		bad["n"], bad["put"]["Q2/2"]["schema"] = 4, 2
+		with self.assertRaisesRegex(self.master.KitError, "schema"):
+			self.store.publish(self.path, bad)
+		self.assertEqual(self.path.read_bytes(), before)
+
 	def test_options_warn_only_after_question_number_is_assigned(self):
 		"""Verify missing-default warnings identify the newly assigned question number."""
 		options = "Round totals?\n(a) Yes\n(b) No"
@@ -98,9 +114,9 @@ class Commands(unittest.TestCase):
 		l = self.ledger
 		for name in ("first", "second", "third"):
 			l.t_add("Work", name)
-		l.task_tokens_add([1, 2, 3], 101, run_id="r7")
-		l.task_tokens_add([1, 2, 3], 101, run_id="r7", seconds=8)
-		l.task_tokens_add([1, 2, 3], 101, run_id="r7", seconds=8)
+		l.task_tokens_add([1, 2, 3], 101, agent="fixture", run_id="r7")
+		l.task_tokens_add([1, 2, 3], 101, agent="fixture", run_id="r7", seconds=8)
+		l.task_tokens_add([1, 2, 3], 101, agent="fixture", run_id="r7", seconds=8)
 		state = self.store.load(self.path)
 		self.assertEqual(state.n, 5)
 		self.assertEqual(state.values["R:r7/usage"]["tokens"], 101)

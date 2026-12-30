@@ -7,6 +7,7 @@ import os
 import re
 import sys
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base.flat import submod
 from smk.base import timefmt
@@ -134,7 +135,8 @@ def archive_posts(groups, kept, old_cursor, new_cursor):
 	with locking._open_retry(path, "rb") as f:
 		raw = f.read()
 	sf = PC.state_files()
-	damaged = [line for _, p, line in sf.parse_jsonl(raw, sf.is_object) if p is None]
+	original = sf.parse_jsonl(raw, sf.is_object, name="master-inbox.jsonl")
+	damaged = [line for _, p, line in original if p is None]
 	folder = os.path.join(os.path.dirname(path), "archive")
 	batches = [(os.path.join(folder, "master-inbox-%s.jsonl" % ym), groups[ym]) for ym in sorted(groups)]
 	files = [dest for dest, _ in batches]
@@ -153,7 +155,7 @@ def archive_posts(groups, kept, old_cursor, new_cursor):
 		except FileNotFoundError:
 			start = 0
 		appends.append([os.path.basename(dest), start, encode(rows)])
-	plan = {"old_cursor": old_cursor, "new_cursor": new_cursor, "offset": _offset() + len(sf.parse_jsonl(raw, sf.is_object)) - len(kept),	# every line that leaves the file, once
+	plan = {"old_cursor": old_cursor, "new_cursor": new_cursor, "offset": _offset() + len(original) - len(kept),	# every line that leaves the file, once
 	        "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "kept": encode(kept), "appends": appends}
 	sf.write_json(path + ".pending", plan)
 	_finish_archive(plan)
@@ -169,11 +171,10 @@ def read_inbox(locked=False, dry_run=False, *, wait=None):
 			return read_inbox(locked=True, dry_run=dry_run)
 	recover_archive(locked=True, dry_run=dry_run)
 	sf = PC.state_files()
-	if not dry_run:
-		sf.heal_inbox(master_lock.INBOX)
+	rows = sf.preview_inbox(master_lock.INBOX, heal=not dry_run)
 	offset = _offset()
 	posts = []
-	for i, p, raw in sf.read_jsonl(master_lock.INBOX, sf.is_object, errors="replace"):
+	for i, p, raw in rows:
 		if p is None:
 			l = raw.decode("utf-8", "replace")
 			if i not in _INBOX_WARNED:
@@ -200,7 +201,7 @@ def _answer_post_id(answer_id):
 	folder = os.path.join(os.path.dirname(master_lock.INBOX), "archive")
 	sf = PC.state_files()
 	for path in glob.iglob(os.path.join(glob.escape(folder), "master-inbox-*.jsonl")):
-		for _, post, _ in sf.read_jsonl(path, sf.is_object, errors="replace"):
+		for _, post, _ in sf.preview_inbox(path, heal=False):
 			if post and post.get("answer_id") == answer_id:
 				return post["inbox_id"]
 	return None
@@ -217,7 +218,7 @@ def post(sender, text, to=None, quiet=False, project_id=None, answer_id=None, ow
 		if ledger_host.collect_post(sender, text, quiet, project_id, answer_id):
 			return 0
 	os.makedirs(os.path.dirname(master_lock.INBOX), exist_ok=True)
-	entry = {"ts": timefmt.format_local(), "from": sender, "pid": processes.session_pid(), "text": text}
+	entry = {"ts": timefmt.format_local(offset=True), "from": sender, "pid": processes.session_pid(), "text": text}
 	entry["project_id"] = project_id or ((home.PROJECTS.selected or running.agent_project(sender) or home.PROJECTS.current()) if home.PROJECTS else "home")
 	if os.environ.get("SMK_AGENT_JOB") == sender and os.environ.get("SMK_AGENT_RUN"):
 		entry["run_id"] = os.environ["SMK_AGENT_RUN"]	# two runs of one job can start and post in the same second
@@ -315,7 +316,7 @@ def inbox_collapse(unread, full=False, lock=None, merge=None):
 def _note_printed(lines):
 	"""Tell the ledger which author messages LINES showed this session (smk.ledger.seen)."""
 	try:
-		submod("ledger").note_printed("\n".join(lines))
+		access.current(submod).note_printed("\n".join(lines))
 	except (OSError, KitError):
 		pass
 
@@ -525,6 +526,7 @@ def ack(n):
 		if owner:
 			raise KitError(f"BLOCKED (master lock): inbox ack is master-only. Master is {owner}. Ask it with master.py post.")
 		posts, cur = read_inbox(locked=True)
+		PC.state_files().read_jsonl(master_lock.INBOX, PC.state_files().is_object)
 		offset = _offset()
 		cur = max(cur, min(n - offset, len(posts)))	# never over posts above N, also handled ones
 		P.write_atomic(master_lock.CURSOR, str(cur))	# 10.8.1: fsync + replace_retry

@@ -58,7 +58,7 @@ class Groups(BatchCase):
 		strict = tkit.read(os.path.join(PROJ, "session-master-kit", "templates", "review-strict.md")).strip()
 		for text in orders:
 			self.assertIn(strict, text)
-			self.assertIn("Plant your own faults in every change", text)
+			self.assertIn("without planted faults", text)
 		self.assertIn("--done c1=PLANTED/CAUGHT c2=", orders[0])
 		self.assertIn("--done c5=PLANTED/CAUGHT`", orders[1])
 
@@ -137,8 +137,6 @@ class Groups(BatchCase):
 		"""Missing changes are named; a batch passes only when every change has counts."""
 		self.joined(review_group=4)
 		refuse = lambda *counts: self.fail_with("batch", "review", "1", "--done", *counts)
-		out = refuse()
-		self.assertTrue(all(job in out for job in JOBS), out)
 		out = refuse("c1=3/3", "c3=2/1")
 		self.assertIn("missing for: c2, c4 (", out)
 		self.assertIn("not JOB=", refuse("c5=1/2"))
@@ -159,6 +157,27 @@ class Groups(BatchCase):
 		self.assertIn("no review job has a verdict", self.fail_with("batch", "passed", "1"))
 		self.reviewed()
 		self.ok("batch", "passed", "1")
+
+	def test_review_without_planted_faults(self):
+		self.joined(JOBS[:2])
+		self.done()
+		self.assertEqual(self.batches()["1"]["no_planted"], ["c1", "c2"])
+		self.assertIn("no review job", self.fail_with("batch", "passed", "1"))
+		self.reviewed()
+		self.ok("batch", "passed", "1")
+		self.fail_with("batch", "close", "1", "obsolete")
+
+	def test_close_without_passing(self):
+		self.joined(JOBS[:2])
+		self.done("c1", "c2=1/0")
+		self.done()
+		self.assertIn("not caught", self.fail_with("batch", "passed", "1"))
+		self.fail_with("batch", "close", "1", " ")
+		self.ok("batch", "close", "1", "superseded")
+		self.assertEqual(self.state(), "closed")
+		self.assertIn("superseded", self.ok("batch"))
+		for verb in ("passed", "install"):
+			self.assertIn("closed", self.fail_with("batch", verb, "1"))
 
 	def test_reviews_side_by_side_keep_all_counts(self):
 		"""Two `--done` that read the record at the same time both stay."""

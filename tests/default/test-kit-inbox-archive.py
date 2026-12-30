@@ -14,7 +14,7 @@ import kit as tkit
 sys.path.pop(0)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else Path(__file__).resolve().parents[2]
-ROW = {"ts": "2001-01-02T12:00", "from": "agent", "text": "same"}
+ROW = {"ts": "2001-01-02T12:00:00Z", "from": "agent", "text": "same", "project_id": "home", "pid": None}
 
 
 class InboxArchive(unittest.TestCase):
@@ -56,7 +56,8 @@ class InboxArchive(unittest.TestCase):
 
 	def test_non_string_and_missing_text(self):
 		"""Both inbox views display posts with null or missing text."""
-		self.sf.append_jsonl(str(self.live), [dict(ROW, text=None)] * 3 + [{"from": "worker", "ts": "t"}])
+		legacy = [dict(ROW, text=None)] * 3 + [{"from": "worker", "ts": "t"}]
+		self.sf.append_jsonl(str(self.live), [json.dumps(p).encode() for p in legacy])
 		for full in (False, True):
 			with contextlib.redirect_stdout(io.StringIO()) as out:
 				self.m.inbox(full=full)
@@ -68,7 +69,7 @@ class InboxArchive(unittest.TestCase):
 		text = "café\t👩\u200d💻\n\x1b]8;;link\x07go\x1b]8;;\x1b\\\r\b\x9b2J\x7f"
 		visible = "café\t👩\u200d💻\n ]8;;link go ]8;; \\   2J "
 		posts = [dict(ROW, text=f"{text}T{i}", ts="t\x00", **{"from": "a\x1b", "to": "b\x9c"}) for i in range(1, 4)]
-		self.sf.append_jsonl(str(self.live), posts, ensure_ascii=False)
+		self.sf.append_jsonl(str(self.live), [json.dumps(p, ensure_ascii=False).encode() for p in posts])
 		before = self.live.read_bytes()
 		for full in (False, True):
 			with contextlib.redirect_stdout(io.StringIO()) as out:

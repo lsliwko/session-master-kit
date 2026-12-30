@@ -6,6 +6,7 @@ import re
 import time
 import tomllib
 
+from smk.base.binding import for_master
 from smk.base.flat import submod
 from smk.dashboard import shared
 from smk.session import hook_calls
@@ -13,13 +14,14 @@ from smk.session import hook_calls
 
 
 class _Install:
-	"""A module of the install layer, loaded at first use: the dashboard imports no install module."""
+	"""An install module loaded on the first request for hook warnings."""
 
 	def __init__(self, place):
 		self.place = place
 
 	def __getattr__(self, name):
-		return getattr(submod("install_check").hook_modules()[self.place], name)
+		from smk.install import install_check
+		return getattr(for_master(install_check, submod).hook_modules()[self.place], name)
 
 
 installer, master_hooks = _Install(0), _Install(1)
@@ -161,7 +163,8 @@ def _silent(provider, sid, now):
 	old = _cache.get("silent")
 	if old and (old[0] == stamp or (old[0][0] == stamp[0] and now - old[1] < EVERY)):
 		return old[2]
-	answer = bool(shared.M._submod("maintenance").hook_warning())
+	from smk.upkeep import maintenance
+	answer = bool(for_master(maintenance, shared.M._submod).hook_warning())
 	_cache["silent"] = stamp, now, answer
 	return answer
 

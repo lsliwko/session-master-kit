@@ -326,7 +326,7 @@ class Moot(Base):
 			self.assertEqual(inbox.wait_for_posts(999999, None, hours=0.0003, other_after=0, every=0.1), 3)
 
 	def test_old_moot_post_does_not_hurry_others(self):
-		with mock.patch.object(inbox.timefmt, "format_local", return_value="2000-01-01 00:00:00"):
+		with mock.patch.object(inbox.timefmt, "format_local", return_value="2000-01-01T00:00:00Z"):
 			inbox.post("task-loop", "Start T1.", quiet=True)
 		inbox.post("task-loop", "keep", quiet=True)
 		out = io.StringIO()

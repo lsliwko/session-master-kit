@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.agents import registry
 from smk.agents import state as agent_states
 from smk.base import flat
@@ -34,7 +35,7 @@ from smk.session import running
 
 USAGE = ("usage: master.py batch [--project KEY] | batch add JOB [--task N[,N]] [--patch FILE] [--urgent] [--release X.Y.Z] | batch add JOB JOB... --release X.Y.Z | "
          "batch start --now | batch delay MINUTES [REASON] | batch run N [--again] | batch test N [--all] | batch review N [--split] | "
-         "batch review N --done JOB=PLANTED/CAUGHT... [--accept \"JOB=fault | why\"]... | batch fault N [--grade GRADE] JOB PLACE TEXT | batch fault N --file FILE | batch drop N FAULT REASON | batch repair N | batch fixed N FAULT... | batch passed N [--full CMD] | batch install N | "
+         "batch close N REASON | batch review N --done [JOB[=PLANTED/CAUGHT]...] [--accept \"JOB=fault | why\"]... | batch fault N [--grade GRADE] JOB PLACE TEXT | batch fault N --file FILE | batch drop N FAULT REASON | batch repair N | batch fixed N FAULT... | batch passed N [--full CMD] | batch install N | "
          "batch add JOB ... [--test CMD] | batch check JOB [--harmless ID REASON] | batch fit [PATCH...]")
 LOCK_WAIT = 10
 # a waiting batch with joint reviews on starts before its time when it holds this much
@@ -198,13 +199,15 @@ def task_states(batch_faults=None):
 			        for f in batch.get("faults", ()) if f["open"] and f["source"] == "review"]
 			if rows:
 				batch_faults[number] = rows
-		if batch["state"] == "waiting":
+		if batch["state"] == "closed":
+			start = batch["closed"]
+		elif batch["state"] == "waiting":
 			procs = running.read_procs() if procs is None else procs
 			start = start_time(batch, procs)[0]
 		else:
 			start = batch["started"]
 		for change in batch["changes"]:
-			if batch["state"] in ("waiting", "passed"):
+			if batch["state"] in ("waiting", "passed", "closed"):
 				state = batch["state"]
 			elif batch["state"] == "installed":
 				state = "passed"
@@ -314,7 +317,9 @@ def show(key=None):
 	if not rows:
 		print("no batch")
 	for number, batch in sorted(rows):
-		if batch["state"] == "waiting":
+		if batch["state"] == "closed":
+			head = "closed %s (%s)" % (_clock(batch["closed"]), batch["close_reason"])
+		elif batch["state"] == "waiting":
 			at, why = start_time(batch, procs)
 			head = "waiting, starts %s (%s)" % (_clock(at), why)
 		else:
@@ -401,7 +406,8 @@ def _handover(job):
 		if os.path.isfile(path) and os.path.getsize(path):
 			return os.path.abspath(path), known.get("sha")
 	if job in locking._read_state_json(os.path.join(home.STATE, "copies.json"), dict):
-		C = flat.submod("copies")
+		from smk.copies import copies
+		C = for_master(copies, flat.submod)
 		if C.scan_changes(C.copy_info(job)):
 			return "", None
 	return None, None

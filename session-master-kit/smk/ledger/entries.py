@@ -2,6 +2,7 @@
 import json
 import os
 import re
+from smk.ledger import access
 from smk.ledger import host
 from smk.ledger import store
 
@@ -14,7 +15,7 @@ def _message_lines(text, indent="  "):
 def _q_block(n, title, asked, board, where, question, default, project=None, tasks=None, pictures=None, topic="", approval=0, all_pictures=False):
 	"""Markdown entry of an open question; `project` (10.9.0) adds the `- Project:` line below the header like a task entry,
 	`tasks` (10.10.0) the `- Tasks: T1, T2` line of the tasks the question comes from."""
-	dline = ("- Default (OK =): %s\n" % default.splitlines()[0]) if default else ""
+	dline = ("- Default (OK =): %s\n" % _message_lines(default)) if default else ""
 	pline = ("- Project: %s\n" % project) if project else ""
 	pline += ("- Tasks: %s\n" % tasks_text(tasks)) if tasks else ""
 	pline += ("- Pictures: %s\n" % json.dumps(pictures)) if pictures else ""
@@ -29,6 +30,8 @@ def task_ids(value):
 	if value in (None, "", []):
 		return []
 	out = []
+	if isinstance(value, str):
+		value = value.split(",")
 	for x in (value if isinstance(value, (list, tuple)) else [value]):
 		try:
 			if int(x) not in out:
@@ -214,7 +217,8 @@ def not_started_task_ids():
 
 def _agent_task_ids():
 	"""Task numbers that have an agent in the process registry or its archives."""
-	return {int(str(t).lstrip("Tt")) for e in host.submod("task_trace")._all_procs() for t in e.get("tasks") or []
+	from smk.ledger import task_trace
+	return {int(str(t).lstrip("Tt")) for e in access.for_host(task_trace, host)._all_procs() for t in e.get("tasks") or []
 	        if str(t).lstrip("Tt").isdigit()}
 
 

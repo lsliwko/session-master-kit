@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 
+from smk.ledger import access
 from smk.base import flat
 from smk.ledger import query_views
 from smk.project import folders
@@ -112,7 +113,7 @@ class Index:
 		if not owner or os.path.normcase(os.path.realpath(owner[0])) != os.path.normcase(os.path.realpath(folder)):
 			self.db.close()
 			raise LookupError("the index belongs to another folder")
-		flat.submod("ledger")
+		access.current(flat.submod)
 		roots = [r["folder"] for r in home.PROJECTS.rows.values()] if home.PROJECTS else []
 		self.scrub = query_views.scrubber([home.STATE, home.PROJECT, *roots])
 		self._seen = {}

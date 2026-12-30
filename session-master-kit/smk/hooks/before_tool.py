@@ -7,6 +7,7 @@ import re
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.agents import status_files
 from smk.agents import workdirs
 from smk.hooks import end_by_name
@@ -77,9 +78,11 @@ def hook():
 	default_dec = P.shell_default(proto, data, home.CONFIG) or "allow"
 	if data.get("tool_name") == "Bash" and home.CONFIG.get("index_hints", True) and isinstance(command, str) and re.search(r"\b(?:[ef]?grep|rg)\s|\.(?:claude.projects|codex.(?:archived_)?sessions)\b", command):
 		try:
-			hint = _submod("index_use").hint(data)
+			from smk.search import index_use as index_use_module
+			index_use = for_master(index_use_module, _submod)
+			hint = index_use.hint(data)
 			if hint:
-				return _submod("index_use").emit_hint(proto, hint, allow, default_dec)
+				return index_use.emit_hint(proto, hint, allow, default_dec)
 		except Exception:
 			pass
 	return P.emit_pre_tool_result(proto, allow_reason=("plugin " + "; ".join(allow)) if allow else None, default_decision=default_dec)
@@ -686,7 +689,8 @@ def _tool_restriction(data, agent):
 			reason = _master_only_text(guarded.PRIVATE_MARKER)
 		if not reason and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
 			try:
-				busy = _submod("machine_runs").hook_reason(text)
+				from smk.jobqueue import machine_runs
+				busy = for_master(machine_runs, _submod).hook_reason(text)
 			except Exception:
 				busy = None
 			if busy:

@@ -22,6 +22,8 @@ import shutil
 import sys
 import tempfile
 import time
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import signals, timefmt
 from smk.base.errors import KitError
 from smk.project import folders
@@ -232,7 +234,8 @@ def part_archive(conf, dry, now):
 
 	The ledger and the status and brief files are project documents: `archive-state` moves them by hand. The inbox waits while a post
 	is unread, because archiving renumbers the posts and the master may be about to acknowledge by number."""
-	A, days = M._submod("archiver"), conf["archive_days"]
+	from smk.upkeep import archiver
+	A, days = for_master(archiver, M._submod), conf["archive_days"]
 	posts, cursor = M.read_inbox(dry_run=dry)
 	targets = ("stats", "procs") if cursor < len(posts) else ("inbox", "stats", "procs")
 	labels = {"inbox": "inbox post(s)", "stats": "statistics row(s)", "procs": "registry entries"}
@@ -307,7 +310,7 @@ def part_health(conf, dry, now):
 	settings = M.P.saved_settings(M.STATE, M.CONFIG)
 	M.P.model_tier_efforts(M.CONFIG, settings)
 	actions, warnings = [], list(M.P.tier_model_warnings(M.CONFIG, settings))
-	L = M._submod("ledger")
+	L = access.current(M._submod)
 	ledger_ok = False
 	try:
 		bad = L.ledger_damaged_lines()
@@ -319,7 +322,8 @@ def part_health(conf, dry, now):
 		warnings.append("ledger %s failed validation (%s)" % (L.ledger_path(), ex))
 	except OSError as ex:
 		warnings.append("ledger %s cannot be read (%s); check its permissions" % (L.ledger_path(), ex.strerror or ex))
-	X = M._submod("maintenance_indexes")
+	from smk.upkeep import maintenance_indexes
+	X = for_master(maintenance_indexes, M._submod)
 	for path in databases():
 		state, err = check_database(path, dry) if path not in X.search_indexes() else ("", "")
 		if state in ("damaged", "error"):
@@ -348,7 +352,8 @@ def part_health(conf, dry, now):
 		except Exception as ex:	# the warnings above stay
 			warnings.append("%s failed: %s" % (what, " ".join(str(ex).split()) or type(ex).__name__))
 	if ledger_ok:
-		actions += M._submod("model_feedback").maintain(dry, now)
+		from smk.usage import model_feedback
+		actions += for_master(model_feedback, M._submod).maintain(dry, now)
 		try:
 			from smk.upkeep import findings
 			warnings += [line for line in [findings.open_line()] if line]
@@ -365,6 +370,7 @@ def _part_function(name):
 		return globals()["part_" + name]
 	if not os.path.isfile(os.path.join(M.KIT_DIR, "maintenance_files.py")):
 		return None
+	# The installed file is optional and may supply its own handlers.
 	return getattr(M._submod("maintenance_files"), "part_" + name, None)
 
 
@@ -412,7 +418,7 @@ def _facts_step(now):
 			_LOOP_SEEN.append(True)
 			facts.note(M.STATE, facts.RESTARTS, {"what": "task-loop", "pid": os.getpid(), "fence": lock.get("fence_token"),
 			                                     "kit": M.kit_version()})
-		M._submod("ledger")
+		access.current(M._submod)
 		facts.loop_step(M.STATE, lock, now)
 	except (Exception, SystemExit) as ex:	# never stops the round
 		print("facts: not collected (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
@@ -423,7 +429,7 @@ def _keywords_step(now):
 	try:
 		from smk import project
 		from smk.search import doc_keywords
-		doc_keywords.loop_step(project.current, M.STATE, M._submod("ledger"),
+		doc_keywords.loop_step(project.current, M.STATE, access.current(M._submod),
 		                       lambda text, key: M.post("keywords", text, quiet=True, project_id=key), now)
 	except (Exception, SystemExit) as ex:
 		print("keywords: not checked (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
@@ -439,7 +445,8 @@ def _tuning_step(now):
 	if 0 <= now - _TUNE_FAILED[0] < TUNE_RETRY_S:
 		return
 	try:
-		M._submod("context_tuning").retune_if_stale(M.STATE, M.CONFIG, M.P, now=now)
+		from smk.usage import context_tuning
+		for_master(context_tuning, M._submod).retune_if_stale(M.STATE, M.CONFIG, M.P, now=now)
 	except (Exception, SystemExit) as ex:
 		_TUNE_FAILED[0] = now
 		print("recommendations: not computed (%s)" % (" ".join(str(ex).split()) or type(ex).__name__), file=sys.stderr)
@@ -452,7 +459,7 @@ def _close_idle_step(now):
 		if 0 <= now - _num(M._read_state_json(path, dict).get("last")) < 86400:
 			return None
 		M._write_state_json(path, {"last": now})
-		closed = M._submod("ledger").q_close_idle(now)
+		closed = access.current(M._submod).q_close_idle(now)
 	except Exception as ex:
 		return f"close-idle failed: {ex}"
 	return "closed without a message: " + ", ".join(f"Q{n}" for n in closed) if closed else None

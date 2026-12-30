@@ -17,6 +17,7 @@ import threading
 import time
 import unicodedata
 
+from smk.ledger import access
 from smk.base import flat
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
@@ -146,7 +147,7 @@ def count_call(name):
 
 
 def _scrub(text):
-	flat.submod("ledger")
+	access.current(flat.submod)
 	return query_views.scrubber([home.STATE, home.PROJECT, home.KIT_DIR])(text)
 
 

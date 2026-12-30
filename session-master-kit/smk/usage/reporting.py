@@ -5,15 +5,12 @@ import json
 import os
 import time
 
+from smk.ledger import access
 from smk.base import reuse
 from smk.base import signals
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.base import platform_compat as PC
-try:
-	import smk_kit_loader as _KL
-except ImportError:
-	import kit_loader as _KL
 
 open = PC.text_open  # text files are UTF-8 on every OS (plain open() off Windows)
 
@@ -364,7 +361,7 @@ def report_data(lo, hi, overlap=False, events=None, stats_rows=None, own=None, p
 			add("questions", "count", "all", 1)
 			for f in ("task", "agent", "session_name", "model", "source", "category"):
 				if f == "task":
-					for t in M._submod("ledger").task_ids(e.get(f)):
+					for t in access.current(M._submod).task_ids(e.get(f)):
 						add("questions", "count", f"task T{t}", 1)
 				elif e.get(f):
 					add("questions", "count", f"{f.replace('session_name', 'session')} " + str(e[f]), 1)
@@ -425,11 +422,8 @@ def _classify(tool, summary):
 	"""Activity of a tool call (session-stats.py classify, loaded once)."""
 	if not _STATS_MOD:
 		try:
-			import importlib.util
-			spec = _KL.spec("session_stats_kit", os.path.join(M.KIT_DIR, "session-stats.py"))
-			mod = importlib.util.module_from_spec(spec)
-			spec.loader.exec_module(mod)
-			_STATS_MOD.append(mod)
+			from smk.usage import session_stats
+			_STATS_MOD.append(session_stats)
 		except Exception:
 			_STATS_MOD.append(None)
 	return _STATS_MOD[0].classify(tool, summary) if _STATS_MOD[0] else (tool or "other")

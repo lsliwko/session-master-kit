@@ -1,5 +1,6 @@
 """The UserPromptSubmit hook."""
 
+from smk.base.binding import for_master
 from smk.hooks import common
 from smk.hooks import session_start
 from smk.session import home, master_lock, processes
@@ -26,7 +27,8 @@ def _master_model_warning(data):
 		lock = _live_master(data)
 		if not lock:
 			return None
-		warning = _submod("maintenance").current_master_model_warning(lock, home.CONFIG)
+		from smk.upkeep import maintenance
+		warning = for_master(maintenance, _submod).current_master_model_warning(lock, home.CONFIG)
 		return "WARNING: " + warning if warning else None
 	except Exception:
 		return None
@@ -46,6 +48,7 @@ def prompt_hook():
 	extra.append(_master_model_warning(data))
 	reasons = common.guard_reasons(data)
 	if reasons and common.first_hook(data, "critical", "prompt-hook"):	# main-context-hook.py carries the same line
-		extra.append(_submod("precompact_guard").critical_text(reasons, "prompt"))
+		from smk.hooks import precompact_guard
+		extra.append(for_master(precompact_guard, _submod).critical_text(reasons, "prompt"))
 	common._context_hook("prompt", data.get("hook_event_name") or "UserPromptSubmit", data.get("prompt") if isinstance(data.get("prompt"), str) else "", data, protocol=proto, extra=extra)
 	return 0

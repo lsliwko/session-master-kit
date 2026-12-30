@@ -4,10 +4,11 @@ import os
 import re
 import sys
 
-from smk.base import platform_compat as PC
-from smk.providers.detection import env_provider_hint
-from smk.providers.files import copy_damaged, write_atomic
-from smk.providers.registry import DEFAULT_MODEL_TIERS, DEFAULT_PROVIDER, iter_providers, provider, providers
+from smk.base import platform_compat as PC, versions
+from smk.base.errors import KitError
+from .detection import env_provider_hint
+from .files import copy_damaged, write_atomic
+from .registry import DEFAULT_MODEL_TIERS, DEFAULT_PROVIDER, iter_providers, provider, providers
 
 
 # ---- Model Tiering ----
@@ -18,7 +19,10 @@ def saved_settings(state, config, *, path=None):
 	settings = dict(base) if isinstance(base, dict) else {}
 	try:
 		with open(path or os.path.join(state, "general-settings.json"), encoding="utf-8") as f:
-			data = json.load(f)
+			data = versions.loads(f.read())
+		if isinstance(data, dict) and "schema" in data:
+			versions.check_version(data)
+			del data["schema"]
 		if isinstance(data, dict):
 			if isinstance(settings.get("agent_launch_modes"), dict) and isinstance(data.get("agent_launch_modes"), dict):
 				data["agent_launch_modes"] = merge_launch_modes(settings["agent_launch_modes"], data["agent_launch_modes"])
@@ -27,6 +31,9 @@ def saved_settings(state, config, *, path=None):
 			settings["self_compaction"] = False
 	except FileNotFoundError:
 		pass
+	except KitError as ex:
+		print(f"Cannot use general-settings.json: {ex}", file=sys.stderr)
+		settings["self_compaction"] = False
 	except (OSError, ValueError):
 		settings["self_compaction"] = False	# a saved off may stand in a file that cannot be read
 	return settings
@@ -39,7 +46,10 @@ def read_or_keep(path):
 	write loses it. Raises OSError where the file cannot be read, copied or replaced; it then stays."""
 	try:
 		with open(path, encoding="utf-8") as f:
-			data = json.load(f)
+			data = versions.loads(f.read())
+		if isinstance(data, dict) and "schema" in data:
+			versions.check_version(data)
+			del data["schema"]
 		if isinstance(data, dict):
 			return data, None
 	except FileNotFoundError:
@@ -50,7 +60,7 @@ def read_or_keep(path):
 	if not aside:
 		raise OSError("%s is damaged and cannot be copied aside" % path)
 	doc = {"self_compaction": False}
-	write_atomic(path, json.dumps(doc))
+	write_atomic(path, json.dumps(dict(doc, schema=1)))
 	return doc, aside
 
 
@@ -58,7 +68,7 @@ def update_saved_settings(state, change):
 	"""Locked rewrite of the saved settings of STATE with CHANGE(doc), starting from read_or_keep."""
 	path = os.path.join(state, "general-settings.json")
 	with PC.state_files().locked(path):
-		write_atomic(path, json.dumps(change(read_or_keep(path)[0]), indent=2))
+		write_atomic(path, json.dumps(dict(change(read_or_keep(path)[0]), schema=1), indent=2))
 
 
 def self_compaction_on(settings):

@@ -65,8 +65,8 @@ def record(provider, session_id, link, started, event="self"):
 	row = {"event": event, "provider": provider, "session_id": session_id, "id": link, "ts": started, "end": time.time()}
 	try:
 		os.makedirs(home.STATE, exist_ok=True)
-		with open(os.path.join(home.STATE, "compactions.jsonl"), "a", encoding="utf-8") as f:
-			f.write(json.dumps(row) + "\n")
+		from smk.base import platform_compat
+		platform_compat.state_files().append_jsonl(os.path.join(home.STATE, "compactions.jsonl"), [row])
 		os.remove(_mark(session_id))	# it works again
 	except OSError:
 		pass

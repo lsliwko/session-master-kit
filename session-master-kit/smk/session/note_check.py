@@ -7,6 +7,7 @@ import os
 import re
 import sys
 
+from smk.ledger import access
 from smk.base import platform_compat as PC
 from smk.base.flat import submod
 
@@ -112,7 +113,7 @@ def reasons(note, state, blocking, agents):
 	try:
 		if not _locked_to_a_session(state):
 			return []
-		submod("ledger")
+		access.current(submod)
 		from smk.ledger import places
 		path = places.ledger_path()
 		if not (os.path.isfile(path) or os.path.isdir(path + ".history")):

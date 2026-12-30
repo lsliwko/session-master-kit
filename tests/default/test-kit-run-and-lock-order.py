@@ -194,9 +194,9 @@ class Jobs(unittest.TestCase):
 		with mock.patch.object(Path, "read_text", replace), self.assertRaises(SystemExit) as refused:
 			mail_commands.cmd_agent_tell("agent-tell", ["j", "--file", str(message)])
 		self.assertIn("nothing sent", str(refused.exception))
-		self.assertEqual(list((box / "new").glob("*.msg")), [])
+		self.assertEqual(list((box / "new").glob("*.msg*")), [])
 		mail_commands.cmd_agent_tell("agent-tell", ["j", "for B"])
-		self.assertEqual([x.read_text() for x in (box / "new").glob("*.msg")], ["for B"])
+		self.assertEqual([json.loads(x.read_bytes())["text"] for x in (box / "new").glob("*.msg.json")], ["for B"])
 
 	def test_mailbox_of_the_next_run_before_its_registration(self):
 		work = Path(tempfile.mkdtemp(dir=BOX_ROOT))
@@ -205,7 +205,7 @@ class Jobs(unittest.TestCase):
 		mailbox.prepare(work)
 		with self.assertRaises(SystemExit):
 			mail_commands.cmd_agent_tell("agent-tell", ["j", "for A"])
-		self.assertEqual(list((box / "new").glob("*.msg")), [])
+		self.assertEqual(list((box / "new").glob("*.msg*")), [])
 
 	def losses(self):
 		return "\n".join(item[0] for item in listening.Watch(False).events({"seen": []})[0])
@@ -225,7 +225,7 @@ class Jobs(unittest.TestCase):
 				self.end(q)
 				self.assertNotIn("message(s)", self.losses())
 				self.assertIn("for A", "\n".join(mailbox.listing(box)))
-				self.assertEqual(list((box / "new").glob("*.msg")), [])
+				self.assertEqual(list((box / "new").glob("*.msg*")), [])
 
 	def test_own_losses_are_counted(self):
 		for taken in (False, True):

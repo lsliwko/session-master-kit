@@ -11,6 +11,7 @@ Features:
   agent_add (auto-starts idle linked tasks -> in_progress), task-loop reconciliation (agent finished -> review or hold), brief_pitfalls (instructs sub-agents on t-est).
 """
 
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -598,12 +599,12 @@ def _num(val, default=None):
 
 
 def _epoch_of(raw):
-	"""Epoch seconds of a registry time stamp (a number or local "%Y-%m-%d %H:%M:%S"), else None."""
+	"""Epoch seconds of a registry or inbox timestamp (number, local time or ISO with offset), else None."""
 	if isinstance(raw, (int, float)) and not isinstance(raw, bool):
 		return _num(raw)
 	try:
-		return time.mktime(time.strptime(str(raw), "%Y-%m-%d %H:%M:%S"))
-	except (ValueError, OverflowError):
+		return datetime.fromisoformat(str(raw)).timestamp()
+	except (ValueError, OverflowError, OSError):
 		return None
 
 
@@ -2412,9 +2413,8 @@ def register(api):
 		that the caller writes after the post: a post of TEXT that the inbox holds for the file as it was before this round's writes
 		was made by a loop that was killed before it wrote, and is not made again."""
 		M = _main()
-		entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "from": "task-loop", "pid": os.getpid(), "text": text}
-		if project_id:
-			entry["project_id"] = project_id
+		entry = {"ts": datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="seconds"), "from": "task-loop", "pid": os.getpid(),
+		         "text": text, "project_id": project_id or "home"}
 		if record:
 			try:
 				stamp = os.stat(record).st_mtime_ns

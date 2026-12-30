@@ -61,9 +61,13 @@ status = os.path.join(P, "agent-1.md")
 open(status, "w").write("Hard rules read\n- step\nSTATUS: DONE\n")
 run("agent-add", "--from", "me", "agent-1", "work", "--status", status, "--task", "1", "--no-work-dir")
 run("agent-done", "agent-1", "--tokens", "1200", "--model", "sonnet", "--task", "1")
-run("t-done", "1", "built it")
-lf.append(LEDGER, {"kind": "t", "id": 1, "event": "merge", "agent": "agent-1", "files": 2, "plus": 5, "minus": 1, "paths": ["a.py", "b.py"], "ts": "2999-01-01T00:00:00"},
-          {"kind": "t", "id": 1, "event": "release", "push": "abc1234", "version": "1.2.3", "note": "released", "ts": "2999-01-02T00:00:00"})
+run("q-show", "1")
+run("q-handled", "1")
+code, result = run("t-done", "1", "built it")
+if code:
+	raise RuntimeError(result)
+lf.append(LEDGER, {"kind": "t", "id": 1, "event": "merge", "agent": "agent-1", "files": 2, "plus": 5, "minus": 1, "paths": ["a.py", "b.py"], "ts": "2999-01-01T00:00:00Z"},
+          {"kind": "t", "id": 1, "event": "release", "push": "abc1234", "version": "1.2.3", "note": "released", "ts": "2999-01-02T00:00:00Z"})
 
 code, out = run("t-trace", "1")
 ok(code == 0 and "Trace me" in out and "Make the trace work" in out, "request text and title shown")

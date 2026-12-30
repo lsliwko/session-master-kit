@@ -6,6 +6,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
+from smk.ledger import access
 from smk.dashboard import actions_core
 from smk.dashboard import shared
 
@@ -19,9 +20,10 @@ def _agent_message_write(job, body):
 		"import master\n"
 		"from smk.cli import command_errors\n"
 		"with command_errors():\n"
-		"    from smk.base.flat import submod\n"
+		"    from smk.base.binding import for_master\n"
 		"    job, body = json.load(sys.stdin)\n"
-		"    print(json.dumps(submod('agent_messages').send(job, **body)))\n"
+		"    from smk.agents import agent_messages\n"
+		"    print(json.dumps(for_master(agent_messages, master._submod).send(job, **body)))\n"
 	)
 	try:
 		proc = subprocess.run([sys.executable, "-I", "-c", script, shared.KIT_DIR], cwd=shared.M.PROJECT, env=env, capture_output=True,
@@ -41,7 +43,7 @@ def _question_writer(ticket, *, auto_export=False):
 	from smk.base.errors import KitError
 	from smk.base.flat import submod
 	locking.LOCK_WAIT = 5.0 if auto_export else 2.0
-	submod("ledger")
+	access.current(submod)
 	from smk.ledger import append
 	append.question_published.set(lambda n: print(f"\n{ticket}:{n}", file=sys.stderr, flush=True))
 	try:
@@ -70,12 +72,12 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"ticket, action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
 		"options = extra[0] if extra else {}\n"
 		"with command_errors(), _question_writer(ticket, auto_export=action == 'export' and options.get('auto') is not None):\n"
-		"    from smk.base.flat import submod\n"
+		"    from smk.base.binding import for_master\n"
 		"    from smk.ledger import api as ledger\n"
-		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True)\n"
+		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True, prompt=options.get('prompt'), chosen=options.get('chosen'), root=options.get('root'), root_revision=options.get('revision'))\n"
 		"    elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False, closure='author')\n"
 		"    elif action == 'review':\n"
-		"        ledger.q_review(n, revision=revision, dashboard=True, **options['decision'])\n"
+		"        ledger.q_review(n, revision=revision, dashboard=True, root=options.get('root'), root_revision=options.get('revision'), prompt=options.get('prompt'), **options['decision'])\n"
 		"    elif action == 'bookmark':\n"
 		"        ledger.set_question_bookmark(n, options['bookmarked'])\n"
 		"        print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
@@ -91,7 +93,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 		"    elif action == 'merge': ledger.q_merge(options['open'], n, {options['open']: options['revisions'][0], n: options['revisions'][1]}, dashboard=True)\n"
 		"    elif action == 'split': ledger.q_split(options['source'], text, options['title'], revision, author=True)\n"
 		"    elif action == 'export':\n"
-		"        topics, auto = submod('question_topics'), options.get('auto')\n"
+		"        from smk.ledger import question_topics\n"
+		"        topics, auto = for_master(question_topics, master._submod), options.get('auto')\n"
 		"        try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
 		"        except OSError as ex: raise master.KitError('Could not export decisions: ' + str(ex))\n"
 		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')))}))\n"
@@ -142,7 +145,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	return True, {"question_id": n, "message": f"Q{n} saved"}
 
 
-def _answer_question(qid, answer, revision=None, *, close=False):
+def _answer_question(qid, answer, revision=None, *, close=False, prompt=None, chosen=None, root=None, root_revision=None):
 	"""Validate an author answer and use the same locked write as q-answer."""
 	try:
 		n = int(str(qid).lstrip("Qq"))
@@ -153,9 +156,9 @@ def _answer_question(qid, answer, revision=None, *, close=False):
 	text = answer if isinstance(answer, str) else ""
 	if not text.strip():
 		return False, "answer cannot be empty"
-	if len(text) > 4000:
+	if len(text.encode("utf-16-le")) > 8000 or "\0" in text:
 		return False, "answer exceeds 4000 chars"
-	return _question_write("close-prompt" if close else "answer", n, text, revision=revision)
+	return _question_write("close-prompt" if close else "answer", n, text, revision=revision, link=dict(prompt=prompt, chosen=chosen, root=root, revision=root_revision) if prompt else None)
 
 
 def _close_question(qid, reason="", revision=None):

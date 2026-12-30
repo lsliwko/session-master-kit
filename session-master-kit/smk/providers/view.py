@@ -8,8 +8,11 @@ MODULES = ("registry", "files", "detection", "environment", "models", "protocol"
 
 
 def loader():
-	"""Return kit_loader.py of the process (providers/__init__.py has loaded it before any module of this package)."""
-	return sys.modules["smk_kit_loader"]
+	"""Return the installed loader, or the local one for a regular package import."""
+	if "smk_kit_loader" in sys.modules:
+		return sys.modules["smk_kit_loader"]
+	import kit_loader
+	return kit_loader
 
 
 def loaded():

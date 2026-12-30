@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import demos
@@ -449,14 +450,14 @@ class PluginAPI:
 		q = str(text).strip()
 		if options:
 			q += " " + " ".join("(%s) %s" % (chr(97 + i), o) for i, o in enumerate(list(options)[:26]))
-		return self._act("ask", _submod("ledger").q_add, q, title=str(title), default=str(default) if default else None)
+		return self._act("ask", access.current(_submod).q_add, q, title=str(title), default=str(default) if default else None)
 
 	def task(self, title, text):
 		"""Numbered task (`t-add --source plugin:<name>`; master-only like the CLI). T number or None."""
 		if not title or not text:
 			self.log("task FAILED: title and text are required")
 			return None
-		return self._act("task", _submod("ledger").t_add, str(text), str(title), "plugin:" + self.name)
+		return self._act("task", access.current(_submod).t_add, str(text), str(title), "plugin:" + self.name)
 
 	def spawn(self, argv, what, log_path=None):
 		"""Start ARGV (list, no shell) DETACHED and register it like `proc-add` (owner: the live master's name, else plugin:<name>),

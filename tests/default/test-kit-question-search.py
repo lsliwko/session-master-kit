@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,7 +38,7 @@ class QuestionSearch(unittest.TestCase):
 			"""Convert a question event into a revision and apply it to the fixture state."""
 			event = dict(kind="q", id=n, event=action, text=text, date="2020-01-01",
 			             project_id="home", **fields)
-			row = records.command(state, [event])
+			row = records.command(state, [event], staged=True)
 			state.apply(row)
 			rows.append(row)
 
@@ -49,13 +50,13 @@ class QuestionSearch(unittest.TestCase):
 		append(3, "add", "Copper copper copper.", title="Materials")
 		append(4, "add", "Consider this.", title="Archived")
 		append(4, "answer", "Use the copper bridge.")
-		archive = revisions.entry(state, by="fixture", project="home", ts="2020-01-02",
+		archive = legacy(state, by="fixture", project="home", ts="2020-01-02",
 		                          op="archive", put={"archive/Q4": {"project_id": "home"}})
 		state.apply(archive)
 		rows.append(archive)
 		other = dict(kind="q", id=5, event="add", title="Other plan", topic="Copper bridge",
 		             text="Choose a design.", project_id="other", project="other", date="2020-01-01")
-		rows.append(records.command(state, [other]))
+		rows.append(records.command(state, [other], staged=True))
 		state.apply(rows[-1])
 		append(6, "add", "<img src=x onerror=alert(1)> Straße", title="Literal text")
 		cls.ledger = Path(F.ENV["MASTER_LEDGER_FILE"])

@@ -407,7 +407,7 @@ class Failure(HostCase):
 
 		with mock.patch.object(type(GPT), "self_compact", slow), mock.patch.object(SC.time, "time", lambda: clock[0]):
 			self.assertTrue(SC.run("gpt", "t1"))
-		self.assertEqual((self.rows()[0]["ts"], self.rows()[0]["end"]), (1000.0, 2000.0))
+		self.assertEqual((self.rows()[0]["epoch_seconds"], self.rows()[0]["end_epoch_seconds"]), (1000.0, 2000.0))
 
 	def test_the_minimum_is_enough(self):
 		"""A context of exactly the minimum size is compacted."""

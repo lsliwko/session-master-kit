@@ -11,6 +11,9 @@ import re
 import shutil
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
+from smk.agents.brief_files import writable_files  # noqa: F401  (old queue API)
 from smk.agents import chain
 from smk.agents import listening
 from smk.agents import reviewers
@@ -31,20 +34,14 @@ from smk.session import listener
 from smk.session import master_lock
 from smk.session import processes
 
+INCOMPLETE = "Incomplete ledger history. Restore missing revisions before starting this job."
 PLACE = store.PLACE
 KINDS = ("agent", "next")
 SWITCHED_OFF = "agent jobs in the queue are switched off in the settings"
 BLIND_SECONDS = 600	# a reading that is missing so long wakes the master once
 _ANSWER = re.compile(r"\(?([a-z])\)?(?:[ \t.:]+(.*))?", re.S | re.I)
 _NAMED = re.compile(r"[`\"']((?:/)[^`\"'\n]+)[`\"']|(?<![\w.~:/$}>*-])(/[\w.@+-]+(?:/[\w.@+-]+)+)(/?[*?<{\[$]?)")
-_FILE = re.compile(r"[`\"']([^`\"'\n]+)[`\"']|(?<![\w.~:/\\$}>*-])((?:[A-Za-z]:[\\/]|/|\.[\\/])?[\w.@+-]+(?:[\\/][\w.@+-]+)+|[\w.@+-]*\.\w+)([\\/]?[*?<{\[$]?)")
-_CLAUSE = re.compile(r"\n|(?<=[.;])\s+|\s+but\s+|,?\s+(?:and|then)\s+(?=read\b)|,\s+(?=(?:do not|don't|never|must not|only read)\b)", re.I)
-_READ_ONLY = re.compile(r"\bread[- ]only\b|\bonly read\b|\b(?:do not|don't|never|must not) (?:change|edit|write|touch|modify)\b", re.I)
-_READ = re.compile(r"\W*(?:\d+\W+)?read\b", re.I)
-# a verb, not a part of a file name
-_CHANGE = re.compile(r"(?:(?<![\w./\\-])|(?<=\bread/))(?:chang|fix|edit|writ|add|append|updat|extend|repair|creat|correct|complet|renam|remov|delet|replac)\w*(?![\w-]*[./\\-]\w)", re.I)
 POSTED = " [the job posted to the master: it counts as done when the posts are read]"
-_WELL = {}	# (job, run id) -> the line of a run that ended well
 
 
 # ---- conditions ----
@@ -52,7 +49,7 @@ _WELL = {}	# (job, run id) -> the line of a run that ended well
 def parse_when(text):
 	"""The conditions of --when, comma separated: the words of `t-block --on` (T5, Q8, agent JOB, date, version) and job N, Q8=a,
 	file PATH, patch FILE in DIR. All of them must hold."""
-	submod("ledger")	# the modules below need it loaded
+	access.current(submod)	# the modules below need it loaded
 	from smk.ledger import field_cmds
 	refs = []
 	for part in (" ".join(p.split()) for p in text.split(",")):
@@ -89,19 +86,20 @@ class Facts:
 
 	def __init__(self, state, now=None):
 		self.state, self.now = state, now or time.time()
-		self._posts = self._unread = self._values = self._threads = self._rows = self._by_agent = None
+		self._posts = self._unread = self._ledger = self._values = self._threads = self._rows = self._by_agent = None
 
 	def values(self):
 		if self._values is None:
-			submod("ledger")
+			access.current(submod)
 			from smk.ledger import places, revisions
-			self._values = revisions.load(places.ledger_path()).values
+			self._ledger = revisions.load(places.ledger_path())
+			self._values = self._ledger.values
 		return self._values
 
 	def threads(self):
 		"""The question threads, for what only they tell: whether a closed question was answered."""
 		if self._threads is None:
-			submod("ledger")
+			access.current(submod)
 			from smk.ledger import replay, store as ledger_store
 			self._threads = replay.question_threads(ledger_store.ledger_events(False))
 		return self._threads
@@ -126,7 +124,7 @@ class Facts:
 		return self._by_agent.get(job)
 
 	def version(self):
-		return submod("ledger").host.up("kit_version")()
+		return access.current(submod).host.up("kit_version")()
 
 
 def condition(ref, row, facts):
@@ -149,7 +147,7 @@ def condition(ref, row, facts):
 		stamp = timefmt.parse_local(arg)
 		return ("ok", "") if stamp is not None and facts.now >= stamp else ("wait", "waits for " + arg)
 	if word == "version":
-		submod("ledger")
+		access.current(submod)
 		from smk.ledger import replay
 		have, want = replay._release_version(facts.version() or ""), replay._release_version(arg)
 		return ("ok", "") if have and want and have >= want else ("wait", "waits for version " + arg)
@@ -160,7 +158,10 @@ def condition(ref, row, facts):
 
 
 def _task(ref, facts):
-	task = facts.values().get(ref)
+	values = facts.values()
+	if "gap" in values:
+		return "wait", INCOMPLETE
+	task = values.get(ref)
 	if not task:
 		return "never", "%s is not in the ledger" % ref
 	if task.get("stage") == "prerelease":	# finished, as `t-block --on` counts it
@@ -188,12 +189,94 @@ def _answer(values, number):
 	return answer, prompt
 
 
-def _question(ref, row, facts):
+def pin(ref, facts):
+	"""Resolve one exact outstanding prompt at submission."""
 	number, _, want = ref.partition("=")
 	values = facts.values()
-	submod("ledger")
+	if "gap" in values:
+		raise ValueError(INCOMPLETE)
+	q = values.get(number) or {}
+	key = "%s/%s" % (number, q.get("last"))
+	turn = values.get(key) or {}
+	if q.get("turn") != "author" or turn.get("side") != "master":
+		raise ValueError("Specify a current open prompt for " + number)
+	if turn.get("approval"):
+		if turn.get("all_pictures") or want.upper() not in "ABC"[:turn["approval"]]:
+			raise ValueError("No matching picture on " + number)
+	elif want not in {a["id"] for a in turn.get("proposed_answers", [])}:
+		raise ValueError("No matching proposed answer on " + number)
+	return "%s@%d" % (key, facts._ledger.versions[key])
+
+
+def _pinned(ref, row, facts, expected):
+	"""A pass can never acknowledge a changed or missing prompt."""
+	values = facts.values()
+	if "gap" in values:
+		return "wait", INCOMPLETE
+	number, _, want = ref.partition("=")
+	key, _, version = expected.partition("@")
+	stale = "ask", "%s changed or was lost. Set the wait again." % expected
+	if not key.startswith(number + "/") or str(facts._ledger.versions.get(key)) != version:
+		return stale
+	q = values.get(number, {})
+	if not q or "archive/" + number in values:
+		return stale
+	i = q.get("last", 0)
+	last = "%s/%s" % (number, i)
+	while i > 0 and last != key:
+		turn = values.get(last, {})
+		if turn.get("turn") != "reply" or turn.get("side") != "master" or turn.get("ask"):
+			break
+		i -= 1
+		last = "%s/%s" % (number, i)
+	if last == key:
+		return ("wait", "waits for your answer to " + expected) if q.get("turn") == "author" else stale
+	answer = values.get(last, {})
+	if answer.get("prompt") != expected or answer.get("turn") != "answer" or not answer.get("tracked") or answer.get("closure"):
+		return stale
+	decision = answer.get("decision")
+	if decision:
+		if decision.get("action") != "approve":
+			return "never", "Approval refused on " + expected
+		chosen = decision.get("option", "").lower()
+		remark = decision.get("note")
+	else:
+		chosen = answer.get("chosen")
+		remark = not any(item["id"] == chosen and item["text"] == answer.get("text") for item in values[key].get("proposed_answers", []))
+	if not chosen or remark:
+		return "ask", "Review the answer to " + expected + " and set the wait again."
+	if chosen != want:
+		other = "%s=%s" % (number, chosen)
+		if any(other in j.get("start", {}).get("when", []) for j in facts.state["jobs"] if j["id"] != row["id"]):
+			return "drop", "Another option was chosen on " + expected
+		return "never", "Another option was chosen on " + expected
+	return "ok", ""
+
+
+def recheck(row, state):
+	"""Recheck ledger completeness and pinned choices under the launch lock."""
+	facts = Facts(state)
+	if any(re.fullmatch(r"[TQ]\d+(?:=[a-z])?", ref) for ref in row["start"]["when"]) and "gap" in facts.values():
+		return INCOMPLETE
+	for ref, expected in row["start"].get("_pins", {}).items():
+		verdict, text = _pinned(ref, row, facts, expected)
+		if verdict != "ok":
+			return text
+	return None
+
+
+def _question(ref, row, facts):
+	if ref in row["start"].get("_pins", {}):
+		return _pinned(ref, row, facts, row["start"]["_pins"][ref])
+	number, _, want = ref.partition("=")
+	values = facts.values()
+	if "gap" in values:
+		return "wait", INCOMPLETE
+	access.current(submod)
 	from smk.ledger import merge
-	links = merge.recorded(values)
+	# Only unversioned edges transfer waits, even in a chain with newer merges.
+	stored = facts._ledger.stored if getattr(facts, "_ledger", None) is not None else {}
+	links = merge.recorded({k: values[k] for k in values if "/merge/" in k and k not in stored})
 	if int(number[1:]) in links and not _answer(values, number)[0]:	# merged without an answer of its own: the open one counts
 		open_one = "Q%d" % merge.root(links, int(number[1:]))
 		if want:	# its letters are not those of the open question
@@ -243,6 +326,8 @@ def accepts(ref, row, facts):
 	"""What a release of ROW notes for its condition REF, which then holds: the present answer when it has a remark; the run of an
 	agent that ended well but whose posts are not read yet. None: a release does not change this condition."""
 	verdict, text = condition(ref, row, facts)
+	if verdict == "ask" and ref in row["start"].get("_pins", {}):
+		raise ValueError(text)
 	if verdict == "ask":
 		return answer_now(ref, facts)
 	return _run_of(ref, facts) if verdict == "failed" and text.endswith(POSTED) else None
@@ -301,8 +386,10 @@ def _agent(job, row, facts):
 		return "wait", "waits for agent %s, which never ran" % job
 	if running(entry):
 		return "wait", "waits for the end of agent " + job
-	ok, line = verdict_of(entry, facts)
-	return ("ok", "") if ok else ("failed", "waits for agent " + line)
+	state, line = result_of(entry, facts)
+	if state == "reported":
+		return "wait", "waits for agent " + line
+	return ("ok", "") if state == "done" else ("failed", "waits for agent " + line)
 
 
 def running(entry):
@@ -317,25 +404,42 @@ def running(entry):
 
 
 def verdict_of(entry, facts):
-	"""(ended well, line) of an ended run by the rule of the chains: exit 0, STATUS: DONE, `QUESTIONS: none`; and every post of it to
-	the master is read."""
-	job, key = entry["agent"], (entry["agent"], entry.get("run_id"))
-	if key in _WELL:
-		return True, _WELL[key]
+	"""Whether this run releases its followers, and the reason."""
+	state, line = result_of(entry, facts)
+	return state == "done", line
+
+
+def result_of(entry, facts):
+	"""Recheck the files at each decision. A report can be completed or amended after the worker exits."""
+	job = entry["agent"]
 	rc = entry.get("worker_rc") if entry.get("worker_exit") or not entry.get("worker_pid") else 1
-	ok, line = chain.job_result(job, rc or 0, float("inf"))
-	if ok and any(p.get("from") == job and agent_asks.of_run(entry, p) for p in facts.unread()):
-		ok, line = False, line + POSTED
-	if ok and entry.get("run_id"):
-		_WELL[key] = line
-	return ok, line
+	if rc != 0:
+		return "failed", chain.job_result(job, rc or 1, float("inf"))[1]
+	lines = listening.run_lines(entry)
+	try:
+		status, reports = listening.completion(entry, lines)
+	except OSError as ex:
+		return "failed", "%s: report not readable: %s" % (job, ex)
+	if not reports or status not in (None, "STATUS: DONE"):
+		return "failed", "%s: %s" % (job, status if reports else "no written report")
+	line = "%s: %s (report %s)" % (job, status or "report written, no standalone STATUS: DONE", next(iter(reports)))
+	if not status:
+		return "reported", line
+	texts = list(reports.values())
+	if not any(chain._decided(t) for t in texts):
+		if not all(chain._nothing_asked(t) for t in texts) or not chain._nothing_asked("\n".join(lines), require_none=False):
+			return "failed", line + " [needs QUESTIONS: none with no open question]"
+	if any(p.get("from") == job and agent_asks.of_run(entry, p) for p in facts.unread()):
+		return "failed", line + POSTED
+	return "done", line
 
 
 def read_by_now(state, facts):
-	"""The numbers of the agent rows that failed only because a post to the master was not read, when all of them are read now."""
+	"""Rows now complete after a missing status was supplied or a post was read."""
 	found = []
 	for row in state["jobs"]:
-		if row["kind"] == "agent" and "start" in row and row["state"] == "failed" and row["state_dir"] == home.STATE and str(row["why"]).endswith(POSTED):
+		if row["kind"] == "agent" and "start" in row and row["state_dir"] == home.STATE and (
+			    row["state"] == "reported" or row["state"] == "failed" and str(row["why"]).endswith(POSTED)):
 			entry = facts.entry(row["start"]["job"])
 			if entry and owns(row, entry) and verdict_of(entry, facts)[0]:
 				found.append(row["id"])
@@ -376,35 +480,6 @@ def named_files(text, work, job):
 	return list(dict.fromkeys(found))
 
 
-def writable_files(text, root, work, job):
-	"""The files that a brief names for a change: absolute paths (also of Windows) and paths from the working folder ROOT, without folders,
-	patterns, the job's own work folder and its status file. A clause that says read-only, "do not change" or only "read" gives none;
-	one that reads files and then changes others gives the others."""
-	found = []
-	for clause in _CLAUSE.split(text):
-		if _READ_ONLY.search(clause):
-			continue
-		if _READ.match(clause):
-			change = _CHANGE.search(clause)
-			if not change:
-				continue
-			rest = clause[change.start():]
-			if _FILE.search(rest) and not re.match(r"\w+\s+(?:it|them)\b", rest):	# "read A and edit B": only B
-				clause = rest
-		for m in _FILE.finditer(clause):
-			path = (m[1] or m[2]).rstrip(".,;:")
-			if not path or re.search(r"[*?<>{}\[\]$|]", path) or m[3] and m[3].strip("/\\"):
-				continue
-			if not os.path.isabs(path):
-				path = os.path.normpath(os.path.join(root, path))
-				if not home.under(path, root) or not os.path.isfile(path) and not (re.search(r"[/\\]", m[1] or m[2]) and os.path.isdir(os.path.dirname(path))):
-					continue	# a word, a command or a path of another folder
-			path = os.path.normpath(path)
-			if os.path.isdir(os.path.dirname(path)) and not os.path.isdir(path) and not home.under(path, work) and os.path.basename(path) != job + ".md":
-				found.append(path)
-	return list(dict.fromkeys(found))
-
-
 def missing_files(start):
 	"""The files that the brief names or expects and that are not there."""
 	with open(start["brief"], encoding="utf-8-sig", errors="replace") as f:
@@ -414,7 +489,8 @@ def missing_files(start):
 
 def tree_files(folder):
 	"""{path: SHA-256} of the files below FOLDER, by the rules of the working copies."""
-	copies = submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, submod)
 	return {rel: copies._sha_file(path) for rel, path in copies._walk(folder)}
 
 
@@ -428,7 +504,8 @@ def base_change(row):
 	if not start["base"]:
 		return None
 	files = tree_files(start["base"]) if os.path.isdir(start["base"]) else {}
-	if submod("copies")._base_id({k: [v] for k, v in files.items()}) == start["base_id"]:
+	from smk.copies import copies
+	if for_master(copies, submod)._base_id({k: [v] for k, v in files.items()}) == start["base_id"]:
 		return None
 	old = PC.state_files().read_json(base_file(row["id"]), {}, dict)
 	return "base changed: %d files" % len({k for k in set(old) | set(files) if old.get(k) != files.get(k)})
@@ -438,7 +515,8 @@ def base_change(row):
 
 def readings(state, row_id=None):
 	"""The present numbers for room(). ROW_ID: the row that starts now, which does not count itself."""
-	mr = submod("machine_runs")
+	from smk.jobqueue import machine_runs
+	mr = for_master(machine_runs, submod)
 	with processes.proc_table_snapshot():
 		mine = mr.agents({"state": home.STATE, "project": home.PROJECT})
 		others = sum(len(mr.agents(e)) for e in mr.others())
@@ -494,7 +572,8 @@ def room(r, cfg, now):
 
 def provider_block(name, lock, kind, cfg):
 	"""Why no agent of the provider NAME may start now, from the saved numbers only, or None."""
-	quota = submod("provider_quota")
+	from smk.usage import provider_quota
+	quota = for_master(provider_quota, submod)
 	try:
 		pq = home.CONFIG.get("provider_quotas") if isinstance(home.CONFIG, dict) else None
 		budgets = pq.get("budgets") if isinstance(pq, dict) else None
@@ -515,7 +594,8 @@ def provider_block(name, lock, kind, cfg):
 
 def review_block(start, name):
 	"""Why the provider NAME may not run the review START, or None (also for every other job)."""
-	if not (start.get("review") or submod("agent_context").is_review(start["options"].get("kind"))):
+	from smk.agents import agent_context
+	if not (start.get("review") or for_master(agent_context, submod).is_review(start["options"].get("kind"))):
 		return None
 	allowed = reviewers.reviewers()
 	return None if allowed is None or name in allowed else reviewers.refusal(name, allowed)
@@ -672,7 +752,8 @@ def owns(row, entry):
 	if not run:	# a launcher of the settings: only the process of the start shows that the run is its own
 		# such a launcher clears its process id when its worker has ended, the start of its process stays
 		return entry.get("worker_pid") == begun["pid"] or bool(begun["start"]) and entry.get("launcher_lstart") == begun["start"]
-	return bool(entry.get("followup_from")) and submod("agent_run")._history_contains(run)
+	from smk.agents import agent_run
+	return bool(entry.get("followup_from")) and for_master(agent_run, submod)._history_contains(run)
 
 
 def second_copy(row):
@@ -700,6 +781,8 @@ def newest_run(job):
 def stopped(row, state, lock):
 	"""What can change between the check of ROW and its start, read again under the queue lock. Why it must not start, or None."""
 	start, hold = row["start"], held_all()
+	if why := recheck(row, state):
+		return why
 	if not store.agent_settings()["enabled"]:
 		return SWITCHED_OFF
 	if row["kind"] == "agent" and sha_of(start["brief"]) != start["sha"]:
@@ -735,6 +818,8 @@ def blocked(row, facts, cfg, look):
 		if found and ref.startswith("patch "):
 			break
 		verdict, text = condition(ref, row, facts)
+		if verdict == "ask" and ref in start.get("_pins", {}):
+			return "tell", text
 		if verdict == "ok":
 			if ref.startswith("patch "):
 				start["passed"][ref] = True
@@ -829,8 +914,12 @@ def stopped_by(entry):
 	try:
 		state = store.load()
 		numbers = followers(state, entry["agent"])
-		well, line = verdict_of(dict(entry, worker_exit=True, worker_rc=entry.get("worker_rc") or 0), Facts(state)) if numbers else (True, "")
-		if not well:
+		if not numbers:
+			return ""
+		state, line = result_of(dict(entry, worker_exit=True, worker_rc=entry.get("worker_rc") or 0), Facts(state))
+		if state == "reported":
+			return "\n  waiting for a standalone STATUS: DONE in the queue: " + ", ".join(map(str, numbers))
+		if state == "failed":
 			return ("\n  wait in the queue until its posts are read: " if line.endswith(POSTED) else "\n  stopped in the queue: ") + ", ".join(map(str, numbers))
 	except Exception:
 		pass

@@ -200,7 +200,7 @@ class Messages(unittest.TestCase):
 					patch.object(self.master, "post", side_effect=OSError("full")), redirect_stdout(io.StringIO()) as out, \
 					self.assertRaises(RuntimeError):
 				runner._run_chain(SimpleNamespace(job="worker", stop=lambda: None, claim="a"))
-			self.assertEqual([p.parent.name for p in box.glob("*/*.msg")], ["late"])
+			self.assertEqual([p.parent.name for p in box.glob("*/*.msg.json")], ["late"])
 			self.assertIn("1 not delivered to worker", out.getvalue())
 
 	def test_limits(self):

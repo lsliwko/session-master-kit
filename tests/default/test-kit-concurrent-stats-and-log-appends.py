@@ -38,14 +38,14 @@ class Concurrency(unittest.TestCase):
 		ledger = os.path.join(proj, "ledger.jsonl")
 		env = dict(os.environ, MASTER_LEDGER_FILE=ledger)
 		code = ("import sys,importlib.util,json\nsp=importlib.util.spec_from_file_location('mq',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
-		        "for i in range(40):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
+		        "for i in range(1, 41):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
 		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, tkit.kit_path("model_quality", folder=KIT), proj, str(w)], env=env, stderr=subprocess.PIPE) for w in range(WORKERS)]
 		for p in ps:
 			_, err = p.communicate(timeout=300)
 			self.assertEqual(p.returncode, 0, err.decode("utf-8", "replace")[-2000:])
 		revisions = [json.loads(line) for line in lines(ledger)]
 		self.assertEqual([r["n"] for r in revisions], list(range(1, WORKERS * 40 + 1)))
-		rows = [next(iter(r["put"].values())) for r in revisions]
+		rows = [dict(value, task_id=key.split("/")[0][1:]) for r in revisions for key, value in r["put"].items()]
 		self.assertEqual(len(rows), WORKERS * 40)
 		self.assertEqual(len({(r["title"], r["task_id"]) for r in rows}), WORKERS * 40)
 

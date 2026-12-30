@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import time
+from smk.ledger import access
 from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
@@ -28,7 +29,8 @@ def q_picture_split(e, found, events=None):
 	key = append.entry_project(e) if host.up("PROJECTS") else None
 	root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") and key in host.up("PROJECTS").rows else host.up("PROJECT")
 	evs = append._question_events(store.ledger_events(False) if events is None else events, n)
-	return host.submod("question_pictures").split(root, found, evs, format._epoch)
+	from smk.ledger import question_pictures
+	return access.for_host(question_pictures, host).split(root, found, evs, format._epoch)
 
 
 def q_add_pictures(n, pictures):
@@ -162,7 +164,7 @@ def q_unlabelled_default(text):
 	return bool(later and not first)
 
 
-def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, new_topic=None, approval=False, all_pictures=False, scripts=None, no_answer=False):
+def q_add(question, board="-", where="-", title=None, asked=None, default=None, supersedes=None, prov=None, batch=None, project=None, pictures=(), question_block=None, topic=None, new_topic=None, approval=False, all_pictures=False, scripts=None, no_answer=False, proposed_answers=None):
 	"""prov (10.2.0): provenance flags {task, agent, session_name, model, source, category, blocks}; the session name (master lock) and
 	the model (env MASTER_MODEL / config master_model) are filled in when not given.
 	NEW_TOPIC (command line only) checks TOPIC against the project's topics; True allows a new one.
@@ -179,7 +181,8 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			if not os.environ.get("MASTER_TASK_PROJECT"):
 				owner = {"project_id": "home"}
 	project = chat._project_arg(project)
-	topic = host.submod("question_topics").topic_arg(topic) if topic is not None else ""
+	from smk.ledger import question_topics
+	topic = access.for_host(question_topics, host).topic_arg(topic) if topic is not None else ""
 	key = entries.label_key(project) if host.up("PROJECTS") else "home"
 	pictures = chat._validate_pictures(pictures, key) if pictures else []
 	if all_pictures and not approval:
@@ -189,12 +192,14 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	if (topic or approval) and not places.ledger_mode():
 		raise KitError("Topics and approvals need the ledger. Run master.py ledger-import first.")
 	if topic and new_topic is not None:	# given on the command line: reuse the project's topics
-		topic = host.submod("question_topics").reuse(topic, owner.get("project_id"), project, new_topic, warn=True)
+		topic = access.for_host(question_topics, host).reuse(topic, owner.get("project_id"), project, new_topic, warn=True)
 	_, opn, _ = views.q_load()
 	prov = {k: v for k, v in (prov or {}).items() if v not in (None, "", [])}
 	extra = {}
 	if places.ledger_mode():
 		extra = dict(prov, **owner)
+		if proposed_answers is not None:
+			extra["proposed_answers"] = proposed_answers
 		if no_answer:
 			extra["no_answer"] = True
 		if pictures:
@@ -233,11 +238,11 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 	for key, value in (("title", title), ("board", board), ("where", where), ("asked", d), ("default", default)):
 		if value and len((value + "\n").splitlines()) > 1:
 			raise KitError(f"Use a single line for --{key}")
-	opts = host.up("q_options")(question)
+	opts = ({a["id"]: a["text"] for a in proposed_answers} if proposed_answers is not None else host.up("q_options")(question))
 	dval = None
 	if default:	# 9.6.0: what a bare "OK" means; a letter picks that option
 		k = default.strip().strip("()").lower()
-		dval = ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
+		dval = default.strip() if proposed_answers is not None else ("(%s) %s" % (k, opts[k]) if k in opts else default.strip())
 	changes = [dict({"kind": "q", "id": None, "event": "add", "title": title, "board": board, "where": where, "asked": d,
 	                 "text": question, "default": dval, "project": project}, **extra)]
 	buttons = None
@@ -252,14 +257,16 @@ def q_add(question, board="-", where="-", title=None, asked=None, default=None, 
 			print(f"WARNING: --supersedes Q{supersedes}: not an open question (nothing superseded)", file=sys.stderr)
 		else:
 			changes.append({"kind": "q", "id": supersedes, "event": "superseded", "date": d})
+	if buttons:
+		from smk.ledger import script_actions
+		changes.append(script_actions.event(None, buttons))
 	n = append.ledger_append(changes, new_kind="q", question_block=question_block)
 	if not default and opts and not approval:
 		print("WARNING: Q%d has options %s but no --default: a bare OK will be ambiguous (q-add --default a|TEXT)" % (n, "/".join(sorted(opts))), file=sys.stderr)
 	views._write_views(("t", "q") if prov.get("blocks") else ("q",))
 	print(f"added Q{n}: {title}" + (f" (Q{supersedes} superseded)" if supersedes and old is not None else ""))
 	if buttons:
-		from smk.ledger import script_actions
-		script_actions.attach(n, buttons)
+		script_actions.attached(n, buttons)
 	if approval:
 		print("Approval: all pictures together" if all_pictures else "Approval: choose one picture (" + "/".join("ABC"[:len(pictures)]) + ")")
 	_print_freed(waiting)
@@ -320,13 +327,22 @@ def q_list(show_all=False, full=False, project=None, unassigned=False, master=Fa
 
 
 CLOSE_AFTER_DAYS = 7
+_warned_fraction = False
 
 
 def close_after_days():
 	"""Setting questions.close_after_days: after so many days a finished question closes by itself; 0 = never."""
+	global _warned_fraction
 	section = host.up("CONFIG").get("questions")
 	value = section.get("close_after_days", CLOSE_AFTER_DAYS) if isinstance(section, dict) else CLOSE_AFTER_DAYS
-	return value if type(value) in (int, float) and value >= 0 else CLOSE_AFTER_DAYS
+	if type(value) is float and value >= 0:
+		if not value.is_integer():
+			if not _warned_fraction:
+				print("WARNING: questions.close_after_days needs whole days. Auto-close disabled.", file=sys.stderr)
+				_warned_fraction = True
+			return 0
+		return int(value)
+	return value if type(value) is int and value >= 0 else CLOSE_AFTER_DAYS
 
 
 def q_close_idle(now=None):
@@ -339,13 +355,17 @@ def q_close_idle(now=None):
 	threads = chat.question_snapshot()[3]
 	open_tasks = {entries.t_num(e) for e in views.t_load()[1] if not replay.is_prerelease(e)}
 	busy = {str(q) for t, facts in item_facts.task_facts(store.ledger_events(False)).items() if t in open_tasks for q in facts["q"]}
+	def eligible(n):
+		thread = threads[n]
+		if thread.get("local_turn", thread["turn"]) != "answered" or thread["approval"] or thread["read"] is not True or str(n) in busy:
+			return False
+		last = thread["messages"][-1]
+		at = max(filter(None, (format._epoch(last["time"]), format._epoch(thread.get("edited_at")))), default=None)
+		return last["side"] == "master" and at is not None and now - at >= days * 86400
+
 	closed = []
 	for n, thread in sorted(threads.items()):
-		if thread["turn"] != "answered" or thread["approval"] or thread["read"] is not True or str(n) in busy:
-			continue
-		last = thread["messages"][-1]
-		at = max(filter(None, (format._epoch(last["time"]), format._epoch(thread.get("edited_at")))), default=None)	# an edit is written news
-		if last["side"] != "master" or at is None or now - at < days * 86400:
+		if thread.get("merged_into") or not all(eligible(q) for q in (n, *thread.get("merged", ()))):
 			continue
 		ev = {"kind": "q", "id": n, "event": "close", "closure": "auto", "days": days, "_revision": thread["revision"]}
 		try:
@@ -427,25 +447,28 @@ def q_handled(numbers, note=""):
 		print("Already handled, unchanged" + (" (note not recorded)" if note else "") + ": " + ", ".join(f"Q{n}" for n in outcome["already"]))
 
 
-def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None):
+def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None):
 	"""Record an answer or a structured picture decision through the regular closing and task-release flow.
 	CLOSURE "master" (q-done) or "author" (Close in the dashboard), with track=False, is stored as the event key `closure`: the explicit marker of
 	a close without an answer."""
 	with host.one_post():
-		_q_answer(n, text, date, atype, revision, decision, dashboard=dashboard, track=track, closure=closure)
+		_q_answer(n, text, date, atype, revision, decision, dashboard=dashboard, track=track, closure=closure, prompt=prompt, chosen=chosen, root=root, root_revision=root_revision)
 		if closure == "master":
 			_print_held(n)
 
 
 def _print_held(n):
 	"""Say which tasks stay blocked because Q N was closed without an answer."""
+	if places.ledger_mode():
+		for prompt in merge.pending_members(chat.question_snapshot(only=int(n))[3], int(n)):
+			print(f"{prompt} is still open. Answer it through Q{n}. Its tasks still wait.")
 	for e in views.t_load()[1]:
 		if re.search(r"\bQ%d\b[^;()]*closed without an answer" % int(n), e):
 			t = entries.t_num(e)
 			print("T%d stays blocked: Q%s was closed without an answer (after a yes of the author: `t-set %d --after none`)" % (t, n, t))
 
 
-def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None):
+def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None):
 	"""q_answer inside its one-post scope."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
@@ -457,7 +480,10 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 		if thread and thread["turn"] != "closed" and (thread["chat"] or thread["turn"] != "author"):
 			chat.chat_write("close", n, text, revision=thread["revision"] if revision is None else revision, closure=closure)
 			return
-	_, opn, _ = views.q_load(_read=read)
+	if root is not None:
+		opn = replay.ledger_replay("q", [ev for ev in read.events() if not ev.get("_edge")])[0]
+	else:
+		_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)
 	waiting = _waiting_tasks(read)
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
@@ -478,9 +504,11 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 		if revision is not None:
 			answer["_revision"] = revision
 		if track:
-			answer["answer_id"] = os.urandom(16).hex()
+			if root is not None:
+				answer.update(_root=root, _root_revision=root_revision)
+			answer.update(answer_id=os.urandom(16).hex(), chosen=chosen, _prompt=prompt)
 			answer["stays"] = True	# an answer leaves the question open, it waits for the master
-		blocked = merge.wait_tasks(evs, n)
+		blocked = merge.wait_tasks(evs, n) if track and (decision or {}).get("action") != "redo" else []
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard, _read=read)
 	if track and (dashboard or answer.get("answer_id")):
@@ -502,9 +530,11 @@ def _notice_answer(n, text, answer, decision, dashboard, read=None):
 		print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
 
 
-def q_review(n, action, option=None, note="", revision=None, *, dashboard=False):
+def q_review(n, action, option=None, note="", revision=None, *, dashboard=False, root=None, root_revision=None, prompt=None):
 	"""Validate an approval decision and save a readable answer with the choice and note."""
 	opened, _, _, threads = chat.question_snapshot()
+	if root is not None:
+		opened = replay.ledger_replay("q", [ev for ev in store.ledger_events(False) if not ev.get("_edge")])[0]
 	block = append.q_find(n, opened)
 	options = append.approval_options(block)
 	if not options:
@@ -534,7 +564,8 @@ def q_review(n, action, option=None, note="", revision=None, *, dashboard=False)
 		raise KitError("Approve a picture by letter or request a redo with a note.")
 	if note:
 		text += "\n" + note
-	q_answer(n, text, revision=threads[n]["revision"] if revision is None else revision, decision=decision, dashboard=dashboard)
+	q_answer(n, text, revision=threads[n]["revision"] if revision is None else revision, decision=decision, dashboard=dashboard,
+	         root=root, root_revision=root_revision, prompt=prompt)
 
 
 def _waiting_tasks(read=None):

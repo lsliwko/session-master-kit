@@ -187,7 +187,7 @@ class Reporting(unittest.TestCase):
 		"""Only a guarded repair can change stale progress after closure."""
 		self.procs.write_text("[]")
 		self.book.update(9, state="in_progress", now=10)
-		lf.put(self.book.path, {"T9/progress": dict(lf.values(self.book.path)["T9/progress"], revision=None)}, "progress-state")
+		lf.legacy_progress(self.book.path, {"T9/progress": dict(lf.values(self.book.path)["T9/progress"], revision=None)}, "progress-state")
 		before = self.book.path.read_bytes()
 		with patch.dict(sys.modules, {"__main__": M}), patch.object(M, "master_blocks", return_value=None), redirect_stderr(StringIO()):
 			self.assertEqual(self.commands["t-est"](["9", "--state", "in_progress", "--pct", "100"]), 1)

@@ -24,6 +24,8 @@ import shutil
 import stat
 import tempfile
 import time
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import side_files
 from smk.base import timefmt
 from smk.project import folders
@@ -78,7 +80,7 @@ def _why(ex):
 def _holds(folder, path):
 	"""Return True when PATH is the folder FOLDER or lies inside it (real paths)."""
 	a, b = M.PC.path_key(os.path.realpath(path)), M.PC.path_key(os.path.realpath(folder))
-	return a == b or a.startswith(b.rstrip("/") + "/")
+	return M.PC.path_under(a, b, separator="/")
 
 
 def _unsafe_root(path):
@@ -278,7 +280,8 @@ def _log_files():
 		out += found(state, "plugins", "*", name)
 	out += [p for p in found(glob.escape(home.KIT_STATE), "dashboard-*.log") if re.match(r"dashboard-\d+\.log$", os.path.basename(p))]
 	try:
-		out += found(glob.escape(M._submod("copies").copies_dir()), "logs", "*-test.log")
+		from smk.copies import copies
+		out += found(glob.escape(for_master(copies, M._submod).copies_dir()), "logs", "*-test.log")
 	except Exception:	# a damaged copies setting: its logs stay as they are
 		pass
 	return sorted(set(out))
@@ -554,7 +557,8 @@ def _unknown_work_dirs(deadline):
 	for e in _load(M.PROCS) or []:
 		if isinstance(e, dict) and e.get("agent"):
 			known |= {os.path.realpath(p) for p in (e.get("work_dir"), *(os.path.join(r, e["agent"]) for r in roots)) if p}
-	for job, c in M._submod("copies").read_registry().items():
+	from smk.copies import copies
+	for job, c in for_master(copies, M._submod).read_registry().items():
 		known |= {os.path.realpath(p) for p in ((c or {}).get("path"), *(os.path.join(r, job) for r in roots)) if p}
 	unknown = [e.path for root in roots for e in os.scandir(root) if e.is_dir(follow_symlinks=False) and os.path.realpath(e.path) not in known]
 	if not unknown:
@@ -635,7 +639,8 @@ def _drop_lease(path, dry):
 
 def _drop_helper_lock(path, dry):
 	"""Remove the lock of the helper model when its holder is gone, with the take-over of the helper itself."""
-	H = M._submod("helper_llm")
+	from smk.search import helper_llm
+	H = for_master(helper_llm, M._submod)
 	if not os.path.exists(path) or not H._lock_expired(path):
 		return False
 	if not dry:
@@ -792,7 +797,7 @@ def _side_files():
 	"""Clean the project's old side files and the side folders of deleted work copies. Return what was done."""
 	if home.install_pending():
 		return []
-	ledger, quality = M._submod("ledger"), M.CONFIG.get("model_quality")
+	ledger, quality = access.current(M._submod), M.CONFIG.get("model_quality")
 	quality = os.path.join(M.PROJECT, (quality.get("file") if isinstance(quality, dict) else None) or "docs/model-quality.jsonl")
 	out, gone = [], side_cleanup.clean(M.PROJECT, home.KIT_DIR, ledger.ledger_path(), quality, (ledger.q_path(), ledger.t_path()), M.P.providers(), home.STATE)
 	if gone:

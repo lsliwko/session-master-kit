@@ -60,6 +60,7 @@ import tempfile
 import time
 import zipfile
 
+from smk.ledger import access
 from smk.base import side_files, timefmt
 from smk.project import agent_env
 from smk.base import platform_compat as PC
@@ -1209,7 +1210,7 @@ def _record_check(attempt, ok, text):
 
 	The event names every job of the batch and never one culprit: a failing batch is a result of the whole batch."""
 	try:
-		led = M._submod("ledger")
+		led = access.current(M._submod)
 		jobs = attempt["jobs"]
 		tasks = {_registry_task_id(x) for e in M.read_procs() if e.get("kind") == "agent" and any(j in (e.get("agent"), e.get("agent_id")) for j in jobs)
 		         for x in e.get("tasks") or [] if str(x).lstrip("Tt").isdigit()}
@@ -1262,7 +1263,7 @@ def _reverted(info, changes, target):
 def _record_merge(job, rec, changes):
 	"""T282: add a "merge" event (agent, counts, changed paths) to the ledger of every task the agent was registered for (t-trace)."""
 	try:
-		led = M._submod("ledger")
+		led = access.current(M._submod)
 		tasks = [_registry_task_id(x) for e in M.read_procs() if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))
 		         for x in e.get("tasks") or []]
 		if tasks and led.ledger_mode():

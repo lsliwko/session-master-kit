@@ -1,6 +1,7 @@
 """Lifecycle events for plugins and compaction."""
 import json
 
+from smk.base.binding import for_master
 from smk.hooks import common
 from smk.pluginhost import loader
 from smk.providers.protocol import audit_ids
@@ -16,7 +17,8 @@ def _compaction_event(name, proto, data):
 	PreCompact writes the snapshot only for the master session and prints the summary instructions (Claude Code uses a
 	PreCompact hook's stdout as instructions for the summary; Codex ignores plain stdout).
 	"""
-	T = _submod("context_tuning")
+	from smk.usage import context_tuning
+	T = for_master(context_tuning, _submod)
 	sid = str(data.get("session_id") or "")
 	if name == "PreCompact":
 		is_master, snap = common.compaction_snapshot(data)
@@ -52,11 +54,13 @@ def event_hook():
 		except Exception:
 			pass
 	if name == "PreCompact" and not P.hook_agent_id(data):
-		_submod("handover").auto_refresh(data)
+		from smk.upkeep import handover_render
+		for_master(handover_render, _submod).auto_refresh(data)
 	if name == "PreCompact" and P.protocol_has(proto, "precompact") and not data.get("agent_id"):
 		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: no compaction before the handover is rewritten
 		if reasons:
-			print(json.dumps({"decision": "block", "reason": _submod("precompact_guard").critical_text(reasons)}))
+			from smk.hooks import precompact_guard
+			print(json.dumps({"decision": "block", "reason": for_master(precompact_guard, _submod).critical_text(reasons)}))
 			return 0
 	if name in ("PreCompact", "PostCompact") and not data.get("agent_id"):
 		try:

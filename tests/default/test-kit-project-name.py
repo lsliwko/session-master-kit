@@ -50,7 +50,7 @@ class ProjectName(unittest.TestCase):
 		original = b"\xef\xbb\xbf// keep\r\n{\r\n\t// note\r\n\tanswer: 42,\r\n}\r\n"
 		self.settings.write_bytes(original)
 		self.assertEqual(self.store(), ("Signal Desk", str(self.settings)))
-		self.assertEqual(self.settings.read_bytes(), original.replace(b"{", b'{\r\n\t"project_name": "Signal Desk",', 1))
+		self.assertEqual(self.settings.read_bytes(), original.replace(b"{", b'{\r\n\t"schema": 1,\r\n\t"project_name": "Signal Desk",', 1))
 		self.assertEqual(P.load_config(str(self.project)), {"project_name": "Signal Desk", "answer": 42})
 
 	def test_remote_name(self):
@@ -58,7 +58,7 @@ class ProjectName(unittest.TestCase):
 		(self.project / "README.md").write_text("![Build][badge]\n================\n", encoding="utf-8")
 		self.remote('"host:team/remote_notes.git" # comment')
 		self.assertEqual(self.store(), ("Remote Notes", str(self.settings)))
-		self.assertEqual(json.loads(self.settings.read_bytes()), {"project_name": "Remote Notes"})
+		self.assertEqual(json.loads(self.settings.read_bytes()), {"schema": 1, "project_name": "Remote Notes"})
 
 	def test_worktree_remote_name(self):
 		"""A linked checkout uses its repository's common Git configuration."""
@@ -76,7 +76,7 @@ class ProjectName(unittest.TestCase):
 		legacy.parent.mkdir()
 		legacy.write_bytes(b'{"answer":42}')
 		self.assertEqual(self.store(), ("Field Notes", str(legacy)))
-		self.assertEqual(legacy.read_bytes(), b'{"project_name":"Field Notes","answer":42}')
+		self.assertEqual(legacy.read_bytes(), b'{"schema":1,"project_name":"Field Notes","answer":42}')
 		self.assertFalse(self.settings.exists())
 
 	def test_set_value_kept(self):
@@ -141,7 +141,7 @@ class ProjectName(unittest.TestCase):
 			self.assertEqual(run.stdout.count("Stored project name"), count, run.stdout)
 			if count:
 				self.assertIn("Stored project name 'Field Notes'. Change project_name in %s." % self.settings, run.stdout)
-		self.assertEqual(json.loads(self.settings.read_bytes()), {"project_name": "Field Notes"})
+		self.assertEqual(json.loads(self.settings.read_bytes()), {"schema": 1, "project_name": "Field Notes"})
 
 	def test_upgrade_with_live_master(self):
 		"""An upgrade changes the displayed version immediately and leaves legacy settings intact on claim."""

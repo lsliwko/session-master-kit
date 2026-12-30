@@ -32,13 +32,25 @@ def refuse_others():
 		raise KitError("Script buttons need the ledger. Run master.py ledger-import first.")
 
 
+def _local(actions, key):
+	"""Resolve stored project paths for the local runner. Legacy absolute paths stay unchanged."""
+	if not actions or all(os.path.isabs(a["path"]) for a in actions):
+		return actions
+	from smk.ledger import chat
+	try:
+		root = os.path.realpath(chat.picture_root(key))
+	except KitError:
+		return actions	# view only. The runner requires a registered project.
+	return [dict(a, path=os.path.normpath(os.path.join(root, a["path"]))) for a in actions]
+
+
 def of(events, n):
 	"""The buttons of question N: the list of its last `script` event."""
-	found = []
+	found = {}
 	for ev in events:
 		if ev.get("kind") == "q" and ev.get("event") == "script" and str(ev.get("id")) == str(n):
-			found = ev.get("actions") or []
-	return found
+			found = ev
+	return _local(found.get("actions") or [], found.get("project_id", "home"))
 
 
 def attach(n, actions):
@@ -63,7 +75,9 @@ def attached(n, actions):
 
 def _read_back(n, actions):
 	"""The buttons of question N as the ledger now holds them are the ACTIONS asked for, and their scripts can run."""
-	stored = of(store.ledger_events(False), n)
+	events = store.ledger_events(False)
+	stored = of(events, n)
+	actions = _local(actions, store.project_ids(events).get(("q", str(n)), "home"))
 	fields = ("label", "path", "args", "sha256")
 	if [[a.get(f) for f in fields] for a in stored] != [[a.get(f) for f in fields] for a in actions]:
 		raise KitError(f"Q{n}: the stored script buttons differ from the ones asked for. Attach them again with q-action {n}.")
@@ -84,12 +98,17 @@ def check_skipped(n, reason):
 	append.ledger_append([{"kind": "q", "id": n, "event": "button_check_skipped", "reason": reason}])
 
 
-def chat_line(n, run_id, text):
+def chat_line(n, run_id, rec, text):
 	"""Add the one line of run RUN_ID to the chat of question N; the turn and the revision stay as they are."""
 	for ev in store.ledger_events(False):
 		if ev.get("event") == "script_result" and ev.get("script_run") == run_id:
 			return
-	append.ledger_append([{"kind": "q", "id": n, "event": "script_result", "script_run": run_id, "text": text}])
+	from datetime import datetime, timezone
+	started = datetime.fromtimestamp(rec["started"], timezone.utc).isoformat()
+	ended = datetime.fromtimestamp(rec["ended"], timezone.utc).isoformat()
+	append.ledger_append([dict(kind="q", id=n, event="script_result", script_run=run_id, text=text,
+	                           started=started, ts=ended, action=rec["action"], status=rec["status"],
+	                           exit=rec.get("exit"), note=rec.get("note", ""))])
 
 
 def state(events, n):

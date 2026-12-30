@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.project import config as project_config
@@ -92,7 +93,7 @@ def _recorded_fence_token():
 	files, the inbox, the plugins' state, the JSONL ledgers next to the task ledger, and the archives. Reads the raw bytes, so a damaged
 	file counts too; an unreadable file is skipped."""
 	state = glob.escape(os.path.dirname(os.path.abspath(FENCE_FILE)))
-	docs = glob.escape(os.path.dirname(os.path.abspath(_submod("ledger").ledger_path())))
+	docs = glob.escape(os.path.dirname(os.path.abspath(access.current(_submod).ledger_path())))
 	top = 0
 	for pattern in (glob.escape(LOCK) + "*", os.path.join(state, "*.json"), os.path.join(state, "master-inbox*.jsonl"),
 	                os.path.join(state, "archive", "*.jsonl"), os.path.join(state, "plugins", "*", "*.json"),

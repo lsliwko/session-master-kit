@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.14.1** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
+**Version 15.15.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Quick start](#quick-start) · [Handoff](#what-happens-on-handoff) · [Dashboard](#dashboard) · [Providers](#supported-agents) · [Privacy](#data-privacy-and-limits) · [Engineering](#engineering) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -259,7 +259,7 @@ For periodic work, register `api.on("loop_tick", callback, interval_seconds=300)
 - **Standard library only.** Zero runtime package dependencies and no reliance on Git or Node.js.
 - **Append-only ledger.** Tasks and questions append to a JSONL ledger, and Markdown files are generated views of it.
 - **Atomic state writes.** JSON files replace atomically under file locks, and damaged records are preserved rather than silently overwritten.
-- **Modular providers.** One module per host under `session-master-kit/providers/` ([how to add a provider](INSTRUCTIONS.md#how-to-add-a-provider)).
+- **Modular providers.** One module per host under `session-master-kit/smk/providers/` ([how to add a provider](INSTRUCTIONS.md#how-to-add-a-provider)).
 - **Tested updates.** Upgrades test new files in a temporary project and roll back on failure.
 - **CI and test packs.** Smoke, default, and integration packs live in `tests/`. GitHub Actions runs smoke checks on Ubuntu (Python 3.12 and 3.15) and Windows (Python 3.12), plus optional `macos-smoke.yml` (Python 3.12). See [test suites](INSTRUCTIONS.md#test-suites).
 
@@ -277,7 +277,7 @@ macOS, Linux, or Windows 10/11 with Python 3.12 or newer and at least one suppor
 | `session-master-kit/` | Folder installed into target projects |
 | `session-master-kit/master.py`, `dashboard.py` | [Command dispatch](ARCHITECTURE.md#how-a-command-runs) and [dashboard server](ARCHITECTURE.md#dashboard) |
 | `session-master-kit/smk/` | [Package layout](ARCHITECTURE.md#layers) |
-| `session-master-kit/providers/`, `templates/` | Host integrations and rule, brief, handover, and hook templates |
+| `session-master-kit/smk/providers/`, `templates/` | Host integrations and rule, brief, handover, and hook templates |
 | `examples/`, `benchmark/`, `tests/` | Example plugins and hooks, benchmark scripts, and test suites |
 
 </details>

@@ -111,11 +111,11 @@ def ready_lines(lines, pattern):
 	return out
 
 
-def report_of(entry):
-	"""The DONE / QUESTIONS / BLOCKED lines of the run's final report and its path, or ""."""
+def report_paths(entry):
+	"""Current report paths, newest first. A follow-up can reuse a work folder."""
 	work = entry.get("work_dir")
 	if not work:
-		return ""
+		return []
 	found = []
 	for name in ("report.md", "final.md"):
 		path = os.path.join(work, name)
@@ -124,9 +124,39 @@ def report_of(entry):
 				found.append((os.path.getmtime(path), path))
 		except OSError:
 			pass
-	if not found:
+	return [path for _, path in sorted(found, reverse=True)]
+
+
+def completion(entry, lines):
+	"""Latest status per file and nonempty reports. An explicit failure or handoff takes precedence over DONE."""
+	reports = {}
+	for path in report_paths(entry):
+		with open(path, encoding="utf-8", errors="replace") as f:
+			text = f.read()
+		if text.strip():
+			reports[path] = text
+	done = None
+	for source in [lines] + [text.splitlines() for text in reports.values()]:
+		status, fence = None, None
+		for line in source:
+			if line.lstrip().startswith(("```", "~~~")):
+				marker = line.lstrip()[:3]
+				fence = None if marker == fence else fence or marker
+			elif not fence and STATUS.match(line):
+				status = line
+		if status and STATUS.match(status)[1].upper() in ("FAILED", "HANDOFF", "PARTIAL", "BLOCKED", "CANCELLED", "STOPPED"):
+			return status.strip(), reports
+		if status == "STATUS: DONE":
+			done = status
+	return done, reports
+
+
+def report_of(entry):
+	"""The DONE / QUESTIONS / BLOCKED lines of the run's final report and its path, or ""."""
+	paths = report_paths(entry)
+	if not paths:
 		return ""
-	path = max(found)[1]
+	path = paths[0]
 	try:
 		with open(path, "rb") as f:
 			text = f.read(TAIL).decode("utf-8", "replace")
@@ -302,6 +332,14 @@ class Watch:
 				text = head + "process gone without a STATUS line%s" % ("" if rc is None else " (exit %s)" % rc) \
 					+ ("\n  last line: " + _shown(before) if before else "")
 				kind = "alarm"
+				if ended and rc == 0:
+					try:
+						status, reports = completion(e, lines)
+						if reports and status in (None, "STATUS: DONE"):
+							text = head + (status or "report written, no standalone STATUS: DONE") + " (exit 0)"
+							kind = "end"
+					except OSError:
+						pass
 			text += report_of(e) + (self.stopped_by(e) if self.stopped_by else "")
 			if left:
 				text += "\n  %d message(s) of the master never reached it (master.py agent-tell %s --list)" % (left, job)

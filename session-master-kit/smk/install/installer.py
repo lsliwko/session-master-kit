@@ -16,7 +16,9 @@ import time
 from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 
-from smk.base import timefmt
+from smk.base.binding import for_master
+from smk.ledger import access
+from smk.base import state_files, timefmt
 from smk.base import platform_compat as PC
 from smk.base import side_files
 from smk.project import folders
@@ -158,6 +160,12 @@ def copy_rank(rel):
 	"""Position of the kit file REL in an update: 0 the package smk, 1 the loader of the package, 2 other modules and data, 3 entry files,
 	4 VERSION (programs that watch it restart once everything else is in place). Automatic recovery goes through the ranks backwards."""
 	rel = rel.replace(os.sep, "/")
+	if rel == "smk/ledger/topic_files.py":
+		return -2	# question_topics imports these helpers
+	if rel in ("smk/agents/brief_files.py", "smk/base/binding.py", "smk/ledger/access.py", "smk/ledger/question_topics.py"):
+		return -1	# publish new import targets before their callers
+	if rel == "smk/providers/__init__.py":
+		return 1	# publish the registry interface only after its adapters and compatibility helpers
 	if rel.startswith("smk/"):
 		return 0
 	return 1 if rel == "kit_loader.py" else 4 if rel == "VERSION" else 3 if rel in ENTRY_FILES else 2
@@ -225,40 +233,17 @@ _SEQ = itertools.count()
 
 def _temp_name(path):
 	"""A new name for a temporary file that is moved over PATH; side_files.clean_temps knows such names."""
-	return "%s.tmp.%d.%d.%d" % (os.path.join(PC.state_files().temp_folder(path), os.path.basename(path)), os.getpid(), time.time() * 1e6, next(_SEQ))
+	return state_files.temp_name(path, _SEQ)
 
 
 def _stage(path, data, mode=None):
 	"""Write DATA to a temporary file and return its name; the caller replaces PATH with it (see _atomic_write)."""
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = _temp_name(path)
-	try:
-		with open(tmp, "wb") as f:
-			f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
-		if mode is not None:
-			PC.apply_mode(tmp, mode)
-	except BaseException:
-		if os.path.exists(tmp):
-			os.unlink(tmp)
-		raise
-	return tmp
+	return state_files.write_file(path, data, fsync=False, mode=mode, stage=True, installer_temp=_temp_name)
 
 
 def _atomic_write(path, data, mode=None):
 	"""Write DATA (bytes or text) to PATH through a temporary file and replace, optionally setting the file mode."""
-	os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-	tmp = _temp_name(path)
-	try:
-		with open(tmp, "wb") as f:
-			f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
-		if mode is not None:
-			PC.apply_mode(tmp, mode)
-		PC.replace_atomic(tmp, path)
-	except BaseException:
-		if os.path.exists(tmp):
-			os.unlink(tmp)
-		raise
-
+	state_files.write_file(path, data, fsync=False, mode=mode, installer_temp=_temp_name)
 
 
 # Project-level takeover instructions are generated at provider-native skill locations where
@@ -527,7 +512,7 @@ def _restart_watcher(target, dest, states, dry):
 	"""Replace a running index watcher of TARGET, which keeps the old code by itself; say so, with the way by hand, when that fails."""
 	def record(st):
 		"""The saved record of the watcher of the state folder ST."""
-		return PC.state_files().read_json(os.path.join(st, "rag-index-watch.json"), {}, dict)
+		return state_files.read_json(os.path.join(st, "rag-index-watch.json"), {}, dict)
 
 	def live(rec):
 		"""True while the process of the record REC runs."""
@@ -579,6 +564,7 @@ def running_processes(target, dry=True):
 		found = kc._running_dashboard(dest, target, states)
 		if found:
 			port, pid = found
+			print("WARNING: Stop the dashboard and all older writers before saving any version 3 data. Restart them with the updated kit.", file=sys.stderr)
 			try:
 				import urllib.request
 				with urllib.request.urlopen("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as r:
@@ -596,6 +582,7 @@ def running_processes(target, dry=True):
 	rec = next((r for r in (M._read_state_json(os.path.join(st, "plugins", "task_progress", "task-loop.pid.json"), dict) for st in states) if r), {})
 	pid = rec.get("pid")
 	if isinstance(pid, int) and not isinstance(pid, bool) and PC.pid_alive(pid) and "task-loop" in (PC.command_line_of(pid) or ""):
+		print("WARNING: Stop the old task loop before writing version 3 data.", file=sys.stderr)
 		print("task loop (pid %d): a loop of kit version %d.%d.%d or newer restarts itself with the new code, an older one keeps the old code until it is restarted by the master session: python3 -I %s task-loop stop, then python3 -I %s task-loop start"
 		      % ((pid,) + _SELF_RESTART_FROM + (master, master)))
 
@@ -886,10 +873,10 @@ def _seed_provider_settings(project, dry=False, hosts=()):
 	rules = {pid: dict(_PM.provider(pid).DEFAULT_RULE) for pid in ("claude", "gpt", "gemini", "opencode", "copilot")}
 	# Use the shipped tier tables before any machine-local model selection.
 	tiers = {pid: type(_PM.provider(pid)).TIERS for pid in ("gpt", "gemini", "opencode", "copilot")}
-	settings = dict(follow_master_only=False, enabled_providers=enabled, provider_rules=rules, model_tiers=tiers,
+	settings = dict(schema=1, follow_master_only=False, enabled_providers=enabled, provider_rules=rules, model_tiers=tiers,
 	                quota_thresholds=dict(provider_quota.DEFAULT_THRESHOLDS),
 	                ollama_embed_model=embedding_model({}))
-	with PC.state_files().locked(str(path)):
+	with state_files.locked(str(path)):
 		if not os.path.lexists(path):
 			_atomic_write(str(path), json.dumps(settings, indent=2) + "\n")
 			print(f"Providers: enabled {', '.join(enabled)} in {path}")
@@ -923,8 +910,9 @@ def _choose_favicon(target, dest, dry=False):
 				if not isinstance(values, dict):
 					raise ValueError("the configuration file is not an object")
 				new = project_config.insert_first_field(text, values, "dashboard", {"favicon": choice})
+				new = project_config.versioned(new, dict(values, dashboard={"favicon": choice}))
 			else:
-				new = '{\n\t"dashboard": { "favicon": %s }\n}\n' % json.dumps(choice)
+				new = '{\n\t"schema": 1,\n\t"dashboard": { "favicon": %s }\n}\n' % json.dumps(choice)
 			_atomic_write(path, new)
 			print("Dashboard icon: %s saved as dashboard.favicon in %s (restart the dashboard; browsers may keep the old icon for a day)" % (choice, path))
 		else:
@@ -1006,7 +994,7 @@ def _seed_list_places(project, dry=False):
 			print("Lists: would put the question and task lists below docs/tasks/, saved in " + path)
 			return
 		questions, tasks = "docs/tasks/open-questions.md", "docs/tasks/open-tasks.md"
-		settings = {"docs_first": True,	# the check of the rule "agents read the docs first" is on for a new project
+		settings = {"schema": 1, "docs_first": True,	# the check of the rule "agents read the docs first" is on for a new project
 		            "git_guard": True,	# agents only read
 		            "plugins": {"project_checks": {name: True for name in ("links", "loose_files", "large_files", "line_ends",
 		                                                                  "rule_checks", "demo_install")}},
@@ -1053,7 +1041,7 @@ def _install_checked(target, dest, prune, self_test, marker, hosts=()):
 				if recover:
 					upgrade.restore()
 				if upgrade.needed():
-					M._submod("ledger")
+					access.current(M._submod)
 				else:
 					upgrade = None
 			else:
@@ -1117,7 +1105,8 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project, hos
 		from smk.install import kit_files
 		kit_files.save_changed(dest, M.KIT_DIR, new)
 		_copy_kit(dest, prune=prune, retire=retire)
-		failed = M._submod("install_check").run(dest, kit_payload(dest)) if self_test else []
+		from smk.install import install_check
+		failed = for_master(install_check, M._submod).run(dest, kit_payload(dest)) if self_test else []
 		if self_test and not failed:
 			print("self-test: the installed kit works")
 		if not failed and upgrade:
@@ -1395,6 +1384,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		kit_files.save_changed(dest, M.KIT_DIR, kit_payload(), dry=True)
 		_copy_kit(dest, True, prune)
 	else:
+		if os.path.isfile(os.path.join(dest, "master.py")):
+			print("WARNING: Drain jobs and stop older sessions, services and hooks on every machine before updating. A cached older writer can damage a version 3 ledger.", file=sys.stderr)
 		had_temp = os.path.lexists(os.path.join(target, folders.TEMP))
 		PC.TEMP_PLACE = folders.temp_place([target])	# from now on this process writes into TARGET
 		folder = None
@@ -1421,7 +1412,8 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 		if code:
 			return code
 		if folder:
-			M._submod("machine_runs").register_project(target, folder)
+			from smk.jobqueue import machine_runs
+			for_master(machine_runs, M._submod).register_project(target, folder)
 	upgrade = _project_upgrade(target, dest)
 	if dry:
 		if not kit_payload(dest):
@@ -1594,6 +1586,8 @@ def migrate(src=None, update_settings=False, dry=False):
 			d = M.P.json5_load(p)
 			if not isinstance(d, dict):
 				raise ValueError("expected a configuration object")
+			from smk.base import local_rows
+			local_rows.check(d, p)
 			merged.update(d)
 		except Exception as ex:
 			if p == new_cfg_path:
@@ -1622,7 +1616,7 @@ def migrate(src=None, update_settings=False, dry=False):
 		                                      os.path.relpath(new_cfg_path, M.PROJECT).replace(os.sep, "/"))))
 		if not dry:
 			backup(new_cfg_path)
-			_atomic_write(new_cfg_path, json.dumps(merged, indent=2) + "\n")
+			_atomic_write(new_cfg_path, json.dumps(dict(merged, schema=1), indent=2) + "\n")
 			for p in old_cfgs:
 				backup(p)
 				os.remove(p)
@@ -1842,7 +1836,7 @@ def _save_hooks(path, original, data):
 		"""Give the new file the permissions of the old one before it takes its place."""
 		os.chmod(tmp, mode)
 		PC.replace_atomic(tmp, target)
-	PC.state_files().write_file(str(path), data, replace=replace)
+	state_files.write_file(str(path), data, replace=replace)
 	return None if original is None else kept
 
 
@@ -1994,7 +1988,8 @@ def _ask_system_optimisations(root, dest, assume_yes):
 		print("System optimisations: low-impact, reversible measures on the kit's own work and copies folders only "
 		      "(cache tag file, Time Machine exclusion on macOS, not-indexed flag on Windows, disk-space warning). See: master.py optimize --list")
 		answer = input("Apply them at every session start? [y/N] ").strip().lower() in ("y", "yes")
-		M._submod("system_optimisations").record_choice(state, answer)
+		from smk.upkeep import system_optimisations
+		for_master(system_optimisations, M._submod).record_choice(state, answer)
 	except (OSError, ValueError, EOFError) as ex:
 		print("system optimisations: not changed (%s)" % ex)
 

@@ -7,6 +7,8 @@ import sys
 import time
 import types
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import reviewers
@@ -41,7 +43,7 @@ def _brief_tasks(job, tasks):
 	if named and not set(named).issubset(selected):
 		raise KitError("Job task prefix disagrees with --task. Supply a label or matching task numbers.")
 	if selected:
-		ledger = _submod("ledger")
+		ledger = access.current(_submod)
 		opened = ledger.t_load()[1]
 		for n in selected:
 			ledger.t_find(n, opened)
@@ -59,17 +61,18 @@ def _brief_provider(provider, tasks):
 	provider = provider or processes.session_provider() or P.env_provider_hint() or (master_lock.read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	if provider not in P.PROVIDERS:
 		raise KitError("Unknown provider: " + str(provider))
-	warning = _submod("provider_quota").login_warning(home.STATE, provider)
+	from smk.usage import provider_quota
+	warning = for_master(provider_quota, _submod).login_warning(home.STATE, provider)
 	if warning:
 		raise KitError(f"{provider}: {warning}")
 	bound = None
 	if tasks and len(tasks) > 1:	# the bindings of all tasks are read once
-		_submod("ledger")
+		access.current(_submod)
 		from smk.ledger import archive, places
 		if places.ledger_mode():
 			bound = archive.task_only_providers()
 	for n in tasks or ():	# a task bound to one provider (t-set --only-provider) is briefed only for that provider, and only while it is usable
-		ok, why = _submod("ledger").task_provider_check(n, provider, None if bound is None else bound.get(n, ""))
+		ok, why = access.current(_submod).task_provider_check(n, provider, None if bound is None else bound.get(n, ""))
 		if not ok:
 			raise KitError(why)
 	return provider
@@ -79,7 +82,8 @@ def _brief_rule_kinds(kind, key=None):
 	"""Master and design briefs read the full rules when these roles have no rule tags."""
 	if kind is None:
 		return None
-	rules = _submod("hard_rules")
+	from smk.agents import hard_rules
+	rules = for_master(hard_rules, _submod)
 	if kind.lower() in ("master", "design") and kind.lower() not in rules.known_kinds() and rules.areas(key) is None:
 		return None
 	if kind.lower() == "text" and "text" not in rules.known_kinds() and "story" in rules.known_kinds():
@@ -93,7 +97,8 @@ LOW_INSTRUCTIONS = []	# lines quoting the low-reserve instructions of the provid
 def _recommend_brief(provider, model, tasks, kind, previous=None):
 	"""Select a provider and model within task bindings, tier constraints and cached quota, with evidence for the first kind."""
 	kind = (kind or "").lower() or (registry.task_category(tasks) if tasks else None) or ""
-	review = _submod("agent_context").is_review(kind)
+	from smk.agents import agent_context
+	review = for_master(agent_context, _submod).is_review(kind)
 	kind = kind.split(",")[0] or None
 	protected = kind in ("design", "master")
 	allowed = reviewers.reviewers() if review else None
@@ -101,7 +106,7 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 	if allowed is not None and not protected:
 		LOW_INSTRUCTIONS[:] = []
 		chosen = provider or P.infer_provider_from_model(model or "") or reviewers.pick(strict=False,
-			usable=lambda name: next((why for ok, why in (_submod("ledger").task_provider_check(n, name) for n in tasks or ()) if not ok), None))
+			usable=lambda name: next((why for ok, why in (access.current(_submod).task_provider_check(n, name) for n in tasks or ()) if not ok), None))
 		try:
 			reviewers.check("review", chosen, model)
 		except ValueError as exc:
@@ -117,7 +122,8 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 			raise KitError(str(exc))
 	master = processes.session_provider() or P.env_provider_hint() or (master_lock.read_lock() or {}).get("provider") or P.DEFAULT_PROVIDER
 	settings = P.saved_settings(home.STATE, home.CONFIG)
-	pq = _submod("provider_quota")
+	from smk.usage import provider_quota
+	pq = for_master(provider_quota, _submod)
 	notes = []
 	order, quotas = ([provider], {}) if provider else pq.cached_order(home.STATE, home.CONFIG, settings, master, kind=kind, notes=notes)
 	LOW_INSTRUCTIONS[:] = [n for n in notes if "low-reserve instructions: " in n]
@@ -129,7 +135,7 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 		if target:
 			order = [p for p in order if p == target or model in tiers[p].values()]
 	if tasks:
-		only = _submod("ledger").task_only_providers()
+		only = access.current(_submod).task_only_providers()
 		order = [p for p in order if all(not only.get(n) or only[n] == p for n in tasks)]
 	if allowed is not None:
 		order = [p for p in order if p in allowed]
@@ -145,7 +151,8 @@ def _recommend_brief(provider, model, tasks, kind, previous=None):
 		raise KitError("brief: no eligible provider with quota remaining for this job" + "".join(f"\n  {n}" for n in notes))
 	if provider:
 		return provider, request
-	feedback = _submod("model_feedback")
+	from smk.usage import model_feedback
+	feedback = for_master(model_feedback, _submod)
 	project = ((home.PROJECTS.selected or "home") if home.PROJECTS else None)
 	table, label = feedback.project_table(kind, project) if kind else ([], "")
 	rows = feedback.supported(table)
@@ -199,7 +206,7 @@ def _brief_model(job, model, provider, reason, tasks, register, effort=None, *, 
 			raise KitError("Top and deep sub-agents need --task N[,N] for the justification")
 		if register:
 			# Check the whole group before writing. Use normal master-fenced ledger writes.
-			ledger = _submod("ledger")
+			ledger = access.current(_submod)
 			known = {ev.get("id") for ev in ledger.ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
 			if any(n not in known for n in tasks):
 				raise KitError("Each top or deep sub-agent task must exist in the task ledger")
@@ -363,7 +370,8 @@ def _brief_copy_text(job, path, source=None):
 
 def _brief_make_copy(job, wdir, source, default, max_bytes, retry, locked=False):
 	"""Create or reuse the registered copy before saving the brief or task."""
-	copies = _submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, _submod)
 	try:
 		if not locked:
 			os.makedirs(home.STATE, exist_ok=True)
@@ -400,7 +408,8 @@ def _job_project(job, tasks=None):
 
 def copy_prewarm(jobs, source=None):
 	"""Prepare the copies of final job names without creating tasks, briefs or agent registrations."""
-	copies = _submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, _submod)
 	prepared = []
 	for job in jobs:
 		workdirs.check_job_name(job)
@@ -415,7 +424,8 @@ def copy_prewarm(jobs, source=None):
 	if source and not os.path.isdir(source):
 		raise KitError(f"copy-prewarm: source {source} is not a folder")
 	for job, default in dict.fromkeys(prepared):
-		previous = _submod("agent_messages")._entry(job) or {}
+		from smk.agents import agent_messages
+		previous = for_master(agent_messages, _submod)._entry(job) or {}
 		wdir = workdirs.make_work_dir(job, previous.get("work_dir"), key=_job_project(job))
 		path, _ = _brief_make_copy(job, wdir, source, default, None, None)
 		print(f"ready: {job} -> {path}")
@@ -429,7 +439,8 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	of the original brief. With REGISTER the successor replaces the registry entry and a line in the status file ends the handoff state.
 	"""
 	workdirs.check_job_name(job)
-	context = _submod("agent_context")
+	from smk.agents import agent_context
+	context = for_master(agent_context, _submod)
 	manual = context.manual_limit(context_limit)
 	old = next((e for e in reversed(running.read_procs()) if e.get("kind") == "agent" and job in (e.get("agent"), e.get("agent_id"))), {})
 	job = old.get("agent") or job
@@ -493,11 +504,14 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 			effort = P.validate_effort(provider, model, effort if effort is not None else old.get("brief_effort", prior[1] if prior else ""))
 		except ValueError as exc:
 			raise KitError(str(exc))
-	rules = _submod("hard_rules").rules_file()
+	from smk.agents import hard_rules as hard_rules_module
+	hard_rules = for_master(hard_rules_module, _submod)
+	rules = hard_rules.rules_file()
 	if key != "home":
-		rules = _submod("hard_rules").rules_path(key)
+		rules = hard_rules.rules_path(key)
 		status = spath
-	copies = _submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, _submod)
 	copy = (copies.read_registry().get(job) or {})
 	copy_path = copy.get("path")
 	text = CONTINUE_BRIEF.format(
@@ -515,8 +529,8 @@ def brief_continue(job, model=None, owner=None, register=True, tasks=None, provi
 	limit = context.choose(provider, model, tasks, kind, manual, old.get("context_limit") or P.brief_context_limit(first), context_reason)
 	text = _brief_context_text(text, provider, model, limit)
 	if kinds:
-		text = _submod("hard_rules").brief_text(text, kinds, key=key)
-	if _submod("agent_context").is_review(kind):
+		text = hard_rules.brief_text(text, kinds, key=key)
+	if context.is_review(kind):
 		text = review_run.with_line(text)
 	if key != "home":
 		text = home.PROJECTS.instructions(key) + text
@@ -558,7 +572,8 @@ def _brief_parse(a):
 	context_limit, continues, job, kind, register_only, repo, retry, tasks, write = a.context_limit, a.continues, a.job, a.kind, a.register_only, a.repo, a.retry, a.tasks, a.write
 	workdirs.check_job_name(job)
 	retry = retry or [job]
-	context = _submod("agent_context")
+	from smk.agents import agent_context
+	context = for_master(agent_context, _submod)
 	manual = context.manual_limit(context_limit)
 	label, tasks = _brief_tasks(job, tasks)
 	key = registry.project_for_tasks(tasks) if home.PROJECTS else "home"
@@ -596,7 +611,7 @@ def _template_path(key):
 def _brief_decide(a):
 	"""Decide tasks, job name, rule kinds, template, provider, model, work folder and copy (registers the task and the model)."""
 	copy, effort, job, key, kind, kinds, label, model, no_work_dir, provider, reason, register, register_only, repo, retry, tasks, work_dir = a.copy, a.effort, a.job, a.key, a.kind, a.kinds, a.label, a.model, a.no_work_dir, a.provider, a.reason, a.register, a.register_only, a.repo, a.retry, a.tasks, a.work_dir
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	project = key if home.PROJECTS else None
 	if register and not tasks:
 		existing = ledger._brief_task_number(ledger.t_load()[1], label, ledger._project_arg(project))
@@ -640,10 +655,12 @@ def _brief_decide(a):
 	def prepare_copy(name, locked=False):
 		"""Use the final job name for both the work folder and the copy registry."""
 		nonlocal wdir, copy_paths
-		copies = _submod("copies")
+		from smk.copies import copies as copies_module
+		copies = for_master(copies_module, _submod)
 		if not copies.JOB_NAME.fullmatch(name):
 			raise KitError(f"brief: invalid copy job name {name!r}")
-		previous = _submod("agent_messages")._entry(name) or {}
+		from smk.agents import agent_messages
+		previous = for_master(agent_messages, _submod)._entry(name) or {}
 		try:
 			wdir = workdirs.make_work_dir(name, work_dir or previous.get("work_dir"), key=_job_project(name, tasks))
 		except OSError as ex:
@@ -661,7 +678,8 @@ def _brief_decide(a):
 			a.reservation.update(agent=name, provider=provider, model=model)
 			if effort is not None:
 				a.reservation["effort"] = effort
-			job_kind = kinds[0] if kinds else kind or _submod("reporting").infer_category([name], label)
+			from smk.usage import reporting
+			job_kind = kinds[0] if kinds else kind or for_master(reporting, _submod).infer_category([name], label)
 			if job_kind:
 				a.reservation["agent_kind"] = job_kind
 			return a.reservation
@@ -699,7 +717,9 @@ def _earlier_orders(key, tasks, ledger):
 def _brief_fill(a):
 	"""Fill the template with job, paths, rules, model, effort, context limit, earlier status files and pitfalls."""
 	board, compact, context, continues, copy_paths, display, effort, job, key, kind, kinds, label, ledger, manual, model, provider, repo, tasks, template, wdir = a.board, a.compact, a.context, a.continues, a.copy_paths, a.display, a.effort, a.job, a.key, a.kind, a.kinds, a.label, a.ledger, a.manual, a.model, a.provider, a.repo, a.tasks, a.template, a.wdir
-	rules = _submod("hard_rules").rules_name(key) if key != "home" else _submod("hard_rules").rules_file()
+	from smk.agents import hard_rules
+	rules_module = for_master(hard_rules, _submod)
+	rules = rules_module.rules_name(key) if key != "home" else rules_module.rules_file()
 	b = template.replace("docs/hard-rules.md", rules)
 	if compact:
 		b = b.replace("<work directory>", wdir or "none")
@@ -713,7 +733,7 @@ def _brief_fill(a):
 		b = re.sub(r"<absolute path of [^\n<>]*(?:<[^\n<>]*>[^\n<>]*)*?/agents/" + re.escape(job) + ">", lambda _m: wdir, b)
 		print(f"# master.py brief: work dir {wdir}", file=sys.stderr)
 	if kinds:
-		b = _submod("hard_rules").brief_text(b, kinds, absolute=bool(repo), key=key)
+		b = rules_module.brief_text(b, kinds, absolute=bool(repo), key=key)
 	if repo:	# T80: brief for work in ANOTHER repo/worktree; status file, registry and hard rules stay in this (coordination) project
 		repo = os.path.abspath(os.path.expanduser(repo))
 		if not os.path.isdir(repo):
@@ -768,7 +788,8 @@ def _brief_fill(a):
 	if compact:
 		b = b.replace("<task details>", _text_brief_tasks(ledger, tasks, label), 1)
 		left.remove("<task details>")
-	if _submod("agent_context").is_review(kind):
+	from smk.agents import agent_context
+	if for_master(agent_context, _submod).is_review(kind):
 		b = review_run.with_line(b)
 	if a.search_tasks and not a.register_only:
 		b += _earlier_orders(key, tasks, ledger)
@@ -905,7 +926,8 @@ def _brief_file(job, entry):
 def brief_check(job, path=None):
 	"""Read the selected brief and exit 1 if it is missing or still has template placeholders."""
 	workdirs.check_job_name(job)
-	entry = _submod("agent_messages")._entry(job) or {}
+	from smk.agents import agent_messages
+	entry = for_master(agent_messages, _submod)._entry(job) or {}
 	bpath = os.path.abspath(os.path.expanduser(path)) if path else entry.get("brief_path") or _brief_file(job, entry)
 	try:
 		with open(bpath, encoding="utf-8-sig") as f:
@@ -939,7 +961,8 @@ def brief_launch(job, path=None, provider=None, length=None):
 	bpath, text, entry = brief_check(job, path)
 	_, tasks = _brief_tasks(job, entry.get("tasks"))
 	kinds = _launch_kinds(text)
-	review = "review" if any(_submod("agent_context").is_review(k) for k in (kinds, entry.get("job_kind"))) else None
+	from smk.agents import agent_context
+	review = "review" if any(for_master(agent_context, _submod).is_review(k) for k in (kinds, entry.get("job_kind"))) else None
 	provider = provider or entry.get("provider")
 	if review and not provider and reviewers.reviewers() is not None:
 		provider = reviewers.pick(strict=False)
@@ -964,7 +987,8 @@ def brief_launch(job, path=None, provider=None, length=None):
 	reviewers.name_warning(job, review or kinds or entry.get("job_kind"))
 	model, _, effort = _brief_model(job, requested, provider, reason, tasks, False, hint[1] if hint else None)
 	text, limit = _brief_run_context(text, provider, model, entry.get("context_limit"))
-	rules = _submod("hard_rules")
+	from smk.agents import hard_rules
+	rules = for_master(hard_rules, _submod)
 	text = rules.launch_line(text, entry.get("project_id") or "home", None, rules.task_texts(tasks)) + text
 	if not limit and P.safe_int(os.environ.get("CONTEXT_CAP_TOKENS"), 0) <= 0:
 		need, need_tier, _ = P.requires_context_limit(provider, model, P.saved_settings(home.STATE, home.CONFIG), home.CONFIG)
@@ -977,7 +1001,8 @@ def brief_launch(job, path=None, provider=None, length=None):
 	# the launcher and a continuation read it from the entry; an unknown kind stays open for agent-run --kind
 	saved_length = size if length or kinds or entry.get("job_kind") or entry.get("length") else None
 	tiers = P.model_tiers(home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))
-	tier = _submod("context_tuning").model_tier(model, provider, tiers)
+	from smk.usage import context_tuning
+	tier = for_master(context_tuning, _submod).model_tier(model, provider, tiers)
 	description = " ".join([*(f"T{n}" for n in tasks), job])
 	inp = dict(subagent_type="general-purpose", description=description, prompt=text, model=model)
 	if effort and provider == "claude":

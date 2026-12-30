@@ -6,6 +6,7 @@ import re
 import sys
 import time
 
+from smk.ledger import access
 from smk.agents.state import continued_by_name
 from smk.base import once
 from smk.base import reuse
@@ -78,7 +79,7 @@ def _task_owner(tasks):
 def _owners():
 	"""Project of each ledger item, read again only for a changed ledger file."""
 	global _OWNERS
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	path = ledger.ledger_path()
 	try:
 		s = os.stat(path)

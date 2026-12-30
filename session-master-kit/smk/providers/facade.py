@@ -1,8 +1,7 @@
-"""Module class of providers/__init__.py: a name assigned to or deleted from the registry module also reaches the modules of this package that hold it,
-so a patch on the registry is seen by every function that uses the name."""
+"""Assignments and deletions on the registry reach every helper that uses the name."""
 import types
 
-from smk.providers.view import loaded
+from .view import loaded
 
 
 def _holders(name):
@@ -13,7 +12,7 @@ def _holders(name):
 
 
 class Registry(types.ModuleType):
-	"""The module providers/__init__.py: assignments and deletions go to the owner modules as well."""
+	"""Assignments and deletions on smk.providers reach the modules that use the name."""
 
 	def __setattr__(self, name, value):
 		"""Assign NAME here and in every module that holds it."""
@@ -29,6 +28,6 @@ class Registry(types.ModuleType):
 
 
 def attach(module):
-	"""Make MODULE (the module object of providers/__init__.py) a Registry."""
+	"""Make the package a Registry."""
 	if type(module) is types.ModuleType:
 		module.__class__ = Registry

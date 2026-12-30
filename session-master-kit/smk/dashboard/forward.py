@@ -136,4 +136,5 @@ def reset():
 
 def main(argv=None):
 	"""Command line entry point of dashboard.py."""
-	return importlib.import_module("smk.dashboard.server").main(argv)
+	from smk.dashboard import server
+	return server.main(argv)

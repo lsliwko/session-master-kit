@@ -11,11 +11,14 @@ def _merged_threads(threads, events):
 	if not links:
 		return
 	when = {int(ev["id"]): ev.get("ts", "") for ev in events if ev.get("event") == "merge" and ev.get("kind") == "q"}
+	active = {ev["id"]: ev.get("_edge") for ev in events if ev.get("kind") == "q" and ev["event"] == "merge"}
 	for source in links:
 		if source not in threads:
 			continue
 		into = merge.root(links, source)
-		threads[source].update(merged_into=into, turn="closed", status_at=when.get(source) or threads[source].get("status_at", ""))
+		threads[source].update(merged_into=into, local_turn=threads[source]["turn"], turn="closed", status_at=when.get(source) or threads[source].get("status_at", ""))
+		if active.get(source):
+			threads[source]["merge"] = active[source]
 		if into in threads:
 			threads[into].setdefault("merged", []).append(source)
 

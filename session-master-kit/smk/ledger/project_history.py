@@ -7,7 +7,7 @@ behind the ledger, never lead it. All copies together are the ledger byte for by
 Lines of a copy, append-only:
 - whole: the revision line of the ledger, unchanged, when all its keys belong to the project;
 - part: a revision of several projects with only the keys of this one and `"part":[number of all keys, [their positions]]`;
-- moved: `{"moved":{"T7":"home"},"n":120}`: the entry belongs to that project since revision 120 or earlier.
+- moved: `{"moved":{"T7":"home"},"n":120,"v":3}`: the entry belongs to that project since revision 120 or earlier.
 Several lines may have the same number: what a copy holds is counted by (number, key), so an entry that moves to a project
 brings its whole earlier history. The former project keeps its lines.
 
@@ -166,11 +166,15 @@ class _Ledger:
 
 	def is_start(self, tail):
 		"""True when TAIL, a last line without a line end, is the beginning of a line this module writes: nothing else gets lost with it."""
+		marker = re.fullmatch(rb'\{"moved":\{[^{}]*\},"n":\d+(,.*)', tail)
+		if marker and b',"v":3}'.startswith(marker[1]):
+			return True
 		if re.fullmatch(rb'\{"moved":\{[^{}]*(\}(,("(n("(:\d*\}?)?)?)?)?)?)?', tail) or MOVED.startswith(tail):
 			return True
-		number = re.match(re.escape(START) + rb"(\d+),", tail)
+		prefix = START.replace(b":2,", b":3,") if tail.startswith(b'{"v":3') else START
+		number = re.match(re.escape(prefix) + rb"(\d+),", tail)
 		if not number:
-			return START.startswith(tail) or bool(re.fullmatch(re.escape(START) + rb"\d+", tail))
+			return prefix.startswith(tail) or bool(re.fullmatch(re.escape(prefix) + rb"\d+", tail))
 		if not 1 <= int(number[1]) <= len(self.lines):
 			return False
 		line = self.lines[int(number[1]) - 1]
@@ -231,7 +235,7 @@ def _missing(copy, held, ledger):
 		if now != moved.get(ref, copy.key):
 			change[ref] = now
 	if change:
-		out.append(revisions.encode(dict(moved=change, n=len(ledger.lines)))[:-1])
+		out.append(revisions.encode(dict(moved=change, n=len(ledger.lines), v=3))[:-1])
 	return out
 
 
@@ -463,18 +467,26 @@ def restore(out, only=None):
 		if not rows[key]:
 			report.append("WARNING: no copy of %s was found (%s); what only it knows is missing" % (key, copy.problem or copy.folder))
 	every = [row for lines in rows.values() for row in lines]
-	whole, partly = _together(rows[only] if only else every)
+	selected = rows[only] if only else every
+	whole, partly = _together(selected)
 	if not whole:
 		raise KitError("There is no copy to restore from")
-	if partly and not only:
+	if partly:
+		if not only and any(json.loads(whole[n]).get("v") == 3 for n in partly):
+			raise KitError("Incomplete version 3 revisions. Restore all participating project copies together.")
 		report.append("WARNING: %d revisions are only partly known, the first is %d" % (len(partly), partly[0]))
 	have = _alone(rows[only]) if only else {n: json.loads(line) for n, line in whole.items()}
-	lines = _filled(have, max(have))
-	if only:
-		lines.append(dict(v=2, n=len(lines) + 1, by="restore", project="home", ts=lines[-1]["ts"], op="restore",
-		                  put={"next/" + kind: n for kind, n in _next_ids(every).items()}))
+	# A move records a revision number even when the destination copy with its put is missing.
+	end = max(row["n"] for _, _, row in selected)
+	lines = _filled(have, end)
+	if only or partly and len(have) == end:
+		from smk.ledger.project_lines import restore_time
+		put = {"next/" + kind: dict(schema=1, next=n) for kind, n in _next_ids(every).items()}
+		if partly:
+			put["gap"] = dict(schema=1, n=partly[0])
+		lines.append(dict(v=3, n=len(lines) + 1, by="restore", project="home", ts=restore_time(lines[-1]["ts"]), op="restore", put=put))
 	state = revisions.replay(lines)
-	raw = [revisions.encode(row) for row in lines]
+	raw = [whole[row["n"]] + b"\n" if row["n"] in whole and json.loads(whole[row["n"]]) == row else revisions.encode(row) for row in lines]
 	staged = "%s.new-%d" % (out, os.getpid())
 	PC.state_files().write_file(staged, b"".join(raw))
 	try:
@@ -483,13 +495,14 @@ def restore(out, only=None):
 	finally:
 		if os.path.lexists(staged):
 			os.remove(staged)
-	ledger = _Ledger(out, [line[:-1] for line in raw])
+	# Compare copies with the reconstructed history, excluding the synthetic tail and watermark.
+	ledger = _Ledger(out, [line[:-1] for line in raw[:max(have)]])
 	for key, copy in copies.items():
 		try:
 			_held(data[key], ledger, key)
 		except Frozen as ex:
 			report.append("WARNING: the copy of %s does not fit the new ledger (%s): before you use the ledger, move %s away" % (key, ex, copy.folder))
-	gaps = max(have) - len(have)
+	gaps = end - len(have)
 	return report + ["%s: %d revisions%s; the next numbers are %s" % (
 		out, len(lines), ", %d of them empty placeholders" % gaps if gaps else "", ", ".join(kind + str(n) for kind, n in state.next_ids.items()))]
 

@@ -34,7 +34,11 @@ def put(path, text):
 
 def job(number, state="waiting", **more):
 	return dict({"id": number, "state": state, "title": "t", "cpus": 1, "mem_gb": 1, "waiter": {"pid": 1}, "machine": "one",
-	             "exit_code": None, "why": None, "started_ts": None, "ended_ts": None}, **more)
+	             "exit_code": None, "why": None, "started_ts": None, "ended_ts": None, "task": None, "agent": None,
+	             "kind": "test", "needs": [], "only": [], "not": [], "minutes": 10, "priority": 0, "after": [], "tree": None,
+	             "cwd": ".", "outs": [], "out_to": ".", "retries": 0, "argv": ["true"], "project": "home", "state_dir": ".",
+	             "run": None, "attempt": 1, "tries": 0, "lost": 0, "added_ts": 1, "waiting_since": 1, "cancel": False,
+	             "offset": 0, "marks": {}}, **more)
 
 
 class Base(unittest.TestCase):

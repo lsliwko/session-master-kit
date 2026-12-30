@@ -1,6 +1,6 @@
 """Environment of a provider run: state folders, the owner of a state folder and the path rules that go with them."""
 
-from smk.providers.registry import DEFAULT_PROVIDER, project_dirs, provider, providers
+from .registry import DEFAULT_PROVIDER, project_dirs, provider, providers
 
 
 # ---- Environment helpers: the project and state folders and the configuration live in smk.project; the names stay here for callers and plugins ----

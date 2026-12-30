@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ from smk.usage import provider_quota as PQ
 APPEND = """import sys
 sys.path.insert(0, sys.argv[1])
 from smk.ledger import revisions as R
+R.entry = lambda state, **fields: dict(v=2, n=state.n + 1, **fields)
 if sys.argv[3]:
 	R.database_for = lambda path: sys.argv[3]
 R.append(sys.argv[2], by="other", project="home", ts="2026-01-02T00:00:00", op="progress", put={sys.argv[4]: {"text": "other"}})
@@ -52,7 +54,7 @@ class _Ledger(unittest.TestCase):
 		self.folder = Path(folder.name)
 		self.path = self.folder / "ledger.jsonl"
 		self.db = str(self.folder / "state" / "ledger.sqlite") if self.DB else ""
-		for target, name, value in [(R, "database_for", lambda path: self.db or None), (store.places, "ledger_path", lambda: str(self.path)),
+		for target, name, value in [(R, "entry", legacy), (R, "database_for", lambda path: self.db or None), (store.places, "ledger_path", lambda: str(self.path)),
 		                            (store, "_sample_path", lambda: str(self.folder / "samples.json"))]:
 			patcher = patch.object(target, name, value)
 			patcher.start()

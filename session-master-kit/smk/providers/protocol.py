@@ -3,7 +3,7 @@ import json
 import re
 import shlex
 
-from smk.providers.registry import DEFAULT_PROVIDER, _COMMAND_TOOLS, _FILE_TOOLS, _TOOL_ALIASES, provider, providers
+from .registry import DEFAULT_PROVIDER, _COMMAND_TOOLS, _FILE_TOOLS, _TOOL_ALIASES, provider, providers
 
 
 # ---- Hook wire-protocol adapter: each provider recognises, normalizes and answers its own hook payloads ----

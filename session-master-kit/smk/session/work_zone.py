@@ -55,7 +55,7 @@ def _real(path):
 
 def _below(path, root):
 	path, root = _real(path), _real(root)
-	return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+	return PC.path_under(path, root, separator=os.sep)
 
 
 def _projects():

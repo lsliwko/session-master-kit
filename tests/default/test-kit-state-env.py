@@ -17,9 +17,9 @@ master = tkit.kit_path("master", ROOT)
 
 # the variable names come from the provider modules, so a new provider is covered without a change here
 names = ["SESSION_MASTER_DIR"]
-for fn in sorted(os.listdir(os.path.join(KIT, "providers"))):
+for fn in sorted(os.listdir(os.path.join(KIT, "smk", "providers"))):
 	if fn.endswith(".py"):
-		for group in re.findall(r"^\s*MASTER_DIR_ENVS = \(([^)]*)\)", tkit.read(os.path.join(KIT, "providers", fn)), re.M):
+		for group in re.findall(r"^\s*MASTER_DIR_ENVS = \(([^)]*)\)", tkit.read(os.path.join(KIT, "smk", "providers", fn)), re.M):
 			names += re.findall(r'"([A-Z_]+)"', group)
 ok(len(names) >= 4 and "CLAUDE_MASTER_DIR" in names, "the provider modules name their state folder variables", names)
 

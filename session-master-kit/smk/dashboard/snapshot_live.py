@@ -7,6 +7,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from smk.base.binding import for_master
 from smk.base import reuse
 from smk.agents import native as native_jobs
 from smk.base import facts_cache
@@ -258,11 +259,12 @@ def _task_loop_status(lock, master_state, inbox=None, start_waits=None, agents=N
 			status["observed"] = {"state": "unknown", "beat_age": None, "late": False}	# fixed: the exception detail is not exposed
 	if isinstance(shared.M.CONFIG.get("task_loop"), dict) and "recurring" in shared.M.CONFIG["task_loop"]:	# only when configured
 		try:
+			from smk.upkeep import recurring_nudges
 			status["recurring"] = [dict(r, next_text=("now" if r["next"] is not None and r["next"] <= time.time() else
 			                       timefmt.format_local(r["next"], "%Y-%m-%d %H:%M") if r["next"] else ""),
 			                       last_attempt_text=timefmt.format_local(r["last_attempt"], "%Y-%m-%d %H:%M") if r["last_attempt"] is not None else "",
 			                       next_retry_text=("now" if r["next_retry"] <= time.time() else timefmt.format_local(r["next_retry"], "%Y-%m-%d %H:%M")) if r["next_retry"] is not None else "")
-			                       for r in shared.submod("recurring_nudges").describe(inbox=inbox)]
+			                       for r in for_master(recurring_nudges, shared.submod).describe(inbox=inbox)]
 		except Exception:
 			status["recurring_error"] = "Recurring status unavailable"	# fixed text: the exception detail is not exposed
 	if master_state == "alive" and lock.get("provider"):

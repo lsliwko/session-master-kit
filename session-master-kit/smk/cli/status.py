@@ -1,5 +1,6 @@
 """The status command."""
 
+from smk.base.binding import for_master
 from smk.session import chats
 from smk.session import home
 from smk.session import listener
@@ -35,14 +36,18 @@ def status():
 	verified = state == "alive" and me == lock.get("pid") and not master_lock.owner_mismatch(lock, me)
 	print(f"this session pid {me}: {'MASTER' if verified else 'not master'}")
 	print_chats()
-	_submod("maintenance").hook_warning_line()
+	from smk.upkeep import maintenance as maintenance_module
+	maintenance = for_master(maintenance_module, _submod)
+	maintenance.hook_warning_line()
 	if state == "alive" and (line := listener.state_line()):
 		print(line)
 	if state == "alive":
-		_submod("maintenance").master_model_warning_line(lock)
-	other = _submod("machine_runs").other_masters_line()
+		maintenance.master_model_warning_line(lock)
+	from smk.jobqueue import machine_runs
+	other = for_master(machine_runs, _submod).other_masters_line()
 	if other:
 		print(other)
 	if isinstance(home.CONFIG.get("task_loop"), dict) and "recurring" in home.CONFIG["task_loop"]:
-		for line in _submod("recurring_nudges").status_lines():
+		from smk.upkeep import recurring_nudges
+		for line in for_master(recurring_nudges, _submod).status_lines():
 			print(line)

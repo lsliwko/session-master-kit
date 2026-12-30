@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.agents import registry
 from smk.agents import reviewers
 from smk.agents import workdirs
@@ -82,7 +84,7 @@ def _row(kind, title, task, start, priority=0, project=None):
 	now = time.time()
 	return {"title": " ".join(title.split())[:120], "task": task, "agent": start.get("job"), "kind": kind, "needs": [], "only": [starts.PLACE], "not": [],
 	        "cpus": 1, "mem_gb": 0, "minutes": float("inf"), "priority": priority, "after": [], "tree": None, "cwd": home.PROJECT, "outs": [],
-	        "out_to": home.PROJECT, "retries": 0, "argv": [], "project": project or os.path.basename(home.PROJECT), "state_dir": home.STATE,
+	        "out_to": home.PROJECT, "retries": 0, "argv": [], "project": project or (home.PROJECTS.current() if home.PROJECTS else "home"), "state_dir": home.STATE,
 	        "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0, "exit_code": None, "why": None, "added_ts": now,
 	        "waiting_since": now, "started_ts": None, "ended_ts": None, "cancel": False, "offset": 0, "waiter": None, "marks": {},
 	        "start": dict({"job": None, "brief": None, "sha": None, "providers": [], "options": {}, "follow_up": False, "fence": None, "base": None,
@@ -93,6 +95,7 @@ def _row(kind, title, task, start, priority=0, project=None):
 def _hand_in(row, base=None):
 	"""Put ROW into the queue; return its number."""
 	facts = starts.Facts(store.load())
+	row["start"]["_pins"] = {ref: starts.pin(ref, facts) for ref in row["start"]["when"] if ref.startswith("Q") and "=" in ref}
 	for ref in row["start"]["when"]:
 		verdict, text = starts.condition(ref, dict(row, id=facts.state["next"]), facts)
 		if verdict == "never":
@@ -129,7 +132,7 @@ def hand_in(args):
 	follow, entry = "follow-up" in opt, next((e for e in agent_asks.rows() if e.get("agent") == job), None)
 	if follow and any(k in opt for k in ("kind", "length", "model", "effort")):
 		raise ValueError("--follow-up uses the kind, length, model and effort of the earlier run")
-	tasks = submod("ledger").parse_tasks(opt["task"])
+	tasks = access.current(submod).parse_tasks(opt["task"])
 	if not tasks:
 		raise ValueError("--task needs a task number")
 	project = registry.project_for_tasks(tasks)
@@ -138,7 +141,8 @@ def hand_in(args):
 	root = str(home.PROJECTS.folder(project)) if home.PROJECTS else home.PROJECT
 	providers = [_provider(n) for n in opt.get("provider", "").split(",") if n.strip()]
 	kind = _job_kind(opt, brief, entry, follow)
-	review = submod("agent_context").is_review(kind)
+	from smk.agents import agent_context
+	review = for_master(agent_context, submod).is_review(kind)
 	reviewers.name_warning(job, kind)
 	allowed = reviewers.reviewers() if review else None
 	ran = ((entry or {}).get("agent_run") or {}).get("provider") if follow else None
@@ -261,7 +265,8 @@ def _provider(name):
 
 
 def _base_id(files):
-	return submod("copies")._base_id({k: [v] for k, v in files.items()})
+	from smk.copies import copies
+	return for_master(copies, submod)._base_id({k: [v] for k, v in files.items()})
 
 
 def remind(args):
@@ -271,7 +276,7 @@ def remind(args):
 	words, opt = _options(args, ("when", "task"))
 	if len(words) != 1 or not words[0].strip() or "when" not in opt:
 		raise ValueError('"TEXT" and --when LIST are needed\n' + USAGE)
-	tasks = submod("ledger").parse_tasks(opt["task"]) if "task" in opt else [None]
+	tasks = access.current(submod).parse_tasks(opt["task"]) if "task" in opt else [None]
 	if not tasks:
 		raise ValueError("--task needs a task number")
 	task = tasks[0]
@@ -515,7 +520,7 @@ def _killable(begun, entry):
 
 
 def _outcome(row, code, finished=None):
-	"""(state, why) of a ROW with `begun` whose supervisor has ended (at FINISHED): "running" while its agent lives, else "done" or "failed"."""
+	"""(state, why) of a ROW with `begun` whose supervisor has ended (at FINISHED): "running" while its agent lives, else "done", "reported" or "failed"."""
 	begun, facts = row["start"]["begun"], starts.Facts({"jobs": []})
 	entry = facts.entry(row["start"]["job"])
 	# a launcher that detaches returns 0 once its copy has registered the run, under the process of that copy
@@ -547,8 +552,10 @@ def _outcome(row, code, finished=None):
 			begun.pop("spared", None)
 			PC.terminate(pid)
 		return "running", None
-	well, line = starts.verdict_of(entry, facts)
-	return ("done", None) if well else ("failed", line)
+	state, line = starts.result_of(entry, facts)
+	if state == "reported" and code:
+		return "failed", "exit code %s" % code
+	return state, None if state == "done" else line
 
 
 def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False):
@@ -599,6 +606,8 @@ def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False)
 			tell(state, "queue job %d (agent %s): %s. It starts again by the usual rules; `queue cancel %d` ends it." % (number, j["agent"], note, number), j)
 		else:
 			store.finish(j, what, code, why)
+			if what == "reported" and not listens:
+				tell(state, "queue job %d finished with a note: %s" % (number, why), j)
 			if what == "failed" and (not listens or why.startswith("start not confirmed")):	# else the listener reports it
 				tell(state, "queue job %d (agent %s) failed: %s. `queue retry %d` starts it again. Log: master.py queue log %d" % (
 					number, j["agent"], why, number, number), j)
@@ -614,8 +623,14 @@ def tell(state, text, row=None):
 
 def _tell_row(state, row, why):
 	"""Wake the master once for this reason of ROW."""
-	if why not in row["start"]["told"]:
-		row["start"]["told"].append(why)
+	start = row["start"]
+	if why in start["told"]:
+		return
+	start["told"].append(why)
+	if start.get("_pins") and any(expected in why for expected in start["_pins"].values()) and "wait again" in why.lower():
+		start.update(held={"by": "check", "why": why}, passed={})
+		tell(state, "queue job %d held. %s" % (row["id"], why), row)
+	else:
 		tell(state, "queue job %d (%s) does not start: %s. After a look: `queue release %d` or `queue cancel %d`" % (
 			row["id"], "agent " + row["agent"] if row["agent"] else "reminder", why, row["id"], row["id"]), row)
 
@@ -686,7 +701,7 @@ class Starter:
 
 		for number in out.get("read", ()):
 			row = store.job(state, number)
-			if row and row["state"] == "failed":
+			if row and row["state"] in ("failed", "reported"):
 				row.update(state="done", why=None)
 		for number, passed in out["passed"].items():
 			if waiting(number):
@@ -700,6 +715,9 @@ class Starter:
 		for number in out["remind"]:
 			row = waiting(number)
 			if row and not row["start"]["held"]:
+				if why := starts.recheck(row, state):
+					_tell_row(state, row, why)
+					continue
 				store.finish(row, "done", 0)
 				tell(state, "REMINDER of queue job %d%s: %s" % (number, " (T%s)" % row["task"] if row["task"] else "", row["start"]["text"]), row)
 		if out.get("blind"):

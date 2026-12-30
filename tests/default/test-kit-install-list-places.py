@@ -18,7 +18,7 @@ installer = master._submod("installer")
 from smk.project import config as project_config  # noqa: E402
 
 QUESTIONS, TASKS = "docs/tasks/open-questions.md", "docs/tasks/open-tasks.md"
-PLACES = {"docs_first": True, "git_guard": True, "plugins": {"project_checks": dict.fromkeys(("links", "loose_files", "large_files", "line_ends", "rule_checks", "demo_install"), True)},
+PLACES = {"schema": 1, "docs_first": True, "git_guard": True, "plugins": {"project_checks": dict.fromkeys(("links", "loose_files", "large_files", "line_ends", "rule_checks", "demo_install"), True)},
           "tooling": {"questions_file": QUESTIONS, "tasks_file": TASKS},
           "protected_files": ["docs/handover.md", QUESTIONS, TASKS, "docs/tasks/ledger.jsonl"],
           "doc_search": {"exclude": ["docs/agent-status/", QUESTIONS, TASKS]}}

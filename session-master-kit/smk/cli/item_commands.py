@@ -3,6 +3,8 @@ import os
 import re
 import sys
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
@@ -38,7 +40,7 @@ def _check_lengths(*checks):
 		sys.exit(str(ex))
 
 
-_Q_ADD = ("--title", "--board", "--where", "--asked", "--default", "--supersedes", "--topic", "--new-topic", "--approval", "--all-pictures", "--task",
+_Q_ADD = ("--title", "--board", "--where", "--asked", "--default", "--proposed-answers", "--supersedes", "--topic", "--new-topic", "--approval", "--all-pictures", "--task",
           "--agent", "--session", "--model", "--source", "--category", "--blocks", "--batch", "--project", "--picture", "--newlines", text_guard.NO_ANSWER, text_guard.SKIP)
 _Q_WRITE = ("--newlines", "--ask", "--default", "--picture", "--project", "--task", "--note", "--replace", text_guard.NO_ANSWER, text_guard.SKIP, text_guard.CLEAR)
 
@@ -104,10 +106,10 @@ def cmd_q_action(name, args):
 	from smk.session import script_runs
 	n = checks.item_number(args[0])
 	script_runs.refuse_running(n)
-	_submod("ledger").q_scripts(n, specs[0] if specs else [], script_runs.validate)
+	access.current(_submod).q_scripts(n, specs[0] if specs else [], script_runs.validate)
 	if specs:
 		from smk.ledger import script_actions
-		if not script_actions.state(_submod("ledger").ledger_events(False), n)[1]:
+		if not script_actions.state(access.current(_submod).ledger_events(False), n)[1]:
 			print(f"WARNING: Q{n} is answered or closed: the buttons are not active until it asks again (q-write {n} -- \"TEXT\").")
 
 
@@ -118,9 +120,19 @@ def cmd_q_add(name, args):
 	         '(--title is required; nothing was added)')
 	args, literal = _split_literal(args)
 	actions = _actions(args, _Q_ADD)
+	raw_choices = options._opt(args, "--proposed-answers", usage=usage)
 	reason = text_guard.skip_reason(args)
 	pictures = options._picture_args(args, usage)
 	kw = {k: options._opt(args, "--" + k, usage=usage) for k in ("board", "where", "title", "asked", "default", "supersedes", "topic")}
+	if raw_choices is not None:
+		from smk.base import versions
+		try:
+			kw["proposed_answers"] = versions.loads(raw_choices)
+			versions.check(kw, "proposed_answers:a " + " ".join(k + ":s~" for k in kw if k != "proposed_answers"))
+			for item in kw["proposed_answers"]:
+				versions.check(item, "id:s text:s")
+		except ValueError:
+			sys.exit("Invalid --proposed-answers JSON")
 	if "--approval" in args:
 		args.remove("--approval")
 		kw["approval"] = True
@@ -140,31 +152,32 @@ def cmd_q_add(name, args):
 		sys.exit(options.missing_args_text(usage, kw.get("title"), words, "question text"))
 	_check_message(question, words)
 	text_guard.refuse_options(question, (*_Q_ADD, "--action", "--end-action"), 'q-add --title T [--action "LABEL" SCRIPT] -- "TEXT"')
-	text_guard.answer_check(question, asks=True, no_answer=no_answer, default=kw.get("default"), actions=bool(actions),
-	                        approval=bool(kw.get("approval")), blocks=bool(pv["blocks"]))
+	text_guard.answer_check(question, proposed_answers=kw.get("proposed_answers"), asks=True, no_answer=no_answer, default=kw.get("default"),
+	                        actions=bool(actions), approval=bool(kw.get("approval")), blocks=bool(pv["blocks"]))
 	skipped = text_guard.button_check(question, adding=bool(actions), reason=reason)
 	if kw.get("supersedes"):
 		try:
 			kw["supersedes"] = int(str(kw["supersedes"]).lstrip("Qq"))
 		except ValueError:
 			sys.exit(usage)
-	_submod("ledger").check_choice(pv["source"], _submod("ledger").Q_SOURCES, "--source")
-	_submod("ledger").check_choice(pv["category"], _submod("ledger").Q_CATEGORIES, "--category")
-	qtasks = _submod("ledger").parse_tasks(pv["task"]) if pv["task"] else []	# 10.10.0: one or several tasks the question comes from
+	ledger = access.current(_submod)
+	ledger.check_choice(pv["source"], ledger.Q_SOURCES, "--source")
+	ledger.check_choice(pv["category"], ledger.Q_CATEGORIES, "--category")
+	qtasks = ledger.parse_tasks(pv["task"]) if pv["task"] else []	# 10.10.0: one or several tasks the question comes from
 	prov = {"task": (qtasks[0] if len(qtasks) == 1 else qtasks) if qtasks else None, "agent": pv["agent"], "session_name": pv["session"],
 	        "model": pv["model"], "source": pv["source"], "category": pv["category"],
-	        "blocks": _submod("ledger").parse_tasks(pv["blocks"]) if pv["blocks"] else None}
+	        "blocks": ledger.parse_tasks(pv["blocks"]) if pv["blocks"] else None}
 	kw["pictures"] = pictures
 	_check_lengths(("question title", kw["title"], bounds.QUESTION_TITLE_MAX), ("question text", question, bounds.TEXT_MAX))
-	n = _submod("ledger").q_add(question, prov=prov, batch=pv["batch"], project=project, scripts=actions, new_topic=new_topic, no_answer=no_answer, **{k: v for k, v in kw.items() if v})
+	n = ledger.q_add(question, prov=prov, batch=pv["batch"], project=project, scripts=actions, new_topic=new_topic, no_answer=no_answer, **{k: v for k, v in kw.items() if v or k == "proposed_answers"})
 	text_guard.written(n, bool(actions), skipped)
 	if no_answer:
-		_submod("ledger").say_no_answer(n)
+		ledger.say_no_answer(n)
 
 
 def cmd_q_picture(name, args):
 	"""q-picture N PATH [PATH ...]: attach pictures to an open question."""
-	_submod("ledger").q_add_pictures(checks.item_number(args[0]), args[1:])
+	access.current(_submod).q_add_pictures(checks.item_number(args[0]), args[1:])
 
 
 def cmd_q_edit(name, args):
@@ -192,7 +205,7 @@ def cmd_q_edit(name, args):
 		text_guard.answer_check(fields["text"], n, asks=fields["default"] is not None, default=fields["default"], how="edit")
 	if fields["text"] is not None:
 		skipped = text_guard.button_check(fields["text"], n, reason=reason)
-	_submod("ledger").q_edit(n, **fields)
+	access.current(_submod).q_edit(n, **fields)
 	if fields["text"] is not None:
 		text_guard.written(n, skipped=skipped)
 
@@ -227,12 +240,13 @@ def cmd_q_chat(name, args):
 	text_guard.answer_check(text, n, asks=ask, no_answer=no_answer, ask=ask, default=default, clear=clear)
 	text_guard.stays_open(n, "reply", ask=ask, clear=clear)
 	skipped = text_guard.button_check(text, None if clear else n, reason=reason)
-	_submod("ledger").chat_write("reply", n, text, project, ask=ask, default=default, pictures=pictures, no_answer=no_answer, also=_removal(n, clear))
+	ledger = access.current(_submod)
+	ledger.chat_write("reply", n, text, project, ask=ask, default=default, pictures=pictures, no_answer=no_answer, also=_removal(n, clear))
 	_cleared(n, clear)
-	_submod("ledger").after_message(n, text, tasks)
+	ledger.after_message(n, text, tasks)
 	text_guard.written(n, clear, skipped)
 	if no_answer:
-		_submod("ledger").say_no_answer(n)
+		ledger.say_no_answer(n)
 
 
 def _removal(n, clear):
@@ -258,7 +272,7 @@ def _q_note_message(args, literal, n, tasks, refused, reason=None, clear=False):
 	text_guard.refuse_options(text, text_guard.QUESTION, 'q-write N --note -- "TEXT"')
 	text_guard.stays_open(n, "note", clear=clear)
 	skipped = text_guard.button_check(text, None if clear else n, reason=reason)
-	_submod("ledger").q_message(n, text, tasks, also=_removal(n, clear))
+	access.current(_submod).q_message(n, text, tasks, also=_removal(n, clear))
 	_cleared(n, clear)
 	text_guard.written(n, clear, skipped)
 
@@ -272,7 +286,7 @@ def _linked_tasks(args):
 		sys.exit("--task takes task numbers (N or TN, with commas); nothing written")
 	numbers = [checks.item_number(x) for x in value.split(",")]
 	if numbers:
-		_submod("ledger").check_tasks(numbers)
+		access.current(_submod).check_tasks(numbers)
 	return numbers
 
 
@@ -310,18 +324,23 @@ def cmd_q_write(name, args):
 	                        actions=bool(actions), clear=clear)
 	text_guard.stays_open(n, "write", ask=ask or default is not None, attaching=bool(actions), clear=clear)
 	skipped = text_guard.button_check(text, None if clear else n, adding=bool(actions), reason=reason)
-	_submod("ledger").q_write(n, text, ask=ask, default=default, pictures=pictures, project=project, scripts=actions, replace=replace, no_answer=no_answer, clear=clear)
-	_submod("ledger").after_message(n, text, tasks)
+	ledger = access.current(_submod)
+	ledger.q_write(n, text, ask=ask, default=default, pictures=pictures, project=project, scripts=actions, replace=replace, no_answer=no_answer, clear=clear)
+	ledger.after_message(n, text, tasks)
 	text_guard.written(n, bool(actions) or clear, skipped)
 	if no_answer:
-		_submod("ledger").say_no_answer(n)
+		ledger.say_no_answer(n)
 
 
 def cmd_q_merge(name, args):
 	"""q-merge OPEN MERGED: question MERGED is read and written in OPEN from now on."""
+	if len(args) == 2 and args[0] == "--undo":
+		access.current(_submod)
+		from smk.ledger import merge
+		return merge.undo(args[1])
 	if len(args) != 2 or not all(re.fullmatch(r"[Qq]?[1-9][0-9]*", a) for a in args):
 		sys.exit("usage: master.py q-merge OPEN MERGED")
-	_submod("ledger").q_merge(*(checks.item_number(a) for a in args))
+	access.current(_submod).q_merge(*(checks.item_number(a) for a in args))
 
 
 def cmd_q_split(name, args):
@@ -341,7 +360,7 @@ def cmd_q_split(name, args):
 	text_guard.refuse_options(text, (*text_guard.QUESTION, "--title"), 'q-split N [--title T] -- "TEXT"')
 	text_guard.answer_check(text, asks=True)
 	skipped = text_guard.button_check(text, reason=reason)
-	new = _submod("ledger").q_split(n, text, title)
+	new = access.current(_submod).q_split(n, text, title)
 	text_guard.written(new, skipped=skipped)
 
 
@@ -358,7 +377,7 @@ def cmd_q_similar(name, args):
 	if (len(numbers) == 2) != bool(reason or remove) or (reason and remove) or len(reason) > 200:
 		sys.exit(usage)
 	n = checks.item_number(numbers[0])
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	if len(numbers) == 2:
 		return ledger.q_name_similar(n, checks.item_number(numbers[1]), reason)
 	ledger.drain_similar()
@@ -374,7 +393,7 @@ def cmd_q_read(name, args):
 	if not args or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]) or args[1:] not in ([], ["--undo"]):
 		sys.exit("usage: master.py q-read N [--undo]")
 	n, read = checks.item_number(args[0]), len(args) == 1
-	_submod("ledger").set_question_read(n, read)
+	access.current(_submod).set_question_read(n, read)
 	print(f"Q{n} marked as {'read' if read else 'unread'}")
 
 
@@ -385,20 +404,21 @@ def cmd_q_topic(name, args):
 	if new_topic:
 		args.remove("--new-topic")
 	project = options._opt(args, "--project")
+	from smk.ledger import question_topics
 	if args[:1] == ["--merge"] and len(args) == 3 and not new_topic:
-		print(_submod("question_topics").merge(args[1], args[2], _submod("ledger")._project_arg(project)))
+		print(for_master(question_topics, _submod).merge(args[1], args[2], access.current(_submod)._project_arg(project)))
 	elif not args:
-		print(_submod("question_topics").listing(_submod("ledger")._project_arg(project) if project else None))
+		print(for_master(question_topics, _submod).listing(access.current(_submod)._project_arg(project) if project else None))
 	elif project or len(args) != 2 or not re.fullmatch(r"[Qq]?[1-9][0-9]*", args[0]):
 		sys.exit('usage: master.py q-topic [--project NAME] | q-topic N "LABEL" [--new-topic] | q-topic --merge OLD NEW [--project NAME]')
 	else:
-		ledger, n = _submod("ledger"), checks.item_number(args[0])
+		ledger, n = access.current(_submod), checks.item_number(args[0])
 		if ledger.ledger_mode() and n not in ledger.question_threads(ledger.ledger_events(False)):
 			archived = n in ledger.question_threads(ledger.archived_question_events())
 			sys.exit(f"Q{n} is archived: its topic cannot be changed" if archived else f"Q{n} not found")
 		label = args[1]
 		if ledger.ledger_mode() and label.strip():
-			topics = _submod("question_topics")
+			topics = for_master(question_topics, _submod)
 			thread = ledger.question_threads(ledger.ledger_events(False))[n]
 			label = topics.reuse(topics.topic_arg(label), thread.get("project_id"), thread.get("project"), new_topic)
 		ledger.chat_write("set", n, topic=label)
@@ -410,7 +430,8 @@ def cmd_q_list(name, args):
 	if ((project and "--unassigned" in args) or ("--master" in args and "--all" in args)
 	        or set(args) - {"--unassigned", "--master", "--full", "--all"}):
 		sys.exit("usage: master.py q-list [--all|--master] [--full] [--project NAME | --unassigned]")
-	_submod("ledger").q_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None, unassigned="--unassigned" in args, master="--master" in args)
+	ledger = access.current(_submod)
+	ledger.q_list("--all" in args, "--full" in args, ledger._project_arg(project) if project else None, unassigned="--unassigned" in args, master="--master" in args)
 
 
 def cmd_q_promises(name, args):
@@ -418,7 +439,8 @@ def cmd_q_promises(name, args):
 	project = options._opt(args, "--project")
 	if args:
 		sys.exit("usage: master.py q-promises [--project NAME]")
-	_submod("ledger").q_promises(_submod("ledger")._project_arg(project) if project else None)
+	ledger = access.current(_submod)
+	ledger.q_promises(ledger._project_arg(project) if project else None)
 
 
 def cmd_q_asked(name, args):
@@ -428,7 +450,7 @@ def cmd_q_asked(name, args):
 	reason = options._opt(args, "--reason")	# 10.2.0
 	if len(args) != 1:
 		sys.exit('usage: master.py q-asked N [--reason "why asked again"]')
-	_submod("ledger").q_asked(checks.item_number(args[0]), reason)
+	access.current(_submod).q_asked(checks.item_number(args[0]), reason)
 
 
 def cmd_q_answer(name, args):
@@ -440,18 +462,28 @@ def cmd_q_answer(name, args):
 		cut = args.index("--")
 		args, literal = args[:cut], args[cut + 1:]
 	date = options._opt(args, "--date")
-	atype = _submod("ledger").check_choice(options._opt(args, "--type"), _submod("ledger").ANSWER_TYPES, "--type")	# 10.2.0
+	ledger = access.current(_submod)
+	chosen = options._opt(args, "--chosen")
+	prompt = options._opt(args, "--prompt")
+	root = options._opt(args, "--root")
+	revision = options._opt(args, "--revision")
+	root_revision = options._opt(args, "--root-revision")
+	if root and not (revision and root_revision and prompt):
+		sys.exit("A merged answer requires --prompt, --revision and --root-revision")
+	atype = ledger.check_choice(options._opt(args, "--type"), ledger.ANSWER_TYPES, "--type")	# 10.2.0
 	text = _message_text(args[1:], literal)
 	if not text.strip() or not args:
 		sys.exit("usage: master.py q-answer N [--date D] [--type T] [--] ANSWER TEXT")
-	_submod("ledger").q_answer(checks.item_number(args[0]), text, date, atype)
+	ledger.q_answer(checks.item_number(args[0]), text, date, atype, chosen=chosen, prompt=prompt,
+	                root=checks.item_number(root) if root else None, revision=checks.item_number(revision) if revision else None,
+	                root_revision=checks.item_number(root_revision) if root_revision else None)
 
 
 def cmd_q_handled(name, args):
 	"""q-handled N[,N] [NOTE]: acknowledge answers after acting on them."""
 	if not args or not re.fullmatch(r"[Qq]?[1-9]\d*(?:,[Qq]?[1-9]\d*)*", args[0]):
 		sys.exit("usage: master.py q-handled N[,N] [NOTE]")
-	_submod("ledger").q_handled(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")), " ".join(args[1:]))
+	access.current(_submod).q_handled(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")), " ".join(args[1:]))
 
 
 def cmd_q_done(name, args):
@@ -460,7 +492,7 @@ def cmd_q_done(name, args):
 	reason = " ".join(reason).strip()
 	if reason and not reason.lower().startswith("closed by the master"):
 		reason = "Closed by the master: " + reason	# the reason stays visible in q-show, q-history and the closed list
-	_submod("ledger").q_answer(checks.item_number(args[0]), reason or "closed", track=False, closure="master")
+	access.current(_submod).q_answer(checks.item_number(args[0]), reason or "closed", track=False, closure="master")
 
 
 def cmd_history(name, args):
@@ -470,7 +502,7 @@ def cmd_history(name, args):
 	n = int(args.pop(0).lstrip("QqTt"))
 	if args:
 		sys.exit(f"usage: master.py {name} N")
-	_submod("ledger").item_history(name[0], n)
+	access.current(_submod).item_history(name[0], n)
 
 
 def cmd_reopen(name, args):
@@ -489,7 +521,7 @@ def cmd_reopen(name, args):
 	if no_answer and not args and not literal:
 		sys.exit('q-reopen --no-answer-needed needs a text: q-reopen N --no-answer-needed -- "TEXT"')
 	if k == "q" and pictures and not args and not literal:
-		_submod("ledger").item_reopen(k, n, reason, note, pictures=pictures)
+		access.current(_submod).item_reopen(k, n, reason, note, pictures=pictures)
 		return
 	if k == "q" and (args or literal):
 		default = options._opt(args, "--default")
@@ -500,19 +532,21 @@ def cmd_reopen(name, args):
 		text_guard.refuse_options(text, (*text_guard.QUESTION, "--reason"), 'q-reopen N [--default a] -- "DETAILS"')
 		text_guard.answer_check(text, n, asks=True, no_answer=no_answer, default=default, how="reopen")
 		skipped = text_guard.button_check(text, n, reason=skip)
-		_submod("ledger").item_reopen(k, n, reason, note, text=text, default=default, pictures=pictures, no_answer=no_answer)
+		access.current(_submod).item_reopen(k, n, reason, note, text=text, default=default, pictures=pictures, no_answer=no_answer)
 		text_guard.written(n, skipped=skipped)
 		if no_answer:
-			_submod("ledger").say_no_answer(n)
+			access.current(_submod).say_no_answer(n)
 		return
 	if args:
-		sys.exit(f"usage: master.py {name} N [--reason {'|'.join(_submod('ledger').REWORK_REASONS)}] [--note TEXT]")
-	_submod("ledger").item_reopen(k, n, _submod("ledger").check_choice(reason, _submod("ledger").REWORK_REASONS, "--reason") if k == "t" else reason, note)
+		sys.exit(f"usage: master.py {name} N [--reason {'|'.join(access.current(_submod).REWORK_REASONS)}] [--note TEXT]")
+	ledger = access.current(_submod)
+	ledger.item_reopen(k, n, ledger.check_choice(reason, ledger.REWORK_REASONS, "--reason") if k == "t" else reason, note)
 
 
 def cmd_t_trace(name, args):
 	"""t-trace N [--md|--json]: the whole stored history of one task."""
-	_submod("task_trace").command(args)
+	from smk.ledger import task_trace
+	for_master(task_trace, _submod).command(args)
 
 
 def cmd_show(name, args):
@@ -522,38 +556,40 @@ def cmd_show(name, args):
 		args = [a for a in args if a != "--full"]
 	if len(args) != 1 or not args[0].lstrip("QqTt").isdigit():
 		return table.NO_MATCH
-	_submod("ledger").item_show(name[0], int(args[0].lstrip("QqTt")), full=full)	# T80
+	access.current(_submod).item_show(name[0], int(args[0].lstrip("QqTt")), full=full)	# T80
 
 
 def cmd_ledger_field(name, args):
 	"""t-set | t-spend | t-link: one ledger field of a task."""
-	_submod("ledger").ledger_field_cmd(name, args)
+	access.current(_submod).ledger_field_cmd(name, args)
 
 
 def cmd_report(name, args):
 	"""report [--daily|--weekly|--monthly|--days D] [--by X] [--metric M] [--top N] [--md]: what consumes tokens, time and spend."""
-	_submod("reporting").report_cmd(args, lambda *rows: _submod("dashboard_metrics").cohort_runs(*rows))
+	from smk.usage import reporting
+	from smk.dashboard import metrics_runs
+	for_master(reporting, _submod).report_cmd(args, lambda *rows: metrics_runs.cohort_runs(*rows))
 
 
 def cmd_ledger_stats(name, args):
 	"""ledger-stats: counts of the ledger."""
-	_submod("ledger").ledger_stats()
+	access.current(_submod).ledger_stats()
 
 
 def cmd_ledger_copies(name, args):
 	"""ledger-copies [--check | --restore OUT [--only KEY]]: the projects' own copies of the ledger."""
 	if not args or args == ["--check"]:
-		sys.exit(_submod("ledger").ledger_copies(check_only=bool(args)))
+		sys.exit(access.current(_submod).ledger_copies(check_only=bool(args)))
 	if len(args) not in (2, 4) or args[0] != "--restore" or args[2:3] not in ([], ["--only"]):
 		return table.NO_MATCH
-	sys.exit(_submod("ledger").ledger_copies(out=args[1], only=args[3] if args[3:] else None))
+	sys.exit(access.current(_submod).ledger_copies(out=args[1], only=args[3] if args[3:] else None))
 
 
 def cmd_state_rebuild(name, args):
 	"""state-rebuild --to FOLDER: write the state folder files back from the facts in the ledger into a new or empty folder."""
 	if len(args) != 2 or args[0] != "--to" or not args[1]:
 		return table.NO_MATCH
-	_submod("ledger")
+	access.current(_submod)
 	from smk.upkeep import facts
 	from smk.session import home
 	from smk.session import work_zone
@@ -566,7 +602,7 @@ def cmd_state_rebuild(name, args):
 
 def cmd_ledger_import(name, args):
 	"""ledger-import: read the older question and task files into the ledger."""
-	_submod("ledger").ledger_import()
+	access.current(_submod).ledger_import()
 
 
 def cmd_q_note(name, args):
@@ -578,7 +614,7 @@ def cmd_q_note(name, args):
 	if pictures:
 		if len(args) != 1 or not re.fullmatch(r"[Qq]?[0-9]+", args[0]):
 			sys.exit(usage)
-		_submod("ledger").q_add_pictures(checks.item_number(args[0]), pictures)
+		access.current(_submod).q_add_pictures(checks.item_number(args[0]), pictures)
 	else:
 		options.q_note([int(x) for x in re.findall(r"\d+", " ".join(args))])
 
@@ -600,7 +636,7 @@ def cmd_t_add(name, args):
 	title, source, added = options._opt(args, "--title", usage=usage), options._opt(args, "--source", "user", usage), options._opt(args, "--added", usage=usage)
 	category, batch = options._opt(args, "--category", usage=usage), options._opt(args, "--batch", usage=usage)	# 10.2.0
 	project = options._opt(args, "--project", usage=usage)	# 10.9.0
-	project = _submod("ledger")._project_arg(project) if project else None
+	project = access.current(_submod)._project_arg(project) if project else None
 	only_provider = options._opt(args, "--only-provider", usage=usage)
 	if "--on" in args and "--after" in args:
 		sys.exit(usage)
@@ -610,7 +646,7 @@ def cmd_t_add(name, args):
 		if not re.fullmatch(r"[Qq]?[1-9][0-9]*", question):
 			sys.exit("usage: --question needs one question number")
 		question = checks.item_number(question)
-	_submod("ledger")
+	ledger = access.current(_submod)
 	from smk.ledger import progress
 	settings = progress.preferences(options._opt(args, "--pref-provider", usage=usage), options._opt(args, "--pref-model", usage=usage))
 	importance = options._opt(args, "--importance", usage=usage)
@@ -619,9 +655,9 @@ def cmd_t_add(name, args):
 	est = options._opt(args, "--est", usage=usage)
 	if est and not re.fullmatch(r"[0-9][0-9a-zA-Z.]*", est):
 		sys.exit("usage: --est needs a duration such as 30m or 2h")
-	if only_provider and _submod("ledger")._only_provider_arg(only_provider) == "none":
+	if only_provider and ledger._only_provider_arg(only_provider) == "none":
 		sys.exit("usage: --only-provider needs a provider id (none only clears it with t-set)")
-	only_provider = _submod("ledger")._only_provider_arg(only_provider) if only_provider else None
+	only_provider = ledger._only_provider_arg(only_provider) if only_provider else None
 	if literal is not None:
 		args = args + literal
 		if not args or not title:
@@ -631,7 +667,7 @@ def cmd_t_add(name, args):
 	_check_lengths(("title", title, bounds.TITLE_MAX), ("task text", " ".join(args), bounds.TEXT_MAX))
 	text_guard.refuse_options(" ".join(args), _T_ADD, 't-add --title T [options] -- "TEXT"')
 	with progress.command(**settings):
-		_submod("ledger").t_add(" ".join(args), title, source, added, _submod("ledger").check_choice(category, _submod("ledger").T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est, question=question)
+		ledger.t_add(" ".join(args), title, source, added, ledger.check_choice(category, ledger.T_CATEGORIES, "--category"), batch, project, only_provider, after=after, est=est, question=question)
 
 
 def cmd_t_topic(name, args):
@@ -641,7 +677,7 @@ def cmd_t_topic(name, args):
 		args.remove("--new-topic")
 	if len(args) != 2 or not re.fullmatch(r"[Tt]?[1-9][0-9]*", args[0]):
 		sys.exit('usage: master.py t-topic N "LABEL" [--new-topic]')
-	_submod("ledger").t_topic(checks.item_number(args[0]), args[1], new_topic)
+	access.current(_submod).t_topic(checks.item_number(args[0]), args[1], new_topic)
 
 
 def cmd_t_list(name, args):
@@ -656,9 +692,10 @@ def cmd_t_list(name, args):
 	if project and "--unassigned" in args:
 		sys.exit("usage: master.py t-list [--all] [--full | --flat] [--paused] [--project NAME | --unassigned] [--only-provider PROVIDER]")
 	from smk.upkeep import batch
-	_submod("ledger").t_list("--all" in args, "--full" in args, _submod("ledger")._project_arg(project) if project else None,
+	ledger = access.current(_submod)
+	ledger.t_list("--all" in args, "--full" in args, ledger._project_arg(project) if project else None,
 	       paused_only="--paused" in args, unassigned="--unassigned" in args,
-	       only_provider=_submod("ledger")._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args,
+	       only_provider=ledger._only_provider_arg(only_provider) if only_provider else None, flat="--flat" in args,
 	       active="--active" in args, no_prerelease="--no-prerelease" in args, joint=batch.task_notes())
 
 
@@ -668,7 +705,7 @@ def cmd_t_provider_check(name, args):
 	if not provider or len(args) != 1 or not re.fullmatch(r"[Tt]?\d+(,[Tt]?\d+)*", args[0]):
 		sys.exit("usage: master.py t-provider-check --provider PROVIDER N[,N]")
 	for n in [int(x.lstrip("Tt")) for x in args[0].split(",")]:
-		ok, why = _submod("ledger").task_provider_check(n, provider.strip().lower())
+		ok, why = access.current(_submod).task_provider_check(n, provider.strip().lower())
 		if not ok:
 			sys.exit(why)
 	print("ok")
@@ -676,14 +713,14 @@ def cmd_t_provider_check(name, args):
 
 def cmd_project_label(name, args):
 	"""t-project N[,N] NAME: set the project label of tasks."""
-	_submod("ledger").project_cmd(name, args)
+	access.current(_submod).project_cmd(name, args)
 
 
 def cmd_push_record(name, args):
 	"""push-record HASH: count one push in the daily push counter."""
 	if len(args) != 1:
 		sys.exit("usage: master.py push-record HASH")
-	_submod("ledger").push_record(args[0])
+	access.current(_submod).push_record(args[0])
 
 
 def cmd_push_check(name, args):
@@ -691,7 +728,7 @@ def cmd_push_check(name, args):
 	lim = options._opt(args, "--limit")
 	if args:
 		sys.exit("usage: master.py push-check [--limit N]   (exit 1 when the next push would exceed the daily limit)")
-	sys.exit(_submod("ledger").push_check(lim))
+	sys.exit(access.current(_submod).push_check(lim))
 
 
 def cmd_t_prerelease(name, args):
@@ -700,14 +737,14 @@ def cmd_t_prerelease(name, args):
 	quiet = options._quiet(found.get("--quiet-questions"))
 	if not args or not args[0].lstrip("Tt").isdigit():
 		sys.exit("usage: master.py t-prerelease N [NOTE]")
-	_submod("ledger").t_prerelease(int(args[0].lstrip("Tt")), " ".join(args[1:]), quiet=quiet)
+	access.current(_submod).t_prerelease(int(args[0].lstrip("Tt")), " ".join(args[1:]), quiet=quiet)
 
 
 def cmd_t_postrelease(name, args):
 	"""t-postrelease N [NOTE]: paused until the next release is completed."""
 	if not args or not args[0].lstrip("Tt").isdigit():
 		sys.exit("usage: master.py t-postrelease N [NOTE]")
-	_submod("ledger").t_postrelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
+	access.current(_submod).t_postrelease(int(args[0].lstrip("Tt")), " ".join(args[1:]))
 
 
 def cmd_t_block(name, args):
@@ -715,7 +752,7 @@ def cmd_t_block(name, args):
 	on = options._opt(args, "--on")
 	if not on or not args or not args[0].lstrip("Tt").isdigit():
 		sys.exit('usage: master.py t-block N --on "Q416,T271,version 11.5.0" [NOTE]')
-	_submod("ledger").t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
+	access.current(_submod).t_block(int(args[0].lstrip("Tt")), on, " ".join(args[1:]))
 
 
 def cmd_t_dep_done(name, args):
@@ -723,7 +760,7 @@ def cmd_t_dep_done(name, args):
 	if len(args) != 2 or not args[0].lstrip("Tt").isdigit() or not args[1]:
 		sys.exit("usage: master.py t-dep-done N KEY")
 	n, key = int(args[0].lstrip("Tt")), args[1]
-	_submod("ledger").item_event("t", n, "dep_done", {"key": key})
+	access.current(_submod).item_event("t", n, "dep_done", {"key": key})
 	print(f"T{n} author action {key} closed")
 
 
@@ -742,14 +779,14 @@ def cmd_t_release(name, args):
 		numbers = [int(n.lstrip("Tt")) for n in args.pop(0).split(",")]
 	elif args and re.match(r"[Tt]?[0-9]+,", args[0]):
 		sys.exit(usage + "\n  expected comma-separated task numbers")
-	_submod("ledger").t_release(project, " ".join(args), numbers=numbers, all_projects=all_projects, dry_run=dry_run, quiet=quiet)
+	access.current(_submod).t_release(project, " ".join(args), numbers=numbers, all_projects=all_projects, dry_run=dry_run, quiet=quiet)
 
 
 def cmd_t_pause(name, args):
 	"""t-pause N [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON] (and the same for t-resume): paused tasks stay open and are skipped by the task loop."""
 	usage = ('usage: master.py t-pause N[,N] [TN ...] [REASON] | t-pause --project NAME [REASON] | t-pause --unassigned [REASON]' if name == "t-pause"
 	         else 'usage: master.py t-resume N[,N] [N ...] | t-resume --project NAME | t-resume --unassigned')
-	lg = _submod("ledger")
+	lg = access.current(_submod)
 	numbered = r"[Tt]?[0-9]+(,[Tt]?[0-9]+)*,?"	# a word which names tasks
 	unassigned = "--unassigned" in args
 	args = [x for x in args if x != "--unassigned"]
@@ -800,14 +837,14 @@ def cmd_t_amend(name, args):
 	options, text = args[1:k], args[1:k] + args[k + 1:]
 	if not text or "-h" in options or "--help" in options:
 		sys.exit('usage: master.py t-amend N "EXTRA INSTRUCTIONS"')
-	_submod("ledger").t_amend(checks.item_number(args[0]), " ".join(text))
+	access.current(_submod).t_amend(checks.item_number(args[0]), " ".join(text))
 
 
 def cmd_t_status(name, args):
 	"""t-status N "doing: ...": set the status text of a task."""
 	if len(args) < 2:
 		return table.NO_MATCH
-	_submod("ledger").t_status(checks.item_number(args[0]), " ".join(args[1:]))
+	access.current(_submod).t_status(checks.item_number(args[0]), " ".join(args[1:]))
 
 
 def _check_run(run_id, numbers):
@@ -848,8 +885,9 @@ def cmd_t_done(name, args):
 	if not result_text:
 		sys.exit('usage: master.py t-done N "RESULT" [--note TEXT] [--date YYYY-MM-DD] [--auto-size]\n  missing result text')
 	numbers = list(dict.fromkeys(checks.item_number(n) for n in args[0].split(",")))
-	_submod("ledger").t_done(numbers[0] if len(numbers) == 1 else numbers, result_text, date, _submod("ledger").check_choice(outcome, _submod("ledger").T_OUTCOMES, "--outcome"),
-	       _submod("ledger").parse_tasks(sup)[0] if sup else None, _submod("ledger").parse_tasks(dup)[0] if dup else None,
+	ledger = access.current(_submod)
+	ledger.t_done(numbers[0] if len(numbers) == 1 else numbers, result_text, date, ledger.check_choice(outcome, ledger.T_OUTCOMES, "--outcome"),
+	       ledger.parse_tasks(sup)[0] if sup else None, ledger.parse_tasks(dup)[0] if dup else None,
 	       auto_size=auto_size, checks=checked, left=left, kept=kept, consolidated=sources, quiet=quiet, condition=(lambda: _check_run(found["--run-id"], numbers)) if "--run-id" in found else None)
 
 
@@ -867,5 +905,6 @@ def cmd_t_tokens(name, args):
 		sys.stderr.write(usage + "\n  missing or wrong: %s\n" % ("N and TOKENS" if len(args) < 2 else
 		                 "extra arguments " + " ".join(args[2:]) if len(args) > 2 else "a negative TOKENS goes after a bare --"))
 		sys.exit(2)
-	_submod("ledger").task_tokens_add(_submod("ledger").parse_tasks(args[0]), _submod("ledger").parse_count(args[1], allow_negative=bool(literal)), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
-	                seconds=_submod("ledger").parse_seconds(kw["seconds"]) if kw["seconds"] is not None else None)
+	ledger = access.current(_submod)
+	ledger.task_tokens_add(ledger.parse_tasks(args[0]), ledger.parse_count(args[1], allow_negative=bool(literal)), agent=kw["agent"], model=kw["model"], agent_kind=kw["kind"], note=kw["note"],
+	                seconds=ledger.parse_seconds(kw["seconds"]) if kw["seconds"] is not None else None)

@@ -80,6 +80,7 @@ ROWS = f"""[...{PANEL}.querySelectorAll('.list-group-item')].filter(e => e.offse
 GREEN = ["Answered", "btn-success", False]
 BLUE_READ = ["Answered", "btn-primary", False]
 WAITING = ["Waiting for master", "btn-yellow", False]
+HANDLED = ["Handled", "btn-outline-secondary", False]
 
 
 class Page:
@@ -123,9 +124,24 @@ def _walk(page, f):
 		time.sleep(1.1)
 		page.js(f"api('POST', '/questions/{n}/{action}', {json.dumps(body)}).then(() => true)")
 
+	def send_paused():
+		"""Hold the write and then the refresh so each stage can be seen."""
+		page.js("""(() => { const send = window.api, write = new Promise(r => window.write = r), read = new Promise(r => window.read = r);
+		    window.api = async (m, ...args) => { await (m === 'POST' ? write : read); return send(m, ...args); };
+		    window.resume = () => { window.api = send; window.read(); };
+		    document.querySelector('#dlg.show .modal-footer .btn-primary').click(); })()""")
+
 	before = ask("Walk neighbour read")
 	time.sleep(1.1)
-	walked = ask("Walk question")
+	page.js(f"""new Promise(ready => {{ document.querySelector('#dlg').addEventListener('shown.bs.modal', () => ready(true), {{once:true}});
+	    {VIEW}.openModal('addQuestion', {{answer: 'Walk question', project: 'home', topic: ''}}); }})""")
+	send_paused()
+	page.wait("asking before a number is assigned", "document.querySelector('#dlg.show .modal-header').innerText.includes('Waiting for master')", True)
+	page.js("window.write()")
+	own = f"{ROWS}.find(r => r[0] > {before})"
+	page.wait("own question listed", f"!{VIEW}.modal.kind && {own}?.slice(1)", WAITING)
+	walked = page.js(f"{own}[0]")
+	page.js("window.resume()")
 	time.sleep(1.1)
 	waiting = ask("Walk neighbour waiting")
 	ids = [before, walked, waiting]
@@ -173,10 +189,29 @@ def _walk(page, f):
 	check("asked to choose", [walked, before, waiting], ["Answered", "btn-success", True])
 	open_it("open the choice")
 	check("choice read", [walked, before, waiting], ["Answer", "btn-primary", True])
-	user(walked, "answer", {"answer": "a"})
+	_open(page, walked)
+	before_count = page.js(f"{VIEW}.overview().questions")
+	page.js("""[...document.querySelectorAll('#dlg.show button')].find(b => b.innerText.trim() === '(a) one').click()""")
+	page.wait("proposal ready", "!document.querySelector('#dlg.show .modal-footer .btn-primary').disabled", True)
+	page.js(f"{VIEW}.layout.opts.questions = {{...{VIEW}.layout.opts.questions, limit: 1}}; true")
+	send_paused()
+	button = f"{ROWS}.find(r => r[0] === {walked})?.slice(1)"
+	page.wait("sending", f"[{button}, {STATE}, {VIEW}.overview().questions]", [WAITING, [WAITING[0], True, False], before_count - 1])
+	page.js("window.write()")
+	page.wait("saved before refresh", f"!{VIEW}.modal.answer", True)
+	page.wait("saved", f"[{button}, {STATE}]", [WAITING, [WAITING[0], True, False]])
+	page.js("window.resume()")
+	page.wait("answer received", f"{VIEW}.modal.question.turn", "master")
+	page.wait("still listed beyond limit", button, WAITING)
+	page.js("window.oldPage = true")
+	page.js({"method": "Page.reload", "params": {}})
+	page.wait("reload", f"!window.oldPage && !!window.Alpine && !!document.querySelector('#dlg.show .question-header') && {VIEW}.modal.question?.id", walked, 30)
+	page.wait("restored", f"[{button}, {STATE}]", [WAITING, [WAITING[0], True, False]])
 	check("answer", [before, walked, waiting], WAITING)
 	master("q-handled", str(walked))
-	check("handled", [walked, before, waiting], WAITING)
+	check("handled", [walked, before, waiting], HANDLED)
+	page.wait("handled without a message", STATE, ["Handled", False, False])
+	close_window("handled")
 	master("q-reply", str(walked), "Noted.")
 	check("reply again", [walked, before, waiting], GREEN)
 	user(walked, "close", {})
@@ -244,8 +279,15 @@ def _master_question(page, f):
 	def refresh():
 		page.js(f"{VIEW}.refresh()")
 
-	n = int(cli("q-add", "Walk own question (a) left (b) right", "--title", "Walk own", "--default", "a", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
-	page.js(f"api('POST', '/questions/{n}/answer', {{answer: 'a'}}).then(() => true)")
+	n = int(cli("q-add", "Walk own question\nFirst\nSecond\nThird\nFourth\n(a) left\n(b) right", "--title", "Walk own", "--default", "a", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
+	refresh()
+	choose = f"document.querySelector('#question-preview-{n} ~ .question-preview-options button')"
+	page.wait("proposal in the row", f"!!{choose}?.offsetWidth", True)
+	page.js(f"""new Promise(ready => {{ document.querySelector('#dlg').addEventListener('shown.bs.modal', () => ready(true), {{once:true}});
+	    {choose}.click(); }})""")
+	page.wait("row proposal fills the dialog", f"!!{VIEW}.modal.answer && !!document.querySelector('#dlg.show .modal-footer .btn-primary')", True)
+	page.js("document.querySelector('#dlg.show .modal-footer .btn-primary').click()")
+	page.wait("first answer saved", f"!{VIEW}.modal.kind", True)
 	refresh()
 	page.wait("answered, not handled", row(n), [WAITING[:2]])
 	page.wait("no badge in the list", f"{PANEL}.innerText.includes('not handled')", False)
@@ -254,7 +296,7 @@ def _master_question(page, f):
 	_close(page)
 	cli("q-handled", str(n))
 	refresh()
-	page.wait("handled, no reply yet: still with the master", row(n), [WAITING[:2]])
+	page.wait("handled before a reply", row(n), [HANDLED[:2]])
 	cli("q-done", str(n), "noted")
 	refresh()
 	page.wait("closed by the master", row(n), [])
@@ -271,7 +313,9 @@ def _master_question(page, f):
 	page.wait("close offered", BUTTONS, ["Close question", "Split", "Send"])
 	_close(page)
 	replied = int(cli("q-add", "Walk replied question", "--title", "Walk replied", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
-	page.js(f"api('POST', '/questions/{replied}/answer', {{answer: 'yes'}}).then(() => true)")
+	_open(page, replied)
+	_send(page, "yes")
+	page.wait("free text saved", f"!{VIEW}.modal.kind", True)
 	cli("q-write", str(replied), "Done.")
 	refresh()
 	page.wait("replied without a handling record", row(replied), [GREEN[:2]])
@@ -288,7 +332,9 @@ def _master_question(page, f):
 	page.wait("closed after a reply, in the dialog", STATE, ["Closed", False, False])
 	_close(page)
 	unreplied = int(cli("q-add", "Walk unreplied question", "--title", "Walk unreplied", "--project", "home").split("Q")[1].split()[0].rstrip(":,."))
-	page.js(f"api('POST', '/questions/{unreplied}/answer', {{answer: 'yes'}}).then(() => true)")
+	_open(page, unreplied)
+	_send(page, "yes")
+	page.wait("free text saved", f"!{VIEW}.modal.kind", True)
 	page.js(f"api('POST', '/questions/{unreplied}/close', {{}}).then(() => true)")
 	refresh()
 	page.wait("closed by the user without a reply: still waiting", row(unreplied), [WAITING[:2]])
@@ -299,6 +345,27 @@ def _master_question(page, f):
 	_open(page, replied)
 	page.wait("an archived question has no write box", "!!document.querySelector('#dlg.show textarea[aria-label=Message]')?.offsetParent", False)
 	page.wait("and no Send", BUTTONS, [])
+	_close(page)
+
+	# Answer a merged prompt without answering the question that contains it.
+	info = int(cli("q-add", "--title", "Update", "--project", "home", "--no-answer-needed", "Ready.").split("added Q")[1].split(":")[0])
+	member = int(cli("q-add", "--title", "Member", "--project", "home", "Which? (a) one (b) two").split("added Q")[1].split(":")[0])
+	cli("q-merge", info, member)
+	refresh()
+	_open(page, info)
+	tab = f"document.querySelector('#merged-tab-{member}')"
+	page.js(f"{tab}.click()")
+	page.wait("merged choices", "!!document.querySelector('#merged-panel .btn-list button:not(:disabled)')", True)
+	page.js("document.querySelector('#merged-panel .btn-list button').click()")
+	page.wait("merged send", "!!document.querySelector('#merged-panel .btn-primary:not(:disabled)')", True)
+	page.js("document.querySelector('#merged-panel .btn-primary').click()")
+	page.wait("merged answer saved", f"{VIEW}.questionRow({member})?.answer_handled", False)
+	page.wait("merged row and tab", f"[{row(member)}, {tab}.innerText.includes('Waiting for master'), {STATE}[0]]", [[WAITING[:2]], True, "For information"])
+	cli("q-handled", member)
+	refresh()
+	page.wait("handled tab", f"[{row(member)}, {tab}.innerText.includes('Waiting for master')]", [[], False])
+	_send(page, "More information?")
+	page.wait("information follow-up", f"!{VIEW}.busy && !{VIEW}.modal.answer && [{row(info)}, {STATE}[0]]", [[WAITING[:2]], WAITING[0]])
 	_close(page)
 
 
@@ -314,7 +381,8 @@ def _long_question(page, f):
 	n = int(f.ask(text("q0"), "home")[1].splitlines()[-1].split()[0].lstrip("Q"))
 	def script_line(number, word):
 		code = "import sys; sys.path.insert(0, %r); import master; master._submod('ledger').ledger_append([%r])" % (
-			f.KIT, {"kind": "q", "id": number, "event": "script_result", "script_run": word, "text": word})
+			f.KIT, {"kind": "q", "id": number, "event": "script_result", "script_run": f"{number:024x}", "text": word,
+			        "action": "abcd1234abcd", "started": "2026-01-01T00:00:00Z", "status": "done", "exit": 0, "note": ""})
 		subprocess.run([sys.executable, "-I", "-c", code], env=f.ENV, cwd=f.PROJ, check=True)
 
 	def follow(word):

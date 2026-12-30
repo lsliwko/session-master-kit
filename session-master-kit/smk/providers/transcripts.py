@@ -4,8 +4,8 @@ import os
 import re
 
 from smk.base import timefmt
-from smk.providers.protocol import protocol_owner
-from smk.providers.registry import DEFAULT_PROVIDER, iter_providers, providers
+from .protocol import protocol_owner
+from .registry import DEFAULT_PROVIDER, iter_providers, providers
 
 
 def provider_of_format(fmt):

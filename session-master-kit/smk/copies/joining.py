@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 
+from smk.base.binding import for_master
 from smk.base.errors import KitError
 from smk.copies import merge_memory
 from smk.copies import patches as P
@@ -130,7 +131,8 @@ class Join:
 		if not all(_is_text(d) and len(d) <= BASE_TEXT_MAX for d in (start, current, theirs)) or _too_costly(start, current, theirs):
 			raise P.PatchError("cannot be merged line by line (binary, oversized or too repetitive)")
 		from smk.base import flat
-		style = "markdown" if rel.lower().endswith(".md") else flat.submod("copies")._keep_both_style(rel, str(self.target))
+		from smk.copies import copies
+		style = "markdown" if rel.lower().endswith(".md") else for_master(copies, flat.submod)._keep_both_style(rel, str(self.target))
 		details = []
 		ours = _lines(current)
 		merged, nconf, _kept = merge_file(_lines(start), ours, _lines(theirs), style=style, details=details)
@@ -265,7 +267,8 @@ def still_used(names, target, overlay):
 		return []
 	from smk.base import flat
 	exts = {os.path.splitext(rel)[1] for _n, rel, _p in names}
-	paths = {rel for rel, _p in flat.submod("copies")._walk(str(target)) if os.path.splitext(rel)[1] in exts} | set(overlay)
+	from smk.copies import copies
+	paths = {rel for rel, _p in for_master(copies, flat.submod)._walk(str(target)) if os.path.splitext(rel)[1] in exts} | set(overlay)
 	defs, words = collections.defaultdict(set), collections.defaultdict(set)
 	wanted = {n for n, _r, _p in names}
 	pattern = re.compile(rb"\b(?:%s)\b" % b"|".join(re.escape(n.encode()) for n in sorted(wanted)))
@@ -377,7 +380,8 @@ def check_cli(_name, args):
 def export_enabled(target):
 	"""The setting copies.merge_export of the project of the folder TARGET (off unless switched on)."""
 	from smk.base import flat
-	return flat.submod("copies").project_cfg(merge_memory.project_of(target)).get("merge_export") is True
+	from smk.copies import copies
+	return for_master(copies, flat.submod).project_cfg(merge_memory.project_of(target)).get("merge_export") is True
 
 
 def export(path, join, patches):
@@ -414,7 +418,8 @@ def copy_folder(source, dest, exclude=None):
 	leave out) neither folder may contain the other."""
 	from smk.base import flat
 	from smk.base import platform_compat as PC
-	C = flat.submod("copies")
+	from smk.copies import copies
+	C = for_master(copies, flat.submod)
 	if os.path.lexists(dest):	# before realpath: a link which points nowhere would name another folder
 		raise P.PatchError("%s exists already; --into makes a new folder" % dest)
 	source, dest = os.path.realpath(str(source)), os.path.realpath(str(dest))

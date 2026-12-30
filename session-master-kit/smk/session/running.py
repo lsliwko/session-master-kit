@@ -18,12 +18,16 @@ def agent_project(name):
 def read_procs():
 	"""Return the process registry as a list (empty when missing or corrupt)."""
 	rows = locking._read_state_json(PROCS, list)
-	if home.PROJECTS:
-		for row in rows:
+	for row in rows:
+		row.pop("schema", None)	# Registry claims compare the projected rows before and after a write.
+		if home.PROJECTS:
 			row.setdefault("project_id", "home")
 	return rows
 
 
 def write_procs(procs):
 	"""Atomically write the process registry."""
-	locking._write_state_json(PROCS, procs)	# 10.8.1: fsync + replace_retry; refused after a failed read
+	from smk.base import local_rows
+	old = locking._read_state_json(PROCS, list)
+	rows = [local_rows.new("procs.json", p) if p not in old else p for p in procs]
+	locking._write_state_json(PROCS, rows)	# 10.8.1: fsync + replace_retry; refused after a failed read

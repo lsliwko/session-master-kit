@@ -21,7 +21,10 @@ def archived_question_events(ids=None):
 	state = revisions.load(places.ledger_path())
 	wanted = {int(k[9:]) for k in state.values if k.startswith("archive/Q")}
 	if ids is not None:
-		wanted.intersection_update(ids)
+		from smk.ledger import merge
+		links = merge.recorded({k: state.values[k] for k in state.values if "/merge/" in k or "/unmerge/" in k})
+		roots = {merge.root(links, n) for n in ids}
+		wanted = {n for n in wanted if merge.root(links, n) in roots}
 	if not wanted:
 		return []
 	facts = records.facts(state) if ids is None else items.all_events(["Q%d" % n for n in wanted])

@@ -50,57 +50,92 @@ BOOT = ("import sys;b=sys.stdin.buffer;n=int(b.readline());s=b.read(n);g={'__nam
 
 # ---- state file ----
 
-class Locked:
-	"""Exclusive lock of DIR/queue.lock while the state is read and written."""
+def _take(f):
+	"""Wait indefinitely. Windows retries a blocking one-byte lock after each OS timeout."""
+	try:
+		import fcntl
+		fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+	except ImportError:	# Windows
+		import msvcrt
+		while True:
+			try:
+				f.seek(0)
+				msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+				break
+			except OSError:
+				time.sleep(0.1)
 
-	def __init__(self, folder):
-		"""The lock file of the queue FOLDER."""
-		os.makedirs(folder, exist_ok=True)
-		self.path = os.path.join(folder, "queue.lock")
 
-	def __enter__(self):
-		"""Wait for the lock and take it."""
-		self.f = open(self.path, "a+b")
+if "__file__" in globals() and (globals().get("__package__") or "smk.base" in sys.modules):
+	# The package import and the entry script both have the kit loader.
+	from smk.base import state_files
+
+	class Locked(state_files.blocking_lock):
+		"""Exclusive lock of DIR/queue.lock."""
+
+		def __init__(self, folder):
+			super().__init__(folder, "queue.lock", _take)
+
+	def _read(path):
+		return state_files.read_text_json(path, lambda p: open(p, encoding="utf-8"), retries=4, pause=0.1)
+
+	def _damaged(path):
+		state_files.set_aside(path, os.replace, epoch=True)
+
+	_write = state_files.write_text_if_changed
+else:
+	# SSH sends this file alone. The receiver has only the standard library.
+	class Locked:
+		def __init__(self, folder):
+			os.makedirs(folder, exist_ok=True)
+			self.path = os.path.join(folder, "queue.lock")
+
+		def __enter__(self):
+			self.f = open(self.path, "a+b")
+			_take(self.f)
+			return self
+
+		def __exit__(self, *exc):
+			self.f.close()
+
+	def _read(path):
+		for again in range(4, -1, -1):
+			try:
+				with open(path, encoding="utf-8") as f:
+					return json.load(f)
+			except FileNotFoundError:
+				raise
+			except OSError:
+				if not again:
+					raise
+				time.sleep(0.1)
+
+	def _damaged(path):
+		os.replace(path, path + ".damaged-%d" % int(time.time()))
+
+	def _write(path, text, tmp, replace):
 		try:
-			import fcntl
-			fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
-		except ImportError:	# Windows
-			import msvcrt
-			while True:
-				try:
-					self.f.seek(0)
-					msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
-					break
-				except OSError:
-					time.sleep(0.1)
-		return self
-
-	def __exit__(self, *_):
-		"""Release the lock."""
-		self.f.close()	# closing the file releases the lock
+			with open(path, encoding="utf-8") as f:
+				if f.read() == text:
+					return
+		except (OSError, ValueError):
+			pass
+		with open(tmp, "w", encoding="utf-8") as f:
+			f.write(text)
+		replace(tmp, path)
 
 
 def load(folder):
 	"""Return the queue state of FOLDER; a damaged file is moved aside and the queue starts empty."""
 	path = os.path.join(folder, "queue.json")
 	try:
-		for again in range(4, -1, -1):
-			try:
-				with open(path, encoding="utf-8") as f:
-					st = json.load(f)
-				break
-			except FileNotFoundError:
-				raise
-			except OSError:	# a state that cannot be read is not damaged: try again, then fail without a grant
-				if not again:
-					raise
-				time.sleep(0.1)
+		st = _read(path)
 		if not isinstance(st, dict) or not isinstance(st.get("waiting", []), list):
 			raise ValueError("not a queue")
 	except FileNotFoundError:
 		st = {}
 	except ValueError:
-		os.replace(path, path + ".damaged-%d" % int(time.time()))
+		_damaged(path)
 		st = {}
 	st.setdefault("holder", None)
 	st.setdefault("waiting", [])
@@ -112,17 +147,7 @@ def load(folder):
 def save(folder, st):
 	"""Write the state atomically (temporary file + rename), only when the file holds another one: a waiting job looks every POLL seconds."""
 	path = os.path.join(folder, "queue.json")
-	text = json.dumps(st, indent=1)
-	try:
-		with open(path, encoding="utf-8") as f:
-			if f.read() == text:
-				return
-	except (OSError, ValueError):
-		pass
-	tmp = "%s.%d.tmp" % (path, os.getpid())
-	with open(tmp, "w", encoding="utf-8") as f:
-		f.write(text)
-	os.replace(tmp, path)
+	_write(path, json.dumps(st, indent=1), "%s.%d.tmp" % (path, os.getpid()), os.replace)
 
 
 # ---- processes ----

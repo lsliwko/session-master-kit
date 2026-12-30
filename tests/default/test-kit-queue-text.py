@@ -32,7 +32,9 @@ class QueueText(unittest.TestCase):
 		self.addCleanup(queue_text.drop)
 		queue_text.keep()
 		self.file = os.path.join(folder.name, "queue.json")
-		store.update(lambda state: state["jobs"].extend(jobs()))
+		# Pre-versioning records allow the deliberate hand edits and tuple values below.
+		store.write("queue.json", dict(store._empty(), jobs=jobs()))
+		store.update(lambda state: None)
 
 	def counted(self, run):
 		"""(json.loads calls of a queue size, json.dumps calls of a job) during RUN."""

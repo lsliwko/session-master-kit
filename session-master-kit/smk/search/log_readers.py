@@ -93,6 +93,8 @@ def chosen(values, key, answer):
 	while question.get("turn") == "reopen" and not question.get("text"):
 		prompt = f"{ref}/{int(prompt.split('/')[1]) - 2}"
 		question = values.get(prompt, {})
+	if "proposed_answers" in question:
+		return answer.get("text", ""), question
 	if answer.get("answer_type") == "default-ok" and question.get("default"):
 		text = question["default"]
 	letter = re.fullmatch(r"\(?([a-z])\)?[.!]?", text, re.I)
@@ -154,6 +156,7 @@ def decision_view(c, env, skip):
 			if log_config.TASK.fullmatch(key):
 				# Dashboard Edit and a master edit share the master session. Once the wording changes,
 				# neither the stale order nor its replacement can be attributed safely, even after a revert.
+				value = state.values[key]
 				first = originals.setdefault(key, value)
 				if first and any(first.get(field) != value.get(field) for field in ("title", "text")):
 					originals[key] = None

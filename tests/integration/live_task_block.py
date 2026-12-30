@@ -73,6 +73,9 @@ BASE = "http://127.0.0.1:%d" % PORT
 
 def call(method, path, body=None, origin=BASE):
 	"""Send one API v2 request with the page's origin; return (status, data or error object)."""
+	if method == "POST" and path.endswith("/answer"):
+		q = call("GET", path.removesuffix("/answer"))[1]
+		body = dict(body, revision=q["revision"], prompt=q.get("prompt"))
 	req = urllib.request.Request(BASE + "/api/v2" + path, method=method, data=json.dumps(body or {}).encode() if method in ("POST", "PATCH") else None,
 	                             headers={"Content-Type": "application/json", "Origin": origin})
 	try:

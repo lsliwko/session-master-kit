@@ -18,6 +18,7 @@ import time
 if __name__ == "__main__":	# the delivery hook
 	sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from smk.base import platform_compat as PC
+from smk.base.errors import KitError
 
 KIT_DIR = Path(__file__).resolve().parents[2]
 MAX_MESSAGE = 8000	# characters of one message
@@ -26,8 +27,60 @@ HEAD = ("MESSAGE FROM THE MASTER (sent %s). It counts: your brief stays valid un
         "Act on it now, then go on.\n\n%s")
 
 
+def _messages(folder):
+	"""Both generations share the existing filename order and claim directories."""
+	return [p for p in folder.glob("*.msg*") if p.name.endswith((".msg", ".msg.json"))]
+
+
+def _generation(path):
+	return path.name.removesuffix(".json").removesuffix(".msg").partition(".")[2]
+
+
+def _message(path, *, errors="strict"):
+	"""Read only the new suffix as JSON, even when a legacy message looks like JSON."""
+	if not path.name.endswith(".json"):
+		return path.read_bytes().decode("utf-8", errors)
+	from smk.base import versions, local_rows
+	row = versions.loads(path.read_bytes())
+	versions.check_version(row)
+	versions.check(row, local_rows.FIELDS["mailbox message"])
+	if row["run_id"] != _generation(path):
+		raise ValueError("Message run mismatch")
+	return row["text"]
+
+
+def _receipt(path, how):
+	from smk.base import timefmt
+	stamp = timefmt.format_local(offset=True)
+	text = json.dumps(dict(schema=1, ts=stamp, how=how)) if path.name.endswith(".json") else timefmt.format_local() + " " + how
+	PC.state_files().write_file(str(path) + ".at", text + "\n")
+
+
+def _delivery(path):
+	from smk.base import versions, local_rows
+	text = Path(str(path) + ".at").read_text(encoding="utf-8").strip()
+	if not path.name.endswith(".json"):
+		return text
+	row = versions.loads(text)
+	versions.check_version(row)
+	versions.check(row, local_rows.FIELDS["mailbox receipt"])
+	return row["ts"] + " " + row["how"]
+
+
 def box_of(work):
 	return Path(work) / "mail"
+
+
+def _preflight(paths):
+	"""Leave every message in place when this reader cannot handle its format."""
+	for path in paths:
+		if path.name.endswith(".json"):
+			try:
+				_message(path)
+				if os.path.exists(str(path) + ".at"):
+					_delivery(path)
+			except (OSError, ValueError):
+				continue	# missing or damaged mail follows the ordinary recovery path
 
 
 def prepare(work):
@@ -35,16 +88,18 @@ def prepare(work):
 	box = box_of(work)
 	for name in ("new", "tmp", "done", "bad", "late", "unconfirmed", "next"):
 		(box / name).mkdir(parents=True, exist_ok=True)
+	for folder in ("new", "done", "next"):
+		_preflight(_messages(box / folder))
 	token = box / "tmp" / "run"
 	token.write_text(os.urandom(6).hex(), encoding="utf-8")
 	PC.replace_atomic(token, box / "run")	# first: a send for the run before cannot reach this one
-	for path in (box / "done").glob("*.msg"):
+	for path in _messages(box / "done"):
 		if not os.path.exists(str(path) + ".at"):
 			PC.replace_atomic(path, box / "unconfirmed" / path.name)
-	for path in (box / "new").glob("*.msg"):
+	for path in _messages(box / "new"):
 		PC.replace_atomic(path, box / "late" / path.name)
 	stranded = 0
-	for path in (box / "next").glob("*.msg"):
+	for path in _messages(box / "next"):
 		mark = Path(str(path) + ".by")
 		try:
 			holder = int(mark.read_text(encoding="utf-8"))
@@ -67,7 +122,7 @@ def hook_command(box, provider):
 	run = [sys.executable, "-I", str(Path(__file__).resolve()), provider, str(box)]
 	if PC.is_windows():
 		return run	# started without a shell (exec form): Git Bash and PowerShell quote differently
-	return 'set -- %s/*.msg; [ ! -e "$1" ] || %s || true' % (shlex.quote(str(box / "new")), " ".join(map(shlex.quote, run)))
+	return 'for message in %s/*.msg*; do [ -f "$message" ] || continue; %s || true; break; done' % (shlex.quote(str(box / "new")), " ".join(map(shlex.quote, run)))
 
 
 def instructions(provider, job):
@@ -101,7 +156,7 @@ def run_of(box):
 
 def _of(box, folder, *runs):
 	"""-> the messages in FOLDER of BOX that were sent to one of the RUNS ("" = no run named)."""
-	return [p for p in (box / folder).glob("*.msg") if p.stem.partition(".")[2] in runs]
+	return [p for p in _messages(box / folder) if _generation(p) in runs]
 
 
 def undelivered(box, run):
@@ -117,7 +172,9 @@ def unconfirmed(box, run):
 def carry(box, run):
 	"""-> [{"text", "mail"}] of the messages for the run RUN that reached no reader, each claimed (moved to next/) for a follow-up run."""
 	rows = []
-	for path in sorted(undelivered(box, run), key=lambda p: p.name):
+	pending = sorted(undelivered(box, run), key=lambda p: p.name)
+	_preflight(pending)
+	for path in pending:
 		held = box / "next" / path.name
 		try:
 			held.parent.mkdir(exist_ok=True)	# a box of an earlier kit
@@ -126,7 +183,7 @@ def carry(box, run):
 			continue	# a reader or the sender took it
 		Path(str(held) + ".by").write_text(str(os.getpid()), encoding="utf-8")
 		try:
-			text = held.read_bytes().decode("utf-8")
+			text = _message(held)
 			if not text.strip() or _size(text) > MAX_MESSAGE:
 				raise ValueError("empty or too long")
 		except (OSError, ValueError):
@@ -144,19 +201,21 @@ def settle(rows, delivered):
 		PC.replace_atomic(held, target)
 		Path(str(held) + ".by").unlink(missing_ok=True)
 		if delivered:
-			Path(str(target) + ".at").write_text("%s in a follow-up run\n" % time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+			_receipt(target, "in a follow-up run")
 
 
-def send(box, text, run=None):
+def send(box, text, run=None, *, agent=None, by="master"):
 	"""Put TEXT into BOX as one file, written whole before it appears, for the run RUN (None = the present one). -> its name."""
 	if not text.strip():
 		raise ValueError("empty message, nothing sent")
 	if _size(text) > MAX_MESSAGE:
 		raise ValueError("message has %d characters, at most %d; put the rest into a file and name it" % (_size(text), MAX_MESSAGE))
-	data = text.encode("utf-8")
+	from smk.base import timefmt
 	now = time.time_ns()
 	run = run_of(box) if run is None else run
-	name = "%s-%06d-%s%s.msg" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9)), now // 1000 % 10**6, os.urandom(2).hex(),
+	data = json.dumps(dict(schema=1, ts=timefmt.format_local(offset=True), by=by, agent=agent or box.parent.name,
+	                       run_id=run or "", text=text), ensure_ascii=False).encode("utf-8")
+	name = "%s-%06d-%s%s.msg.json" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9)), now // 1000 % 10**6, os.urandom(2).hex(),
 	                             "." + run if run else "")
 	tmp = box / "tmp" / name
 	tmp.write_bytes(data)
@@ -173,8 +232,10 @@ def take(box, emit, how):
 	When EMIT raises, they wait again."""
 	taken, texts, size = [], [], 0
 	run = run_of(box)
-	for path in sorted((box / "new").glob("*.msg")):
-		if path.stem.partition(".")[2] not in ("", run):	# sent to the run before
+	pending = sorted(_messages(box / "new"))
+	_preflight(pending)
+	for path in pending:
+		if _generation(path) not in ("", run):	# sent to the run before
 			try:
 				PC.replace_atomic(path, box / "late" / path.name)
 			except OSError:
@@ -186,7 +247,7 @@ def take(box, emit, how):
 		except OSError:
 			continue	# a parallel call took it
 		try:
-			text = done.read_bytes().decode("utf-8")
+			text = _message(done)
 			if not text.strip() or _size(text) > MAX_MESSAGE:
 				raise ValueError("empty or too long")
 		except (OSError, ValueError):
@@ -210,7 +271,7 @@ def take(box, emit, how):
 			PC.replace_atomic(done, box / "new" / done.name)
 		raise
 	for done in taken:
-		Path(str(done) + ".at").write_text("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), how), encoding="utf-8")
+		_receipt(done, how)
 
 
 def hook(provider, box, data):
@@ -227,15 +288,17 @@ def listing(box):
 	for folder, state in (("new", "waiting"), ("done", "delivered"), ("bad", "UNREADABLE, not delivered"),
 	                      ("late", "NOT delivered before the run ended"), ("unconfirmed", "taken, delivery not confirmed"),
 	                      ("next", "held for a follow-up run")):
-		for path in (box / folder).glob("*.msg"):
+		for path in _messages(box / folder):
 			note = state
 			if folder == "done":
 				try:
-					note = "delivered " + Path(str(path) + ".at").read_text(encoding="utf-8").strip()
-				except OSError:
+					note = "delivered " + _delivery(path)
+				except (OSError, ValueError, KitError):
 					note = "taken, delivery not confirmed"
 			try:
-				text = " ".join(path.read_bytes().decode("utf-8", "replace").split())
+				text = " ".join(_message(path, errors="replace").split())
+			except (ValueError, KitError):
+				note, text = "UNREADABLE, not delivered", ""
 			except OSError:
 				continue	# taken while the list was made
 			rows.append((path.name, "sent %s | %s | %s" % (sent_at(path.name), note, text[:80])))

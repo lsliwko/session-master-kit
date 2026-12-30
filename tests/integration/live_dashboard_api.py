@@ -108,6 +108,9 @@ try:
 		"""Send the write action ROUTE (question/task/settings/... action name) with BODY to its /api/v2 resource, with the same-origin header
 		unless ORIGIN is False; return (status, parsed JSON)."""
 		b = dict(body)
+		if route == "q-answer" and b["id"] in (1, 2):
+			q = call(PORT, "GET", "/api/v2/questions/%s" % b["id"])[1]["data"]
+			b.update(revision=q["revision"], prompt=q.get("prompt"))
 		if route in ("q-answer", "q-close"):
 			method, path = "POST", "/api/v2/questions/%s/%s" % (b.pop("id"), route[2:])
 		elif route in ("t-pause", "t-resume", "t-prioritize", "t-close"):

@@ -4,6 +4,7 @@ import os
 import re
 import sys
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
 from smk.cli import options
@@ -52,7 +53,7 @@ def usable_reason(reason):
 
 def _working(n):
 	"""True when question N has script buttons and every one of them can be started."""
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	from smk.ledger import script_actions
 	from smk.session import script_runs
 	events = ledger.ledger_events(False)
@@ -90,7 +91,7 @@ def clear_flag(args, n, attaching=False):
 		args.remove(CLEAR)
 	if attaching:
 		sys.exit(f"{CLEAR} and --action exclude each other. Nothing was changed.")
-	_submod("ledger")
+	access.current(_submod)
 	from smk.ledger import script_actions
 	script_actions.refuse_others()
 	from smk.session import script_runs
@@ -103,7 +104,7 @@ def stays_open(n, how, ask=False, attaching=False, clear=False):
 	(q-reply), "write" (q-write: a reply only when the author wrote last, else it asks again or edits) or "note" (no state change)."""
 	if clear or _from_dashboard():
 		return
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	from smk.ledger import script_actions
 	events = ledger.ledger_events(False)
 	thread = ledger.question_threads(events).get(n)
@@ -120,7 +121,7 @@ def stays_open(n, how, ask=False, attaching=False, clear=False):
 
 def written(n, adding=False, skipped=None):
 	"""After a write into question N: record a skipped button check and say which buttons it has (ADDING: a change of them said it itself)."""
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	from smk.ledger import script_actions
 	if skipped:
 		script_actions.check_skipped(n, skipped)
@@ -130,12 +131,13 @@ def written(n, adding=False, skipped=None):
 
 
 def answer_check(text, n=None, *, asks=False, no_answer=False, ask=False, default=None, how="", actions=False, clear=False,
-                 approval=False, blocks=False):
+                 approval=False, blocks=False, proposed_answers=None):
 	"""Refuse, before anything is written, a text for the user to answer which has exactly one real one-click answer, and
 	--no-answer-needed where an answer is needed. ASKS: the text is for the user to answer (a new question, --ask, --default);
 	HOW "write", "edit" or "reopen" reads that from the state of question N too. What a real answer is: options.answer_choices()."""
 	from smk.cli import options as choices
-	ledger, thread, kept = _submod("ledger"), None, None
+	from smk.ledger import question_wire
+	ledger, thread, kept = access.current(_submod), None, None
 	if n is not None and ledger.ledger_mode():
 		thread = ledger.question_threads(ledger.ledger_events(False)).get(n)
 	if no_answer:
@@ -148,7 +150,7 @@ def answer_check(text, n=None, *, asks=False, no_answer=False, ask=False, defaul
 			why = "an approval waits for a decision"
 		elif blocks:
 			why = "no answer will come, so no task can wait for it (--blocks)"
-		elif choices.labelled_options(text):
+		elif proposed_answers or choices.labelled_options(text):
 			why = "the text has labelled options"
 		elif choices.asks_question(text):
 			why = "the text asks the user something (a line ends with a question mark), so an answer is needed"
@@ -164,14 +166,29 @@ def answer_check(text, n=None, *, asks=False, no_answer=False, ask=False, defaul
 	if thread and how:
 		turn = thread["turn"]
 		asks = asks or how == "reopen" or how == "write" and turn != "master" or how == "edit" and turn == "author"
+		new_text = text
 		if how == "edit" and text is None and default is not None:
 			text = next((m["text"] for m in reversed(thread["messages"]) if m["side"] == "master"), "")
-		if turn == "author" and default is None and how in ("edit", "write") and not choices.answer_choices(text):	# an edit keeps the default
-			kept = next((options.q_default(e) for e in ledger.q_load()[1] if ledger.q_num(e) == n), None)
+		if turn == "author" and how in ("edit", "write"):
+			last = next((m for m in reversed(thread["messages"]) if m["side"] == "master" and not m.get("notice")), {})
+			if "proposed_answers" in last:
+				proposed_answers, selected = question_wire.edit_choices(last, thread.get("default"), new_text, default)
+				if default is None:
+					kept = selected
+			elif default is None and not choices.answer_choices(text):	# an edit keeps the default
+				kept = next((options.q_default(e) for e in ledger.q_load()[1] if ledger.q_num(e) == n), None)
 	default = kept if default is None else default
-	if asks and text is not None and choices.answer_choices(text, default) == 1:
+	if not asks or text is None:
+		return
+	if proposed_answers is not None:
+		offer = dict(side="master", proposed_answers=proposed_answers, default=default)
+		question_wire.prepare("Q8/1", offer)
+		count = sum(not choices._FREE_TEXT.search(a["text"].strip()) for a in offer["proposed_answers"])
+	else:
+		count = choices.answer_choices(text, default)
+	if count == 1:
 		raise KitError("A question needs two or more real one-click answers, or none: this one has exactly one. An option which only "
 		               "invites free text does not count (the text field is always there). Offer two real choices, or for a "
 		               "confirmation or a status update use " + (f"q-write N --replace {NO_ANSWER}" if how == "edit" else NO_ANSWER) +
-		               " without --ask and --default. " + (f"The question keeps its default {kept!r}; --default '' removes it. " if kept else "") +
+		               " without --ask and --default. " + (f"The question keeps its default {kept!r}. Give the choices again or remove the default with --default ''. " if kept else "") +
 		               "Nothing was changed.", code=2)

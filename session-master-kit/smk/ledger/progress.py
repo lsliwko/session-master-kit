@@ -6,6 +6,7 @@ import json
 import re
 import threading
 
+from smk.ledger import wire
 from smk.base.errors import KitError
 from smk.ledger import host, places, revisions, store
 
@@ -95,7 +96,7 @@ def _put(revision, importance):
 	for key, value in put.items():
 		if key.endswith("/progress") and re.fullmatch(r"T\d+/progress", key):
 			ref = key[:-9]
-			yield dict(value, task_id=int(ref[1:]), importance=value.get("importance") or importance.get(ref, "medium"))
+			yield dict(wire.project(key, value, {}), task_id=int(ref[1:]), importance=value.get("importance") or importance.get(ref, "medium"))
 
 
 class _Latest:
@@ -154,7 +155,7 @@ def latest(through, shape, limit=20):
 				if not line.strip():
 					end += len(line)
 					continue
-				revision = json.loads(line)
+				revision = revisions._decode(line)
 				if revision["n"] > through:
 					break
 				live.apply(revision)
@@ -181,7 +182,7 @@ def history(tid=None, through=None):
 		for key, value in put.items():
 			if re.fullmatch(r"T\d+/progress", key) and (tid is None or key == f"T{tid}/progress"):
 				ref = key[:-9]
-				yield dict(value, task_id=int(ref[1:]), importance=value.get("importance") or importance.get(ref, "medium"))
+				yield dict(wire.project(key, value, {}), task_id=int(ref[1:]), importance=value.get("importance") or importance.get(ref, "medium"))
 
 
 def write(build, *, by, op="progress"):
@@ -206,6 +207,10 @@ def write(build, *, by, op="progress"):
 		fence = host.up("current_fence_token")()
 		if fence:
 			meta["fence"] = fence
+		if type(fence) is int and fence > 0:
+			for key, value in put.items():
+				if "/correction/" in key and value.get("fence") is None:
+					value["fence"] = fence
 		revisions.publish(path, revisions.entry(state, by=by, project=next(iter(projects.values())), ts=store.ts_now(),
 		                                       op=op, put=put, kit=host.up("kit_version")(), **meta), base=state)
 		return result

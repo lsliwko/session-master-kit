@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from smk.base.errors import KitError
-from smk.base import timefmt
+from smk.base import state_files, timefmt
 from smk.base import platform_compat as PC
 from smk.base import once
 from smk.base import side_files
@@ -87,7 +87,7 @@ def _carried_over(old, new):
 		except FileExistsError:
 			pass
 		except OSError:	# a file system without hard links: one process at a time looks and renames
-			with PC.state_files().locked(new, CARRY_WAIT, ".making"):
+			with state_files.locked(new, CARRY_WAIT, ".making"):
 				if not os.path.exists(new):
 					os.rename(part, new)
 		_mark_carried(old)
@@ -160,7 +160,7 @@ def read_jsonl(path, valid=None):
 	"""Tolerant JSONL reader: return [(lineno, row, raw)] for the non-empty lines of PATH; each line is decoded and parsed on its own,
 	so bad bytes or bad JSON make only that line `row` None (`raw` = the stripped bytes of the line). `valid(row)` false = row None.
 	A missing file gives []."""
-	return PC.state_files().read_jsonl(path, valid)
+	return state_files.read_jsonl(path, valid)
 
 
 def _is_event(ev):
@@ -314,9 +314,8 @@ _LEDGER_THREAD_LOCK = threading.RLock()	# threads of one process take the ledger
 
 
 def _atomic_write_bytes(path, data):
-	"""Write bytes to a sibling temp file, fsync, and atomically replace it into place (10.8.1: providers.write_atomic, which retries
-	os.replace on Windows sharing violations while a reader such as the dashboard has the file open)."""
-	host.up("P").write_atomic(path, data)
+	"""Publish through the state writer with the provider retry policy."""
+	state_files.write_file(path, data, replace=host.up("P").replace_retry)
 
 
 def _open_read(path, mode="r", **kw):
@@ -351,8 +350,8 @@ def _record_lock(path, lock):
 	"""After release, save one outer acquisition without waiting for another sampler."""
 	try:
 		pair = [(lock.acquired - lock.began) * 1000, (time.monotonic() - lock.acquired) * 1000]
-		PC.state_files().update_json(_sample_path(path), lambda rows: _samples(rows + [pair]),
-		                             default=[], wait=0, fsync=False)
+		state_files.update_json(_sample_path(path), lambda rows: _samples(rows + [pair]),
+		                        default=[], wait=0, fsync=False)
 	except Exception:
 		pass	# Diagnostics must never mask the command's result or exception.
 
@@ -368,7 +367,7 @@ def _ledger_metrics(total, info):
 	now = time.time()
 	elapsed = now - start if start is not None and start < now else None
 	growth = since if since is not None else total - 1
-	rows = _samples(PC.state_files().read_json(_sample_path(), default=[], kind=list))
+	rows = _samples(state_files.read_json(_sample_path(), default=[], kind=list))
 	result = dict(active_bytes=info["active_bytes"], lines=total, since_snapshot=since,
 	              snapshot_mtime=timefmt.format_utc(stamp) if stamp is not None else None,
 	              interval_s=elapsed, lines_per_second=growth / elapsed if elapsed else None,

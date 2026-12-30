@@ -6,6 +6,8 @@ import signal
 import sys
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import facts_cache
 from smk.base import once
 from smk.base import timefmt
@@ -104,7 +106,8 @@ def procs_list(show_all=False):
 			print(f"{tag}agent {e['agent']} {st}{_agent_tags(e, st, cache)} owner {e['owner']}{session}{mt}: {e['what']}{hint}")
 			if e.get("status"):
 				print(f"    status file: {status_files.shown(sp) if home.PROJECTS else e['status']}")
-			cp = _submod("copies").copy_path(e["agent"]) if os.path.isfile(os.path.join(home.STATE, "copies.json")) else None	# 10.10.0
+			from smk.copies import copies
+			cp = for_master(copies, _submod).copy_path(e["agent"]) if os.path.isfile(os.path.join(home.STATE, "copies.json")) else None	# 10.10.0
 			if cp:
 				print(f"    copy: {cp}")
 			if st == "RUNNING":
@@ -137,7 +140,8 @@ def status_all(full=False):
 	workflows.book()
 	procs = running.read_procs()
 	agents = [e for e in procs if e.get("kind") == "agent" and not e.get("archived")]
-	closed = {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}
+	ledger = access.current(_submod)
+	closed = {ledger.t_num(t) for t in ledger.t_load()[2]}
 	resolved = [(e, registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state, locate=status_files.status_abspath)) for e in agents]
 	rows = []
 	active_paths = set()
@@ -190,8 +194,8 @@ def status_all(full=False):
 	if not full:
 		proven = unregistered.finished_without_status(agents, closed, reports)
 		unregistered.unreg_lines(rows=[r for r in reports if r[3] == "NO STATUS LINE" and r[0] not in proven])
-	_submod("ledger").list_task_waits()
-	_submod("ledger").print_unhandled_answers()
+	ledger.list_task_waits()
+	ledger.print_unhandled_answers()
 	if full:
 		for primary, notes in sorted(helpers.items()):
 			print(PC.terminal_text(f"{os.path.splitext(os.path.basename(primary))[0]} helper files: {', '.join(sorted(notes))}"))
@@ -203,7 +207,7 @@ def status_all(full=False):
 		print(PC.terminal_text(line))
 	for line in shared_queue.status_lines(home.CONFIG.get("shared_queues")):
 		print(PC.terminal_text(line))
-	for line in _submod("ledger").copies_lines():
+	for line in ledger.copies_lines():
 		print(PC.terminal_text(line))
 	signals.show("status")
 	if not full:
@@ -429,7 +433,7 @@ def agent_live_signs(e, window, commands=None):
 
 def _watchdog_tasks():
 	"""Read once per watchdog check: {task: (snooze deadline, time of the last progress update)} of the running tasks (0 = none)."""
-	_submod("ledger")
+	access.current(_submod)
 	from smk.ledger import progress
 	number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
 	return {r["task_id"]: (number(r.get("snooze_until")), number(r.get("updated_at"))) for r in progress.rows() if r["state"] == "in_progress"}

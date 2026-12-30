@@ -162,7 +162,7 @@ class Codex(HostCase):
 		self.assertEqual(fake.calls[-2][1], {"threadId": "t1"})
 		row, = self.rows()
 		self.assertEqual((row["event"], row["provider"], row["session_id"], row["id"]), ("self", "gpt", "t1", "turn9"))
-		self.assertLessEqual(row["ts"], row["end"])
+		self.assertLessEqual(row["epoch_seconds"], row["end_epoch_seconds"])
 		self.assertIn("compacted on request (turn9)", self.log()[-1])
 
 	def test_remote_address(self):

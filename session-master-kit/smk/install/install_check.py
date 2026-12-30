@@ -60,7 +60,8 @@ def load_modules(kit):
 			if master is not None and not name.startswith("providers/"):
 				mod.M = master
 			if name.startswith("providers/") and name not in ("providers/base.py", "providers/__init__.py"):
-				sys.modules["provider_base"] = sys.modules["smk_check_providers_base"]
+				from smk.providers.compat import legacy_base
+				legacy_base(mod, sys.modules["smk_check_providers_base"])
 			spec.loader.exec_module(mod)
 			if name == "master.py":
 				master = mod

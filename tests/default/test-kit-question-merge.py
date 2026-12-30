@@ -103,6 +103,11 @@ class QuestionMerge(unittest.TestCase):
 		self.ok("q-merge", a, b)
 		self.assertEqual(self.get(b)["project"], self.get(a)["project"])
 
+	def answer_member(self, root, owner):
+		member = self.get(owner)
+		self.send("POST", f"/questions/{root}/answer", {"root": root, "owner": owner, "revision": self.get(root)["revision"],
+		          "other_revision": member["revision"], "prompt": member["prompt"], "chosen": None, "answer": "yes"})
+
 	def test_waiting_tasks_follow(self):
 		t, u = self.task("Waits by block"), self.task("Waits by t-block")
 		a = self.add("Wait target")
@@ -114,7 +119,10 @@ class QuestionMerge(unittest.TestCase):
 		self.assertIn(f"merged into Q{a}", self.refused("t-block", t, "--on", f"Q{b}"))
 		self.ok("q-answer", a, "yes")
 		self.ok("q-handled", a)
-		self.ok("q-done", a, "noted")
+		self.assertIn(f"Q{b}/1@", self.ok("q-done", a, "noted"))
+		self.assertIn("waiting: question", self.wait_line(t))
+		self.assertIn("Blocked by", self.ok("t-show", u))
+		self.answer_member(a, b)
 		self.assertNotIn("waiting:", self.wait_line(t))
 		self.assertNotIn("Blocked by", self.ok("t-show", u))
 
@@ -176,7 +184,7 @@ class QuestionMerge(unittest.TestCase):
 	def test_answer_arriving_during_a_merge(self):
 		a, b = self.add("Stale target"), self.add("Stale source")
 		old = {"other": b, "revision": self.get(a)["revision"], "other_revision": self.get(b)["revision"]}
-		self.send("POST", f"/questions/{b}/answer", {"answer": "late", "revision": old["other_revision"]})
+		self.send("POST", f"/questions/{b}/answer", {"answer": "late", "revision": old["other_revision"], "prompt": self.get(b)["prompt"], "chosen": None})
 		self.send("POST", f"/questions/{a}/merge", old, 409)
 		with patch.dict(os.environ, SESSION_MASTER_DASHBOARD_WRITE="1"), self.assertRaisesRegex(Exception, "changed"):	# the author's own merge
 			self.ledger.ledger_append([{"kind": "q", "id": b, "event": "merge", "into": a, "_revisions": {a: old["revision"], b: old["other_revision"]}}])
@@ -198,7 +206,7 @@ class QuestionMerge(unittest.TestCase):
 		a, b = self.add("Late target"), self.add("Late source")
 
 		def answer(text):
-			self.send("POST", f"/questions/{b}/answer", {"answer": text, "revision": self.get(b)["revision"]})
+			self.send("POST", f"/questions/{b}/answer", {"answer": text, "revision": self.get(b)["revision"], "prompt": self.get(b)["prompt"], "chosen": None})
 		with self.between_check_and_write(lambda: answer("Take the green one")), \
 		     self.assertRaisesRegex(KitError, "(?s)Take the green one.*not shown to this session"):
 			self.ledger.q_merge(a, b)
@@ -218,10 +226,15 @@ class QuestionMerge(unittest.TestCase):
 			self.ledger.q_merge(a, b)
 		self.assertIn("waiting: question", self.wait_line(t))
 		self.assertTrue(self.get(b)["open"])
-		with self.between_check_and_write(lambda: self.ok("q-merge", b, self.add("Another"))):
+		with self.between_check_and_write(lambda: self.ok("q-merge", b, self.add("Another"))), self.assertRaisesRegex(KitError, "changed"):
 			self.ledger.q_merge(c, b)
+		self.assertTrue(self.get(b)["open"])
 		self.assertIn("waiting: question", self.wait_line(t))
-		self.ok("q-done", c, "yes")
+		self.ledger.q_merge(c, b)
+		self.assertIn("waiting: question", self.wait_line(t))
+		self.assertIn(f"Q{b}/1@", self.ok("q-done", c, "yes"))
+		self.assertIn("waiting: question", self.wait_line(t))
+		self.answer_member(c, b)
 		self.assertNotIn("waiting:", self.wait_line(t))
 
 	def test_choices_of_a_merged_question(self):
@@ -404,7 +417,7 @@ class QuestionMerge(unittest.TestCase):
 		self.ok("q-merge", a, b)
 		kept, tab = self.get(a), self.get(b)
 		self.assertEqual((kept["read"], kept["bookmarked"]), (True, True))	# the bookmark went to the open one
-		self.assertEqual((tab["read"], tab["bookmarked"]), (None, False))
+		self.assertEqual((tab["read"], tab["bookmarked"]), (False, False))
 		self.send("PATCH", f"/questions/{b}/bookmark", {"bookmarked": False})
 		self.assertFalse(self.get(a)["bookmarked"])
 
@@ -567,7 +580,7 @@ class QuestionMerge(unittest.TestCase):
 		save = append.ledger_append
 
 		def arrive(*args, **kwargs):
-			self.send("POST", f"/questions/{b}/answer", {"answer": "New information", "revision": rev})
+			self.send("POST", f"/questions/{b}/answer", {"answer": "New information", "revision": rev, "prompt": self.get(b)["prompt"], "chosen": None})
 			return save(*args, **kwargs)
 
 		with patch.object(append, "ledger_append", arrive), self.assertRaises(KitError):

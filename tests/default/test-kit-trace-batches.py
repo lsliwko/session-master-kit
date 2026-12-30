@@ -78,9 +78,10 @@ run("t-link", "1", "--q", "1")
 code, out = run("t-trace", "1", "--json")
 j = json.loads(out)
 ok([q["id"] for q in j["questions"]] == [1], "question linked later with t-link is part of the trace")
-ledger({"kind": "q", "id": 1, "event": "answer", "text": "red", "answer_id": "a1", "ts": "2999-02-01T10:00:00"},
-       {"kind": "q", "id": 1, "event": "answer", "text": "blue", "answer_id": "a2", "ts": "2999-02-01T11:00:00"},
-       {"kind": "q", "id": 1, "event": "handled", "answer_id": "a2", "by": "master-x", "ts": "2999-02-01T12:00:00"})
+ledger({"kind": "q", "id": 1, "event": "answer", "text": "red", "answer_id": "a1", "answer_title": "Which colour?", "answer_tasks": [1], "ts": "2999-02-01T10:00:00Z"},
+       {"kind": "q", "id": 1, "event": "reopen", "text": "Confirm?", "ts": "2999-02-01T10:30:00Z"},
+       {"kind": "q", "id": 1, "event": "answer", "text": "blue", "answer_id": "a2", "answer_title": "Which colour?", "answer_tasks": [1], "ts": "2999-02-01T11:00:00Z"},
+       {"kind": "q", "id": 1, "event": "handled", "answer_id": "a2", "by": "master-x", "ts": "2999-02-01T12:00:00Z"})
 code, out = run("t-trace", "1")
 ok("blue" in out and ": red" not in out, "only the deciding (last) answer is shown")
 ok(out.count("handled by master-x") == 2, "handling receipt shown once in the timeline and once in the question list")
@@ -88,7 +89,7 @@ ok(out.count("(deciding)") == 1, "deciding answer appears once in the timeline")
 j = json.loads(run("t-trace", "1", "--json")[1])
 ok(j["questions"][0]["handled_by"] == "master-x", "--json holds the receipt")
 # a receipt for the first answer is not the receipt of the deciding one
-ledger({"kind": "q", "id": 1, "event": "handled", "answer_id": "a1", "by": "stale-session", "ts": "2999-02-01T13:00:00"})
+ledger({"kind": "q", "id": 1, "event": "handled", "answer_id": "a1", "by": "stale-session", "ts": "2999-02-01T13:00:00Z"})
 code, out = run("t-trace", "1")
 ok("stale-session" not in out, "a receipt of an older answer is ignored")
 # archive and replay: the same events in an archive file and in the live ledger
@@ -125,7 +126,7 @@ if shutil.which("bash"):
 	ok("failed" in out and "not blamed on one job" in out and "agent-a, agent-b" in out, "failed batch is shared, no single job blamed")
 	ok("only targeted checks rerun" not in out, "no rerun recorded yet")
 	ledger({"kind": "t", "id": 2, "event": "check", "batch": "later-1", "scope": "targeted", "outcome": "passed", "jobs": ["agent-a"],
-	        "ts": "2999-03-01T00:00:00"})
+	        "ts": "2999-03-01T00:00:00Z"})
 	code, out = run("t-trace", "2")
 	ok("batch %s failed, only targeted checks rerun" % c2[0]["batch"] in out, "batch failed, only targeted checks rerun")
 else:

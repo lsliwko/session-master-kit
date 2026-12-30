@@ -51,7 +51,8 @@ def resolve(name, facade=None):
 	if name in names.STDLIB:
 		return importlib.import_module(name)
 	if name == "open":
-		return importlib.import_module("smk.base.platform_compat").text_open
+		from smk.base import platform_compat
+		return platform_compat.text_open
 	if name == "_submod":
 		return flat.submod
 	if name == "_SUBMODS":

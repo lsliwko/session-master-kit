@@ -8,12 +8,13 @@ import time
 from functools import lru_cache
 
 from smk.base import platform_compat as PC
-from smk.providers.detection import env_provider_hint
-from smk.providers.files import safe_float, safe_int
-from smk.providers.models import infer_provider_from_model
-from smk.providers.registry import DEFAULT_PRICING, DEFAULT_PRICING_1H_WRITE, DEFAULT_PROVIDER, provider, providers
-from smk.providers.transcripts import provider_of_transcript
-from smk.providers.view import KIT_DIR, View, loader
+from smk.base.errors import KitError
+from .detection import env_provider_hint
+from .files import safe_float, safe_int
+from .models import infer_provider_from_model
+from .registry import DEFAULT_PRICING, DEFAULT_PRICING_1H_WRITE, DEFAULT_PROVIDER, provider, providers
+from .transcripts import provider_of_transcript
+from .view import KIT_DIR, View, loader
 
 
 def resolve_provider_limits(cfg, path=None, defaults=None, provider=None):
@@ -282,7 +283,7 @@ def parse_context_limit(value, provider, model=None, config=None, settings=None)
 def requires_context_limit(provider, model, settings=None, config=None):
 	"""Return (required, tier, hint): jobs on a top or deep model must name their context limit; an unknown model counts as mid."""
 	tuning = _context_tuning_module()
-	from smk.providers.models import model_tiers
+	from .models import model_tiers
 	try:
 		tier = tuning.model_tier(model, provider, model_tiers(config or {}, settings or {})) if tuning is not None and model else "default"
 	except Exception:
@@ -595,7 +596,9 @@ def record_guard_event(state, guard, data, pricing=None, over_cap=None):
 				row["potential_usd"] = estimate_usd({"model": data.get("model"), "input": tokens}, pricing) or None
 		if over_cap is not None:
 			row["over_cap"] = over_cap
-		with open(os.path.join(state, "guard-savings.jsonl"), "a", encoding="utf-8") as f:
-			f.write(json.dumps(row) + "\n")
+		from smk.base import platform_compat
+		platform_compat.state_files().append_jsonl(os.path.join(state, "guard-savings.jsonl"), [row])
+	except KitError as ex:
+		print("Guard savings not recorded. " + str(ex), file=sys.stderr)
 	except (OSError, TypeError, ValueError, AttributeError):
 		pass  # Telemetry must never change the hook response.

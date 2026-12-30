@@ -205,7 +205,7 @@ python3 -I session-master-kit/master.py self-compaction --safety-net --session I
                                                # the next version: agent-done joins each finished patch; reset after an install""",
 	"batch": """python3 -I session-master-kit/master.py batch [--project KEY] | batch add JOB [--task N[,N]] [--patch FILE] [--test CMD] [--urgent]
                                                # batch start --now | batch delay MINUTES [REASON] | batch run N [--again] | batch test N [--all]
-                                               # batch review N | batch review N --done JOB=PLANTED/CAUGHT... [--accept "JOB=fault | why"]... | batch fault N [--grade GRADE] JOB PLACE TEXT | batch fault N --file FILE
+                                               # batch review N | batch close N REASON | batch review N --done [JOB[=PLANTED/CAUGHT]...] [--accept "JOB=fault | why"]... | batch fault N [--grade GRADE] JOB PLACE TEXT | batch fault N --file FILE
                                                # GRADE: critical, major (default) or minor. Minor faults stay listed without holding a pass.
                                                # batch repair N | batch fixed N FAULT... | batch drop N FAULT REASON (not confirmed)
                                                # batch passed N [--full CMD] | batch install N | batch check JOB [--harmless ID REASON]

@@ -193,7 +193,8 @@ def test_waiting():
 	   and all(p["from"] == "heavy-run beta" for p in to_a), "the other master gets one post per event: %s" % to_a)
 	texts = [p["text"] for p in to_b]
 	ok([t.split(":")[0] for t in texts] == ["heavy run started", "heavy run ended"] and all("one" in t for t in texts), "no project gets posts about its own runs: %s" % texts)
-	ok("announced 20 min" in texts[0] and "exit code 0" in texts[1] and to_b[0]["from"] == "heavy-run alpha" and {"ts", "from", "pid", "text"} == set(to_b[0]), "inbox format: %s" % to_b[0])
+	ok("announced 20 min" in texts[0] and "exit code 0" in texts[1] and to_b[0]["from"] == "heavy-run alpha"
+	   and to_b[0]["schema"] == 1 and to_b[0]["project_id"] == "home" and {"schema", "project_id", "ts", "from", "pid", "text"} == set(to_b[0]), "inbox format: %s" % to_b[0])
 
 
 def test_order():

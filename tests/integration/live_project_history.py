@@ -30,8 +30,15 @@ def ledger(root):
 
 def write(kit, put):
 	"""Save the keys PUT as one revision; returns its number."""
+	stamp = "2026-01-01T10:00:00+0000"
+	for index, (key, value) in enumerate(put.items()):
+		value.update(ts=stamp, order=[1, index], session="writer")
+		if "/check/" in key:
+			value.update(project_id="home", batch="test", jobs=[], tests=value.pop("text"))
+		else:
+			value.update(after=[], added="2026-01-01", source="test")
 	return kit._with_ledger_lock(lambda: kit._load("revisions").publish(
-		kit.ledger_path(), by="writer", project="home", ts="2026-01-01T10:00:00+0000", op="set", put=put))["n"]
+		kit.ledger_path(), by="writer", project="home", ts=stamp, op="set", put=put))["n"]
 
 
 def writer(root):

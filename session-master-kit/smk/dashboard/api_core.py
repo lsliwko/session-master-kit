@@ -8,6 +8,7 @@ import threading
 import time
 import weakref
 
+from smk.base.binding import for_master
 from smk.base import once
 from smk.base import reuse
 from smk.base import bounds
@@ -139,8 +140,9 @@ def _retire_snapshots():
 def _check_ledger():
 	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
 	plugin = os.path.join(shared.M.STATE, "plugins", "task_progress")
+	from smk.ledger import question_topics
 	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(),
-	                               shared.submod("question_topics").state_path(), shared.M.PROCS,
+	                               for_master(question_topics, shared.submod).state_path(), shared.M.PROCS,
 	                               os.path.join(plugin, "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
 	                               os.path.join(shared.M.STATE, "recurring-nudges.json"))
 	projects = shared.refresh_projects()

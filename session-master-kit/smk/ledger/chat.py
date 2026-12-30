@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.ledger import items
 from smk.ledger import host
@@ -24,7 +25,8 @@ def reply_hint(n, thread, threads=None):
 	choose = " --project NAME" if thread["project"] == entries.PROJECT_UNDECIDED else ""
 	topic = ""
 	if not thread.get("topic"):
-		known = host.submod("question_topics").hint(threads or {}, thread)
+		from smk.ledger import question_topics
+		known = access.for_host(question_topics, host).hint(threads or {}, thread)
 		topic = (' No topic: q-topic %d "LABEL" sets one; REUSE one of %s.' % (n, known) if known
 		         else ' No topic: master.py q-topic lists them, q-topic N "LABEL" sets one.')
 	return (f"Author question Q{n} (revision {thread['revision']}): read master.py q-show {n}, "
@@ -60,8 +62,8 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 		ev["text"] = text
 	elif action == "close" and text:
 		ev["text"] = text
-	if closure and action == "close":
-		ev["closure"] = closure
+	if action == "close":
+		ev["closure"] = closure or "author"
 	if no_answer:
 		ev["no_answer"] = True
 	if ask:
@@ -72,7 +74,8 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 	if revision is not None:
 		ev["_revision"] = revision
 	if topic is not None:
-		ev["topic"] = host.submod("question_topics").topic_arg(topic)
+		from smk.ledger import question_topics
+		ev["topic"] = access.for_host(question_topics, host).topic_arg(topic)
 	if action == "ask":
 		ev.update(entries._named_home_owner(project))
 		ev.update(title=text.strip().splitlines()[0][:90], project=entries.dashboard_task_project() if project is None else _project_arg(project))
@@ -111,11 +114,14 @@ def question_bookmarks(events, kind="q"):
 	"""Replay bookmark flags independently of the conversation turns. The bookmark of a merged question is one of the question it
 	was merged into."""
 	bookmarked, links = set(), {}
+	cancelled = {e["merge"] for e in events if e.get("kind") == "q" and e.get("event") == "unmerge"}
 	for ev in events:
 		if ev["kind"] != kind or not str(ev["id"]).isdigit():
 			continue
 		n = int(ev["id"])
 		if kind == "q" and ev["event"] == "merge":
+			if ev.get("_edge") in cancelled:
+				continue
 			merge.link(links, n, int(ev["into"]))
 			if n in bookmarked:
 				bookmarked.remove(n)
@@ -209,19 +215,23 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 		threads[n]["archived"] = True
 	exports = {}
 	if include_exports:	# the file of a topic is named after its lowest question, so ONLY needs the labels of all of them
-		exports = host.submod("question_topics").statuses(threads, items.question_labels() if only is not None else None)
+		from smk.ledger import question_topics
+		exports = access.for_host(question_topics, host).statuses(threads, items.question_labels() if only is not None else None)
 	for n, thread in threads.items():
 		if n in exports:
 			thread["decision_export"] = exports[n]
 		thread["bookmarked"] = n in bookmarks
 		thread["read"] = receipts.get(n) == thread["master_revision"] if "master_revision" in thread else None
-		if "merged_into" in thread:	# nothing of it is news any more
+		if "merged_into" in thread and not thread.get("merge"):	# historical transfer
 			thread["read"] = None
 		handled = [m["handled"] for m in thread["messages"] if "handled" in m and not m.get("reopened")]
 		# Conversation follow-ups have no answer ID. They wait for a reply independently of earlier receipts.
-		if thread["turn"] == "master" and len(item_facts.turns(thread)) > 1 and "handled" not in item_facts.turns(thread)[-1]:
-			handled.append(False)
-		thread["answer_handled"] = all(handled) if handled and "merged_into" not in thread else None
+		if thread["turn"] == "master" or thread.get("closure") == "author":
+			turns = item_facts.turns(thread)
+			last = turns[-1]
+			if len(turns) > 1 and last["side"] == "author" and "handled" not in last and not last.get("closure"):
+				handled.append(False)
+		thread["answer_handled"] = all(handled) if handled and ("merged_into" not in thread or thread.get("merge")) else None
 		# The user wrote in this conversation; a close by the master is no message of the user.
 		thread["author_wrote"] = any(m["side"] == "author" and "closure" not in m for m in thread["messages"])
 		thread["exchange_count"] = sum(m["side"] == thread["starter"] and not m.get("superseded") and not m.get("copied")
@@ -229,11 +239,20 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 	return opened, answered, author, threads
 
 
+def picture_root(project):
+	"""Resolve attachments only within the question's registered project."""
+	projects = host.up("PROJECTS")
+	if projects and project not in projects.rows:
+		raise KitError("Unknown picture project: " + str(project))
+	return projects.folder(project) if projects else host.up("PROJECT")
+
+
 def _validate_pictures(pictures, project):
 	"""Report attachment errors before any question is written."""
 	try:
-		root = host.up("PROJECTS").folder(project) if host.up("PROJECTS") else host.up("PROJECT")
-		return host.submod("question_pictures").validate(root, pictures)
+		root = picture_root(project)
+		from smk.ledger import question_pictures
+		return access.for_host(question_pictures, host).validate(root, pictures)
 	except ValueError as ex:
 		raise KitError(str(ex))
 

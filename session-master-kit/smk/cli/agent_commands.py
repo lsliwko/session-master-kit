@@ -3,6 +3,8 @@ import os
 import sys
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.upkeep import job_done
 from smk.agents import briefs
 from smk.agents import closing
@@ -43,15 +45,17 @@ def cmd_agent_add(name, a):
 	a, wd_opts = checks._agent_add_split(a)
 	limit = wd_opts.pop("context_limit", None)
 	if limit is not None:
-		ctx = _submod("agent_context")
+		from smk.agents import agent_context
+		ctx = for_master(agent_context, _submod)
 		tokens, reason = ctx._parse(ctx.manual_limit(limit), wd_opts.get("provider") or "claude", wd_opts.get("model"))
 		wd_opts["context_limit"] = {"tokens": tokens, "reason": reason}
 	if not (len(a) in (6, 8) and a[0] == "--from" and a[4] == "--status" and (len(a) == 6 or a[6] == "--task")):
 		return table.NO_MATCH
 	workdirs.check_job_name(a[2])
 	status = status_files.clean_status_path(a[5])
-	root = _submod("copies").copy_path(a[2]) or os.environ.get("AGENT_ROOT")
-	tasks = _submod("ledger").parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
+	from smk.copies import copies
+	root = for_master(copies, _submod).copy_path(a[2]) or os.environ.get("AGENT_ROOT")
+	tasks = access.current(_submod).parse_tasks(a[7]) if len(a) == 8 else None	# 10.2.0
 	prior = next((e for e in reversed(running.read_procs()) if e.get("kind") == "agent" and e.get("agent") == a[2]), {})
 	prior = dict(prior, tasks=tasks) if tasks and prior else prior
 	key = registry.job_project(tasks or prior.get("tasks") or registry.infer_tasks(a[2], a[3])[0], prior, status)
@@ -76,17 +80,20 @@ def cmd_agent_device(name, a):
 
 def cmd_agent_run(name, a):
 	"""agent-run JOB BRIEF_FILE [--provider P] [--model M] [--effort LEVEL] [--root DIR]: start an agent from a brief."""
-	sys.exit(_submod("agent_run").main(a))
+	from smk.agents import agent_run
+	sys.exit(for_master(agent_run, _submod).main(a))
 
 
 def cmd_agent_message(name, a):
 	"""agent-message send JOB "TEXT" | list [JOB] | forward N | forwarded N | failed N "REASON"."""
-	return _submod("agent_messages").cli(a)
+	from smk.agents import agent_messages
+	return for_master(agent_messages, _submod).cli(a)
 
 
 def cmd_index_use(name, a):
 	"""index-use [JOB] [--json]: search and whole-file read counts from agent transcripts."""
-	_submod("index_use").cli(a)
+	from smk.search import index_use
+	for_master(index_use, _submod).cli(a)
 
 
 def cmd_agent_done(name, a):
@@ -127,12 +134,14 @@ def cmd_models(name, a):
 	kind = options._opt(a, "--kind")
 	if a not in ([], ["--json"]):
 		sys.exit("usage: master.py models [--kind K] [--json]")
-	_submod("model_feedback").show(kind, bool(a))
+	from smk.usage import model_feedback
+	for_master(model_feedback, _submod).show(kind, bool(a))
 
 
 def cmd_tokens_report(name, a):
 	"""tokens [--days D]: the token ledger."""
-	_submod("reporting").tokens_report(a[a.index("--days") + 1] if "--days" in a else None, project_id=home.PROJECTS.selected if home.PROJECTS else None)
+	from smk.usage import reporting
+	for_master(reporting, _submod).tokens_report(a[a.index("--days") + 1] if "--days" in a else None, project_id=home.PROJECTS.selected if home.PROJECTS else None)
 
 
 def cmd_procs(name, a):
@@ -217,7 +226,8 @@ def status_all(full=False):
 	"""Print the live master's model warning and the agent status overview."""
 	lock = master_lock.read_lock()
 	if processes.owner_state(lock) == "alive":
-		_submod("maintenance").master_model_warning_line(lock)
+		from smk.upkeep import maintenance
+		for_master(maintenance, _submod).master_model_warning_line(lock)
 	overview.status_all(full=full)
 
 
@@ -226,7 +236,7 @@ def cmd_workflow(name, args):
 	if not args:
 		print("\n".join(workflows.lines(show_all=True)) or "no workflow runs")
 		return
-	tasks = _submod("ledger").parse_tasks(args[1]) if len(args) == 2 else ()
+	tasks = access.current(_submod).parse_tasks(args[1]) if len(args) == 2 else ()
 	if len(tasks) != 1 or registry.unknown_tasks(tasks):
 		sys.exit("usage: master.py workflow [RUN N]  (N: an existing task)")
 	if args[0] not in [r["run"] for r in workflows.scan(usage=False)]:
@@ -259,12 +269,14 @@ def cmd_archive(name, args):
 
 def cmd_archive_state(name, args):
 	"""archive-state [--older-than DAYS] [--dry-run] [--only PARTS]: move old closed records into archive/."""
-	_submod("archiver").cli(args)
+	from smk.upkeep import archiver
+	for_master(archiver, _submod).cli(args)
 
 
 def cmd_results(name, args):
 	"""results [JOB] [--run N]: saved job results and dated runs."""
-	sys.exit(_submod("job_results").cli(args))
+	from smk.agents import job_results
+	sys.exit(for_master(job_results, _submod).cli(args))
 
 
 def cmd_wait_load(name, args):
@@ -293,7 +305,8 @@ def cmd_wait_load(name, args):
 
 def cmd_machine_runs(name, args):
 	"""heavy ... | machine [--json]: heavy runs and the live masters of all projects on this machine."""
-	sys.exit(_submod("machine_runs").cli(name, args))
+	from smk.jobqueue import machine_runs
+	sys.exit(for_master(machine_runs, _submod).cli(name, args))
 
 
 def cmd_queue(name, args):
@@ -304,7 +317,8 @@ def cmd_queue(name, args):
 
 def cmd_copies(name, args):
 	"""copy | copies | copy-refresh | merge-copies: per-agent clones and their three-way merge."""
-	sys.exit(_submod("copies").cli(name, args))
+	from smk.copies import copies
+	sys.exit(for_master(copies, _submod).cli(name, args))
 
 
 def cmd_copy_prewarm(name, args):
@@ -369,10 +383,10 @@ def cmd_brief(name, args):
 		if board or continues or repo or register_only or wd_opt or no_wd or copy is not None or length:
 			sys.exit("--continue keeps the job's status file, work folder, copy, length and tasks: only --model, --effort, --model-reason, --provider, --kind, "
 			         "--from, --task, --write, --no-register and --context-limit go with it; nothing registered")
-		briefs.brief_continue(job, model, owner, reg, _submod("ledger").parse_tasks(task) if task else None, provider=provider, reason=reason, write=write, kind=kind,
+		briefs.brief_continue(job, model, owner, reg, access.current(_submod).parse_tasks(task) if task else None, provider=provider, reason=reason, write=write, kind=kind,
 		               effort=effort, context_limit=context_limit, context_reason=context_reason)
 		return
-	briefs.brief(job, model, board, owner, reg, continues, _submod("ledger").parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
+	briefs.brief(job, model, board, owner, reg, continues, access.current(_submod).parse_tasks(task) if task else None, provider=provider, reason=reason, repo=repo,
 	      register_only=register_only, write=write, work_dir=wd_opt, no_work_dir=no_wd, kind=kind, effort=effort, context_limit=context_limit, context_reason=context_reason,
 	      copy=copy, retry=retry, length=length)
 

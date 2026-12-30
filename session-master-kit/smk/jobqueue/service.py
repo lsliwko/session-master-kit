@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 
+from smk.base.binding import for_master
 from smk.base import platform_compat as PC
 from smk.base import reuse
 from smk.base import timefmt
@@ -473,7 +474,10 @@ class Worker(threading.Thread):
 				elif reason == "timeout" and store.reservation(j):
 					store.finish(j, "cancelled", code, "the reservation expired: not released within %g minutes" % j["minutes"])
 				elif code == 0 and reason is None:
-					j["use"] = row["result"].get("use")
+					if row["result"].get("use") is not None:
+						j["use"] = row["result"]["use"]
+					else:
+						j.pop("use", None)
 					store.finish(j, "done", 0)
 					ended.append(dict(j))
 					_keep_place(state, j, self.machine, self.cfg)
@@ -667,19 +671,23 @@ def _silent(job, cfg, gone=""):
 def _quiet_run():
 	try:
 		from smk.base import flat
-		return any(s.get("quiet") for s in flat.submod("machine_runs").slots())
+		from smk.jobqueue import machine_runs
+		return any(s.get("quiet") for s in for_master(machine_runs, flat.submod).slots())
 	except Exception:
 		return False
 
 
 def _post(text):
 	"""One line into the inbox of this project's master."""
-	entry = {"ts": timefmt.format_local(), "from": "queue", "pid": os.getpid(), "text": text}
+	entry = {"ts": timefmt.format_local(offset=True), "from": "queue", "pid": os.getpid(), "text": text,
+	         "project_id": home.PROJECTS.current() if home.PROJECTS else "home"}
 	try:
 		os.makedirs(home.STATE, exist_ok=True)
 		with open(os.path.join(home.STATE, "master.json.flock"), "a+") as guard:
 			if PC.lock_ex(guard, 5):
 				PC.state_files().append_inbox(os.path.join(home.STATE, "master-inbox.jsonl"), entry)
+	except KitError as ex:
+		print(f"Queue warning not posted: {ex}", file=sys.stderr)
 	except (OSError, KeyError, TypeError):
 		pass
 
@@ -703,7 +711,14 @@ def _tell(job):
 	"""A failed job that nobody waits for is posted into the inbox of its project's master."""
 	if not job or job["state"] != "failed" or _waiter_alive(job):
 		return
-	entry = {"ts": timefmt.format_local(), "from": "queue", "pid": os.getpid(),
+	project = job.get("project") or "home"
+	# Older submissions stored the checkout name. Only this master's registry can resolve its own jobs.
+	if job.get("state_dir") == home.STATE and project == os.path.basename(home.PROJECT):
+		if not home.PROJECTS:
+			project = "home"
+		elif project not in home.PROJECTS.rows:
+			project = home.PROJECTS.of(job.get("cwd") or home.PROJECT) or "home"
+	entry = {"ts": timefmt.format_local(offset=True), "from": "queue", "pid": os.getpid(), "project_id": project,
 	         "text": "queue job %d (%s%s) failed on %s: %s. Log: master.py queue log %d" % (
 		         job["id"], job["title"], ", agent " + job["agent"] if job["agent"] else "", job["machine"], job["why"], job["id"])}
 	try:
@@ -711,6 +726,8 @@ def _tell(job):
 		with open(os.path.join(job["state_dir"], "master.json.flock"), "a+") as guard:
 			if PC.lock_ex(guard, 5):
 				PC.state_files().append_inbox(os.path.join(job["state_dir"], "master-inbox.jsonl"), entry)
+	except KitError as ex:
+		print(f"Queue failure not posted: {ex}", file=sys.stderr)
 	except (OSError, KeyError, TypeError):
 		pass
 

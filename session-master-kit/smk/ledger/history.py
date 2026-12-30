@@ -2,6 +2,7 @@
 import os
 import re
 import sys
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import task_waits, timefmt
 from smk.base import platform_compat as PC
@@ -134,6 +135,10 @@ def item_show(kind, n, full=False):
 			older.append(rev)
 	wait = dependencies.get(int(n))
 	if wait:
+		links = merge.stored()
+		for q in wait["questions"]:
+			if q in links:
+				say(f"- Answer Q{q} through Q{merge.root(links, q)}")
 		say("- waits: " + ", ".join(f"{ref} ({'open' if ref in wait['remaining'] else 'closed'})" for ref in wait["on"]))
 	if kind == "q":
 		names = _picture_names(found[0])
@@ -141,11 +146,18 @@ def item_show(kind, n, full=False):
 			say("  Pictures: " + names)
 		if places.ledger_mode():
 			thread = threads[int(n)]
+			for prompt in merge.pending_members(threads, int(n)):
+				say(f"  Open prompt: {prompt}")
+			if thread.get("prompt") and thread["turn"] == "author":
+				say("  " + thread["prompt"])
+				for choice in thread["proposed_answers"]:
+					say(PC.terminal_text("  (" + choice["id"] + ") " + choice["text"]))
 			say("  Read status: " + {True: "Read", False: "Unread", None: "No master message"}[thread["read"]])
 			if thread.get("closure"):
 				say("  Closure: " + thread["closure"] + " (closed without an answer)")
 		if places.ledger_mode() and entries.q_field(block, "Topic"):
-			export = host.submod("question_topics").show(int(n))
+			from smk.ledger import question_topics
+			export = access.for_host(question_topics, host).show(int(n))
 			if export:
 				say("  " + export)
 	if kind == "t":	# 10.10.0: open questions that come from or block this task
@@ -192,11 +204,35 @@ def q_picture_entries(e, dimensions=False):
 		return
 	root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") else host.up("PROJECT")
 	history = e.partition("\n- Conversation:\n")[2]
-	options = {path: letter for letter, path in append.approval_options(e).items()}
-	pictures = host.submod("question_pictures")
+	from smk.ledger import question_pictures
+	pictures = access.for_host(question_pictures, host)
 	events = append._question_events(items.all_events(["Q%d" % replay.q_num(e)]), replay.q_num(e))	# archived events included
+	options, pinned = {}, {}
+	for letter, path in append.approval_options(e).items():
+		try:
+			options[pictures._scoped_path(root, path)] = letter
+		except ValueError:
+			continue
+	for ev in events:
+		if ev.get("replace_pictures"):
+			pinned.clear()
+		for item in ev.get("_attachments", ()):
+			try:
+				pinned[pictures._scoped_path(root, item["path"])] = item
+			except ValueError:
+				continue
 	kept = pictures.recorded(root, events) if any(ev.get("snap") for ev in events) else []
 	for row, path in pictures.entries(root, history or entries._question_text(e), replay.q_attached_pictures(e), dimensions, kept):
+		if path in pinned and row["available"]:
+			item = pinned[path]
+			try:
+				now = pictures.attachment(root, item["path"])
+				row["available"] = all(now[k] == item[k] for k in ("bytes", "sha256"))
+			except (OSError, ValueError):
+				row["available"] = False
+			for key in ("caption", "answer"):
+				if key in item:
+					row[key] = item[key]
 		if path in options:
 			row["option"] = options[path]
 		yield row, path

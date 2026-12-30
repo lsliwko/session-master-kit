@@ -207,16 +207,12 @@ REPO = PROJECT
 
 def rel_repo_path(path):
 	"""10.8.1: PATH relative to the repo for messages, with forward slashes; the absolute path when it is on another drive (Windows relpath raises ValueError)."""
-	try:
-		return PC.posix_path(os.path.relpath(path, REPO))
-	except ValueError:
-		return os.path.abspath(path)
+	return PC.relative_path(path, REPO, forward=True)
 
 
 def under(path, root):
 	"""True when PATH is ROOT or inside it (case/separator normalised)."""
-	a, b = os.path.normcase(os.path.normpath(path)), os.path.normcase(os.path.normpath(root))
-	return PC.path_under(a, b)
+	return PC.normalized_under(path, root)
 
 
 def kit_project(path):

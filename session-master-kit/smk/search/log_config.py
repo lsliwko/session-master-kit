@@ -175,7 +175,7 @@ def spellings(text):
 def _inside(path, folder):
 	"""PATH is FOLDER or below it, by the text only (shorter names; the decision goes by the place on the disk)."""
 	path, folder = os.path.normcase(path), os.path.normcase(folder)
-	return path == folder or path.startswith(folder.rstrip("/\\") + os.sep)
+	return PC.path_under(path, folder, separator=os.sep, strip="/\\")
 
 
 def _absolute(project_dir, value):

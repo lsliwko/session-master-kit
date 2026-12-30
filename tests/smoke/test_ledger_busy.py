@@ -28,7 +28,9 @@ class LedgerBusy(unittest.TestCase):
         self.publish("first")
 
     def publish(self, name):
-        return self.D.publish(self.path, self.db, by="master", project="home", ts="2026-01-01T00:00:00", op="test", put={name: 1})
+        key = "R:" + name.replace(" ", "-")
+        return self.D.publish(self.path, self.db, by="master", project="home", ts="2026-01-01T00:00:00+00:00", op="test",
+                              put={key: {"project_id": "home", "agent": name}})
 
     def connect(self, *statements):
         """A second connection, from any thread, that holds the lock of STATEMENTS."""
@@ -169,7 +171,7 @@ class LedgerBusy(unittest.TestCase):
                 if written > 0:
                     self.publish(name)
                 self.publish("after " + name)
-                self.assertIn(name, self.D.load(self.path, self.db, cache=None).values)
+                self.assertEqual(self.D.load(self.path, self.db, cache=None).values["R:" + name]["agent"], name)
         self.assertEqual(self.saved(), [1, 2, 3, 4, 5])
 
     def test_any_failure_after_the_append(self):

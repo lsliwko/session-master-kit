@@ -216,6 +216,15 @@ with Env(Q):
 	file("tree/a.txt", "two\none\n")
 	ok(said(ref) == "wait", "a patch that fits both ways, moved, is not taken as applied")
 
+	registry(ran("note", status="", report="STATUS: DONE in prose\nQUESTIONS: none"))
+	verdict, reason = starts.condition("agent note", row(number=50), facts)
+	ok(verdict == "wait" and "STATUS: DONE" in reason, "waiting for a standalone status", reason)
+	file("work/note/final.md", "STATUS: DONE\nQUESTIONS: none\n")
+	ok(said("agent note") == "ok", "a standalone line in final.md releases the follower")
+	file("work/note/report.md", "QUESTIONS: which?\n")
+	ok(said("agent note") == "failed", "an open question in either report still holds it")
+	registry(ran("written", status="", report="STATUS: DONE\nQUESTIONS: none"))
+	ok(said("agent written") == "ok", "a standalone line in report.md releases the follower")
 	registry(ran("good"), ran("asks", report="QUESTIONS: which one?"), ran("bad", status="STATUS: FAILED x"), ran("runs", alive=True), ran("rc", rc=3),
 		         ran("dot", report="QUESTIONS: None."), ran("decided", report="QUESTIONS: which one?\nQUESTIONS: decided: the first"))
 	ok([said("agent " + n) for n in ("good", "asks", "bad", "runs", "rc", "never-ran")] == ["ok", "failed", "failed", "wait", "failed", "wait"],
@@ -251,7 +260,6 @@ with Env(Q):
 	with open(master_lock.CURSOR, "w") as f:
 		f.write("1")
 	facts._posts = None
-	starts._WELL.clear()
 	ok(said("agent posted") == "ok", "once the post is read it ended well")
 	facts.state = {"jobs": []}
 	os.remove(master_lock.CURSOR)
@@ -601,6 +609,10 @@ with Env(Q):
 	ok(ended([], gone=True, dead=False)[:2] == (False, "running"), "the launcher still runs")
 	ok(ended([ran("one", added=NOW, alive=True)], gone=True)[:2] == (False, "running"), "supervisor gone, agent alive: it stays, its run too")
 	ok(ended([ran("one", added=NOW)])[:2] == (True, "done"), "ended well")
+	out = ended([ran("one", status="", added=NOW, run="note")], listens=False, run_id="note")
+	ok(out[1] == "reported" and "STATUS: DONE" in out[2] and out[3] == 1, "report without a status ends with a note", str(out))
+	counts = store.view()["counts"]
+	ok(counts["reported_24h"] == 1 and not counts["failed_24h"], "the note counts apart", str(counts))
 	# a launcher that detaches returns 0 at once; its agent is registered with the process of the detached copy
 	detached = {"launcher_pid": os.getpid(), "launcher_lstart": start_of(os.getpid())}
 	ok(ended([ran("one", added=NOW, run="r9", alive=True, **detached)], run_id=None)[:2] == (False, "running"), "exit 0 of a detaching launcher of the settings is not a failed start")

@@ -1,21 +1,17 @@
 """File helpers of the registry: retrying replace/unlink/open, atomic writes, the file lock and a locked JSON update."""
 import os
 import shutil
-import time
+import time  # shared clock used by callers of keep_damaged
 
-from smk.base import platform_compat as PC
+from smk.base import platform_compat as PC, state_files
 
 
-# while any other process has the target open (Python opens files without FILE_SHARE_DELETE), and open() fails the same way while
-# a replace onto that file is in progress. Every kit writer/reader of shared state uses these helpers: they retry PermissionError
-# with a short jittered backoff for up to RETRY_SECONDS and then raise the last error. POSIX never hits the retry path.
+# Opening or unlinking a shared file can fail with PermissionError while another process replaces it.
+# These two operations retry on every platform. Replacement itself retries only on Windows.
 RETRY_SECONDS = 2.0
 
 
-def _retry_sleep(attempt):
-	"""Return the jittered backoff in seconds before retry number `attempt` (exponential, at most 0.1 s)."""
-	import random
-	return min(0.1, 0.005 * (2 ** min(int(attempt), 8))) * (0.5 + random.random() / 2)
+_retry_sleep = state_files.retry_sleep
 
 
 def replace_retry(tmp, dst, seconds=None):
@@ -26,37 +22,12 @@ def replace_retry(tmp, dst, seconds=None):
 
 def unlink_retry(path, seconds=None, missing_ok=True):
 	"""os.unlink(PATH), retried on PermissionError; a missing file is fine when MISSING_OK. -> True when the file was removed."""
-	deadline = time.time() + (RETRY_SECONDS if seconds is None else seconds)
-	n = 0
-	while True:
-		try:
-			os.unlink(path)
-			return True
-		except FileNotFoundError:
-			if missing_ok:
-				return False
-			raise
-		except PermissionError:
-			if time.time() >= deadline:
-				raise
-			time.sleep(_retry_sleep(n))
-			n += 1
+	return state_files.unlink_retry(path, RETRY_SECONDS if seconds is None else seconds, missing_ok)
 
 
 def open_retry(path, mode="r", seconds=None, **kw):
 	"""open(PATH, MODE, **KW), retried on PermissionError (a concurrent replace onto PATH on Windows). FileNotFoundError is raised at once."""
-	deadline = time.time() + (RETRY_SECONDS if seconds is None else seconds)
-	if "b" not in mode:
-		kw.setdefault("encoding", "utf-8")
-	n = 0
-	while True:
-		try:
-			return open(path, mode, **kw)
-		except PermissionError:
-			if time.time() >= deadline:
-				raise
-			time.sleep(_retry_sleep(n))
-			n += 1
+	return state_files.open_retry(path, mode, RETRY_SECONDS if seconds is None else seconds, **kw)
 
 
 def sqlite_ro_uri(path):
@@ -67,78 +38,26 @@ def sqlite_ro_uri(path):
 
 def write_atomic(path, data, fsync=True):
 	"""Write DATA (str or bytes) to a unique temp file (state_files.temp_folder), fsync it, then replace_retry() it into PATH; the temp file is removed on error."""
-	PC.state_files().write_file(path, data, fsync, replace_retry)
+	state_files.write_file(path, data, fsync, replace_retry)
 
 
-class file_lock:
-	"""Exclusive lock on `<path>.lock` for a read-modify-write of the shared file PATH. Raises state_files.LockTimeout when another
-	process holds it for 2 s; the body runs without the lock only when the lock file cannot be opened. For plugins; kit code uses
-	state_files.locked."""
+class file_lock(state_files.locked):
+	"""Plugin lock on PATH.lock. Only an open failure permits the body to run unlocked."""
 
 	def __init__(self, path):
-		"""Remember the lock file name for PATH."""
-		self.path = path + ".lock"
-		self.f = None
-
-	def __enter__(self):
-		"""Open the lock file and wait up to 2 s for the exclusive lock."""
-		sf = PC.state_files()
-		identity = sf.lock_identity()
-		try:
-			os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-			self.f = open(self.path, "a+")
-		except OSError:
-			return self
-		try:
-			began = time.monotonic()
-			if not PC.lock_ex(self.f, timeout=2.0):
-				raise sf.lock_timeout(self.path, began, self.f)
-			sf.record_lock(self.f, identity)
-		except BaseException:
-			self.__exit__()
-			raise
-		return self
-
-	def __exit__(self, *exc):
-		"""Close the lock file, which releases the lock."""
-		try:
-			if self.f:
-				self.f.close()
-		except Exception:
-			pass
+		"""Wait two seconds for the guard."""
+		super().__init__(path, wait=2.0, optional_open=True)
 
 
 def keep_damaged(path):
 	"""Move the unreadable state file PATH aside to `<path>.damaged-<time>` so a rewrite does not destroy it; a second one of the same
 	second gets -2, -3, ... Returns the new name or None."""
-	return _set_aside(path, PC.replace_atomic)
+	return state_files.set_aside(path, PC.replace_atomic)
 
 
 def copy_damaged(path):
 	"""keep_damaged() that leaves PATH in place."""
-	return _set_aside(path, shutil.copy2)
-
-
-def _set_aside(path, transfer):
-	"""TRANSFER(PATH, a free name beside it); the name, or None."""
-	first = aside = "%s.damaged-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
-	n = 1
-	try:
-		while True:
-			try:
-				os.close(os.open(aside, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))	# reserves the name
-				break
-			except FileExistsError:
-				n += 1
-				aside = "%s-%d" % (first, n)
-		try:
-			transfer(path, aside)
-		except OSError:
-			os.remove(aside)
-			raise
-		return aside
-	except OSError:
-		return None
+	return state_files.set_aside(path, shutil.copy2)
 
 
 def locked_json_update(path, update, default=None, hook=True):
@@ -149,11 +68,7 @@ def locked_json_update(path, update, default=None, hook=True):
 	With HOOK (default) nothing is raised: without the lock, or with a file that cannot be read or written, the file stays untouched and
 	the state is still returned. HOOK false (commands): these cases raise OSError. See state_files.update_json.
 	"""
-	def run(state):
-		"""UPDATE with "mutated in place" (None) turned into the state."""
-		result = update(state)
-		return state if result is None else result
-	return PC.state_files().update_json(path, run, default, hook=hook, fsync=False, tag="damaged", replace=replace_retry)
+	return state_files.update_json(path, update, default, hook=hook, fsync=False, tag="damaged", replace=replace_retry, in_place=True)
 
 
 def safe_int(value, default):

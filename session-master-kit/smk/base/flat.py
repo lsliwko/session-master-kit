@@ -1,4 +1,4 @@
-"""Loader of the modules that still live in the kit folder as files (ledger.py, copies.py, ...): each one is loaded once per master and gets the master
+"""Loader of the package modules with entry files in the kit folder (ledger.py, copies.py, ...): each one is loaded once per master and gets the master
 module as `M`. The entry file sets KL (the kit_loader of the process), KIT (the kit folder) and MASTER (the module that stands for master.py)."""
 import importlib
 import importlib.util

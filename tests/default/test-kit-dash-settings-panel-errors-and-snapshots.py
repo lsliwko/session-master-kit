@@ -19,6 +19,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ledger_fixture as lf
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -287,7 +288,7 @@ with open(ledger, "ab") as stream:
 		key = f"T{tid}/progress"
 		for i in range(count):
 			value = dict(state.values[key], updated_at=base + state.n, updated_by="x", state="idle", note=note, revision=state.n + 1)
-			row = revisions.entry(state, by="x", project="home", ts=str(value["updated_at"]), op="progress", put={key: value})
+			row = legacy(state, by="x", project="home", ts=str(value["updated_at"]), op="progress", put={key: value})
 			state.apply(row)
 			stream.write(revisions.encode(row))
 _prog, hist = D._load_task_progress_db()
@@ -302,7 +303,7 @@ with open(ledger, "rb") as stream:
 	original = stream.read()
 try:
 	value = dict(state.values["T1/progress"], note="changed")
-	revisions.append(ledger, by="worker", project="home", ts="now", op="progress", put={"T1/progress": value})
+	revisions.append(ledger, by="worker", project="home", ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), op="progress", put={"T1/progress": value})
 	with patch.object(revisions, "_restore", side_effect=AssertionError("unexpected reload")):
 		changed = V2.get_task({}, {"view": ["current"]}, 1)
 	ok(changed["note"] == "changed" and first["note"] == "old", "an appended revision leaves previous readers intact")

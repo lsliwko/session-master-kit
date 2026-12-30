@@ -12,6 +12,7 @@ import sys
 import stat
 import time
 
+from smk.ledger import access
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
 from smk.providers import registry as host_providers
@@ -312,11 +313,18 @@ def assign(run, task):
 		sf.write_file(_path(), json.dumps(state))
 
 
+def _booking_id(run, model):
+	"""A stable run key even for model names containing punctuation."""
+	import hashlib
+	return "workflow-" + hashlib.sha256(json.dumps([run, model]).encode()).hexdigest()
+
+
 def _had(events, run, model):
 	"""Tokens that the ledger's own events hold for the run ids of RUN and MODEL."""
 	rid = "%s:%s" % (run, model)
+	prefix = _booking_id(run, model) + "."
 	return sum(e.get("tokens") or 0 for e in events
-	           if e.get("event") == "tokens" and (e.get("run_id") == rid or str(e.get("run_id")).startswith(rid + ":")))
+	           if e.get("event") == "tokens" and (e.get("run_id") == rid or str(e.get("run_id")).startswith((rid + ":", prefix))))
 
 
 def book():
@@ -327,7 +335,7 @@ def book():
 		         and any(n > r["booked"].get(m, 0) for m, n in r["models"].items())]
 		if not ready or master_lock.master_blocks(processes.session_pid()):
 			return
-		ledger = _submod("ledger")
+		ledger = access.current(_submod)
 		_, opened, closed = ledger.t_load()
 		known = {ledger.t_num(b) for b in opened + closed}
 		for r in ready:
@@ -340,7 +348,7 @@ def book():
 					continue
 				with contextlib.redirect_stdout(io.StringIO()):
 					ledger.task_tokens_add([r["task"]], total - had, agent=r["run"], model=None if model == "?" else model, agent_kind="workflow",
-					                       strict=False, run_id="%s:%s%s" % (r["run"], model, ":%d" % had if had else ""))
+					                       strict=False, run_id=f'{_booking_id(r["run"], model)}.{had}')
 			events = ledger.ledger_events(False)
 			done = {m: _had(events, r["run"], m) for m in r["models"]}
 			sf = PC.state_files()

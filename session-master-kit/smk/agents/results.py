@@ -6,6 +6,8 @@ import sys
 import time
 import types
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import hints
@@ -124,7 +126,8 @@ def finish_agent(job, reason, line=None, *, decorated=False, expected=None, forc
 				e["done"] = True
 				if result:
 					e["result"] = result
-				provider, model_id, kind = _submod("agent_metadata").Sources().resolve(
+				from smk.usage import agent_metadata
+				provider, model_id, kind = for_master(agent_metadata, _submod).Sources().resolve(
 					{key: event.get(key) for key in ("provider", "model_id", "model", "kind", "tasks", "tokens")}, e)
 				for key, value in (("provider", provider), ("model_id", model_id), ("job_kind", kind)):
 					if value:
@@ -166,13 +169,13 @@ def _done_parse(a):
 		raise KitError("--result must be good, fixed, partial or bad")
 	if rework is not None and not re.fullmatch(r"[0-9]+", str(rework)):
 		raise KitError("--rework must be a nonnegative integer")
-	tasks = _submod("ledger").parse_tasks(task) if task else []
+	tasks = access.current(_submod).parse_tasks(task) if task else []
 	if tokens is not None:
-		tokens = _submod("ledger").parse_count(tokens)
+		tokens = access.current(_submod).parse_count(tokens)
 	if seconds is not None:
-		seconds = _submod("ledger").parse_seconds(seconds)
+		seconds = access.current(_submod).parse_seconds(seconds)
 	elif duration_ms is not None:
-		seconds = int(round(_submod("ledger").parse_count(duration_ms) / 1000.0))
+		seconds = int(round(access.current(_submod).parse_count(duration_ms) / 1000.0))
 	a.seconds, a.tasks, a.tokens = seconds, tasks, tokens
 
 
@@ -253,7 +256,8 @@ def _done_tokens(a):
 		if old and "tokens" in old:
 			tokens, model, from_stats = int(old.get("tokens", 0)), model or old.get("model"), False
 	entry = reg[-1] if reg else {}
-	metadata = _submod("agent_metadata")
+	from smk.usage import agent_metadata
+	metadata = for_master(agent_metadata, _submod)
 	provider, model_id, kind = metadata.Sources().resolve(
 		dict(agent=name, model=model, kind=kind, tasks=tasks, tokens=tokens, agent_id=stats_key), entry)
 	model = metadata.known(model, model_id, entry.get("brief_model")) or None
@@ -264,12 +268,12 @@ def _done_record(a, *, guarded=False):
 	"""Write the row of this agent into the token ledger and return the resulting event fields."""
 	dedupe, entry, from_stats, kind, model, model_id, name, note, provider, result, rework, seconds, stats_key, tasks, tokens = a.dedupe, a.entry, a.from_stats, a.kind, a.model, a.model_id, a.name, a.note, a.provider, a.result, a.rework, a.seconds, a.stats_key, a.tasks, a.tokens
 	a.saved = {}
-	size = {k: int(_submod("ledger").parse_count(v)) for k, v in (("files", a.files), ("plus", a.plus),
+	size = {k: int(access.current(_submod).parse_count(v)) for k, v in (("files", a.files), ("plus", a.plus),
 	        ("minus", a.minus), ("assets", a.assets)) if v is not None}
 	record = any(v is not None for v in (tokens, seconds, model, result, note, rework, a.handover)) or size or tasks or a.run_id
 	if record:
 		row = {"project_id": entry.get("project_id") or registry.project_for_tasks(tasks),
-		       "time": timefmt.format_local(), "agent": name, "provider": provider or "?",
+		       "time": timefmt.format_local(offset=True), "agent": name, "provider": provider or "?",
 		       "model": model or "?", "kind": kind or "?"}
 		effort = entry.get("launch_effort", entry.get("brief_effort"))
 		if effort:
@@ -345,7 +349,7 @@ def _done_close(a):
 			charges = a.saved["tokens"]
 			field_cmds.tokens_saved(charges, a.saved["events"], ledger_name, model, model_id, kind, None, charges[0].get("run_id"))
 		if a.saved.get("size"):
-			_submod("ledger")._item_event_saved(a.saved["size"])
+			access.current(_submod)._item_event_saved(a.saved["size"])
 
 
 def _done_next(a):
@@ -380,7 +384,8 @@ def _done_finish(a):
 	handoff, name, reg = a.handoff, a.name, a.reg
 	if not _current_run(name, reg):
 		return
-	_submod("index_use").done(name, reg)
+	from smk.search import index_use
+	for_master(index_use, _submod).done(name, reg)
 	if not handoff:
 		_done_next(a)
 	if a.stats and os.environ.get("MASTER_NO_STATS") != "1":

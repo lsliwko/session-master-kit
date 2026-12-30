@@ -142,7 +142,7 @@ def which_folder():
 			folder = os.path.join(state, "machine", "queue")
 			os.makedirs(folder, exist_ok=True)
 			with open(os.path.join(folder, "queue.json"), "w") as f:
-				json.dump({"id": "x", "jobs": [{"id": n, "state": s, "after": []} for n, s in enumerate(states, 1)]}, f)
+				json.dump({"id": "x", "next": len(states) + 1, "jobs": [{"id": n, "state": s, "after": []} for n, s in enumerate(states, 1)]}, f)
 			return os.path.realpath(folder)
 
 		below = os.path.join(store.P.state_root(), "other-project")
@@ -363,7 +363,9 @@ with fx.Env(Q) as env:
 with fx.Env(Q) as env:
 	env.machines([env.local("here")])
 	env.cli("add", "--agent", "a", "--", "true")
-	store.update(lambda s: s["jobs"].append(dict(s["jobs"][0], id=2, agent=None, kind="next", start={"when": ["job 1"]})) or s.update(next=3))
+	from smk.jobqueue import agent_job
+	reminder = agent_job._row("next", "Reminder", None, {"when": ["job 1"], "text": "Reminder"})
+	store.update(lambda s: s["jobs"].append(dict(reminder, id=2)) or s.update(next=3))
 	env.cli("add", "--agent", "a", "--minutes", "5", "--", "true")
 	ok(store.job(store.load(), 1)["state"] == "waiting", "a job that a --when names is not cancelled by a newer one", str(store.job(store.load(), 1)))
 
@@ -775,7 +777,12 @@ with fx.Env(Q) as env:
 	code, text = env.cli("add", "--mem", "1e309", "--", "true")
 	ok(code != 0, "--mem 1e309 is refused", text)
 	number = int(env.cli("add", "--", "true")[1].split()[2])
-	store.update(lambda s: store.job(s, number).update(minutes=float("inf"), mem_gb=float("inf")))
+	# Recreate an old job directly. New jobs require finite memory and encode unbounded minutes as null.
+	saved = store.read("queue.json")
+	old_job = store.job(saved, number)
+	del old_job["schema"]
+	old_job.update(minutes=float("inf"), mem_gb=float("inf"))
+	store.write("queue.json", saved)
 	row = next(j for j in store.view()["jobs"] if j["id"] == number)
 	ok(row["expected_s"] is None and json.dumps(store.view(), allow_nan=False), "an old entry of that kind stays readable", str(row))
 	store.action("cancel", number)

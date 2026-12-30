@@ -1,4 +1,4 @@
-"""Command table, dispatch and the commands that combine several areas (level 7)."""
+"""Command table, dispatch and the commands that combine several areas (level 10)."""
 from contextlib import contextmanager
 
 from smk.base.errors import KitError

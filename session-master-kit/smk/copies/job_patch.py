@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 
+from smk.base.binding import for_master
 from smk.base import flat
 from smk.base import platform_compat as PC
 from smk.copies import patches as P
@@ -75,7 +76,8 @@ def _named(paths):
 
 
 def _record_path(job):
-	return os.path.join(flat.submod("copies").copies_dir(), "patch", job + ".json")
+	from smk.copies import copies
+	return os.path.join(for_master(copies, flat.submod).copies_dir(), "patch", job + ".json")
 
 
 def record(job, work):
@@ -112,14 +114,16 @@ def _sha_of(path):
 
 def _latest(job, field, rows=None):
 	"""The latest registry entry of JOB that has FIELD, or None; ROWS: the registry, when the caller has read it."""
-	rows = flat.submod("copies").M.read_procs() if rows is None else rows
+	from smk.copies import copies
+	rows = for_master(copies, flat.submod).M.read_procs() if rows is None else rows
 	return next((e for e in reversed(rows) if e.get("kind") == "agent" and e.get("agent") == job and e.get(field)), None)
 
 
 def work_of(job, rows=None):
 	"""The work folder of JOB: of its latest registry entry, else by its name. ROWS as in _latest()."""
 	entry = _latest(job, "work_dir", rows)
-	return entry["work_dir"] if entry else flat.submod("copies").M.job_folder(job)
+	from smk.copies import copies
+	return entry["work_dir"] if entry else for_master(copies, flat.submod).M.job_folder(job)
 
 
 def applied(patch, base):
@@ -323,7 +327,8 @@ def make_patch(job, work, name):
 
 def cli(_name, args):
 	"""job-patch base JOB SOURCE | make JOB [FILE.patch] | check JOB."""
-	copies = flat.submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, flat.submod)
 	parser = argparse.ArgumentParser(prog="master.py job-patch", add_help=False)
 	verb, rest = (args[0], args[1:]) if args else ("", [])
 	if not (rest and copies.JOB_NAME.match(rest[0])) or len(rest) not in {"base": (2,), "make": (1, 2), "check": (1,)}.get(verb, ()):

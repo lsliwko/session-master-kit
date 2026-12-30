@@ -2,6 +2,7 @@
 import os
 import re
 
+from smk.base.binding import for_master
 from smk.base import platform_compat as PC, timefmt
 
 
@@ -104,7 +105,8 @@ class _Context:
 				self.procs = [e for e in master.read_procs() if e.get("kind") != "agent" and e.get("pid") is not None and master.proc_alive(e)]
 		except Exception:
 			pass
-		from_copies = master._submod("copies")
+		from smk.copies import copies as copies_module
+		from_copies = for_master(copies_module, master._submod)
 		self.copies_mod = from_copies
 		state, copies, error = master.PC.state_files().load_json(from_copies.registry_path(), dict)
 		self.copy_error = None if state in ("ok", "missing") else error or state
@@ -158,7 +160,8 @@ def run(master, dry, now):
 		return "\n".join(p.get("cmd") or "" for p in PC.list_processes())
 	early = listing()	# read before GUARD; a job is closed only after a second read under GUARD
 	with locking.master_guard(master.GUARD, dry):
-		if not dry and master.master_blocks(master._submod("archiver")._caller_pid(), locked=True):
+		from smk.upkeep import archiver
+		if not dry and master.master_blocks(for_master(archiver, master._submod)._caller_pid(), locked=True):
 			return [], ["agent completion blocked by master lock"]
 		rows = master.read_procs()
 		agents = [e for e in rows if e.get("kind") == "agent" and not e.get("archived")]

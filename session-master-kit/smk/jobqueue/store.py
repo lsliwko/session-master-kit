@@ -13,11 +13,13 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 
 from smk.base import platform_compat as PC
 from smk.base import timefmt
+from smk.base.errors import KitError
 from smk.jobqueue import queue_text
 from smk.jobqueue import waiters
 from smk.session import home
@@ -111,6 +113,8 @@ def take_over(other):
 	def change(old):
 		if not isinstance(old.get("jobs"), list) or old.get("paused"):
 			return None
+		legacy = {id(j): j for j in old["jobs"] if "schema" not in j}
+		queue_text.restore(old)
 		numbers, done = {}, {j["id"] for j in old["jobs"] if j["state"] == "done"}
 		for entry in sorted(old["jobs"], key=lambda j: j["id"]):
 			if entry["state"] != "waiting" or any(n not in numbers and n not in done for n in entry["after"]):
@@ -137,16 +141,16 @@ def take_over(other):
 				moved_start = {}
 				if refs:	# "job N" means another job here: renumbered; one that has succeeded needs no condition
 					named = dict(refs)
-					moved_start["start"] = dict(start, when=["job %d" % numbers[named[r]] if r in named else r
+					moved_start["start"] = dict(start, passed={}, when=["job %d" % numbers[named[r]] if r in named else r
 					                                         for r in start["when"] if r not in named or named[r] in numbers])
 				state["jobs"].append(dict(entry, **moved_start, id=number, taken_from=source, waiter=None,
 				                          after=[numbers[n] for n in entry["after"] if n in numbers]))
 				return number
 
-			numbers[entry["id"]] = update(add)
+			numbers[entry["id"]] = update(add, legacy_transfer=id(entry) in legacy)
 			finish(entry, "cancelled", why="taken over as job %d of the shared queue" % numbers[entry["id"]])
 			moved.append(entry)
-		return old if moved else None
+		return queue_text.persist(old, legacy) if moved else None
 
 	try:
 		if os.path.exists(os.path.join(other, "queue.json")):
@@ -167,6 +171,9 @@ def read(name):
 
 
 def write(name, value):
+	if name == "runners.json":
+		read(name)
+		value = dict(value, schema=1)
 	PC.state_files().write_file(path(name), json.dumps(value, ensure_ascii=False))
 
 
@@ -292,7 +299,7 @@ def load():
 	"""The queue; each caller gets its own copy."""
 	def prepared(state):
 		_whole(state)
-		return _old_place(state)
+		return _old_place(queue_text.restore(state))
 
 	return queue_text.load(path("queue.json"), prepared) or _empty()
 
@@ -306,7 +313,7 @@ def mark():
 	return queue_text.mark(path("queue.json"))
 
 
-def update(change):
+def update(change, *, legacy_transfer=False):
 	"""Change the queue under its lock: CHANGE(state) returns a value for the caller; an exception keeps the file as it was."""
 	result, ended = [], []
 
@@ -316,13 +323,19 @@ def update(change):
 				raise ValueError("%s holds no job list and is not changed; repair it or move it aside" % path("queue.json"))
 			state = _empty()
 		_whole(state)
+		legacy = {id(j): j for j in state["jobs"] if "schema" not in j}
+		queue_text.restore(state)
 		before = marshal.dumps(state, 2)	# version 2: equal values give equal bytes; many times cheaper than a sorted dump
 		_old_place(state)
 		state["id"] = state.get("id") or os.urandom(4).hex()
 		result.append(change(state))
+		if legacy_transfer:
+			for row in state["jobs"]:
+				if row["id"] == result[-1]:
+					legacy[id(row)] = row
 		ended[:] = [(j["id"], end_text(j["id"], j) if j["state"] in FINAL else None) for j in state["jobs"] if j.get("waiter")]
 		if marshal.dumps(state, 2) != before:
-			return state
+			return queue_text.persist(state, legacy)
 		_end_notes(ended)	# nothing to write: repair the notes while the lock is held
 		return None
 
@@ -463,7 +476,10 @@ def finish(entry, state, code=None, why=None):
 
 def requeue(entry, why):
 	"""Put the job back for another attempt."""
-	entry["copied"] = entry.get("machine")	# its files are cached there
+	if entry.get("machine") is None:
+		entry.pop("copied", None)
+	else:
+		entry["copied"] = entry["machine"]	# its files are cached there
 	entry.pop("away", None)
 	entry.pop("started_mono", None)
 	entry.pop("works", None)
@@ -505,7 +521,7 @@ def end_text(number, entry):
 		return 1, "queue job %d is not in the queue" % number
 	ended = entry["ended_ts"] or 0
 	took = (ended - (entry["started_ts"] or ended)) / 60
-	code = 0 if entry["state"] == "done" else 130 if entry["state"] == "cancelled" else entry["exit_code"] or 1
+	code = 0 if entry["state"] in ("done", "reported") else 130 if entry["state"] == "cancelled" else entry["exit_code"] or 1
 	return code, "\nqueue job %d %s on %s, exit code %s, %.1f min%s" % (
 		number, entry["state"], entry["machine"], entry["exit_code"], took, " (%s)" % entry["why"] if entry["why"] else "")
 
@@ -575,6 +591,8 @@ def keep_record(jobs, now):
 		return
 	try:
 		name = path("ended.jsonl")
+		from smk.base import local_rows
+		local_rows.append(name, ())
 		if os.path.exists(name) and (os.path.getsize(name) > RECORD_BYTES or not _recent(_first_line(name), now)):
 			with open(name, encoding="utf-8", errors="replace") as f:
 				kept = [line for line in f if _recent(line, now)]
@@ -588,7 +606,10 @@ def keep_record(jobs, now):
 					row["command"] = command_digest(job["argv"])
 				if "start" in row:
 					row["start"] = True
-				f.write(json.dumps(row) + "\n")
+				f.write(json.dumps(dict(row, schema=1)) + "\n")
+	except KitError as ex:
+		print(f"Queue history unchanged: {ex}", file=sys.stderr)
+		return False
 	except (OSError, ValueError):
 		pass
 
@@ -612,7 +633,8 @@ def tidy(state, cfg):
 	wanted, now = needed(state), time.time()
 	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in wanted
 	        and not left_works(j, now)}
-	keep_record([j for j in state["jobs"] if j["id"] in gone], time.time())
+	if keep_record([j for j in state["jobs"] if j["id"] in gone], time.time()) is False:
+		return	# retain the expired jobs and logs until the history can accept them
 	state["jobs"] = [j for j in state["jobs"] if j["id"] not in gone]
 	for number in gone:
 		for name in (log_file(number), note_file(number), path("logs", "%d.base" % number), *glob.glob(glob.escape(log_file(number)) + ".beat-*")):
@@ -673,6 +695,8 @@ def action(name, number=None, machine=None, where=None, other=None, code=None):
 		entry = job(state, number) if type(number) is int else None
 		if not entry:
 			raise ValueError("no such job: %s" % number)
+		if name in ("cancel", "finish", "give_up") and entry.get("state_dir", home.STATE) != home.STATE:
+			raise ValueError("job %d belongs to another installation. End it there." % number)
 		if name == "cancel":
 			if entry["state"] in FINAL:
 				raise ValueError("job %d has ended" % number)
@@ -812,6 +836,7 @@ def view():
 	        "machines": [{k: v for k, v in m.items() if not k.startswith("_")} for m in rows], "jobs": jobs, "agents": starts.section(state),
 	        "counts": {"waiting": len(waiting), "running": len(running),
 	                   "done_24h": sum(j["state"] == "done" and (j["ended_ts"] or 0) > day for j in ended),
+	                   "reported_24h": sum(j["state"] == "reported" and (j["ended_ts"] or 0) > day for j in ended),
 	                   "failed_24h": sum(j["state"] == "failed" and (j["ended_ts"] or 0) > day for j in ended), "main_24h": main_24h},
 	        "main_reasons": reasons}
 

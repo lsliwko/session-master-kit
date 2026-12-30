@@ -200,7 +200,7 @@ class StatusList(unittest.TestCase):
 		def record(stamp, note, updated):
 			"""Write a progress revision with a separate general update time."""
 			row = dict(state="blocked", note=note, updated_at=updated)
-			revisions.append(self.ledger, by="master", project="home", ts=stamp, op="progress", put={"T3/progress": row})
+			revisions.publish(self.ledger, lf.legacy(revisions.load(self.ledger), by="master", project="home", ts=stamp, op="progress", put={"T3/progress": row}))
 
 		def listing(*args):
 			"""Capture t-list with a fixed local day."""

@@ -96,15 +96,15 @@ def _sizes(part, source, joint):
 
 
 def unreviewed(record):
-	"""The changes in the joint copy without recorded counts of planted faults."""
+	"""The changes in the joint copy without a recorded review."""
 	counts = record.get("counts")
 	if counts is None:	# recorded by an earlier kit: the whole review or nothing
 		return []
-	return [c["job"] for c in record["changes"] if c.get("applied") and c["job"] not in counts]
+	return [c["job"] for c in record["changes"] if c.get("applied") and c["job"] not in counts and c["job"] not in record.get("no_planted", ())]
 
 
 def blockers(number, record):
-	"""Why the recorded review of batch NUMBER allows no pass, one line each. A change needs planted faults, each caught or accepted
+	"""Why the recorded review of batch NUMBER allows no pass, one line each. Each planted fault must be caught or accepted
 	with a reason; counts an earlier kit recorded without the accepted misses stand. A review recorded as not counting never passes."""
 	found = []
 	for job, accepted in (record.get("accepted") or {}).items():
@@ -135,16 +135,21 @@ def _arguments(args):
 				               "it cannot matter (`... | covered by tests/test-x.py`)" % found[1])
 			accepted.setdefault(found[1], []).append("%s | %s" % (found[2].strip(), found[3].strip()))
 			continue
+		if "=" not in text and not text.startswith("--"):
+			if text in given:
+				raise KitError("batch review: %s is counted twice" % text)
+			given[text] = None
+			continue
 		found = re.fullmatch(r"(.+)=(\d+)/(\d+)", text)
 		if not found or int(found[3]) > int(found[2]):
 			raise KitError("batch review: `%s` is not JOB=PLANTED/CAUGHT with CAUGHT up to PLANTED" % text)
 		if not int(found[2]):
-			raise KitError("batch review: `%s`: no fault planted. Let the reviewer plant faults in %s, then give its counts." % (text, found[1]))
+			raise KitError("batch review: `%s`: no fault planted. Give just %s without counts." % (text, found[1]))
 		if found[1] in given:
 			raise KitError("batch review: %s is counted twice; name it once, with its final counts" % found[1])
 		given[found[1]] = [int(found[2]), int(found[3])]
 	for job, misses in accepted.items():
-		if job not in given:
+		if not given.get(job):
 			raise KitError("batch review: `--accept` for %s needs its %s=PLANTED/CAUGHT in the same command" % (job, job))
 		if len(misses) > given[job][0] - given[job][1]:
 			raise KitError("batch review: more misses accepted for %s than its counts have" % job)
@@ -171,11 +176,11 @@ def review(number, record):
 		         "Joint copy: %s (project: %s). Read only; change nothing in the project." % (joint, source), "",
 		         "JOINT REVIEW: batch %s; changes: %s" % (number, " ".join(c["job"] for c in part)),
 		         "CHANGE SIZES: " + json.dumps(_sizes(part, source, joint), sort_keys=True), "", strict, "",
-		         "One row per change. Plant your own faults in every change and report for each the number planted and caught.",
+		         "One row per change. For a change without planted faults, give just its job name.",
 		         "Write each finding in faults.md as `JOB | fault or missing-test | PLACE | grade=GRADE | what goes wrong and when, proven or only read`.",
 		         "Use critical, major or minor for GRADE. Mark a withdrawn line with ~~ at the start and give the reason.",
-		         "When the review is done, faults or none, give the master the file and the counts `%s`." % done,
-		         "A pass needs planted faults in every change, each caught. Name every miss that cannot matter, with the reason: "
+		         "When the review is done, faults or none, give the master the file and the counts where applicable `%s`." % done,
+		         "Each planted fault must be caught or accepted. Name every miss that cannot matter, with the reason: "
 		         '`--accept "JOB=the missed fault | why it is accepted"`; the reason names the file or test that shows it.',
 		         "The master records them with `master.py batch fault %s --file FILE` and `master.py batch review %s --done %s`." % (number, number, done), "",
 		         "| Change | Tasks | Files | Test |", "|---|---|---|---|"]
@@ -207,17 +212,27 @@ def done(number, record, counts):
 
 	def put(r):
 		"""Merge into the fresh record: the reviews of the groups run beside each other."""
-		known = dict(r.get("counts") or {}, **given)
+		if r.get("state") == "closed":
+			raise KitError("batch %s is closed" % number)
+		known = dict(r.get("counts") or {})
+		plain = set(r.get("no_planted", ()))
+		misses = dict(r.get("accepted") or {})
+		for job, pair in (given or dict.fromkeys(jobs)).items():
+			if pair:
+				known[job], misses[job] = pair, accepted.get(job, [])
+				plain.discard(job)
+			elif job not in known:	# omitting numbers cannot clear an outstanding miss
+				plain.add(job)
 		wanted = [job for part in parts if not given or set(part) & set(given) for job in part]
-		missing = [job for job in wanted if job not in known]
-		if missing or not given and jobs:
-			raise KitError("batch review: faults planted and caught are missing for: %s (`--done JOB=PLANTED/CAUGHT ...`)"
-			               % ", ".join(missing or jobs))
-		r.update(counts=known, reviewed=True, accepted=dict(r.get("accepted") or {}, **{job: accepted.get(job, []) for job in given}))
+		missing = [job for job in wanted if job not in known and job not in plain]
+		if missing:
+			raise KitError("batch review: review entries missing for: %s (`--done JOB[=PLANTED/CAUGHT] ...`)"
+			               % ", ".join(missing))
+		r.update(counts=known, reviewed=True, accepted=misses, no_planted=sorted(plain))
 		after.update(r)
-		return [job for job in jobs if job not in known]
+		return unreviewed(r)
 	left = batch_run._change(number, put)
-	for line in blockers(number, after) if given else []:
+	for line in blockers(number, after):
 		print("%s (no pass so: review again, or add `--accept`)" % line)
 	if left:
 		print("batch %s: still to review: %s" % (number, ", ".join(left)))

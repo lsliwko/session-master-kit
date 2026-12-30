@@ -135,7 +135,7 @@ def record_task_outcome(project_dir, task_id, models=None, complexity="", qualit
 			ref = "T" + str(task_id).lstrip("Tt")
 			project = state.values.get(ref, {}).get("project_id", "home")
 			revisions.publish(path, by=actor, project=project, ts=record["ts"], op="assessment",
-			                  put={f"{ref}/assessment/{state.n + 1}": record}, base=state, **metadata)
+			                  put={f"{ref}/assessment/{state.n + 1}": dict(record, project_id=project)}, base=state, **metadata)
 	return record
 
 

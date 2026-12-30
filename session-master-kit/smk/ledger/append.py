@@ -1,4 +1,5 @@
 """Appending events to the ledger under the write lock, with the checks that belong to a write."""
+from smk.ledger import access
 from smk.ledger import records, revisions
 import os
 import re
@@ -131,6 +132,9 @@ def _do_append(w, operation=None, condition=None):
 		condition()
 	_check_stale_edits(w)
 	_collect(w)
+	if len(w.evs) == 1 and w.evs[0].get("event") == "script_result" and any(
+	        ev.get("event") == "script_result" and ev.get("script_run") == w.evs[0]["script_run"] for ev in w.old):
+		return False
 	# Another completion can record the same run after the caller's initial lookup.
 	if len(w.evs) == 1 and w.evs[0].get("run_id") and w.evs[0].get("event") == "size":
 		size = w.evs[0]
@@ -165,6 +169,8 @@ def _do_append(w, operation=None, condition=None):
 			return match
 	_check_blocks(w)
 	merge.check_write(w.evs, w.old)
+	if any(ev.get("_root") for ev in w.evs):
+		w.old = [ev for ev in w.old if not ev.get("_edge")]
 	_prepare_answers_and_edits(w)
 	_check_turns(w)
 	_next_id(w)
@@ -183,7 +189,7 @@ def _do_append(w, operation=None, condition=None):
 	if first["kind"] == "t" and first["event"] in ("add", "set", "block"):
 		from smk.ledger.progress import pending
 		first.update(pending() or {})
-	row = records.command(state, changes)
+	row = records.command(state, changes, staged=True)
 	if operation:
 		row["op"] = operation
 	plugin = host.progress_plugin()
@@ -200,6 +206,8 @@ def _do_append(w, operation=None, condition=None):
 			# The newly allocated task and its run reservation are one brief command.
 			reservation.update(run_id=os.urandom(12).hex(), tasks=[w.nid], project_id=row["project"])
 			row["put"]["R:" + reservation["run_id"]] = reservation
+	if state.n or not all(d.get("imported") for d in changes):
+		row = revisions.entry(state, **{k: v for k, v in row.items() if k not in ("v", "n")})
 	revisions.publish(w.lp, row, base=state)
 	seen.answers_recorded(changes, w.me, w.read)
 	for ev in w.added:
@@ -215,7 +223,8 @@ def _do_append(w, operation=None, condition=None):
 					continue	# the reply was written without the latest author message: its post stays unread
 				host.up("ack_matching")("dashboard" if ev["kind"] == "q" else "task-loop", ev["kind"].upper() + str(ev["id"]), locked=True)
 	if saved_questions:
-		host.submod("question_topics").refresh(w.old[:w.prior_count], saved_questions)
+		from smk.ledger import question_topics
+		access.for_host(question_topics, host).refresh(w.old[:w.prior_count], saved_questions)
 	if w.reuse_brief_task:
 		w.evs[0]["id"] = w.nid
 	return w.nid
@@ -322,7 +331,7 @@ def _check_blocks(w):
 
 
 def _prepare_answers_and_edits(w):
-	"""Link every answer to its tasks; turn the default of an edit into its option text."""
+	"""Link answers to tasks. Resolve defaults against the final proposals in the writer."""
 	answers = [ev for ev in w.closing if ev["kind"] == "q" and ev["event"] == "answer"]
 	if w.edits or answers:
 		opened = replay.ledger_replay("q", w.old)[0]
@@ -332,13 +341,8 @@ def _prepare_answers_and_edits(w):
 				_record_answer_links(ev, block, w.old)
 				if w.actor:
 					ev["recorded_by"] = w.actor
-			if ev["event"] == "edit" and ev.get("default"):
-				if approval_options(block):
-					raise KitError(f"Q{ev['id']} requires an explicit picture choice.")
-				letter = ev["default"].strip("()").lower()
-				options = host.up("q_options")(ev.get("text", entries._question_text(block)))
-				if letter in options:
-					ev["default"] = f"({letter}) " + " ".join(options[letter].splitlines())
+			if ev["event"] == "edit" and ev.get("default") and approval_options(block):
+				raise KitError(f"Q{ev['id']} requires an explicit picture choice.")
 
 
 def _check_turns(w):
@@ -400,6 +404,11 @@ def _compose(w):
 		extra.extend({"kind": "t", "id": t, "event": "wait", "action": "start", "reason": "question", "q": w.nid, "date": question["asked"]}
 		             for t in question.get("blocks") or ())
 	extra.extend({"kind": "t", "id": n, "event": "wait_release"} for n, wait in w.releases.items() if wait["announce"])
+	for ev in w.bookmarks:
+		if ev["kind"] == "q":
+			links = merge.direct(w.old)
+			parent = merge.root(links, int(ev["id"]))
+			extra.extend(dict(ev, id=other) for other in [parent, *merge.members(links, parent)] if other != int(ev["id"]))
 	extra.extend(item_facts.topic_copies(w.old, w.evs, replay.question_threads))
 	w.added = notices.for_events(w.old, w.evs)
 	extra.extend(w.added)
@@ -412,11 +421,13 @@ def _compose(w):
 		if _REQUEST.fullmatch(os.environ.get("SMK_REQUEST_ID", "")):
 			d["req"] = os.environ["SMK_REQUEST_ID"]	# the SMK server's request id: a retried request is never saved twice
 		d.update(ev)
+		if d["kind"] == "t" and "on" in d and d["event"] != "add":
+			d.setdefault("date", d["ts"][:10])
 		if "doc_consolidation" in d:
 			if not w.actor:
 				raise KitError("Only the active master can record document consolidation")
 			d["doc_consolidation"] = dict(d["doc_consolidation"], master=w.actor)
-		if w.nid is not None and i == 0:
+		if w.nid is not None and (i == 0 or d["event"] == "script" and d["id"] is None):
 			d["id"] = w.nid
 		if d["event"] == "split" and w.nid is not None:
 			d["new"] = w.nid
@@ -425,10 +436,23 @@ def _compose(w):
 		if host.up("PROJECTS") and not d.get("imported") and "project" in d and not d.get("project_id"):
 			key = entries.label_key(d["project"])
 		owners[ref] = d["project_id"] = key
-		if d["kind"] == "q" and d.get("event") in host.submod("question_pictures").SNAP_EVENTS and not d.get("imported"):
-			snap = _picture_snapshot(d, w.old)
-			if snap is not None:
-				d["snap"] = snap
+		if d["kind"] == "q":
+			if d["event"] in ("add", "ask") and not d.get("imported"):
+				d.setdefault("project", key)
+			from smk.ledger import question_pictures
+			if d.get("event") in access.for_host(question_pictures, host).SNAP_EVENTS and not d.get("imported"):
+				from smk.ledger import chat, question_wire
+				previous = _question_events(w.old, d["id"])
+				if (snap := question_wire.picture_snapshot(d, previous)) is not None:
+					d["snap"] = snap
+				if d.get("pictures"):
+					root = chat.picture_root(key)
+					reader = access.for_host(question_pictures, host)
+					try:
+						d["pictures"] = [reader.attachment(root, path) for path in d["pictures"]]
+					except (OSError, ValueError) as exc:
+						raise KitError("Cannot verify question picture") from exc
+				question_wire.pin_review(d, previous)
 		changes.append(d)
 		if d["kind"] == "q":
 			saved_questions.append(d)
@@ -474,30 +498,6 @@ def approval_options(block):
 def _question_events(events, n):
 	"""The ledger events of question N in order."""
 	return [ev for ev in events if ev.get("kind") == "q" and str(ev.get("id")) == str(n)]
-
-
-def _picture_snapshot(d, old):
-	"""Pictures the question has when event D is written (path, size, content hash); None when they cannot be listed."""
-	try:
-		n = d.get("id")
-		if not str(n).isdigit():
-			return None
-		events = _question_events(old, n) + [d]
-		thread = replay.question_threads(events).get(int(n))
-		text = "\n".join(m["text"] for m in thread["messages"]) if thread else str(d.get("text") or "")
-		attached = []
-		for ev in events:
-			if ev.get("replace_pictures"):
-				attached = []
-			attached += [p for p in ev.get("pictures") or () if isinstance(p, str)]
-		key = d.get("project_id") or "home"
-		if host.up("PROJECTS") and key not in host.up("PROJECTS").rows:
-			return None
-		root = host.up("PROJECTS").folder(key) if host.up("PROJECTS") else host.up("PROJECT")
-		pictures = host.submod("question_pictures")
-		return pictures.snapshot(root, text, attached, pictures.recorded(root, events))
-	except Exception:
-		return None
 
 
 def q_find(n, opn):

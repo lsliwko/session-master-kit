@@ -3,6 +3,7 @@ import json
 import os
 import sys
 
+from smk.base.binding import for_master
 from smk.upkeep import backup_index, disk_use
 from smk.base import signals, timefmt
 from smk.agents import demos
@@ -317,12 +318,14 @@ def cmd_start_load(name, args):
 
 def cmd_rules(name, args):
 	"""rules [--project KEY] [--kind K[,K]] [--list]: the hard rules for these kinds of job."""
-	sys.exit(_submod("hard_rules").cli(args))
+	from smk.agents import hard_rules
+	sys.exit(for_master(hard_rules, _submod).cli(args))
 
 
 def cmd_handover_refresh(name, args):
 	"""handover-refresh [--preview]: generate Running, Waiting and Next from the current project state."""
-	_submod("handover").cli(args)
+	from smk.upkeep import handover_render
+	for_master(handover_render, _submod).cli(args)
 
 
 def cmd_fence(name, args):

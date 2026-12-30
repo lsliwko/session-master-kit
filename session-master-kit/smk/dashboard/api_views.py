@@ -149,7 +149,8 @@ def get_view_settings(_ctx, _query):
 		with open(_view_path(), "rb") as f:
 			raw = f.read(api_core.MAX_BODY + 1)
 		if len(raw) <= api_core.MAX_BODY:
-			return _clean_view(json.loads(raw))[0]
+			from smk.base import local_rows, versions
+			return _clean_view(local_rows.settings(_view_path(), versions.loads(raw)))[0]
 	except (OSError, ValueError, RecursionError):
 		pass
 	return {}

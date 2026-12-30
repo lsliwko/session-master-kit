@@ -410,11 +410,11 @@ class Hook(unittest.TestCase):
 		self.run_kit("master.py", "self-compact", "--provider", "claude", "--session", "s1", "--safety-net", "--started", "1000")
 		with open(os.path.join(self.state, "compactions.jsonl"), encoding="utf-8") as f:
 			row = json.loads(f.read())
-		self.assertEqual((row["event"], row["provider"], row["session_id"], row["ts"]), ("safety-net", "claude", "s1", 1000))
+		self.assertEqual((row["event"], row["provider"], row["session_id"], row["epoch_seconds"]), ("safety-net", "claude", "s1", 1000))
 		for odd in ("\u00b2", "9" * 4400, "x"):	# no usable time: now
 			self.run_kit("master.py", "self-compact", "--provider", "claude", "--session", "s1", "--safety-net", "--started", odd)
 			with open(os.path.join(self.state, "compactions.jsonl"), encoding="utf-8") as f:
-				self.assertLess(abs(json.loads(f.readlines()[-1])["ts"] - time.time()), 60)
+				self.assertLess(abs(json.loads(f.readlines()[-1])["epoch_seconds"] - time.time()), 60)
 
 
 class Dashboard(unittest.TestCase):

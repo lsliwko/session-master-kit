@@ -182,7 +182,7 @@ class CursorPastEnd(unittest.TestCase):
 	def test_append_of_another_process(self):
 		"""A post into another project's inbox (heavy-run notice, job queue) repairs it first."""
 		self.overwrite(cursor=3)
-		self.sf.append_inbox(str(self.live), dict(ROW, text="other"))
+		self.sf.append_inbox(str(self.live), dict(ROW, text="other", ts="2001-01-02T12:00:00Z", project_id="home", pid=None))
 		self.assert_repaired(4, 3)
 
 	def test_pending_archive_is_left_alone(self):
@@ -192,7 +192,7 @@ class CursorPastEnd(unittest.TestCase):
 		self.assertEqual(self.cursor.read_text(), "5")
 
 	def test_outside_appends_use_append_inbox(self):
-		for rel in ("machine_runs.py", "smk/jobqueue/service.py"):
+		for rel in ("smk/jobqueue/machine_runs.py", "smk/jobqueue/service.py"):
 			text = (Path(tkit.KIT) / rel).read_text(encoding="utf-8")
 			self.assertIn('append_inbox(os.path.join(', text, rel)
 			self.assertNotRegex(text, r'append_jsonl\([^\n]*master-inbox')

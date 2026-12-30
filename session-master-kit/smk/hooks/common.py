@@ -5,6 +5,8 @@ import re
 import sys
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.hooks import edit_paths
 from smk.hooks.entry import run as fail_open
 from smk.agents import overview
@@ -26,7 +28,8 @@ open = PC.text_open  # text files are UTF-8 on every OS
 def _record_refusal(data, gate):
 	"""Keep the original deny response even if the history module cannot load."""
 	try:
-		_submod("run_history").record_refusal(P, home.STATE, data, gate)
+		from smk.usage import run_history
+		for_master(run_history, _submod).record_refusal(P, home.STATE, data, gate)
 	except Exception:
 		pass
 
@@ -141,7 +144,7 @@ def question_reminders(data):
 	"""Return pending reply commands only to a verified master, never to a sub-agent."""
 	try:
 		if not (data.get("agent_id") or P.hook_agent_id(data)) and (master_lock.read_lock() or {}).get("name") and not master_lock.master_blocks(processes.session_pid()):
-			return _submod("ledger").pending_questions()
+			return access.current(_submod).pending_questions()
 	except Exception:
 		pass
 	return []
@@ -172,7 +175,7 @@ def _context_hook(kind, hook_event, first_arg, data, protocol=None, extra=None):
 	texts.extend(changed_lines(data, lines) if kind == "prompt" else lines)
 	if texts and not data.get("agent_id"):
 		try:
-			_submod("ledger").note_printed("\n".join(texts))	# the reminder line holds the author's message
+			access.current(_submod).note_printed("\n".join(texts))	# the reminder line holds the author's message
 		except Exception:
 			pass
 	P.emit_context_injection(protocol, hook_event, "\n".join(texts) if texts else None)
@@ -262,7 +265,8 @@ def compaction_reinject_text(data):
 	Re-checks the lock live: the role is reported KEPT only when this session still owns the master lock; the agent list is the
 	live registry, and agents that finished since the PreCompact snapshot are named.
 	"""
-	T = _submod("context_tuning")
+	from smk.usage import context_tuning
+	T = for_master(context_tuning, _submod)
 	snap = T.read_snapshot(home.STATE)
 	sid = str(data.get("session_id") or "")
 	own_snap = bool(snap) and snap.get("pending") and str(snap.get("session_id") or "") == sid
@@ -287,7 +291,8 @@ def guard_reasons(data, blocking=False):
 	"""10.10.0: why the master's handover/memory is stale while the context is over the hard limit (list, [] = fine, fails open).
 	BLOCKING: the caller blocks on a reason."""
 	try:
-		G = _submod("precompact_guard")
+		from smk.hooks import precompact_guard
+		G = for_master(precompact_guard, _submod)
 		tp = os.path.expanduser(str(data.get("transcript_path") or ""))
 		if not tp or not os.path.isfile(tp):
 			return []

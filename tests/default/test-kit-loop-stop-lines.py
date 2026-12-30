@@ -98,7 +98,7 @@ class SavedLines(unittest.TestCase):
 			"""Stop the loop during its pause."""
 			(self.root / tp.PAUSE_FILE).write_text('{"stopped": true}')
 		changes = {
-			"task done": lambda: base.lf.append(self.book.path, dict(kind="t", event="done", id=6, ts="2026-01-01T00:00:00+00:00")),
+			"task done": lambda: base.lf.append(self.book.path, dict(kind="t", event="done", id=6, text="complete", ts="2026-01-01T00:00:00+00:00")),
 			"progress": lambda: self.book.update(1, state="in_progress", now=1000),
 			"registry": lambda: (self.root / "procs.json").write_text("[]\n\n"),
 			"saved settings": lambda: (self.root / "general-settings.json").write_text("{}"),
@@ -117,7 +117,7 @@ class SavedLines(unittest.TestCase):
 		"""The files are recorded before the round: after a ledger write inside its snapshot the hook observes itself."""
 		def writing(*args, **kwargs):
 			"""A snapshot with a ledger write in the middle of it."""
-			base.lf.append(self.book.path, dict(kind="t", event="done", id=6, ts="2026-01-01T00:00:00+00:00"))
+			base.lf.append(self.book.path, dict(kind="t", event="done", id=6, text="complete", ts="2026-01-01T00:00:00+00:00"))
 			return None, ["Start T6 now."]
 		with patch.object(tp, "_loop_snapshot", writing):
 			self.run_clock(["run"], until=1010, interval=20)

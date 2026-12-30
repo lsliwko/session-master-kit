@@ -5,6 +5,7 @@ import re
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.hooks import common
 from smk.pluginhost import loader
 from smk.session import home, listener, master_lock, processes, self_compact
@@ -65,11 +66,13 @@ def stop_hook():
 	if P.hook_agent_id(data):	# an Antigravity sub-agent: handover, questions and the stop chain are the master's
 		P.emit_stop_reminder(proto, None)
 		return
-	_submod("handover").auto_refresh(data)
+	from smk.upkeep import handover_render
+	for_master(handover_render, _submod).auto_refresh(data)
 	if not data.get("stop_hook_active"):
 		reasons = common.guard_reasons(data, blocking=True)	# 10.10.0: block the end of the turn once until the handover is rewritten
 		if reasons:
-			P.emit_stop_reminder(proto, _submod("precompact_guard").critical_text(reasons, "stop"), block=True)
+			from smk.hooks import precompact_guard
+			P.emit_stop_reminder(proto, for_master(precompact_guard, _submod).critical_text(reasons, "stop"), block=True)
 			return
 	if self_compact.on_stop(proto, data):
 		return	# no reminder: a new turn would keep the session busy

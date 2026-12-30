@@ -111,7 +111,7 @@ BROKEN = [
 	("syntax", "module ledger.py", {"append": {"ledger.py": "\ndef broken(:\n"}}),
 	("import", "module provider_quota.py", {"append": {"provider_quota.py": "\nimport no_such_module_x\n"}}),
 	("provider", "module providers/gemini.py", {"append": {"providers/gemini.py": "\nraise RuntimeError('x')\n"}}),
-	("command", "command t-list", {"append": {"ledger.py": "\n\ndef t_list(*a, **k):\n\traise RuntimeError('no list')\n"}}),
+	("command", "command t-list", {"append": {"smk/ledger/task_cmds.py": "\n\ndef t_list(*a, **k):\n\traise RuntimeError('no list')\n"}}),
 	("hook-exit", "hook write-gate-hook.py", {"files": {"write-gate-hook.py": "import sys\nsys.stderr.write('no\\n')\nsys.exit(2)\n"}}),
 	("hook-json", "hook reread-guard-hook.py", {"files": {"reread-guard-hook.py": "print('{\"a\": ')\n"}}),
 	("hook-deny", "hook agent-brief-hook.py", {"files": {"agent-brief-hook.py": "print('{\"decision\": \"block\"}')\n"}}),

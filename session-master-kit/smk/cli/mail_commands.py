@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 
+from smk.base.binding import for_master
 from smk.agents import listening
 from smk.agents import mailbox
 from smk.base import flat
@@ -83,7 +84,9 @@ def cmd_agent_tell(name, a):
 	if len(a) < 2 or a[0].startswith("-"):
 		sys.exit(usage)
 	job, rest = a[0], a[1:]
-	entry = flat.submod("agent_messages")._entry(job)
+	from smk.agents import agent_messages as agent_messages_module
+	agent_messages = for_master(agent_messages_module, flat.submod)
+	entry = agent_messages._entry(job)
 	if entry is None:
 		sys.exit("agent-tell: no agent job %s is registered, nothing sent" % job)
 	work = entry.get("work_dir")
@@ -107,7 +110,7 @@ def cmd_agent_tell(name, a):
 	else:
 		sys.exit(usage)
 	run = mailbox.run_of(box) if box else ""
-	first, entry = entry, flat.submod("agent_messages")._entry(job) or {}	# after the token: a newer token means the run above has ended
+	first, entry = entry, agent_messages._entry(job) or {}	# after the token: a newer token means the run above has ended
 	if entry.get("run_id") != first.get("run_id") or entry.get("mail_run") not in (None, run):
 		sys.exit("agent-tell: %s ended meanwhile and a new run began, nothing sent" % job)
 	if not agent_asks.alive(entry):
@@ -117,10 +120,10 @@ def cmd_agent_tell(name, a):
 	if not way or not box or not (box / "new").is_dir():
 		sys.exit("agent-tell: %s has no mailbox (not started by agent-run, or before the mailbox), nothing sent" % job)
 	try:
-		sent = mailbox.send(box, text, run)
+		sent = mailbox.send(box, text, run, agent=job, by=(master_lock.read_lock() or {}).get("name") or "master")
 	except (ValueError, OSError) as exc:
 		sys.exit("agent-tell: %s" % exc)
-	ended = mailbox.run_of(box) != run or not agent_asks.alive(flat.submod("agent_messages")._entry(job) or {})
+	ended = mailbox.run_of(box) != run or not agent_asks.alive(agent_messages._entry(job) or {})
 	if ended and _withdrawn(box, sent):
 		sys.exit("agent-tell: %s ended meanwhile, the message was NOT delivered" % job)
 	print("sent to %s; it arrives %s%s (check: master.py agent-tell %s --list)" % (

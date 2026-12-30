@@ -1,6 +1,7 @@
 """Facts derived from the events of tasks and questions: category, outcome, rework, spend, provenance, progress states."""
 import re
 import time
+from smk.ledger import access
 from smk.ledger import host
 from smk.ledger import entries
 from smk.ledger import format
@@ -42,7 +43,7 @@ def progress_states(include_terminal=False, blocked_notes=None):
 	rows = progress.rows()
 	plugin = host.progress_plugin()
 	if callable(getattr(plugin, "current_progress", None)):
-		rows = plugin.current_progress(rows, host.submod("ledger").M)
+		rows = plugin.current_progress(rows, access.current(host.submod).M)
 	states = {}
 	resumes = None
 	for row in rows:

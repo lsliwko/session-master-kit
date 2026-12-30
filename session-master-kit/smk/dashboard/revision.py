@@ -3,6 +3,7 @@ import json
 import os
 import threading
 
+from smk.base.binding import for_master
 from smk.dashboard import api_core
 from smk.dashboard import api_reads
 from smk.dashboard import shared
@@ -55,7 +56,8 @@ def ledger_revision(path):
 def now():
 	"""One text that changes with every ledger change a waiting page shows at once, and with the question topics."""
 	try:
-		topics = os.stat(shared.submod("question_topics").state_path()).st_mtime_ns
+		from smk.ledger import question_topics
+		topics = os.stat(for_master(question_topics, shared.submod).state_path()).st_mtime_ns
 	except OSError:
 		topics = 0
 	try:

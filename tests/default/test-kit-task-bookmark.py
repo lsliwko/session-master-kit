@@ -38,9 +38,9 @@ class TaskBookmark(unittest.TestCase):
 
 	def add(self, title, event=None, project=None, **fields):
 		"""Add a task, optionally moved to the stage of EVENT with FIELDS."""
-		n = self.ledger.ledger_append([{"kind": "t", "id": 0, "event": "add", "title": title, "text": title, **({"project": project} if project else {})}], new_kind="t")
+		n = self.ledger.ledger_append([{"kind": "t", "id": 0, "event": "add", "added": "2026-01-01", "source": "test", "title": title, "text": title, **({"project": project} if project else {})}], new_kind="t")
 		if event:
-			self.ledger.ledger_append([{"kind": "t", "id": n, "event": event, "text": "ok", **fields}])
+			self.ledger.ledger_append([{"kind": "t", "id": n, "event": event, "date": "2026-01-01", "text": "ok", **fields}])
 		return n
 
 	def answered_question(self, project=None):
@@ -77,7 +77,7 @@ class TaskBookmark(unittest.TestCase):
 	def test_bookmarks(self):
 		"""Open, pre-release, old completed and archived tasks keep their bookmark."""
 		plain, early = self.add("Open task"), self.add("Early task", "prerelease")
-		old = self.add("Old task", "done", text="Finished in full", models=["model-a"], complexity=3, quality=4, confidence=80)
+		old = self.add("Old task", "done", text="Finished in full", models=["model-a"], complexity="high", quality=4, confidence="high")
 		later, gone = self.add("Later task", "done"), self.add("Never marked", "done")
 		for i in range(51):
 			self.add(f"Filler {i}", "done")
@@ -193,7 +193,7 @@ class TaskBookmark(unittest.TestCase):
 		"""Bookmarks among the latest 50 completed tasks are listed once; only older ones are marked as such."""
 		self.own_ledger()
 		done = list(range(52, 0, -1))
-		for fields in ({"event": "add", "title": "Recent"}, {"event": "done"}):
+		for fields in ({"event": "add", "title": "Recent", "added": "2026-01-01", "source": "test"}, {"event": "done", "date": "2026-01-01"}):
 			self.ledger.ledger_append([{"kind": "t", "id": n, "text": "ok", **fields} for n in done[::-1]])
 		for i in (0, 49, 50):	# the newest one, the last of the latest 50, the first older one
 			self.mark(done[i])

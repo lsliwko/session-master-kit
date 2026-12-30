@@ -312,7 +312,8 @@ def group_lines():
 	out = []
 	for line in lines:
 		try:
-			g = json.loads(line)
+			from smk.base import local_rows, versions
+			g = local_rows.read("keywords.jsonl", versions.loads(line))
 		except ValueError:
 			g = None
 		out.append([line, g if isinstance(g, dict) and isinstance(g.get("words"), list) and g["words"] else None])
@@ -421,7 +422,10 @@ def change_groups(add, spec, project):
 			for _, g in mine:
 				g["words"] = [x for x in g["words"] if others and str(x).lower() not in others]
 		for row in mine:
-			row[0] = json.dumps(row[1], separators=(",", ":"), ensure_ascii=False) + "\n" if len(row[1]["words"]) > 1 else ""
+			from smk.base import local_rows
+			if row[1]["words"]:
+				row[1]["key"] = row[1]["words"][0]
+			row[0] = json.dumps(local_rows.new("keywords.jsonl", row[1]), separators=(",", ":"), ensure_ascii=False) + "\n" if len(row[1]["words"]) > 1 else ""
 		with open(conf.groups + ".tmp", "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
 			f.writelines(line for line, _ in lines)
 		PC.replace_atomic(conf.groups + ".tmp", conf.groups)

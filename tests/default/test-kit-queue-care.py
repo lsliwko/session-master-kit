@@ -461,7 +461,11 @@ class DeadPlaces(unittest.TestCase):
 			proc, waiter = self.sleeper()
 			number = self.job(env, waiter=waiter)
 			# long after its start, as after a sleep of the computer or a restart of the service
-			store.update(lambda s: store.job(s, number).update(started_ts=time.time() - 3000, started_mono=None))
+			def age(state):
+				row = store.job(state, number)
+				row["started_ts"] = time.time() - 3000
+				row.pop("started_mono", None)
+			store.update(age)
 			self.look()
 			self.assertFalse(self.one(number)["cancel"])
 			proc.kill()

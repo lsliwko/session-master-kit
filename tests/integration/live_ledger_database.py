@@ -35,8 +35,11 @@ path = master.ledger_path()
 from smk.ledger import revisions as R, store
 R.SEGMENT_BYTES = seal
 for i in range(start, stop):
-	put = {"%s/%d" % (tag, i): {"i": i}, "Q%s" % tag: {"last": i}, "Q%s/%d" % (tag, i): {"text": "turn %d" % i}}
-	row = store._with_ledger_lock(lambda: R.publish(path, by="w" + tag, project="home", ts=store.ts_now(), op="test", put=put))
+	ts = store.ts_now()
+	put = {f"R:{tag}-{i}": dict(project_id="home", agent=tag, note=str(i)),
+	       f"Q{tag}": dict(project_id="home", title=tag, starter="master", turn="author", last=i + 1, revision=i + 1),
+	       f"Q{tag}/{i + 1}": dict(project_id="home", ts=ts, order=[1, 0], side="master", turn="reply", revision=i + 1, text=f"turn {i}")}
+	row = store._with_ledger_lock(lambda: R.publish(path, by="w" + tag, project="home", ts=ts, op="test", put=put))
 	print("saved", row["n"], tag, i, flush=True)
 '''
 READER = r'''
@@ -99,10 +102,10 @@ class Project:
 		where = {}
 		for r in rows:
 			for key in r["put"]:
-				if key.count("/") == 1 and not key.startswith("Q"):
+				if key.startswith("R:"):
 					where.setdefault(key, []).append(r["n"])
 		for n, key in confirmed:
-			test.assertEqual(where.get(key), [n], key)
+			test.assertEqual(where.get("R:" + key.replace("/", "-")), [n], key)
 		archives, data = R._parts(self.ledger)
 		file_state = R._restore(archives, data)
 		db, = self.databases()

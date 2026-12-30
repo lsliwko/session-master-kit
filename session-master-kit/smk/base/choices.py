@@ -3,8 +3,9 @@ import re
 
 # What stands before a label: anything but a letter or a digit. Directly behind a word, as in "file(s)", a letter in brackets is none.
 BEFORE = r"(?<![^\W_])"
-# The label with the text of its button, which ends at a bracket, a semicolon or the line end; "(s)" behind a word stays in it.
-BUTTON = re.compile(BEFORE + r"\([a-z]\)\s*(?:[^()\n;]|(?<=[^\W_])\([a-z]\))+", re.I)
+# Keep punctuation through the next label or line end. A leading separator leaves the option empty.
+_LABEL = BEFORE + r"\([a-z]\)"
+BUTTON = re.compile(_LABEL + r"\s*+(?!;)(?:(?!" + _LABEL + r")[^\n])+", re.I)
 
 _CODE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)|(`+)(?:(?!\n[ \t]*\n).)+?\2")
 # An apostrophe inside a word opens and closes no quotation. Marks which differ at start and end also quote over several lines of a paragraph.
@@ -26,7 +27,7 @@ def labelled_options(text, *, original=False):
 	for m in BUTTON.finditer(own_words(text, keep_positions=original)):
 		body = m[0][3:].lstrip()
 		words = body.rstrip().rstrip(";,.!? \t\r\n")
-		if words:	# the dashboard drops trailing marks and stops at a bracket or semicolon
+		if words:	# the dashboard drops trailing marks
 			if original:
 				start = m.end() - len(body)
 				words = text[start:start + len(words)]

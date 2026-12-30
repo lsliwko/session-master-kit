@@ -512,7 +512,7 @@ def _save_general_settings_locked(
 	path = provider_limits._general_settings_path()
 	try:
 		os.makedirs(os.path.dirname(path), exist_ok=True)
-		shared.P.write_atomic(path, json.dumps(doc, indent=2))
+		shared.P.write_atomic(path, json.dumps(dict(doc, schema=1), indent=2))
 	except OSError as ex:
 		return False, {"error": f"failed to write general settings: {ex}"}
 

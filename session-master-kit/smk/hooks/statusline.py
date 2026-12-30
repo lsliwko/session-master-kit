@@ -7,7 +7,8 @@ import time
 
 KIT_DIR = globals().get("KIT_DIR") or sys.modules["smk_kit_loader"].KIT_DIR	# the hook script sets the kit folder before this module runs
 _KL = sys.modules["smk_kit_loader"]
-PC = _KL.load("smk_platform_compat", os.path.join(KIT_DIR, "platform_compat.py"), shared=True)
+from smk.base import platform_compat  # noqa: E402
+PC = sys.modules.setdefault("smk_platform_compat", platform_compat)
 
 STATE_FILE = "claude-statusline.json"
 SLOTS = (("five_hour", "5h"), ("seven_day", "week"))

@@ -129,7 +129,7 @@ class BoldPath(unittest.TestCase):
 	"""Bold marks around a file path."""
 	def test_path_in_bold_is_linked(self):
 		"""The bold marks are not part of the path."""
-		source = (KIT / "question_paths.py").read_text(encoding="utf-8")
+		source = (KIT / "smk" / "ledger" / "question_paths.py").read_text(encoding="utf-8")
 		paths = {"M": SimpleNamespace(PC=None)}	# the module's host object; reading references needs none of it
 		exec(compile(source, "question_paths.py", "exec"), paths)
 		found = [r[3] for r in paths["references"]("**docs/a.md** and **/*.py** x.md")]

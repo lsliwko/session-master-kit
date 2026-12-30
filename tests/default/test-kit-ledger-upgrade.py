@@ -718,8 +718,8 @@ class LedgerUpgrade(unittest.TestCase):
 		state = self.convert()
 		self.upgrade.discard()
 		with mock.patch.object(revisions, "SEGMENT_BYTES", 1):
-			revisions.append(self.path, by="owner", project="home", ts="later", op="progress",
-			                 put={"T8/progress": dict(state.values["T8/progress"], progress_pct=90, revision=state.n + 1)})
+			revisions.append(self.path, by="owner", project="home", ts="2026-12-30T12:00:00Z", op="progress",
+			                 put={"T8/progress": dict({"accumulated_seconds": 0, "note": ""}, **state.values["T8/progress"]) | {"progress_pct": 90, "revision": state.n + 1}})
 		part, = Path(str(self.path) + ".history").glob("*.jsonl")
 		original, tail = part.read_bytes(), self.path.read_bytes()
 		part.write_bytes(original.replace(b"first", b"other"))

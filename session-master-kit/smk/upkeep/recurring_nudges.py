@@ -32,6 +32,8 @@ import os
 import re
 import sys
 import time
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
@@ -219,7 +221,7 @@ def open_task(entry, rec=None, dry_run=False, *, inbox=None):
 			if any(p.get("inbox_id", i) == int(post) and not p.get("handled") for i, p in enumerate(posts[cur:], cur + 1)):
 				return int(post)
 		return None
-	led = M._submod("ledger")
+	led = access.current(M._submod)
 	for block in led.t_load()[1]:
 		if led.q_field(block, "Source") == source_of(entry):
 			return led.t_num(block)
@@ -266,7 +268,8 @@ def provider_report(entry):
 	ask = entry.get("ask_providers")
 	if not ask:
 		return [], []
-	P, pq = M.P, M._submod("provider_quota")
+	from smk.usage import provider_quota
+	P, pq = M.P, for_master(provider_quota, M._submod)
 	cfg = M.CONFIG
 	settings_ = P.saved_settings(M.STATE, cfg)
 	try:
@@ -369,7 +372,7 @@ def compose(entry, now, sizes=None, prev=None):
 def add_now(entry, now, owner=None, sizes=None, prev=None):
 	"""Add the task of ENTRY to the ledger; return its number. Raises RuntimeError with the reason when the ledger refuses."""
 	title, text = compose(entry, now, sizes, prev)
-	led = M._submod("ledger")
+	led = access.current(M._submod)
 	project = entry.get("project")
 	if entry.get("preset_project"):	# a preset's own label: the home project takes it when the list of names does not have it
 		listed = led.project_names()
@@ -383,8 +386,9 @@ def add_now(entry, now, owner=None, sizes=None, prev=None):
 
 def post_questions(entry, now, owner=None):
 	"""Post the question-review nudge of ENTRY to the inbox; return its post number, or None when no question needs a look."""
-	qr = M._submod("question_review")
-	if not M._submod("ledger").ledger_mode():
+	from smk.ledger import question_review
+	qr = for_master(question_review, M._submod)
+	if not access.current(M._submod).ledger_mode():
 		return None
 	rows, total = qr.candidates(now, entry["min_age_hours"], entry["stale_days"])
 	if not rows:
@@ -590,11 +594,13 @@ def cli(args, out=print):
 			r = described[e["id"]]
 			due, why, nxt = r["due"], r["why"], r["next"]
 			if e["mode"] == "questions":
-				rows, total = M._submod("question_review").candidates(now, e["min_age_hours"], e["stale_days"])
+				from smk.ledger import question_review as question_review_module
+				question_review = for_master(question_review_module, M._submod)
+				rows, total = question_review.candidates(now, e["min_age_hours"], e["stale_days"])
 				out("%s: %s (next %s)" % (e["id"], "would post a nudge now" if due and rows else "would post nothing: " + (
 				    why if not due else "no open question older than %g h" % e["min_age_hours"]), _when(nxt, now)))
 				if rows:
-					out("  text: " + M._submod("question_review").compose(rows, total, e["min_age_hours"]).replace("\n", "\n        "))
+					out("  text: " + question_review.compose(rows, total, e["min_age_hours"]).replace("\n", "\n        "))
 				continue
 			title, text = compose(e, now)
 			out("%s: %s (next %s)" % (e["id"], "would add a task now" if due else "would add nothing: " + why, _when(nxt, now)))

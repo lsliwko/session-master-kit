@@ -46,6 +46,10 @@ class AnswerHandling(unittest.TestCase):
 
 	def request(self, path="", body=None, expected=200):
 		"""Send a question API request, assert the expected status and return its data."""
+		if path.endswith("/answer") and body is not None:
+			current = self.request(path.removesuffix("/answer"))
+			if "prompt" in current:
+				body = dict({"revision": current["revision"], "prompt": current["prompt"], "chosen": None}, **body)
 		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
 		code, _, data = self.client.request("GET" if body is None else "POST", "/api/v2/questions" + path,
 		                                    headers, b"" if body is None else json.dumps(body).encode())

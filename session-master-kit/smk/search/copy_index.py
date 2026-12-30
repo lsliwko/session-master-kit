@@ -55,10 +55,7 @@ SEED = {
 
 def _inside(path, folder):
 	"""True when PATH is FOLDER or lies below it."""
-	try:
-		return os.path.commonpath((os.path.realpath(path), folder)) == folder
-	except ValueError:	# different drives
-		return False
+	return platform_compat.common_root(path, folder, resolve_path=True)
 
 
 def _read(path):

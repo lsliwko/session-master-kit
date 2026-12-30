@@ -239,7 +239,7 @@ for case, invalid in (("syntax", "{broken"), ("array", "[]")):
 	preview = migration_result(True)
 	applied = migration_result(False)
 	ok(preview == applied and applied[0] == 0
-	   and inst._PM.json5_load(dest) == {"keep": 2, "old": True} and (kit / "briefs/job.md").is_file()
+	   and inst._PM.json5_load(dest) == {"keep": 2, "old": True, "schema": 1} and (kit / "briefs/job.md").is_file()
 	   and (kit / "plugins/p.py").is_file() and "session-master-kit/master.py" in settings.read_text(),
 	   "after repair, apply follows the preview and preserves destination keys: " + case)
 

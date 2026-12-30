@@ -87,10 +87,10 @@ import master
 ledger = master._submod("ledger")
 store = ledger.ledger_append.__globals__["store"]	# the module that defines ts_now: ledger_append calls it there
 with patch.object(store, "ts_now", return_value="2026-01-01T00:00:00+00:00"):
-	ledger.ledger_append([dict(event="add", kind="t", id=1, batch="first")])
+	ledger.ledger_append([dict(event="add", kind="t", id=1, batch="first", title="Task", added="2026-01-01", source="test")])
 	for offset in (20, 21):
 		with patch.object(ledger.time, "time", return_value=1767225600 + offset):
-			ledger.ledger_append([dict(event="add", kind="q", id=offset)])
+			ledger.ledger_append([dict(event="add", kind="q", id=offset, title="Question", text="Ready?")])
 """
 batch_file = os.path.join(T, "batch.jsonl")
 open(batch_file, "w", encoding="utf-8").close()

@@ -28,6 +28,8 @@ def _part(heads, at=None):
 	part.n, part.next_ids = state.n, state.next_ids
 	rows = sorted(row for head in {*heads, "next", "archive"} for row in index.get(head, ()))
 	part.values = {key: state.values[key] for _, key in rows}
+	part.versions = {key: state.versions[key] for _, key in rows if key in state.versions}
+	part.stored = {key: state.stored[key] for _, key in rows if key in state.stored}
 	return part
 
 

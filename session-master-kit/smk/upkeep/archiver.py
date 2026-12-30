@@ -12,8 +12,10 @@ Usage:
 """
 import contextlib
 import json, os, re, shutil, sys, time
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base.errors import KitError
-from smk.base import once, timefmt
+from smk.base import once, state_files, timefmt
 
 M = globals().get("M")  # injected by master._submod()
 
@@ -25,8 +27,7 @@ _parse_ts = timefmt.parse_local
 
 def _parse_jsonl_bytes(raw):
 	"""JSONL bytes -> list of dict rows (bad lines skipped)."""
-	sf = M.PC.state_files()
-	return [row for _, row, _ in sf.parse_jsonl(raw, sf.is_object) if row is not None]
+	return [row for _, row, _ in state_files.parse_jsonl(raw, state_files.is_object) if row is not None]
 
 
 def _month_of(ts_str, fallback_ep=None):
@@ -46,7 +47,10 @@ def _append_jsonl_groups(archive_dir, prefix, grouped_rows):
 		if not rows:
 			continue
 		dest = os.path.join(archive_dir, f"{prefix}-{ym}.jsonl")
-		M.PC.state_files().append_jsonl(dest, rows, fsync=True, ensure_ascii=False)
+		from smk.base import local_rows
+		for old in state_files.read_rows(dest):
+			local_rows.check(old, dest)
+		state_files.append_jsonl(dest, rows, fsync=True, ensure_ascii=False)
 		written.append(dest)
 	return written
 
@@ -84,7 +88,7 @@ def _archived_rows(prefix, grouped, live):
 def _atomic_write_lines(path, rows, raw=()):
 	"""JSONL rows -> unique temp file -> fsync -> replace (retried on Windows sharing violations).
 	RAW = bytes lines that are not valid rows; they are written unchanged after the rows."""
-	M.PC.state_files().rewrite_jsonl(path, list(rows) + list(raw), ensure_ascii=False)
+	state_files.rewrite_jsonl(path, list(rows) + list(raw), ensure_ascii=False)
 
 
 def _archive_inbox(cutoff_ep, dry_run=False):
@@ -125,7 +129,7 @@ def _archive_inbox(cutoff_ep, dry_run=False):
 def _archive_ledger(cutoff_ep, dry_run=False):
 	"""10.8.1: read + rewrite under ONE ledger flock, so an event appended by a writer from another state dir (another GUARD, same
 	ledger) between the read and the rewrite cannot be dropped."""
-	L = M._submod("ledger")
+	L = access.current(M._submod)
 	if dry_run or not hasattr(L, "_with_ledger_lock"):
 		return _archive_ledger_locked(cutoff_ep, dry_run)
 	# An empty archive must leave the entire state directory unchanged, including diagnostics.
@@ -135,7 +139,7 @@ def _archive_ledger(cutoff_ep, dry_run=False):
 
 def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	"""Archive closed items by marking them in one revision under the ledger lock."""
-	L = M._submod("ledger")
+	L = access.current(M._submod)
 	from smk.ledger import item_facts
 	lp = L.ledger_path()
 	if not os.path.isfile(lp):
@@ -176,7 +180,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 	arch_keys = set()
 	pending = {ev["id"] for ev in L.unhandled_answers(events)} | L.continuous_questions(events)	# flagged questions of older ledgers stay
 	merged = L.merged_questions(events)
-	pending |= merged.keys() | set(merged.values())	# merged questions are shown together
+	from smk.ledger import merge
+	groups = {merge.root(merged, n) for n in merged}
 	waits = {}
 	L.ledger_replay("t", events, waits)
 	waited = {int(ref[1:]) for refs, _, _ in waits.values() for ref in refs if re.fullmatch(r"Q\d+", ref)}
@@ -195,6 +200,10 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 		if cutoff_ep is None or (ep is not None and ep <= cutoff_ep):
 			arch_keys.add(key)
 
+	for root in groups:
+		group = {("q", n) for n in (root, *merge.members(merged, root))}
+		if not group <= arch_keys:
+			arch_keys.difference_update(group)
 	if not arch_keys:
 		return {"archived_items": 0, "archived_events": 0, "kept_events": len(events), "files": []}
 
@@ -209,7 +218,8 @@ def _archive_ledger_locked(cutoff_ep, dry_run=False):
 		lock = M.read_lock() or {}
 		revisions.append(lp, by=lock.get("name") or "master", ts=ts, project=next(iter(put.values()))["project_id"],
 		                 op="archive", put=put, kit=M.kit_version(), fence=M.current_fence_token())
-		M._submod("question_topics").refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
+		from smk.ledger import question_topics
+		for_master(question_topics, M._submod).refresh(events, archived=(n for kind, n in arch_keys if kind == "q"))
 		L._write_views(("t", "q"))
 		for line in L.copies_lines(compare=True):
 			print(line)
@@ -221,7 +231,7 @@ def _archive_stats(cutoff_ep, dry_run=False):
 	"""Archive the statistics rows under the lock session-stats.py takes for its rewrite (none for a dry run); see _archive_stats_locked."""
 	if dry_run:
 		return _archive_stats_locked(cutoff_ep, dry_run)
-	with M.PC.state_files().locked(os.path.join(M.STATE, "session-stats.jsonl")):
+	with state_files.locked(os.path.join(M.STATE, "session-stats.jsonl")):
 		return _archive_stats_locked(cutoff_ep)
 
 
@@ -240,9 +250,9 @@ def _archive_stats_locked(cutoff_ep, dry_run=False):
 	except OSError:
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
 	size0 = len(raw)	# rows appended by another writer after this read are re-read before the rewrite
-	rows = _parse_jsonl_bytes(raw)
-	sf_mod = M.PC.state_files()
-	damaged = [line for _, row, line in sf_mod.parse_jsonl(raw, sf_mod.is_object) if row is None]	# kept by the rewrite
+	from smk.base import local_rows
+	rows = [local_rows.check(row, sf) for row in _parse_jsonl_bytes(raw)]
+	damaged = [line for _, row, line in state_files.parse_jsonl(raw, state_files.is_object) if row is None]	# kept by the rewrite
 	if not rows:
 		return {"archived": 0, "kept": 0, "rollups": 0, "files": []}
 
@@ -263,7 +273,7 @@ def _archive_stats_locked(cutoff_ep, dry_run=False):
 			arch_count += 1
 			rk = (ym, prov, r.get("project_id", "home"))
 			ru = rollups.setdefault(rk, {
-				"kind": "archive_rollup", "project_id": rk[2],
+				"schema": 1, "kind": "archive_rollup", "project_id": rk[2],
 				"provider": prov,
 				"start": f"{ym}-01T00:00",
 				"file": f"archive/session-stats-{ym}.jsonl",
@@ -292,7 +302,7 @@ def _archive_stats_locked(cutoff_ep, dry_run=False):
 			try:
 				with open(sf, "rb") as f:
 					f.seek(size0)
-					for _, row, line in sf_mod.parse_jsonl(f.read(), sf_mod.is_object):
+					for _, row, line in state_files.parse_jsonl(f.read(), state_files.is_object):
 						(damaged if row is None else final_rows).append(line if row is None else row)
 			except OSError:
 				pass
@@ -324,7 +334,8 @@ def _archive_procs(cutoff_ep, dry_run=False, closed_statuses=None):
 	grouped = {}
 	kept = []
 	arch_count = 0
-	copies = M._submod("copies").read_registry()
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, M._submod).read_registry()
 	by_key = {}
 	for n, c in copies.items():
 		by_key.setdefault(M._job_key(n), []).append((c or {}).get("path"))
@@ -497,7 +508,8 @@ def archive_state(older_than_days=30, targets=None, dry_run=False, close_statuse
 	         "files": lambda dry: _archive_files(cutoff_ep, dry_run=dry)}
 	plan = [(t, steps[t]) for t in ALL_TARGETS if t in sel]
 	if results_now is not None:
-		plan.append(("expired_results", lambda dry: M._submod("job_results").prune(results_now, dry)))
+		from smk.agents import job_results
+		plan.append(("expired_results", lambda dry: for_master(job_results, M._submod).prune(results_now, dry)))
 
 	from smk.session import locking
 	if not dry_run:

@@ -106,7 +106,7 @@ class RequestContract(unittest.TestCase):
 		self.call("POST", "/questions/1/close", {"reason": ["x"]}, 400)
 		still = self.call("GET", "/questions/1")
 		self.assertEqual((still["open"], still["revision"]), (True, open_before["revision"]))
-		self.call("POST", "/questions/1/answer", {"answer": "a", "revision": still["revision"]})
+		self.call("POST", "/questions/1/answer", {"answer": "a", "revision": still["revision"], "prompt": still.get("prompt"), "chosen": None})
 		self.assertFalse(self.call("GET", "/questions/1")["open"])
 		qid = self.call("POST", "/questions", {"text": "Author thread"}, 201)["question_id"]
 		path = "/questions/%s/followup" % qid

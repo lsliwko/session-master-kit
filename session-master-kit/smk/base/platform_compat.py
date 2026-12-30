@@ -71,23 +71,20 @@ TEMP_PLACE = None	# function: path -> the temporary folder of the project that h
 
 
 def state_files():
-	"""Return the module state_files.py (JSON and JSONL state files with one error policy), loaded from this folder on first use."""
-	mod = sys.modules.get("smk_state_files")
-	if mod is None:
-		import importlib.util
-		prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			kl = sys.modules.get("smk_kit_loader")	# compiled-code cache; missing when a script loaded this file directly
-			spec = (kl.spec if kl else importlib.util.spec_from_file_location)(
-				"smk_state_files", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state_files.py"))
-			mod = importlib.util.module_from_spec(spec)
-			mod.PC = sys.modules[__name__]
-			spec.loader.exec_module(mod)
-			sys.modules["smk_state_files"] = mod
-		finally:
-			sys.dont_write_bytecode = prev
-	return mod
+	"""Import on first use so platform-only programs need no state module."""
+	from smk.base import state_files
+	return state_files
+
+
+if __name__ == "smk_platform_compat" and __name__ in sys.modules:
+	# A standalone caller loaded this file by path with isolated Python. Bind the same
+	# platform instance for package imports, including changes to PLATFORM and TEMP_PLACE.
+	sys.modules.setdefault("smk.base.platform_compat", sys.modules[__name__])
+	sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+	try:
+		import smk.base
+	finally:
+		sys.path.pop(0)
 
 
 # ---- text files ----
@@ -860,8 +857,34 @@ def strip_trailing_sep(p):
 	return (p or "").rstrip("/\\")
 
 
-def path_under(path, root):
-	"""True when PATH equals ROOT or lies below it (plain text compare; separators of either kind)."""
+def relative_path(path, root, *, forward=False):
+	"""Display a relative path with native or forward separators. Keep a different drive absolute."""
+	try:
+		rel = os.path.relpath(path, root)
+		return posix_path(rel) if forward else rel
+	except ValueError:
+		return os.path.abspath(path)
+
+
+def common_root(path, root, *, resolve_path=False):
+	"""Compare complete components against an already prepared root. Different drives never match."""
+	try:
+		return os.path.commonpath((os.path.realpath(path) if resolve_path else path, root)) == root
+	except ValueError:
+		return False
+
+
+def normalized_under(path, root, *, absolute=False):
+	"""Normalize case and separators without resolving links."""
+	normalize = os.path.abspath if absolute else os.path.normpath
+	return path_under(os.path.normcase(normalize(path)), os.path.normcase(normalize(root)))
+
+
+def path_under(path, root, *, separator=None, strip=None):
+	"""Compare text at a path boundary. A specific SEPARATOR restricts the match to that spelling.
+	STRIP controls which trailing separators are removed from ROOT for the prefix comparison."""
+	if separator is not None:
+		return path == root or path.startswith(root.rstrip(strip or separator) + separator)
 	a, b = path or "", strip_trailing_sep(root)
 	return a == root or a.startswith(b + os.sep) or a.startswith(b + "/")
 

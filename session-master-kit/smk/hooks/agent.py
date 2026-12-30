@@ -3,6 +3,7 @@ import json
 import os
 import sys
 
+from smk.base.binding import for_master
 from smk.agents import registry
 from smk.session import running
 from smk.agents import status_files
@@ -64,9 +65,10 @@ def agent_hook():
 	me = processes.session_pid()
 	prov = P.protocol_owner(proto)
 	effort = inp.get("effort")
+	from smk.usage import agent_metadata
 	registry.agent_add(master_lock.session_owner_name(me), job, (inp.get("description") or job)[:120], status, agent_id=registry.find_agent_id(resp), me=me,
 	          by="agent-hook", quiet=True, provider=prov.NAME if prov else None,
-	          model=_submod("agent_metadata").known(inp.get("model")) or None, prompt=prompt,
+	          model=for_master(agent_metadata, _submod).known(inp.get("model")) or None, prompt=prompt,
 	          effort=effort if prov and effort in prov.EFFORT_LEVELS else None)
 	if os.environ.get("MASTER_NO_CAFFEINE") != "1":
 		try:

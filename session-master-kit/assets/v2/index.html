@@ -676,7 +676,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             <button type="button" class="btn btn-link btn-sm px-0 py-0" x-show="isTruncated(q)"
                     :aria-expanded="expanded" :aria-controls="'question-preview-' + q.id" @click="expanded = !expanded" x-text="expanded ? 'Show less' : 'Show more'"></button>
             <div class="btn-list mt-1 question-preview-options" x-show="isTruncated(q) && (q.options || []).length">
-              <template x-for="o in (q.options || [])" :key="o"><button type="button" class="btn btn-sm" :title="o" :aria-label="'Choose ' + o" @click="openQuestion(q.id, o)" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template>
+              <template x-for="o in previewOptions(q)" :key="o.index"><button type="button" class="btn btn-sm" :title="o.text" :aria-label="'Choose ' + o.text" @click="openQuestion(q.id, o)" x-text="o.text.length > 42 ? o.text.slice(0, 40) + '…' : o.text"></button></template>
             </div>
           </div></template>
           <div class="small" x-show="(q.blocking_tasks || []).length">Blocks
@@ -810,6 +810,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         </div></template>
       </section></template>
       <h4 class="mb-2">Queue</h4>
+      <div class="small text-secondary mb-2" x-show="queue.data.counts?.reported_24h" x-text="'Last 24 hours · ' + queue.data.counts?.reported_24h + ' reported without STATUS: DONE · ' + queue.data.counts?.failed_24h + ' failed'"></div>
       <div class="small text-secondary mb-2" data-main-count x-show="queue.data.counts?.main_24h" x-text="'Main jobs in 24 hours: ' + queue.data.counts?.main_24h + ((queue.data.main_reasons || []).length ? '. Most frequent reasons: ' + queue.data.main_reasons.map(r => r[0] + ' (' + r[1] + ')').join(', ') : '')"></div>
       <div class="text-secondary" data-queue-empty x-show="!queue.data.jobs.length">The queue is empty.</div>
       <template x-for="part in queueSections()" :key="part.id"><section :data-queue-section="part.id" x-show="part.jobs.length">
@@ -1232,7 +1233,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </form></template>
 
   <template x-if="modal.kind === 'addQuestion'"><form class="d-contents" @submit.prevent="sendQuestion()">
-    <div class="modal-header"><h5 class="modal-title">Add question</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-header"><h5 class="modal-title">Add question</h5><span class="small badge bg-yellow-lt" x-show="busy">Waiting for master</span><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <label class="form-label" for="question-project">Project</label>
       <select class="form-select mb-3" id="question-project" x-model="modal.project">
@@ -1375,8 +1376,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </div>
       <div x-show="modal.question.open || modal.question.turn === 'answered'">
       <div class="mb-2" x-show="!modal.question.approval && modal.question.default"><b>Default (OK):</b> <span x-text="modal.question.default"></span></div>
-      <div class="btn-list mb-2" x-show="!modal.question.approval && !modal.question.archived"><button class="btn btn-sm" x-show="modal.question.default" @click="modal.answer = 'OK'">Accept default (OK)</button>
-        <template x-for="o in modal.question.options" :key="o"><button class="btn btn-sm" @click="modal.answer = o" x-text="o === 'OK' ? 'OK (default)' : o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template></div>
+      <div class="btn-list mb-2" x-show="!modal.question.approval && !modal.question.archived"><button class="btn btn-sm" x-show="modal.question.default" @click="chooseAnswer(-1)">Accept default (OK)</button>
+        <template x-for="(o, i) in modal.question.options" :key="i"><button class="btn btn-sm" :title="o" @click="chooseAnswer(i)" x-text="o === 'OK' ? 'OK (default)' : o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template></div>
       <template x-for="item in (modal.question.answer_impact || [])" :key="item.task_id">
         <div class="small text-secondary mt-1" x-text="item.remaining.length ? 'T' + item.task_id + ' still waits for ' + item.remaining.join(', ') : 'Frees T' + item.task_id + (item.paused ? ' · stays paused' : '')"></div>
       </template>
@@ -1416,7 +1417,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <ul class="nav nav-tabs flex-wrap" role="tablist" aria-label="Merged questions" @keydown="tabKey($event)">
           <template x-for="n in mergedTabs()" :key="n"><li class="nav-item" role="presentation">
             <button type="button" class="nav-link" role="tab" :id="'merged-tab-' + n" aria-controls="merged-panel" :aria-selected="modal.tab === n"
-                    :class="modal.tab === n && 'active'" @click="showMerged(n)" x-text="'Merged Q' + n"></button></li></template>
+                    :class="modal.tab === n && 'active'" @click="showMerged(n)" x-text="'Merged Q' + n + (questionWaits(sendingQuestions[n] || questionRow(n) || {}) ? ' · Waiting for master' : '')"></button></li></template>
         </ul>
         <template x-if="modal.tab && modal.tabs[modal.tab]"><div id="merged-panel" class="border border-top-0 rounded-bottom p-2" role="tabpanel" tabindex="0" :aria-labelledby="'merged-tab-' + modal.tab" x-data="{ get other() { return modal.tabs[modal.tab]; } }">
           <div class="fw-bold text-break mb-2" x-text="'Q' + other.id + ' ' + other.title"></div>
@@ -1437,9 +1438,29 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           </div>
           <div class="small mt-2" x-show="other.default"><b>Default (OK):</b> <span x-text="other.default"></span></div>
           <div class="btn-list mt-2">
-            <template x-for="o in (other.choices || [])" :key="o"><button type="button" class="btn btn-sm" disabled :title="o" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template>
+            <template x-for="(o,i) in (other.choices || [])" :key="i"><button type="button" class="btn btn-sm" :disabled="!other.merge || !other.prompt || other.turn !== 'author'" @click="mergedDraft(other, other.proposed_answers?.[i]?.text ?? o, other.proposed_answers?.[i]?.id ?? null)" :title="o" x-text="o.length > 42 ? o.slice(0, 40) + '…' : o"></button></template>
             <template x-for="s in (other.scripts || [])" :key="s.id"><button type="button" class="btn btn-sm" disabled x-text="'▶ Run: ' + s.label"></button></template>
           </div>
+          <template x-if="other.merge && other.prompt && other.turn === 'author' && other.approval"><div class="mt-2">
+            <textarea class="form-control mb-2" :aria-label="'Review note for Q' + other.id" rows="2" maxlength="4000"
+              :value="modal.replies[other.id]?.answer || ''" @input="mergedDraft(other, $event.target.value)"></textarea>
+            <div class="btn-list">
+              <template x-for="p in other.pictures.filter(p => p.option && !other.all_pictures)" :key="p.option">
+                <button type="button" class="btn btn-primary" :disabled="busy || !p.available"
+                  @click="sendMerged(other, 'approve', p.option)" x-text="'Approve ' + p.option"></button>
+              </template>
+              <button type="button" class="btn btn-primary" x-show="other.all_pictures" :disabled="busy || other.pictures.some(p => p.option && !p.available)"
+                @click="sendMerged(other, 'approve')">Approve all</button>
+              <button type="button" class="btn" :disabled="busy || !modal.replies[other.id]?.answer.trim()"
+                @click="sendMerged(other, 'redo')">Redo with note</button>
+            </div>
+          </div></template>
+          <template x-if="other.merge && other.prompt && other.turn === 'author' && !other.approval"><div class="mt-2">
+            <textarea class="form-control" :aria-label="'Answer Q' + other.id" rows="3" maxlength="4000"
+              :value="modal.replies[other.id]?.answer || ''" @input="mergedDraft(other, $event.target.value)"></textarea>
+            <button type="button" class="btn btn-primary mt-2" :disabled="busy || !modal.replies[other.id]?.answer.trim()"
+              @click="sendMerged(other)" x-text="'Answer Q' + other.id"></button>
+          </div></template>
         </div></template>
       </div></template>
       <details class="mt-2"><summary class="small text-secondary">Details and command line</summary>
@@ -1455,7 +1476,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div :class="!modal.question.approval && 'question-composer'">
       <textarea x-show="canWrite(modal.question) || (!modal.question.approval && modal.answer)" class="form-control" rows="2" maxlength="4000" aria-label="Message" aria-describedby="question-keys"
                 :placeholder="modal.question.open ? ((modal.question.options || []).length ? 'Answer, or pick an option above' : 'Your answer') : modal.question.turn === 'closed' ? 'Write to reopen this question' : 'Ask a follow-up'"
-                x-model="modal.answer" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
+                x-model="modal.answer" @input="editAnswer()" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
       <div id="question-keys" class="small text-secondary mt-1" x-show="canWrite(modal.question)">Enter for a new line · Ctrl+Enter or ⌘+Enter to send</div>
       </div>
       <template x-if="modal.split"><form class="d-flex flex-wrap align-items-center gap-2 mt-2" data-test="split-form" @submit.prevent="confirmSplit()" @keydown.escape.stop.prevent="cancelSplit()">

@@ -123,7 +123,7 @@ class Conversion:
 	def put(self, op, ts, put, by="upgrade", project="home"):
 		"""Create and emit a revision with normalized metadata."""
 		from smk.ledger import revisions
-		self.emit(revisions.entry(self.state, by=by or "upgrade", project=project, ts=_stamp(ts), op=op, put=put))
+		self.emit(dict(v=2, n=self.state.n + 1, by=by or "upgrade", project=project, ts=_stamp(ts), op=op, put=put))
 
 	def events(self, events):
 		"""Convert grouped legacy events into revisions, rejecting duplicate IDs and invalid receipts."""
@@ -149,7 +149,7 @@ class Conversion:
 					answers[ref] = number
 				if op == "handled" and (not ref or answers.get(ref) != number):
 					raise KitError(f"Unmatched handling receipt for Q{number}")
-			self.emit(records.command(self.state, [dict(row) for row in group]))
+			self.emit(records.command(self.state, [dict(row) for row in group], staged=True, legacy=True))
 
 	def settings(self, state):
 		"""Migrate task priorities and model preferences into ledger revisions."""
@@ -465,7 +465,11 @@ class Upgrade:
 			return False
 		first = next(_rows(self.path), None)
 		if first is not None:
-			return first.get("v") != 2
+			if "v" in first:
+				from smk.base import versions
+				versions.check_version(first, "v", (2, 3))
+				return False
+			return True
 		sources = [self.quality, self.state / "token-ledger.jsonl"]
 		if not self.path.exists():
 			sources += [self.questions, self.tasks]

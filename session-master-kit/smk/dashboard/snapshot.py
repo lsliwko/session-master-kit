@@ -4,6 +4,7 @@ import os
 import threading
 import time
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.dashboard import metrics_hourly
 from smk.dashboard import metrics_output
@@ -96,7 +97,8 @@ def project_snapshot(snapshot, key, panels=None, name=None):
 		stats, native, ledger = parts[key]["stats"], tuple(parts[key]["native"]), parts[key]["ledger"]
 		pricing = shared.M.CONFIG.get("pricing")
 		if wants("models"):
-			view["model_feedback"] = shared.submod("model_feedback").table(stats_rows=stats, runs=ledger)
+			from smk.usage import model_feedback
+			view["model_feedback"] = for_master(model_feedback, shared.submod).table(stats_rows=stats, runs=ledger)
 		request_windows, rolling, unknown = {}, {}, {}
 		if wants("usage"):
 			# the masters are found in the rows of every project: an agent of this project may have a parent that is not in it
@@ -259,7 +261,8 @@ def _collect_snapshot(live=None, parts=None):
 	if "notes" in work:
 		result["improvement_notes_detail"] = improvement_notes_detail
 	if "models" in work:
-		result["model_feedback"] = shared.submod("model_feedback").table(stats_rows=stats_rows)
+		from smk.usage import model_feedback
+		result["model_feedback"] = for_master(model_feedback, shared.submod).table(stats_rows=stats_rows)
 	snapshot_cache.publish_sources(ticket, agent_sources, compactions)
 	return result
 

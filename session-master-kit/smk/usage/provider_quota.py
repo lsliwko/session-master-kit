@@ -4,7 +4,7 @@
 Zero-dependency Python 3.8+ module. Checks remaining provider quota before cross-provider delegation:
   1. Manual/CLI quota overrides stored in <state>/provider-quotas.json (auto-expires after resets_at)
   2. Optional user-configured CLI probe commands (config: provider_quotas.probe_commands.<provider>)
-  3. The host's own signals, each read by its providers/<id>.py: a live account snapshot (Provider.quota_live, comes before 1 and 2),
+  3. The host's own signals, each read by its smk/providers/<id>.py: a live account snapshot (Provider.quota_live, comes before 1 and 2),
      then local usage files, logs and transcripts (Provider.quota_native; default: the recent transcript rate-limit error scan)
   4. Local rolling budget fallback: aggregates 24h & 7d usage from <state>/session-stats.jsonl
      against configured daily/weekly token or USD budgets (config: provider_quotas.budgets.<provider>).

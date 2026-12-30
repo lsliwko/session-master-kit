@@ -73,9 +73,22 @@ def _only_answered(get, ref, q):
 	return any(t.get("turn") == "answer" and t.get("stays") for t in turns)
 
 
-def _question(state, put, get, ref, action, body):
+def _question(state, put, get, ref, action, body, *, legacy=False):
 	"""Revise the thread summary, one turn or one specific receipt."""
+	from smk.ledger import question_wire
 	q = dict(get(ref) or {})
+	if action == "picture" and q.get("last"):
+		key = f"{ref}/{q['last']}"
+		prompt = get(key)
+		slots = prompt.get("_attachments", [])[:prompt.get("approval", 0)]
+		paths = {p["path"] for p in body["pictures"] if isinstance(p, dict)}
+		# Extra detail stays a separate picture event. Reattaching a choice revises its prompt.
+		if paths & {p["path"] for p in slots}:
+			action = "edit"
+		elif paths and not legacy and key not in state.stored and q["turn"] == "author":
+			# Invalidate stale decisions without rewriting unverified legacy siblings.
+			if paths.intersection(question_wire.legacy_slots(state, ref, q["project_id"])):
+				put[ref] = dict(q, revision=q["revision"] + 1)
 	if action in ("bookmark", "read"):
 		put[f"{ref}/{action}"] = body
 		return
@@ -86,6 +99,13 @@ def _question(state, put, get, ref, action, body):
 				put[key + "/handled"] = body
 				return
 		raise KitError(f"Unmatched handling receipt for {ref}")
+	if action in ("merge", "unmerge", "split"):
+		target = body.pop("_target", body.get("into"))
+		put[f"{ref}/{action}/{_number(body)}"] = body
+		for owner in dict.fromkeys([ref] + ([f"Q{target}"] if target else [])):
+			summary = get(owner)
+			put[owner] = dict(summary, revision=summary["revision"] + 1)
+		return
 	if action == "notice":	# a message of its own: the turn and the message an edit replaces stay
 		q["revision"] = q.get("revision", 0) + 1
 		put[f"{ref}/{action}/{body['key']}"] = dict(body, revision=q["revision"])
@@ -104,11 +124,42 @@ def _question(state, put, get, ref, action, body):
 			q[field] = body[field]
 	if action in ("add", "ask"):
 		q["starter"] = "author" if action == "ask" else "master"
+		if body.get("split_from") and not legacy and not body.get("imported"):
+			question_wire.split_pictures(state, "Q%d" % body["split_from"], body)
 	if action == "edit":
 		if body.get("no_answer"):
 			q.update(turn="answered", info=True)
 		key = f"{ref}/{q['last']}"
 		turn = dict(get(key))
+		replacing = any(k in body for k in ("text", "default", "pictures", "no_answer", "proposed_answers"))
+		if "_attachments" in turn:
+			turn["pictures"] = turn.pop("_attachments")
+		elif replacing and not legacy and key not in state.stored:
+			review = question_wire.legacy_review(state, ref) if not body.get("no_answer") else {}
+			if review:
+				turn.update(approval=review["approval"], replace_pictures=True)
+				if review.get("all_pictures"):
+					turn["all_pictures"] = True
+				if not body.get("replace_pictures"):
+					history = question_wire._history(state, ref)
+					turn["pictures"] = list(question_wire.effective_pictures(history, q["project_id"], review=True).values())
+			elif turn.get("pictures"):
+				turn["pictures"] = [] if body.get("replace_pictures") else list(question_wire.effective_pictures([turn], q["project_id"]).values())
+		if "_default_id" in turn:
+			turn["default"] = turn.pop("_default_id")
+		if "proposed_answers" in turn and "proposed_answers" not in body:
+			if body.get("no_answer"):
+				turn.pop("proposed_answers")
+			else:
+				if "text" in body and turn["turn"] == "reopen" and not turn.get("text"):
+					# As in replay.question_threads, a bare reopen repeats the turn before the answer.
+					i, source = q["last"], turn
+					while i > 1 and source["turn"] == "reopen" and not source.get("text"):
+						i = max(1, i - 2)
+						source = get(f"{ref}/{i}")
+					turn["text"] = source.get("text", "")
+				turn["proposed_answers"], turn["default"] = question_wire.edit_choices(
+					turn, turn.get("default"), body.get("text"), body.get("default"))
 		if body.get("no_answer"):	# the replayed message is this one, not the edit
 			if not turn.get("no_answer") and turn["turn"] in ("add", "reopen"):
 				turn["ask"] = True	# it asked the author before: an earlier answer is none to this message
@@ -116,19 +167,39 @@ def _question(state, put, get, ref, action, body):
 			turn["informed_at"] = body.get("ts")
 		if body.get("ts") and ("text" in body or body.get("no_answer")):
 			turn["edited_at"] = body["ts"]
-		if "text" in body:
+		if replacing:
 			turn["revision"] = q["revision"]
-		for field in ("text", "default", "snap"):
+		for field in ("text", "default", "snap", "proposed_answers"):
 			if field in body:
 				turn[field] = body[field]
-		if body.get("pictures"):
+		if body.get("pictures") and turn.get("approval"):
+			existing = [] if body.get("replace_pictures") else turn.get("pictures", [])
+			pictures = {p if isinstance(p, str) else p["path"]: p for p in existing + body["pictures"]}
+			turn["pictures"] = list(pictures.values())
+			if body.get("replace_pictures"):
+				turn["replace_pictures"] = True
+			turn["revision"] = q["revision"]
+		elif body.get("pictures"):
 			# Keep the attachment order relative to intervening q-picture commands.
 			put[f"{ref}/edit/{_number(body)}"] = {k: v for k, v in body.items() if k not in ("text", "title", "default")}
-		put[key] = turn
+		if replacing:
+			put[key] = turn
 	elif action == "close":
 		q["turn"] = "closed"
 		put[f"{ref}/close/{_number(body)}"] = body
 	elif action in TURNS:
+		if action == "reopen" and not body.get("approval") and not body.get("no_answer") and "default" not in body:
+			for i in range(q["last"], 0, -1):
+				previous = get(f"{ref}/{i}")
+				if previous.get("turn") not in ("add", "reply", "reopen") or not previous.get("text"):
+					continue
+				if not body.get("text") or q.get("chat") and body["text"] == previous["text"]:
+					if "proposed_answers" in previous:
+						body["proposed_answers"] = previous["proposed_answers"]
+					else:
+						body["proposed_answers"] = question_wire.proposals(previous["text"])
+					body["default"] = previous.get("_default_id", previous.get("default"))
+				break
 		asks = not body.get("no_answer") and (action in ("add", "reopen") or (action == "reply" and body.get("ask")))
 		q.pop("info", None)
 		# as in replay.question_threads: a thread that only an answer made a conversation is a plain one again on a new prompt
@@ -157,7 +228,22 @@ def _question(state, put, get, ref, action, body):
 		if action == "answer" and q.get("last"):
 			prompt = f"{ref}/{q['last']}"
 			version = state.n + 1 if prompt in put else state.versions[prompt]
-			body.update(prompt=f"{prompt}@{version}", tracked=bool(body.get("answer_id") and not body.get("imported")))
+			expected = body.pop("_prompt", None)
+			if expected is not None and expected != f"{prompt}@{version}":
+				raise KitError(f"{ref} prompt changed. Review the current question.")
+			offered = get(prompt)
+			root = body.pop("_root", None)
+			if root:
+				parent = get(f"Q{root}")
+				put[f"Q{root}"] = dict(parent, revision=parent["revision"] + 1)
+			if body.get("chosen") is not None:
+				choices = {x["id"]: x["text"] for x in offered.get("proposed_answers", [])}
+				if not expected or choices.get(body["chosen"]) != body["text"]:
+					raise KitError("The answer does not match the selected proposal")
+			if not body.get("imported"):
+				if not legacy and (body.get("answer_id") or body.get("decision")):
+					question_wire.verify_decision(state, prompt, q, offered, body)
+				body.update(prompt=f"{prompt}@{version}", tracked=bool(body.get("answer_id")))
 		q["last"] = q.get("last", 0) + 1
 		side = "author" if action in ("ask", "followup", "answer") else "master"
 		put[f"{ref}/{q['last']}"] = dict(body, side=side, turn=action, revision=q["revision"])
@@ -176,6 +262,8 @@ def _usage(state, events, put):
 	for field in ("agent", "agent_kind", "model", "model_id", "project_id", "run_id", "provider"):
 		if field in first:
 			run[field] = first[field]
+	if "agent" not in run:
+		raise KitError("A new run requires an agent name")
 	if run != state.values.get(ref):
 		put[ref] = run
 	usage = dict(state.values.get(ref + "/usage", {}))
@@ -212,8 +300,8 @@ def _share(amount, count, index):
 	return amount // count + (amount % count if index == 0 else 0)
 
 
-def command(state, events):
-	"""Convert the changes of one checked command into one ordered revision."""
+def command(state, events, *, staged=False, legacy=False):
+	"""Convert one command into a revision. Only historical v1 conversion stages events without live file checks."""
 	first = events[0]
 	put = {}
 	def get(key):
@@ -238,12 +326,15 @@ def command(state, events):
 			if kind == "t":
 				_task(put, get(ref) or {}, ref, action, body)
 			elif kind == "q":
-				_question(state, put, get, ref, action, body)
+				_question(state, put, get, ref, action, body, legacy=legacy and staged)
 			elif action == "send":
 				put[ref] = body
 			else:
 				put[ref + "/receipt"] = dict(body, delivery=action)
 	meta = {k: first[k] for k in ("kit", "fence", "batch", "date", "req") if first.get(k) is not None}	# req: the SMK server's request id (a retry is never saved twice)
+	if staged:
+		return dict(v=2, n=state.n + 1, by=first.get("session") or "unknown", project=first.get("project_id") or "home",
+		            ts=first.get("ts") or first.get("date") or "unknown", op=first["event"], put=put, **meta)
 	return revisions.entry(state, by=first.get("session") or "unknown", project=first.get("project_id") or "home",
 	                       ts=first.get("ts") or first.get("date") or "unknown", op=first["event"], put=put, **meta)
 
@@ -297,7 +388,7 @@ def facts(state):
 		if head.startswith("P:"):
 			out.append(dict(value, kind="push", id=0, event="push"))
 			continue
-		if not re.fullmatch("[TQM][0-9]+", head) or sub == "progress" or sub.startswith(("correction/", "assessment/")):
+		if not re.fullmatch("[TQM][0-9]+", head) or sub in ("progress", "body") or sub.startswith(("correction/", "assessment/")):
 			continue
 		n = int(head[1:])
 		action = sub.split("/")[0]
@@ -319,10 +410,19 @@ def facts(state):
 			kind = "q"
 			if not sub:
 				continue
+			if action in ("picture", "edit") and data.get("_attachments"):
+				from smk.ledger import question_wire
+				data = question_wire.picture_change(state, head, data)
+			if action == "merge" and key in state.stored:
+				data["_edge"] = key
 			if head in state.values:
 				data["thread_revision"] = state.values[head]["revision"]
 			if sub.isdigit():
 				action = data.pop("turn")
+				if data.get("side") == "master" and key in state.versions:
+					data["_prompt"] = f"{key}@{state.versions[key]}"
+				if data.get("_default_id") and data["_default_id"] != "default":
+					data["default"] = "(" + data["_default_id"] + ") " + data["default"]
 				if sub == "1":
 					q = state.values[head]
 					for field in ("title", "project", "project_id", "topic"):
@@ -402,6 +502,6 @@ def stage_charges(state, run, usage, put, size, saved, stamp, projected=None):
 	                    all(e.get(k, 0) == size.get(k, 0) for k in ("files", "plus", "minus", "assets")) for e in evs):
 		ev = dict(stamp, kind="t", id=tasks[0], event="size", agent=run["agent"], run_id=run_id,
 		          project_id=owners[0], date=stamp["ts"][:10], **size)
-		put.update(command(state, [ev])["put"])
+		put.update(command(state, [ev], staged=True)["put"])
 		if saved is not None:
 			saved["size"] = ev

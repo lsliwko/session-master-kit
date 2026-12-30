@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import time
 
+from smk.ledger import access
 from smk.base import flat
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
@@ -36,7 +37,7 @@ _DENIED_FUNCTIONS = ("load_extension", "fts3_tokenizer", "readfile", "writefile"
 
 def _ledger():
 	"""(places, revisions, store, database) of the ledger package, with its host registered."""
-	flat.submod("ledger")
+	access.current(flat.submod)
 	from smk.ledger import database, places, revisions, store
 	return places, revisions, store, database
 
@@ -76,7 +77,7 @@ def _projects():
 
 def _waits(state):
 	"""{task: references still unmet} as the task list shows them."""
-	flat.submod("ledger")
+	access.current(flat.submod)
 	from smk.ledger import records, replay
 	found = {}
 	replay.ledger_replay("t", records.facts(state), active_waits=found)

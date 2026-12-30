@@ -177,7 +177,7 @@ ok("no longer blocked: T8" in out and "### T6" in view().partition("## Done")[2]
 
 # legacy ledger without the event still reads
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
-old = [e for e in events if e.get("op") != "prerelease"]
+old = [e for e in lf.legacy_tasks(events) if e.get("op") != "prerelease"]
 open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
 tkit.drop_ledger_database(state=os.path.join(T, "p", "state"))	# accept the rewritten file
 rc, out, _ = run("t-list", "--all")

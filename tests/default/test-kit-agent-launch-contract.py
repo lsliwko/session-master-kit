@@ -85,7 +85,7 @@ class Contract(unittest.TestCase):
 	def test_no_provider_name_in_a_condition(self):
 		"""The launcher asks the provider objects: no comparison with a provider name in its files."""
 		names = {p.NAME for p in providers.iter_providers()}
-		for path in (KIT / "agent_run.py", KIT / "smk" / "agents" / "launch.py"):
+		for path in (KIT / "smk" / "agents" / "agent_run.py", KIT / "smk" / "agents" / "launch.py"):
 			for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
 				if isinstance(node, ast.Compare):
 					found = {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)} & names

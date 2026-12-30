@@ -29,7 +29,7 @@ def row(n, put, **kw):
 def facts(*events):
 	state = R.State()
 	for ev in events:
-		state.apply(records.command(state, [dict(id=1, kind="q", ts="2026-12-01T00:00:00Z", **ev)]))
+		state.apply(records.command(state, [dict(id=1, kind="q", ts="2026-12-01T00:00:00Z", **ev)], staged=True))
 	return state, records.facts(state)
 
 
@@ -129,7 +129,7 @@ class Review(unittest.TestCase):
 		real = append.ledger_append
 		def interleave(evs, **kw):
 			db.publish(self.path, self.db, records.command(R.load(self.path, fresh=True),
-			           [dict(kind="t", id=1, event="done", text="test", ts="2026-12-01T00:00:00Z")]))
+			           [dict(kind="t", id=1, event="done", text="test", ts="2026-12-01T00:00:00Z")], staged=True))
 			return real(evs, **kw)
 		self.opts.GUARD, self.opts.lock_ex, self.opts.read_lock = str(self.dir / "guard"), lambda f: None, lambda: {}
 		self.opts.master_blocks, self.opts.plugin_event = lambda *a, **k: None, lambda *a, **k: None
@@ -146,16 +146,16 @@ class Review(unittest.TestCase):
 		old.write_text("# Tasks\n\n## Open\n\n### T1 | old\n- Added: 2026-12-01\n- Source: user\n- Task: first\n  second\n"
 		               "- Status: open (2026-12-01)\n\n## Done\n")
 		state = R.State()
-		state.apply(records.command(state, imports.markdown_events(str(self.dir / "none.md"), str(old))))
+		state.apply(records.command(state, imports.markdown_events(str(self.dir / "none.md"), str(old)), staged=True))
 		before = replay.ledger_replay("t", records.facts(state))[0][0]
-		state.apply(records.command(state, [dict(id=1, kind="t", event="set", title="new", text="replacement")]))
+		state.apply(records.command(state, [dict(id=1, kind="t", event="set", title="new", text="replacement")], staged=True))
 		block = replay.ledger_replay("t", records.facts(state))[0][0]
 		self.assertEqual(block, before.replace("| old", "| new").replace("first\n  second", "replacement"))
 
 	def test_edits_of_imported_questions_are_shown(self):
 		raw = "### Q1 | old\n- Asked: 2026-12-01\n- Question: first\n  second\n  - a sub point\n- Status: open\n\n"
 		state, _ = facts(dict(event="add", title="old", text="first", raw=raw))
-		state.apply(records.command(state, [dict(id=1, kind="q", event="edit", title="new", text="replacement", ts="2026-12-01T00:00:00Z")]))
+		state.apply(records.command(state, [dict(id=1, kind="q", event="edit", title="new", text="replacement", ts="2026-12-01T00:00:00Z")], staged=True))
 		block = replay.ledger_replay("q", records.facts(state))[0][0]
 		self.assertEqual(entries.q_title(block), "new")
 		self.assertIn("- Question: replacement\n- Status: open\n", block)

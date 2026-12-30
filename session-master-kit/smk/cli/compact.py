@@ -4,6 +4,7 @@ import os
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.agents import registry
 from smk.cli import options
 from smk.session import handover
@@ -75,7 +76,8 @@ def compact_ready_cmd(args):
 	with --transcript (the hook passes the session's), the time since the last model request. `main_context.auto_compact.require_idle`
 	false makes it always READY. With --self (a session that compacts itself) only the git operation and the inbox count. Read-only. Returns the exit code: 0 READY, 1 DEFERRED, 2 bad arguments.
 	"""
-	T = _submod("context_tuning")
+	from smk.usage import context_tuning
+	T = for_master(context_tuning, _submod)
 	tp = options._opt(args, "--transcript")
 	bad = [a for a in args if a.startswith("-") and a not in ("--json", "--self")]
 	if bad:

@@ -397,7 +397,8 @@ def ready(a):
     if PROJECTS and getattr(a, "cmd", None) != "stats":  # T1431: never answer from another folder's index
         args = argparse.Namespace(root=PROJECTS.folder(PROJECTS.current()), glob=None)
         _rebuild_moved(lambda: cmd_index(args, quiet=True), "--no-index" if getattr(a, "no_index", False) else None)
-    usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
+    from smk.search import index_use
+    usage = sys.modules.setdefault("smk_index_use", index_use)
     c = usage.query_connection(db_path(), connect, refresh_index, a)
     if c is not None and PROJECTS and not COPY and getattr(a, "cmd", None) != "stats":
         moved.pin(PROJECTS, c)  # checked and read in one snapshot: a rebuild after this is not seen

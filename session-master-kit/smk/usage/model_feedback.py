@@ -5,6 +5,7 @@ import os
 import re
 import statistics
 import time
+from smk.base.binding import for_master
 from smk.base import platform_compat as PC
 from smk.base import timefmt
 from smk.project import folders
@@ -49,7 +50,8 @@ def handover_test():
 def table(kind=None, stats_rows=None, runs=None):
 	"""Group the supplied project runs or the entire ledger before computing shares and medians."""
 	groups = {}
-	metadata = M._submod("agent_metadata")
+	from smk.usage import agent_metadata
+	metadata = for_master(agent_metadata, M._submod)
 	sources = metadata.Sources(stats_rows)
 	handed_over = handover_test()
 	for index, row in enumerate(M._jsonl(M.LEDGER) if runs is None else runs):
@@ -120,7 +122,8 @@ def show(kind, as_json):
 def supported(rows, minimum=3):
 	"""Return rows with enough judged evidence and a known model and kind. A row filed under a provider that neither claims
 	its model nor lists it in its tiers is left out: the history keeps it."""
-	known = M._submod("agent_metadata").known
+	from smk.usage import agent_metadata
+	known = for_master(agent_metadata, M._submod).known
 	P = getattr(M, "P", None)	# without the provider registry no model can be told apart
 	tiers = P.model_tiers(M.CONFIG, P.saved_settings(M.STATE, M.CONFIG)) if P else {}
 	def belongs(row):
@@ -172,7 +175,8 @@ def maintain(dry, now):
 	config = M.CONFIG.get("model_feedback") or {}
 	if not os.path.isfile(M.LEDGER) or not isinstance(config, dict) or config.get("enabled") is False:
 		return []
-	mi = M._submod("provider_self_test")
+	from smk.usage import provider_self_test
+	mi = for_master(provider_self_test, M._submod)
 	path = folders.improvement_ledger(M.PROJECT_RECORD)
 	lock = os.path.join(M.STATE, "plugins", "master_notes", "master-notes-ledgers.lock")
 	stamp = timefmt.format_utc(now)

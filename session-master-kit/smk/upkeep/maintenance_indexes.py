@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.project import folders
 from smk.search import paths
 
@@ -142,7 +143,8 @@ def _rebuild(path, script, move):
 		except OSError as ex:
 			return "it cannot be moved aside: %s" % (ex.strerror or ex)
 	err = _index_command(script, globs)
-	state = M._submod("maintenance").check_database(path, False, VERIFY_S)[0] if os.path.isfile(path) else "missing"
+	from smk.upkeep import maintenance
+	state = for_master(maintenance, M._submod).check_database(path, False, VERIFY_S)[0] if os.path.isfile(path) else "missing"
 	if state == "ok" and "last_index" in _meta(path):	# also when another process built it meanwhile
 		_remove_aside(path)
 		return None
@@ -155,7 +157,8 @@ def check_indexes(dry):
 	for path, (script, link) in sorted(search_indexes().items()):
 		left = os.path.isfile(path + ASIDE)
 		if os.path.isfile(path):
-			state, text = M._submod("maintenance").check_database(path, dry, *([VERIFY_S] if left else []))
+			from smk.upkeep import maintenance
+			state, text = for_master(maintenance, M._submod).check_database(path, dry, *([VERIFY_S] if left else []))
 		else:
 			state, text = "missing", "its last rebuild failed"
 		if state == "error":

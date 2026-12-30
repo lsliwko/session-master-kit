@@ -39,6 +39,7 @@ import time
 from smk.base.errors import KitError
 from smk.base import platform_compat as PC
 from smk.ledger import busy, revisions as R
+from smk.ledger.wire import _line, _value, prior as _prior
 from smk.ledger.busy import transaction as _transaction
 
 SCHEMA = "3"
@@ -136,16 +137,6 @@ def _unchanged(mark, archives):
 	return old
 
 
-def _value(value):
-	"""Stored JSON of one value."""
-	return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-
-
-def _line(raw):
-	"""A revision line without its line end."""
-	return raw.rstrip(b"\r\n")
-
-
 def _ids(con):
 	"""Next T/Q/M numbers in the order of revisions.State."""
 	got = dict(con.execute("SELECT kind, next FROM ids"))
@@ -161,10 +152,11 @@ def _state(con):
 	"""The full revisions.State held by the database."""
 	rows = con.execute("SELECT kjson, value, key, version FROM vals ORDER BY pos").fetchall()
 	state = R.State()
-	state.values = json.loads("{" + ",".join(k + ":" + v for k, v, _, _ in rows) + "}")
+	state.values = R._decode("{" + ",".join(k + ":" + v for k, v, _, _ in rows) + "}")
 	state.versions = {key: version for _, _, key, version in rows}
 	state.next_ids = _ids(con)
 	state.n = _top(con)
+	state.hydrate(state.values)
 	return state
 
 
@@ -187,6 +179,7 @@ def _apply(con, rows):
 	pos = con.execute("SELECT COALESCE(MAX(pos), 0) + 1 FROM vals WHERE pos < ?", (PAST,)).fetchone()[0]
 	for row, raw in rows:
 		light.values = {}
+		_prior(con, light, row)
 		light.apply(row)
 		con.execute("INSERT INTO events VALUES(?, ?)", (row["n"], raw))
 		con.executemany("INSERT INTO vals VALUES(?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET version=excluded.version, value=excluded.value, "
@@ -437,8 +430,8 @@ def _fill(con, path):
 	con.executemany("INSERT INTO events VALUES(?, ?)", events)
 	_add_requests(con, ((n, R._decode(raw)) for n, raw in events if b'"req"' in raw))
 	con.executemany("INSERT INTO vals VALUES(?, ?, ?, ?, ?)",
-	                [(k, i + 1, state.versions[k], json.dumps(k, ensure_ascii=False), _value(values[k])) for i, k in enumerate(normal)] +
-	                [(k, PAST + i, state.versions[k], json.dumps(k, ensure_ascii=False), _value(values[k])) for i, k in enumerate(past)])
+	                [(k, i + 1, state.versions[k], json.dumps(k, ensure_ascii=False), _value(state.raw(k))) for i, k in enumerate(normal)] +
+	                [(k, PAST + i, state.versions[k], json.dumps(k, ensure_ascii=False), _value(state.raw(k))) for i, k in enumerate(past)])
 	con.executemany("INSERT INTO ids VALUES(?, ?)", list(state.next_ids.items()))
 	disk = _read_active(path)
 	_record(con, path, state.n, settled=disk == data and (not data or data.endswith(b"\n")))
@@ -515,7 +508,12 @@ def publish(path, db, row=None, **fields):
 		light = R.State()
 		light.n, light.next_ids = top, _ids(con)
 		if row is None:
-			row = R.entry(light, **fields)
+			row = R.entry(_state(con) if any(k.startswith("T") and k[1:].isdigit() for k in fields["put"]) else light, **fields)
+		if con.execute("SELECT 1 FROM vals WHERE key='gap'").fetchone():
+			raise KitError("Incomplete ledger history, restore missing revisions before writing")
+		if row.get("v") == 2 and top and R._decode(con.execute("SELECT raw FROM events WHERE n=?", (top,)).fetchone()[0])["v"] == 3:
+			raise KitError("Cannot append v2 after v3")
+		_prior(con, light, row)
 		light.apply(row)	# an invalid revision must never reach the file
 		if (len(data) if data is not None else _meta(con)["mark"]["stat"][0]) >= R.SEGMENT_BYTES:
 			archives, data = R._parts(path)

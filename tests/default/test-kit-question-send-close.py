@@ -43,7 +43,10 @@ class QuestionSendClose(unittest.TestCase):
 
 	def post(self, n, action, status=200, **body):
 		"""POST ACTION on Q N for its current revision."""
-		return self.send("POST", n, "/" + action, dict(body, revision=self.get(n)["revision"]), status)
+		current = self.get(n)
+		if action == "answer" and "prompt" in current:
+			body.update(prompt=current["prompt"], chosen=None)
+		return self.send("POST", n, "/" + action, dict(body, revision=current["revision"]), status)
 
 	def answered(self, title, read=True, reply="Done as you said"):
 		"""A master question, answered by the author and replied to by the master."""

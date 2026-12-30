@@ -172,7 +172,7 @@ class Archiver(unittest.TestCase):
 				if key.split("/")[0] == "T1":
 					for k in ("ts", "date"):
 						if value.get(k):
-							value[k] = OLD
+							value[k] = OLD + ":00Z" if k == "ts" else OLD[:10]
 		wlines(LEDGER, rows)
 		tkit.drop_ledger_database(state=STATE)	# accept the rewritten file
 		rc, out, err = cli("archive-state", "--only", "ledger", "--older-than", "1")

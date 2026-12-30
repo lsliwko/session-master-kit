@@ -57,7 +57,7 @@ def is_agent(data):
 def _inside(path, root):
 	"""True when the canonical PATH is ROOT or lies below it; letter case counts as on this system."""
 	path, root = PC.path_key(path), PC.path_key(root)
-	return path == root or path.startswith(root.rstrip("/") + "/")
+	return PC.path_under(path, root, separator="/")
 
 
 def _owner(path):

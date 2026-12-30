@@ -5,6 +5,7 @@ import re
 import sys
 import time
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import registry
@@ -48,7 +49,8 @@ def close_proven_statuses(dry):
 	procs = running.read_procs()
 	reports = status_files.unregistered_status_files(procs=procs, include_old_registered=True)
 	closed, warnings = set(), []
-	proven = unregistered.finished_without_status(procs, {_submod("ledger").t_num(t) for t in _submod("ledger").t_load()[2]}, reports)
+	ledger = access.current(_submod)
+	proven = unregistered.finished_without_status(procs, {ledger.t_num(t) for t in ledger.t_load()[2]}, reports)
 	if not proven:
 		return closed, warnings
 	try:
@@ -104,7 +106,7 @@ def close_candidates(days=None):
 	days = float(home.TOOLING.get("close_scan_days", 14)) if days is None else days
 	entries = status_files._status_entries(running.read_procs())
 	try:
-		done = _submod("ledger").t_load()[2]
+		done = access.current(_submod).t_load()[2]
 	except Exception:
 		done = []
 	now = time.time()
@@ -130,7 +132,7 @@ def close_candidates(days=None):
 		why = []
 		for e in done:
 			if re.search(r"(?<![\w-])(" + re.escape(job) + "|" + re.escape(workdirs._job_key(job)) + r")(?![\w-])", e) and len(workdirs._job_key(job)) >= 6:
-				why.append("T%d done" % _submod("ledger").t_num(e))
+				why.append("T%d done" % access.current(_submod).t_num(e))
 		if now - t > 86400 and not status_files.status_handoff(p):	# a handed-off job waits for its successor
 			why.append("quiet %d h" % ((now - t) // 3600))
 		if why:

@@ -477,7 +477,7 @@ def upsert(rows):
 		lines = sf.read_jsonl(LEDGER, sf.is_object)
 		old = [o for _, o, _ in lines if o is not None]
 		saved = _by_transcript(old)
-		rows = [r for r in rows if not _older_sample(r, _of_transcript(saved, r))]
+		rows = [dict(r, schema=1) for r in rows if not _older_sample(r, _of_transcript(saved, r))]
 		fresh, done = _by_transcript(rows), _archived_files()
 		old = [o for o in old if not _of_transcript(fresh, o)] + [r for r in rows if not _of_transcript(done, r)]
 		new = old + [raw for _, o, raw in lines if o is None]

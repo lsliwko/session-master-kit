@@ -31,6 +31,10 @@ class Conversations(unittest.TestCase):
 
 	def call(self, path="", body=None, status=200, origin="http://127.0.0.1:8000"):
 		"""Return the checked data envelope or the expected error."""
+		if path.endswith("/answer") and body is not None:
+			current = self.call(path.removesuffix("/answer"))
+			if "prompt" in current:
+				body = dict({"revision": current["revision"], "prompt": current["prompt"], "chosen": None}, **body)
 		code, _, raw = self.client.request("GET" if body is None else "POST", "/api/v2/questions" + path,
 			{"Content-Type": "application/json", "Origin": origin}, b"" if body is None else json.dumps(body).encode())
 		self.assertEqual(code, status, raw[:500])
@@ -215,7 +219,7 @@ class Conversations(unittest.TestCase):
 		path = folder / "ledger.jsonl"
 		folder.mkdir()
 		path.write_bytes(Path(F.ENV["MASTER_LEDGER_FILE"]).read_bytes())
-		lf.put(path, {f"archive/Q{n}": True}, "archive")
+		lf.put(path, {f"archive/Q{n}": dict(project_id=lf.values(path)[f"Q{n}"]["project_id"], ts="2026-01-01T00:00:00Z")}, "archive")
 		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(folder / "t.md"),
 		                MASTER_QUESTIONS_FILE=str(folder / "q.md")):
 			check("answered", [])

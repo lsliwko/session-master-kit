@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.agents import results
 from smk.base import platform_compat as PC
 from smk.base.flat import submod as _submod
@@ -23,10 +25,11 @@ def cmd_projects(name, a):
 	if a:
 		_add_project(a)
 		return
-	_submod("ledger").project_names()	# a bad list of names is reported here, in one line
+	access.current(_submod).project_names()	# a bad list of names is reported here, in one line
 	rows = {"home": {"folder": home.PROJECT}}
 	if home.PROJECTS:
-		rules = _submod("hard_rules")
+		from smk.agents import hard_rules
+		rules = for_master(hard_rules, _submod)
 		rows = {k: dict(row, hard_rules_path=rules.rules_path(k), docs_path=home.PROJECTS.place(k, "docs"),
 		                tools_path=home.PROJECTS.place(k, "tools")) for k, row in home.PROJECTS.rows.items()}
 		for k, row in home.PROJECTS.rows.items():
@@ -42,16 +45,17 @@ def cmd_projects(name, a):
 def _check_projects():
 	"""projects check: list the tasks and questions whose project name and stored folder ID disagree; nothing is written."""
 	from smk.project import names
-	listed = _submod("ledger").project_names()
+	ledger = access.current(_submod)
+	listed = ledger.project_names()
 	if not listed:
 		print("No list of project names: nothing to check.")
 		return
 	items = {}
-	for fact in _submod("ledger").ledger_events(False):
+	for fact in ledger.ledger_events(False):
 		if fact["kind"] in ("t", "q"):
 			key = (fact["kind"], fact["id"])
 			items[key] = (fact.get("project") or items.get(key, ("",))[0], fact.get("project_id", "home"))
-	lines = names.mismatches(listed, items, _submod("ledger").PROJECT_UNDECIDED)
+	lines = names.mismatches(listed, items, ledger.PROJECT_UNDECIDED)
 	for line in lines:
 		print(line)
 	print("%d of %d tasks and questions disagree (nothing was changed)." % (len(lines), len(items)))
@@ -97,7 +101,8 @@ def cmd_install(name, a):
 		else:
 			sys.stderr.write("  missing or wrong: PROJECT (the project folder)\n")
 		sys.exit(2)
-	sys.exit(_submod("installer").install_kit(rest[0], dry="--dry-run" in a, prune="--prune" in a,
+	from smk.install import installer
+	sys.exit(for_master(installer, _submod).install_kit(rest[0], dry="--dry-run" in a, prune="--prune" in a,
 	                     self_test="--no-self-test" not in a))
 
 
@@ -110,16 +115,19 @@ def cmd_scaffold(name, a):
 			sys.exit("unknown project: " + key)
 	elif rest:
 		sys.exit("usage: master.py scaffold [--project KEY] [--dry-run]")
-	sys.exit(1 if _submod("install_check").make_starter_files(home.PROJECT_RECORD, key, "--dry-run" in a) else 0)
+	from smk.install import install_check
+	sys.exit(1 if for_master(install_check, _submod).make_starter_files(home.PROJECT_RECORD, key, "--dry-run" in a) else 0)
 
 
 def cmd_kit_check(name, a):
 	"""kit-check: name the kit files that differ from the install; exit 1 when there is one."""
 	if a:
 		sys.exit("usage: master.py kit-check")
-	found = _submod("install_check").differences(home.KIT_DIR)
+	from smk.install import install_check as install_check_module
+	install_check = for_master(install_check_module, _submod)
+	found = install_check.differences(home.KIT_DIR)
 	if found is None:
-		why = _submod("install_check").record_mismatch(home.KIT_DIR)
+		why = install_check.record_mismatch(home.KIT_DIR)
 		if why:
 			print("kit-check: " + why)
 			sys.exit(1)
@@ -140,7 +148,8 @@ def cmd_kit_restore(name, a):
 	rest = [x for x in a if x not in ("--all", "--dry-run")]
 	if bool(rest) == ("--all" in a) or any(x.startswith("-") for x in rest):
 		sys.exit("usage: master.py kit-restore PATH ... | --all [--dry-run]")
-	sys.exit(_submod("install_check").restore_files(home.KIT_DIR, rest, "--all" in a, "--dry-run" in a))
+	from smk.install import install_check
+	sys.exit(for_master(install_check, _submod).restore_files(home.KIT_DIR, rest, "--all" in a, "--dry-run" in a))
 
 
 def cmd_migrate(name, a):
@@ -152,7 +161,8 @@ def cmd_migrate(name, a):
 	elif rest:
 		sys.stderr.write("usage: master.py migrate [--from DIR] [--update-settings] [--dry-run]\n  missing or wrong: %s\n" % " ".join(rest))
 		sys.exit(2)
-	sys.exit(_submod("installer").migrate(src, update_settings="--update-settings" in a, dry="--dry-run" in a))
+	from smk.install import installer
+	sys.exit(for_master(installer, _submod).migrate(src, update_settings="--update-settings" in a, dry="--dry-run" in a))
 
 
 def cmd_help(name, a):
@@ -249,7 +259,8 @@ def cmd_stats(name, a):
 
 def cmd_platform_check(name, a):
 	"""platform-check: self-test of the OS helpers; exit 0 = all OK."""
-	sys.exit(_submod("installer").platform_check())
+	from smk.install import installer
+	sys.exit(for_master(installer, _submod).platform_check())
 
 
 def cmd_dashboard(name, args):
@@ -274,24 +285,29 @@ def cmd_dashboard(name, args):
 
 def cmd_helper(name, args):
 	"""helper status | ask | index: the optional local helper LLM."""
-	sys.exit(_submod("helper_llm").cli(args, home.CONFIG, home.STATE, home.PROJECT))
+	from smk.search import helper_llm
+	sys.exit(for_master(helper_llm, _submod).cli(args, home.CONFIG, home.STATE, home.PROJECT))
 
 
 def cmd_optimize(name, args):
 	"""optimize [--list|--dry-run|--apply|--undo]: system optimisations of the session start."""
-	sys.exit(_submod("system_optimisations").cli(args))
+	from smk.upkeep import system_optimisations
+	sys.exit(for_master(system_optimisations, _submod).cli(args))
 
 
 def cmd_recurring(name, args):
 	"""recurring [list] | dry-run [ID] | run ID: recurring task nudges of the task loop."""
-	sys.exit(_submod("recurring_nudges").cli(args))
+	from smk.upkeep import recurring_nudges
+	sys.exit(for_master(recurring_nudges, _submod).cli(args))
 
 
 def cmd_daily_check(name, args):
 	"""daily-check [--all] [--run]: the largest losses of the last 7 days and the suggestions made from them."""
-	sys.exit(_submod("daily_check").cli(args))
+	from smk.cli import daily_check
+	sys.exit(for_master(daily_check, _submod).cli(args))
 
 
 def cmd_maintenance(name, args):
 	"""maintenance [--dry-run] [--part NAME[,NAME]]: the periodic maintenance parts by hand."""
-	sys.exit(_submod("maintenance").cli(args))
+	from smk.upkeep import maintenance
+	sys.exit(for_master(maintenance, _submod).cli(args))

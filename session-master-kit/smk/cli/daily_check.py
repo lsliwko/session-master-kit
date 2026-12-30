@@ -23,6 +23,7 @@ import statistics
 import sys
 import time
 
+from smk.ledger import access
 from smk.base.errors import KitError
 
 M = globals().get("M")	# injected by master._submod()
@@ -540,7 +541,7 @@ def _made_task(number):
 
 def _make_task(row):
 	"""The task of the accepted suggestion ROW."""
-	return M._submod("ledger").t_add("%s Smallest change: %s. Measured: %s. %s" % (row["what"], row["change"], row["numbers"], _mark(row["q"])),
+	return access.current(M._submod).t_add("%s Smallest change: %s. Measured: %s. %s" % (row["what"], row["change"], row["numbers"], _mark(row["q"])),
 	                                 "Suggestion: " + row["what"], source="daily-check", question=None)
 
 
@@ -548,7 +549,7 @@ def answers(now, state):
 	"""Act on the answers to open suggestions; return the lines of what was done."""
 	if not state["asked"]:
 		return []
-	ledger = M._submod("ledger")
+	ledger = access.current(M._submod)
 	from smk.ledger import replay, store
 	given = replay._answer_records(store.ledger_events(False))
 	latest = {str(ev.get("id")): ev for ev in given.values()}
@@ -589,7 +590,7 @@ def measured_again(now, state, conf):
 	"""A week after the task of an accepted suggestion is done, say what it really brought."""
 	if not state["tasks"]:
 		return []
-	ledger = M._submod("ledger")
+	ledger = access.current(M._submod)
 	from smk.ledger import entries
 	done = {entries.t_num(e): e for e in ledger.t_load()[2]}
 	lines, rows, unknown = [], None, set()
@@ -615,7 +616,7 @@ def measured_again(now, state, conf):
 
 
 def ask(row, conf):
-	ledger = M._submod("ledger")
+	ledger = access.current(M._submod)
 	return ledger.q_add(text(row), title="Suggestion: " + row["what"][:80], default="b", project="home",
 	                    topic=conf["topic"] or None, new_topic=True if conf["topic"] else None)
 

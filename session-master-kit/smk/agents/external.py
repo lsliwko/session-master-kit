@@ -65,6 +65,7 @@ def recover(dry):
 				    and not (r.get("worker_exit") or r.get("done")))
 				or (entry.get("status") and r.get("status") == entry["status"]))]
 			prior = found[0] if found else {}
+			prior.pop("schema", None)	# Launch receipts hash the registry view, without the storage tag.
 			if len(found) == 1 and (_digest(prior) == rec.get("after") or all(prior.get(k) == v for k, v in entry.items())):
 				if not dry:
 					os.unlink(path)

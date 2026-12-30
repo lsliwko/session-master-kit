@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.ledger import busy, database
@@ -45,7 +46,7 @@ def _stored(con=None):
 	if status == "damaged":
 		PC.state_files().backup_damaged(FILE_LOCKS, why)
 	with _refusal():
-		mine = database.read_claims(con) if con else _submod("ledger").file_claims()
+		mine = database.read_claims(con) if con else access.current(_submod).file_claims()
 	old = old or {}
 
 	def dead(claim):
@@ -176,7 +177,7 @@ def _locked(fn):
 	"""FN() in the open transaction of the claims, else in one of its own."""
 	if _FILE_LOCKS_HELD.get():
 		return fn()
-	with _refusal(), _submod("ledger").claims_transaction(60 if locking.LOCK_WAIT is None else locking.LOCK_WAIT) as con:
+	with _refusal(), access.current(_submod).claims_transaction(60 if locking.LOCK_WAIT is None else locking.LOCK_WAIT) as con:
 		token = _FILE_LOCKS_HELD.set(con)
 		try:
 			return fn()

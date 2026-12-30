@@ -4,6 +4,8 @@ import os
 import re
 import sys
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.base import timefmt
 from smk.agents import status_files, state as execution
@@ -24,7 +26,7 @@ def project_for_tasks(tasks, fallback=None):
 	if not home.PROJECTS:
 		return "home"
 	ids = set(tasks or ())
-	owners = {e["id"]: e.get("project_id", "home") for e in _submod("ledger").ledger_events(False)
+	owners = {e["id"]: e.get("project_id", "home") for e in access.current(_submod).ledger_events(False)
 	          if e.get("kind") == "t" and e.get("id") in ids} if ids else {}
 	keys = set(owners.values())
 	if home.PROJECTS.selected:
@@ -105,7 +107,7 @@ def infer_tasks(name, what=""):
 	src, nums = ("name", re.findall(r"t(\d+)", m.group(1))) if m else ("description", re.findall(r"(?<![0-9A-Za-z])[Tt](\d+)(?![0-9])", str(what or "")))
 	nums = [n for n in dict.fromkeys(int(x) for x in nums) if n > 0]
 	try:
-		known = {int(ev["id"]) for ev in _submod("ledger").ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
+		known = {int(ev["id"]) for ev in access.current(_submod).ledger_events(False) if ev.get("kind") == "t" and ev.get("event") == "add"}
 		nums = [n for n in nums if n in known] if known else nums
 	except Exception:
 		pass
@@ -137,7 +139,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	if status is not None and (not isinstance(status, str) or not status.endswith(".md") or any(c in status for c in "\0\r\n")):
 		raise KitError("agent status must be a Markdown file path")
 	if status:
-		status_root = status_root or _submod("copies").copy_path(name) or os.environ.get("AGENT_ROOT")
+		from smk.copies import copies
+		status_root = status_root or for_master(copies, _submod).copy_path(name) or os.environ.get("AGENT_ROOT")
 	caller = processes.session_pid()
 	me = me or caller
 	if me is None and not quiet:
@@ -146,9 +149,9 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 	start, inferred = processes.proc_start_time(me), ([], None) if tasks else infer_tasks(name, what)	# before the guard
 	with open(master_lock.GUARD, "a+") as g:
 		locking.start_retry(locking.lock_ex, g)
-		_submod("ledger").ledger_mode()
+		access.current(_submod).ledger_mode()
 		if by != "agent-hook":
-			_submod("ledger").master_only_write("agent registration", locked=True, me=caller)
+			access.current(_submod).master_only_write("agent registration", locked=True, me=caller)
 		if run_id is not None and PC.state_files().load_json(running.PROCS, list)[0] not in ("missing", "ok"):
 			raise KitError("agent-add: cannot verify the process registry")
 		old = running.read_procs()
@@ -276,7 +279,7 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 		entry["project_id"] = project_for_tasks(tl, status_files.entry_key(prev[0]) if prev else target if status else None)
 		if prior_run.get("run_id") == entry["run_id"] and status_files.entry_key(prior_run) == entry["project_id"]:
 			entry["project_id"] = prior_run.get("project_id", "home")	# the ledger has the run under the key that the entry was recorded with
-		if run_id and _submod("ledger").ledger_mode():	# refused before the row is saved: the ledger would refuse it afterwards
+		if run_id and access.current(_submod).ledger_mode():	# refused before the row is saved: the ledger would refuse it afterwards
 			from smk.ledger import revisions
 			held = revisions.load(LEDGER, fresh=True).values.get("R:" + run_id) or {}
 			if held.get("agent", name) != name or held.get("project_id", entry["project_id"]) != entry["project_id"]:
@@ -307,7 +310,8 @@ def agent_add(owner, name, what, status, agent_id=None, me=None, by=None, quiet=
 				raise KitError("agent-add: " + P.context_limit_missing(provider or "claude", model, need_tier))
 		if context_limit:
 			entry["context_limit"] = context_limit
-		source = _submod("agent_metadata").Sources()
+		from smk.usage import agent_metadata
+		source = for_master(agent_metadata, _submod).Sources()
 		provider, model, jk = source.resolve({}, entry, prompt=prompt, use_transcript=False)
 		for key, value in (("provider", provider), ("brief_model", model), ("job_kind", jk)):
 			if value:
@@ -384,7 +388,7 @@ LEDGER = _ledger_file()
 def task_categories(tasks):
 	"""The category of each of TASKS in the tasks ledger, None for one without (never raises)."""
 	try:
-		ledger = _submod("ledger")
+		ledger = access.current(_submod)
 		facts = ledger.task_facts(ledger.ledger_events(False))
 		return [facts.get(n, {}).get("category") for n in tasks]
 	except Exception:
@@ -421,7 +425,7 @@ def observe_run(entry, entries, *, ended=False, est=None, reasons=None, caller=N
 def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guarded=False, entry=None,
                         entries=None, start=False, charge=False, size=None, saved=None, launcher=False, caller=None):
 	"""Apply a single run command under the registry and ledger locks, returning its previous result."""
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	from smk.ledger import host, records, revisions, store
 	project = (row or {}).get("project_id") or running.agent_project(name) or project_for_tasks(tasks)
 	run_id = run_id or (row or {}).get("run_id")
@@ -457,11 +461,12 @@ def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guar
 		if start and old:
 			raise KitError(f"Run {ref} already finished")
 		if not start:
-			run.setdefault("time", data.get("time") or timefmt.format_local())
+			run.setdefault("time", data.get("time") or timefmt.format_local(offset=True))
 		if tasks or data.get("tasks"):
 			if not old or not run.get("tasks"):
 				run["tasks"] = list(tasks or data["tasks"])
-		known = _submod("agent_metadata").known
+		from smk.usage import agent_metadata
+		known = for_master(agent_metadata, _submod).known
 		for key in ("provider", "model", "model_id", "kind", "effort", "result", "rework", "note", "handover", "verdict"):
 			target = "agent_kind" if key == "kind" else key
 			if data.get(key) is not None and (not old or key in ("result", "rework", "note", "handover", "verdict") or not known(run.get(target))):
@@ -493,7 +498,7 @@ def token_ledger_append(name, row, tasks=None, dedupe=True, *, run_id=None, guar
 		if start and entry and entry.get("reasons"):
 			# Model justifications belong to the same revision as their registration.
 			changes = [dict(reason, **stamp, session=actor, project_id=project) for reason in entry["reasons"]]
-			put.update(records.command(state, changes)["put"])
+			put.update(records.command(state, changes, staged=True)["put"])
 		if entry and run.get("tasks"):
 			plugin = host.progress_plugin()
 			if callable(getattr(plugin, "run_changes", None)):

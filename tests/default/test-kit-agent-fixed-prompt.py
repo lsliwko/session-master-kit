@@ -110,7 +110,7 @@ class FixedPrompt(unittest.TestCase):
 
 	def test_the_brief_is_read_once(self):
 		"""What is checked is what is sent, also when the file is saved again in between."""
-		source = (contract.KIT / "agent_run.py").read_text(encoding="utf-8")
+		source = (contract.KIT / "smk" / "agents" / "agent_run.py").read_text(encoding="utf-8")
 		self.assertEqual(source.count("opts.brief.expanduser().read"), 1)
 
 	def test_added_project(self):

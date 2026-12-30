@@ -1,11 +1,11 @@
 """Dashboard REST API v2: the panels (data of one block of the page)."""
 import html
-import importlib
 import os
 import re
 import time
 from urllib.parse import parse_qs, unquote
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.dashboard import api_core
@@ -117,7 +117,8 @@ def _provider_master_model_warning(snap):
 	lock = shared.M.read_lock() or {}
 	if any(lock.get(key) != master.get(key) for key in ("provider", "pid", "fence_token")):
 		return None, None
-	warning = shared.submod("maintenance").current_master_model_warning(lock, shared.M.load_config())
+	from smk.upkeep import maintenance
+	warning = for_master(maintenance, shared.submod).current_master_model_warning(lock, shared.M.load_config())
 	return lock.get("provider"), warning
 
 
@@ -345,7 +346,7 @@ def _done_times(rows):
 def _joint_review(batch_faults=None):
 	"""{task: {"batch", "state", "start"}} from the batch list of the joint reviews; {} without the batch module or its file."""
 	try:
-		states = importlib.import_module("smk.upkeep.batch").task_states
+		from smk.upkeep.batch import task_states as states
 		return states() if batch_faults is None else states(batch_faults)
 	except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
 		return {}
@@ -390,7 +391,7 @@ def _panel_questions(snap, _args):
 		text = q.get("display_question", q.get("question"))
 		if text is not None:
 			row["preview_question"] = questions.question_preview(text, lines)
-			row["options"] = questions.question_options(q.get("question") or text) if not q.get("approval") else []
+			row["options"] = questions.options_for(q, q.get("question") or text) if not q.get("approval") else []
 		rows.append(row)
 	return {"open": rows, "other": snap.get("other_questions") or [], "preview_lines": lines}
 

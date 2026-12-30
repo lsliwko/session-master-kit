@@ -29,10 +29,7 @@ def canonical(path):
 
 def inside(path, root):
 	"""Compare complete path components, including on different Windows volumes."""
-	try:
-		return os.path.commonpath((path, root)) == root
-	except ValueError:
-		return False
+	return PC.common_root(path, root)
 
 
 def holder(path, folders):

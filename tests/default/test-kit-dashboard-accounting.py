@@ -447,7 +447,7 @@ class LedgerPanel(unittest.TestCase):
 		"""The entire ledger remains readable above the ordinary question preview limit."""
 		paths = shared.submod("question_paths")
 		self.rev.append(self.path, ts=stamp(NOW), by="worker", project="home", op="advance",
-		                put={"next/T": 2}, note="x" * paths.PREVIEW_MAX_BYTES)
+		                put={"next/T": 2}, session="x" * paths.PREVIEW_MAX_BYTES)
 		row = self.panel()
 		self.assertGreater(row["active_bytes"], paths.PREVIEW_MAX_BYTES)
 		self.assertEqual(self.preview(row), self.path.read_bytes())

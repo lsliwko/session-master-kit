@@ -168,7 +168,7 @@ proc_cwd = PC.proc_cwd	# working directory of a process; None when unknown
 terminate = PC.terminate	# SIGTERM (POSIX) / TerminateProcess (Windows)
 cmd_tokens = PC.cmd_tokens
 exe_name = PC.exe_name
-is_claude_cmd = P.is_claude_cmd	# the claude CLI process test lives in providers/claude.py (Provider.matches_process)
+is_claude_cmd = P.is_claude_cmd	# the claude CLI process test lives in smk/providers/claude.py (Provider.matches_process)
 
 
 def detect_provider_cmd(cmd):

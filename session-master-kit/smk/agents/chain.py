@@ -2,6 +2,7 @@
 import os
 import re
 
+from smk.base.binding import for_master
 from smk.agents import status_files
 from smk.base import platform_compat as PC
 from smk.base.flat import submod
@@ -36,9 +37,9 @@ def _decided(text):
 	return any(_DECIDED_LINE.fullmatch(line.strip()) for line in text.split("\n"))
 
 
-def _nothing_asked(text):
-	"""True when the report TEXT holds the line `QUESTIONS: none` and no other line that begins with "question"."""
-	found = False
+def _nothing_asked(text, require_none=True):
+	"""Reject open question lines. A report also needs an explicit `QUESTIONS: none`."""
+	found = not require_none
 	for line in text.split("\n"):
 		line = line.strip()
 		if _NONE_LINE.fullmatch(line):
@@ -89,7 +90,8 @@ def chain_blocked(plan, provider, kind, root):
 		full = disk_guard.agent_start(home.PROJECT_RECORD, root)
 		if full:
 			return full
-		ok, why = submod("provider_quota").provider_usable(provider, home.STATE, home.CONFIG, master_provider=lock.get("provider"), kind=kind)
+		from smk.usage import provider_quota
+		ok, why = for_master(provider_quota, submod).provider_usable(provider, home.STATE, home.CONFIG, master_provider=lock.get("provider"), kind=kind)
 		return None if ok else why or "the provider cannot be used"
 	except Exception as ex:
 		return "the start checks failed: %s" % ex

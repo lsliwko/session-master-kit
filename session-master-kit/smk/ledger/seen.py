@@ -51,6 +51,8 @@ def _update(change):
 			host.up("lock_ex")(lock)
 			data = _load()
 			change(data)
+			data.setdefault("baseline", {})
+			data.setdefault("sessions", {})
 			PC.state_files().write_json(_path(), data)
 	except OSError:
 		pass	# not recorded: the next write shows the message again

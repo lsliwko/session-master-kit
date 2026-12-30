@@ -284,7 +284,7 @@ got = check("real = D.os.scandir\ndef scan(p):\n\tif p == %r: raise PermissionEr
 ok("faults:brief.py" in got[0] and "denied root" in str(got[1]) and got[2] == ["faults"], "one unreadable root: the others are read, with a note", got)
 
 # measured again a week after the task is done
-lf.append(LEDGER, {"kind": "t", "id": number, "event": "done", "ts": "2026-01-02T00:00:00", "date": "2026-01-02"})
+lf.append(LEDGER, {"kind": "t", "id": number, "event": "done", "text": "Done", "ts": "2026-01-02T00:00:00Z", "date": "2026-01-02"})
 step = "s = D._load()\nout = D.measured_again(%r, s, D.settings())"
 ok(check(step % NOW) == [], "not before a week")
 said = check(step % (NOW + 7 * DAY + 60))

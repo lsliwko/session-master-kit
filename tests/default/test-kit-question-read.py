@@ -79,9 +79,10 @@ class QuestionRead(unittest.TestCase):
 			self.assertNotIn("replayed the ledger file", proc.stderr)
 			return proc
 
-		self.assertTrue(self.request(path)["open"])
+		current = self.request(path)
+		self.assertTrue(current["open"])
 		with patch.object(subprocess, "run", side_effect=writer) as child:
-			self.request(path + "/answer", {"answer": "Yes", "revision": 1}, method="POST")
+			self.request(path + "/answer", {"answer": "Yes", "revision": 1, "prompt": current["prompt"], "chosen": None}, method="POST")
 			child.assert_called_once()
 		self.assertFalse(self.request(path)["open"])
 		last = json.loads(Path(F.ENV["MASTER_LEDGER_FILE"]).read_text(encoding="utf-8").splitlines()[-1])["n"]
@@ -154,12 +155,13 @@ locking.lock_ex = busy
 	def test_writer_exits_without_reply(self):
 		"""Neither a clean exit nor diagnostic output confirms an answer without a receipt."""
 		n = self.ledger.q_add("Choose", title="Interrupted")
+		prompt = self.request(f"/questions/{n}")["prompt"]
 		ledger = Path(F.ENV["MASTER_LEDGER_FILE"])
 		before = ledger.read_bytes()
 		for code, out in ((0, ""), (1, ""), (-9, ""), (0, "diagnostic")):
 			proc = subprocess.CompletedProcess([], code, out, "")
 			with self.subTest(code=code, out=out), patch.object(subprocess, "run", return_value=proc) as writer:
-				error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1}, 503, "POST")
+				error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1, "prompt": prompt, "chosen": None}, 503, "POST")
 				self.assertIn("outcome unknown", error["message"])
 				writer.assert_called_once()
 				self.assertEqual(ledger.read_bytes(), before)
@@ -167,12 +169,13 @@ locking.lock_ex = busy
 	def test_writer_receipt_question(self):
 		"""The receipt identifies a new question and must match an existing question."""
 		n = self.ledger.q_add("Choose", title="Receipt")
+		prompt = self.request(f"/questions/{n}")["prompt"]
 		def wrong_id(args, **kwargs):
 			"""Return a ticket for a different question from the one in the response."""
 			ticket = json.loads(kwargs["input"])[0]
 			return subprocess.CompletedProcess(args, 0, json.dumps({"question_id": n}), f"{ticket}:{n + 1}\n")
 		with patch.object(subprocess, "run", side_effect=wrong_id):
-			error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1}, 503, "POST")
+			error = self.request(f"/questions/{n}/answer", {"answer": "Yes", "revision": 1, "prompt": prompt, "chosen": None}, 503, "POST")
 			self.assertIn("outcome unknown", error["message"])
 			self.assertEqual(self.request("/questions", {"text": "New"}, 201, "POST")["question_id"], n + 1)
 
@@ -275,7 +278,7 @@ locking.lock_ex = busy
 		self.assertTrue(open_q["open"])
 		self.assertFalse(open_q["read"])
 		self.ledger.set_question_read(n, True, open_q["revision"])
-		self.request(path + "/answer", {"answer": "Friday", "revision": open_q["revision"]}, method="POST")
+		self.request(path + "/answer", {"answer": "Friday", "revision": open_q["revision"], "prompt": open_q["prompt"], "chosen": None}, method="POST")
 		self.ledger.item_show("q", n)
 		self.ledger.chat_write("reply", n, "Which time?", ask=True)
 		self.assertEqual((self.request(path)["turn"], self.request(path)["read"]), ("author", False))

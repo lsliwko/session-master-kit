@@ -103,7 +103,7 @@ class QuestionFlow(unittest.TestCase):
 		found = [(group, row) for group in ("open", "other") for row in rows[group] if row["id"] == n]
 		self.assertEqual(len(found), 1, f"Q{n} rows")
 		group, row = found[0]
-		keys = ("turn", "master_replied", "read", "author_wrote")
+		keys = ("turn", "master_replied", "read", "author_wrote", "answer_handled")
 		self.assertEqual([row[key] for key in keys], [detail[key] for key in keys])
 		self.assertEqual((group == "open", detail["open"]), (row["turn"] == "author",) * 2)
 		# a close keeps master_replied (test_closed_after_a_reply); on a closed row the page reads nothing else from it
@@ -119,10 +119,18 @@ class QuestionFlow(unittest.TestCase):
 			return self.ledger.q_add("Which one? (a) left (b) right", title="Which one")
 		return self.ledger.chat_write("ask", None, "What is the plan?", "First")
 
+	def script_result(self, n):
+		self.ledger.ledger_append([{"kind": "q", "id": n, "event": "script_result", "text": "Script done",
+		                            "script_run": f"{n:024x}", "action": "abcd1234abcd", "started": "2026-01-01T00:00:00Z",
+		                            "status": "done", "exit": 0, "note": ""}])
+
 	def do(self, action, n, revision=None):
 		"""Run one change; return True when it was accepted."""
 		if action in ("answer", "followup", "close"):
 			body = {} if action == "close" else {"answer" if action == "answer" else "text": "Mine"}
+			if action == "answer":
+				current = self.data("GET", f"/questions/{n}")
+				body.update(revision=current["revision"], prompt=current.get("prompt"), chosen=None)
 			if revision is not None:
 				body["revision"] = revision
 			return self.request("POST", f"/questions/{n}/{action}", body)[0] < 300
@@ -245,6 +253,19 @@ class QuestionFlow(unittest.TestCase):
 					self.assertTrue(self.do(step, n), step)
 				row = self.row(n)
 				self.assertEqual([row[key] for key in ("turn", "answer_handled", "master_replied", "rank")], ["closed", False, False, [5, 5]])
+
+	def test_wait_after_handling(self):
+		"""A receipt is for one answer. A later follow-up still waits, even after a close."""
+		n = self.new("master")
+		self.assertTrue(self.do("answer", n))
+		self.master_reads(n)
+		self.handled(n)
+		for action, handled, ranks in ((None, True, [3, 4]), ("followup", False, [5, 5]), ("close", False, [5, 5])):
+			if action:
+				self.assertTrue(self.do(action, n))
+			row = self.row(n)
+			self.assertEqual((row["answer_handled"], row["rank"]), (handled, ranks), action)
+			self.assertIs(self.data("GET", f"/questions/{n}")["answer_handled"], handled)
 
 	def test_reason_of_q_done(self):
 		"""q-show of a master question closed by q-done ends with its reason; nothing else changes."""
@@ -465,7 +486,7 @@ class QuestionFlow(unittest.TestCase):
 			"bookmark": lambda: self.ledger.set_question_bookmark(n, True),
 			"title": lambda: self.ledger.set_question_title(n, "Another title", self.thread(n)["revision"]),
 			"topic": lambda: self.ledger.chat_write("set", n, topic="Other topic", revision=self.thread(n)["revision"]),
-			"script": lambda: self.ledger.ledger_append([{"kind": "q", "id": n, "event": "script_result", "text": "Script done"}]),
+			"script": lambda: self.script_result(n),
 			"edit": lambda: self.ledger.q_edit(n, text="Corrected: (a) yes (b) no"),
 		}
 		for name, change in changes.items():
@@ -580,7 +601,7 @@ class QuestionFlow(unittest.TestCase):
 				return self.view(n), self.read(n), self.thread(n)["messages"]
 			before = seen()
 			changes = {
-				"script": lambda: self.ledger.ledger_append([{"kind": "q", "id": n, "event": "script_result", "text": "Script done"}]),
+				"script": lambda: self.script_result(n),
 				"bookmark": lambda: self.ledger.set_question_bookmark(n, True),
 				"title": lambda: self.ledger.set_question_title(n, "Another title", self.thread(n)["revision"]),
 				"topic": lambda: self.ledger.chat_write("set", n, topic="Other topic", revision=self.thread(n)["revision"]),

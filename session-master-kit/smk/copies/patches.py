@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 
+from smk.base.binding import for_master
 from smk.base import flat
 from smk.base import side_files
 from smk.base.errors import KitError
@@ -344,7 +345,8 @@ def _plan(target, patches, join=None, add_lines=False, contents=None):
 					if (current is None) != (old is None):
 						raise PatchError("%s: expected %s file" % (rel, "a new" if old is None else "an existing"))
 					if old and new and current != original[rel] and original[rel]:
-						style = flat.submod("copies")._keep_both_style(rel, str(target))
+						from smk.copies import copies
+						style = for_master(copies, flat.submod)._keep_both_style(rel, str(target))
 						if style:
 							data = _keep_both(original[rel][0], current[0], hunks, style)
 					if data is None and add_lines and old and new and current and rel.rsplit("/", 1)[-1] == "CHANGELOG.md":

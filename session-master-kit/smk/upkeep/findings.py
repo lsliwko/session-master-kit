@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 
+from smk.ledger import access
 from smk.base import flat
 from smk.base.errors import KitError
 from smk.session import home
@@ -22,7 +23,7 @@ LINE = "CHANGE | fault or missing-test | PLACE | grade=GRADE | what is wrong"
 
 def _ledger():
 	"""(places, revisions, store) of the ledger package, with its host registered."""
-	flat.submod("ledger")
+	access.current(flat.submod)
 	from smk.ledger import places, revisions, store
 	return places, revisions, store
 
@@ -146,10 +147,10 @@ def counts(rows):
 
 
 def _closed(review, batches, agents):
-	"""True when the review job REVIEW is over: a batch review once its batch passed or is gone, an agent once no entry of it runs."""
+	"""True when the review job REVIEW is over: a batch review once its batch passed, closed or is gone, an agent once no entry of it runs."""
 	number = re.fullmatch(r"batch-(\d+)", review)
 	if number:
-		return batches.get(number[1], {}).get("state", "installed") in ("passed", "installed")
+		return batches.get(number[1], {}).get("state", "installed") in ("passed", "installed", "closed")
 	return all(e.get("done") for e in agents if e.get("agent") == review)
 
 

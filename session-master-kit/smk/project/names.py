@@ -230,6 +230,8 @@ def _add(project, kit_dir, paths, name, aliases, folder):
 			read = config_mod.json5_load(p)
 			if not isinstance(read, dict):
 				raise ValueError("not an object")
+			from smk.base import local_rows
+			local_rows.check(read, p)
 			merged.update(read)
 		except (OSError, ValueError) as ex:
 			raise KitError("the settings file %s is not readable (%s); nothing was changed" % (p, str(ex)[:120]))
@@ -292,5 +294,6 @@ def _add(project, kit_dir, paths, name, aliases, folder):
 		PC.apply_mode(tmp, mode)
 		PC.replace_atomic(tmp, dest)
 
-	PC.state_files().write_file(path, _set_field(text, field, value), replace=replace)
+	updated = _set_field(text, field, value)
+	PC.state_files().write_file(path, config_mod.versioned(updated, dict(read, **{field: value})), replace=replace)
 	return row["name"] if row else name.strip(), path

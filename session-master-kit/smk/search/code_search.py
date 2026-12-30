@@ -146,15 +146,12 @@ def _load_kit_config(project, kit_dir):
 
 def data_module():
     """The data_index module next to this script (executed once per process, no bytecode written), or None when it cannot be loaded."""
-    import importlib.util
     if not _DATA_MODULE:
         prev = sys.dont_write_bytecode
         sys.dont_write_bytecode = True
         try:
-            spec = _KL.spec("session_master_data_index", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_index.py"))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _DATA_MODULE.append(mod)
+            from smk.search import data_index
+            _DATA_MODULE.append(data_index)
         except Exception:
             _DATA_MODULE.append(None)
         finally:
@@ -1082,7 +1079,8 @@ def ready(a):
     if PROJECTS and getattr(a, "cmd", None) != "stats":  # T1431: never answer from another folder's index
         args = argparse.Namespace(root=PROJECTS.folder(PROJECTS.current()), config=None, force_root=False)
         _rebuild_moved(lambda: cmd_index(args, quiet=True), "--no-index" if getattr(a, "no_index", False) else None)
-    usage = _KL.load("smk_index_use", os.path.join(os.path.dirname(__file__), "index_use.py"), shared=True)
+    from smk.search import index_use
+    usage = sys.modules.setdefault("smk_index_use", index_use)
     c = usage.query_connection(db_path(), connect, refresh, a)
     if c is not None and PROJECTS and not COPY and getattr(a, "cmd", None) != "stats":
         moved.pin(PROJECTS, c)  # checked and read in one snapshot: a rebuild after this is not seen

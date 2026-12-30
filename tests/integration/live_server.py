@@ -64,7 +64,7 @@ def titles():
 			except ValueError:
 				continue
 			if ev.get("op") == "add":
-				out.extend((v.get("title"), v.get("req")) for k, v in (ev.get("put") or {}).items() if k.startswith("T") and isinstance(v, dict))
+				out.extend((v.get("title"), v.get("req")) for k, v in (ev.get("put") or {}).items() if k.startswith("T") and k[1:].isdigit())
 	return out
 
 

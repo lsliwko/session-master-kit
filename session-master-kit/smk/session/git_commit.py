@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 
+from smk.ledger import access
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
@@ -124,7 +125,7 @@ def _project(name):
 
 def _title(number, key):
 	"""The title of task NUMBER, which has to exist and belong to project KEY."""
-	ledger = _submod("ledger")
+	ledger = access.current(_submod)
 	_, opened, done = ledger.t_load()
 	block = next((e for e in [*opened, *done] if ledger.t_num(e) == number), None)
 	if block is None:

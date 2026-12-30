@@ -360,7 +360,7 @@ class Repairs(Base):
 		mailbox.send(box, "\U0001F600" * 2500)
 		given = []
 		mailbox.take(box, given.append, "x")
-		self.assertEqual(len(list((box / "new").glob("*.msg"))), 1)
+		self.assertEqual(len(list((box / "new").glob("*.msg.json"))), 1)
 
 	def test_list_while_taken(self):
 		box = mailbox.prepare(self.agent("j")[2])
@@ -402,8 +402,8 @@ class Repairs(Base):
 		box = mailbox.prepare(work)
 		send = mailbox.send
 
-		def read_at_once(*args):
-			name = send(*args)
+		def read_at_once(*args, **metadata):
+			name = send(*args, **metadata)
 			mailbox.take(box, lambda text: None, "x")
 			return name
 		with mock.patch.object(agent_asks, "alive", side_effect=[True, False]), mock.patch("sys.stdout", io.StringIO()) as out, \

@@ -3,6 +3,7 @@ import copy
 import os
 import threading
 
+from smk.base.binding import for_master
 from smk.base import task_waits
 from smk.dashboard import actions_core, api_core, api_panels, shared, snapshot_cache, task_tokens, tasks
 from smk.ledger import records, replay, revisions
@@ -26,6 +27,7 @@ class _Current:
 			state = revisions.State()
 			state.n, state.next_ids = old.n, old.next_ids.copy()
 			state.values, state.versions = dict(old.values), old.versions.copy()
+			state.stored = old.stored.copy()
 			revisions.replay(data[len(previous.data):].splitlines(), state)
 		else:
 			state = revisions._restore(archives, data)
@@ -165,7 +167,8 @@ def read(n, include_history):
 				raise api_core.ApiError(409, "conflict", "Ledger changed while loading history. Reopen History to retry.")
 		item, is_open, done = _detail(current, n, history)
 		if include_history:
-			item["trace"] = shared.submod("task_trace").trace(n, events=current.facts)
+			from smk.ledger import task_trace
+			item["trace"] = for_master(task_trace, shared.submod).trace(n, events=current.facts)
 		else:
 			item.pop("history", None)
 		return item, is_open, done

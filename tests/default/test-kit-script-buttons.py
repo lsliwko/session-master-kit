@@ -310,8 +310,10 @@ class Buttons(unittest.TestCase):
 	def test_chat_line_leaves_the_turn(self):
 		n = self.question("--action", "Go", self.script("e.sh"))
 		before = self.detail(n)
-		self.actions.chat_line(n, "run1", "Script 'Go': done, exit 0. Log: x")
-		self.actions.chat_line(n, "run1", "Script 'Go': done, exit 0. Log: x")
+		started = time.time()
+		run = dict(action=self.of(n)[0]["id"], started=started, ended=started + 1, status="done", exit=0, note="")
+		self.actions.chat_line(n, "run1", run, "Script 'Go': done, exit 0. Log: x")
+		self.actions.chat_line(n, "run1", run, "Script 'Go': done, exit 0. Log: x")
 		q = self.detail(n)
 		self.assertEqual([m["side"] for m in q["messages"]], ["master", "script"])
 		for field in ("revision", "turn", "options", "exchange_count", "read"):

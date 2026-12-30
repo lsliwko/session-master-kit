@@ -92,7 +92,7 @@ rc1, out1, err1 = run(MASTER, "demo-say")
 names = sorted(os.listdir(CACHE)) if os.path.isdir(CACHE) else []
 tag = sys.implementation.cache_tag
 ok(rc1 == 0 and "word-one" in out1 and any(n.startswith("platform_compat.py." + tag) for n in names)
-   and any(n.startswith("plugins.demo.py.") for n in names) and any(n.startswith("providers.claude.py.") for n in names),
+   and any(n.startswith("plugins.demo.py.") for n in names) and any(n.startswith("smk.providers.claude.py.") for n in names),
    "first start fills the cache folder (modules, providers, plugin): %d files" % len(names))
 ok(not CACHE.startswith(PR + os.sep) and not any(n.endswith((".py", ".pyc", ".tmp")) for n in names),
    "the cache folder lies outside the project and has no source-like or temporary names")

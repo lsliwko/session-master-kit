@@ -2,6 +2,7 @@
 general settings). With every provider ticked nothing is restricted; a provider that is off in the Providers settings never reviews."""
 import re
 import sys
+from smk.base.binding import for_master
 
 SETTING = '"Use for reviews" (Model Limits)'
 _LOOKS_LIKE = frozenset(("review", "recheck", "gate", "audit", "joint"))
@@ -79,7 +80,8 @@ def check(kind, provider, model=None):
 	"""ValueError when a job of KIND is a review and PROVIDER, or the provider of MODEL, may not run it."""
 	from smk.base.flat import submod
 	home = _home()
-	if not submod("agent_context").is_review(kind):
+	from smk.agents import agent_context
+	if not for_master(agent_context, submod).is_review(kind):
 		return
 	allowed = reviewers()
 	if allowed is None:
@@ -104,10 +106,11 @@ def pick(usable=None, strict=True):
 	if not allowed:
 		raise launch.QuotaRefused("review waits: " + refusal("any other provider", allowed).rsplit("; ", 1)[0])
 	quotas, whys = {}, []
+	from smk.usage import provider_quota
 	for name in allowed:
 		provider = home.P.get_provider(name)
 		why = usable(name) if usable else None
-		why = why or submod("provider_quota").login_warning(home.STATE, name)
+		why = why or for_master(provider_quota, submod).login_warning(home.STATE, name)
 		if not why and not provider.agent_executable(provider.BINS[0]):
 			why = "%s not found on PATH" % provider.BINS[0]
 		if not why:
@@ -118,7 +121,7 @@ def pick(usable=None, strict=True):
 		if why:
 			whys.append("%s: %s" % (name, why))
 	if quotas:
-		return submod("provider_quota").rank_providers_by_quota(list(quotas), quotas)[0]
+		return for_master(provider_quota, submod).rank_providers_by_quota(list(quotas), quotas)[0]
 	text = "review waits (%s: %s): %s" % (SETTING, ", ".join(allowed), "; ".join(whys))
 	if strict:
 		raise launch.QuotaRefused(text)
@@ -129,5 +132,6 @@ def pick(usable=None, strict=True):
 def name_warning(job, kind):
 	"""Warn when the name JOB sounds like a review and KIND is none."""
 	from smk.base.flat import submod
-	if not submod("agent_context").is_review(kind) and _LOOKS_LIKE.intersection(re.split("-", job.lower())):
+	from smk.agents import agent_context
+	if not for_master(agent_context, submod).is_review(kind) and _LOOKS_LIKE.intersection(re.split("-", job.lower())):
 		print("warning: %s looks like a review; use --kind review" % job, file=sys.stderr)

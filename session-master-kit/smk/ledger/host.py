@@ -6,6 +6,8 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from smk.base.errors import KitError
+
 _read_scope = ContextVar("ledger_read_scope", default={})
 _posts = ContextVar("ledger_answer_posts", default=None)	# Q681 3: the inbox posts of one author answer, sent as one message
 _resolver = None
@@ -90,9 +92,14 @@ def progress_plugin():
 	             if r.get("state") == "loaded" and "task_progress" in r), None)
 
 
+def module_loader():
+	"""Return this ledger's master loader, including any caller replacement."""
+	return up("_submod")
+
+
 def submod(name):
-	"""The file module NAME of the kit folder (question_pictures, agent_messages, ...), loaded on first use."""
-	return up("_submod")(name)
+	"""Load a file module by name for callers of the old host API."""
+	return module_loader()(name)
 
 
 def set_loader(loader):
@@ -138,8 +145,11 @@ def one_post():
 		for project, posts in groups.items():
 			first = posts[0]
 			texts = [p["text"] if p["sender"] == first["sender"] else "[%s] %s" % (p["sender"], p["text"]) for p in posts]
-			up("post")(first["sender"], " | ".join(dict.fromkeys(texts)), quiet=all(p["quiet"] for p in posts), project_id=project,
-			           answer_id=next((p["answer_id"] for p in posts if p["answer_id"]), None))
+			try:
+				up("post")(first["sender"], " | ".join(dict.fromkeys(texts)), quiet=all(p["quiet"] for p in posts), project_id=project,
+				           answer_id=next((p["answer_id"] for p in posts if p["answer_id"]), None))
+			except (OSError, KitError) as ex:
+				print(f"Answer saved. Inbox notification unavailable: {ex}", file=sys.stderr)
 
 
 def collect_post(sender, text, quiet, project_id, answer_id):

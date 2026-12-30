@@ -24,6 +24,10 @@ class Revisions(unittest.TestCase):
 		scratch = tempfile.TemporaryDirectory()
 		self.addCleanup(scratch.cleanup)
 		self.path = Path(scratch.name) / "ledger.jsonl"
+		import ledger_fixture
+		legacy = patch.object(ledger, "entry", ledger_fixture.legacy)
+		legacy.start()
+		self.addCleanup(legacy.stop)
 		self.meta = dict(by="master", project="home", ts="2026-01-02T01:00:00Z", kit="1", fence=12)
 
 	def write(self, op, put):

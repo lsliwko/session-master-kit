@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 
+from smk.base.binding import for_master
 from smk.base import platform_compat as PC
 from smk.base import reuse
 from smk.project import folders
@@ -164,7 +165,8 @@ def outside_rows():
 		if not work_zone.in_smk(root):
 			for entry in _children(root):
 				found[os.path.realpath(entry.path)] = "old work folder"
-	for info in submod("copies").read_registry().values():
+	from smk.copies import copies
+	for info in for_master(copies, submod).read_registry().values():
 		path = info.get("path") if isinstance(info, dict) else None
 		if path and os.path.isdir(path) and not work_zone.in_smk(path):
 			path = os.path.realpath(path)

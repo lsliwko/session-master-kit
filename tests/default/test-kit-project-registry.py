@@ -181,7 +181,7 @@ class Projects(unittest.TestCase):
 			t = m.t_add("Wait", "Wait", project="extra", after=f"Q{n}")
 			self.assertEqual(ledger.question_task_waits()[n][0]["project_id"], "extra")
 			ledger.chat_write("set", n, topic="Decision")
-			ledger.q_answer(n, "Approved A", decision={"action": "approve", "option": "A"})
+			ledger.q_answer(n, "Approved A")
 			self.assertEqual(post.call_args.kwargs["project_id"], "extra")
 			self.assertEqual(m.project_for_tasks([t]), "extra")
 			ledger.q_handled([n])
@@ -589,7 +589,7 @@ class Projects(unittest.TestCase):
 	@staticmethod
 	def saved_export(token="1", n=1, **fields):
 		"""Settings of an enabled export named after Q<n>, as the kit stores them."""
-		return {"enabled": True, "stem": f"decisions-Q{n}", "path": f"decisions-Q{n}.md", "token": token * 32, **fields}
+		return {"schema": 1, "warning": "", "enabled": True, "stem": f"decisions-Q{n}", "path": f"decisions-Q{n}.md", "token": token * 32, **fields}
 
 	def exported_file(self, topics, folder, record, name=None):
 		"""Create the file of RECORD, with its ownership marker, in FOLDER."""
@@ -1078,7 +1078,7 @@ class Projects(unittest.TestCase):
 			             f"decisions-Q{n}-notes.md", f"decisions-Q{n}.md.bak"):
 				with self.subTest(name):
 					rows = {index: {**record, "old": name}}
-					topics._save(rows)
+					Path(topics.state_path()).write_text(json.dumps(rows), encoding="utf-8")
 					with contextlib.redirect_stderr(io.StringIO()) as err:
 						ledger.q_answer(n, "Answer", track=False)
 						self.assertIn("Invalid decision export settings", err.getvalue())

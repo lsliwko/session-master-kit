@@ -142,7 +142,7 @@ class LockTime(unittest.TestCase):
 		"""The end of a run on T3 with its measurements."""
 		saved = {}
 		entry = dict(kind="agent", agent=name, tasks=[3], run_id=run, done=True)
-		self.registry.token_ledger_append(name, dict(agent=name, tokens=50, seconds=7, time=DAY + " 10:00:00"), [3], run_id=run, charge=True,
+		self.registry.token_ledger_append(name, dict(agent=name, tokens=50, seconds=7, time=DAY + "T10:00:00Z"), [3], run_id=run, charge=True,
 		                                  entry=entry, entries=[entry], saved=saved)
 		return saved
 
@@ -191,7 +191,7 @@ class LockTime(unittest.TestCase):
 			put = {}
 			self.plugin.run_changes(self.revisions.load(str(self.path)), entry, put, ended=False)
 		self.assertEqual(put["T3/progress"]["owner_run"], "r1")
-		self.revisions.append(str(self.path), by="worker", project="home", ts=DAY, op="start", put=put)
+		self.revisions.append(str(self.path), by="worker", project="home", ts=DAY + "T10:00:00Z", op="start", put=put)
 		state, titles = self.revisions.load(str(self.path)), self.calls(self.plugin, "_load_ledger_titles")
 		done = {"active": False, "state": "DONE", "line": "STATUS: DONE", "reason": ""}
 		with patch.object(self.plugin, "_facts", return_value=done), patch.object(self.plugin, "_clean_worker_report", return_value=None):

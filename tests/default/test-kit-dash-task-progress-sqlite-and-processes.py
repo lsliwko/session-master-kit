@@ -50,7 +50,7 @@ def test_prerelease_marks_row_done_and_resume_reopens():
 	for event, expected in (("add", "idle"), ("status", "in_progress"), ("prerelease", "done"), ("resume", "idle")):
 		state = revisions.load(path)
 		changes = [dict(kind="t", id=7, event=event, text="doing")]
-		row = records.command(state, changes)
+		row = records.command(state, changes, staged=True)
 		TP.ledger_changes(state, changes, row["put"])
 		revisions.publish(path, row)
 		assert lf.values(path)["T7/progress"]["state"] == expected

@@ -3,6 +3,7 @@ import os
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.agents import registry
@@ -156,7 +157,8 @@ def finished_without_status(agents, closed_tasks, reports):
 		if row.get("run_id"):
 			runs[key + (row["run_id"],)] = row
 	finished = {}
-	known = _submod("agent_metadata").known
+	from smk.usage import agent_metadata
+	known = for_master(agent_metadata, _submod).known
 	latest = {status_files._norm_status(e): e for e in agents if e.get("kind") == "agent" and not e.get("archived")}
 	for path, e in latest.items():
 		if path not in paths or not e.get("done"):

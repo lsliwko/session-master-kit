@@ -201,7 +201,13 @@ The `sqlite` panel includes `question_search` with `mode` (`keyword` or `hybrid`
 
 When `question_search.needs_setup` is true, **Ask Master for installation** sends a request to the master inbox to set up local Ollama and an embedding model. The dashboard leaves installation and configuration to the master. The button stays hidden when both switches are off, while verification is pending or the search is temporarily busy.
 
-`GET /questions/{id}` also gives `similar` (`[{id, title, reason}]`, at most five), `merged` (numbers merged into this one), `merged_into`, `split_from`, `split_into`, and on copied messages `copied` and `from`. A merged question is not open, has no `options` (`choices` holds those of the master's last question, for display only) and accepts no writes.
+`GET /questions/{id}` also gives `similar` (`[{id, title, reason}]`, at most five), `merged` (numbers merged into this one), `merged_into`, `split_from`, `split_into`, and on copied messages `copied` and `from`. A merged question is closed for direct writes. Its `choices` hold the options of the last prompt.
+
+Versioned prompts expose `prompt`, ordered `proposed_answers` with `id` and `text`, and the display label of the `default` choice or an empty string.
+Send `revision`, `prompt`, `chosen` and `answer` to the answer endpoint. Use the full text verbatim for a choice
+and null for `chosen` after any edit. A merged text prompt with an active `merge` and local `turn` of `author`
+accepts an answer through the root endpoint. Include `root`, `owner` and `other_revision` for the original question.
+Merged picture decisions use `/review` on the root with the same target, prompt and revisions plus `action`, `option` and `note`. The root revision is `revision`. A stale request requires reviewing the draft against fresh data.
 
 With Ollama and `semantic_questions` enabled, `GET /questions/search` can find paraphrases even without shared words. The item format stays the same. If `general_settings.ollama_embed_model` is absent, the kit uses `qwen3-embedding:4b-q8_0`. Send `{"ollama_embed_model":""}` to `PATCH /settings` to disable embeddings. Questions and hybrid docs search fall back to keyword search if the model is blank, unavailable or tagged as remote, or the address is outside loopback.
 
@@ -339,7 +345,7 @@ The page sends one id per save. After a network error, a time-out (60 s), `502`,
 | `PATCH /questions/{id}/read` | boolean `read`, integer `revision` from the detail or panel row | `200` with `question_id` and `read`. Saves or clears the author's receipt for the current master message. A stale revision or unavailable receipt returns `409`. The question's turn, conversation revision and inbox are unaffected. |
 | `POST /questions/{id}/export` | `revision`, optional `auto` (`on` or `off`) | `200` with `path` (with its folder, relative to the project root; absolute when the project's docs folder lies outside the root), `decisions` (count) and `message`. Omit `auto` for a new one-off file. Including it sets automatic export and returns `decision_export`. |
 | `POST /questions/{id}/review` | `action` (`approve` or `redo`), `revision`, `option` (required for individual approval, omitted for `all_pictures`), `note` (required for redo) | `200` with `question_id`. Records the decision and closes the approval question. |
-| `POST /questions/{id}/answer` | `answer`, optional `revision`; other keys give `400` | `200` for ordinary questions. Picture decisions use `/review`. |
+| `POST /questions/{id}/answer` | `answer`, `revision`, `prompt`, `chosen` for versioned prompts, optional revision alone with a legacy answer | `200` for ordinary questions. Picture decisions use `/review`. |
 | `POST /questions/{id}/followup` | `text`, optional `revision`; other keys or a non-string `text` give `400` | `200` |
 | `POST /questions/{id}/merge` | `other`, `revision`, `other_revision`: merge question `other` into `{id}` (no undo) | `200`; `409` when either question changed or `{id}` is merged; `422` for another project |
 | `POST /questions/{id}/split` | `text`, `revision`, optional `title`: a new question with this conversation and `text`; the answer gives its number in `question_id` | `200`; `409` when the question changed; `422` for a bad text or title |

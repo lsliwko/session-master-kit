@@ -25,18 +25,27 @@ Paths below are relative to `session-master-kit/`. [`kit_loader.py`](session-mas
 | `kit_cli.py` | Helper for the task, dashboard and update scripts in the checkout |
 | `dashboard.py`, `assets/v2/` | HTTP server entry point and browser assets |
 | `code-search.py`, `doc-search.py`, `index-watch.py` | Index queries and background indexing |
-| `providers/`, `templates/` | Provider implementations and templates for hooks, rules, briefs and handover |
+| `providers/`, `templates/` | Provider compatibility entries and templates for hooks, rules, briefs and handover |
 | `plugins/`, `briefs/`, `session-master-config.json` | Upgrades preserve project files except the enabled `plugins/task_progress.py` at its standard path. The installer replaces differing copies, including local edits, and keeps no backup after success |
 
 ## Layers
 
-The [import test](tests/default/test-kit-imports.py) assigns each package a level.
+The [import test](tests/default/test-kit-imports.py) assigns every kit module a level.
+Top-level names remain available to scripts, hooks and plugins. Most use `smk.base.entry` to load the implementation.
+The master and ledger facades and scripts that need the original module globals run package code in the starter's namespace.
+This preserves injected values, assignments and the path of the calling script. The installer copies the package first.
+`kit_loader.py` boots the package, `git_guard.py` is copied alone and `quotes-check.py` also runs without a kit.
+Provider adapters and the registry live together in `smk/providers/`. Utilities in `tools/` use the CLI layer and their bundled plugins use the plugin host layer.
 
 | Level | Packages under [`smk/`](session-master-kit/smk/) | Responsibilities |
 |---|---|---|
-| 7 | `cli`, `hooks`, `dashboard`, `install` | Command dispatch and help, hook handlers, HTTP service, setup, migration, self-test and recovery |
-| 6 | `upkeep`, `pluginhost`, `jobqueue` | Maintenance, archiving, recurring tasks, plugin loading and compatibility, job queue of several machines and start queue of the agents |
-| 5 | `agents`, `copies`, `usage`, `search` | Agent registry and briefs, copy and merge, reports and quotas, indexes and helper model |
+| 10 | `cli` | Command dispatch and help |
+| 9 | `hooks`, `dashboard` | Hook handlers and HTTP service |
+| 8 | `install` | Setup, migration, self-test and recovery |
+| 7.5 | `gate`, `pluginhost` | Read-only command service, plugin loading and compatibility |
+| 7 | `upkeep`, `jobqueue` | Maintenance, archiving, recurring tasks, machine and agent start queues |
+| 6 | `agents` | Agent registry, briefs, launch and results |
+| 5 | `copies`, `usage`, `search` | Copy and merge, reports and quotas, indexes and helper model |
 | 4 | `session` | `agent_asks`, Project context, master lock, leases, inbox, file locks and handover |
 | 3 | `ledger` | Task and question events, replay, views, history and token totals |
 | 2 | `providers`, `readers` | Provider registry and shared services, language and data readers |
@@ -44,11 +53,14 @@ The [import test](tests/default/test-kit-imports.py) assigns each package a leve
 | 0 | `base` | Platform operations, safe file writes, timestamps, command errors, module loading and callbacks |
 
 Modules import from their own package or a lower layer. The import test checks syntax trees and the module inventory below.
-Named service calls through the compatibility loader can cross package boundaries at the same level. The test resolves
-legacy file targets to their layers and checks named host lookups against the registered callback dependencies.
+It resolves legacy file targets to their layers and checks named host lookups against the registered callbacks.
+Existing upward and sideways dependencies are listed by caller and target in the test.
+Commands and hooks import optional dependencies at the point of use. `smk.base.binding.for_master` shares
+the imported module with callers of the original master API. A replaced loader or another master in the same
+process retains its own instance. `smk.ledger.access.current` binds the host before reading ledger settings.
 
-Entry files register callbacks for work that requires a higher layer. `master.py` registers plugin callbacks
-with `smk.base.signals`. `ledger.py` registers a resolver with `smk.ledger.host` for access to the active project's
+Entry files register callbacks for work that requires a higher layer. `smk/cli/master_entry.py` registers plugin callbacks
+with `smk.base.signals`. `smk/ledger/legacy.py` registers a resolver with `smk.ledger.host` for access to the active project's
 settings, locks and events.
 
 `smk.base.timefmt` handles local registry timestamps and UTC session statistics. An explicit offset takes precedence.
@@ -62,24 +74,24 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 | Package | Modules |
 |---|---|
-| `agents` | `briefs`, `chain`, `closing`, `demos`, `devices`, `external`, `hints`, `job_temps`, `launch`, `listening`, `mailbox`, `prompt_order`, `native`, `overview`, `registry`, `results`, `review_run`, `reviewers`, `state`, `status_files`, `test_changes`, `unregistered`, `workdirs`, `workflows` |
-| `base` | `bounds`, `choices`, `entry`, `errors`, `facts_cache`, `flat`, `once`, `platform_compat`, `reuse`, `sandbox`, `search_ops`, `side_files`, `signals`, `state_files`, `task_waits`, `timefmt`, `tree_changes` |
-| `cli` | `agent_commands`, `checks`, `claim`, `compact`, `context_tune`, `daily_check`, `finish`, `helptext`, `item_commands`, `kit_commands`, `mail_commands`, `main`, `options`, `queue_waiter`, `session_commands`, `status`, `table`, `text_guard` |
+| `agents` | `agent_context`, `agent_messages`, `agent_run`, `brief_files`, `briefs`, `chain`, `closing`, `demos`, `devices`, `external`, `hard_rules`, `hints`, `job_results`, `job_temps`, `launch`, `listening`, `mailbox`, `native`, `overview`, `prompt_order`, `registry`, `results`, `review_run`, `reviewers`, `state`, `status_files`, `test_changes`, `unregistered`, `workdirs`, `workflows` |
+| `base` | `binding`, `bounds`, `choices`, `entry`, `errors`, `facts_cache`, `flat`, `identity`, `local_rows`, `once`, `platform_compat`, `platform_optimise`, `reuse`, `sandbox`, `search_ops`, `side_files`, `signals`, `state_files`, `task_waits`, `timefmt`, `tree_changes`, `versions` |
+| `cli` | `agent_commands`, `build_stale`, `checks`, `claim`, `compact`, `context_tune`, `daily_check`, `finish`, `helptext`, `item_commands`, `kit_cli`, `kit_commands`, `mail_commands`, `main`, `master_entry`, `options`, `queue_waiter`, `session_commands`, `session_procs`, `status`, `table`, `text_guard`, `todo_open` |
 | `copies` | `copies`, `job_patch`, `joining`, `merge`, `merge_memory`, `patches` |
 | `dashboard` | `actions_add`, `actions_core`, `actions_questions`, `actions_tasks`, `api_actions`, `api_core`, `api_panels`, `api_reads`, `api_routes`, `api_views`, `backup_notice`, `command_apply`, `embedding_queue`, `embedding_sources`, `forward`, `hook_api`, `hook_apply`, `hook_notice`, `kit_update`, `machine`, `metrics_hourly`, `metrics_output`, `metrics_runs`, `metrics_sqlite`, `metrics_sqlite_paths`, `metrics_usage_rows`, `metrics_windows`, `names`, `ownership`, `panel_clock`, `projects_panel`, `provider_limits`, `question_search`, `queue_api`, `questions`, `receipts`, `render`, `restart`, `review_allowance`, `revision`, `server`, `server_v3`, `service`, `settings`, `shared`, `snapshot`, `snapshot_cache`, `snapshot_live`, `snapshot_parts`, `task_dialog`, `task_tokens`, `tasks`, `tool_notice` |
 | `gate` | `people`, `search`, `serve`, `shield` |
-| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `edit_paths`, `end_by_name`, `entry`, `events`, `main_context`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `syntax_check`, `write_gate` |
+| `hooks` | `after_tool`, `agent`, `agent_brief`, `before_tool`, `codex_patch`, `common`, `context_cap`, `edit_paths`, `end_by_name`, `entry`, `events`, `hook_client`, `main_context`, `precompact_guard`, `prompt`, `reread_guard`, `served`, `session_start`, `statusline`, `stop`, `syntax_check`, `write_gate` |
 | `install` | `favicon`, `install_check`, `installer`, `kit_files`, `ledger_upgrade`, `master_hooks`, `retired`, `scaffold` |
-| `jobqueue` | `agent`, `agent_care`, `agent_job`, `cli`, `estimate`, `metrics`, `plan`, `queue_text`, `sampler`, `service`, `starts`, `store`, `waiters` |
-| `ledger` | `api`, `append`, `archive`, `busy`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `items`, `merge`, `merge_view`, `notices`, `outcomes`, `places`, `progress`, `project_history`, `project_lines`, `query_views`, `question_cmds`, `records`, `replay`, `revisions`, `script_actions`, `seen`, `similar`, `stats`, `statuses`, `store`, `task_cmds`, `timing`, `token_sums`, `views` |
+| `jobqueue` | `agent`, `agent_care`, `agent_job`, `cli`, `estimate`, `machine_runs`, `metrics`, `plan`, `queue_text`, `sampler`, `service`, `starts`, `store`, `waiters` |
+| `ledger` | `access`, `api`, `append`, `archive`, `busy`, `chat`, `database`, `entries`, `field_cmds`, `format`, `history`, `host`, `imports`, `item_facts`, `items`, `legacy`, `merge`, `merge_view`, `notices`, `outcomes`, `places`, `progress`, `project_history`, `project_lines`, `query_views`, `question_cmds`, `question_paths`, `question_pictures`, `question_review`, `question_topics`, `question_wire`, `records`, `replay`, `revisions`, `script_actions`, `seen`, `similar`, `stats`, `statuses`, `store`, `task_cmds`, `task_trace`, `timing`, `token_sums`, `topic_files`, `views`, `wire` |
 | `pluginhost` | `drift`, `facade`, `loader`, `names` |
 | `project` | `agent_env`, `config`, `folders`, `names`, `record`, `registry`, `settings` |
-| `providers` | `compact_advice`, `detection`, `discovery`, `environment`, `facade`, `files`, `limits`, `models`, `protocol`, `registry`, `transcripts`, `view` |
+| `providers` | `aider`, `base`, `claude`, `cline`, `compact_advice`, `compat`, `copilot`, `cursor`, `detection`, `discovery`, `environment`, `facade`, `files`, `gemini`, `gpt`, `kimi`, `kiro`, `limits`, `models`, `ollama`, `opencode`, `protocol`, `registry`, `transcripts`, `view`, `windsurf` |
 | `readers` | `base`, `c`, `cfamily`, `cmake`, `cmdfile`, `cpp`, `csharp`, `css`, `dart`, `data`, `declared`, `docker`, `elixir`, `generic`, `go`, `gradle`, `graphql`, `groovy`, `haskell`, `htmltags`, `java`, `java_receivers`, `javascript`, `jsondata`, `kotlin`, `line`, `lua`, `make`, `mapping`, `markdown`, `markup`, `perl`, `php`, `plain`, `powershell`, `props`, `protobuf`, `python`, `python_receivers`, `r`, `ruby`, `rust`, `scala`, `scan`, `shell`, `sql`, `swift`, `syntax`, `terraform`, `typescript`, `yaml` |
 | `search` | `calls`, `catalog`, `code_search`, `copy_index`, `data_index`, `doc_consolidate`, `doc_exclusions`, `doc_hybrid`, `doc_keywords`, `doc_search`, `file_words`, `grep_hint`, `grep_words`, `helper_llm`, `ignored`, `index_use`, `index_watch`, `log_config`, `log_index`, `log_readers`, `log_search`, `log_words`, `method_tree`, `moved`, `paths`, `places`, `queries`, `rg_ignore`, `scan_pool`, `smk_scan_worker`, `vector_share`, `walked` |
 | `session` | `agent_asks`, `agent_commands`, `batching`, `chats`, `detach`, `disk_guard`, `docs_first`, `file_locks`, `git_commit`, `git_gate`, `git_repos`, `guarded`, `handover`, `home`, `hook_calls`, `identity`, `inbox`, `keepawake`, `leases`, `listener`, `locking`, `master_lock`, `moot`, `note_check`, `observations`, `processes`, `running`, `script_runs`, `self_compact`, `server_client`, `server_guard`, `services`, `shared_queue`, `shell_commands`, `tier_notice`, `work_zone`, `write_places` |
-| `upkeep` | `agent_completion`, `archiver`, `backup_index`, `doc_consolidate`, `ignored_values`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `next_version`, `nudges`, `perf`, `query`, `recurring_nudges`, `side_cleanup`, `facts`, `batch`, `batch_check`, `batch_fit`, `batch_run`, `batch_review`, `findings`, `disk_use`, `job_done` |
-| `usage` | `cache_ttl`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `reporting`, `session_roles`, `session_stats` |
+| `upkeep` | `agent_completion`, `archiver`, `backup_index`, `batch`, `batch_check`, `batch_fit`, `batch_review`, `batch_run`, `disk_use`, `doc_consolidate`, `facts`, `feedback_ledger`, `findings`, `handover_render`, `ignored_values`, `job_done`, `maintenance`, `maintenance_files`, `maintenance_indexes`, `next_version`, `nudges`, `perf`, `query`, `question_topics`, `recurring_nudges`, `side_cleanup`, `system_optimisations` |
+| `usage` | `agent_metadata`, `cache_ttl`, `context_tuning`, `model_feedback`, `model_quality`, `provider_quota`, `provider_self_test`, `reporting`, `run_history`, `session_roles`, `session_stats` |
 
 </details>
 
@@ -87,7 +99,7 @@ The CLI and entry scripts print the diagnostic when present and exit with that s
 
 1. Running `master.py t-add --title "Review" "Check the draft"` installs the loader. During CLI startup, `smk.session.home` loads the provider registry and calls `smk.project.build(KIT_DIR)`.
 2. `smk.cli.main` looks up the built-in command in [`table.py`](session-master-kit/smk/cli/table.py). Each row names the handler, usage, help and options. Plugins register commands separately in `smk.pluginhost.loader.PLUGIN_CMDS`. Built-in names are reserved.
-3. `smk.cli.item_commands.cmd_t_add` calls `smk.ledger.task_cmds.t_add` through `ledger.py`. In ledger mode, `smk.ledger.append` assigns the task ID under lock and atomically replaces the ledger with the new event included. The handler then refreshes the task view.
+3. `smk.cli.item_commands.cmd_t_add` calls `smk.ledger.task_cmds.t_add` through `smk.ledger.access`. In ledger mode, `smk.ledger.append` assigns the task ID under lock and atomically replaces the ledger with the new event included. The handler then refreshes the task view.
 
 ## Process ownership
 
@@ -101,11 +113,11 @@ publishes the accepted record. A retired server compares its generation before c
 
 ## Foreground agent jobs
 
-`agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID. What differs between hosts (default runtime, ground rule lines, settings of a job in an added project's folder, files of an earlier launcher, quota refusals) is asked of the provider object; the launcher compares no provider names.
+`smk/agents/agent_run.py` holds a per-job lock across launch and queued follow-ups. `smk/agents/launch.py` resolves task links and kind tiers, checks working-copy paths and quota, and imports earlier session metadata. The launcher writes the run ID and owner under the registry lock before spawning the worker. Later updates must match that run ID. What differs between hosts (default runtime, ground rule lines, settings of a job in an added project's folder, files of an earlier launcher, quota refusals) is asked of the provider object; the launcher compares no provider names.
 
 `smk/agents/state.py` resolves a registry attempt for the CLI, dashboard, watchdog and task loop. The worker PID and start time identify execution. The owner and launcher identify responsibility. `smk/session/observations.py` maintains short-lived heartbeat and wait files keyed by job and run ID. The leased task loop writes a fenced verification snapshot in the task progress plugin's state folder. Readers never refresh the stamp.
 
-`providers/base.py` defines the foreground provider contract. Adapters declare the startup protocol, session key and output files, resolve the executable and sandbox, and build the launch and resume arguments. `providers/gpt.py` reads the Codex startup header and command log. `providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
+`smk/providers/base.py` defines the foreground provider contract. Adapters declare the startup protocol, session key and output files, resolve the executable and sandbox, and build the launch and resume arguments. `smk/providers/gpt.py` reads the Codex startup header and command log. `smk/providers/gemini.py` validates each JSON response, checks conversation identity and combines usage across attempts. Both use the process group operations in `smk/base/platform_compat.py`. A monotonic deadline covers worker startup and execution, including automatic continuations.
 
 The launcher stages the exit record in the registry before appending it to history. Recovery checks the run ID before retrying an interrupted append. Each invocation appends one row to `agent-runs.jsonl` under the registry lock. With the record, `smk/agents/test_changes.py` warns when a `*.patch` of the run deletes an existing test or takes assert lines or test cases out of it and no brief of the job (`brief*.md`, `brief_path`) names it. A queued follow-up receives a new run ID and keeps the session ID. After the queue drains, the launcher releases its claim and passes successful final records to `smk/agents/results.py`. This path leaves the work folder available for inspection and resume.
 
@@ -121,9 +133,11 @@ A coding agent keeps its state in files (brief, changed code, tests), so its suc
 ## Providers and hooks
 
 `kit_loader.providers(KIT_DIR)` loads `providers/__init__.py` once per kit folder per process.
-It exposes the registry from `smk/providers/`. The registry loads `providers/base.py` and each
-`providers/<id>.py` by path. Provider instances use `self.P` to access shared helpers.
-The adapter files in `providers/` are `aider.py`, `claude.py`, `cline.py`, `copilot.py`, `cursor.py`, `gemini.py`,
+This entry exposes the registry in `smk/providers/`. Each adapter imports `Provider` from `.base`
+and uses `self.P` to access shared helpers. Imports of `providers.<id>` and `smk.providers.<id>`
+share a module. The registry still runs files at `providers/<id>.py` for older extensions.
+A second kit folder uses relative imports in its own provider package.
+The adapter files in `smk/providers/` are `aider.py`, `claude.py`, `cline.py`, `copilot.py`, `cursor.py`, `gemini.py`,
 `gpt.py`, `kimi.py`, `kiro.py`, `ollama.py`, `opencode.py` and `windsurf.py`.
 
 For hook commands without extra arguments, `master.py` uses its `HOOKS` map and a short lock timeout.
@@ -175,7 +189,7 @@ kept 300 s per request id, input hash and project, so a retried call runs once. 
 a value of several lines stays one value; a call without a readable environment is refused and never runs with the server's own.
 The hook process is started in the zone `UTC0` and each child takes its caller's zone: on macOS a process that had loaded a zone file
 would leave its forked children reading that file again at every local time conversion.
-[`hook_client.py`](session-master-kit/hook_client.py) is the fallback when curl or the
+[`hook_client.py`](session-master-kit/hook_client.py) runs [the fallback client](session-master-kit/smk/hooks/hook_client.py) when curl or the
 server is missing: it starts the server, retries, then runs guards here, queues record-keeping hooks in the waiting folder and
 answers nothing for the rest. `HOOKS`, `GUARDS` and `QUEUED` in [`smk/session/hook_calls.py`](session-master-kit/smk/session/hook_calls.py) are the one table of hook names.
 
@@ -186,6 +200,13 @@ It holds the master lock, inbox and agent registry. A new claim advances the fen
 The [ledger](INSTRUCTIONS.md#ledger) defaults to `docs/ledger.jsonl` in the project (a first install [puts it below `docs/tasks/`](INSTRUCTIONS.md#ledger)). Each accepted command writes one ordered JSON object.
 `put` contains the complete replacement values of the records that changed. For example, an answer updates the question summary
 and adds a turn. A handling receipt names that turn. Task dependencies, progress and run measurements have independent keys.
+
+Line version 3 uses `schema: 1` on each replacement. The reader preserves version 2 values. A task and its initial
+`T7/body` share a revision. Subsequent revisions reuse the body until the text changes. Dependencies are typed objects.
+The cache and snapshots retain the raw values and their revision numbers. Views join task text, restore omitted null
+progress fields and derive identifiers from keys. A prompt reference such as `Q8/1@10` identifies a turn and its last
+replacement revision. A chosen ID belongs to that version. Attachments and scripts use SHA-256 digests.
+Unknown versions block writes. Stop all older processes before updating because the SQLite format number stays unchanged.
 
 Writers validate permissions and current revisions under the project lock before appending to the active file. At 4 MiB the next
 writer seals the segment in `ledger.jsonl.history/` and verifies a snapshot before starting the next segment. Keep this folder
@@ -225,7 +246,7 @@ Facts (`smk/upkeep/facts.py`): the task loop (`smk/upkeep/maintenance.py`) colle
 
 | Extension | Implementation |
 |---|---|
-| [Provider](INSTRUCTIONS.md#how-to-add-a-provider) | Add `providers/<id>.py` and register the ID in `PROVIDERS` in [`registry.py`](session-master-kit/smk/providers/registry.py) |
+| [Provider](INSTRUCTIONS.md#how-to-add-a-provider) | Add `smk/providers/<id>.py` and register the ID in `PROVIDERS` in [`registry.py`](session-master-kit/smk/providers/registry.py) |
 | [Built-in reader](INSTRUCTIONS.md#how-to-add-a-reader) | Add a module in `smk/readers/` and its instance to `READERS` in [`__init__.py`](session-master-kit/smk/readers/__init__.py) |
 | Built-in command | Add a handler, a row in `smk/cli/table.py` and help in `smk/cli/helptext.py` |
 | Hook behavior | Edit the event handler in `smk/hooks/` |

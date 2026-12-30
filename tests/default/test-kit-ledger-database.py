@@ -127,6 +127,10 @@ class Database(unittest.TestCase):
 		self.dir = Path(scratch.name)
 		self.path = self.dir / "ledger.jsonl"
 		self.db = str(self.dir / "state" / "ledger.sqlite")
+		import ledger_fixture
+		legacy = patch.object(R, "entry", ledger_fixture.legacy)
+		legacy.start()
+		self.addCleanup(legacy.stop)
 		self.meta = dict(by="master", project="home", ts="2026-01-02T01:00:00Z")
 		patcher = patch.object(R, "database_for", lambda path: self.db)
 		patcher.start()

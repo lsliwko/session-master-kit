@@ -8,6 +8,8 @@ import threading
 import time
 from contextlib import contextmanager
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base.errors import KitError
 from smk.agents import status_files
 from smk.project import folders, registry
@@ -19,7 +21,8 @@ def own_folders(extra=()):
 	"""Folders whose processes belong to this project: the project, its state folder, the work-folder root of its agents, its working
 	copies (copies.json) and EXTRA."""
 	try:
-		copies = [e.get("path") for e in _submod("copies").read_registry().values() if isinstance(e, dict)]
+		from smk.copies import copies as copies_module
+		copies = [e.get("path") for e in for_master(copies_module, _submod).read_registry().values() if isinstance(e, dict)]
 	except Exception:
 		copies = []
 	registered = [r["folder"] for k, r in home.PROJECTS.rows.items() if k != "home"] if home.PROJECTS else []
@@ -29,7 +32,8 @@ def own_folders(extra=()):
 def project_folders(key):
 	"""Folders that belong to the registered project KEY alone: its own folder and the working copies made from it."""
 	try:
-		copies = [e for e in _submod("copies").read_registry().values() if isinstance(e, dict)]
+		from smk.copies import copies as copies_module
+		copies = [e for e in for_master(copies_module, _submod).read_registry().values() if isinstance(e, dict)]
 	except Exception:
 		copies = []
 	return [home.PROJECTS.folder(key)] + [e["path"] for e in copies if isinstance(e.get("path"), str) and isinstance(e.get("source"), str)
@@ -260,7 +264,8 @@ def remove_work_dir(path, root=None, job=None, guard=None):
 	text = _dir_size_text(rp)
 	with ExitStack() as locks:
 		try:
-			saved = _submod("job_results").save(job or os.path.basename(rp), rp, locks, copy_only=copy_only)
+			from smk.agents import job_results
+			saved = for_master(job_results, _submod).save(job or os.path.basename(rp), rp, locks, copy_only=copy_only)
 		except Exception as ex:
 			return f"work dir kept (results save failed: {ex}): {path}"
 		try:
@@ -308,15 +313,15 @@ def keep_jobs(known_jobs=(), strict=False, all_folders=True):
 					pass
 	keep = {}
 	try:
-		opn = _submod("ledger").q_load()[1]
-		threads, author = _submod("ledger").conversations()
+		opn = access.current(_submod).q_load()[1]
+		threads, author = access.current(_submod).conversations()
 		opn.extend(block for n, block in author.items() if threads[n]["turn"] != "closed")
 	except Exception:
 		if strict:
 			raise
 		opn = []
 	for e in opn:
-		qn = "Q%d" % _submod("ledger").q_num(e)
+		qn = "Q%d" % access.current(_submod).q_num(e)
 		names = set(_JOB_DATED.findall(e))
 		# Only test boundaries for literal hits.
 		names |= {k for k in known if k in e and re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", e)}

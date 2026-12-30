@@ -54,7 +54,7 @@ class Routes(unittest.TestCase):
 		self.assertEqual(detail["blocking_tasks"], [1])
 		self.assertEqual(listed["blocking_tasks"], [1])
 		self.call("POST", "/tasks/1/start", {}, 409)
-		self.call("POST", "/questions/1/answer", {"answer": "a"})
+		self.call("POST", "/questions/1/answer", {"answer": "a", "revision": detail["revision"], "prompt": detail.get("prompt"), "chosen": None})
 		self.assertFalse(self.call("GET", "/questions/1")["open"])
 		self.assertEqual(self.call("GET", "/tasks/1")["state"], "idle")
 
@@ -195,7 +195,7 @@ class Routes(unittest.TestCase):
 		])
 		self.assertEqual(reply, saved)
 		self.assertEqual(self.call("GET", route), saved)
-		self.assertEqual(json.loads(Path(self.client.api._view_path()).read_text()), saved)
+		self.assertEqual(json.loads(Path(self.client.api._view_path()).read_text()), dict(saved, schema=1))
 
 	def test_view_settings_reject_empty_and_invalid_only_patches(self):
 		"""Rejected-only writes preserve the file, and a non-object body is a bad request."""

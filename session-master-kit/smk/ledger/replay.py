@@ -4,14 +4,8 @@ import re
 import time
 from smk.base.errors import KitError
 from smk.base import timefmt
-from smk.ledger import host
-from smk.ledger import store
-from smk.ledger import entries
+from smk.ledger import host, store, entries, format, timing, token_sums, item_facts
 from smk.ledger.entries import _with_topic
-from smk.ledger import format
-from smk.ledger import timing
-from smk.ledger import token_sums
-from smk.ledger import item_facts
 from smk.ledger.item_facts import _answer_records, continuous_questions  # noqa: F401
 from smk.ledger.merge_view import _follow_merge, _link_lines, _merged_threads
 from smk.ledger.statuses import PRERELEASE_STATUS, POSTRELEASE_STATUS, WAIT_STATUS, is_paused, is_prerelease, is_postrelease, wait_reason, is_held
@@ -19,7 +13,7 @@ from smk.ledger.statuses import PRERELEASE_STATUS, POSTRELEASE_STATUS, WAIT_STAT
 
 def question_threads(events):
 	"""Return messages, topic and turn by Q number. Edits advance the revision without adding a message."""
-	threads, raw_answers = {}, {}
+	threads, raw_answers, legacy_prompts = {}, {}, {}
 	answers = _answer_records(events)
 	projects = host.up("PROJECTS")	# once: the lookup through the host is too slow for every event
 	for order, ev in enumerate(events):
@@ -116,6 +110,12 @@ def question_threads(events):
 				if "handled" in old:
 					old["reopened"] = True
 		message = {"side": side, "time": stamp or ev.get("asked") or ev.get("date") or "", "text": text}
+		if side == "master" and "_prompt" in ev and "proposed_answers" not in ev and "_attachments" not in ev:
+			legacy_prompts[n] = ev["_prompt"]
+		elif side == "master" and "_prompt" in ev:
+			legacy_prompts.pop(n, None)
+			thread.update(prompt=ev["_prompt"], proposed_answers=ev.get("proposed_answers", []), default=ev.get("_default_id"))
+			message.update(proposed_answers=thread["proposed_answers"])
 		if side == "master" and item_facts.asked(ev):
 			message["asks"] = True
 		if side == "master" and ev.get("no_answer"):
@@ -164,14 +164,15 @@ def question_threads(events):
 	for n in item_facts.plain_approvals(events) & threads.keys():
 		threads[n]["approval"] = False
 	_merged_threads(threads, events)
+	for n, prompt in legacy_prompts.items():
+		if threads[n].get("merge"):
+			threads[n]["prompt"] = prompt
 	return threads
-
 
 def _transcript(thread):
 	"""Indent even field-like message lines so they cannot change the Markdown structure."""
 	return "- Conversation:\n" + "".join("  %s %s\n    %s\n" % (
 		m["side"].title(), m["time"], entries._message_lines(m["text"], "    ")) for m in thread["messages"])
-
 
 def _with_question_fields(block, fields):
 	"""Apply only supplied title, project, prompt and default fields to a question view."""
@@ -185,8 +186,8 @@ def _with_question_fields(block, fields):
 		if not replaced:
 			block = item_facts._insert_after_status(block, [line])
 	if "default" in fields:
-		line = f"- Default (OK =): {fields['default']}\n" if fields["default"] else ""
-		block, replaced = re.subn(r"(?m)^- Default \(OK =\):.*\n?", lambda m: line, block, count=1)
+		line = "- Default (OK =): " + entries._message_lines(fields["default"]) + "\n" if fields["default"] else ""
+		block, replaced = re.subn(r"(?m)^- Default \(OK =\):.*(?:\n[ \t].*)*\n?", lambda m: line, block, count=1)
 		if line and not replaced:
 			with_default = block.replace("\n- Status:", "\n" + line + "- Status:", 1)
 			block = with_default if with_default != block else block + line
@@ -253,7 +254,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 						refs.remove(ref)
 					elif announced is not None:
 						announced.discard(tid)
-		if kind == "t" and ev.get("event") == "merge" and ev.get("kind") == "q":
+		if kind == "t" and ev.get("event") == "merge" and ev.get("kind") == "q" and not ev.get("_edge"):
 			_follow_merge(waits, int(ev["id"]), int(ev["into"]), have_answer)
 		if ev.get("event") == "watermark" or ev.get("kind") != kind:
 			continue
@@ -538,7 +539,9 @@ def _open_numbers(events, blocks, state, waits, question_view=None):
 	now = time.time()
 	shut = {ref for refs, _, _ in waits.values() for ref in refs if ref[0] == "Q" and ref in known and ref not in questions}
 	threads = question_threads(events) if shut else {}
-	held = {ref for ref in shut if item_facts.unanswered(threads, int(ref[1:])) or item_facts.refused(threads, int(ref[1:]))}
+	questions.update(ref for ref in shut if threads.get(int(ref[1:]), {}).get("local_turn") == "author")
+	held = set()
+	held |= {ref for ref in shut if item_facts.unanswered(threads, int(ref[1:])) or item_facts.refused(threads, int(ref[1:]))}
 
 	def is_open(ref, completed=()):
 		"""True while the referenced item, job, action, date or version is outstanding."""

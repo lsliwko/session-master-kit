@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 
+from smk.base.binding import for_master
 from smk.dashboard import revision
 from smk.dashboard import api_actions
 from smk.dashboard import api_core
@@ -42,7 +43,8 @@ def _ledger_target(file_id):
 	path = os.path.abspath(shared.ledger.ledger_path())
 	if file_id != snapshot_live.ledger_file(path)["id"]:
 		raise ValueError("Unknown ledger")
-	return shared.submod("question_paths").QuestionPaths(shared.M.PROJECT).preview_path(path, regular_only=True)
+	from smk.ledger import question_paths
+	return for_master(question_paths, shared.submod).QuestionPaths(shared.M.PROJECT).preview_path(path, regular_only=True)
 
 
 def post_ledger_snapshot(ctx, body, file_id, handler=None):
@@ -71,7 +73,8 @@ def post_ledger_snapshot(ctx, body, file_id, handler=None):
 
 def get_ledger_file(handler, query, file_id):
 	"""Stream only the configured active file, bounded to its size at open."""
-	paths = shared.submod("question_paths")
+	from smk.ledger import question_paths
+	paths = for_master(question_paths, shared.submod)
 	headers = {"Cross-Origin-Resource-Policy": "same-origin"}
 	with contextlib.ExitStack() as stack:
 		try:

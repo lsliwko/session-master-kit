@@ -166,9 +166,9 @@ def report(source, named):
 
 
 def _listed(key):
-	"""[(job, change)] of the changes of project KEY that are on a batch and not installed, the oldest batch first."""
+	"""[(job, change)] of the changes of project KEY that are on a batch still open for installation, the oldest batch first."""
 	record = batch.read()["batches"]
-	found = {c["job"]: c for n in sorted(record, key=int) if record[n]["project"] == key and record[n]["state"] != "installed"
+	found = {c["job"]: c for n in sorted(record, key=int) if record[n]["project"] == key and record[n]["state"] not in ("installed", "closed")
 	         for c in record[n]["changes"]}
 	return list(found.items())
 
@@ -204,7 +204,7 @@ def _digest(path):
 def loop_lines():
 	"""Lines of the task loop: the report of each project whose listed patch files changed, when there is something to act on."""
 	path = os.path.join(home.STATE, "batch-fit.json")
-	keys = {b["project"] for b in batch.read()["batches"].values() if b["state"] != "installed"}
+	keys = {b["project"] for b in batch.read()["batches"].values() if b["state"] not in ("installed", "closed")}
 	out = []
 	for key in sorted(keys):
 		named = _listed(key)

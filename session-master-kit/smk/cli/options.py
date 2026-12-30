@@ -3,6 +3,7 @@ import os
 import re
 import sys
 
+from smk.ledger import access
 from smk.base.choices import BEFORE, labelled_options, own_words
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
@@ -21,9 +22,9 @@ def _labelled(text):
 
 
 def q_options(text):
-	"""{letter: option text} from "(a) ... (b) ..." in a question (first line of each option, max 70 chars)."""
+	"""{letter: option text} from "(a) ... (b) ..." in a question (first line of each option)."""
 	out = _labelled(text)
-	return {letter: words[:70] for letter, words in out.items()} if len(out) >= 2 else {}
+	return out if len(out) >= 2 else {}
 
 
 # An option which only invites free text is no answer: the text field is always there.
@@ -54,20 +55,21 @@ def q_ok(e):
 	d = q_default(e)
 	if d:
 		return "OK = " + d
-	if q_options(_submod("ledger")._question_text(e)):
+	if q_options(access.current(_submod)._question_text(e)):
 		return "OK = ? (options, no default: ask for the letter)"
 	return ""
 
 
 def q_note(nums):
 	"""Short text for a demo turn log: per question its options and what OK means."""
-	head, opn, ans = _submod("ledger").q_load()
+	ledger = access.current(_submod)
+	head, opn, ans = ledger.q_load()
 	parts, evs = [], []
 	for n in nums:
-		e = next((x for x in opn if _submod("ledger").q_num(x) == n), None)
+		e = next((x for x in opn if ledger.q_num(x) == n), None)
 		if not e:
 			continue
-		o = q_options(_submod("ledger")._question_text(e))
+		o = q_options(ledger._question_text(e))
 		d = q_default(e)
 		letters = "/".join("(%s)" % k for k in sorted(o))
 		part = ""
@@ -79,9 +81,9 @@ def q_note(nums):
 			parts.append(part)
 			evs.append({"kind": "q", "id": n, "event": "note", "text": part})
 	print(" | ".join(parts))
-	if evs and _submod("ledger").ledger_mode():
+	if evs and ledger.ledger_mode():
 		try:
-			_submod("ledger").ledger_append(evs)
+			ledger.ledger_append(evs)
 		except (KitError, SystemExit):
 			pass	# a non-master session may print the note; only the master records it
 

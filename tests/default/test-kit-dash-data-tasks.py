@@ -118,7 +118,7 @@ def test_api_task_loop_status_and_hints():
 	ledger = F.ENV["MASTER_LEDGER_FILE"]
 	with open(ledger, encoding="utf-8") as f:
 		events = [json.loads(line) for line in f]
-	next(e["put"]["T1"] for e in events if "T1" in e["put"])["text"] += "\nFiles: shared.py"
+	next(e["put"]["T1/body"] for e in events if "T1/body" in e["put"])["text"] += "\nFiles: shared.py"
 	tasks = "".join(json.dumps(e) + "\n" for e in events)
 	for limit, label in ((0, "no limit"), (2, "2")):
 		with F.changed_files({config: json.dumps(dict(F.CONFIG, task_loop={"max_parallel": limit, "require_quota": False})),

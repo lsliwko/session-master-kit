@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "session-master-kit"))
@@ -114,14 +115,14 @@ class EmbeddingQueue(unittest.TestCase):
 		"""Detect a published answer and archived question without consuming an incomplete line."""
 		from smk.ledger import records, revisions
 		state = revisions.State()
-		add = records.command(state, [dict(kind="q", event="add", id=7, title="Question", text="What?")])
+		add = records.command(state, [dict(kind="q", event="add", id=7, title="Question", text="What?")], staged=True)
 		state.apply(add)
 		self.path.write_bytes(revisions.encode(add))
 		cursor, ids = queue._changes(None)
 		self.assertFalse(ids)
-		answer = records.command(state, [dict(kind="q", event="answer", id=7, text="Response")])
+		answer = records.command(state, [dict(kind="q", event="answer", id=7, text="Response")], staged=True)
 		state.apply(answer)
-		archive = revisions.entry(state, by="test", project="home", ts="2026-12-01",
+		archive = legacy(state, by="test", project="home", ts="2026-12-01",
 		                          op="archive", put={"archive/Q2": {"project_id": "home"}})
 		with self.path.open("ab") as file:
 			file.write(revisions.encode(answer) + revisions.encode(archive)[:-5])

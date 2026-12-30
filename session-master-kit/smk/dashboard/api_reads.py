@@ -4,24 +4,12 @@ import re
 import time
 import urllib.parse
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.base.errors import KitError
-from smk.dashboard import actions_questions
-from smk.dashboard import api_core
-from smk.dashboard import api_panels
-from smk.dashboard import api_views
-from smk.dashboard import kit_update
-from smk.dashboard import machine
-from smk.dashboard import metrics_sqlite, panel_clock
-from smk.dashboard import provider_limits
-from smk.dashboard import questions
-from smk.dashboard import render
-from smk.dashboard import settings
-from smk.dashboard import shared
-from smk.dashboard import snapshot
-from smk.dashboard import snapshot_live
-from smk.dashboard import task_tokens
-from smk.dashboard import tasks
+from smk.dashboard import actions_questions, api_core, api_panels, api_views
+from smk.dashboard import kit_update, machine, metrics_sqlite, panel_clock, provider_limits
+from smk.dashboard import questions, render, settings, shared, snapshot, snapshot_live, task_tokens, tasks
 from smk.ledger import items, records, revisions
 from smk.session import server_client
 from smk.upkeep import perf
@@ -239,7 +227,8 @@ def get_task(_ctx, _query, tid):
 			archived = shared.ledger.archived_questions(missing)
 			task = dict(task, archived_question_projects={str(n): shared.ledger.q_field(b, "Project ID") or shared.ledger.q_field(b, "Project") or api_panels._repo_name() for n, b in archived.items()})
 	try:
-		trace = shared.submod("task_trace").trace(int(task.get("id")))
+		from smk.ledger import task_trace
+		trace = for_master(task_trace, shared.submod).trace(int(task.get("id")))
 	except Exception:
 		trace = None
 	task = {k: v for k, v in task.items() if k != "beyond_recent"}	# a mark of the list
@@ -284,7 +273,8 @@ def _question_paths(thread):
 	if registry and project_id not in registry.rows:
 		return None
 	project = registry.folder(project_id) if registry else shared.M.PROJECT
-	return shared.submod("question_paths").QuestionPaths(project)
+	from smk.ledger import question_paths
+	return for_master(question_paths, shared.submod).QuestionPaths(project)
 
 
 def get_question_scripts(_ctx, _query, qid):
@@ -308,6 +298,8 @@ def get_question(_ctx, query, qid):
 	q["master_replied"] = thread.get("master_replied", False)
 	q.update({key: thread[key] for key in ("starter", "chat", "turn", "messages", "revision", "bookmarked", "exchange_count", "answer_handled", "read", "author_wrote")})
 	q.update(questions._info(thread))
+	q.update(questions.offered(thread))
+	q["messages"] = [{k: v for k, v in msg.items() if k != "proposed_answers"} for msg in thread["messages"]]
 	if "decision_export" in thread:
 		q["decision_export"] = thread["decision_export"]
 	for key in ("closure", "closure_days"):	# explicit marker of a q-done or automatic close; absent otherwise
@@ -336,7 +328,7 @@ def get_question(_ctx, query, qid):
 	options = []
 	if not q["approval"] and not q.get("info") and (is_open or (q["turn"] == "answered" and q["chat"])):
 		prompt = q["question"] if is_open else [m for m in q["messages"] if not m.get("notice")][-1]["text"]
-		options = questions.question_options(prompt)
+		options = questions.options_for(q, prompt)
 		if not options and not q["default"]:
 			options = ["OK"]
 	cli = ""
@@ -352,6 +344,8 @@ def get_question(_ctx, query, qid):
 		q["messages"] = merged
 	if "merged_into" in thread:
 		is_open, options, q["choices"] = False, [], questions.merged_choices(q)
+		if thread.get("merge"):
+			q.update(merge=thread["merge"], turn=thread["local_turn"])
 	return dict(q, open=is_open, archived=bool(thread.get("archived")), can_bookmark=can_bookmark, can_set_project=can_edit,
 	            can_edit_title=can_edit,
 	            has_pictures=bool(found), pictures=pictures, earlier_pictures=earlier, earlier_picture_count=len(earlier),
@@ -365,7 +359,8 @@ def get_question_picture(_ctx, query, qid, index):
 		for row, path in shared.ledger.q_picture_entries(block):
 			if row["index"] == int(index) and row["available"]:
 				try:
-					return shared.submod("question_pictures").read(path)
+					from smk.ledger import question_pictures
+					return for_master(question_pictures, shared.submod).read(path)
 				except (OSError, ValueError):
 					break
 	raise api_core.ApiError(404, "not_found", "This picture no longer exists or is unavailable.")
@@ -389,7 +384,8 @@ def get_question_file(_ctx, query, qid):
 	reference = values[0]
 	thread = {}
 	_find_question(qid, thread)
-	paths = shared.submod("question_paths")
+	from smk.ledger import question_paths
+	paths = for_master(question_paths, shared.submod)
 	if not any(reference == candidate for msg in thread["messages"]
 	           for _, _, _, candidate in paths.references(msg["text"])):
 		return 404, b"This path is not in the question.\n", paths.PREVIEW_TEXT
@@ -415,7 +411,8 @@ def post_question_open_path(ctx, body, qid, handler=None):
 		raise api_core.ApiError(400, "bad_request", "expected server_id and a path reference")
 	thread = {}
 	_find_question(qid, thread)
-	paths = shared.submod("question_paths")
+	from smk.ledger import question_paths
+	paths = for_master(question_paths, shared.submod)
 	if not any(reference == candidate for msg in thread["messages"]
 	           for _, _, _, candidate in paths.references(msg["text"])):
 		raise api_core.ApiError(404, "not_found", "This path is not in the question.")
@@ -488,7 +485,8 @@ def get_inbox(_ctx, query):
 
 def get_agent_messages(_ctx, query, name):
 	"""Return the forwarding policy and history for one run, including after completion."""
-	data = shared.submod("agent_messages").detail(urllib.parse.unquote(name), query.get("run_id", [None])[0])
+	from smk.agents import agent_messages
+	data = for_master(agent_messages, shared.submod).detail(urllib.parse.unquote(name), query.get("run_id", [None])[0])
 	if not data:
 		raise api_core.ApiError(404, "not_found", "Unknown agent run.")
 	return data
@@ -503,7 +501,8 @@ def post_agent_message(_ctx, body, name):
 	if not data["running"] or any(body[k] != data[k] for k in ("run_id", "mode")):
 		raise api_core.ApiError(409, "conflict", "Agent changed or stopped. Reopen its details before sending.")
 	status, result = api_core._result(*actions_questions._agent_message_write(job, body), status=201)
-	return status, dict(result, **shared.submod("agent_messages").detail(job, body["run_id"]))
+	from smk.agents import agent_messages
+	return status, dict(result, **for_master(agent_messages, shared.submod).detail(job, body["run_id"]))
 
 
 def get_agent_output(_ctx, _query, name):

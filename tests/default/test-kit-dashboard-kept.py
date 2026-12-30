@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
 
 ROOT = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir() else Path(__file__).resolve().parents[2]
@@ -95,7 +96,7 @@ class Ledger(Scratch):
 			self.scope(patched)
 
 	def publish(self, put):
-		revisions.publish(str(self.path), op="test", by="test", project="home", ts="2026-01-01T00:00:00+00:00", put=put)
+		revisions.publish(str(self.path), legacy(revisions.load(str(self.path)), op="test", by="test", project="home", ts="2026-01-01T00:00:00+00:00", put=put))
 
 	def task(self, n, title="a"):
 		self.publish({"T%d" % n: {"title": title, "order": [n, 0]}})

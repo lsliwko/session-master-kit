@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 
+from smk.ledger import access
 from smk.agents import registry
 from smk.agents import status_files
 from smk.session import home
@@ -167,14 +168,15 @@ def tier_question_lines():
 	settings = P.saved_settings(home.STATE, home.CONFIG)
 	saved = [p for p in dict.fromkeys(settings.get("enabled_providers") or []) if p in P.PROVIDERS]
 	enabled = [processes.session_provider() or P.DEFAULT_PROVIDER] if settings.get("follow_master_only", True) or not saved else saved
-	_, opn, ans = _submod("ledger").q_load()
+	ledger = access.current(_submod)
+	_, opn, ans = ledger.q_load()
 	for pid in enabled:
 		gaps = P.tier_gaps(pid, home.CONFIG, settings)
 		if not gaps:
 			continue
 		key = "tier-models:%s:%s" % (pid, ",".join(gaps))
 		prefix = "tier-models:%s:" % pid
-		if any(_submod("ledger").q_field(e, "Where").startswith(prefix) for e in opn) or any(_submod("ledger").q_field(e, "Where") == key for e in ans):
+		if any(ledger.q_field(e, "Where").startswith(prefix) for e in opn) or any(ledger.q_field(e, "Where") == key for e in ans):
 			continue
 		cur = P.model_tiers(home.CONFIG, settings).get(pid) or {}
 		rec = "; ".join("%s=%s" % (t, m or "no listed model fits") for t, m in gaps.items())
@@ -182,5 +184,6 @@ def tier_question_lines():
 		text = ("Provider %s has no usable model for tier(s) %s. Which models should it use? (a) use the recommendation: %s; "
 		        "(b) keep the current names: %s. To apply (a) set model_tiers.%s in session-master-config.json or in the dashboard "
 		        "Providers settings; nothing is set automatically." % (pid, ", ".join(gaps), rec, now, pid))
-		_submod("ledger").q_add(text, board=pid, where=key, title="Model tiers for %s: %s" % (pid, ", ".join(gaps)),
+		ledger.q_add(text, board=pid, where=key, title="Model tiers for %s: %s" % (pid, ", ".join(gaps)),
+		      proposed_answers=[dict(id="a", text="use the recommendation: " + rec), dict(id="b", text="keep the current names: " + now)],
 		      default="a" if all(gaps.values()) else "b")

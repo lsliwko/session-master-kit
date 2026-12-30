@@ -192,6 +192,25 @@ def post_question_action(_ctx, body, qid, action):
 		raise api_core.ApiError(409, "conflict", "Question changed. Read the latest messages before sending.")
 	if q.get("merged_into"):
 		raise api_core.ApiError(409, "conflict", f"Q{q['id']} was merged into Q{q['merged_into']}: write there.")
+	if action in ("answer", "review") and "owner" in body:
+		owner = body["owner"]
+		link = {"prompt", "root", "owner", "revision", "other_revision"}
+		fields = set(body) - link
+		if (not link <= body.keys() or any(type(body[k]) is not int for k in ("owner", "root", "other_revision"))
+		        or action == "answer" and (fields != {"answer", "chosen"} or body["chosen"] is not None and not isinstance(body["chosen"], str))
+		        or action == "review" and not {"action"} <= fields <= {"action", "option", "note"}):
+			raise api_core.ApiError(400, "bad_request", "Provide the prompt, owner, root and both revisions.")
+		if q["id"] != body["root"] or owner not in q.get("merged", []):
+			raise api_core.ApiError(409, "conflict", "Question membership changed.")
+		source = api_reads.get_question(None, None, str(owner))
+		if (not source.get("merge") or source.get("turn") != "author" or bool(source.get("approval")) != (action == "review")
+		        or not source.get("prompt") or source["prompt"] != body["prompt"] or source["revision"] != body["other_revision"]):
+			raise api_core.ApiError(409, "conflict", "Review the current merged question.")
+		if action == "review":
+			return api_core._result(*actions_questions._question_write("review", owner, revision=source["revision"],
+			                        decision={k: body[k] for k in fields}, link=dict(root=q["id"], revision=rev, prompt=body["prompt"])))
+		return api_core._result(*actions_questions._answer_question(owner, body["answer"], source["revision"], root=q["id"],
+		                        root_revision=rev, prompt=body["prompt"], chosen=body["chosen"]))
 	if action == "merge" and ledger_ready(q):
 		if set(body) != {"other", "revision", "other_revision"} or any(type(body[k]) is not int or body[k] <= 0 for k in body):
 			raise api_core.ApiError(400, "bad_request", "Provide the question to merge and the revisions of both")
@@ -228,9 +247,11 @@ def post_question_action(_ctx, body, qid, action):
 			return api_core._result(*actions_questions._question_write("review", q["id"], revision=rev,
 			                                  decision={key: val for key, val in body.items() if key != "revision"}))
 		if action == "answer" and not q["approval"]:
-			if set(body) - {"answer", "revision"}:
+			if set(body) - {"answer", "revision", "chosen", "prompt"} or body.get("chosen") is not None and not isinstance(body["chosen"], str):
 				raise api_core.ApiError(400, "bad_request", "Provide answer and optionally the current revision")
-			return api_core._result(*actions_questions._answer_question(qid, body.get("answer"), rev))
+			if "prompt" in q and (body.get("prompt") != q["prompt"] or "revision" not in body):
+				raise api_core.ApiError(409, "conflict", "Review the current prompt before sending.")
+			return api_core._result(*actions_questions._answer_question(qid, body.get("answer"), rev, prompt=body.get("prompt"), chosen=body.get("chosen")))
 		if action == "close":
 			if set(body) - {"reason", "revision"} or body.get("reason") is not None and not isinstance(body["reason"], str):
 				raise api_core.ApiError(400, "bad_request", "Provide an optional reason string and the current revision")

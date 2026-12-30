@@ -12,6 +12,8 @@ import shutil
 import sys
 import time
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.base import flat
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
@@ -24,7 +26,8 @@ FULL_COPY_MAX = 200 << 20	# without copy-on-write clones a larger project gets n
 
 
 def _copies():
-	return flat.submod("copies")
+	from smk.copies import copies
+	return for_master(copies, flat.submod)
 
 
 def _home():
@@ -189,9 +192,10 @@ def _send(name, entry, text):
 	box = mailbox.box_of(work) if work else None
 	provider = home.P.get_provider(home.P.canonical_provider(entry.get("provider")))
 	if box and (box / "new").is_dir() and provider and provider.AGENT_MAIL and agent_asks.alive(entry):
-		mailbox.send(box, text, mailbox.run_of(box))
+		mailbox.send(box, text, mailbox.run_of(box), agent=name)
 		return
-	messages = flat.submod("agent_messages")
+	from smk.agents import agent_messages
+	messages = for_master(agent_messages, flat.submod)
 	messages.send(name, text, messages.run_id(entry), messages._route(entry)["mode"])
 
 
@@ -304,7 +308,7 @@ def cli(_name, args):
 	project = _home().asked_project() or "home"
 	try:
 		if args[:1] in (["add"], ["reset"]):
-			flat.submod("ledger").master_only_write("next %s" % args[0])
+			access.current(flat.submod).master_only_write("next %s" % args[0])
 		if args == ["show"]:
 			show(project)
 		elif args == ["reset"]:

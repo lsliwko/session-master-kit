@@ -137,7 +137,12 @@ class QueueKept(Scratch):
 		self.addCleanup(patched.stop)
 		from smk.jobqueue import store
 		self.store = store
-		store.update(lambda state: state["jobs"].append({"id": 1, "state": "waiting", "argv": ["a"]}))
+		row = {"id": 1, "state": "waiting", "argv": ["a"], "title": "a", "task": None, "agent": None, "kind": "test",
+		       "needs": [], "only": [], "not": [], "cpus": 1, "mem_gb": 0, "minutes": 1, "priority": 0, "after": [],
+		       "tree": None, "cwd": ".", "outs": [], "out_to": ".", "retries": 0, "project": "home", "state_dir": str(self.root),
+		       "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0, "exit_code": None, "why": None, "added_ts": 1,
+		       "waiting_since": 1, "started_ts": None, "ended_ts": None, "cancel": False, "offset": 0, "waiter": None, "marks": {}}
+		store.update(lambda state: state.update(jobs=[row], next=2))
 
 	def test_an_unchanged_queue_is_parsed_once(self):
 		first = self.store.load()

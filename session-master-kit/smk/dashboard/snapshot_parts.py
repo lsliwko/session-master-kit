@@ -5,6 +5,7 @@ import re
 import threading
 import time
 
+from smk.base.binding import for_master
 from smk.base import timefmt
 from smk.dashboard import metrics_usage_rows
 from smk.dashboard import render
@@ -23,7 +24,8 @@ def _fast_copies():
 	is "unknown". The probe module caches the answer per pair of volumes for hours. `--json` probes in line.
 	"""
 	st = _FAST_COPIES_STATE
-	copies = shared.submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, shared.submod)
 
 	def probe():
 		"""Run the probe and keep its answer; a failure leaves the answer unknown."""
@@ -193,7 +195,8 @@ def _live_codex_stats(reg):
 		return {}
 	root = shared.M.PROJECTS.folder(shared.M.entry_key(reg)) if shared.M.PROJECTS else shared.M.PROJECT
 	run = reg.get("agent_run") or {}
-	copy = shared.submod("copies").copy_path(reg["agent"]) if os.path.isfile(os.path.join(shared.M.STATE, "copies.json")) else None
+	from smk.copies import copies
+	copy = for_master(copies, shared.submod).copy_path(reg["agent"]) if os.path.isfile(os.path.join(shared.M.STATE, "copies.json")) else None
 	path = provider._session_transcript(sid, tuple(p for p in (root, run.get("root"), copy) if p))
 	if not path:
 		return {}
@@ -288,9 +291,10 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		last_c = int(r.get("last_context") or r.get("peak_context") or 0)
 		peak_c = int(r.get("peak_context") or last_c)
 		agent_sources[name] = {"transcript": r.get("file") or "", "status": shared.M.status_abspath(reg) or ""}
+		from smk.agents import agent_messages
 		subagent_contexts.append({
 			"project_id": shared.M.entry_key(reg),
-			"name": name, "run_id": shared.submod("agent_messages").run_id(reg),
+			"name": name, "run_id": for_master(agent_messages, shared.submod).run_id(reg),
 			"provider": prov,
 			"model": "" if model in ("?", "unknown", prov) or model in shared.P.PROVIDERS else model,
 			"effort": r.get("effort") or r.get("reasoning_effort") or reg.get("observed_effort") or reg.get("launch_effort", reg.get("brief_effort")) or "",

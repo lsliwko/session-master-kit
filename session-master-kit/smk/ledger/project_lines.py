@@ -3,6 +3,7 @@ lines of one copy or of all copies say. Nothing here reads or writes a file."""
 import json
 import re
 
+from smk.base import versions
 from smk.base.errors import KitError
 from smk.ledger import records, revisions
 
@@ -38,13 +39,16 @@ def _cut(raw, keys):
 def _row(line):
 	"""The parsed LINE of a copy when it has the form of a revision, a part of one or a "moved" line, else None."""
 	try:
-		row = json.loads(line)
+		row = versions.loads(line)
 		if type(row["n"]) is not int or row["n"] < 1:
 			return None
 		if "moved" in row:
-			good = set(row) == {"moved", "n"} and all(isinstance(project, str) for project in row["moved"].values())
+			good = (set(row) == {"moved", "n"} or set(row) == {"moved", "n", "v"} and type(row["v"]) is int and row["v"] == 3) and all(isinstance(project, str) for project in row["moved"].values())
 		else:
-			good = row["v"] == 2 and isinstance(row["put"], dict) and row["put"]
+			good = type(row["v"]) is int and row["v"] in (2, 3) and isinstance(row["put"], dict) and row["put"]
+			if good and row["v"] == 3:
+				from smk.ledger import wire
+				wire.checked({k: v for k, v in row.items() if k != "part"})
 			if good and "part" in row:
 				total, at = row["part"]
 				good = type(total) is int and len(at) == len(row["put"]) and all(type(i) is int and 0 <= i < total for i in at) \
@@ -129,12 +133,24 @@ def _alone(rows):
 	return have
 
 
+def restore_time(ts):
+	"""Preserve a neighbouring timestamp when it has the offset required for a new revision."""
+	from datetime import datetime
+	from smk.base import timefmt
+	try:
+		if datetime.fromisoformat(ts).tzinfo is not None:
+			return ts
+	except (TypeError, ValueError):
+		pass
+	return timefmt.format_local(offset=True)
+
+
 def _filled(have, end):
-	"""The revisions 1..END of HAVE; a number no copy holds becomes an empty placeholder with the time of its neighbour."""
-	ts = have[min(have)]["ts"] if have else "-"
+	"""Use the closest preceding timestamp or the first known one for a missing revision."""
+	ts = have[min(have)]["ts"] if have else None
 	out = []
 	for n in range(1, end + 1):
-		row = have.get(n) or dict(v=2, n=n, by="restore", project="home", ts=ts, op="gap", put={"gap": n})
+		row = have.get(n) or dict(v=3, n=n, by="restore", project="home", ts=restore_time(ts), op="gap", put={"gap": {"schema": 1, "n": n}})
 		ts = row["ts"]
 		out.append(row)
 	return out
@@ -155,5 +171,5 @@ def _next_ids(rows):
 			if not root.startswith(BY_TASKS):
 				top[root[0]] = max(top[root[0]], int(root[1:]) + 1)
 			elif key in ("next/T", "next/Q", "next/M"):
-				top[key[-1]] = max(top[key[-1]], value)
+				top[key[-1]] = max(top[key[-1]], value["next"] if isinstance(value, dict) else value)
 	return top

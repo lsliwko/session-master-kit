@@ -2,6 +2,7 @@
 the queue and the reset times, from the quota the kit has read."""
 import time
 
+from smk.base.binding import for_master
 from smk.agents import reviewers
 from smk.dashboard import shared
 
@@ -21,7 +22,8 @@ def _waiting():
 	"""The number of reviews of this installation that wait in the queue."""
 	from smk.base.flat import submod
 	from smk.jobqueue import store	# on use: it imports the session's home, which the dashboard may not have
-	is_review = submod("agent_context").is_review	# the queue decides by the same check
+	from smk.agents import agent_context
+	is_review = for_master(agent_context, submod).is_review	# the queue decides by the same check
 	rows = store.load()["jobs"]
 	return sum(1 for j in rows if j["kind"] == "agent" and j["state"] == "waiting" and j.get("state_dir") == shared.M.STATE and "start" in j
 	           and (j["start"].get("review") or is_review(j["start"]["options"].get("kind"))))

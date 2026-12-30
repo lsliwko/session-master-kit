@@ -11,7 +11,7 @@ sys.path.pop(0)
 
 KIT = tkit.kit_dir()
 # the hooks and the checks that they call
-FILES = ("*hook*.py", "master.py", "machine_runs.py", "smk/hooks/*.py", "smk/session/*.py")
+FILES = ("*hook*.py", "smk/cli/master_entry.py", "smk/jobqueue/machine_runs.py", "smk/hooks/*.py", "smk/session/*.py")
 # reasons that are the whole refusal behind a bare "BLOCKED:" of their caller: file -> functions and constants
 REASONS = {"smk/session/work_zone.py": ("_agent_reason", "_master_reason", "refusal"),
            "smk/session/write_places.py": ("refused", "_databases_text"),

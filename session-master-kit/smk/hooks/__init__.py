@@ -1,1 +1,1 @@
-"""One module per hook event (level 7)."""
+"""One module per hook event (level 9)."""

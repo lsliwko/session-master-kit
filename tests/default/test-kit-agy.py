@@ -25,7 +25,7 @@ OLD = re.compile(r"gemini[-_ ]?cli|apply.gemini|gemini_settings|/compress\b|comp
                  r"|\.gemini/(settings|skills)|[\"'`]gemini( -|[\"'`]\s*,\s*[\"']-)|which\([\"']gemini", re.I)
 # the only lines that may hold the old name: the compatibility table and the sentences that tell an older install about it
 ALLOWED = {
-	"session-master-kit/providers/gemini.py": ('OLD_NAMES = {"gemini-cli": "antigravity"}',),
+	"session-master-kit/smk/providers/gemini.py": ('OLD_NAMES = {"gemini-cli": "antigravity"}',),
 	"INSTRUCTIONS.md": ("The name `gemini-cli` in a saved setting or in `--provider` means `antigravity`",),
 	"session-master-kit/smk/install/retired.py": ('"templates/hooks.gemini-cli.example.json":',),
 }

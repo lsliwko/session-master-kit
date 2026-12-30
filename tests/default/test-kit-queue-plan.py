@@ -832,9 +832,11 @@ def small_waiter():
 	from smk.jobqueue import cli
 	box, out, steps, called, write = tempfile.mkdtemp(), [], [], [], os.write
 	with mock.patch.dict(os.environ, {"SMK_QUEUE_DIR": box}):
-		row = job(1, waiter={"pid": 1, "start": "x"}, exit_code=None, why=None, ended_ts=None, machine="one", started_ts=60.0)
+		row = job(1, waiter={"host": "one", "pid": 1, "start": "x"}, exit_code=None, why=None, ended_ts=None, machine="one", started_ts=60.0,
+		          task=None, tree=None, cwd=box, outs=[], out_to=box, retries=0, state_dir=box, run=None, attempt=1, tries=0,
+		          lost=0, added_ts=NOW, cancel=False, offset=0, marks={})
 		os.makedirs(os.path.join(box, "logs"), 0o700)
-		store.update(lambda s: s["jobs"].append(row))
+		store.update(lambda s: s.update(jobs=[row], next=2))
 		with mock.patch.object(cli.PC, "exec_replace", side_effect=lambda argv: called.append(argv) or (_ for _ in ()).throw(EOFError)):
 			try:
 				cli.follow(1)

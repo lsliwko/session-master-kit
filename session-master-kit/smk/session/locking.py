@@ -4,12 +4,11 @@ import os
 import random
 import sqlite3
 import sys
-import threading
 import time
 from contextlib import contextmanager
 
 from smk.session.home import P
-from smk.base import platform_compat as PC
+from smk.base import platform_compat as PC, state_files
 
 
 LOCK_WAIT = float(os.environ.get("SESSION_MASTER_LOCK_WAIT") or 0) or None	# seconds lock_ex waits; None = state_files.COMMAND_WAIT.
@@ -19,25 +18,8 @@ LOCK_WAIT = float(os.environ.get("SESSION_MASTER_LOCK_WAIT") or 0) or None	# sec
 def lock_ex(f, wait=None, *, record=True):
 	"""Exclusive lock on the open file F, for at most WAIT seconds (default LOCK_WAIT); raises state_files.LockTimeout when it stays
 	busy, so the code after it never runs without the lock."""
-	sf = PC.state_files()
-	wait = wait if wait is not None else LOCK_WAIT if LOCK_WAIT is not None else sf.COMMAND_WAIT
-	path = str(getattr(f, "name", "lock file"))
-	identity = sf.lock_identity()
-	began = time.monotonic()
-	if os.path.basename(path) == "master.json.flock":
-		end, attempt = began + wait, 0
-		while not PC.lock_try(f):
-			remaining = end - time.monotonic()
-			if remaining <= 0:
-				raise sf.lock_timeout(path, began, f, log_master=record and wait > 0)
-			time.sleep(min(remaining, PC.backoff(attempt, 0.005, 0.025)))
-			attempt += 1
-	elif not PC.lock_ex(f, timeout=wait):
-		raise sf.lock_timeout(path, began, f)
-	# Callers may also lock ordinary files. Only dedicated guards carry owner records.
-	if record and path.endswith((".lock", ".flock", ".guard")):
-		sf.record_lock(f, identity)
-	sf.entered(f)
+	wait = LOCK_WAIT if wait is None else wait
+	state_files.acquire(f, state_files.COMMAND_WAIT if wait is None else wait, record=record)
 
 
 START_TRIES, START_PAUSE = 4, (0.5, 3.0)	# tries of one step of an agent start and the random seconds between them
@@ -49,7 +31,7 @@ def start_retry(fn, *a, **k):
 	for left in range(START_TRIES - 1, -1, -1):
 		try:
 			return fn(*a, **k)
-		except (PC.state_files().LockTimeout, sqlite3.OperationalError) as ex:
+		except (state_files.LockTimeout, sqlite3.OperationalError) as ex:
 			busy = not isinstance(ex, sqlite3.OperationalError) or "locked" in str(ex)
 			if not left or not busy or LOCK_WAIT is not None:
 				raise
@@ -102,7 +84,7 @@ def locked_json_update(path, fn, default=None, wait=None):
 	FN(state) mutates and returns the new state (None = leave the file untouched); the state is DEFAULT (or {}) when the file is
 	missing or invalid (an invalid file is backed up before it is replaced). The file is replaced atomically. Returns what FN returned;
 	raises OSError when the lock is not free within WAIT seconds (default as in lock_ex) or the file cannot be read or written."""
-	return PC.state_files().update_json(path, fn, default, wait=LOCK_WAIT if wait is None else wait, ensure_ascii=False)
+	return state_files.update_json(path, fn, default, wait=LOCK_WAIT if wait is None else wait, ensure_ascii=False)
 
 
 def _builtins_open(*a, **k):
@@ -111,73 +93,34 @@ def _builtins_open(*a, **k):
 	return builtins.open(*a, **k)
 
 
-class _Unreadable(threading.local):
-	"""State files whose read failed with an OS error (not missing, not corrupt), per thread: never overwritten with what that thread made of
-	the empty result. A later successful read ends that, but not while the locked section (`lock_ex`, `state_files.locked`) of the failed
-	read lasts: in it the first, empty result is still in use."""
-
-	def __init__(self):
-		self.paths = {}	# path -> section of the failed read; None = the next successful read ends the mark
-
-	def add(self, path, section=None):
-		self.paths[path] = section
-
-	def read(self, path):
-		"""PATH was read now."""
-		if path in self.paths and not PC.state_files().in_section(self.paths[path]):
-			del self.paths[path]
-
-	def __contains__(self, path):
-		return path in self.paths
-
-	def clear(self):
-		self.paths.clear()
-
-
+_Unreadable = state_files.Unreadable
 _STATE_UNREADABLE = _Unreadable()
 _STATE_BACKED_UP = set()
 
 
 def _state_corrupt(path, why, empty):
 	"""10.8.1: a corrupt state file is copied to PATH.corrupt-<ts> once (with a warning) before a writer can replace it."""
-	if path not in _STATE_BACKED_UP:
-		_STATE_BACKED_UP.add(path)
-		try:
-			PC.state_files().backup_damaged(path, why)
-		except OSError:
-			pass
-	return empty
+	return state_files.state_corrupt(path, why, empty, _STATE_BACKED_UP)
 
 
 def _read_state_json(path, kind):
 	"""Read a JSON state file of type KIND (list/dict): missing -> empty; corrupt -> backup + empty; OS error -> empty + write refused."""
-	status, data, why = PC.state_files().load_json(path, kind)
-	if status == "unreadable":
-		_STATE_UNREADABLE.add(path, PC.state_files().section())
-		return kind()
-	_STATE_UNREADABLE.read(path)
-	if status == "damaged":
-		return _state_corrupt(path, why, kind())
-	return data if status == "ok" else kind()
+	return state_files.read_state_json(path, kind, _STATE_UNREADABLE, _STATE_BACKED_UP)
 
 
 def _write_state_json(path, data):
 	"""Atomically write a state file; raise OSError instead when its previous content could not be read (to avoid overwriting it)."""
-	if path in _STATE_UNREADABLE:
-		_STATE_UNREADABLE.add(path)	# refused until the file has been read again
-		raise OSError("%s could not be read; not overwriting it (retry)" % path)
-	PC.state_files().write_json(path, data, indent=1, ensure_ascii=False)
+	state_files.write_state_json(path, data, _STATE_UNREADABLE)
 
 
 def read_json(path, default):
 	"""Return the parsed JSON of `path`, or `default` when the file is missing or invalid."""
 	try:
-		with _open_retry(path) as f:	# 10.8.1: retried on Windows sharing violations
-			return json.load(f)
+		return state_files.read_text_json(path, _open_retry)
 	except Exception:
 		return default
 
 
 def write_json(path, data):
 	"""Atomically write `data` as indented JSON; a damaged old file is backed up first, an unreadable one is not overwritten (OSError)."""
-	PC.state_files().write_json(path, data, indent=1, ensure_ascii=False)
+	state_files.write_json(path, data, indent=1, ensure_ascii=False)

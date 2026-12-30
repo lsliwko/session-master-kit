@@ -301,9 +301,10 @@ class Progress(unittest.TestCase):
 		"""Write a private progress record in the same revision as its task."""
 		from smk.ledger import revisions
 		state = revisions.State()
-		put = {"T1": dict(title="Test", stage="open")}
+		put = {"T1": dict(title="Test", stage="open", after=[], project_id="home", ts="2026-01-01T00:00:00Z",
+		                  order=[1, 0], added="2026-01-01", source="test", session="fixture")}
 		tp._stage(state, put, 1, **fields)
-		revisions.append(self.path, by="master", project="home", ts="2026-01-01", op="add", put=put)
+		revisions.append(self.path, by="master", project="home", ts="2026-01-01T00:00:00Z", op="add", put=put)
 
 	def test_read_only(self):
 		"""A read can project the current run's exit without modifying history or stored state."""
@@ -328,7 +329,7 @@ class Progress(unittest.TestCase):
 		          dict(kind="t", id=2, event="add", title="Closed", pref_provider="codex"),
 		          dict(kind="t", id=2, event="done", text="Finished"),
 		          dict(kind="t", id=3, event="add", title="Default")]
-		revisions.publish(self.path, records.command(revisions.State(), events))
+		revisions.publish(self.path, records.command(revisions.State(), events, staged=True))
 		def preferences(rows):
 			"""Compare just the task fields shared by live and standalone panels."""
 			return [(r["id"], r["importance"], r["override_provider"], r["override_model"]) for r in rows]
@@ -373,7 +374,7 @@ class Progress(unittest.TestCase):
 			path.write_bytes(b"")
 			Path(store._database_for(path)).unlink(missing_ok=True)	# accept the emptied file
 			for event in events:
-				revisions.publish(path, records.command(revisions.load(path), [event]))
+				revisions.publish(path, records.command(revisions.load(path), [event], staged=True))
 		with patch.dict(os.environ, MASTER_LEDGER_FILE=str(path), MASTER_TASKS_FILE=str(view)):
 			save()
 			titles = tp._load_ledger_titles(self.root, M)

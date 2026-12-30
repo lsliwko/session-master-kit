@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 
+from smk.base.binding import for_master
 from smk.agents import status_files
 from smk.hooks import common
 from smk.hooks import syntax_check
@@ -84,7 +85,8 @@ def _copy_head_nudge():
 		return None
 	from smk.base.flat import submod
 	try:
-		copies = submod("copies")
+		from smk.copies import copies as copies_module
+		copies = for_master(copies_module, submod)
 		warnings = [warning for job, entry in copies.read_registry().items()
 		            if os.path.isdir(entry.get("path") or "") and (entry.get("merge") or {}).get("state") != "applied"
 		            for warning in [copies.source_advance_warning(job, entry)] if warning]

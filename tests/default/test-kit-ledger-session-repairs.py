@@ -63,7 +63,7 @@ def ledger(*commands):
 	"""A ledger state after COMMANDS; a list is one command with several events."""
 	state = revisions.State()
 	for command in commands:
-		state.apply(records.command(state, command if isinstance(command, list) else [command]))
+		state.apply(records.command(state, command if isinstance(command, list) else [command], staged=True))
 	return state
 
 

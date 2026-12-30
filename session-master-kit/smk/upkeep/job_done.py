@@ -9,6 +9,7 @@ import re
 import stat
 import time
 
+from smk.base.binding import for_master
 from smk.agents import job_temps, registry, workdirs
 from smk.base import platform_compat as PC
 from smk.base.flat import submod
@@ -114,7 +115,8 @@ def _set_aside(job, entry, path, still, holds, note):
 
 def _temp(job, entry, temp, apply):
 	"""The line about the temporary folder TEMP of ENTRY; APPLY sets it aside when nothing speaks against that."""
-	maintenance_files = submod("maintenance_files")
+	from smk.upkeep import maintenance_files as maintenance_files_module
+	maintenance_files = for_master(maintenance_files_module, submod)
 	if not _own(entry, temp):
 		return "temporary folder kept (not certain that it is this job's own): %s" % temp
 	try:
@@ -165,7 +167,9 @@ def _copy_of(copies, job):
 
 def _copy(job, entry, path, apply):
 	"""The line about the copy PATH of the job of ENTRY; APPLY sets it aside when nothing speaks against that."""
-	copies, maintenance_files = submod("copies"), submod("maintenance_files")
+	from smk.copies import copies as copies_module
+	from smk.upkeep import maintenance_files as maintenance_files_module
+	copies, maintenance_files = for_master(copies_module, submod), for_master(maintenance_files_module, submod)
 	name = entry["agent"]
 	try:
 		if _link(path):
@@ -206,7 +210,8 @@ def _read_note(record):
 	         or name == "path" and not os.path.isabs(note[name]) or name == "moved" and not TIMES[0] <= note[name] <= TIMES[1]]
 	wrong += sorted(set(note) - set(fields))	# a field of the other kind
 	if not wrong:
-		copies = submod("copies").read_registry()
+		from smk.copies import copies as copies_module
+		copies = for_master(copies_module, submod).read_registry()
 		owners = [job for job, row in copies.items() if isinstance(row, dict) and row.get("path") == note["path"]]
 		if kind == "temp":	# the places of job_temps.place(), and never a copy
 			parts = os.path.normpath(note["path"]).split(os.sep)[-2:]
@@ -228,11 +233,13 @@ def _purge(record, now):
 		if not os.path.lexists(place):
 			os.remove(record)
 			return None
-		maintenance_files = submod("maintenance_files")
+		from smk.upkeep import maintenance_files as maintenance_files_module
+		maintenance_files = for_master(maintenance_files_module, submod)
 		if note["kind"] == "temp":
 			why = _temp_holds(place, note["path"])
 		else:
-			why = _copy_holds(submod("copies"), note["name"], place, note["files"]) or _kept_by_list(note["name"])
+			from smk.copies import copies
+			why = _copy_holds(for_master(copies, submod), note["name"], place, note["files"]) or _kept_by_list(note["name"])
 		if not why:
 			maintenance_files._Guard().check(place)
 			# a name that purge_removals() finishes when this process is stopped half way
@@ -269,7 +276,8 @@ def finish(job):
 	lines, temp, work = [], entry.get("temp"), entry.get("work_dir")
 	if temp and os.path.lexists(temp):
 		lines.append(_temp(job, entry, temp, True))
-	path = _copy_of(submod("copies"), entry["agent"])
+	from smk.copies import copies
+	path = _copy_of(for_master(copies, submod), entry["agent"])
 	if path and work and _below(path, work):
 		if workdirs._root_of(work):
 			lines.append(_copy(job, entry, path, True))
@@ -283,7 +291,8 @@ def finish(job):
 def old_folder(path, kind, apply):
 	"""The lines about the folder PATH of kind KIND which `outside` lists; APPLY sets aside what is certainly a closed job's and holds nothing
 	new. The other files of a work folder stay, and with them the folder."""
-	copies = submod("copies")
+	from smk.copies import copies as copies_module
+	copies = for_master(copies_module, submod)
 	path = os.path.realpath(path)
 	if kind == "copy":
 		job = next((j for j, info in copies.read_registry().items()

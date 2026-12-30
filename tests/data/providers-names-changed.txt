@@ -15,7 +15,6 @@ parse_gemini_cli_transcript # the reader of the retired program's session files 
 [new]
 review_window # the largest window a review agent can get, per model
 _LAZY # standard modules read on demand
-_OwnPackage # finder of the modules smk.providers.* of this folder
 _attach # module class of the registry
 mark_unpriced # names of models without a price beside a USD sum
 unpriced # the model of a usage row that has no price

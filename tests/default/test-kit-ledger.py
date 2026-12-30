@@ -85,7 +85,7 @@ ok(ql.split("## Open")[1] == qn.split("## Open")[1], "questions view: same entri
 ok(open(TL, newline="").read().split("## Open")[1] == open(TN, newline="").read().split("## Open")[1], "tasks view: same entries and layout after migration")
 ok("Answer: superseded by Q3" in qn and "Answer: yes, fine" in qn, "--supersedes and q-answer end up in Answered")
 lines = [json.loads(l) for l in open(LN, encoding="utf-8") if l.strip()]
-ok(len(lines) == len(SEQ) and all({"ts", "by", "op", "project", "put"} <= set(e) and e["v"] == 2 and e["n"] == i
+ok(len(lines) == len(SEQ) and all({"ts", "by", "op", "project", "put"} <= set(e) and e["v"] == 3 and e["n"] == i
                                  for i, e in enumerate(lines, 1)), "one ordered revision per command")
 ok({"Q1/2", "Q3/1"} <= lines[4]["put"].keys(), "the question and supersession share one revision")
 facts = lf.facts(LN)

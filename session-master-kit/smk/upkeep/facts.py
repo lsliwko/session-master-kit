@@ -17,6 +17,9 @@ import re
 import sys
 import time
 
+from smk.base import local_rows
+from smk.ledger import wire
+from smk.base.binding import for_master
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
 from smk.base.flat import submod
@@ -88,16 +91,17 @@ def note(state, name, row):
 	try:
 		os.makedirs(state, exist_ok=True)
 		PC.state_files().append_jsonl(os.path.join(state, name), [mask(dict(row, ts=time.time()))])
-	except (OSError, TypeError, ValueError):
-		pass
+	except (OSError, TypeError, ValueError, KitError) as ex:
+		print("facts: source not saved (%s)" % type(ex).__name__, file=sys.stderr)
 
 
 def note_setting(state, name, who=None):
 	"""Record that WHO changed the settings file NAME of the state folder, with its new content."""
 	try:
 		with open(os.path.join(state, name), encoding="utf-8") as f:
-			value = json.load(f)
-	except (OSError, ValueError):
+			value = local_rows.settings(name, json.load(f))
+	except (OSError, ValueError, KitError) as ex:
+		print("facts: setting not recorded (%s)" % type(ex).__name__, file=sys.stderr)
 		return
 	note(state, CHANGES, {"file": name, "who": who or "unknown", "value": value})
 
@@ -116,6 +120,8 @@ def _rows(path):
 			except (ValueError, RecursionError):
 				continue
 			if isinstance(row, dict):
+				from smk.base import local_rows
+				local_rows.check(row, path)
 				yield {k: row[k] for k in SESSION_FIELDS if k in row}
 
 
@@ -137,6 +143,9 @@ def _new_rows(path, place):
 		except ValueError:
 			row = None
 		if isinstance(row, dict):
+			from smk.base import local_rows
+			row = local_rows.read(os.path.basename(path), row)
+			row.pop("schema", None)
 			rows.append((at, row))
 		at += len(raw) + 1
 	return rows, st.st_ino, at
@@ -160,7 +169,8 @@ def _session_paths(state):
 def _signature(state):
 	"""{path: _stat} of every source file: equal signatures, no news."""
 	from smk.base import state_files
-	history = submod("run_history")
+	from smk.usage import run_history
+	history = for_master(run_history, submod)
 	names = ("compactions.jsonl", RESTARTS, CHANGES, "guard-savings.jsonl", history.REFUSALS, history.REFUSAL_COUNTS) + SETTINGS
 	return {path: _stat(path) for path in _session_paths(state) + [os.path.join(state, name) for name in names]}
 
@@ -236,7 +246,7 @@ def _settings(state, now, seen, places):
 		try:
 			changed = os.path.getmtime(path)
 			with open(path, encoding="utf-8") as f:
-				value = json.load(f)
+				value = local_rows.settings(name, json.load(f))
 		except (OSError, ValueError):
 			continue
 		if 0 <= now - changed < FRESH:
@@ -252,7 +262,8 @@ def _settings(state, now, seen, places):
 def _refusals(state, now):
 	"""Refused commands of each ended UTC day: the larger of the daily counter and the rows still in the history."""
 	from smk.base import state_files
-	history = submod("run_history")
+	from smk.usage import run_history
+	history = for_master(run_history, submod)
 	counter, listed = Counter(), Counter()
 	for day, rows in state_files.read_json(os.path.join(state, history.REFUSAL_COUNTS), default={}, kind=dict).items():
 		for key, n in rows.items():
@@ -306,14 +317,14 @@ def _ident(kind, fact):
 	elif kind == "setting":
 		what = (row["file"], row["ts"])
 	else:
-		what = (mask(row.get("session_id"), ()), row["ts"])
+		what = (mask(row.get("session_id", row.get("name") if kind == "restart" else None), ()), row["ts"])
 	return "|".join([kind, *map(repr, what)])
 
 
 def _masked(fact):
 	"""FACT masked; the fields that name the source as _ident reads them."""
 	out = mask(fact)
-	for key in ("file", "project_id", "session_id"):
+	for key in ("file", "project_id", "session_id", "name"):
 		if key in fact.get("row", {}):
 			out["row"][key] = mask(fact["row"][key], ())
 	return out
@@ -329,7 +340,24 @@ def gather(state, now, seen):
 	             lambda p: _savings(state, now, seen, p)):
 		part = {}
 		try:
-			out += [(kind, _masked(fact)) for kind, fact in read(part) if _ident(kind, fact) not in seen["ids"]]
+			rejected = False
+			for kind, fact in read(part):
+				if _ident(kind, fact) in seen["ids"]:
+					continue
+				if kind == "restart" and "name" in fact["row"] and "restart|None|%r" % fact["row"]["ts"] in seen["ids"]:
+					continue	# an older cache identified these by time alone
+				value = _masked(fact)
+				key = KEYS[kind]
+				try:
+					wire.validate(key, wire.encode_put({}, {key: value})[key], 1)
+				except KitError as ex:
+					if not rejected:
+						print("facts: %s not saved (%s). The source remains available for retry." % (key, ex.args[0].split(": ", 1)[-1]), file=sys.stderr)
+					rejected = True
+					continue
+				out.append((kind, value))
+			if rejected:
+				continue
 		except (OSError, ValueError, TypeError, KeyError, AttributeError, KitError) as ex:
 			print("facts: a source was left out (%s: %s)" % (type(ex).__name__, ex), file=sys.stderr)
 			if isinstance(ex, OSError):	# a passing fault: read again in the next round, although no source changes
@@ -386,7 +414,7 @@ def _catch_up(path, seen):
 		if b'"op":"fact"' in line:
 			for key, fact in R._decode(line)["put"].items():
 				if key.startswith("F:"):
-					seen["ids"][_ident(key[2:], fact)] = 1
+					seen["ids"][_ident(key[2:], wire.project(key, fact, {}))] = 1
 	if end:
 		seen["n"], seen["line"] = end[0], sha256(end[1]).hexdigest()
 
@@ -527,7 +555,7 @@ def _read_facts(path):
 		if b'"op":"fact"' in line:
 			for key, fact in R._decode(line)["put"].items():
 				if key[2:] in out:
-					out[key[2:]].append(fact)
+					out[key[2:]].append(wire.project(key, fact, {}))
 	return out
 
 
@@ -538,7 +566,8 @@ def rebuilt_files(path):
 	def lines(name, rows):
 		"""A JSON-lines file, when there is a row."""
 		if rows:
-			out[name] = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+			from smk.base import local_rows
+			out[name] = "".join(json.dumps(local_rows.new(name, row), ensure_ascii=False) + "\n" for row in rows)
 	sessions = {(_project(f["row"]), f["row"]["file"]): f["row"] for f in facts["session"]}
 	# the detail of a session is not recorded; its commands read these three fields
 	lines("session-stats.jsonl", [dict(row, tools={}, biggest=[], reread={}) for row in sessions.values()])
@@ -546,12 +575,15 @@ def rebuilt_files(path):
 	lines(RESTARTS, [f["row"] for f in facts["restart"]])
 	lines(CHANGES, [f["row"] for f in facts["setting"]])
 	for f in facts["setting"]:
-		out[f["row"]["file"]] = json.dumps(f["row"]["value"], ensure_ascii=False, indent=2)
+		from smk.base import local_rows
+		name = f["row"]["file"]
+		out[name] = json.dumps(local_rows.document(name, f["row"]["value"], True), ensure_ascii=False, indent=2)
 	counts = {f["day"]: {"%s|%s" % (project, what): n for project, rows in f["projects"].items() for what, n in rows.items()}
 	          for f in facts["refusals"]}
 	if counts:
-		out[submod("run_history").REFUSAL_COUNTS] = json.dumps(counts, ensure_ascii=False)
-	lines(SAVINGS, [dict(total, day=f["day"], guard=guard) for f in facts["savings"] for guard, total in f["guards"].items()])
+		from smk.usage import run_history
+		out[for_master(run_history, submod).REFUSAL_COUNTS] = json.dumps(counts, ensure_ascii=False)
+	lines(SAVINGS, [dict(day=f["day"], guards=f["guards"]) for f in facts["savings"]])
 	return out
 
 

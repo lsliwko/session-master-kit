@@ -1,6 +1,6 @@
 """Runs of the script buttons of questions.
 
-A button stores a label, the real path of a script, an argument list and the SHA-256 of the script. `start` spawns a detached supervisor
+A button stores a label, the path of a script, an argument list and the SHA-256 of the script. `start` spawns a detached supervisor
 (`run`) that checks the file again, runs exactly the checked bytes without a shell command line in their own process group, keeps a
 size-limited log and reports the end once: one inbox post and one chat line. One run at a time per state folder. All records are in
 `question-scripts/` of the state folder; a run survives a restart of the dashboard server, and `reconcile` reports a run whose supervisor
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 
+from smk.ledger import access
 from smk.base import platform_compat as PC
 from smk.base import timefmt
 from smk.base.errors import KitError
@@ -93,7 +94,8 @@ def _locked(name="lock"):
 def _load():
 	try:
 		with open(os.path.join(_folder(), "runs.json"), encoding="utf-8") as f:
-			return json.load(f)
+			from smk.base import local_rows, versions
+			return {k: local_rows.check(row, "runs.json") for k, row in versions.loads(f.read()).items()}
 	except FileNotFoundError:
 		return {}
 	except (OSError, ValueError) as ex:
@@ -211,10 +213,13 @@ def validate(specs, key):
 	for label, script, *args in specs:
 		label = label.strip()
 		_limits(label, args)
-		path = os.path.realpath(os.path.join(project_folder(key), os.path.expanduser(script)))
+		root = os.path.realpath(project_folder(key))
+		path = os.path.realpath(os.path.join(root, os.path.expanduser(script)))
 		data = _read_script(path, key)
 		_interpreter(path, data)
 		refuse_not_executable(path)
+		if inside(canonical(path), canonical(root)):	# state-folder buttons remain local
+			path = os.path.relpath(path, root).replace(os.sep, "/")
 		action = {"label": label, "path": path, "args": args, "sha256": hashlib.sha256(data).hexdigest()}
 		action["id"] = hashlib.sha256(json.dumps(action, sort_keys=True).encode()).hexdigest()[:12]
 		if any(a["id"] == action["id"] for a in out):
@@ -226,7 +231,7 @@ def validate(specs, key):
 def check(action, key):
 	"""The checked bytes of the script of ACTION; refused when it moved out of the folders or changed since it was attached."""
 	_limits(action.get("label"), action.get("args"))
-	data = _read_script(action["path"], key)
+	data = _read_script(os.path.join(project_folder(key), action["path"]), key)
 	if hashlib.sha256(data).hexdigest() != action["sha256"]:
 		raise KitError(f"Refused: {os.path.basename(action['path'])} changed since the button was attached. The master attaches it again.")
 	return data
@@ -351,9 +356,9 @@ def report(run_id):
 			done["posted"] = True
 		if not rec.get("chatted") and time.time() >= _next_chat(rec):
 			try:
-				submod("ledger")
+				access.current(submod)
 				from smk.ledger import script_actions
-				script_actions.chat_line(rec["q"], run_id, f"Script {_plain(rec['label'])}: {_describe(rec)}. Log: {log}")
+				script_actions.chat_line(rec["q"], run_id, rec, f"Script {_plain(rec['label'])}: {_describe(rec)}. Log: {log}")
 				done["chatted"] = True
 			except (KitError, OSError, PC.state_files().LockTimeout) as ex:
 				print(f"script run {run_id}: no chat line yet: {ex}", file=sys.stderr, flush=True)
@@ -370,9 +375,16 @@ def _when(stamp):
 	return timefmt.format_local(stamp, offset=True) if stamp else None
 
 
+def _incomplete():
+	"""Check the current ledger, including restore markers absent from question events."""
+	access.current(submod)
+	from smk.ledger import places, revisions
+	return "gap" in revisions.load(places.ledger_path()).values
+
+
 def view(events, n):
 	"""What the question dialog shows: (buttons with their state, True while they may be started)."""
-	submod("ledger")
+	access.current(submod)
 	from smk.ledger import script_actions
 	actions = script_actions.of(events, n)
 	if not actions and not os.path.isdir(_folder()):
@@ -393,7 +405,7 @@ def view(events, n):
 		out.append({"id": action["id"], "label": action["label"], "script": os.path.basename(action["path"]), "status": status,
 		            "since": _when(rec and rec["started"]), "ended": _when(rec and rec.get("ended")),
 		            "exit": rec.get("exit") if rec else None, "note": (rec or {}).get("note", "")})
-	return out, script_actions.state(events, n)[1]
+	return out, script_actions.state(events, n)[1] and not _incomplete()
 
 
 def refuse_running(n):
@@ -410,7 +422,7 @@ def refuse_running(n):
 
 
 def _find(events, n, action_id):
-	submod("ledger")
+	access.current(submod)
 	from smk.ledger import script_actions
 	action = next((a for a in script_actions.of(events, n) if a["id"] == action_id), None)
 	if not action:
@@ -421,6 +433,8 @@ def _find(events, n, action_id):
 
 def start(events, n, action_id):
 	"""Start the button ACTION_ID of question N; returns the run id."""
+	if _incomplete():
+		raise KitError("Incomplete ledger history. Restore missing revisions before running scripts.")
 	action, key, active = _find(events, n, action_id)
 	from smk.ledger import script_actions
 	if len(script_actions.of(events, n)) > MAX_ACTIONS:
@@ -437,7 +451,7 @@ def start(events, n, action_id):
 			           "Stop it or wait for its end.")
 		check(action, key)
 		run_id = os.urandom(12).hex()
-		rec = runs[run_id] = {"q": n, "action": action["id"], "label": action["label"], "project": key, "spec": action,
+		rec = runs[run_id] = {"schema": 1, "q": n, "action": action["id"], "label": action["label"], "project": key, "spec": action,
 		                      "status": "starting", "started": time.time()}
 		os.makedirs(_run_folder(run_id), exist_ok=True)
 		_save(runs)
@@ -549,6 +563,8 @@ def run(run_id):
 			_finish(run_id, rec, None, "stopped")
 		else:
 			try:
+				if _incomplete():
+					raise KitError("Incomplete ledger history. Restore missing revisions before running scripts.")
 				proc, feed = _spawn(rec, log)
 			except (KitError, OSError, ValueError) as ex:
 				_finish(run_id, rec, None, str(ex))

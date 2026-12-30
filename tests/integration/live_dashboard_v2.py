@@ -85,6 +85,9 @@ def worker_process():
 
 def call(method, path, body=None, headers=None, raw=None, json_type=True):
 	"""One HTTP request; return (status, parsed JSON or text, response headers)."""
+	if method == "POST" and path.endswith("/answer"):
+		q = call("GET", path.removesuffix("/answer"))[1]["data"]
+		body = dict(body, revision=q["revision"], prompt=q["prompt"])
 	h = {"Host": f"127.0.0.1:{PORT}"}
 	data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
 	if data and json_type:
@@ -274,7 +277,7 @@ try:
 	   "layout and theme can be updated independently")
 	ok(call("GET", view_path)[1].get("data") == view, "view settings round trip")
 	view_file = os.path.join(ENV["SESSION_MASTER_DIR"], "dashboard-view-settings.json")
-	ok(os.path.isfile(view_file) and json.loads(Path(view_file).read_text(encoding="utf-8")) == view, "project state contains the saved view")
+	ok(os.path.isfile(view_file) and json.loads(Path(view_file).read_text(encoding="utf-8")) == dict(view, schema=1), "project state contains the saved view")
 	ok(err_ok(call("PATCH", view_path, {"unknown": True}, ORIGIN), 400), "unknown view key is rejected")
 	ok(err_ok(call("PATCH", view_path, {"layout": {"opts": {"tasks": {"note": "text"}}}}, ORIGIN), 400), "unknown panel option is rejected")
 	ok(err_ok(call("PATCH", view_path, {"layout": {"opts": {"tasks": {"project": "text"}}}}, ORIGIN), 400), "raw project label is rejected")

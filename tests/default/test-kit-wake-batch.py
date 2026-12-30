@@ -77,7 +77,8 @@ class Case(unittest.TestCase):
 			self.addCleanup(p.stop)
 
 	def post(self, sender="agent-x", text="note", ago=0, **extra):
-		entry = dict({"ts": stamp(self.clock.wall - ago), "from": sender, "pid": 1, "text": text}, **extra)
+		from smk.base import timefmt
+		entry = dict({"ts": timefmt.format_local(self.clock.wall - ago, offset=True), "from": sender, "pid": 1, "text": text, "project_id": "home"}, **extra)
 		from smk.base import platform_compat as PC
 		PC.state_files().append_jsonl(master_lock.INBOX, [entry], ensure_ascii=False)
 

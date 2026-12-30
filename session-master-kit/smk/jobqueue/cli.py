@@ -82,7 +82,7 @@ def add(args):
 	         "kind": opt.get("kind"), "needs": opt.get("needs", []), "only": opt.get("only", []), "not": opt.get("not", []),
 	         "cpus": opt.get("cpus", 1), "mem_gb": opt.get("mem", 0), "minutes": minutes, "priority": opt.get("priority", 0),
 	         "after": [int(n) for n in opt.get("after", [])], "tree": tree, "cwd": os.getcwd(), "outs": opt.get("out", []),
-	         "out_to": tree or os.getcwd(), "retries": opt.get("retries", 0), "argv": argv, "project": os.path.basename(home.PROJECT),
+	         "out_to": tree or os.getcwd(), "retries": opt.get("retries", 0), "argv": argv, "project": home.PROJECTS.current() if home.PROJECTS else "home",
 	         "state_dir": home.STATE, "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0,
 	         "exit_code": None, "why": None, "added_ts": now, "waiting_since": now, "started_ts": None, "ended_ts": None, "cancel": False,
 	         "offset": 0, "waiter": waiters.me() if wait else None,
@@ -159,8 +159,9 @@ _OPTIONS = ("title", "task", "kind", "needs", "only", "not", "cpus", "mem_gb", "
 
 
 def _same(a, b):
-	"""The same command of the same project."""
-	return a["argv"] == b["argv"] and a.get("blobs") == b.get("blobs") and a.get("project") == b["project"]
+	"""The same command of the same project and owning installation."""
+	return (a.get("state_dir") == b.get("state_dir") and a.get("project") == b["project"]
+	        and a["argv"] == b["argv"] and a.get("blobs") == b.get("blobs"))
 
 
 def _place(job):
@@ -252,9 +253,9 @@ def _follow_here(number):
 
 def status_lines(view):
 	counts = view["counts"]
-	lines = ["queue%s%s: %d waiting, %d running; 24 h: %d done, %d failed" % (
+	lines = ["queue%s%s: %d waiting, %d running; 24 h: %d done, %d failed, %d reported without STATUS: DONE" % (
 		" PAUSED" if view["paused"] else "", "" if view["service"] else " (SERVICE NOT RUNNING)", counts["waiting"], counts["running"],
-		counts["done_24h"], counts["failed_24h"])]
+		counts["done_24h"], counts["failed_24h"], counts.get("reported_24h", 0))]
 	lines += main_lines(view)
 	lines += [store.elsewhere_line(row) for row in view.get("other_queues", ())]
 	lines += machine_lines(view)

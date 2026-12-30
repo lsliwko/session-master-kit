@@ -15,6 +15,10 @@ class Json5Error(ValueError):
 	"""Raised by json5_loads() for a document that is not valid JSON5."""
 
 
+class _DuplicateSchema(Json5Error):
+	"""Ambiguous settings versions cannot be replaced by defaults."""
+
+
 class _Json5Parser(object):
 	"""Recursive-descent parser for the JSON5 subset used by configuration files (standard library only)."""
 
@@ -157,6 +161,8 @@ class _Json5Parser(object):
 				self.i += 1
 				return d
 			k = self.key()
+			if k == "schema" and k in d:
+				raise _DuplicateSchema("duplicate schema")
 			self.ws()
 			if self.s[self.i:self.i + 1] != ":":
 				self.fail("expected ':'")
@@ -190,10 +196,17 @@ class _Json5Parser(object):
 				self.fail("expected ',' or ']'")
 
 
+def _settings_object(pairs):
+	"""Retain last-key semantics for legacy options, never for a version."""
+	if sum(key == "schema" for key, value in pairs) > 1:
+		raise _DuplicateSchema("duplicate schema")
+	return dict(pairs)
+
+
 def json5_loads(text):
 	"""Return the Python value of a JSON5 document (a JSON document is parsed by json.loads first); raise Json5Error when invalid."""
 	try:
-		return json.loads(text)
+		return json.loads(text, object_pairs_hook=_settings_object)
 	except ValueError:
 		return _Json5Parser(text).parse()
 
@@ -234,12 +247,19 @@ def load_config(project, kit_dir=None):
 	for p in config_paths(project, kit_dir):
 		try:
 			d = json5_load(p)
+		except _DuplicateSchema as e:
+			from smk.base.errors import KitError
+			raise KitError(f"{p}: {e}") from e
 		except Exception as e:
 			if p not in _CONFIG_WARNED:  # a file with a syntax error means defaults; say so once per process
 				_CONFIG_WARNED.add(p)
 				sys.stderr.write("session-master: configuration file %s is not readable (%s); defaults apply\n" % (p, str(e)[:120]))
 			continue
 		if isinstance(d, dict):
+			if "schema" in d:
+				from smk.base import versions
+				versions.check_version(d)
+				d.pop("schema")
 			cfg.update(d)
 	return cfg
 
@@ -278,6 +298,15 @@ def insert_first_field(text, settings, key, value):
 def store_project_name(project, kit_dir):
 	"""Fill a missing project name in new or existing settings for explicit provider requests."""
 	return save_project_name(project, kit_dir, create_only=False)
+
+
+def versioned(text, settings):
+	"""Tag a configuration on its next save, preserving JSON5 formatting."""
+	if "schema" in settings:
+		from smk.base import versions
+		versions.check_version(settings)
+		return text
+	return insert_first_field(text, settings, "schema", 1)
 
 
 def save_project_name(project, kit_dir, *, create_only):
@@ -328,7 +357,8 @@ def save_project_name(project, kit_dir, *, create_only):
 			PC.apply_mode(tmp, mode)
 			PC.replace_atomic(tmp, dest)
 
-		PC.state_files().write_file(path, _insert_project_name(text, settings, name), replace=replace)
+		updated = versioned(_insert_project_name(text, settings, name), dict(settings, project_name=name))
+		PC.state_files().write_file(path, updated, replace=replace)
 		return name, path
 	except Exception:
 		return None  # a guess or a configuration write must never interrupt the claim

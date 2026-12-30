@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import time
 
+from smk.base.binding import for_master
 from smk.agents import reviewers
 from smk.base import flat
 from smk.base.errors import KitError
@@ -27,14 +29,15 @@ from smk.upkeep import batch
 from smk.agents import review_run
 from smk.upkeep import findings
 
-VERBS = ("run", "test", "review", "fault", "repair", "fixed", "drop", "passed", "install")
+VERBS = ("close", "run", "test", "review", "fault", "repair", "fixed", "drop", "passed", "install")
 SKIP = (".git", ".smk", "__pycache__")
 MARKERS = (b"<<<<<<< ours", b">>>>>>> theirs")
 
 
 def _copies():
 	"""Return the copies module."""
-	return flat.submod("copies")
+	from smk.copies import copies
+	return for_master(copies, flat.submod)
 
 
 def source_of(key):
@@ -487,6 +490,8 @@ def fault(number, found):
 
 	def put(r):
 		"""Record the new faults as findings and add them, both while no other command can write the batch list."""
+		if r["state"] == "closed":
+			raise KitError("batch %s is closed" % number)
 		new, seen = [], set()
 		for job, kind, place, text, grade in found:
 			key = (job, place, text, grade)
@@ -635,6 +640,18 @@ def drop(number, ident, reason):
 		_settle(number)
 
 
+def close(number, reason):
+	"""Retire a batch without granting a pass or discarding its findings."""
+	if not reason.strip():
+		raise KitError("batch close: give a reason")
+	def put(record):
+		if record["state"] not in ("waiting", "started", "joined", "repair") or "passed_sha" in record:
+			raise KitError("batch close: batch %s is closed or has already passed" % number)
+		record.update(state="closed", closed=time.time(), close_reason=reason.strip())
+	_change(number, put)
+	print("batch %s closed: %s" % (number, reason.strip()))
+
+
 def passed(number, full=None):
 	"""Handle `batch passed`: mark the batch as ready to install when no blocker is open."""
 	from smk.upkeep import batch_review
@@ -651,11 +668,11 @@ def passed(number, full=None):
 	if batch.setting("review", record["project"]):
 		missing = batch_review.unreviewed(record)
 		if missing or not record.get("reviewed") and "counts" not in record:
-			raise KitError("batch passed: no review recorded%s (`batch review %s`, then `batch review %s --done JOB=PLANTED/CAUGHT ...`)"
+			raise KitError("batch passed: no review recorded%s (`batch review %s`, then `batch review %s --done [JOB[=PLANTED/CAUGHT] ...]`)"
 			               % (" for " + ", ".join(missing) if missing else "", number, number))
 		weak = batch_review.blockers(number, record)
 		if weak:
-			raise KitError('batch passed: the review allows no pass: %s (review again and `batch review %s --done JOB=PLANTED/CAUGHT ...`; '
+			raise KitError('batch passed: the review allows no pass: %s (review again and `batch review %s --done [JOB[=PLANTED/CAUGHT] ...]`; '
 			               'a miss that cannot matter: `--accept "JOB=the missed fault | why it is accepted"`)' % ("; ".join(weak), number))
 		alone = "counts" in record and review_run.unproven(number, [c["job"] for c in record["changes"] if c.get("applied")])	# none: recorded by an earlier kit
 		if alone:
@@ -755,7 +772,9 @@ def cli(verb, args):
 			return drop(number, rest[0], " ".join(rest[1:]))
 	actions = {("run", 0): lambda: run(number), ("repair", 0): lambda: repair(number), ("install", 0): lambda: install(number),
 	           ("test", 0): lambda: test(number), ("passed", 0): lambda: passed(number)}
-	if verb == "run" and rest == ["--again"]:
+	if verb == "close":
+		action = lambda: close(number, " ".join(rest))
+	elif verb == "run" and rest == ["--again"]:
 		action = lambda: run(number, True)
 	elif verb == "test" and rest == ["--all"]:
 		action = lambda: test(number, True)

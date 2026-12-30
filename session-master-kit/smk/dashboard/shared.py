@@ -2,6 +2,8 @@
 
 The names M, P, PQ, MQ, PST, TP, CT and PC are built on first use, so importing a module of the package costs nothing until it needs the project.
 A name that a caller has set before that (a test, a stand-in) stays."""
+from smk.base.binding import for_master
+from smk.ledger import access
 import importlib.util
 import os
 import sys
@@ -53,7 +55,7 @@ def _load_task_progress_plugin():
 	master = globals()["M"]
 	if not hasattr(master, "flat"):
 		return None
-	return master.flat.submod("ledger").api.progress_plugin()
+	return access.current(master.flat.submod).api.progress_plugin()
 
 
 def _optional(name):
@@ -108,9 +110,12 @@ def __getattr__(name):
 			_build()
 		submod = globals()["M"].flat.submod  # keep the project's loader when another master is loaded
 		if name == "ledger":
-			globals()[name] = submod("ledger").api
+			globals()[name] = access.current(submod).api
+		elif name == "submod":
+			globals()[name] = submod
 		else:
-			globals()[name] = submod if name == "submod" else submod("reporting")
+			from smk.usage import reporting
+			globals()[name] = for_master(reporting, submod)
 		return globals()[name]
 	if name in _NAMES and not _built[0]:
 		_build()

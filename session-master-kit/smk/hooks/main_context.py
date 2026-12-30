@@ -5,7 +5,7 @@ import importlib.util, json, os, re, sys, time
 KIT_DIR = globals().get("KIT_DIR") or sys.modules["smk_kit_loader"].KIT_DIR	# the hook script sets the kit folder before this module runs
 _KL = sys.modules["smk_kit_loader"]
 P = _KL.providers(KIT_DIR)
-T = _KL.load("session_master_context_tuning", os.path.join(KIT_DIR, "context_tuning.py"))
+from smk.usage import context_tuning as T  # noqa: E402
 T._REGISTRY = P	# context_tuning reads the provider tables (compaction commands, model windows) from this registry
 if not P._CONTEXT_TUNING_MODULE:
 	P._CONTEXT_TUNING_MODULE.append(T)	# providers.context_limits() reuses the module loaded here instead of executing it again
@@ -257,14 +257,7 @@ def snapshot_antigravity(data, ctx, hard):
 def guard_notice(data, hard):
 	"""10.10.0: the CRITICAL pre-compaction line (precompact_guard.py) while the handover is stale over HARD, else None; fails open."""
 	try:
-		spec = _KL.spec("session_master_precompact_guard", os.path.join(KIT_DIR, "precompact_guard.py"))
-		G = importlib.util.module_from_spec(spec)
-		_prev = sys.dont_write_bytecode
-		sys.dont_write_bytecode = True
-		try:
-			spec.loader.exec_module(G)
-		finally:
-			sys.dont_write_bytecode = _prev
+		from smk.hooks import precompact_guard as G
 		handover = _FULL_CFG.get("handover_file") or "docs/handover.md"
 		reasons = G.stale_reasons(PROJECT, STATE, _FULL_CFG, handover, data, hard, last_context,
 		                          since_of=P.context_over_since)
@@ -534,13 +527,14 @@ def unread_inbox_notice(session_id=None):
 				return None
 			if os.path.exists(inbox_path + ".pending"):
 				return "MASTER INBOX: run `master.py inbox` to finish archive recovery and check unread posts."
-			sf.heal_inbox(inbox_path)	# a cursor past the last row: all unread again
-			posts = [p or {} for _, p, _ in sf.read_jsonl(inbox_path, sf.is_object, errors="replace")]
+			posts = [p or {} for _, p, _ in sf.preview_inbox(inbox_path)]
 			cur = sf.read_json(cursor_path, 0, int)
 			offset = sf.read_json(inbox_path + ".offset", 0, int)
 	except OSError:
 		return None
-	if len(posts) <= cur:
+	if cur > len(posts):	# A cut inbox that could not be healed. Match read_inbox's unread preview.
+		cur, posts = 0, [{k: v for k, v in p.items() if k != "handled"} for p in posts]
+	if len(posts) == cur:
 		return None
 	unread = [(i, p) for i, p in enumerate(posts[cur:], offset + cur + 1) if not p.get("handled")]
 	unread = _wanted(unread)

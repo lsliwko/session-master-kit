@@ -482,7 +482,7 @@ time.sleep(20)
 				self.assertTrue(ready.is_file())
 				pids = [entry["worker_pid"], int(ready.read_text())]
 				ready.unlink()
-				message = dict(kind="agent_message", id=number, event="send", ts="2026-01-01 10:00:00", job=name,
+				message = dict(kind="agent_message", id=number, event="send", ts="2026-01-01T10:00:00Z", job=name,
 				               run_id=name, text="continue", route=dict(mode="followup", automatic=True))
 				fixture.append(ledger, message)
 				launcher.terminate()

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ledger_fixture as lf
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -111,7 +112,7 @@ ok(" pause " in out and " resume " in out, "t-history shows pause and resume")
 
 # an old ledger (no pause/resume events) replays unchanged
 events = [json.loads(l) for l in open(LEDGER, encoding="utf-8") if l.strip()]
-old = [e for e in events if e.get("op") not in ("pause", "resume")]
+old = [e for e in lf.legacy_tasks(events) if e.get("op") not in ("pause", "resume")]
 before = view()
 open(LEDGER, "w", encoding="utf-8").write("".join(json.dumps(dict(e, n=i)) + "\n" for i, e in enumerate(old, 1)))
 tkit.drop_ledger_database(state=os.path.join(T, "p", "state"))	# accept the rewritten file

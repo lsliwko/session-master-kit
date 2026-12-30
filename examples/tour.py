@@ -45,7 +45,7 @@ def _load(name, stub):
 	spec = importlib.util.spec_from_file_location("tour_" + name, os.path.join(KIT, name + ".py"))
 	mod = importlib.util.module_from_spec(spec)
 	mod.M = stub
-	if name == "ledger":	# the ledger loads the package smk through the kit loader: the tour must not write its compiled-code cache
+	if name in ("task_trace", "ledger"):	# both load smk through the kit loader; the tour must not write its cache
 		loader = sys.modules.get("smk_kit_loader")
 		if loader is None:
 			loader = types.ModuleType("smk_kit_loader")

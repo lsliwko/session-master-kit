@@ -213,7 +213,7 @@ class Owner(unittest.TestCase):
 		self.book.update(1, state="in_progress", est_seconds=600, progress_pct=100, now=100)
 		self.book.update(2, state="in_progress", est_seconds=1200, now=100)
 		self.book.update(3, state="in_progress", now=100)
-		lf.put(self.book.path, {"T2/progress": dict(self.book.progress.load().values["T2/progress"], revision=None),
+		lf.legacy_progress(self.book.path, {"T2/progress": dict(self.book.progress.load().values["T2/progress"], revision=None),
 		                        "T1/progress": dict(self.book.progress.load().values["T1/progress"], snooze_until=999)}, "progress-state")
 		open_row = self.book.row(3)
 		lf.append(self.book.path, [dict(kind="t", id=tid, event="done", text="complete") for tid in (1, 2)])

@@ -65,6 +65,9 @@ with fx.Env(Q) as env:
 	def fill(state):
 		base = dict(state["jobs"][-1])
 		state["jobs"] = [dict(base, id=100 + i, **row) for i, row in enumerate(rows)]
+		for job in state["jobs"]:
+			if job["why_main"] is None:
+				del job["why_main"]
 		state["next"] = 200
 
 	store.update(fill)

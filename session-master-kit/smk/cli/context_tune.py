@@ -3,6 +3,7 @@ import json
 import os
 import sys
 
+from smk.base.binding import for_master
 from smk.cli import options
 from smk.upkeep import facts
 from smk.session import home
@@ -170,7 +171,8 @@ def _apply_host(path, dry):
 	"""Write the Claude top-level autoCompactWindow = master limit + HOST_MARGIN (all models) into PATH; report per-model leftovers."""
 	claude = P.provider("claude")
 	hard = P.role_limit("claude", "master", home.CONFIG, P.saved_settings(home.STATE, home.CONFIG))["tokens"]
-	T = _submod("context_tuning")
+	from smk.usage import context_tuning
+	T = for_master(context_tuning, _submod)
 	try:
 		ttls = T.cache_ttl.write_host(P, home.STATE, home.CONFIG, home.PROJECT, "claude", T.compact_config, path=path, dry_run=dry)
 		changes = claude.apply_master_window(path, hard, home.CONFIG, P.write_atomic, dry_run=dry)
@@ -208,7 +210,8 @@ def context_tune_cmd(args):
 	`--only ITEM[,ITEM]` limits --apply-claude to some of these items (APPLY_ITEMS, or the name of one built-in server).
 	Returns the exit code (2 = bad arguments or unwritable settings file).
 	"""
-	T = _submod("context_tuning")
+	from smk.usage import context_tuning
+	T = for_master(context_tuning, _submod)
 	known = ("--json", "--dry-run", "--apply", "--apply-host", "--apply-claude", "--ledger", "--settings", "--history", "--provider", "--only")
 	bad = [a for i, a in enumerate(args) if a.startswith("-") and a not in known]
 	if bad:

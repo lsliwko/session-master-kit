@@ -1,1 +1,1 @@
-"""Agent registry, status files, briefs, results and demos (level 5)."""
+"""Agent registry, status files, briefs, results and demos (level 6)."""

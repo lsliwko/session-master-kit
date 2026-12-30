@@ -36,10 +36,35 @@ def question_options(text):
 	        for opt in BUTTON.findall(text)[:6]]
 
 
+def offered(thread):
+	"""Expose ordered, complete proposals independently of display formatting."""
+	if "prompt" not in thread:
+		return {}
+	if "proposed_answers" not in thread:
+		return {"prompt": thread["prompt"]}
+	options = thread["proposed_answers"]
+	default = next((_label(a) for a in options if a["id"] == thread["default"]), "")
+	return dict(prompt=thread["prompt"], proposed_answers=options, default=default)
+
+
+def _label(item):
+	"""The display label is separate from the complete text sent on selection."""
+	return item["text"] if item["id"] == "default" else "(%s) %s" % (item["id"], item["text"])
+
+
+def options_for(question, text):
+	"""Only historical prompts use the legacy parser."""
+	if "proposed_answers" in question:
+		return [_label(item) for item in question["proposed_answers"]]
+	return question_options(text)
+
+
 def merged_choices(q):
 	"""The answer choices of the last question which the master asked in the merged question Q; they are shown, not pressed."""
 	asked = [m["text"] for m in q["messages"] if m["side"] == "master" and not m.get("notice") and not m.get("copied")]
-	return question_options(asked[-1]) if asked and not q["approval"] else []
+	if not asked or q["approval"]:
+		return []
+	return options_for(q, asked[-1])
 
 
 def _home_label():
@@ -77,6 +102,7 @@ def search_questions(query, project="", *, preview=False):
 				continue
 		fields = [title, topic, f"Q{n}", label, ledger.q_field(block, "Tasks")]
 		fields.extend(message["text"] for message in thread["messages"])
+		fields.extend(item["text"] for message in thread["messages"] for item in message.get("proposed_answers", []))
 		matched, best, phrase_match, heading_matches = set(), (0, False), False, 0
 		snippet = ""
 		if semantic:
@@ -281,7 +307,7 @@ def _collect_questions_detail(dependencies=None):
 		open_questions.append(first.replace("### ", "", 1))
 		thread = threads[shared.ledger.q_num(block)]
 		questions_detail.append(_ranked(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
-		                             starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
+		                             **offered(thread), starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
 		                             author_wrote=thread["author_wrote"], status_at=thread["status_at"],
 		                             **({"merged_into": thread["merged_into"]} if "merged_into" in thread else {}),
 		              **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),

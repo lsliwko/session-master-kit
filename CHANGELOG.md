@@ -8,6 +8,26 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.15.0 - 2026-12-30
+
+### Added
+
+- Every new ledger entry, task text and local record (mail, jobs, reminders) carries its schema version. Older entries are read in place; an unsupported version is refused.
+- One-click answers are stored as structured choices with their exact text and stay bound to the question they answer. Picture approvals and script results are shared by the dashboard and the command line.
+- Starter hard rule 30: text output is stored compressed by default. The examples for a project's own rules now start at 31.
+
+### Changed
+
+- New ledger entries use format 3. Close every older kit program on every machine before the update: an older one can still append entries of format 2. Going back needs the backup made before the update and loses later entries.
+- The loose modules and the provider adapters now live in the packages of `smk`, with normal imports. The old file names stay as thin starters; commands and hook entries are unchanged.
+- One module does all safe writing, JSON reading and file locking of state files.
+
+### Fixed
+
+- The Questions panel shows "Waiting for master" from the moment a message is sent until the master replied or handled it. Waiting questions are no longer cut off by the row limit.
+- The task view no longer fails with an error after a task was edited in the dashboard and then changed on the command line.
+- `benchmark/live_ab.py` checks the value of `TAX_RATE` instead of its text, so a comment behind it no longer fails a correct answer (#2).
+
 ## 15.14.1 - 2026-12-30
 
 ### Fixed

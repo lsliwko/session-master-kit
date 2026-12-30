@@ -9,7 +9,7 @@ import sys
 import threading
 import weakref
 
-from smk.base import platform_compat
+from smk.base import platform_compat, versions
 from smk.base.errors import KitError
 
 state_files = platform_compat.state_files()
@@ -33,7 +33,8 @@ def encode(row):
 
 def entry(state, *, by, project, ts, op, put, **metadata):
 	"""Build one revision from the complete values produced by a checked command."""
-	return dict(v=2, n=state.n + 1, by=by, project=project, ts=ts, op=op, put=put, **metadata)
+	from smk.ledger import wire
+	return dict(v=3, n=state.n + 1, by=by, project=project, ts=ts, op=op, put=wire.encode_put(state.stored, put), **metadata)
 
 
 class State:
@@ -42,18 +43,41 @@ class State:
 	def __init__(self):
 		"""Initialize an empty ledger state with the first available IDs."""
 		self.n = 0
+		self.stored = {}	# original schema-tagged values, independent of the projected view
 		self.values = {}
 		self.versions = {}
 		self.next_ids = dict(T=1, Q=1, M=1)
 
+	def raw(self, key):
+		"""Unmodified record for a snapshot or a database rebuild."""
+		if key not in self.stored:
+			value = self.values[key]
+			return self.stored.get(key, value)
+		return self.stored[key]
+
+	def hydrate(self, values):
+		"""Resolve the resident entries without loading deferred turns."""
+		from smk.ledger import wire
+		wire.hydrate(self, values)
+
 	def apply(self, row):
 		"""Require contiguous history. A skipped record could silently change a decision."""
-		if (not isinstance(row, dict) or row.get("v") != 2 or type(row.get("n")) is not int or row["n"] != self.n + 1
+		if (not isinstance(row, dict) or type(row.get("n")) is not int or row["n"] != self.n + 1
 		        or not all(isinstance(row.get(k), str) and row[k] for k in ("ts", "by", "project", "op"))
 		        or not isinstance(row.get("put"), dict) or not row["put"]
 		        or not all(isinstance(key, str) and key for key in row["put"])):
-			raise KitError(f"Invalid ledger revision. Expected v2 sequence {self.n + 1}.")
-		for key, value in row["put"].items():
+			raise KitError(f"Invalid ledger revision. Expected v2 sequence {self.n + 1} or v3 at the same number.")
+		from smk.ledger import wire
+		wire.checked(row)
+		put = row["put"]
+		if row["v"] == 3:
+			projected = wire.projection(put, self)
+			self.stored.update(put)
+		else:
+			projected = put
+			for key in put:
+				self.stored.pop(key, None)
+		for key, value in projected.items():
 			number = re.fullmatch(r"([TQM])(\d+)", key)
 			if number:
 				kind = number[1]
@@ -63,14 +87,14 @@ class State:
 					raise KitError(f"Invalid ID watermark at revision {row['n']}")
 				self.next_ids[key[-1]] = max(self.next_ids[key[-1]], value)
 			self.versions[key] = row["n"]
-		self.values.update(row["put"])
+		self.values.update(projected)
 		self.n = row["n"]
 
 
 def _decode(line):
 	"""Accept parsed rows for conversion and bytes or text for on-disk replay."""
 	try:
-		return json.loads(line) if isinstance(line, (str, bytes)) else line
+		return versions.loads(line) if isinstance(line, (str, bytes)) else line
 	except (ValueError, UnicodeError) as exc:
 		raise KitError(f"Unreadable ledger revision ({exc})") from exc
 
@@ -177,10 +201,11 @@ def _verified(part):
 class _Values(MutableMapping):
 	"""Resolve older turns from their original revisions only when a view requests them."""
 
-	def __init__(self, archives, doc, past=None):
+	def __init__(self, archives, doc, state, past=None):
 		"""Load checkpoint values and index unresolved historical values by archive and revision.
 		PAST (sidecar path, snapshot digest) names the file that holds all unresolved values at once."""
 		self.values_by_key = doc["values"]
+		self.state = state
 		self.missing = {}
 		self.past = past
 		self.lock = threading.RLock()	# one state can be shared by the threads of a process
@@ -193,19 +218,28 @@ class _Values(MutableMapping):
 		"""Retrieve a value, loading the sidecar of old turns or else its verified archive when necessary."""
 		with self.lock:
 			if key in self.missing and self.past:
-				past, self.past = self.past, None
-				for ref, value in _read_past(*past, self.missing).items():
-					self[ref] = value
+				for ref, value in _read_past(*self.past, self.missing).items():
+					self._resolve(ref, value)
+				self.past = None
 			if key in self.missing:
 				part, _ = self.missing[key]
 				for line in _verified(part).splitlines():
 					row = _decode(line)
 					for ref, value in row["put"].items():
 						if self.missing.get(ref) == (part, row["n"]):
-							self[ref] = value
+							self._resolve(ref, value)
 				if key in self.missing:
 					raise KitError(f"Missing historical turn {key} in {part}")
 			return self.values_by_key[key]
+
+	def _resolve(self, key, value):
+		"""Apply the same validation on sidecar and segment reads."""
+		if isinstance(value, dict) and "schema" in value:
+			from smk.ledger import wire
+			wire.validate(key, value, self.state.versions[key])
+			self.state.stored[key] = value
+			value = wire.project(key, value, {})
+		self[key] = value
 
 	def __iter__(self):
 		"""Iterate over resident and unresolved historical keys."""
@@ -238,8 +272,9 @@ def _snapshot(archives, reader=None):
 			checksum, payload = raw.split(b"\n", 1)
 			if checksum != sha256(payload).hexdigest().encode("ascii"):
 				continue
-			doc = json.loads(payload)
-			if (doc["v"] != 2 or doc["n"] != int(archives[i].name.split("-")[1])
+			doc = versions.loads(payload)
+			versions.check_version(doc, "v", (2, 3))
+			if (doc["n"] != int(archives[i].name.split("-")[1])
 			        or doc["history"] != [p.name for p in archives[:i + 1]]
 			        or not all(isinstance(doc[k], dict) for k in ("values", "versions", "next_ids"))
 			        or not isinstance(doc["past"], list) or doc["values"].keys() | set(doc["past"]) != doc["versions"].keys()
@@ -249,7 +284,8 @@ def _snapshot(archives, reader=None):
 				continue
 			state = State()
 			state.n, state.versions, state.next_ids = doc["n"], doc["versions"], doc["next_ids"]
-			state.values = _Values(archives[:i + 1], doc, (archives[i].with_suffix(".past"), sha256(raw).hexdigest())) if doc["past"] else doc["values"]
+			state.hydrate(doc["values"])
+			state.values = _Values(archives[:i + 1], doc, state, (archives[i].with_suffix(".past"), sha256(raw).hexdigest())) if doc["past"] else doc["values"]
 			if reader is not None and i == len(archives) - 1:
 				reader.snapshot = sha256(raw).digest()
 			return state, i + 1
@@ -265,9 +301,10 @@ def _read_past(path, snapshot, missing):
 		checksum, payload = state_files._read_bytes(str(path)).split(b"\n", 1)
 		if checksum != sha256(payload).hexdigest().encode("ascii"):
 			return {}
-		doc = json.loads(payload)
+		doc = versions.loads(payload)
+		versions.check_version(doc, "v", (2, 3))
 		values = doc["values"]
-		if (doc["v"] != 2 or doc["snapshot"] != snapshot or not isinstance(values, dict)
+		if (doc["snapshot"] != snapshot or not isinstance(values, dict)
 		        or not set(missing) <= values.keys()):
 			return {}
 		return {key: values[key] for key in missing}
@@ -292,9 +329,10 @@ def advanced(state, lines, past):
 	changes an old turn that STATE holds: a full restore numbers the order anew."""
 	new = State()
 	new.n, new.values, new.versions, new.next_ids = state.n, dict(state.values), dict(state.versions), dict(state.next_ids)
+	new.stored = dict(state.stored)
 	last = {k: new.values.pop(k) for k in past if k in new.values}
 	for line in lines:
-		row = json.loads(line)
+		row = _decode(line)
 		if any(re.fullmatch(r"Q\d+/\d+", k) and k in state.values for k in row["put"]):
 			return None
 		new.apply(row)
@@ -343,6 +381,7 @@ def _private(state):
 	"""A state the caller may change, without reading the ledger again."""
 	own = State()
 	own.n, own.values, own.versions, own.next_ids = state.n, _Own(state.values), dict(state.versions), dict(state.next_ids)
+	own.stored = dict(state.stored)
 	return own
 
 
@@ -491,16 +530,17 @@ def _seal(path, archives, data, state):
 		if turn and int(turn[2]) < state.values.get(turn[1], {}).get("last", 0) - 1:
 			past.append(key)
 		else:
-			values[key] = state.values[key]
-	payload = encode(dict(v=2, n=state.n, history=[p.name for p in parts], values=values, past=past,
+			values[key] = state.raw(key)
+	version = 3 if state.stored else 2
+	payload = encode(dict(v=version, n=state.n, history=[p.name for p in parts], values=values, past=past,
 	                      versions=state.versions, next_ids=state.next_ids))
 	checksum = sha256(payload).hexdigest().encode("ascii")
 	state_files.write_file(str(part.with_suffix(".snapshot")), checksum + b"\n" + payload)
 	if past:	# the old turns in one file, so a restore needs no sealed history for them
-		side = encode(dict(v=2, snapshot=sha256(checksum + b"\n" + payload).hexdigest(), values={key: state.values[key] for key in past}))
+		side = encode(dict(v=version, snapshot=sha256(checksum + b"\n" + payload).hexdigest(), values={key: state.raw(key) for key in past}))
 		state_files.write_file(str(part.with_suffix(".past")), sha256(side).hexdigest().encode("ascii") + b"\n" + side)
 	check, count = _snapshot(parts)
-	if count != len(parts) or vars(check) != vars(state):
+	if count != len(parts) or check.values != state.values or vars(check) != vars(state):
 		raise KitError(f"Cannot verify snapshot for {part}")
 	state_files.write_file(str(path), b"")
 
@@ -530,11 +570,17 @@ def publish(path, row=None, *, base=None, **fields):
 	if base is not None and len(data) < SEGMENT_BYTES and _INPUTS.get(base) == (tuple(p.name for p in archives), data):
 		state = State()
 		state.n = base.n
+		state.stored = dict(base.stored)
+		state.values = dict(base.values)
+		state.versions = dict(base.versions)
 	else:
 		state = _restore(archives, data)
 	if row is None:
 		row = entry(state, **fields)
+	if row.get("v") == 2 and state.stored or "gap" in state.values:
+		raise KitError("Cannot append to a newer or incomplete ledger")
 	if len(data) >= SEGMENT_BYTES:
+		_private(state).apply(row)
 		_seal(path, archives, data, state)
 		data = b""
 	state.apply(row)

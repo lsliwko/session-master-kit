@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import unittest.mock
+from ledger_fixture import legacy
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
 
@@ -56,8 +58,9 @@ class Case(unittest.TestCase):
 		def save():
 			"""Both forms of the call."""
 			if finished:
-				return self.revisions.publish(self.path, self.revisions.entry(self.revisions.load(self.path), **fields))
-			return self.revisions.publish(self.path, **fields)
+				return self.revisions.publish(self.path, legacy(self.revisions.load(self.path), **fields))
+			with unittest.mock.patch.object(self.revisions, "entry", legacy):
+				return self.revisions.publish(self.path, **fields)
 		with contextlib.redirect_stderr(err):
 			self.ledger._with_ledger_lock(save)
 		return err.getvalue()
@@ -107,7 +110,7 @@ class Case(unittest.TestCase):
 
 def task(project, text):
 	"""The value of a task that belongs to PROJECT."""
-	return {"title": text, "text": text, "stage": "open", "after": [], "project_id": project, "ts": STAMP, "order": [1, 0]}
+	return {"added": "2026-01-01", "source": "test", "session": "test", "title": text, "text": text, "stage": "open", "after": [], "project_id": project, "ts": STAMP, "order": [1, 0]}
 
 
 def note(text):
@@ -724,7 +727,7 @@ class Moving(Case):
 		self.write({"R:run2": {"run_id": "run2", "agent": "b", "tasks": [2], "project_id": "home"}})
 		old = self.lines("one")
 		self.write({"T2": task("two", "text of one")})
-		self.assertEqual(self.lines("one"), old + [json.dumps({"moved": {"T2": "two"}, "n": 9}, separators=(",", ":")).encode()])
+		self.assertEqual(self.lines("one"), old + [json.dumps({"moved": {"T2": "two"}, "n": 9, "v": 3}, separators=(",", ":")).encode()])
 		whole = self.module("records").facts(self.revisions.load(self.path))
 		self.assertEqual(self.facts("two"), [fact for fact in whole if (fact["kind"], fact["id"]) == ("t", 2)])
 		self.assertEqual([self.holders(run) for run in (b'"R:run1"', b'"R:run2"')], [["one", "two"]] * 2)
@@ -772,7 +775,7 @@ class Moving(Case):
 		"""The task and question commands hand over the whole revision: a move is seen there too."""
 		self.fill()
 		self.write({"T2": task("two", "text of one")}, finished=True)
-		self.assertIn(b'{"moved":{"T2":"two"},"n":8}', self.lines("one"))
+		self.assertIn(b'{"moved":{"T2":"two"},"n":8,"v":3}', self.lines("one"))
 		self.write({"T2/check/9.0": note("only for two")}, finished=True)
 		self.assertEqual(self.holders(b"only for two"), ["two"])
 		self.check()
@@ -811,7 +814,7 @@ class Moving(Case):
 			database.unlink()
 		self.start()
 		self.assertIn("two: line", self.write({"T1/check/8.0": note("another revision 8")}))
-		self.assertEqual([json.loads(line) for line in self.lines("one")[-2:]], [{"moved": {"T2": key}, "n": 8} for key in ("two", "one")])
+		self.assertEqual([json.loads(line) for line in self.lines("one")[-2:]], [{"moved": {"T2": key}, "n": 8, "v": 3} for key in ("two", "one")])
 		self.assertEqual(self.module("project_history").refresh()[0], {"home": 0, "one": 0, "two": 0})
 		self.assertEqual({fact.get("project_id") for fact in self.facts("one") if fact["event"] == "add"}, {"one"})
 
@@ -983,9 +986,10 @@ class Restore(Case):
 		self.assertFalse(out.exists())
 
 	def test_copies_that_do_not_fit(self):
-		"""A restore from incomplete copies names every copy that does not fit the new ledger; when these are moved away, all goes on."""
+		"""A restore from incomplete copies names every copy that does not fit the new ledger; writing requires complete history."""
 		self.fill()
 		self.write({"T1": task("two", "home text")})	# the note in the home's copy names a revision that only `two` holds
+		complete = Path(self.path).read_bytes()
 		shutil.rmtree(self.root / "two")
 		out, report = self.restore()
 		for key, words in (("home", "has revision 8, but the ledger ends at 7"), ("one", "differs from revision 4")):
@@ -998,10 +1002,25 @@ class Restore(Case):
 		for key in ("home", "one"):
 			self.folders[key].rename(self.root / ("away-" + key))
 		self.assertEqual(self.compare(), [])
-		self.write({"T3/check/9.0": note("goes on"), "T2/check/9.0": note("goes on")})
-		self.assertEqual(self.holders(b"goes on"), ["home", "one"])	# T3 is unknown now, so it is the home's
+		damaged = Path(self.path).read_bytes()
+		with self.assertRaisesRegex(Exception, "Incomplete ledger history"):
+			self.write({"T3/check/9.0": note("refused"), "T2/check/9.0": note("refused")})
+		self.assertEqual(Path(self.path).read_bytes(), damaged)
+		self.assertEqual(self.holders(b"refused"), [])
+		for key in ("home", "one", "two"):
+			if self.folders[key].exists():
+				self.folders[key].rename(self.root / ("partial-" + key))
+		Path(self.path).write_bytes(complete)
+		shutil.rmtree(self.root / "local/.smk/db")
+		self.start()
+		self.assertEqual(self.compare(), [])
+		self.write({"T9/check/9.0": note("goes on"), "T2/check/9.0": note("goes on")})
+		self.assertEqual(self.holders(b"goes on"), ["home", "one"])	# T9 is unknown, so it is the home's
 		self.check()
-		self.assertEqual(self.restore("one")[1].count("does not fit"), 2)
+		report = self.restore("one")[1]
+		self.assertEqual(report.count("does not fit"), 3)
+		for key in ("home", "one", "two"):
+			self.assertIn(f"the copy of {key} does not fit", report)
 
 	def test_disagreeing_parts(self):
 		"""The parts of one revision must fit together, and to the whole line when a copy has it."""

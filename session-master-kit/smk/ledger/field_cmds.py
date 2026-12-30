@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+from smk.ledger import access
 from smk.base import bounds
 from smk.base import once
 from smk.base.errors import KitError
@@ -379,13 +380,15 @@ def t_topic(n, label, new_topic=None):
 	"""Set or clear (empty LABEL) the topic of task N."""
 	if not places.ledger_mode():
 		raise KitError("Topics need the ledger. Run master.py ledger-import first.")
-	label = host.submod("question_topics").topic_arg(label)
+	from smk.ledger import question_topics as question_topics_module
+	question_topics = access.for_host(question_topics_module, host)
+	label = question_topics.topic_arg(label)
 	opened, done = views.t_load()[1:]
 	task = next((e for e in opened + done if entries.t_num(e) == n), None)
 	if task is None:
 		raise KitError(f"T{n} not found (see t-list --all)")
 	if label and new_topic is not None:	# given on the command line: reuse the project's topics
-		label = host.submod("question_topics").reuse(label, store.project_ids(store.ledger_events(False)).get(("t", str(n))),
+		label = question_topics.reuse(label, store.project_ids(store.ledger_events(False)).get(("t", str(n))),
 		                                             entries.q_field(task, "Project"), new_topic)
 	ev = {"kind": "t", "id": n, "event": "set", "topic": label}
 	append.ledger_append([ev])

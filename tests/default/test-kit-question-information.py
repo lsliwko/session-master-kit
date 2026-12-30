@@ -135,6 +135,10 @@ class Information(unittest.TestCase):
 				self.assertEqual(merge._asks_choice(asked, 1, {"author_wrote": True, "approval": False}), bool(letters))
 		self.assertEqual(questions.question_options("(a) keep the file(s) here (b) delete"), ["(a) keep the file(s) here", "(b) delete"])
 		self.assertEqual(options.q_options("(a) mend the fault(e) now (b) wait"), {"a": "mend the fault(e) now", "b": "wait"})
+		words = "Keep the file (including its history); archive the previous version in a separate folder"
+		text = "(a) " + words + " (b) wait"
+		self.assertEqual(questions.question_options(text), ["(a) " + words, "(b) wait"])
+		self.assertEqual(options.q_options(text)["a"], words)
 
 	def test_two_answers_none_and_free_text_beside_two_are_accepted(self):
 		for text in (TWO, "What name should it have?", "(a) blue (b) green (c) something else", "(a) write the file (b) delete it",

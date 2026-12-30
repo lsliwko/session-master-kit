@@ -45,7 +45,8 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 					break
 				except Exception:
 					time.sleep(0.1)
-			status, body = v2_call(port, "POST", "/questions/1/answer", {"answer": "(a) 10m"}, timeout=20 if os.name == "nt" else 5)
+			q = v2_data(port, "/questions/1")
+			status, body = v2_call(port, "POST", "/questions/1/answer", {"answer": "(a) 10m", "revision": q["revision"], "prompt": q["prompt"]}, timeout=20 if os.name == "nt" else 5)
 			self.assertEqual(status, 200)
 			self.assertTrue(body["ok"])
 			self.assertEqual(len(v2_data(port, "/panels/questions")["open"]), 0)
@@ -1215,10 +1216,10 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		env = dict(self.env, SESSION_MASTER_PROJECT_DIR=self.proj)
 		cmd = [sys.executable, "-I", os.path.join(self.kit, "model_quality.py"), "record"]
 		writers = [subprocess.Popen(cmd + [str(i), "--models", "gpt:fixture", "--quality", "4"],
-		                            cwd=self.proj, env=env, stdout=subprocess.DEVNULL) for i in range(6)]
+		                            cwd=self.proj, env=env, stdout=subprocess.DEVNULL) for i in range(1, 7)]
 		self.assertEqual([writer.wait(timeout=30) for writer in writers], [0] * 6)
 		records = base.ledger_fixture.values(os.path.join(self.proj, "docs", "ledger.jsonl"))
-		self.assertEqual(sorted(r["task_id"] for key, r in records.items() if "/assessment/" in key), list("012345"))
+		self.assertEqual(sorted(r["task_id"] for key, r in records.items() if "/assessment/" in key), list("123456"))
 
 	def test_quota_preference_ranking_deprioritizes_exhausted(self):
 		"""Providers/models with higher remaining quota are ranked first; low and exhausted are deprioritized."""

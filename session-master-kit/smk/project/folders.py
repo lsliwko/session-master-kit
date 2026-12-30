@@ -354,9 +354,7 @@ def shared_state_warning(project, folder, other):
 
 def path_inside(path, folder):
 	"""True when PATH is FOLDER itself or lies below it (compared on path boundaries, so `/work/proj-b` is not inside `/work/proj`)."""
-	p = os.path.normcase(os.path.abspath(path))
-	f = os.path.normcase(os.path.abspath(folder))
-	return PC.path_under(p, f)
+	return PC.normalized_under(path, folder, absolute=True)
 
 
 # kind of file -> its default folder below the docs folder of a project. The setting "folders" ({kind: path relative to the project},

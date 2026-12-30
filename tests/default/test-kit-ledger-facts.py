@@ -85,6 +85,13 @@ class Project:
 	def write(self, name, *rows, mode="w"):
 		"""Write or append rows to a state file, as JSON lines unless a row is already text."""
 		os.makedirs(os.path.dirname(self.path(name)), exist_ok=True)
+		if name.startswith("compactions."):
+			rows = [dict(dict(session_id="s", event="pre"), **r) if isinstance(r, dict) else r for r in rows]
+		if "session-stats" in name:
+			seed = dict(provider="local", session="test", start="", model="model", duration_s=0, active_basis="elapsed",
+			            active_s=None, requests=0, input=0, cache_read=0, cache_creation=0, output=0, peak_context=0,
+			            last_context=0, base_context=0, brief_chars=0, fresh=0, cold_cache_spikes=0, cold_cache_tokens=0)
+			rows = [dict(seed, **r) if isinstance(r, dict) else r for r in rows]
 		with open(self.path(name), mode, encoding="utf-8") as f:
 			f.write("".join((r if isinstance(r, str) else json.dumps(r) + "\n") for r in rows))
 
@@ -123,7 +130,13 @@ class Project:
 		for line in self.lines():
 			row = json.loads(line)
 			if row["op"] == "fact":
-				out += [v for k, v in row["put"].items() if kind in (None, k[2:])]
+				for k, v in row["put"].items():
+					if kind in (None, k[2:]):
+						assert v.pop("schema") == 1
+						item = v.get("row", {})
+						if "epoch_seconds" in item:
+							item["ts"] = item.pop("epoch_seconds")
+						out.append(v)
 		return out
 
 	def collect(self, setup="", now="None"):
@@ -161,9 +174,9 @@ def fill(p):
 	         "total_in": 5, "tools": {"Bash": 1}, "biggest": [{"what": "secret text"}]},
 	        {"file": "live.jsonl", "kind": "session", "start": time.strftime("%Y-%m-%dT%H:%M", time.gmtime()), "duration_s": 0, "total_in": 1},
 	        {"kind": "archive_rollup", "file": "roll", "total_in": 9})
-	p.write("compactions.jsonl", {"event": "pre", "ts": OLD, "note": GH, "env": list(FORMS), "mail": MAIL, "key": KEY,
-	                              "say": "password: " + PASSWORD})
-	p.put("general-settings.json", {"semantic_docs": True, "api_key": "plainvalue", "contact": MAIL, "url": FORMS[1]})
+	p.write("compactions.jsonl", {"event": "pre", "ts": OLD, "trigger": GH, "via": MAIL, "kind": KEY,
+	                              "provider": "password: " + PASSWORD})
+	p.put("general-settings.json", {"semantic_docs": True, "api_key": "plainvalue", "contact": MAIL, "url": FORMS[1], "env": list(FORMS)})
 	p.put("command-refusals.json", [{"time": "2026-01-02T10:00:00+00:00", "project_id": "home", "tool": "git", "gate": "write"}] * 2 +
 	      [{"time": "2026-01-02T10:00:00+00:00", "project_id": "home", "tool": ENV, "gate": "x"}])
 	p.write("guard-savings.jsonl", {"ts": OLD, "guard": "reread", "tokens_saved": 3, "potential_tokens": 7, "event_id": "e1"},
@@ -229,7 +242,7 @@ ok(one["events"] == 2 and one["tokens_saved"] == 7 and one["potential_tokens"] =
 ok([f["row"]["what"] for f in p.facts("restart")] == ["master"], "the claim is a restart", p.facts("restart"))
 ok(p.facts("restart")[0]["row"]["fence"] == p.doc("master.json")["fence_token"], "with the fence of that claim", p.facts("restart"))
 setting = p.facts("setting")
-ok(len(setting) == 1 and setting[0]["row"]["who"] == "unknown" and setting[0]["row"]["value"]["api_key"] == "***", "settings by hand", setting)
+ok(len(setting) == 1 and setting[0]["row"]["who"] == "unknown" and setting[0]["row"]["value"]["api_key"] == "***" and setting[0]["row"]["value"]["env"] == ["***"] * len(FORMS), "settings by hand", setting)
 ok(setting[0]["row"]["ts"] == os.path.getmtime(p.path("general-settings.json")), "with the time of the file", setting)
 row = json.loads(p.lines()[-1])
 ok(row["by"] == "task-loop" and row["project"] == "home" and row["op"] == "fact", "revision metadata", row)
@@ -295,7 +308,7 @@ def read_rows(name):
 
 
 ok(read_rows("compactions.jsonl") == (0, 0), "nothing new: no row read")
-whole = json.dumps({"event": "post", "ts": OLD + 5}) + "\n"
+whole = json.dumps({"event": "post", "ts": OLD + 5, "session_id": "s"}) + "\n"
 p.write("compactions.jsonl", whole[:12], mode="a")
 ok(read_rows("compactions.jsonl") == (0, 0), "a half-written line is left")
 p.write("compactions.jsonl", whole[12:], mode="a")
@@ -427,7 +440,7 @@ rc, out = p.run(py="""facts.CHUNK, facts.BUDGET = 1, 0
 def n():
 	return sum(1 for f in open(places.ledger_path(), 'rb').read().splitlines() if b'"op":"fact"' in f)
 def add(ts):
-	open(os.path.join(ST, 'compactions.jsonl'), 'a').write(json.dumps({"ts": ts}) + '\\n')
+	open(os.path.join(ST, 'compactions.jsonl'), 'a').write(json.dumps({"ts": ts, "event": "post", "session_id": "s"}) + '\\n')
 base = n()
 facts.loop_step(ST, owner, 1000.0); a = n() - base
 facts.loop_step(ST, owner, 1001.0); b = n() - base
@@ -569,16 +582,18 @@ for label, pair in (("file names", [sess(v + ".jsonl", NOW - 86400, 60) for v in
 
 # ---- rows of two sessions at the same time ----
 for name, kind in (("compactions.jsonl", "compaction"), ("restarts.jsonl", "restart")):
-	s.write(name, {"ts": 77, "session_id": "s-one"}, {"ts": 77, "session_id": "s-two"}, mode="a")
+	field = "name" if kind == "restart" else "session_id"
+	other = dict(what="master", pid=2) if kind == "restart" else {}
+	s.write(name, {"ts": 77, field: "s-one", **other}, {"ts": 77, field: "s-two", **other}, mode="a")
 	s.collect(now=NOW + 7 * 86400 + 10)
-	got = sorted(f["row"]["session_id"] for f in s.facts(kind) if f["row"]["ts"] == 77)
+	got = sorted(f["row"][field] for f in s.facts(kind) if f["row"]["ts"] == 77)
 	ok(got == ["s-one", "s-two"], kind + ": two sessions at one time, both recorded", got)
 
 # ---- the value of a URL with a password, whatever the variable's name ----
 url = "db://user:" + "pw9xyz12" + "@host/x"
-s.write("compactions.jsonl", {"ts": 78, "note": urllib.parse.quote(url, safe="")}, mode="a")
+s.write("compactions.jsonl", {"ts": 78, "trigger": urllib.parse.quote(url, safe="")}, mode="a")
 s.run(py="facts.collect(ST, owner, %r)" % (NOW + 7 * 86400 + 20), env={"INVENTED_PLACE": url})
-got = [f["row"]["note"] for f in s.facts("compaction") if f["row"]["ts"] == 78]
+got = [f["row"]["trigger"] for f in s.facts("compaction") if f["row"]["ts"] == 78]
 ok(got == ["***"], "the variable's value is masked, also URL-encoded", got)
 
 # ---- savings: the rows of today are read again ----
@@ -621,7 +636,7 @@ ok(rc != 0 and "source checkout" in out, "no facts into the ledger of a kit chec
 
 # ---- the task loop ----
 rc, out = p.run(py="""m._submod('maintenance').loop_step(now=1000010000.0)
-open(os.path.join(ST, 'compactions.jsonl'), 'a').write(json.dumps({"ts": 4}) + '\\n')
+open(os.path.join(ST, 'compactions.jsonl'), 'a').write(json.dumps({"ts": 4, "event": "post", "session_id": "s"}) + '\\n')
 m._submod('maintenance').loop_step(now=1000020000.0)""")
 loops = [f["row"] for f in p.facts("restart") if f["row"]["what"] == "task-loop"]
 noted = [r for r in p.rows("restarts.jsonl") if r["what"] == "task-loop"]
@@ -686,7 +701,7 @@ class T:
 		return None
 context_tune._context_tune_apply(T, {"providers": {"claude": {"master": {"recommended": 190000}}}}, "claude:master", False)""")
 changes = p.rows("setting-changes.jsonl")
-ok(len(changes) == 5 and changes[-1]["who"] == "m1" and changes[-1]["ts"] > OLD, "a change on the command line names the master", changes)
+ok(len(changes) == 5 and changes[-1]["who"] == "m1" and changes[-1]["epoch_seconds"] > OLD, "a change on the command line names the master", changes)
 p.write("setting-changes.jsonl", {"file": "master.json", "who": "x", "value": {}, "ts": 5.0}, {"file": "general-settings.json", "ts": 6.0},
         {"file": "general-settings.json", "who": "x", "value": {"api_key": "plainvalue"}, "ts": 7.0}, mode="a")
 count = len(p.facts("setting"))
@@ -771,16 +786,16 @@ def rebuild_check(name, segment):
 	ok(sorted((r["file"], r["total_in"]) for r in got) == [("a.jsonl", 8), ("sub.jsonl", 7)], name + ": one row per session, the last day wins", got)
 	ok([r["job"] for r in got if r["file"] == "a.jsonl"] == ["fix ***"], name + ": a job name is masked", got)
 	ok([r.get("started") for r in got if r["file"] == "a.jsonl"] == ["2026-01-01T10:00:05"], name + ": the start keeps its seconds", got)
-	ok(q.rows("compactions.jsonl", out_dir) == [dict(q.rows("compactions.jsonl", copy)[0], note="***", env=["***"] * len(FORMS), mail="***",
-	   key="***", say="password: ***")], name + ": compactions", q.rows("compactions.jsonl", out_dir))
+	ok(q.rows("compactions.jsonl", out_dir) == [dict(schema=1, epoch_seconds=OLD, session_id="s", event="pre", trigger="***", via="***",
+	   kind="***", provider="password: ***")], name + ": compactions", q.rows("compactions.jsonl", out_dir))
 	ok(q.rows("restarts.jsonl", out_dir) == q.rows("restarts.jsonl", copy), name + ": restarts")
-	ok(q.doc("general-settings.json", out_dir) == {"semantic_docs": False, "api_key": "***"} and
-	   q.doc("dashboard-view-settings.json", out_dir) == {"theme": "dark"}, name + ": the last settings")
+	ok(q.doc("general-settings.json", out_dir) == {"schema": 1, "semantic_docs": False, "api_key": "***"} and
+	   q.doc("dashboard-view-settings.json", out_dir) == {"schema": 1, "theme": "dark"}, name + ": the last settings")
 	ok([r["file"] for r in q.rows("setting-changes.jsonl", out_dir)].count("general-settings.json") == 2, name + ": the setting history")
 	ok(q.doc("refusal-counts.json", out_dir) == {"2026-01-02": {"home|git|write": 2, "home|***|x": 1}}, name + ": daily refusals")
 	daily = q.rows("savings-daily.jsonl", out_dir)
-	ok([(d["day"], d["guard"]) for d in daily] == [("2026-01-02", "reread"), ("2026-01-02", "***")] and daily[0]["events"] == 2
-	   and daily[0]["tokens_saved"] == 7, name + ": daily savings", daily)
+	ok([(d["day"], g) for d in daily for g in d["guards"]] == [("2026-01-02", "reread"), ("2026-01-02", "***")] and daily[0]["guards"]["reread"]["events"] == 2
+	   and daily[0]["guards"]["reread"]["tokens_saved"] == 7, name + ": daily savings", daily)
 	for args, want in ((("summary",), "transcripts 2:"), (("daily", "--days", "100000"), "2026-01-02 fresh"), (("agent-tokens", "t9"), " y"),
 	                   (("brief",), "no transcript found"), (("record",), "no transcript found"), (("backfill",), "no transcript found")):
 		rc, out = stats(q, out_dir, *args)

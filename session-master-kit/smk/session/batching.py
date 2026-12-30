@@ -60,7 +60,14 @@ def _fields(text):
 def age(post, now=None):
 	"""Seconds since POST was written (wall clock); 0 for an unreadable or future time."""
 	try:
-		then = time.mktime(_fields(str(post.get("ts"))[:19]))
+		stamp = str(post.get("ts"))
+		if stamp[10:11] == "T" or stamp[19:20] in ("+", "-", "Z"):
+			from smk.base import timefmt
+			then = timefmt.parse_local(stamp)
+			if then is None:
+				return 0
+		else:
+			then = time.mktime(_fields(stamp[:19]))
 	except (ValueError, OverflowError):
 		return 0
 	return max(0, (time.time() if now is None else now) - then)

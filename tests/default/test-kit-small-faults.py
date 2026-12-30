@@ -22,7 +22,7 @@ question_topics = MASTER._submod("question_topics")
 from smk.agents import prompt_order, registry  # noqa: E402
 from smk.base.errors import KitError  # noqa: E402
 from smk.hooks import main_context  # noqa: E402
-from smk.jobqueue import store  # noqa: E402
+from smk.jobqueue import agent_job, store  # noqa: E402
 from smk.ledger import entries, records  # noqa: E402
 from smk.search import helper_llm  # noqa: E402
 from smk.session import home, running, server_client  # noqa: E402
@@ -54,9 +54,12 @@ class Summary(unittest.TestCase):
 class Queue(unittest.TestCase):
 	def add(self, state_dir):
 		def change(state):
-			state["jobs"].append({"id": len(state["jobs"]) + 1, "kind": "agent", "state": "waiting", "state_dir": state_dir, "only": None, "waiter": None, "machine": None,
-			                      "start": {"held": {"by": "hand"}}})
-			return state["jobs"][-1]["id"]
+			number = state["next"]
+			row = agent_job._row("agent", "Held", 1, {"job": "held%d" % number, "brief": "brief", "sha": "a" * 64,
+			                                        "providers": ["gpt"], "fence": 1, "held": {"by": "hand"}})
+			state["jobs"].append(dict(row, id=number, state_dir=state_dir, only=[]))
+			state["next"] += 1
+			return number
 		return store.update(change)
 
 	def test_a_hand_hold_is_released_only_by_its_installation(self):

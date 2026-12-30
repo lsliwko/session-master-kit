@@ -1,6 +1,8 @@
 """The claim command and its start-up lines."""
 import os
 
+from smk.base.binding import for_master
+from smk.ledger import access
 from smk.agents import closing
 from smk.agents import hints
 from smk.agents import overview
@@ -47,19 +49,22 @@ def claim(name):
 	unread = sum(not p.get("handled") for p in posts[cur:])
 	if unread and not os.environ.get("MASTER_NO_INBOX_HINT"):	# a caller that prints the inbox block itself sets it
 		print(f"INBOX: {unread} unread post(s) -> master.py inbox")
-	_submod("ledger").print_unhandled_answers()
+	access.current(_submod).print_unhandled_answers()
 	live = overview.adopt(name)
 	if live:
 		print(f"ADOPTED {len(live)} running process(es)/agent(s) -> `master.py procs`; watch: Bash run_in_background `master.py proc-wait`")
 	for line in services.take_over("claim"):	# programs the master owns: restarted from this session when a former master started them
 		print(line)
 	unregistered.unreg_lines(claim_view=True)
-	_submod("handover").auto_refresh()
+	from smk.upkeep import handover_render
+	for_master(handover_render, _submod).auto_refresh()
 	handover.handover_stale_line()
 	handover.start_load_line()
-	_submod("maintenance").hook_warning_line()
+	from smk.upkeep import maintenance
+	for_master(maintenance, _submod).hook_warning_line()
 	try:	# folders a project misses and changed kit files: reported, never written
-		for line in _submod("install_check").report_lines(home.PROJECT_RECORD):
+		from smk.install import install_check
+		for line in for_master(install_check, _submod).report_lines(home.PROJECT_RECORD):
 			print(line)
 	except Exception as ex:
 		print("Kit file and folder check: unavailable (%s)" % ex)
@@ -69,8 +74,10 @@ def claim(name):
 		drift.claim_line(home.PROJECT, home.KIT_DIR, home.CONFIG, home.STATE)
 	except (OSError, ValueError, TypeError, AttributeError) as ex:
 		print("Project plugin drift: unavailable (%s)" % ex)
-	_submod("machine_runs").register(name, me, start, prov)	# for the masters of other projects on this machine
-	other = _submod("machine_runs").other_masters_line()
+	from smk.jobqueue import machine_runs as machine_runs_module
+	machine_runs = for_master(machine_runs_module, _submod)
+	machine_runs.register(name, me, start, prov)	# for the masters of other projects on this machine
+	other = machine_runs.other_masters_line()
 	if other:
 		print(other)
 	try:
@@ -88,8 +95,8 @@ def claim(name):
 
 def lessons_claim_lines():
 	"""claim: 9.6.0 lines (each best effort)."""
-	for fn in (lambda: closing.close_lines(claim_view=True), hints.context_cap_line, hints.build_hint, _submod("ledger").ledger_hint, hints.tier_question_lines,
-	           lambda: [print(line) for line in _submod("ledger").copies_lines(compare=True)]):
+	for fn in (lambda: closing.close_lines(claim_view=True), hints.context_cap_line, hints.build_hint, access.current(_submod).ledger_hint, hints.tier_question_lines,
+	           lambda: [print(line) for line in access.current(_submod).copies_lines(compare=True)]):
 		try:
 			fn()
 		except (Exception, SystemExit):
