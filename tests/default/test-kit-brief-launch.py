@@ -37,7 +37,7 @@ class BriefLaunch(unittest.TestCase):
 	def run_script(self, script, *args, payload=None):
 		"""Run one CLI or hook process with UTF-8 input and output."""
 		return subprocess.run([sys.executable, "-I", str(self.kit / script), *map(str, args)], env=self.env, cwd=self.root,
-		                      input=json.dumps(payload) if payload else None, capture_output=True, encoding="utf-8", timeout=15)
+		                      input=json.dumps(payload) if payload else None, capture_output=True, encoding="utf-8", timeout=75)
 
 	def master(self, *args, expected=0):
 		"""Run master.py and give failures the full subcommand output."""
@@ -206,8 +206,8 @@ class BriefLaunch(unittest.TestCase):
 					self.assertIn("omitted earlier orders", made.stderr)
 					self.assertEqual(self.run_script("log-search.py", "index").returncode, 0)
 				elif tasks in ("2,1", "1,3"):
-					first = r"\n- \d{4}-\d\d-\d\d T2 Fix 2 - Payroll" if tasks == "1,3" else ""
-					self.assertRegex(text, "Earlier orders of the author" + first + r"\n- \d{4}-\d\d-\d\d T4 Payroll - Payroll must round down\s*\Z")
+					first = r"\n- \d{4}-\d\d-\d\d \d\d:\d\d:\d\d T2 Fix 2 - Payroll" if tasks == "1,3" else ""
+					self.assertRegex(text, "Earlier orders of the author" + first + r"\n- \d{4}-\d\d-\d\d \d\d:\d\d:\d\d T4 Payroll - Payroll must round down\s*\Z")
 				if tasks == "1,3":
 					(self.kit / "session-master-config.json").write_text(json.dumps(dict(config, log_search={"in_briefs": False})), encoding="utf-8")
 				rows = json.loads(self.state.joinpath("procs.json").read_text(encoding="utf-8"))

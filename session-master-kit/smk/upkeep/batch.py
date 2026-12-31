@@ -4,7 +4,7 @@
 `master.py batch run N` (batch_run.py) then joins, tests, reviews and installs it; `batch check JOB` is batch_check.py.
 
 With joint reviews on (`batch.review`) a waiting batch starts at the next multiple of `batch.review_every_minutes` since midnight
-(default 60; 0: at once), earlier at 8 changes or 300 KB of changes, and a finished coding agent's
+(default 60; 0: at once), earlier at 4 changes or 300 KB of changes, and a finished coding agent's
 change goes on the list by itself (job_ended). A pre-release change (`--release X.Y.Z`) and an urgent one start it at once.
 
 Without joint reviews a waiting batch starts `batch.quiet_minutes` after the last change was added or the last coding agent of the project ended, while
@@ -39,7 +39,7 @@ USAGE = ("usage: master.py batch [--project KEY] | batch add JOB [--task N[,N]] 
          "batch add JOB ... [--test CMD] | batch check JOB [--harmless ID REASON] | batch fit [PATCH...]")
 LOCK_WAIT = 10
 # a waiting batch with joint reviews on starts before its time when it holds this much
-EARLY_CHANGES, EARLY_KB = 8, 300
+EARLY_CHANGES, EARLY_KB = 4, 300
 # job kinds of agents that only read: nothing of theirs is waited for
 READ_ONLY_KINDS = ("review", "audit", "research", "lookup")
 

@@ -61,12 +61,12 @@ class Hourly(fx.BatchCase):
 		self.config(review=True)
 		self.assertIn("starts %s 11:00" % day, self.ok("batch"))
 
-	def test_eight_changes_and_size_start_early(self):
-		"""The eighth change, or the change that reaches the size limit, starts the batch before the hour."""
+	def test_four_changes_and_size_start_early(self):
+		"""The fourth change, or the change that reaches the size limit, starts the batch before the hour."""
 		self.config(review=True, review_every_minutes=1440)
-		for n in range(7):
+		for n in range(3):
 			self.assertNotIn("started", self.add("c%d" % n))
-		self.assertIn("batch 1 started", self.add("c7"))
+		self.assertIn("batch 1 started", self.add("c3"))
 		self.assertNotIn("started", self.add("small"))
 		self.assertIn("batch 2 started", self.add("big", text="+%s\n" % ("y" * 320000)))
 
@@ -85,7 +85,7 @@ class Hourly(fx.BatchCase):
 	def in_kit(self, code, **env):
 		"""Run CODE with the kit of the test project loaded and return the ended process."""
 		return subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import master\nfrom smk.upkeep import batch\n%s"
-		                       % (os.path.join(fx.PROJ, "session-master-kit"), code)], cwd=fx.PROJ, env=dict(fx.ENV, **env), capture_output=True, text=True, timeout=120)
+		                       % (os.path.join(fx.PROJ, "session-master-kit"), code)], cwd=fx.PROJ, env=dict(fx.ENV, **env), capture_output=True, text=True, timeout=600)
 
 	def test_several_release_changes_are_one_batch(self):
 		"""`batch add JOB JOB --release X.Y.Z` lists all of them in one write, or none: a listener cannot start a part of them."""

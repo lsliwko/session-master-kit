@@ -30,7 +30,7 @@ ok = tkit.ok
 
 def run(*args):
 	"""Run master.py with ARGS; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

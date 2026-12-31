@@ -633,6 +633,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="questions" :class="panelClass('questions')" x-show="!isHidden('questions')">
   <div class="card"><div class="card-header"><h3 class="card-title" x-text="'Questions · ' + questionsShown().length"></h3>
+    <button class="btn btn-sm py-0 ms-3 text-nowrap" style="min-height: 0" @click="openQuestionSearch(true)">Search logs</button>
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('questions')" x-effect="syncProjectSelect($el, 'questions')" @change="setOpt('questions','project',$event.target.value)"></select>
       <select class="form-select form-select-sm project-select topic-select" aria-label="Filter by topic" x-effect="syncTopicSelect($el)" @change="setOpt('questions','topic',$event.target.value)"></select>
@@ -665,7 +666,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <a href="#" x-show="q.has_pictures" @click.prevent="openQuestion(q.id)" :aria-label="'View pictures for Q' + q.id" title="View pictures">🖼</a>
           <div class="small"><span class="text-secondary">Project </span><strong class="question-project" x-text="questionProject(q)"></strong>
             <span class="text-secondary" x-text="' · Conversations (' + q.exchange_count + ')'"></span></div>
-          <div class="small text-secondary"><span x-text="[q.starter === 'author' ? 'From you' : 'From master', (q.asked || '').replace(/^(.+) \(last: \1\)$/, '$1'), q.default ? 'default: ' + q.default : ''].filter(Boolean).join(' · ')"></span><template x-for="(n, i) in (q.tasks || [])" :key="n"><span><span x-text="i ? ' ' : ' · '"></span><a :href="'#T' + n" @click.prevent.stop="openTask(n)" x-text="'T' + n"></a></span></template></div>
+          <div class="small text-secondary"><span x-text="[q.starter === 'author' ? 'From you' : 'From master', questionDates(q), q.default ? 'default: ' + q.default : ''].filter(Boolean).join(' · ')"></span><template x-for="(n, i) in (q.tasks || [])" :key="n"><span><span x-text="i ? ' ' : ' · '"></span><a :href="'#T' + n" @click.prevent.stop="openTask(n)" x-text="'T' + n"></a></span></template></div>
           <template x-if="q.turn === 'author'"><div x-data="questionPreview" x-effect="setPreviewLines(d('questions')?.preview_lines || 4)">
             <div class="small question-preview" :id="'question-preview-' + q.id" :class="{ 'question-preview-collapsed': !expanded }" :style="{ '--question-preview-lines': lines }">
               <div x-ref="previewText">
@@ -1047,22 +1048,27 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div class="modal modal-blur fade" id="dlg" tabindex="-1" data-bs-backdrop="static" aria-hidden="true">
   <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
   <template x-if="modal.kind === 'questionSearch'"><div class="d-contents">
-    <div class="modal-header"><h5 class="modal-title">Question search</h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-header"><h5 class="modal-title" x-text="modal.logs ? 'Search logs' : 'Question search'"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <form @submit.prevent="searchQuestions()">
-        <label class="form-label" for="question-search-query">Keywords or sentences</label>
+        <label class="form-label" for="question-search-query" x-text="modal.logs ? 'Words said in questions and tasks, or a number such as Q12' : 'Keywords or sentences'"></label>
         <div class="d-flex gap-2 align-items-start">
           <textarea id="question-search-query" class="form-control" rows="2" maxlength="4000" :value="modal.query" @input="editQuestionSearch($event.target.value)"></textarea>
           <button type="submit" class="btn btn-primary" :disabled="!modal.query.trim()">Search</button>
         </div>
         <div class="question-search-status small text-secondary mt-2" role="status" aria-live="polite">
           <span x-show="modal.loading">Searching ...</span>
-          <span x-show="!modal.loading && modal.result !== null" x-text="countText(modal.result?.length || 0, 'matching question', 'matching questions')"></span>
+          <span x-show="!modal.loading && modal.result !== null" x-text="modal.logs ? (modal.more ? 'Newest ' : '') + countText(modal.result?.length || 0, 'message', 'messages') : countText(modal.result?.length || 0, 'matching question', 'matching questions')"></span>
         </div>
       </form>
       <div class="alert alert-danger mt-2 mb-0" role="alert" x-show="modal.error" x-text="modal.error"></div>
       <div class="list-group list-group-flush" :aria-busy="modal.loading ? 'true' : 'false'">
-        <template x-for="q in (modal.result || [])" :key="q.id"><div class="list-group-item px-0 question-row">
+        <template x-for="(hit, i) in (modal.logs && modal.result || [])" :key="i"><div class="list-group-item px-0 text-break">
+          <a :href="'#' + hit.ref" class="fw-bold" @click.prevent="openDependency(hit.ref)" x-text="hit.ref + ' ' + hit.title"></a>
+          <div class="small text-secondary" x-text="[fmtMoment(hit.time), hit.said, questionProject(hit)].filter(Boolean).join(' · ')"></div>
+          <div class="small" x-text="hit.text"></div>
+        </div></template>
+        <template x-for="q in (!modal.logs && modal.result || [])" :key="q.id"><div class="list-group-item px-0 question-row">
           <a href="#" class="fw-bold" @click.prevent="openQuestion(q.id)" x-text="'Q' + q.id + ' ' + q.title"></a>
           <div class="small text-secondary" x-text="[questionProject(q), q.topic, questionState(q)].filter(Boolean).join(' · ')"></div>
           <div class="small" x-text="q.snippet"></div>
@@ -1233,7 +1239,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
   </form></template>
 
   <template x-if="modal.kind === 'addQuestion'"><form class="d-contents" @submit.prevent="sendQuestion()">
-    <div class="modal-header"><h5 class="modal-title">Add question</h5><span class="small badge bg-yellow-lt" x-show="busy">Waiting for master</span><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-header"><h5 class="modal-title">Add question</h5><span class="small badge bg-yellow-lt" x-show="modal.sending">Waiting for master</span><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <label class="form-label" for="question-project">Project</label>
       <select class="form-select mb-3" id="question-project" x-model="modal.project">

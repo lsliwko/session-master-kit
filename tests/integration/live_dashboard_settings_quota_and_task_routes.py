@@ -48,7 +48,7 @@ DASH = os.path.join(P, "session-master-kit", "dashboard.py")
 
 def cli(*args):
 	"""Run master.py ARGS in the isolated project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -63,7 +63,7 @@ def call(port, method, path, body=None, headers=None, raw=None):
 	h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
 	h.update(headers or {})
 	data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
-	c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
 	try:
 		c.putrequest(method, path, skip_host=True)
 		for k, v in h.items():
@@ -89,7 +89,7 @@ cli("claim", "dashapi2")
 cli("agent-add", "--from", "dashapi2", "job-one-20261214", "doing a thing", "--status", "docs/agent-status/job-one-20261214.md")
 proc = start(PORT)
 try:
-	for _ in range(150):
+	for _ in range(750):
 		try:
 			if call(PORT, "GET", "/api/server-id")[0] == 200:
 				break
@@ -183,14 +183,14 @@ try:
 	st, r = post("shutdown", {"server_id": sid["server_id"]})
 	ok(st == 202, f"shutdown with the server id is accepted: {st}")
 	try:
-		proc.wait(20)
+		proc.wait(100)
 	except subprocess.TimeoutExpired:
 		ok(False, "server stopped after shutdown")
 finally:
 	if proc.poll() is None:
 		proc.terminate()
 		try:
-			proc.wait(10)
+			proc.wait(50)
 		except subprocess.TimeoutExpired:
 			proc.kill()
 	shutil.rmtree(T, ignore_errors=True)

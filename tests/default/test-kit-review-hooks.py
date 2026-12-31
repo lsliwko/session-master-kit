@@ -170,7 +170,7 @@ class Snapshot(unittest.TestCase):
 
 		with mock.patch.object(T, "read_snapshot", read):
 			events._compaction_event("PostCompact", "claude", {"session_id": "A"})
-		threads[0].join(10)
+		threads[0].join(50)
 		self.assertEqual(real_read(home.STATE)["session_id"], "B")
 
 

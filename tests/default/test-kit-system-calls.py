@@ -107,7 +107,7 @@ class MacProcess(unittest.TestCase):
 					self.assertEqual(processes.owner_state({"pid": pid, "lstart": start, "role": "agent-worker"}), "alive")
 				self.assertEqual(identity.process_identity(child.pid, "launcher", str(ROOT))["lstart"], want[child.pid])
 			child.kill()
-			PC.EndWatch().wait([child.pid], 10)
+			PC.EndWatch().wait([child.pid], 50)
 			with mock.patch.object(PC.subprocess, "run", NO_PROGRAM):
 				self.assertIs(PC.pid_zombie(child.pid), True)
 			self.assertEqual(PC.process_start(child.pid), want[child.pid])	# a zombie: `ps` answers as before
@@ -204,7 +204,7 @@ class Pauses(unittest.TestCase):
 	def test_a_zombie_wakes_once(self):
 		child, watch = sleeper(0), PC.EndWatch()
 		self.addCleanup(child.wait)
-		self.assertIs(watch.wait([child.pid], 20), True)
+		self.assertIs(watch.wait([child.pid], 100), True)
 		with mock.patch.object(PC.time, "sleep") as sleep:
 			self.assertIs(watch.wait([child.pid], 20), False)
 		sleep.assert_called_once_with(20)
@@ -370,7 +370,7 @@ class ReusedNumbers(unittest.TestCase):
 			spec = dict(argv=[sys.executable, "-I", "-S", "-c", "raise SystemExit(3)"], cwd=run, env=dict(os.environ), minutes=1, tree=run)
 			Path(run, "spec.json").write_text(json.dumps(spec))
 			source = Path(KIT, "smk", "jobqueue", "agent.py").read_text(encoding="utf-8").split("SUPERVISOR = r'''", 1)[1].split("'''", 1)[0]
-			subprocess.run([sys.executable, "-I", "-c", probe + source, run], check=True, timeout=30)
+			subprocess.run([sys.executable, "-I", "-c", probe + source, run], check=True, timeout=150)
 			self.assertEqual(Path(run, "seen").read_text().split(), ["held"])
 			self.assertEqual(json.loads(Path(run, "exit.json").read_text())["code"], 3)
 
@@ -384,7 +384,7 @@ class ReusedNumbers(unittest.TestCase):
 				self.assertTrue(start)
 				self.assertIs(shared_queue.alive({"pid": child.pid, "start": "1"}), False)
 				child.kill()
-				PC.EndWatch().wait([child.pid], 10)
+				PC.EndWatch().wait([child.pid], 50)
 				self.assertIs(shared_queue.alive({"pid": child.pid}), False)
 		finally:
 			end(child)

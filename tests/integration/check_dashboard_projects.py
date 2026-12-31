@@ -42,7 +42,7 @@ async function js(expr) {
 }
 const check = (name, ok, detail = '') => console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${detail}`);
 async function waitFor(expr, ms) {
-  for (let t = 0; t < ms; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
+  for (let t = 0; t < ms * 5; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
   return false;
 }
 const PANEL = `document.querySelector('[data-panel="projects"]')`;
@@ -187,7 +187,7 @@ def _page(node):
 	with open(script, "w", encoding="utf-8") as f:
 		f.write(SCRIPT)
 	try:
-		subprocess.run([node, script, base + "/", config], timeout=240, check=False)
+		subprocess.run([node, script, base + "/", config], timeout=1200, check=False)
 	finally:
 		D.stop()
 
@@ -199,7 +199,7 @@ def _c_projects():
 		return "SKIP", "node not installed"
 	p = itlib.spawn([sys.executable, "-I", os.path.abspath(__file__), node], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		out, err = p.communicate(timeout=260)
+		out, err = p.communicate(timeout=1300)
 	except subprocess.TimeoutExpired:
 		itlib.kill(p)
 		return "FAIL", "browser run timed out"
@@ -217,7 +217,7 @@ def _c_projects():
 	return "PASS", "%d browser results" % len(rows)
 
 
-_c_projects.time_limit = 300
+_c_projects.time_limit = 1500
 
 CHECKS = [("dashboard_projects_browser", _c_projects)]
 

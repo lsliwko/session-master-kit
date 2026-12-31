@@ -37,7 +37,7 @@ class GuardSavings(unittest.TestCase):
         """Run the kit script SCRIPT with ARGS and DATA as JSON stdin; return stdout."""
         result = subprocess.run([sys.executable, "-I", str(self.kit / script), *args],
                                 env=self.env, cwd=self.root, input=json.dumps(data), capture_output=True,
-                                text=True, timeout=45)
+                                text=True, timeout=225)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 

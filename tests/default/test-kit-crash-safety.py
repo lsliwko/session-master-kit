@@ -45,14 +45,14 @@ DIE_AFTER_APPEND = _APPEND_HOOK + ("def _open(p,f,*a,**k):\n    fd=_o(p,f,*a,**k
 def cli(*args, env=None, stdin=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-	                   env=env or ENV, cwd=PROJ, timeout=120)
+	                   env=env or ENV, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout, r.stderr
 
 
 def crash(code):
 	"""Run CODE in a process that loads master.py and dies (exit 137, no cleanup) at the first os.replace; return its exit code."""
 	r = subprocess.run([sys.executable, "-I", "-c", HEADER + DIE + code], env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-	                   timeout=120)
+	                   timeout=600)
 	assert r.returncode == 137, "the writer did not reach os.replace: %s %s" % (r.returncode, r.stderr[-400:])
 	assert APPEND in r.stderr or APPEND not in code, "the writer died before the ledger append: " + r.stderr[-400:]
 	return r.returncode

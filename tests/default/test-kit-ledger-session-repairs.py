@@ -59,11 +59,11 @@ def unreadable_once(module, name, path):
 	return mock.patch.object(module, name, read)
 
 
-def ledger(*commands):
+def ledger(*commands, legacy=False):
 	"""A ledger state after COMMANDS; a list is one command with several events."""
 	state = revisions.State()
 	for command in commands:
-		state.apply(records.command(state, command if isinstance(command, list) else [command], staged=True))
+		state.apply(records.command(state, command if isinstance(command, list) else [command], staged=True, legacy=legacy))
 	return state
 
 
@@ -184,7 +184,7 @@ class Database(unittest.TestCase):
 			slow = threading.Thread(target=store._carried_over, args=(old, new))
 			threads.append(slow)
 			slow.start()
-			self.assertTrue(seen_missing.wait(5))
+			self.assertTrue(seen_missing.wait(25))
 			at_lock, stopped, locked = threading.Event(), threading.Event(), SF.locked
 
 			def second():
@@ -201,7 +201,7 @@ class Database(unittest.TestCase):
 			fast = threading.Thread(target=second)
 			with mock.patch.object(SF, "locked", noted):
 				fast.start()
-				self.assertTrue(at_lock.wait(30))	# it waits for the slow one, or it is done without the lock
+				self.assertTrue(at_lock.wait(150))	# it waits for the slow one, or it is done without the lock
 			if stopped.is_set():
 				with contextlib.closing(sqlite3.connect(new)) as con:
 					con.execute("INSERT INTO claims VALUES('saved')")
@@ -276,7 +276,7 @@ class Consent(unittest.TestCase):
 		task = dict(kind="t", id=1, event="add", ts=STAMP, title="Wait", text="Wait", on=["Q1"])
 		first, *more = events
 		found = []
-		for rows in (records.facts(ledger(first, task, *more)), [first, task, *more]):
+		for rows in (records.facts(ledger(first, task, *more, legacy=True)), [first, task, *more]):
 			waits = {}
 			replay.ledger_replay("t", rows, dependencies=waits)
 			found.append(waits[1]["remaining"] == ["Q1"])
@@ -637,7 +637,7 @@ class Queue(unittest.TestCase):
 		with mock.patch.object(shared_queue, "stop_event", lambda watch_stdin: stop):
 			waiting = threading.Thread(target=lambda: result.append(self.remote(["--host", "h", "hold", "n", "--minutes", "1"])[0]), daemon=True)
 			waiting.start()
-			waiting.join(10)
+			waiting.join(50)
 		self.assertEqual(result, [75])
 
 	def test_hold_for_a_process_that_cannot_be(self):

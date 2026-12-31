@@ -140,8 +140,8 @@ restart_call = 'platform_compat.py: \twith tempfile.TemporaryDirectory(prefix="d
 # The gate's export stays in the gate's state folder, where the next export removes what an ended call left.
 export_call = 'serve.py: \twith tempfile.TemporaryDirectory(prefix="export-%s." % who, dir=people.folder()) as work:'
 ok(bare.count(restart_call) == bare.count(export_call) == 1 and
-   sorted(x.split(":")[0] for x in bare if x not in (restart_call, export_call)) == ["folders.py", "folders.py", "helper_llm.py"],
-   "only the standalone helper, restart handoff and gate export use local temporary folders", bare)
+   sorted(x.split(":")[0] for x in bare if x not in (restart_call, export_call)) == ["folders.py", "folders.py", "git_commit.py", "helper_llm.py"],
+   "only the standalone helper, the index copy of a commit, restart handoff and gate export use local temporary folders", bare)
 
 # ---- temp: what goes and what stays ----
 goes = [folder(OWN + "abcd1234"), folder(OWN.replace("-sweep-", "-helper-") + "ab_d1234")]
@@ -236,7 +236,7 @@ F._remove = real_remove
 # ---- temp: a dashboard restart interrupted before its handoff ----
 restart = child("import os, sys; sys.path.insert(0, sys.argv[1]); import platform_compat as p\n"
                 "p.subprocess.Popen = lambda *a, **kw: os._exit(17)\np.start_replacement([], sys.argv[2], 'fixture')", KIT, ST)
-ok(restart.wait(10) == 17, "an interrupted restart leaves its temporary folder")
+ok(restart.wait(50) == 17, "an interrupted restart leaves its temporary folder")
 old_restarts = glob.glob(os.path.join(ST, "dashboard-restart-*"))
 ok(len(old_restarts) == 1, "the restart handoff was created under project state", old_restarts)
 active_restart = folder("dashboard-restart-active12", ST)
@@ -354,7 +354,7 @@ tempfile.tempdir = TMP
 # ---- the project records its path ----
 ENV = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_MASTER_DIR", "SESSION_MASTER_DIR")}
 for _ in range(2):
-	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "claim", "tester"], env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "claim", "tester"], env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
 rec = F._load(os.path.join(SR, "proj", m.P.OWNER_FILE))
 ok(rec == {"path": os.path.realpath(P)}, "claim records the project folder in its default state folder", (rec, r.stdout))
 

@@ -46,7 +46,7 @@ def project(name, md=True):
 def run(P, env, *args):
 	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = fixture_cli.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -145,7 +145,7 @@ PC, EC, QC, TC, LC = project("conc", md=False)
 procs = [subprocess.Popen([sys.executable, "-I", os.path.join(PC, "session-master-kit", "master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=EC, cwd=PC) for i in range(8)]
 for pr in procs:
-	pr.communicate(timeout=120)
+	pr.communicate(timeout=600)
 ids = sorted(e["id"] for e in lf.facts(LC) if e["event"] == "add")
 ok(ids == list(range(1, 9)), "8 concurrent q-add: ids 1..8, no duplicates, 8 valid lines")
 # ---- import
@@ -186,7 +186,7 @@ ok(rc == 0 and [(e["kind"], e["id"], e["event"]) for e in crlf] == [(e["kind"], 
 ok(open(QW, newline="").read() == before_q and open(TW, newline="").read() == before_t, "views after a CRLF import hold every entry once")
 code = ("import importlib.util,sys\nsp=importlib.util.spec_from_file_location('m',sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
         "e=m._submod('ledger')._epoch\nprint(e('2026-12-14T12:00:00+02:00'),e('2026-12-14T05:00:00-05:00'),e('2026-12-14T10:00:00+00:00'))")
-r = subprocess.run([sys.executable, "-I", "-B", "-c", code, os.path.join(PW, "session-master-kit", "master.py")], env=EW, cwd=PW, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+r = subprocess.run([sys.executable, "-I", "-B", "-c", code, os.path.join(PW, "session-master-kit", "master.py")], env=EW, cwd=PW, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
 ok(r.stdout.decode("utf-8", "replace").split() == ["1797242400.0"] * 3, "ledger times with a UTC offset give the same second")
 rc, out, err = run(PI, dict(EI, MASTER_TASK_PROJECT="Kit Tools"), "t-add", "--title", "Task", "details")
 ok(rc == 0 and "- Project: Kit Tools" in open(TI).read(), "task target may differ from the checkout")

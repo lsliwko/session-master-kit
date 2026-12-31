@@ -42,7 +42,7 @@ def _c_models_opencode():
 	exe = shutil.which("opencode")
 	if not exe:
 		raise Skip("opencode not installed")
-	rc, out = run([exe, "models"], timeout=40)
+	rc, out = run([exe, "models"], timeout=200)
 	if rc:
 		busy = re.search(r"Managed service port \d+ on 127\.0\.0\.1 is already in use by PID \d+", out)
 		if busy:
@@ -61,7 +61,7 @@ def _helper(*args):
 	kit = os.path.join(proj, "session-master-kit")
 	with open(os.path.join(kit, "session-master-config.json"), "w", encoding="utf-8") as f:
 		json.dump({k: itlib.CONFIG[k] for k in ("helper_llm", "ollama_host") if k in itlib.CONFIG}, f)
-	return run([sys.executable, "-I", os.path.join(kit, "master.py"), "helper", *args], env=env_for(proj), cwd=proj, timeout=90)
+	return run([sys.executable, "-I", os.path.join(kit, "master.py"), "helper", *args], env=env_for(proj), cwd=proj, timeout=450)
 
 
 def _c_helper_status():

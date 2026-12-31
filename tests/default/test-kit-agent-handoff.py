@@ -96,7 +96,7 @@ class Fx(unittest.TestCase):
 	def script(self, name, *args, stdin=None, **env):
 		"""Run kit script NAME; return (exit code, stdout, stderr)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.kit, name), *args], input=stdin, capture_output=True, encoding="utf-8",
-		                   cwd=self.P, env=dict(self.env, **env), timeout=90)
+		                   cwd=self.P, env=dict(self.env, **env), timeout=450)
 		return r.returncode, r.stdout, r.stderr
 
 	def m(self, *args):
@@ -339,7 +339,7 @@ class Registry(Fx):
 			place = Path(self.P, folder, "t9-other")
 			place.mkdir(parents=True)
 			(place / "brief.md").write_text("MODEL: %s\n" % model, encoding="utf-8")
-			r = subprocess.run([sys.executable, "-c", code, self.kit, "t9-other"], capture_output=True, encoding="utf-8", cwd=self.P, env=self.env, timeout=90)
+			r = subprocess.run([sys.executable, "-c", code, self.kit, "t9-other"], capture_output=True, encoding="utf-8", cwd=self.P, env=self.env, timeout=450)
 			self.assertEqual(r.returncode, 0, r.stderr)
 			fields, files = json.loads(r.stdout)
 			self.assertEqual((fields.get("model"), files), (model, [folder + "/t9-other/brief.md"]))

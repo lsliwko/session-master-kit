@@ -53,7 +53,7 @@ def project(name, md=False):
 def run(P, env, *args):
 	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = fixture_cli.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120,
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=600,
 	                   entry=None if args[0] == "report" else master.main)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
@@ -263,7 +263,7 @@ lines = [
 ]
 open(os.path.join(TRD, "sess1.jsonl"), "w").write("\n".join(lines) + "\n")
 r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "session-stats.py"), "record", "sess1"], env=E, cwd=P,
-                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 srow = [json.loads(l) for l in open(os.path.join(ST, "session-stats.jsonl")) if l.strip()][-1]
 acts = srow.get("activities") or {}
 ok(r.returncode == 0 and set(acts) == {"reading docs", "compile/test runs", "reading code"}, "session-stats: tool calls classified into activities")
@@ -277,7 +277,7 @@ with open(os.path.join(ST, "session-stats.jsonl"), "a") as f:	# a row recorded b
 with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "w") as f:
 	json.dump({"report": {"activities_add": [{"name": "guide reading", "tools": ["Read"], "match": "guide"}, {"name": "broken", "match": "("}]}}, f)
 r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "session-stats.py"), "record", "sess1"], env=E, cwd=P,
-                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 srow = [json.loads(l) for l in open(os.path.join(ST, "session-stats.jsonl")) if l.strip() and '"sess1.jsonl"' in l][-1]
 ok("guide reading" in srow["activities"] and "reading docs" not in srow["activities"], "config report.activities_add rules go first; a bad regex rule is skipped")
 

@@ -185,7 +185,7 @@ SETTINGS = {
 	"batch.max_lines": (2000, _wait_minutes),
 	"batch.review": (False, _switch),
 	"batch.review_every_minutes": (60, _every),
-	"batch.review_group": (8, _review_group),
+	"batch.review_group": (4, _review_group),
 	"batch.review_max_kb": (300, _review_group),
 	"batch.review_max_files": (100, _review_group),
 	"batch.auto_check": (True, _switch),
@@ -202,7 +202,7 @@ LISTS = ("master_only_commands", "protected_files", "pitfalls", "agent_env")	# r
 OTHER_NAME = {"tooling.pitfalls": "pitfalls", "tooling.template": "brief_template"}	# older fields of projects.KEY
 # Settings that exist once, for the home, the machine or all agents. In projects.KEY they have no effect, so they are named.
 HOME_ONLY = (
-	"git_write_repos", "project_name", "devices", "state_dir", "hard_rules_file", "handover_file", "start_load", "todo_file", "brief", "brief_hook",
+	"git_write_repos", "guard_whitelist", "project_name", "devices", "state_dir", "hard_rules_file", "handover_file", "start_load", "todo_file", "brief", "brief_hook",
 	"brief_hook_exempt_types", "agent_ground_rules", "agent_sandbox", "agent_lean_start", "agent_kind_tiers", "agent_kind_efforts", "agent_api_keys", "general_settings",
 	"master_model", "model_tiers", "gate_dirs", "gate_install_command", "gate_flag", "context_cap", "context_cap_hook", "main_context",
 	"context_tuning", "end_by_name_check", "large_output_guard", "precompact_guard", "index_hints", "docs_first", "auto_reindex", "antigravity_shell_default", "feedback_ledger",

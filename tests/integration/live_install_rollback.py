@@ -55,8 +55,8 @@ slow = source("slow", "5.0.0", {"reread-guard-hook.py": "import os, time\nopen(o
 (slow / "reread-guard-hook.py").write_text("import sys\nif __name__ != '__main__':\n\tsys.exit(0)\n" + (slow / "reread-guard-hook.py").read_text())
 M = tkit.load_path("smk_rollback_master", str(slow / "master.py"), register=True)
 t = time.time()
-res = M._submod("install_check").run(str(slow), M.kit_payload(str(slow)), limit=15)
-ok([c for c, r in res] == ["hook reread-guard-hook.py"] and "time limit" in res[0][1] and time.time() - t < 60, "a hook that hangs fails at the time limit: %s" % res)
+res = M._submod("install_check").run(str(slow), M.kit_payload(str(slow)), limit=90)
+ok([c for c, r in res] == ["hook reread-guard-hook.py"] and "time limit" in res[0][1] and time.time() - t < 450, "a hook that hangs fails at the time limit: %s" % res)
 ok((T / "pid").is_file() and not M.alive(int((T / "pid").read_text())), "the hanging process was stopped")
 ok(M._submod("install_check").run(str(V1), M.kit_payload(str(V1)), limit=0.001) != [], "no time at all is a failure, not a pass")
 

@@ -36,7 +36,7 @@ for k in list(ENV):
 def ss(state, *args):
 	"""Run session-stats.py ARGS with state dir STATE; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("session-stats", folder=KIT)] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=dict(ENV, SESSION_MASTER_DIR=state), cwd=PROJ, timeout=120)
+	                   stderr=subprocess.PIPE, env=dict(ENV, SESSION_MASTER_DIR=state), cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

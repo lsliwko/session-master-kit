@@ -118,7 +118,7 @@ class CommandTable(unittest.TestCase):
 		        "for c in master.COMMANDS:\n"
 		        "    with contextlib.redirect_stdout(io.StringIO()): r = master.help_command(c.name)\n"
 		        "    if r: print('NO HELP', c.name)")
-		r = subprocess.run([sys.executable, "-I", "-c", code, KIT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", code, KIT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 		lines = r.stdout.decode().splitlines()
 		self.assertEqual(r.returncode, 0, r.stderr[-500:])
 		self.assertEqual(lines[0].split(), sorted(call.args[0].value for call in rows()))

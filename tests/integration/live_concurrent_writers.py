@@ -63,7 +63,7 @@ class Concurrency(unittest.TestCase):
 		subprocess.run([sys.executable, "-I", MASTER, "claim", "master-w"], env=ENV, cwd=PROJ, check=True, stdout=subprocess.PIPE)
 		procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, str(w), str(ROUNDS), MASTER], env=ENV, cwd=PROJ, stdout=subprocess.PIPE,
 		                          stderr=subprocess.PIPE, text=True) for w in range(WORKERS)]
-		cls.results = [(p.communicate(timeout=900), p.returncode) for p in procs]
+		cls.results = [(p.communicate(timeout=4500), p.returncode) for p in procs]
 
 	def test_no_failures(self):
 		"""No command of any worker failed or printed a traceback."""

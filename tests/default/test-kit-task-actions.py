@@ -52,7 +52,7 @@ KIT = os.path.join(P, "session-master-kit")
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
+	                   env=dict(ENV, **(env or {})), cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 

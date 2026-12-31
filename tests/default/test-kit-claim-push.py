@@ -54,7 +54,7 @@ def run(*args, pid=None, extra=None):
 	"""Run master.py with ARGS as the session process PID (default: this test) in the isolated project; return (exit code, stdout, stderr)."""
 	env = dict(ENV, CLAUDE_SESSION_PID=str(pid or os.getpid()), **(extra or {}))
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

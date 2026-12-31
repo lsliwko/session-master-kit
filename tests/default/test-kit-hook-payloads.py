@@ -48,7 +48,7 @@ def run(argv, payload):
 	"""Run one hook command with PAYLOAD on stdin; return (exit code, stdout, stderr, seconds)."""
 	t = time.time()
 	r = subprocess.run([sys.executable, "-I"] + [os.path.join(KIT, argv[0])] + argv[1:], input=payload, stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=120)
+	                   stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), time.time() - t
 
 

@@ -658,7 +658,7 @@ class Served(unittest.TestCase):
 		self.allowed("one", "one")
 		dead = self.api._Z[-1]["proc"]
 		dead.kill()
-		dead.wait(10)
+		dead.wait(50)
 		self.refused("one", "two")
 		self.assertNotIn(dead, [z["proc"] for z in self.api._Z])
 
@@ -758,7 +758,7 @@ class Served(unittest.TestCase):
 		self.addCleanup(lambda: proc.poll() is None and proc.kill())
 		with mock.patch.object(proc, "wait", side_effect=subprocess.TimeoutExpired("hook-server", 2)):
 			self.api.stop()
-		self.assertEqual(proc.wait(10), -signal.SIGKILL)
+		self.assertEqual(proc.wait(50), -signal.SIGKILL)
 
 	def test_repeated_call(self):
 		"""The answer of an earlier try is used for the same project only."""

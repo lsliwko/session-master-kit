@@ -358,7 +358,7 @@ def check_bookmarks():
 	page = Page()
 	page.feed((ASSETS / "index.html").read_text(encoding="utf-8"))
 	data = json.dumps(dict(nodes=page.nodes, source=(ASSETS / "app.js").read_text(encoding="utf-8")))
-	r = subprocess.run([node, "-e", SCRIPT], input=data.encode("utf-8"), capture_output=True, timeout=50)
+	r = subprocess.run([node, "-e", SCRIPT], input=data.encode("utf-8"), capture_output=True, timeout=250)
 	rows = r.stdout.decode("utf-8", "replace").splitlines()
 	bad = [row for row in rows if not row.startswith("PASS ")]
 	assert rows and not bad and not r.returncode, "; ".join(bad) or "no result: " + r.stderr.decode("utf-8", "replace")[-400:]

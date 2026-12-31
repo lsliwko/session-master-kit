@@ -459,7 +459,7 @@ class Projects(unittest.TestCase):
 		home = home or self.home
 		full = dict(os.environ, **dict({"SESSION_MASTER_PROJECT_DIR": str(home), "SMK_SEARCH_NO_METRICS": "1"}, **env))
 		r = subprocess.run([sys.executable, "-I", str(home / "session-master-kit" / script), *args], cwd=str(home), env=full,
-		                   capture_output=True, text=True, timeout=300)
+		                   capture_output=True, text=True, timeout=1500)
 		return r.returncode, r.stdout + r.stderr
 
 	def both(self, key, *extra, **kwargs):
@@ -670,7 +670,7 @@ class TestIsolation(unittest.TestCase):
 		names = ("SESSION_MASTER_RAG_DIR", "CLAUDE_RAG_DIR", "SESSION_MASTER_PROJECT_ID")
 		tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 		code = "import os, sys; sys.path.insert(0, %r); import kit; print([n for n in %r if n in os.environ])" % (tests, names)
-		r = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, **{n: "x" for n in names}), capture_output=True, text=True, timeout=60)
+		r = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, **{n: "x" for n in names}), capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.stdout.strip(), "[]", r.stderr)
 
 

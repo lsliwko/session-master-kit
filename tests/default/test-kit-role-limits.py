@@ -189,7 +189,7 @@ class MandatoryCli(unittest.TestCase):
 	def run_kit(self, *args, expected=0):
 		"""Run master.py ARGS and check the exit code."""
 		r = subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *map(str, args)], env=self.env, cwd=self.root,
-		                   capture_output=True, encoding="utf-8", timeout=30)
+		                   capture_output=True, encoding="utf-8", timeout=150)
 		self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
 		return r.stdout + r.stderr
 

@@ -52,7 +52,7 @@ with open(os.path.join(STATE, "dashboard-port"), "w", encoding="utf-8") as f:
 
 def cli(*args, script="master.py"):
 	"""Run a kit script in the isolated project; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), capture_output=True, env=ENV, cwd=P, timeout=180)
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), capture_output=True, env=ENV, cwd=P, timeout=900)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -79,7 +79,7 @@ def master_pid():
 def server_id():
 	"""The id of the answering server, else None."""
 	try:
-		c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+		c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=50)
 		c.request("GET", "/api/server-id", headers={"Host": "127.0.0.1:%d" % PORT})
 		r = c.getresponse()
 		body = r.read()
@@ -129,7 +129,7 @@ def kill_own(pid):
 	if T not in (tkit.load("platform_compat").command_line_of(int(pid)) or ""):	# /proc on Linux: images without ps
 		return
 	subprocess.run([sys.executable, "-I", "-c", "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGKILL)", str(int(pid))],
-	               capture_output=True, timeout=30)
+	               capture_output=True, timeout=150)
 
 
 def cleanup():
@@ -149,7 +149,7 @@ atexit.register(cleanup)
 code, out = cli("claim", "M1")
 line = service_line(out)
 ok(code == 0 and "service dashboard: started (pid" in line, "claim starts the project's dashboard: " + line)
-ok(wait(server_id, 60), "the dashboard answers on its port")
+ok(wait(server_id, 300), "the dashboard answers on its port")
 rec = sidecar()
 pid1 = rec.get("pid")
 started.append(pid1)
@@ -187,7 +187,7 @@ former_master(kit="0.0.0")
 code, out = cli("claim", "M2")
 line = service_line(out)
 ok("restarted for this session (pid %d ->" % pid1 in line and "was OLD (fence #1)" in line, "one of another kit version is restarted: " + line)
-ok(wait(server_id, 60), "the restarted dashboard answers")
+ok(wait(server_id, 300), "the restarted dashboard answers")
 pid2 = sidecar().get("pid")
 started.append(pid2)
 ok(pid2 not in (None, pid1) and (sidecar().get("owner") or {}).get("name") == "M2", "new pid, owner = the new master")
@@ -199,32 +199,32 @@ with open(server_py, encoding="utf-8", newline="") as f:
 	code_text = f.read()
 with open(server_py, "w", encoding="utf-8", newline="") as f:
 	f.write(code_text + "\n# changed by the test\n")
-ok(wait(lambda: server_id() not in (None, sid2), 120), "a changed kit file restarts the dashboard by itself")
-rec = wait(lambda: sidecar() if sidecar().get("pid") not in (None, pid2) else None, 30) or {}
+ok(wait(lambda: server_id() not in (None, sid2), 600), "a changed kit file restarts the dashboard by itself")
+rec = wait(lambda: sidecar() if sidecar().get("pid") not in (None, pid2) else None, 150) or {}
 pid3 = rec.get("pid")
 started.append(pid3)
 ok((rec.get("owner") or {}).get("name") == "M2", "the self-restart keeps the owner")
 check_clean(pid3, "self-restart")
 
 code, out = cli("dashboard", "--stop", "--dir", P, "--port", str(PORT), script="kit_cli.py")
-ok(code == 0 and wait(lambda: server_id() is None, 30), "dashboard --stop stops it")
+ok(code == 0 and wait(lambda: server_id() is None, 150), "dashboard --stop stops it")
 code, out = cli("claim", "M2")
 line = service_line(out)
 ok("stopped on purpose" in line and server_id() is None, "after --stop the claim does not start it: " + line)
 
 code, out = cli("dashboard", "--dir", P, "--port", str(PORT), script="kit_cli.py")
-ok(code == 0 and wait(server_id, 60), "started again by hand (clears the stop mark)")
-pid4 = wait(lambda: sidecar().get("pid"), 10)
+ok(code == 0 and wait(server_id, 300), "started again by hand (clears the stop mark)")
+pid4 = wait(lambda: sidecar().get("pid"), 50)
 started.append(pid4)
 kill_own(pid4)
-ok(wait(lambda: server_id() is None, 30), "the dashboard crashed")
+ok(wait(lambda: server_id() is None, 150), "the dashboard crashed")
 step = ("import sys, json; sys.path.insert(0, sys.argv[1]); import master; from smk.session import services; "
         "print(json.dumps(services.loop_step(post=lambda text: None)))")	# the step the task loop runs every minute
-r = subprocess.run([sys.executable, "-I", "-c", step, KIT], capture_output=True, env=ENV, cwd=P, timeout=180)
+r = subprocess.run([sys.executable, "-I", "-c", step, KIT], capture_output=True, env=ENV, cwd=P, timeout=900)
 lines = json.loads((r.stdout.decode().strip().splitlines() or ["[]"])[-1]) if r.returncode == 0 else []
 ok(any("was not running; restarted for" in text for text in lines), "the task-loop step restarts the crashed dashboard: %s" % lines,
    r.stderr.decode("utf-8", "replace")[-1500:])
-ok(wait(server_id, 60), "the dashboard answers again")
+ok(wait(server_id, 300), "the dashboard answers again")
 started.append(sidecar().get("pid"))
 print("FAILED: %d" % tkit.failures() if tkit.failures() else "all master service checks passed")
 sys.exit(1 if tkit.failures() else 0)

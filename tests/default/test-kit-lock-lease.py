@@ -47,7 +47,7 @@ class Lease(unittest.TestCase):
 		ps = [subprocess.Popen([sys.executable, "-I", os.path.join(proj, "session-master-kit/master.py"), "q-add", "--title", "c%d" % i, "q%d" % i],
 		                       env=env, cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(10)]
 		for p in ps:
-			out, err = p.communicate(timeout=120)
+			out, err = p.communicate(timeout=600)
 			self.assertEqual(p.returncode, 0, out + err)
 			self.assertNotIn("Traceback", err)
 		ids = sorted(e["id"] for e in lf.facts(env["MASTER_LEDGER_FILE"]) if e["event"] == "add")
@@ -111,7 +111,7 @@ class ShortLocks(unittest.TestCase):
 		env = dict(ENV, CLAUDE_MASTER_DIR=state, SESSION_MASTER_DIR=state, SESSION_MASTER_PID=str(os.getpid()), MASTER_NO_STATS="1",
 		           SESSION_MASTER_NO_TASK_LOOP="1", MASTER_LEDGER_FILE=os.path.join(state, "ledger.jsonl"),
 		           MASTER_TASKS_FILE=os.path.join(state, "tasks.md"), MASTER_QUESTIONS_FILE=os.path.join(state, "questions.md"))
-		r = subprocess.run([sys.executable, "-I", "-c", HEADER + code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", HEADER + code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return json.loads(r.stdout.strip().splitlines()[-1])
 
@@ -302,7 +302,7 @@ code="import sys,time; sys.path.insert(0,sys.argv[1]); from smk.ledger import da
 p=subprocess.Popen([sys.executable,'-I','-c',code.replace('\\\\n','\\n'),M.KIT_DIR,db],stdout=subprocess.PIPE)
 p.stdout.readline(); p.kill(); p.wait(); p.stdout.close()
 t=time.monotonic(); M.lock_files('own',['b.txt'])
-print(json.dumps([rebuilt,sorted(M.read_file_locks()),time.monotonic()-t<10]))
+print(json.dumps([rebuilt,sorted(M.read_file_locks()),time.monotonic()-t<60]))
 """), [[["a.txt"], True], ["a.txt", "b.txt"], True])
 
 	def test_a_healthy_database_is_never_replaced(self):

@@ -48,7 +48,7 @@ class RecordedProcesses(base.RecordedProcesses):
 		self.assertTrue(M.keepawake_alive(other.pid, start))
 		put(M.CAFFEINE, {"pid": other.pid, "lstart": start, "until": time.time() + 9999})
 		M.caffeine(0, quiet=True)
-		other.wait(timeout=15)
+		other.wait(timeout=75)
 		old = child(A, M.KEEPAWAKE_MARKER)
 		put(M.CAFFEINE, {"pid": old.pid, "until": time.time() + 9999})
 		M.caffeine(0, quiet=True)

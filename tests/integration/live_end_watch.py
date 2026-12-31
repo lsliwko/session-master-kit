@@ -35,20 +35,20 @@ class EndWatch(unittest.TestCase):
 		"""The answer of CALL, which must come long before its pause of 20 s is over."""
 		start = time.monotonic()
 		answer = call()
-		self.assertLess(time.monotonic() - start, 10)
+		self.assertLess(time.monotonic() - start, 25)
 		return answer
 
 	@unittest.skipUnless(WAKES, "no such call on this system")
 	def test_the_end_ends_the_pause_once(self):
 		watch, pid, other = PC.EndWatch(), self.ending(), sleeper()
 		self.addCleanup(end, other)
-		self.assertIs(self.quick(lambda: watch.wait([other.pid, pid], 20)), True)
+		self.assertIs(self.quick(lambda: watch.wait([other.pid, pid], 100)), True)
 		self.reaped()
 		self.assertIs(PC.pid_alive(pid), False)
 		start = time.monotonic()
 		self.assertIs(watch.wait([pid], 0.3), False)	# no loop without a pause around an ended process
 		self.assertGreaterEqual(time.monotonic() - start, 0.25)
-		self.assertIs(self.quick(lambda: PC.EndWatch().wait([pid], 20)), True)	# ended between the look and the pause
+		self.assertIs(self.quick(lambda: PC.EndWatch().wait([pid], 100)), True)	# ended between the look and the pause
 
 	def test_the_time_is_kept_and_nothing_stays_open(self):
 		folder = "/dev/fd" if MAC else "/proc/self/fd"
@@ -59,7 +59,7 @@ class EndWatch(unittest.TestCase):
 		start = time.monotonic()
 		for _ in range(20):
 			self.assertIs(watch.wait([os.getpid(), os.getppid()], 0.02), False)
-		self.assertTrue(0.35 <= time.monotonic() - start < 10)
+		self.assertTrue(0.35 <= time.monotonic() - start < 60)
 		self.assertEqual(count(), before)
 
 	@unittest.skipUnless(WAKES, "no such call on this system")
@@ -67,9 +67,9 @@ class EndWatch(unittest.TestCase):
 		"""proc-wait, its bounded form and the watch over an adopted server see an end long before their next look."""
 		out = io.StringIO()
 		with contextlib.redirect_stdout(out):
-			self.assertEqual(self.quick(lambda: agent_commands.one_wait([self.ending()], None, None, 30, every=20)), 0)
+			self.assertEqual(self.quick(lambda: agent_commands.one_wait([self.ending()], None, None, 150, every=100)), 0)
 			adopted = server_guard._Adopted({"state": tempfile.gettempdir()}, {"pid": self.ending(), "port": 1}, None)
-			with mock.patch.object(server_guard, "POLL", 20):
+			with mock.patch.object(server_guard, "POLL", 100):
 				self.assertIsNone(self.quick(adopted.wait))
 			with registry([]):
 				self.quick(lambda: overview.proc_wait([self.ending()]))

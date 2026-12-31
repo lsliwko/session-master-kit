@@ -57,7 +57,7 @@ def changed():
 def child(code, kit=KIT):
 	"""Run CODE in a fresh `python3 -I` with KIT as `kit`; return its stdout."""
 	res = subprocess.run([sys.executable, "-I", "-c", "import sys\nkit = sys.argv[1]\nsys.path.insert(0, kit)\n" + code, kit], capture_output=True,
-		text=True, timeout=120)
+		text=True, timeout=600)
 	assert res.returncode == 0, res.stderr[-1500:]
 	return res.stdout
 
@@ -105,7 +105,7 @@ def test_hook_package_missing():
 		shutil.copy(os.path.join(KIT, "kit_loader.py"), tmp)
 		for name in ("agent-brief-hook", "codex-patch-hook", "context-cap-hook", "main-context-hook", "reread-guard-hook", "write-gate-hook", "statusline"):
 			path = shutil.copy(os.path.join(KIT, name + ".py"), tmp)
-			res = subprocess.run([sys.executable, "-I", path], input="{}", text=True, capture_output=True, timeout=30)
+			res = subprocess.run([sys.executable, "-I", path], input="{}", text=True, capture_output=True, timeout=150)
 			expected = "Claude\n" if name == "statusline" else ""
 			if name in ("codex-patch-hook", "write-gate-hook"):
 				assert (res.returncode, res.stdout) == (2, "") and "cannot load" in res.stderr, (name, res)

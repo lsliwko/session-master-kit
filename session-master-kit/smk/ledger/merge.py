@@ -266,6 +266,17 @@ def wait_tasks(events, n):
 	return [t for t, action in last.items() if action == "start"]
 
 
+def may_wait(events, numbers):
+	"""True when a task ever waited for one of the questions NUMBERS, or for one which a merge or a successor ties to it."""
+	tied = [{int(ev["id"]), int(ev[field])} for ev in events for event, field in (("merge", "into"), ("superseded", "by"))
+	        if ev["event"] == event and ev["kind"] == "q" and str(ev.get(field)).isdigit()]
+	group = set(map(int, numbers))
+	while more := [pair for pair in tied if pair & group and not pair <= group]:
+		group.update(*more)
+	refs = {f"Q{n}" for n in group}
+	return any(ev["kind"] == "t" and refs.intersection(map(str, ev.get("on") or ())) for ev in events)
+
+
 def _waited_for(events, numbers):
 	"""True when an open task waits for one of the questions NUMBERS."""
 	from smk.ledger import replay

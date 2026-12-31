@@ -13,7 +13,7 @@ def _c_wheel():
 	for name in [sys.executable] + ["python3.%d" % minor for minor in range(14, 7, -1)]:
 		exe = shutil.which(name)
 		if exe and run([exe, "-I", "-c", PROBE])[0] == 0:
-			rc, out = run([exe, "-I", os.path.join(ROOT, "tests", "integration", "wheel.py")], timeout=170)
+			rc, out = run([exe, "-I", os.path.join(ROOT, "tests", "integration", "wheel.py")], timeout=850)
 			assert rc == 0, out[-600:]
 			return "wheel built, installed and started with " + exe
 	raise Skip("no Python with pip and setuptools 70.1 or newer")

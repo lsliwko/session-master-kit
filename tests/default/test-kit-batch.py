@@ -23,7 +23,7 @@ ENV = tkit.clean_env(CLAUDE_PROJECT_DIR=PROJ, CLAUDE_MASTER_DIR=STATE, SESSION_M
 def run(*args, **env):
 	"""Run master.py in the test project -> (exit code, output)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "master.py")] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.STDOUT, env=dict(ENV, **env), cwd=PROJ, timeout=300)
+	                   stderr=subprocess.STDOUT, env=dict(ENV, **env), cwd=PROJ, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

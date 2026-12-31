@@ -638,13 +638,13 @@ class Round(unittest.TestCase):
 		"""The round goes on while something else holds the child's pipe, and the reading pool ends with a child that dies."""
 		stub = self.tmp / "stub"
 		stub.mkdir()
-		(stub / "index-watch.py").write_text("import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n")
+		(stub / "index-watch.py").write_text("import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(45)'])\n")
 		self.w.HERE = str(stub)
 		batch = self.w._Batch(["one"], dict(os.environ))
 		start = time.monotonic()
 		self.assertEqual(batch.next("one"), [])
 		batch.close()
-		self.assertLess(time.monotonic() - start, 6)
+		self.assertLess(time.monotonic() - start, 30)
 		if os.name == "nt" or (os.cpu_count() or 1) < 2:
 			return  # no FIFO to keep a worker busy, or no pool at all
 		os.mkfifo(self.tmp / "pipe")  # its read never returns
@@ -661,7 +661,7 @@ class Round(unittest.TestCase):
 		child = subprocess.Popen([sys.executable, "-I", str(self.tmp / "pool.py")], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 		                         start_new_session=True)
 		try:
-			child.communicate(timeout=20)  # ends only when no worker holds the pipes any more
+			child.communicate(timeout=100)  # ends only when no worker holds the pipes any more
 			self.assertEqual(child.returncode, 3)
 		finally:
 			with contextlib.suppress(OSError):

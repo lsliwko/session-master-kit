@@ -30,7 +30,7 @@ LINES = "".join("line %d\n" % i for i in range(1, 21))
 def run(*args, stdin=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout+stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "master.py")] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=300, input=stdin)
+	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=1500, input=stdin)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

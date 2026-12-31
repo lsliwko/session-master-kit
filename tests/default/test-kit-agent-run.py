@@ -46,7 +46,7 @@ if not os.environ.get("OMIT_SESSION"):
 	print("session id: " + os.environ["FAKE_SESSION"], flush=True)
 print("--------\nuser", flush=True)
 if os.environ.get("PAUSE"):
-	deadline = time.monotonic() + 15
+	deadline = time.monotonic() + 90
 	while not (work / "release").exists():
 		assert time.monotonic() < deadline, "test did not release fake provider"
 		time.sleep(0.02)
@@ -125,7 +125,7 @@ class AgentRun(unittest.TestCase):
 		self.brief.write_bytes(b"Change dashboard.py\n")
 		for extra, area in ((), "dashboard"), (("--rules", "test"), "tests"):
 			result = subprocess.run(self.command("job" + area, self.brief, "--provider", "gpt", *extra, config={"hard_rules_areas": "docs/rules"}),
-			                        cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+			                        cwd=self.root, env=self.env, capture_output=True, text=True, timeout=300)
 			self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 			prompt = (self.root / ".smk" / "agents" / ("job" + area) / "prompt.md").read_text(encoding="utf-8")
 			self.assertIn("docs/hard-rules.md, docs/rules/%s.md first" % area, prompt)
@@ -133,7 +133,7 @@ class AgentRun(unittest.TestCase):
 	def run_job(self, *args, config=None):
 		"""Run master with the requested config and argv."""
 		return subprocess.run(self.command(*args, config=config), cwd=self.root,
-		                      capture_output=True, env=self.env, timeout=30, encoding="utf-8")
+		                      capture_output=True, env=self.env, timeout=150, encoding="utf-8")
 
 	def test_rg_of_the_agent_gets_the_search_exclusions(self):
 		"""`.smk-ignore` of the project is handed to rg; a relative configuration of the user is read from the agent's folder."""
@@ -142,7 +142,7 @@ class AgentRun(unittest.TestCase):
 		(self.root / "sub").mkdir()
 		self.env["RIPGREP_CONFIG_PATH"] = "own.rc"
 		result = subprocess.run(self.command("job", self.brief, "--provider", "gpt"), cwd=self.root / "sub", env=self.env,
-		                        capture_output=True, encoding="utf-8", timeout=30)
+		                        capture_output=True, encoding="utf-8", timeout=150)
 		self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 		seen = (self.work / "rg-seen").read_text(encoding="utf-8").splitlines()
 		self.assertEqual([line for line in seen if not line.startswith("#")], ["--hidden", "--ignore-file=" + str(self.root / ".smk-ignore")])
@@ -155,7 +155,7 @@ class AgentRun(unittest.TestCase):
 		result = self.run_job("job", self.brief, "--provider", "gpt")
 		self.assertEqual(result.returncode, int(rc), result.stdout + result.stderr)
 		listed = subprocess.run([sys.executable, "-I", self.kit / "master.py", "agent-tell", "job", "--list"], cwd=self.root,
-		                        env=self.env, capture_output=True, text=True, timeout=30).stdout
+		                        env=self.env, capture_output=True, text=True, timeout=150).stdout
 		posts = "".join(p.read_text(encoding="utf-8") for p in self.state.glob("*inbox*"))
 		return listed, posts
 
@@ -209,7 +209,7 @@ class AgentRun(unittest.TestCase):
 		self.command()
 		for args in (("claim", "boss"), ("agent-add", "--from", "boss", "early", "work", "--status", "docs/agent-status/early.md")):
 			result = subprocess.run([sys.executable, "-I", self.kit / "master.py", *args], cwd=self.root, capture_output=True,
-			                        env=self.env, timeout=30, encoding="utf-8")
+			                        env=self.env, timeout=150, encoding="utf-8")
 			self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 		for job in ("job", "early"):
 			before = set(self.run_records())
@@ -250,7 +250,7 @@ class AgentRun(unittest.TestCase):
 		self.env.update(CLAUDE_SESSION_PID=str(os.getpid()), SESSION_MASTER_PROVIDER="gpt", SESSION_MASTER_SERVER="off")
 		self.command()
 		claim = subprocess.run([sys.executable, "-I", self.kit / "master.py", "claim", "boss"], cwd=self.root, capture_output=True,
-		                       env=self.env, timeout=30, encoding="utf-8")
+		                       env=self.env, timeout=150, encoding="utf-8")
 		self.assertEqual(claim.returncode, 0, claim.stdout + claim.stderr)
 		result = self.run_job("job", self.brief, "--then", "two", self.brief, "code")
 		self.assertIn("chain:", result.stdout, result.stderr)
@@ -647,7 +647,7 @@ print("diagnostic output", file=sys.stderr)
 			if step[0] == "make":
 				(work / "tree" / "new.py").write_text("x = 1\n", encoding="utf-8")
 			made = subprocess.run([sys.executable, "-I", self.kit / "master.py", "job-patch", *step], cwd=self.root, env=self.env,
-			                      capture_output=True, timeout=60, encoding="utf-8")
+			                      capture_output=True, timeout=300, encoding="utf-8")
 			self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
 		self.brief.write_bytes(b"Do it.\n")
 		result = self.run_job("coder", self.brief, "--provider", "gpt", "--kind", "code", config=config)

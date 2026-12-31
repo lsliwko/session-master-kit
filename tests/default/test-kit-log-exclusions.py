@@ -27,7 +27,7 @@ import kit_loader  # noqa: E402
 kit_loader.install()
 from smk.base.errors import KitError  # noqa: E402
 from smk.project import config as project_config  # noqa: E402
-from smk.search import log_config, log_index, log_readers, log_search, log_words  # noqa: E402
+from smk.search import ledger_turns, log_config, log_index, log_readers, log_search, log_words  # noqa: E402
 
 BASE = os.path.realpath(tempfile.mkdtemp(prefix="kit-log-exclusions-"))
 atexit.register(shutil.rmtree, BASE, True)
@@ -164,6 +164,20 @@ class Exclusions(Logs):
 		self.assertEqual(self.rows("select project from entry order by id"), ["home", "gone"])
 		self.index()
 		self.assertEqual(self.rows("select project from entry order by project"), ["gone", "home"])
+		# the window: a question or task is out as a whole for its project, an earlier one, a title, an earlier one, any turn or a merged question
+		settings = self.use(projects={"beta": {"folder": self.beta}, "vault": {"name": "Locked"}, "open": {"name": "Open", "log_search": {"exclude_topics": ["orchid"]}}},
+		                    exclude_projects=["beta", "vault"], exclude_topics=["red folder"])
+		heads = {"Q1": {}, "Q2": {"project_id": "beta"}, "Q3": {"project": "Locked"}, "Q4": {"title": "Red folder"}, "Q5": {}, "Q6": {"project": "Open"}, "Q7": {}, "Q9": {}}
+		turn, line = dict(side="author", turn="ask", text="the marker, no", ts=TIME), dict(v=2, by="user", project="home", op="ask", ts=TIME)
+		self.ledger(dict(line, n=1, put={**heads, **{q + "/1": turn for q in heads}, "T7": {"text": "The marker now", "dependency": {"reason": "no"}}, "T8": {"text": "The markers: no"}, "T9": {"text": "No marker", "dependency": {"reason": "the marker, no", "ts": "2026-12-21T10:00:00Z"}}, "T10": {"topic": "red folder"},
+		                 "T11": {"text": "orchid"}}),
+		            dict(line, n=2, put={"Q2": {}, "Q4": {"title": "Blue"}, "Q5/2": dict(turn, text="red\nfolder"), "Q7/merge/1.0": {"into": 2}, "Q1/notice/N": turn, "Q1/2": dict(turn, text="The nominal\nmarker", proposed_answers=[{"id": "a", "text": "nominal marker"}, {"id": "b", "text": "no"}]), "Q9/notice/T": dict(turn, task=10),
+		                 "Q6/notice/T": dict(turn, task=11, text="done"), "T9/stage/2.0": {"stage": "done", "text": "the marker, no"}, "T9/release/3.0": {"note": "the marker, no", "ts": TIME},
+		                 "T9/progress": {"note": "the marker, no", "updated_at": 1798000000}, "T13": {"text": "the marker, no"}, "T13/progress": {"note": "red folder"},
+		                 "T7/stage/2.1": {"stage": "prerelease", "reason": "the marker, no"}, "T12": {"text": "the marker, no"}, "T12/stage/2.2": {"stage": "pause", "reason": "red folder"}}))
+		hits = ledger_turns.search(settings.ledger, "the no marker")["items"]
+		self.assertEqual([hit["ref"] for hit in hits], ["T9", "Q1", "Q1", "Q6", "Q1", "T8", "T9", "T7"])
+		self.assertEqual(hits[1]["text"].split(), "The nominal marker no".split())	# a choice which the text holds already is not said twice
 
 	def test_topics_of_a_project_cover_jobs_and_folders(self):
 		self.use(topics=["quiet"])

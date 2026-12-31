@@ -19,13 +19,13 @@ env = dict(os.environ, SESSION_MASTER_PID=str(os.getpid()))
 
 def run(script, *args, stdin=None):
 	"""Run a script of the shared kit from the agent's working folder; return its exit code and output."""
-	r = subprocess.run([sys.executable, "-I", str(kit / script), *args], env=env, input=stdin, capture_output=True, text=True, timeout=120)
+	r = subprocess.run([sys.executable, "-I", str(kit / script), *args], env=env, input=stdin, capture_output=True, text=True, timeout=600)
 	return [r.returncode, r.stdout + r.stderr]
 
 
 def wait_for(name):
 	"""Wait up to two minutes for the other agent's marker NAME."""
-	deadline = time.monotonic() + 120
+	deadline = time.monotonic() + 600
 	while not (sync / name).exists():
 		if time.monotonic() > deadline:
 			raise SystemExit("the other agent did not reach " + name)

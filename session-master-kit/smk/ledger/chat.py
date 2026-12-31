@@ -85,9 +85,6 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 		if (action == "set" and topic is None) or (action == "reply" and project is not None):
 			ev["project"] = _project_arg(project)
 		append.ledger_append([ev, *also])
-	_item_event_saved(ev)
-	if topic is not None and action == "set":	# linked tasks may have taken the new topic
-		views.write_view("t")
 	if action in ("ask", "followup") or (action == "set" and "project" in ev):
 		try:
 			if action == "set":
@@ -102,6 +99,10 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 		except OSError as ex:
 			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
 	print(f"Q{n} saved")
+	host.settled()
+	_item_event_saved(ev)
+	if topic is not None and action == "set":	# linked tasks may have taken the new topic
+		views.write_view("t")
 	if action == "reply" and not ask:
 		tail = re.split(r"\n[ \t]*\n", ev["text"].rstrip())[-1]
 		options = host.up("q_options")(tail)
@@ -162,8 +163,9 @@ def set_question_title(n, title, revision):
 		raise KitError(f"A title needs 1 to {TITLE_MAX} printable characters on one line.")
 	ev = {"kind": "q", "id": n, "event": "set", "title": title, "_revision": revision}
 	append.ledger_append([ev])
-	_item_event_saved(ev)
 	print(f"Q{n} saved")
+	host.settled()
+	_item_event_saved(ev)
 
 
 def set_question_read(n, read, revision=None):
@@ -226,11 +228,15 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 			thread["read"] = None
 		handled = [m["handled"] for m in thread["messages"] if "handled" in m and not m.get("reopened")]
 		# Conversation follow-ups have no answer ID. They wait for a reply independently of earlier receipts.
-		if thread["turn"] == "master" or thread.get("closure") == "author":
+		# A merge closes the question, its unanswered follow-up waits on until the master writes in the question it went into;
+		# the result of a finished task is not written by the master.
+		merged = thread.get("merge") and thread.get("local_turn") == "master"
+		if thread["turn"] == "master" or merged or thread.get("closure") == "author":
 			turns = item_facts.turns(thread)
 			last = turns[-1]
 			if len(turns) > 1 and last["side"] == "author" and "handled" not in last and not last.get("closure"):
-				handled.append(False)
+				if not thread.get("replied"):
+					handled.append(False)
 		thread["answer_handled"] = all(handled) if handled and ("merged_into" not in thread or thread.get("merge")) else None
 		# The user wrote in this conversation; a close by the master is no message of the user.
 		thread["author_wrote"] = any(m["side"] == "author" and "closure" not in m for m in thread["messages"])

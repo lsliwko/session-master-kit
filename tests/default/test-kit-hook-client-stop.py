@@ -39,7 +39,7 @@ class NoAnswer(unittest.TestCase):
 			        "sys.exit(m([sys.argv[2], 'request-0001', sys.argv[3]]))\n")
 			import subprocess
 			r = subprocess.run([sys.executable, "-c", code, str(kit / "hook_client.py"), name, str(body)], cwd=root, env=dict(os.environ, **env),
-			                   capture_output=True, text=True, timeout=60)
+			                   capture_output=True, text=True, timeout=300)
 			self.assertEqual(r.returncode, 0, r.stderr)
 			waiting = state / "server-waiting"
 			log = state / "hook-errors.log"

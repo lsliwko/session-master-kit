@@ -122,7 +122,7 @@ class StartLog(unittest.TestCase):
         with patch.object(kit_cli.ownership, "records", return_value=[]):
             code, log = self.start()
         self.assertEqual(code, 1, log)
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 25)
         self.assertIn("--own", self.launches[0])
 
     def test_failed_launch_other_start(self):

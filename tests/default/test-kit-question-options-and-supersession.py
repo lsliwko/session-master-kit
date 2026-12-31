@@ -32,7 +32,7 @@ ok = tkit.ok
 
 def run(*args):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
-	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -88,7 +88,7 @@ hin = json.dumps({"session_id": "s1", "transcript_path": tr}).encode()
 
 def hook_out():
 	"""Run the context-cap hook on the prepared input and return its stdout."""
-	r = subprocess.run([sys.executable, "-I", hook], input=hin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
+	r = subprocess.run([sys.executable, "-I", hook], input=hin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=300)
 	return r.stdout
 json.dump({"context_cap_hook": "on"}, open(os.path.join(P, ".claude", "session-master-config.json"), "w"))
 ok(b"CONTEXT CAP" in hook_out(), 'context-cap-hook.py fires for a 900k-token agent with "context_cap_hook": "on" (control)')

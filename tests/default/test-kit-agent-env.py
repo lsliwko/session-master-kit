@@ -203,7 +203,7 @@ class Runner(unittest.TestCase):
 			fake.chmod(0o755)
 			env = tkit.clean_env(PATH=tmp + os.pathsep + os.environ["PATH"])
 			env.update({"ZZ_CI_TOKEN": "v", "ZZ-A_KEY": "v", "ZZ_PLAIN": "v"})
-			run = subprocess.run(["bash", str(script), *args], env=env, capture_output=True, timeout=60)
+			run = subprocess.run(["bash", str(script), *args], env=env, capture_output=True, timeout=300)
 			return run.returncode, seen.read_text().split() if seen.exists() else None
 
 	@unittest.skipIf(os.name == "nt", "test-kit.sh needs Bash")

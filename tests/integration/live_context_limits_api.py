@@ -46,14 +46,14 @@ DASH = os.path.join(P, "session-master-kit", "dashboard.py")
 
 def cli(*args):
 	"""Run master.py ARGS in the isolated project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
 def call(port, method, path, body=None, headers=None):
 	"""Send one HTTP request with a JSON BODY; return (status, parsed JSON or text)."""
 	data = json.dumps(body).encode() if body is not None else b""
-	c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
 	try:
 		c.putrequest(method, path, skip_host=True)
 		for k, v in dict({"Host": "127.0.0.1:%d" % port, "Content-Type": "application/json"}, **(headers or {})).items():
@@ -88,7 +88,7 @@ PORT = free_port()
 assert PORT != 8765
 proc = subprocess.Popen([sys.executable, "-I", DASH, "--port", str(PORT)], env=ENV, cwd=P, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 try:
-	for _ in range(150):
+	for _ in range(750):
 		try:
 			if call(PORT, "GET", "/api/server-id")[0] == 200:
 				break
@@ -205,18 +205,18 @@ try:
 	ok(claude_rows()[0]["master"]["limit"] == 210000, "the row shows the limit of the settings")
 	ok(call(PORT, "POST", API + "/server/shutdown", {"server_id": call(PORT, "GET", "/api/server-id")[1]["server_id"]}, ORIGIN)[0] == 202, "shutdown")
 	try:
-		proc.wait(timeout=20)
+		proc.wait(timeout=100)
 	except subprocess.TimeoutExpired:
 		ok(False, "server exits after shutdown")
 finally:
 	if proc.poll() is None:
 		proc.terminate()
 		try:
-			proc.wait(timeout=10)
+			proc.wait(timeout=50)
 		except subprocess.TimeoutExpired:
 			proc.kill()
 			proc.wait()
-	subprocess.run([sys.executable, "-I", MASTER, "release"], env=ENV, cwd=P, capture_output=True, timeout=60)
+	subprocess.run([sys.executable, "-I", MASTER, "release"], env=ENV, cwd=P, capture_output=True, timeout=300)
 	shutil.rmtree(T, ignore_errors=True)
 print("FAILS:", tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

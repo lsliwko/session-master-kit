@@ -75,7 +75,7 @@ class FollowupCases(unittest.TestCase):
 		F.cli("q-write", n, "Done.", check=True)
 		row = self.row(n)
 		self.assertEqual((row["turn"], row["master_replied"], row["answer_handled"]), ("answered", True, False))
-		self.assertEqual(row["rank"], [1, 4])
+		self.assertEqual(row["rank"], [1, 5])
 
 	def test_an_answer_before_a_new_ask_is_not_unhandled(self):
 		"""The page takes `answer_handled: false` as waiting, so it never comes with a question to the user."""

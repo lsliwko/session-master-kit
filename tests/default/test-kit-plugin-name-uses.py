@@ -42,7 +42,7 @@ class NameUses(unittest.TestCase):
 			env = {k: v for k, v in os.environ.items() if "MASTER" not in k and "PROJECT_DIR" not in k}
 			env.update(HOME=tmp, SESSION_MASTER_DIR=os.path.join(tmp, "s"), CLAUDE_PROJECT_DIR=proj)
 			r = subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py"), "plugins"] + list(args), cwd=proj, env=env,
-			                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+			                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
 		return r.returncode, r.stdout.decode("utf-8", "replace")
 
 	def test_notes_name_the_uses(self):

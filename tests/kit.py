@@ -353,7 +353,7 @@ if not getattr(sys, "SMK_TEST_USES_REAL_STATE", False) and (
 def _storage_command(*args):
 	"""Run a native storage command outside the test process group."""
 	return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-	                      stderr=subprocess.PIPE, timeout=60, start_new_session=True).stdout
+	                      stderr=subprocess.PIPE, timeout=300, start_new_session=True).stdout
 
 
 @contextmanager
@@ -578,7 +578,7 @@ def run_script(script, *args, **kw):
 	Keywords: env, cwd, stdin (text), timeout (default 120 s)."""
 	stdin = kw.get("stdin")
 	r = subprocess.run([sys.executable, "-I", str(script)] + [str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   input=stdin.encode() if stdin is not None else None, env=kw.get("env"), cwd=kw.get("cwd"), timeout=kw.get("timeout", 120))
+	                   input=stdin.encode() if stdin is not None else None, env=kw.get("env"), cwd=kw.get("cwd"), timeout=kw.get("timeout", 600))
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

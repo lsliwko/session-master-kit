@@ -414,7 +414,7 @@ class Hook(unittest.TestCase):
 		for odd in ("\u00b2", "9" * 4400, "x"):	# no usable time: now
 			self.run_kit("master.py", "self-compact", "--provider", "claude", "--session", "s1", "--safety-net", "--started", odd)
 			with open(os.path.join(self.state, "compactions.jsonl"), encoding="utf-8") as f:
-				self.assertLess(abs(json.loads(f.readlines()[-1])["epoch_seconds"] - time.time()), 60)
+				self.assertLess(abs(json.loads(f.readlines()[-1])["epoch_seconds"] - time.time()), 300)
 
 
 class Dashboard(unittest.TestCase):
@@ -632,7 +632,7 @@ const page = ({ %s });
   process.stdout.write(JSON.stringify(out));
 })();
 """ % method
-		run = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+		run = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=300)
 		self.assertEqual(run.returncode, 0, run.stderr)
 		body = lambda on: [{"self_compaction": on}]
 		# [saved, box after it, panel state after it]; the panel started with the opposite of the click

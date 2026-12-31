@@ -30,7 +30,7 @@ class SetupCase(unittest.TestCase):
     def command(self, *args, cwd=None, stdin="", code=0):
         """Run ARGS in the project (stdin STDIN) and check the exit code is CODE; return the result."""
         result = subprocess.run(args, input=stdin, cwd=cwd or self.project, env=self.env,
-                                capture_output=True, text=True, timeout=300)
+                                capture_output=True, text=True, timeout=1500)
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout
 

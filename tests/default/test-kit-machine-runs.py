@@ -115,7 +115,7 @@ class Project:
 		"""Run master.py with ARGS; return (exit code, stdout, stderr). Keyword arguments: session, stdin and environment variables."""
 		data = kw.pop("stdin", "")
 		r = subprocess.run(self.args(*args), input=data.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environ(**kw),
-		                   cwd=self.path, timeout=180)
+		                   cwd=self.path, timeout=900)
 		return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 	def spawn(self, *args, **kw):

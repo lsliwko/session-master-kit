@@ -63,11 +63,11 @@ class SuccessorOfAnOlderKit(unittest.TestCase):
 		port, old, new = tkit.free_port(), os.path.join(self.kit, ".state"), tkit.kit_state(self.kit, self.env)
 		os.makedirs(old, exist_ok=True)
 		stop = (os.path.join(self.kit, "kit_cli.py"), "dashboard", "--dir", self.root, "--stop")
-		run = subprocess.run([sys.executable, "-I", "-c", OLD_PARENT, self.kit, self.root, str(port)], capture_output=True, text=True, env=self.env, timeout=90)
+		run = subprocess.run([sys.executable, "-I", "-c", OLD_PARENT, self.kit, self.root, str(port)], capture_output=True, text=True, env=self.env, timeout=450)
 		self.addCleanup(self.proj.run, *stop, env=self.env)
 		self.assertEqual(run.returncode, 0, run.stderr)
 		record = os.path.join(new, "dashboard-%d.pid" % port)
-		end = time.time() + 20
+		end = time.time() + 100
 		while time.time() < end and not (os.path.exists(record) and ownership.records(old) == []):
 			time.sleep(0.1)
 		self.assertEqual(tkit.read(record), run.stdout.strip())

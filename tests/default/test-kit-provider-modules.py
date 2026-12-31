@@ -331,7 +331,7 @@ def test_fake_provider_needs_one_file_and_one_registration():
 		os.makedirs(state)
 		env = _clean_env(SESSION_MASTER_PROJECT_DIR=proj, SESSION_MASTER_DIR=state, SESSION_MASTER_HELPER_LLM="off", HOME=tmp)
 		res = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--fake-driver", kit], cwd=proj, env=env,
-		                     capture_output=True, text=True, timeout=120)
+		                     capture_output=True, text=True, timeout=600)
 		assert res.returncode == 0, res.stderr[-3000:]
 		out = json.loads(res.stdout.strip().splitlines()[-1])
 	finally:
@@ -409,7 +409,7 @@ def test_equivalence_with_pre_split_kit():
 			os.chmod(path, 0o755)
 		env = _clean_env(PATH=fakebin + os.pathsep + "/usr/bin:/bin", HOME=tmp, SESSION_MASTER_PROJECT_DIR=tmp, SESSION_MASTER_DIR=tmp)
 		res = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--equivalence-driver", orig, KIT, fakebin], cwd=tmp,
-		                     env=env, capture_output=True, text=True, timeout=300)
+		                     env=env, capture_output=True, text=True, timeout=1500)
 		assert res.returncode == 0, res.stderr[-3000:]
 		out = json.loads(res.stdout.strip().splitlines()[-1])
 	finally:

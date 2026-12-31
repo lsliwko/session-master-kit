@@ -59,7 +59,7 @@ KIT = os.path.join(P, "session-master-kit")
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
 	r = fixture_cli.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
+	                   env=dict(ENV, **(env or {})), cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -146,7 +146,7 @@ replay.ledger_replay('t', [row('t', 1, 'add', title='t', text='x'), row('q', 1, 
     row('t', 1, 'block', on=['Q1']), row('q', 1, 'answer', text='yes'), row('q', 1, 'reopen'), row('q', 1, 'merge', into=2)], dependencies=deps)
 print(json.dumps(deps[1]['remaining']))"""
 import kit as old_kit  # noqa: E402
-done = subprocess.run([sys.executable, "-I", "-c", OLD, os.path.dirname(old_kit.kit_path("master.py"))], cwd=P, env=ENV, capture_output=True, text=True, timeout=60)
+done = subprocess.run([sys.executable, "-I", "-c", OLD, os.path.dirname(old_kit.kit_path("master.py"))], cwd=P, env=ENV, capture_output=True, text=True, timeout=300)
 ok(done.stdout.strip() == '["Q2"]', "reopened without a text, then merged: waits for the merged question", done.stdout + done.stderr)
 
 # circles, also over a third task
@@ -211,7 +211,7 @@ ok("BLOCKED" not in "".join(lg.ledger_replay("t", old)[0]), "a ledger without bl
 
 run("q-add", "--title", "Question 5", "still open?")
 r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r)\nimport dashboard as D, master\nmaster._submod('ledger').t_block(1, 'Q5')\nprint(D._start_task(1))" % KIT],
-                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=120)
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=600)
 ok(b"T1 is BLOCKED: waits for Q5" in r.stdout, "the start function refuses a blocked task: " + r.stdout.decode("utf-8", "replace")[-200:])
 with open(os.path.join(KIT, "assets", "v2", "index.html"), encoding="utf-8") as f:
 	page = f.read()

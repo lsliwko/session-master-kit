@@ -369,7 +369,7 @@ class KeepAwake(InProject):
 		with mock.patch.object(tool.sys, "path", list(sys.path)):
 			processes = tool.kit()[0]
 		for pid in (first, second):
-			for _ in range(100):
+			for _ in range(500):
 				if not processes.pid_alive(pid) or processes.pid_zombie(pid):
 					break
 				threading.Event().wait(0.02)

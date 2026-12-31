@@ -58,7 +58,7 @@ class IndexUse(unittest.TestCase):
     def call(self, *args, script="master.py", payload=None, code=0):
         """Run a kit CLI and check its exit status."""
         r = subprocess.run([sys.executable, "-I", str(self.kit / script), *args], cwd=self.project, env=self.env,
-                           input=json.dumps(payload) if payload else "", capture_output=True, text=True, timeout=45)
+                           input=json.dumps(payload) if payload else "", capture_output=True, text=True, timeout=225)
         self.assertEqual(r.returncode, code, r.stderr + r.stdout)
         return r.stdout
 

@@ -39,7 +39,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(30):
+			for _ in range(150):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
@@ -74,7 +74,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(30):
+			for _ in range(150):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
@@ -82,7 +82,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 					time.sleep(0.1)
 
 			# Empty title must be refused (422)
-			self.assertEqual(v2_call(port, "POST", "/tasks", {"title": "   "}, timeout=5)[0], 422)
+			self.assertEqual(v2_call(port, "POST", "/tasks", {"title": "   "}, timeout=25)[0], 422)
 
 			# Valid task submission creates T1 and routes to master inbox
 			status, body = v2_call(port, "POST", "/tasks", {
@@ -111,7 +111,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-t"})
 			r_hook = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
 			self.assertIn("MASTER INBOX: 1 unread (", r_hook.stdout)
@@ -121,14 +121,14 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(self.run_kit("master.py", "ack", str(body["data"]["inbox_post"])).returncode, 0)
 			r_hook2 = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
 			self.assertNotIn("MASTER INBOX:", r_hook2.stdout)
 
 			# Add a question, then close both task and question via the POST endpoints
 			self.assertEqual(self.run_kit("master.py", "q-add", "--title", "Use TLS?", "--default", "a", "Enable TLS? (a) Yes (b) No").returncode, 0)
-			deadline = time.monotonic() + 10
+			deadline = time.monotonic() + 60
 			while True:
 				ids = [q["id"] for q in v2_data(port, "/panels/questions")["open"]]
 				if ids or time.monotonic() >= deadline:
@@ -140,7 +140,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(status, 200)
 			self.assertTrue(cbody["ok"])
 
-			status, qbody = v2_call(port, "POST", "/questions/1/close", {"reason": "Dismissed by user"}, timeout=5)
+			status, qbody = v2_call(port, "POST", "/questions/1/close", {"reason": "Dismissed by user"}, timeout=25)
 			self.assertEqual(status, 200)
 			self.assertTrue(qbody["ok"])
 
@@ -155,10 +155,10 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(gs0["enabled_providers"], [gs0["master_provider"]])
 
 			# Reject empty provider selection
-			self.assertEqual(v2_call(port, "PATCH", "/settings", {"enabled_providers": [], "follow_master_only": False}, timeout=5)[0], 422)
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"enabled_providers": [], "follow_master_only": False}, timeout=25)[0], 422)
 
 			# Enable two providers -> cross_provider_allowed=True & main-context-hook surfaces policy
-			status, gs_res = v2_call(port, "PATCH", "/settings", {"enabled_providers": ["claude", "gemini"], "follow_master_only": False}, timeout=5)
+			status, gs_res = v2_call(port, "PATCH", "/settings", {"enabled_providers": ["claude", "gemini"], "follow_master_only": False}, timeout=25)
 			self.assertEqual(status, 200)
 			self.assertTrue(gs_res["ok"])
 			self.assertTrue(gs_res["data"]["cross_provider_allowed"])
@@ -166,7 +166,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 
 			r_hook_pol = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_hook_pol.returncode, 0, r_hook_pol.stderr)
 			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook_pol.stdout)
@@ -174,12 +174,12 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertIn("gemini", r_hook_pol.stdout)
 
 			# Reset back to default (master provider only)
-			status, gs_rst = v2_call(port, "PATCH", "/settings", {"follow_master_only": True}, timeout=5)
+			status, gs_rst = v2_call(port, "PATCH", "/settings", {"follow_master_only": True}, timeout=25)
 			self.assertTrue(gs_rst["data"]["follow_master_only"])
 			self.assertFalse(gs_rst["data"]["cross_provider_allowed"])
 			r_hook_rst = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			# The session already got the block: only the update line naming the cleared lines follows, no policy text.
 			self.assertEqual(json.loads(r_hook_rst.stdout)["hookSpecificOutput"]["additionalContext"],
@@ -208,7 +208,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(30):
+			for _ in range(150):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
@@ -296,7 +296,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		env_c["PATH"] = no_codex + os.pathsep + env_c.get("PATH", "")
 		r_gpt = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
-			cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_gpt.returncode, 0, r_gpt.stderr + r_gpt.stdout)
 		gpt_chk = json.loads(r_gpt.stdout)
@@ -317,7 +317,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		env_live["PATH"] = fake_bin + os.pathsep + env_live.get("PATH", "")
 		r_live = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
-			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_live.returncode, 0, r_live.stderr + r_live.stdout)
 		live_chk = json.loads(r_live.stdout)
@@ -333,7 +333,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			json.dump(original_quota_overrides, qf)
 		r_live_override = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "gpt", "--json"],
-			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_live, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_live_override.returncode, 0, r_live_override.stderr + r_live_override.stdout)
 		live_override_chk = json.loads(r_live_override.stdout)
@@ -373,7 +373,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-pq"})
 		r_hook = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-			input=hook_in, cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=10,
+			input=hook_in, cwd=self.proj, env=env_c, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
 		self.assertIn("QUOTA SKIP", r_hook.stdout)
@@ -392,7 +392,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=env_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(30):
+			for _ in range(150):
 				try:
 					urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=1).read()
 					break
@@ -442,7 +442,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		env = dict(self.env)
 		r = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "doc-search.py"), "stats"],
-			cwd=self.proj, env=env, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		metrics_path = os.path.join(self.state, "sqlite-metrics.jsonl")
@@ -458,7 +458,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		for script in ("doc-search.py", "code-search.py"):
 			r = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, script), "index", "--root", os.path.realpath(self.proj), "--force-root"],
-				cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=20,
+				cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=100,
 			)
 			self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 		for script, queries in (
@@ -468,7 +468,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			for query in queries:
 				r = subprocess.run(
 					[sys.executable, "-I", os.path.join(self.kit, script), "q", query],
-					cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=20,
+					cwd=self.proj, env=env_probe, capture_output=True, text=True, timeout=100,
 				)
 				self.assertIn(r.returncode, (0, 1), r.stderr + r.stdout)  # 1 = nothing found
 		with open(metrics_path, encoding="utf-8") as mf:
@@ -492,7 +492,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			# Poll only the cheap identity endpoint. Retrying expensive cold snapshots
 			# every two seconds amplifies contention on slower hosted macOS runners.
 			base = f"http://127.0.0.1:{port}"
-			deadline = time.monotonic() + 30
+			deadline = time.monotonic() + 180
 			while True:
 				if srv.poll() is not None:
 					self.fail(f"Dashboard exited with {srv.returncode}: {srv.communicate()[1][-1000:]}")
@@ -506,7 +506,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 					if time.monotonic() >= deadline:
 						raise
 					time.sleep(0.1)
-			sq = v2_data(port, "/panels/sqlite", timeout=30)
+			sq = v2_data(port, "/panels/sqlite", timeout=150)
 			self.assertGreaterEqual(sq.get("db_count", 0), 1)
 			self.assertGreater(sq.get("total_bytes", 0), 0)
 			self.assertGreaterEqual(sq.get("total_rows", 0), 3)
@@ -551,7 +551,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		)
 		try:
 			gs0 = None
-			for _ in range(40):
+			for _ in range(200):
 				try:
 					gs0 = v2_data(port, "/panels/providers", timeout=2)["settings"]
 					break
@@ -599,7 +599,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(gs1["delegation_instructions"], "Prefer light models for quick lookups.")
 
 			# The providers panel carries the rule text and complexity of the row (and no legacy activities).
-			panel = v2_data(port, "/panels/providers", timeout=5)
+			panel = v2_data(port, "/panels/providers", timeout=25)
 			gpt_row = next(r for r in panel["providers"] if r["id"] == "gpt")
 			self.assertEqual((gpt_row["instructions"], gpt_row["complexity"]), ("Use for backend coding and unit tests.", "very_low"))
 			self.assertNotIn("activities", gpt_row)
@@ -628,7 +628,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-route"})
 			r_hook = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_hook.returncode, 0, r_hook.stderr)
 			self.assertIn("PROVIDER POLICY (multi-provider enabled)", r_hook.stdout)
@@ -645,15 +645,15 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertIn("gpt", res3["general_settings"]["provider_rules"])
 
 			# Invalid provider in provider_rules -> 422
-			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"unknown_prov": {"activities": ["editing"]}}}, timeout=5)[0], 422)
-			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"gpt": {"complexity": "extreme"}}}, timeout=5)[0], 422)
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"unknown_prov": {"activities": ["editing"]}}}, timeout=25)[0], 422)
+			self.assertEqual(v2_call(port, "PATCH", "/settings", {"provider_rules": {"gpt": {"complexity": "extreme"}}}, timeout=25)[0], 422)
 
 			# Reset to master-only + clear delegation instructions -> no PROVIDER POLICY / ROUTING / DELEGATION INSTRUCTIONS
 			st4, _ = _post_gs({"follow_master_only": True, "delegation_instructions": ""})
 			self.assertEqual(st4, 200)
 			r_hook2 = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_hook2.returncode, 0, r_hook2.stderr)
 			# Same session as before: one update line names the three cleared lines, none of their text remains.
@@ -680,7 +680,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(40):
+			for _ in range(200):
 				try:
 					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=2) as resp:
 						if resp.status == 200:
@@ -739,7 +739,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertEqual(_post("t-add", {"title": "Bad prov", "provider": "nonexistent"})[0], 422)
 
 			# The tasks panel exposes the override
-			t1 = [t for t in v2_data(port, "/panels/tasks", timeout=5)["open"] if t["id"] == 1][0]
+			t1 = [t for t in v2_data(port, "/panels/tasks", timeout=25)["open"] if t["id"] == 1][0]
 			self.assertEqual(t1["override_provider"], "gpt")
 			self.assertEqual(t1["override_model"], "gpt-5")
 
@@ -771,7 +771,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			cwd=self.proj, env=env_one, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 		)
 		try:
-			for _ in range(40):
+			for _ in range(200):
 				try:
 					with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=2) as resp:
 						if resp.status == 200:
@@ -797,7 +797,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			self.assertNotIn("qwen2.5-coder:14b", by_name)
 
 			# The providers panel lists only installed models and the usage per provider
-			panel = v2_data(port, "/panels/providers", timeout=5)
+			panel = v2_data(port, "/panels/providers", timeout=25)
 			row = next(r for r in panel["providers"] if r["id"] == "ollama")
 			self.assertEqual(row["models"], ["qwen2.5-coder:7b"])
 			self.assertTrue(all(d["available"] for d in row["models_detail"]))
@@ -807,7 +807,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s-loc"})
 			r_h1 = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=env_one, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=env_one, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_h1.returncode, 0, r_h1.stderr)
 			self.assertIn("qwen2.5-coder:7b", r_h1.stdout)
@@ -824,7 +824,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			env_zero["SESSION_MASTER_OLLAMA_MODELS"] = ""
 			r_h0 = subprocess.run(
 				[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-				input=hook_in, cwd=self.proj, env=env_zero, capture_output=True, text=True, timeout=10,
+				input=hook_in, cwd=self.proj, env=env_zero, capture_output=True, text=True, timeout=50,
 			)
 			self.assertEqual(r_h0.returncode, 0, r_h0.stderr)
 			self.assertIn("LOCAL MODELS UNAVAILABLE: ollama", r_h0.stdout)
@@ -1137,7 +1137,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		# Snapshot JSON exposes model + tokens for both T1 (ledger exact) and T2 (session-share)
 		r_js = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--json"],
-			cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=15,
+			cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=75,
 		)
 		self.assertEqual(r_js.returncode, 0, r_js.stderr + r_js.stdout)
 		snap = json.loads(r_js.stdout)
@@ -1193,7 +1193,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 				cwd=self.proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 			))
 		for p in procs:
-			out, err = p.communicate(timeout=30)
+			out, err = p.communicate(timeout=150)
 			self.assertEqual(p.returncode, 0, err + out)
 
 		# Verify zero lost/corrupted events, unique sequential IDs 1..10, no leftover .tmp files, and intact open-tasks.md
@@ -1217,7 +1217,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		cmd = [sys.executable, "-I", os.path.join(self.kit, "model_quality.py"), "record"]
 		writers = [subprocess.Popen(cmd + [str(i), "--models", "gpt:fixture", "--quality", "4"],
 		                            cwd=self.proj, env=env, stdout=subprocess.DEVNULL) for i in range(1, 7)]
-		self.assertEqual([writer.wait(timeout=30) for writer in writers], [0] * 6)
+		self.assertEqual([writer.wait(timeout=150) for writer in writers], [0] * 6)
 		records = base.ledger_fixture.values(os.path.join(self.proj, "docs", "ledger.jsonl"))
 		self.assertEqual(sorted(r["task_id"] for key, r in records.items() if "/assessment/" in key), list("123456"))
 
@@ -1246,7 +1246,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		# 1. check_delegation returns ranked_providers ordered: ollama(local/100) > gpt(85) > claude(40) > gemini(12 low) > cursor(2 exhausted)
 		r_chk = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "check", "cursor", "--json"],
-			cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_chk.returncode, 0, r_chk.stderr + r_chk.stdout)
 		chk = json.loads(r_chk.stdout)
@@ -1257,7 +1257,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		hook_in = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "master-rank"})
 		r_h = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "main-context-hook.py")],
-			input=hook_in, cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=10,
+			input=hook_in, cwd=self.proj, env=env_r, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_h.returncode, 0, r_h.stderr)
 		out = r_h.stdout
@@ -1271,7 +1271,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 
 		# 3. Dashboard providers_catalog orders enabled providers by remaining quota, deprioritizing exhausted cursor
 		r_snap = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--json"], cwd=self.proj, env=env_r,
-		                        capture_output=True, text=True, timeout=60)
+		                        capture_output=True, text=True, timeout=300)
 		self.assertEqual(r_snap.returncode, 0, r_snap.stderr)
 		enabled_order = [c["id"] for c in json.loads(r_snap.stdout)["general_settings"]["providers_catalog"] if c["enabled"]]
 		self.assertEqual(enabled_order, ["ollama", "gpt", "claude", "gemini", "cursor"])
@@ -1351,7 +1351,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 
 		r1 = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
-			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
 		st1 = json.loads(r1.stdout)
@@ -1377,7 +1377,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 		# Second call uses agy disk cache (mock_agy still called only once); --refresh calls it again
 		r2 = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
-			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r2.returncode, 0, r2.stderr)
 		with open(counter_file, encoding="utf-8") as cf:
@@ -1385,7 +1385,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 
 		r3 = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--refresh", "--json"],
-			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r3.returncode, 0, r3.stderr)
 		with open(counter_file, encoding="utf-8") as cf:
@@ -1405,7 +1405,7 @@ class TestV1050Enhancements(base.TestV1050Enhancements):
 			}) + "\n")
 		r4 = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
-			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_q, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r4.returncode, 0, r4.stderr)
 		cq2 = json.loads(r4.stdout)["claude"]

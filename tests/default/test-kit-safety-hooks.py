@@ -35,7 +35,7 @@ class Launcher(unittest.TestCase):
 
 	def run_hook(self, name, stdin="{}", **env):
 		"""(exit code, stdout, stderr) of the hook NAME."""
-		r = subprocess.run(["/bin/sh", str(self.kit / "hook.sh"), name], input=stdin.encode(), capture_output=True, timeout=60,
+		r = subprocess.run(["/bin/sh", str(self.kit / "hook.sh"), name], input=stdin.encode(), capture_output=True, timeout=300,
 		                   env=dict(self.project.env, **env), cwd=self.project.proj)
 		return r.returncode, r.stdout.decode(), r.stderr.decode()
 
@@ -80,7 +80,7 @@ class Launcher(unittest.TestCase):
 		"""A host that ends a slow hook with its whole process group gets the refusal from a safety check."""
 		self.client("import os, signal\nos.killpg(os.getpgrp(), signal.SIGTERM)\n")
 		for name, expected in (("hook", 2), ("post-hook", 1)):
-			r = subprocess.run(["/bin/sh", str(self.kit / "hook.sh"), name], input=b"{}", capture_output=True, timeout=60,
+			r = subprocess.run(["/bin/sh", str(self.kit / "hook.sh"), name], input=b"{}", capture_output=True, timeout=300,
 			                   env=self.project.env, cwd=self.project.proj, start_new_session=True)
 			self.assertEqual(r.returncode, expected, name)
 

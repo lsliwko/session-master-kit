@@ -70,7 +70,7 @@ with open(os.path.join(ENV["CODEX_HOME"], "models_cache.json"), "w", encoding="u
 
 def cli(*args):
 	"""Run master.py ARGS in the isolated project; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -93,7 +93,7 @@ def call(method, path, body=None, headers=None, raw=None, json_type=True):
 	if data and json_type:
 		h["Content-Type"] = "application/json"
 	h.update(headers or {})
-	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
 	try:
 		c.putrequest(method, path, skip_host=True)
 		for k, v in h.items():
@@ -128,7 +128,7 @@ cli("t-add", "--title", "Second task", "second seed task")	# T2
 cli("claim", "dashv2")
 proc = subprocess.Popen([sys.executable, "-I", DASH, "--port", str(PORT)], env=ENV, cwd=P, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 try:
-	for _ in range(150):
+	for _ in range(750):
 		try:
 			if call("GET", "/api/server-id")[0] == 200:
 				break
@@ -221,7 +221,7 @@ try:
 	   "provider rows carry settings, model and quota views")
 	reg = subprocess.run([sys.executable, "-I", "-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import providers; "
 	                      "print(json.dumps([str(p.NAME) for p in providers.iter_providers()]))", os.path.join(P, "session-master-kit")],
-	                     capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV, cwd=P, timeout=60)
+	                     capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV, cwd=P, timeout=300)
 	ok(reg.returncode == 0 and json.loads(reg.stdout.strip().splitlines()[-1]) == pids == [r["id"] for r in rows],
 	   "provider order = registry iterator order (meta and providers panel)")
 	ok(all(isinstance(t.get("view"), dict) and {"progress", "parts", "models", "tokens", "chips"} <= set(t["view"]) for t in tasks["open"] + tasks["recent_done"]),
@@ -387,7 +387,7 @@ try:
 	ok(cli("agent-message", "forwarded", n)[0] != 0, "no premature follow-up receipt")
 	Path(P, "worker.md").write_text("STATUS: DONE\n", encoding="utf-8")
 	worker.stdin.close()
-	worker.wait(timeout=10)
+	worker.wait(timeout=50)
 	ok(err_ok(call("POST", path, body, ORIGIN), 409), "finished worker rejects further messages")
 	ok(cli("agent-message", "forward", n)[0] == 0 and cli("agent-message", "forwarded", n)[0] == 0, "explicit master receipt")
 	row = call("GET", path)[1]["data"]["messages"][0]
@@ -447,7 +447,7 @@ try:
 	st, _b, _h = call("POST", "/api/v2/server/shutdown", {"server_id": SID}, ORIGIN)
 	ok(st == 202, "POST /server/shutdown is 202")
 	try:
-		proc.wait(timeout=20)
+		proc.wait(timeout=100)
 		ok(True, "server stopped after shutdown")
 	except subprocess.TimeoutExpired:
 		ok(False, "server stopped after shutdown")
@@ -455,7 +455,7 @@ finally:
 	if proc.poll() is None:
 		proc.terminate()
 		try:
-			proc.wait(timeout=10)
+			proc.wait(timeout=50)
 		except subprocess.TimeoutExpired:
 			proc.kill()
 	shutil.rmtree(T, ignore_errors=True)

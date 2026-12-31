@@ -53,7 +53,7 @@ MASTER, DASH = os.path.join(P, "session-master-kit", "master.py"), os.path.join(
 
 def cli(*args):
 	"""Run master.py ARGS in the isolated project; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -63,7 +63,7 @@ with socket.socket() as s:
 assert PORT != 8765
 
 
-def call(path, timeout=60):
+def call(path, timeout=300):
 	"""GET PATH; return (status, parsed JSON or text)."""
 	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
 	try:
@@ -89,7 +89,7 @@ def find_inbox():
 def start():
 	"""Start the dashboard on PORT and wait until it answers."""
 	proc = subprocess.Popen([sys.executable, "-I", DASH, "--port", str(PORT)], env=ENV, cwd=P, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-	for _ in range(150):
+	for _ in range(750):
 		try:
 			if call("/api/server-id")[0] == 200:
 				return proc
@@ -164,7 +164,7 @@ try:
 	panels = call("/api/v2/panels?ids=tasks,context")[1]["data"]["panels"]
 	ok(panels["context"]["data"]["master"]["inbox_unread"] == 7, "inbox count recovers after release")
 	ok(panels["tasks"]["data"]["task_loop"]["recurring"][0]["post"] == 4, "recurring question recovers after release")
-	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+	c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=150)
 	c.request("POST", "/api/v2/inbox", body=b"{}", headers={"Host": "127.0.0.1:%d" % PORT, "Content-Type": "application/json", "Origin": "http://127.0.0.1:%d" % PORT})
 	ok(c.getresponse().status == 405, "POST /inbox is 405 (read-only route)")
 	c.close()

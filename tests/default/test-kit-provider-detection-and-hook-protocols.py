@@ -75,7 +75,7 @@ def _run_hook(script_args, payload, env_extra=None):
 	env = _iso_env()
 	if env_extra:
 		env.update(env_extra)
-	return subprocess.run(cmd, input=json.dumps(payload), text=True, capture_output=True, cwd=PROJECT_DIR, env=env, timeout=60)
+	return subprocess.run(cmd, input=json.dumps(payload), text=True, capture_output=True, cwd=PROJECT_DIR, env=env, timeout=300)
 
 
 class TestProviderDetection(unittest.TestCase):
@@ -148,7 +148,7 @@ class TestProviderDetection(unittest.TestCase):
 		"""`master.py --help` describes the master lock without naming a single provider."""
 		cmd = [sys.executable, "-I", tkit.kit_path("master", folder=KIT_DIR), "--help"]
 		env = _iso_env()
-		result = subprocess.run(cmd, cwd=PROJECT_DIR, env=env, text=True, capture_output=True, timeout=15)
+		result = subprocess.run(cmd, cwd=PROJECT_DIR, env=env, text=True, capture_output=True, timeout=75)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertIn("Provider-neutral master session lock", result.stdout)
 		self.assertNotIn("parallel Claude Code sessions", result.stdout)
@@ -599,10 +599,10 @@ class TestMasterArgs(unittest.TestCase):
 			                "MASTER_LEDGER_FILE": os.path.join(tmp, "ledger.jsonl"), "MASTER_TASKS_FILE": os.path.join(tmp, "open-tasks.md"),
 			                "MASTER_QUESTIONS_FILE": os.path.join(tmp, "open-questions.md")})
 			cmd = [sys.executable, "-I", tkit.kit_path("master", folder=KIT_DIR)]
-			r = subprocess.run(cmd + ["brief", "job1", "--model"], capture_output=True, text=True, env=env, timeout=15)
+			r = subprocess.run(cmd + ["brief", "job1", "--model"], capture_output=True, text=True, env=env, timeout=75)
 			self.assertNotIn("Traceback", r.stderr)
 			self.assertIn("missing value for --model", r.stderr)
-			r = subprocess.run(cmd + ["t-add", "--title", "x", "--", "-leading dash"], capture_output=True, text=True, env=env, timeout=15)
+			r = subprocess.run(cmd + ["t-add", "--title", "x", "--", "-leading dash"], capture_output=True, text=True, env=env, timeout=75)
 			self.assertNotIn("usage:", r.stderr + r.stdout)
 			self.assertEqual(r.returncode, 0, r.stderr)
 			with open(os.path.join(tmp, "ledger.jsonl"), encoding="utf-8") as f:

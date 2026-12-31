@@ -85,6 +85,8 @@ def _panel_snapshot(query, ids, ctx):
 	row = shared.listed_row(query.get("project", [""])[0])
 	if row:
 		_folder_of(row, panels)
+	if panels == {"questions"}:
+		return _scope(api_core._question_snapshot(), query, panels)
 	if "sqlite" in panels:
 		if len(panels) == 1:
 			base = {"generated_at": timefmt.format_local()}
@@ -429,7 +431,7 @@ def post_question_open_path(ctx, body, qid, handler=None):
 
 def get_questions(_ctx, _query):
 	"""Open questions."""
-	return api_panels._panel_questions(_scope(api_core._live_snapshot(), _query, {"questions"}), [])
+	return api_panels._panel_questions(_scope(api_core._question_snapshot(), _query, {"questions"}), [])
 
 
 def get_question_search(_ctx, query):

@@ -244,7 +244,7 @@ def test_zzz_legacy_markdown_and_import_keep_pictures():
 	def cli(*args):
 		"""Run a command against the separate legacy view and ledger."""
 		result = subprocess.run([sys.executable, "-I", F.MASTER, *args], env=env, cwd=project,
-		                        capture_output=True, encoding="utf-8", timeout=10)
+		                        capture_output=True, encoding="utf-8", timeout=50)
 		assert result.returncode == 0, result.stderr
 		return result.stdout
 

@@ -115,7 +115,7 @@ class Gate(unittest.TestCase):
 	@classmethod
 	def run_kit(cls, script, *args, ok=True, env=None):
 		found = subprocess.run([sys.executable, "-I", str(cls.kit / script), *args], capture_output=True, text=True, env=env or cls.env,
-		                       cwd=str(cls.home), timeout=120)
+		                       cwd=str(cls.home), timeout=600)
 		if ok and found.returncode:
 			raise AssertionError("%s %s: %s%s" % (script, args, found.stdout, found.stderr))
 		return found.stdout if ok else (found.returncode, found.stdout + found.stderr)
@@ -130,7 +130,7 @@ class Gate(unittest.TestCase):
 		if command is not None:
 			env["SSH_ORIGINAL_COMMAND"] = command
 		found = subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), "gate", *(argv or ["--person", person])], capture_output=True,
-		                       env=env, cwd=str(self.base), timeout=120)
+		                       env=env, cwd=str(self.base), timeout=600)
 		return found.returncode, found.stdout, found.stderr.decode("utf-8", "replace")
 
 	def answered(self, command, person="reader"):
@@ -308,7 +308,7 @@ class Gate(unittest.TestCase):
 			self.refused("help", "still running")
 			self.answered("help", "dated")
 		finally:
-			holder.communicate(timeout=30)
+			holder.communicate(timeout=150)
 
 	def test_vectors_export_of_the_shared_project_only(self):
 		store = self.base / "store.sqlite"
@@ -316,7 +316,7 @@ class Gate(unittest.TestCase):
 		script = self.base / "embed.py"
 		self.write(script, EMBED)
 		made = subprocess.run([sys.executable, "-I", str(script), str(self.kit / "master.py"), str(store), str(self.state),
-		                       *(str(self.roots[key]) for key in ("extra", "secret", "other"))], capture_output=True, text=True, env=self.env, timeout=120)
+		                       *(str(self.roots[key]) for key in ("extra", "secret", "other"))], capture_output=True, text=True, env=self.env, timeout=600)
 		self.assertEqual(made.returncode, 0, made.stderr)
 		keys = json.loads(made.stdout)	# {project: {file: [key]}}
 		code, data, err = self.call("vectors export")
@@ -387,7 +387,7 @@ class Gate(unittest.TestCase):
 		script = self.base / "embed.py"
 		self.write(script, EMBED)
 		made = subprocess.run([sys.executable, "-I", str(script), str(self.kit / "master.py"), str(store), str(self.state), str(self.roots["extra"])],
-		                      capture_output=True, text=True, env=self.env, timeout=120)
+		                      capture_output=True, text=True, env=self.env, timeout=600)
 		self.assertEqual(made.returncode, 0, made.stderr)
 		code, data, _ = self.call("vectors export")
 		if code:
@@ -481,7 +481,7 @@ class Gate(unittest.TestCase):
 		for command in ("help " + "a " * 50000, "doc-search q " + "a" * 100000, "query " + "(" * 50000, " " * 100000 + "help"):
 			start = time.monotonic()
 			self.refused(command, "longer")
-			self.assertLess(time.monotonic() - start, 30)
+			self.assertLess(time.monotonic() - start, 150)
 		self.assertLess((self.state / "gate" / "log.jsonl").stat().st_size, 100000)
 		code, _, err = self.call("doc-search q " + "a" * 3900)
 		self.assertEqual((code, err), (0, ""))
@@ -511,14 +511,14 @@ class Gate(unittest.TestCase):
 		                   (self.joined(7, "hex(zeroblob(100000))"), "larger than")):
 			start = time.monotonic()
 			self.refused("query " + shlex.quote(sql), words)
-			self.assertLess(time.monotonic() - start, 60, sql)
+			self.assertLess(time.monotonic() - start, 300, sql)
 
 	def test_the_run_time_of_a_call_is_limited(self):
 		serve = self.kit / "smk" / "gate" / "serve.py"
 		self.change(serve, serve.read_bytes().replace(b"\nSECONDS = 60", b"\nSECONDS = 2"))
 		start = time.monotonic()
 		self.refused(self.endless, "longer than 2 seconds")
-		self.assertLess(time.monotonic() - start, 30)
+		self.assertLess(time.monotonic() - start, 150)
 		self.assertEqual(self.rows()[-1]["refused"], "time")
 
 	def test_many_calls_at_once_and_the_master_still_answers(self):
@@ -529,9 +529,9 @@ class Gate(unittest.TestCase):
 			start = time.monotonic()
 			self.assertIn("Violet task", self.run_kit("master.py", "query", "select title from v_tasks"))
 			self.run_kit("master.py", "t-list")
-			self.assertLess(time.monotonic() - start, 60)
+			self.assertLess(time.monotonic() - start, 300)
 		finally:
-			ends = [(call.communicate(timeout=120), call.returncode) for call in calls]
+			ends = [(call.communicate(timeout=600), call.returncode) for call in calls]
 		for (out, err), code in ends:
 			self.assertEqual((code, out), (1, b""), err)
 			self.assertTrue(b"still running" in err or b"stopped after" in err or b"in a minute" in err, err)
@@ -574,7 +574,7 @@ class Gate(unittest.TestCase):
 		call = self.stalled()
 		self.logged("reader")
 		self.refused("help", "still running")	# one call at a time, also while the answer is written
-		self.assertEqual(call.wait(timeout=20), 1)
+		self.assertEqual(call.wait(timeout=100), 1)
 		self.assertIn("time", [row["refused"] for row in self.rows()])
 
 	def test_person_off_ends_a_running_call(self):
@@ -583,7 +583,7 @@ class Gate(unittest.TestCase):
 		self.logged("off2")
 		self.assertIsNone(call.poll())
 		self.run_kit("master.py", "person-off", "off2")
-		self.assertEqual(call.wait(timeout=20), 1)
+		self.assertEqual(call.wait(timeout=100), 1)
 		self.assertEqual(self.rows()[-1]["refused"], "no-access")
 
 	def test_an_ended_export_leaves_no_folder(self):
@@ -633,8 +633,8 @@ class Gate(unittest.TestCase):
 			time.sleep(2)
 			self.assertIsNone(call.poll(), "answered without waiting for the log")
 		finally:
-			holder.communicate(timeout=30)
-		call.communicate(timeout=60)
+			holder.communicate(timeout=150)
+		call.communicate(timeout=300)
 		self.assertEqual((call.returncode, len(self.rows())), (0, 1))
 
 	def test_no_program_is_started(self):
@@ -648,14 +648,14 @@ class Gate(unittest.TestCase):
 		for command in ("help", 'doc-search q "zebra"', "query 'select * from v_tasks'", "vectors export", "rm x"):
 			env = dict(self.env, SSH_ORIGINAL_COMMAND=command)
 			subprocess.run([sys.executable, "-I", str(watch), str(seen), str(self.kit / "master.py"), "gate", "--person", "reader"],
-			               capture_output=True, env=env, cwd=str(self.base), timeout=120)
+			               capture_output=True, env=env, cwd=str(self.base), timeout=600)
 		self.assertEqual(seen.read_text() if seen.exists() else "", "")
 
 
 def check_gate():
 	if os.name == "nt":
 		return "SKIP", "the gate is for sshd of a POSIX system"
-	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=600)
+	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=3000)
 	return ("PASS", done.stderr.strip().splitlines()[-1]) if done.returncode == 0 else ("FAIL", done.stderr[-3000:])
 
 

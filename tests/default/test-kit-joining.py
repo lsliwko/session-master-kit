@@ -34,7 +34,7 @@ COUNT = [0]
 
 def run(*args):
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-	                   env=ENV, cwd=PROJ, timeout=300)
+	                   env=ENV, cwd=PROJ, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
 
 

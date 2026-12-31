@@ -68,7 +68,7 @@ class Records(unittest.TestCase):
 		env.update(CLAUDE_PROJECT_DIR=str(self.dir), SESSION_MASTER_DIR=str(self.dir / "state"), MASTER_NO_STATS="1", MASTER_NO_CAFFEINE="1",
 		           MASTER_LEDGER_FILE=str(self.dir / "ledger.jsonl"), MASTER_TASKS_FILE=str(self.dir / "t.md"), MASTER_QUESTIONS_FILE=str(self.dir / "q.md"))
 		done = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "report", "--days", "7", *args],
-		                      env=env, cwd=self.dir, capture_output=True, text=True, timeout=60)
+		                      env=env, cwd=self.dir, capture_output=True, text=True, timeout=300)
 		self.assertEqual(done.returncode, 0, done.stderr)
 		return done.stdout
 

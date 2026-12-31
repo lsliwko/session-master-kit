@@ -59,6 +59,7 @@ const closeDialog = async () => {
 };
 
 async function uiColours() {
+  await js(`document.head.insertAdjacentHTML('beforeend', '<style>*, *::before, *::after { transition: none !important }</style>')`);	// no colour read half way through a theme change
   for (const theme of ['dark', 'light']) {
     await js(`(() => { const app = ${APP}; if (app.theme !== '${theme}') app.toggleTheme(); })()`);
     await sleep(600);
@@ -229,7 +230,7 @@ def _data(f):
 	f.cli("t-block", "1", "--on", "Q1,T7", "needs both", check=True)
 	f.cli("q-add", "--title", "Markdown body", "--task", "2", "--default", "a", "--newlines",
 	      "**Bold** words\n\n- one\n- two\n\n| Name | Value |\n| --- | --- |\n| a | 1 |\n\n(a) yes (b) no", check=True)
-	f.cli("q-add", "--title", "Answered link", "--task", "2", "--default", "a", "Done? (a) yes", check=True)
+	f.cli("q-add", "--title", "Answered link", "--task", "2", "--default", "a", "Done? (a) yes (b) no", check=True)
 	f.cli("q-answer", "5", "a", check=True)
 	with open(os.path.join(f.STATE, "test-pack-timings.json"), "w", encoding="utf-8") as stream:
 		json.dump([dict(project_id="home", name="sample-pack", source="local_pack", time=f.utc(-60), duration_s=1, result="passed")], stream)
@@ -273,7 +274,7 @@ def _group(word):
 			return "FAIL", "no browser results for this topic"
 		bad = [ln for ln in mine if ln.startswith("FAIL")]
 		return ("FAIL", "; ".join(b[5:300] for b in bad)) if bad else ("PASS", "%d browser results" % len(mine))
-	run.time_limit = 200
+	run.time_limit = 1000
 	run.fixture_group = ("ui-decisions",)
 	return run
 

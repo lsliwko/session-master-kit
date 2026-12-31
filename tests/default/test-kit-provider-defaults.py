@@ -77,7 +77,7 @@ class ProviderDefaults(unittest.TestCase):
 	def run_kit(cls, script, *args, stdin=None):
 		"""Run a kit script and return its output; a failure fails the test."""
 		r = fixture_cli.run([sys.executable, "-I", str(script)] + [str(a) for a in args], cwd=str(cls.repo), env=cls.env,
-		                    input=stdin.encode() if stdin else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+		                    input=stdin.encode() if stdin else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 		out = r.stdout.decode("utf-8", "replace")
 		if r.returncode:
 			raise AssertionError("%s %s: %s%s" % (script, args, out, r.stderr.decode("utf-8", "replace")))

@@ -53,7 +53,7 @@ class Fixture:
 		           SESSION_MASTER_DASHBOARD_AUTO_RESTART="0", SESSION_MASTER_DASHBOARD_START_PORT=str(tkit.free_port()))
 		self.env = env
 
-	def cli(self, script, *args, timeout=180):
+	def cli(self, script, *args, timeout=900):
 		"""Run a kit script in the project; return the completed process."""
 		return subprocess.run([sys.executable, "-I", os.path.join(self.kit, script), *args], cwd=self.proj, env=self.env,
 		                      capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
@@ -127,7 +127,7 @@ class Fixture:
 		if pid == os.getpid() or not pc.names_path(pc.command_line_of(pid) or "", self.kit):
 			return False
 		code = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module('smk.base.platform_compat').kill_process(int(sys.argv[2]))"
-		return subprocess.run([sys.executable, "-I", "-c", code, self.kit, str(pid)], capture_output=True, timeout=30,
+		return subprocess.run([sys.executable, "-I", "-c", code, self.kit, str(pid)], capture_output=True, timeout=150,
 		                      stdin=subprocess.DEVNULL).returncode == 0
 
 	def kill(self, target):
@@ -141,7 +141,7 @@ class Fixture:
 			self.pids.add(pid)
 			sent += self.signal(pid)
 		if target == "loop" and self.loop:
-			self.loop.wait(timeout=20)
+			self.loop.wait(timeout=100)
 			self.loop = None
 		wait(lambda: not self.of(target), 20, "%s still runs after the kill" % target)
 		return sent
@@ -166,7 +166,7 @@ class Fixture:
 		if sys.platform != "darwin":
 			return
 		def launchctl(*args):
-			return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, timeout=30).stdout
+			return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, timeout=150).stdout
 		for line in launchctl("list").splitlines():
 			label = line.split()[-1]
 			if label.startswith("smk-server-") and os.path.basename(self.tmp) in launchctl("list", label):
@@ -181,8 +181,8 @@ class Fixture:
 		for pid in self.helpers():
 			self.signal(pid)
 		if self.loop:
-			self.loop.wait(timeout=20)
-		end = time.monotonic() + 10
+			self.loop.wait(timeout=100)
+		end = time.monotonic() + 60
 		while self.helpers() and time.monotonic() < end:
 			time.sleep(0.2)
 		left = self.helpers()
@@ -284,7 +284,7 @@ def problems(fx, load):
 		for name in files:
 			if name.endswith((".lock", ".flock", ".guard")):
 				path = os.path.join(folder, name)
-				end = time.monotonic() + 10	# a running service holds its locks for a moment
+				end = time.monotonic() + 60	# a running service holds its locks for a moment
 				info = sf.lock_info(path)
 				if info and name == "server-guard.lock":
 					end = time.monotonic()	# held as long as its server runs
@@ -381,7 +381,7 @@ def indexed(fx):
 	wait(lambda: "final-note" in fx.cli("doc-search.py", "q", "zanzibarquartz").stdout, 60, "the watcher no longer indexes new documents")
 	out = []
 	for path in glob.glob(databases, recursive=True):
-		db = sqlite3.connect(path, timeout=30)
+		db = sqlite3.connect(path, timeout=150)
 		try:
 			result = db.execute("PRAGMA quick_check").fetchone()[0]
 		finally:

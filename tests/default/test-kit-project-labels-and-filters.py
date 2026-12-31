@@ -56,7 +56,7 @@ class QuestionProject(unittest.TestCase):
 	def run_k(self, *args):
 		"""Run master.py of the temp project with `args` and return (exit code, stdout plus stderr)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "master.py")] + list(args), cwd=self.proj,
-		                   env=self.env, capture_output=True, text=True, timeout=120)
+		                   env=self.env, capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout + r.stderr
 
 	def ok(self, *args):
@@ -140,7 +140,7 @@ class QuestionProject(unittest.TestCase):
 		self.ok("q-add", "--title", "q default", "default question")
 		self.ok("q-add", "--title", "q other", "--project", "Other App", "other question")
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "dashboard.py"), "--json"], cwd=self.proj,
-		                   env=self.env, capture_output=True, text=True, timeout=120)
+		                   env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		snap = json.loads(r.stdout)
 		self.assertEqual({q["id"]: q["project"] for q in snap["questions_detail"]}, {1: "demo-proj", 2: "Other App"})

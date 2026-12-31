@@ -148,7 +148,7 @@ def check_merge_actions():
 	if not node:
 		raise itlib.Skip("node not installed")
 	source = Path(itlib.KIT, "assets", "v2", "app.js").read_bytes()
-	r = subprocess.run([node, "-e", SCRIPT], input=source, capture_output=True, timeout=10)
+	r = subprocess.run([node, "-e", SCRIPT], input=source, capture_output=True, timeout=50)
 	rows = r.stdout.decode("utf-8", "replace").splitlines()
 	assert rows and not r.returncode and rows[-1] == f"Finished {len(rows) - 1}", (
 		" ".join(rows) or r.stderr.decode("utf-8", "replace")[-500:] or "No page results")

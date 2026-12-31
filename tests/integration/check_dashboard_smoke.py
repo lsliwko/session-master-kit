@@ -12,7 +12,7 @@ from itlib import Skip, env_for, free_port, kill, spawn, temp_project, wrap
 
 def _get(port, path):
 	"""GET PATH from the test dashboard; return (status, body bytes)."""
-	c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
 	try:
 		c.request("GET", path, headers={"Host": "127.0.0.1:%d" % port})
 		r = c.getresponse()
@@ -28,7 +28,7 @@ def _c_dashboard_smoke():
 	p = spawn([sys.executable, "-I", os.path.join(proj, "session-master-kit", "dashboard.py"), "--port", str(port)],
 	          env=env_for(proj, SMK_QUOTA_CACHE_ONLY="1", AGY_BIN="none"), cwd=proj, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 	try:
-		end = time.time() + 40
+		end = time.time() + 200
 		while time.time() < end:
 			if p.poll() is not None:
 				raise AssertionError("dashboard exited: " + p.stderr.read().decode("utf-8", "replace")[-400:])

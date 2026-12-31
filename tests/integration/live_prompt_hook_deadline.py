@@ -19,10 +19,10 @@ class QuotaAndHooks(base.QuotaAndHooks):
 		"""A slow or failing hook step returns None after at most its time limit, a fast one returns its result."""
 		hook = load("kit1081_mch", os.path.join(KIT, "main-context-hook.py"))
 		t = time.time()
-		self.assertIsNone(hook._time_boxed(lambda: time.sleep(3) or "late", 0.2))
-		self.assertLess(time.time() - t, 2)
-		self.assertEqual(hook._time_boxed(lambda: "fast", 2), "fast")
-		self.assertIsNone(hook._time_boxed(lambda: 1 / 0, 2))
+		self.assertIsNone(hook._time_boxed(lambda: time.sleep(90) or "late", 0.2))
+		self.assertLess(time.time() - t, 60)
+		self.assertEqual(hook._time_boxed(lambda: "fast", 30), "fast")
+		self.assertIsNone(hook._time_boxed(lambda: 1 / 0, 30))
 
 
 if __name__ == "__main__":

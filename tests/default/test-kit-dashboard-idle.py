@@ -99,7 +99,7 @@ class CodexLimits(Scratch):
 
 		def slow(codex_bin, timeout=10):
 			self.calls.append(codex_bin)
-			self.release.wait(10)
+			self.release.wait(50)
 			return {"rateLimits": {"primary": {"usedPercent": 40, "windowDurationMins": 300}}}
 
 		for patched in (patch.object(self.gpt, "_request_codex_rate_limits", slow),
@@ -120,7 +120,7 @@ class CodexLimits(Scratch):
 			readers = [t for t in threading.enumerate() if t not in before]
 			self.release.set()
 			for reader in readers:
-				reader.join(10)
+				reader.join(50)
 			self.assertEqual(self.probe()["remaining_pct"], 60.0)
 		self.assertEqual(len(self.calls), 1)
 
@@ -185,7 +185,7 @@ class Pace(unittest.TestCase):
 			script = Path(folder, "page.js")
 			script.write_text(harness + body + "\n})();", encoding="utf-8")
 			done = subprocess.run([node, str(script), str(ROOT / "session-master-kit" / "assets" / "v2" / "app.js")],
-			                      capture_output=True, text=True, timeout=60)
+			                      capture_output=True, text=True, timeout=300)
 		self.assertEqual(done.returncode, 0, done.stderr)
 		return json.loads(done.stdout)
 

@@ -36,7 +36,7 @@ def install(target, *extra):
 	env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SESSION_MASTER", "MASTER_"))}
 	env.update(MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_LEDGER_FILE=str(T / "l2.jsonl"), HOME=str(T), USERPROFILE=str(T))
 	p = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", str(target), "--dry-run", *extra], env=env,
-	                   capture_output=True, text=True, timeout=120)
+	                   capture_output=True, text=True, timeout=600)
 	return p.stdout + p.stderr
 
 

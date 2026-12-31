@@ -10,6 +10,7 @@ import time
 import urllib.parse
 
 from smk.base.binding import for_master
+from smk.base.errors import KitError
 from smk.dashboard import revision
 from smk.dashboard import api_actions
 from smk.dashboard import api_core
@@ -36,6 +37,21 @@ def _index_write():
 		yield
 	finally:
 		_INDEX_LOCK.release()
+
+
+def get_log_search(_ctx, query):
+	"""Search what was said in the questions and tasks of the serving ledger. No log and no index is read."""
+	from smk.search import ledger_turns
+	text, project = query.get("q", [""])[0], query.get("project", ["all"])[0]
+	if set(query) - {"q", "project"} or any(len(values) != 1 for values in query.values()) or not text.strip() or len(text) > 4000:
+		raise api_core.ApiError(400, "bad_request", "expected one search query of 1 to 4000 characters and optional project")
+	row = shared.listed_row(project)
+	if not row and project not in ("", "all"):
+		raise api_core.ApiError(400, "bad_request", "unknown project")
+	try:
+		return ledger_turns.search(shared.ledger.ledger_path(), text, row and shared.listed_label(row))
+	except KitError:	# without the exclusions nothing may be shown
+		return {"items": [], "more": False, "notice": "The log_search settings or the ledger cannot be read. Nothing was searched."}
 
 
 def _ledger_target(file_id):
@@ -117,6 +133,7 @@ ROUTES = (
 	("GET", r"/questions", api_reads.get_questions),
 	("POST", r"/questions", api_actions.post_question),
 	("GET", r"/questions/search", api_reads.get_question_search),
+	("GET", r"/logs/search", get_log_search),
 	("GET", r"/questions/" + _SEG, api_reads.get_question),
 	("GET", r"/questions/" + _SEG + r"/pictures/" + _SEG, api_reads.get_question_picture),
 	("GET", r"/questions/" + _SEG + r"/file", api_reads.get_question_file),
@@ -361,8 +378,8 @@ def _handle(handler, method, ctx):
 		if method == "GET":
 			if fn is get_ledger_file:
 				return fn(handler, split.query, *args)
-			query = urllib.parse.parse_qs(split.query, keep_blank_values=fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search))
-			data = _project_read(fn, ctx, query, args) if "project" in query and fn is not api_reads.get_question_search else fn(ctx, query, *args)
+			query = urllib.parse.parse_qs(split.query, keep_blank_values=fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search, get_log_search))
+			data = _project_read(fn, ctx, query, args) if "project" in query and fn not in (api_reads.get_question_search, get_log_search) else fn(ctx, query, *args)
 			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
 				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
 				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
@@ -389,8 +406,9 @@ def _handle(handler, method, ctx):
 			return
 		call_ctx = dict(ctx)
 		lock = _index_write() if fn is api_actions.post_consolidation_check else ctx["write_lock"]
-		if fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_task_bookmark, api_actions.patch_question_read,
-		          api_actions.patch_question_title):
+		question = fn in (api_actions.post_question, api_actions.post_question_action, api_actions.patch_question_bookmark, api_actions.patch_task_bookmark,
+		                  api_actions.patch_question_read, api_actions.patch_question_title)
+		if question:
 			lock = _question_lock(lock)
 		with perf.locked(lock):
 			if ctx["restarting"].is_set():
@@ -417,7 +435,7 @@ def _handle(handler, method, ctx):
 					receipts.done(rid, status, data)
 			finally:	# a secondary write can fail after the ledger committed
 				if fn is not api_views.patch_view_settings:
-					api_core._invalidate()
+					api_core._invalidate(stats=not question)	# a question changes no statistics: they are not counted anew
 			after = call_ctx.get("after")
 			if after:
 				ctx["restarting"].set()	# rejects further writes; shutting_down also suppresses the re-exec

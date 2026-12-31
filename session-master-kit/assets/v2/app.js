@@ -325,6 +325,19 @@ function fmtStart(s) {
   const p = function (n) { return (n < 10 ? '0' : '') + n; };
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
+// The dates of a question row: the first day it was asked and the last change as local YYYY-MM-DD HH:MM:SS. A last change which the
+// records hold as a day only leaves the days as they are.
+function questionDates(q) {
+  const asked = String(q.asked || ''), m = /^(\S+) \(last: (.+)\)$/.exec(asked), at = m ? m[2] : asked;
+  const d = new Date(at.replace(' ', 'T'));
+  if (!/\d\d:\d\d/.test(at) || isNaN(d.getTime())) return m && m[1] === m[2] ? m[1] : asked;
+  const p = function (n) { return (n < 10 ? '0' : '') + n; };
+  const day = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  const full = day + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  return m && m[1] !== day ? m[1] + ' (last: ' + full + ')' : full;
+}
+// The time of something said, to the second; a date alone stays as it is.
+function fmtMoment(s) { return s && s.length > 10 ? fmtStart(s) + ':' + String(new Date(s).getSeconds()).padStart(2, '0') : s; }
 // The page's one date format, YYYY-MM-DD HH:MM in local time, for epoch seconds, times with a zone (converted) and local-state
 // times without one (already local, only cut to minutes); anything else stays as it is.
 function fmtWhen(v) {
@@ -890,7 +903,7 @@ document.addEventListener('alpine:init', function () {
       tasksReview: false,	// "N in review" of the overview strip: a passing filter over the saved task group, not stored (the view settings keep only real groups)
       questionSearch: null, showSearchResults: false, sendingQuestions: {},
       taskError: '', tasksRefreshing: false, snapshotPending: false,
-      PANELS: PANELS, LOOP_SECTIONS: LOOP_SECTIONS, fmtGap: fmtGap, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtPct: fmtPct, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
+      PANELS: PANELS, LOOP_SECTIONS: LOOP_SECTIONS, fmtGap: fmtGap, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtMoment: fmtMoment, fmtPct: fmtPct, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
         task_outcomes: [], quota_windows: [], complexity_levels: [] },	// replaced by GET /meta
       panels: {}, receivedAt: {}, generatedAt: '', online: true, timedOut: false, timeoutClosed: false, error: '', menuOpen: false, sourceText: sourceText, seq: 0, now: Date.now(),
@@ -1291,7 +1304,8 @@ document.addEventListener('alpine:init', function () {
         await Promise.all([
           shown.includes('queue') && this.loadQueue(),
           shown.includes('task-loop') && this.loadLoop(),
-          this.load(specs.filter(s => LIVE.includes(s) || s === 'task-loop'), 'live', READ_TIMEOUT_MS),
+          this.load(specs.filter(s => s === 'questions'), 'questions', READ_TIMEOUT_MS),	// a saved answer is shown before the tasks and gauges are ready
+          this.load(specs.filter(s => LIVE.includes(s) && s !== 'questions' || s === 'task-loop'), 'live', READ_TIMEOUT_MS),
           this.load(specs.filter(s => s === 'sqlite'), 'sqlite', READ_TIMEOUT_MS),
           this.load(specs.filter(s => s === 'context' ? shown.includes(s) : !LIVE.includes(s) && s !== 'sqlite' && s !== 'task-loop'), 'stats', STATS_TIMEOUT_MS),
         ]);
@@ -1377,7 +1391,7 @@ document.addEventListener('alpine:init', function () {
             if (res.projects_version && res.projects_version !== this.meta.projects_version) this.loadProjects();
           }
           // The revision a waiting page compares with is that of the live panels: a later read of the statistics must not move it past them.
-          if (order > lastRevision && (specs.some(s => LIVE.includes(s) || s === 'task-loop') || !wanted.has('live'))) {
+          if (order > lastRevision && (specs.some(s => LIVE.includes(s) && s !== 'questions' || s === 'task-loop') || !wanted.has('live'))) {
             lastRevision = order;
             this.revision = res.revision;
           }
@@ -1519,7 +1533,7 @@ document.addEventListener('alpine:init', function () {
       countText(n, one, many) { return (n == null ? '—' : n) + ' ' + (n === 1 ? one : many); },
       tabTitle() {
         if (this.machineKey) return this.machineName() + ' · Session Master Kit';
-        const n = this.overview().needs;
+        const n = this.overview().unreadQuestions;
         return this.meta.project ? (n ? '(' + n + ') ' : '') + this.meta.project + ' · Session Master Kit' : 'Session Master Kit dashboard';
       },
       startTour(ev) { startTour(this, ev.currentTarget); },
@@ -2342,9 +2356,10 @@ document.addEventListener('alpine:init', function () {
         return this.questionSearch !== null && this.questionSearch.project === this.projectChoice('questions');
       },
       inQuestionSearch() { return this.showSearchResults && this.hasQuestionSearch(); },
-      openQuestionSearch() {
-        const previous = this.hasQuestionSearch() ? this.questionSearch : null;
-        this.openModal('questionSearch', { query: previous?.query || '', result: previous?.items.filter(q => this.inProject(q, 'questions')) ?? null, loading: false });
+      /** With LOGS: the window which searches what was said in questions and tasks. */
+      openQuestionSearch(logs = false) {
+        const previous = !logs && this.hasQuestionSearch() ? this.questionSearch : null;
+        this.openModal('questionSearch', { logs, query: previous?.query || '', result: previous?.items.filter(q => this.inProject(q, 'questions')) ?? null, loading: false });
       },
       cancelQuestionSearch() {
         const m = this.modal;
@@ -2377,6 +2392,11 @@ document.addEventListener('alpine:init', function () {
         const current = () => this.modal === m && m.searchControl === control && project === this.projectChoice('questions');
         try {
           const params = encodeURIComponent(query) + this.projectParam('questions', false, true);
+          if (m.logs) {
+            const data = await api('GET', '/logs/search?q=' + params, undefined, false, READ_TIMEOUT_MS, control);
+            if (current()) Object.assign(m, { result: data.notice ? null : data.items, more: data.more, error: data.notice || '' });
+            return;
+          }
           for (const suffix of ['&keywords=1', '']) {
             let data = await api('GET', '/questions/search?q=' + params + suffix, undefined, false, READ_TIMEOUT_MS, control);
             // The server runs one model search at a time and may still finish an abandoned one: ask again.
@@ -2430,7 +2450,7 @@ document.addEventListener('alpine:init', function () {
       // The dialog and the list can refresh in either order. Keep the old snapshot intact for a refused write.
       sendingQuestion(q) {
         this.sendingQuestions[q.id] = { ...q, turn: 'master', author_wrote: true, answer_handled: false, master_replied: false,
-          status_at: new Date().toISOString(), rank: [5, 5] };
+          status_at: new Date().toISOString(), rank: [4, 4] };
       },
       withSentQuestions(data) {
         const sent = Object.values(this.sendingQuestions);
@@ -2710,7 +2730,10 @@ document.addEventListener('alpine:init', function () {
         const m = this.modal, q = m.question, text = m.answer;
         if (this.busy || this.hiding || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
-          if (await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined })) {
+          m.sending = true;
+          const added = await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined });
+          m.sending = false;
+          if (added) {
             this.showClosed = false;
             this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
@@ -2903,6 +2926,9 @@ document.addEventListener('alpine:init', function () {
         try {
           const question = await api('GET', '/questions/' + m.id);
           if (waiting && (this.modal !== m || this.hiding)) return;	// closed, or another dialog is open now
+          // Handling leaves the revision as it is: the list row learns it from the fresh conversation.
+          const row = this.questionRow(question.id);
+          if (row && row.revision === question.revision && question.answer_handled === true) row.answer_handled = true;
           this.openModal('question', { question, answer: '', draftRevision: question.revision, draftPrompt: question.prompt, chosen: null, topic: question.topic, option: '', titleEdit: false, titleDraft: '', merge: null, split: null, tab: 0, tabs: {}, replies: {}, showEarlier: false, from: firstShownMessage(question.messages) });
           if (m.answer && typeof m.answer === 'object') {
             if (m.answer.revision === question.revision && m.answer.prompt === question.prompt) this.chooseAnswer(m.answer.index);

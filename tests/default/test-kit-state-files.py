@@ -263,7 +263,7 @@ class Parallel(Case):
 		procs = [subprocess.Popen([sys.executable, "-I", "-c", WORKER, tkit.kit_path("platform_compat", folder=KIT), mode, path, "w%d" % w, str(n)],
 			stderr=subprocess.PIPE) for w in range(workers)]
 		for p in procs:
-			err = p.communicate(timeout=120)[1]
+			err = p.communicate(timeout=600)[1]
 			self.assertEqual(p.returncode, 0, err)
 
 	def test_updates(self):

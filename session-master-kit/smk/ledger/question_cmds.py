@@ -485,12 +485,13 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	else:
 		_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)
-	waiting = _waiting_tasks(read)
+	waiting = _waiting_tasks(read) if merge.may_wait(read.events(), [n]) else set()
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	answer = {"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": store.ts_now(),
 	          "answer_type": atype or answer_type(text, host.up("q_default")(e))}
 	author_chat = False
 	blocked = []
+	owner = None	# read before the save: afterwards the whole ledger would be read again for it
 	if places.ledger_mode():
 		evs = read.events()
 		thread = replay.question_threads(evs).get(n)
@@ -510,18 +511,20 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 			answer["stays"] = True	# an answer leaves the question open, it waits for the master
 		blocked = merge.wait_tasks(evs, n) if track and (decision or {}).get("action") != "redo" else []
 		ends = [{"kind": "t", "id": t, "event": "wait", "action": "end", "reason": "question", "q": n, "date": d} for t in blocked]
+		owner = store.project_ids(evs).get(("q", str(n)))
 		append.ledger_append([answer, *ends], dashboard_answer=dashboard, _read=read)
-	if track and (dashboard or answer.get("answer_id")):
-		_notice_answer(n, text, answer, decision, dashboard, read)
-	views._write_views(("t", "q") if blocked else ("q",), _read=read)	# 10.2.0: the tasks this question blocked stop waiting
 	print(f"Q{n} answered {d}" + (" and is waiting for master" if author_chat or answer.get("stays") else " and moved to Answered"))
 	_print_freed(waiting, read)
+	if track and (dashboard or answer.get("answer_id")):
+		_notice_answer(n, text, answer, decision, dashboard, owner)
+	host.settled()
+	views._write_views(("t", "q") if blocked else ("q",), _read=read)	# 10.2.0: the tasks this question blocked stop waiting
 	host.up("plugin_event")("q_answer", id=n, title=entries.q_title(e), date=d, text=text, **chat._qt_paths(views.list_path("q", n)))
 
 
-def _notice_answer(n, text, answer, decision, dashboard, read=None):
-	"""Post saved author input without relying on a particular master fence."""
-	project = store.project_ids(read.events() if read else store.ledger_events(False)).get(("q", str(n)))
+def _notice_answer(n, text, answer, decision, dashboard, project=None):
+	"""Post saved author input, for PROJECT when the caller knows it, without relying on a particular master fence."""
+	project = project or store.project_ids(store.ledger_events(False)).get(("q", str(n)))
 	notice = (f"Picture review for Q{n}: {decision['action']}. See master.py q-show {n}." if decision
 	          else f"Answer for Q{n}: " + " ".join(text.split())[:200] + f". See master.py q-show {n}.")
 	try:

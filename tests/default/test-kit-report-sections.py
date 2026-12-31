@@ -13,7 +13,7 @@ SECTIONS = "task|category|kind|model|provider|kit|activity|tool|file|questions|e
 class ReportSections(unittest.TestCase):
 	def run_master(self, *args):
 		home = kit.temp_dir()
-		done = subprocess.run([sys.executable, "-I", kit.kit_path("master.py"), *args], cwd=home, capture_output=True, text=True, timeout=60,
+		done = subprocess.run([sys.executable, "-I", kit.kit_path("master.py"), *args], cwd=home, capture_output=True, text=True, timeout=300,
 		                      env=kit.clean_env(HOME=home, SESSION_MASTER_PROJECT=home))
 		return done.stdout + done.stderr
 
@@ -24,7 +24,7 @@ class ReportSections(unittest.TestCase):
 
 	def test_command_table_usage_names_every_section(self):
 		code = "import sys; sys.path.insert(0, sys.argv[1]); from smk.cli import table; print(next(c.usage for c in table.COMMANDS if c.name == 'report'))"
-		done = subprocess.run([sys.executable, "-I", "-c", code, os.path.dirname(kit.kit_path("master.py"))], capture_output=True, text=True, timeout=60)
+		done = subprocess.run([sys.executable, "-I", "-c", code, os.path.dirname(kit.kit_path("master.py"))], capture_output=True, text=True, timeout=300)
 		self.assertIn("[--by " + SECTIONS + "]", done.stdout + done.stderr)
 
 

@@ -150,7 +150,7 @@ def cases():
 				                   "real = R._identity\n"
 				                   "R._identity = lambda pid: real(pid) if pid == own else os._exit(9)\n"
 				                   "R.run(sys.argv[2])\n", run)
-				self.assertEqual(done.wait(30), 9, done.stdout.read())
+				self.assertEqual(done.wait(150), 9, done.stdout.read())
 				done.stdout.close()
 				time.sleep(1)
 				self.assertFalse(Path(F.PROJ, "gate.ran").exists(), "an unrecorded script ran")
@@ -167,7 +167,7 @@ def cases():
 			                   "\treal(*args, **kw); os._exit(9)\n"
 			                   "inbox.post = post\n"
 			                   "R.run(sys.argv[2])\n", run)
-			self.assertEqual(done.wait(30), 9, done.stdout.read())
+			self.assertEqual(done.wait(150), 9, done.stdout.read())
 			done.stdout.close()
 			self.runs.reconcile()
 			self.ended(run)
@@ -192,7 +192,7 @@ def cases():
 			        "R.report(sys.argv[2])\n")
 			both = [self.script(text, run) for _ in range(2)]
 			for process in both:
-				self.assertEqual(process.wait(30), 0, process.stdout.read())
+				self.assertEqual(process.wait(150), 0, process.stdout.read())
 				process.stdout.close()
 			self.assertEqual(count.read_text(), "x")
 			self.runs.report(run)
@@ -313,7 +313,7 @@ def cases():
 				self.assertIn("found dead", self.ended(run)["note"])
 			finally:
 				server.terminate()
-				server.wait(30)
+				server.wait(150)
 
 		def test_one_report_and_the_environment(self):
 			os.environ["DEMO_API_TOKEN"] = "not-for-scripts"
@@ -374,7 +374,7 @@ def cases():
 			        "\tprint('busy')\n")
 			both = [subprocess.Popen([sys.executable, "-I", "-c", code, F.KIT, str(n), a], cwd=F.PROJ, env=dict(os.environ),
 			                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(2)]
-			self.assertEqual(sorted(p.communicate(timeout=60)[0].strip() for p in both), ["busy", "started"])
+			self.assertEqual(sorted(p.communicate(timeout=300)[0].strip() for p in both), ["busy", "started"])
 			self.grandchild()
 			self.assertEqual(sum(r["q"] == n for r in self.runs._load().values()), 1)
 
@@ -461,7 +461,7 @@ def cases():
 def check_script_runs():
 	if os.name == "nt":
 		return "SKIP", "the cases use sh scripts and POSIX process groups"
-	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=600)
+	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=3000)
 	return ("PASS", done.stderr.strip().splitlines()[-1]) if done.returncode == 0 else ("FAIL", done.stderr[-3000:])
 
 

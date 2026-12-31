@@ -33,6 +33,7 @@ from smk.project import config as config_mod
 from smk.project import folders
 from smk.project import names
 from smk.project import registry as registry_paths
+from smk.project import settings
 from smk.session.home import P
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
@@ -454,11 +455,40 @@ def _changes_buttons(words):
 	return False
 
 
+def _whitelisted(data):
+	"""(allowed, note) for the shell call DATA: allowed when the claimed master makes it and the whole command fits an expression of the home
+	setting `guard_whitelist`; NOTE names what is wrong with the setting, for the refusal."""
+	if data.get("tool_name") != "Bash" or write_places.is_agent(data):
+		return False, ""
+	entries = git_repos.listed("guard_whitelist")
+	if not isinstance(entries, list):
+		return False, "" if entries is None else " guard_whitelist counts for nothing: expected a list of regular expressions."
+	command = str((data.get("tool_input") or {}).get("command", "")).strip()
+	good = [e for e in entries if isinstance(e, str) and settings._is_pattern(e)]
+	broken = ", ".join(repr(e)[:60] for e in entries if e not in good)
+	note = " guard_whitelist: no regular expression, counts for nothing: %s." % broken if broken else ""
+	if not any(re.fullmatch(e, command) for e in good):
+		return False, note
+	try:
+		with git_gate.master_only("A whitelisted command", session_id=data.get("session_id")):
+			return True, ""
+	except (KitError, OSError):	# no answer is not a permission
+		return False, note
+
+
 def _hook_builtin_reason(data):
-	"""Check all other restrictions before consuming a one-shot Git permit."""
+	"""Why the built-in checks refuse the call, else None. A command of `guard_whitelist` is checked again without the refusals it opens."""
+	reason = _builtin_reason(data)
+	allowed, note = _whitelisted(data) if reason else (False, "")
+	return _builtin_reason(data, True) if allowed else reason and reason + note
+
+
+def _builtin_reason(data, listed=False):
+	"""Check all other restrictions before consuming a one-shot Git permit. LISTED: the user allows the master this command, so the work zone,
+	the command and git policies and the heavy runs do not refuse it; the master lock and the check for a moved folder still do."""
 	agent = P.hook_agent_id(data) or P.transcript_agent_id(str(data.get("transcript_path") or ""))
 	try:
-		reason = _tool_restriction(data, agent) or _moved_folder(data)
+		reason = _tool_restriction(data, agent, listed) or _moved_folder(data)
 	except UnicodeError:	# pre_tool_hook names text that is not valid
 		raise
 	except Exception as ex:	# for an agent no answer is not a permission; the master must stay able to repair the kit
@@ -474,7 +504,7 @@ def _hook_builtin_reason(data):
 		commands = shell_commands.read(str((data.get("tool_input") or {}).get("command", "")), common._hook_cwd(data), os.environ)
 		if name := _master_command(data, commands):
 			return agent_commands.text(name)
-	if reason or data.get("tool_name") != "Bash" or not git_gate.enabled():
+	if reason or listed or data.get("tool_name") != "Bash" or not git_gate.enabled():
 		return reason
 	cmd = (data.get("tool_input") or {}).get("command", "")
 	try:
@@ -495,10 +525,10 @@ def _moved_folder(data):
 
 
 def _git_values(text):
-	"""The fields of the settings text TEXT that only the master changes: (`git_write_repos`, {(project, field): value}); None when it is not a settings object."""
+	"""The fields of the settings text TEXT that no agent changes: (`git_write_repos`, `guard_whitelist`, {(project, field): value}); None when it is not a settings object."""
 	try:
 		data = config_mod.json5_loads(text.lstrip("\ufeff"))
-		return data.get("git_write_repos"), {(k, name): v[name] for k, v in [("", data), *(data.get("projects") or {}).items()] if isinstance(v, dict)
+		return data.get("git_write_repos"), data.get("guard_whitelist"), {(k, name): v[name] for k, v in [("", data), *(data.get("projects") or {}).items()] if isinstance(v, dict)
 		                                     for name in ("git", "finish_steps") if name in v}
 	except Exception:
 		return None
@@ -596,7 +626,7 @@ def _is_master(data):
 	return bool(lock and sid and str(lock.get("session_id") or "") == sid)
 
 
-def _tool_restriction(data, agent):
+def _tool_restriction(data, agent, listed=False):
 	"""Reason why the built-in rules block this tool call (protected files, file locks, master-only commands), else None."""
 	tool = data.get("tool_name", "")
 	inp = data.get("tool_input", {}) or {}
@@ -627,7 +657,7 @@ def _tool_restriction(data, agent):
 		        "kit from the shell, and edit it where the result can be checked: report your wish to the master.")
 	edited = ((common._edit_paths(data) or [inp.get("file_path", "") or inp.get("notebook_path", "")]) if tool in _EDIT_TOOLS else [])
 	edited = [os.path.join(common._hook_cwd(data), p) for p in edited if p]
-	if misplaced := work_zone.refusal(writes, commands, edited, checked, master):
+	if not listed and (misplaced := work_zone.refusal(writes, commands, edited, checked, master)):
 		return ("BLOCKED (agent): " if checked else "BLOCKED (master): ") + misplaced
 	caller = _Caller(data) if home.PROJECTS else None
 	if tool in _EDIT_TOOLS:
@@ -673,7 +703,7 @@ def _tool_restriction(data, agent):
 		if home.PROJECTS:
 			away = []
 			deny, reason = _project_shell(caller, text, commands, writes, away)
-			if deny:
+			if deny and not listed:
 				return "BLOCKED: " + reason
 			if away:	# the home's own patterns are not for the commands of other projects
 				home_cmd = _without(text, away)
@@ -687,7 +717,7 @@ def _tool_restriction(data, agent):
 			reason = home.msg("blocked_protected", file=next((p for p in guarded.PROTECTED_FILES if p in text), guarded.PROTECTED_FILES[0]))
 		elif not reason and guarded.MAIN_CACHE_TOOLS and guarded.MAIN_CACHE_TOOLS.search(_unread_scripts(home_cmd)) and not write_places.short_read(cmd) and not (guarded.PRIVATE_MARKER and guarded.PRIVATE_MARKER in text):
 			reason = _master_only_text(guarded.PRIVATE_MARKER)
-		if not reason and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
+		if not reason and not listed and (home.CONFIG.get("machine") or {}).get("heavy_commands"):
 			try:
 				from smk.jobqueue import machine_runs
 				busy = for_master(machine_runs, _submod).hook_reason(text)

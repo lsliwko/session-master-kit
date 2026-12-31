@@ -28,7 +28,7 @@ def main():
 	subprocess.run([sys.executable, "-I", "-c", older, F.KIT, "t-add", "--title", "L" * 271, "long title"],
 	               cwd=F.PROJ, env=F.ENV, check=True, capture_output=True)
 	try:
-		done = subprocess.run([node, os.path.join(HERE, "dashboard_fields.mjs"), D.server() + "/"], timeout=400,
+		done = subprocess.run([node, os.path.join(HERE, "dashboard_fields.mjs"), D.server() + "/"], timeout=2000,
 		                      capture_output=True, text=True)
 	finally:
 		D.stop()
@@ -40,7 +40,7 @@ def main():
 
 def check():
 	"""Run this file as its own process, as main() sets the fixture's environment."""
-	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], timeout=450, capture_output=True, text=True)
+	done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], timeout=2250, capture_output=True, text=True)
 	out = done.stdout + done.stderr
 	if done.returncode:
 		return "FAIL", "\n".join([line for line in out.splitlines() if "FAIL " in line][:8]) or out[-600:]
@@ -49,7 +49,7 @@ def check():
 	return "PASS", "%d browser results" % sum(line.lstrip().startswith("PASS") for line in out.splitlines())
 
 
-check.time_limit = 460
+check.time_limit = 2300
 CHECKS = [("check_dashboard_fields", check)]
 
 

@@ -33,7 +33,7 @@ ok = tkit.ok
 def server(*args, prefix=()):
 	"""kit_cli.py server ARGS, optionally behind a PREFIX command."""
 	return subprocess.run([*prefix, sys.executable, "-I", CLI, "server", "--dir", PROJ, *args], env=ENV, cwd=PROJ, capture_output=True,
-	                      text=True, timeout=120, stdin=subprocess.DEVNULL)
+	                      text=True, timeout=600, stdin=subprocess.DEVNULL)
 
 
 def running():
@@ -57,7 +57,7 @@ def send(pid, sig):
 	pc = tkit.load("platform_compat")
 	assert pc.names_path(pc.command_line_of(pid) or "", os.path.dirname(CLI)), "not a process of this test: %d" % pid
 	code = "import importlib, os, sys; os.kill(int(sys.argv[1]), int(sys.argv[2]))"
-	subprocess.run([sys.executable, "-I", "-c", code, str(pid), str(int(sig))], check=True, timeout=30, stdin=subprocess.DEVNULL)
+	subprocess.run([sys.executable, "-I", "-c", code, str(pid), str(int(sig))], check=True, timeout=150, stdin=subprocess.DEVNULL)
 
 
 def another(old):
@@ -71,14 +71,14 @@ def post(port, path, body):
 	import urllib.request
 	req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=json.dumps(body).encode(), method="POST",
 	                             headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:%d" % port})
-	with urllib.request.urlopen(req, timeout=30) as r:
+	with urllib.request.urlopen(req, timeout=150) as r:
 		return r.status
 
 
 def get(port, path):
 	"""The JSON of a GET."""
 	import urllib.request
-	with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=30) as r:
+	with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=150) as r:
 		return json.load(r)
 
 
@@ -134,8 +134,8 @@ def main():
 	        "    ownership.launch([sys.executable, '-I', os.path.join(kit, 'dashboard.py')], state, project, None, timeout=60,\n"
 	        "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n")
 	r = subprocess.run([sys.executable, "-I", "-c", code, os.path.dirname(CLI), PROJ], env=ENV, cwd=PROJ, capture_output=True, text=True,
-	                   timeout=120, stdin=subprocess.DEVNULL)
-	lone = wait(running, 30)
+	                   timeout=600, stdin=subprocess.DEVNULL)
+	lone = wait(running, 150)
 	ok(r.returncode == 0 and lone, "a server starts without a command of the guard: %s" % r.stderr[-500:])
 	time.sleep(5)
 	send(lone[1], kill)
@@ -153,7 +153,7 @@ def main():
 			send(new[1], signal.SIGINT)
 		else:
 			server("--stop")
-		ok(wait(lambda: not running(), 30), "%s stops the replaced server" % how)
+		ok(wait(lambda: not running(), 150), "%s stops the replaced server" % how)
 		time.sleep(10)
 		ok(not running(), "and it stays stopped after %s" % how)
 	ok(server().returncode == 0 and running(), "started again")

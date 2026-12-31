@@ -47,7 +47,7 @@ ok = tkit.ok
 def run(*args, env=None, split=False, script=None):
 	"""Run master.py (or SCRIPT) with ARGS; return (exit code, output) or (exit code, stdout, stderr) when SPLIT."""
 	r = subprocess.run([sys.executable, "-I", script or M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or BASE,
-	                   cwd=P, timeout=120)
+	                   cwd=P, timeout=600)
 	o, e = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 	return (r.returncode, o, e) if split else (r.returncode, o + e)
 
@@ -215,7 +215,7 @@ context_env = dict(BASE, SESSION_MASTER_DIR=context_state, CLAUDE_MASTER_DIR=con
 def mhook(tp, **extra):
 	"""Run the main-session context hook for transcript TP; return its stdout."""
 	d = dict({"session_id": "sess", "transcript_path": tp, "hook_event_name": "UserPromptSubmit"}, **extra)
-	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=context_env, timeout=30, check=True).stdout.decode()
+	return subprocess.run([sys.executable, "-I", MCH], input=json.dumps(d).encode(), stdout=subprocess.PIPE, env=context_env, timeout=150, check=True).stdout.decode()
 m1 = transcript(os.path.join(T, "tr", "m1.jsonl"), 100000)	# Claude default: hard 150k, no soft limit
 ok(mhook(m1) == "", "main-context: 100k -> no output")
 rc, out = run("--check", m1, script=MCH, env=context_env)

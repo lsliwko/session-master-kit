@@ -231,7 +231,7 @@ class NativeJobs(unittest.TestCase):
 		self.session(os.getpid())
 		self.parent_log(("fin", "completed", 300), ("bad", "failed", 200), ("stop", "killed", 100), ("other", "running", 50), quoted=("said",))
 		for aid in ("fin", "bad", "stop", "other", "said", "quiet"):
-			self.sidechain(aid, result(600), modified=NOW-600)
+			self.sidechain(aid, result(3000), modified=NOW-600)
 		rows = {r["agent_id"]: r for r in shared.P.get_provider("claude").native_agent_jobs(HOME, NOW)}
 		self.assertEqual({k: r["state"] for k, r in rows.items()},
 		                 dict(fin="DONE", bad="DONE", stop="DONE", other="RUNNING", said="RUNNING", quiet="RUNNING"))

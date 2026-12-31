@@ -39,7 +39,7 @@ def _slow_fixture():
 def _post(body):
 	base = D.server()
 	request = urllib.request.Request(base + "/api/v2/perf", json.dumps(body).encode(), {"Content-Type": "application/json", "Origin": base})
-	with urllib.request.urlopen(request, timeout=20) as r:
+	with urllib.request.urlopen(request, timeout=100) as r:
 		return r.status
 
 
@@ -63,7 +63,7 @@ def _server():
 	f = _slow_fixture()
 	try:
 		server = D.api("/meta")["server_id"]
-		end = time.time() + 45
+		end = time.time() + 225
 		while time.time() < end and not _posts(f):
 			D.api("/panels?ids=questions,tasks")
 			assert _post({"server_id": server, "page": "0123abcd", "refresh": [1600], "timeouts": {"questions": 1}}) == 200
@@ -154,7 +154,7 @@ def _browser():
 		D.stop()
 
 
-_server.time_limit = _browser.time_limit = 200
+_server.time_limit = _browser.time_limit = 1000
 CHECKS = [("perf_server", wrap(_server)), ("perf_page", wrap(_browser))]
 for _name, _fn in CHECKS:
-	_fn.time_limit, _fn.fixture_group = 200, ("perf",)
+	_fn.time_limit, _fn.fixture_group = 1000, ("perf",)

@@ -84,7 +84,7 @@ class Fx(unittest.TestCase):
 	def script(self, name, *args, stdin=None):
 		"""Run kit script NAME; return (exit code, stdout, stderr)."""
 		r = fixture_cli.run([sys.executable, "-I", os.path.join(self.P, "session-master-kit", name), *args], input=stdin, capture_output=True,
-		                   encoding="utf-8", cwd=self.P, env=self.env, timeout=60)
+		                   encoding="utf-8", cwd=self.P, env=self.env, timeout=300)
 		return r.returncode, r.stdout, r.stderr
 
 	def show(self, *args):
@@ -233,7 +233,7 @@ class TestKindCategory(Fx):
 		"""A category or alias counts at the start of a word only."""
 		code = ("import sys; sys.path.insert(0, %r); import master; print([master.kind_category(k) for k in "
 		        "('build', 'latest-run', 'guide', 'board-fix', 'fix_boards', 'ui-tests', 'dashboard')])" % os.path.join(self.P, "session-master-kit"))
-		r = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", cwd=self.P, env=self.env, timeout=60)
+		r = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", cwd=self.P, env=self.env, timeout=300)
 		self.assertEqual(r.stdout.strip(), "['ops', None, None, 'board', 'board', 'ui', None]", r.stderr)
 
 

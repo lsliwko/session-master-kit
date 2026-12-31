@@ -39,7 +39,7 @@ ok = tkit.ok
 def run(*args, stdin=None, env=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin is not None else None,
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -83,7 +83,7 @@ mark = os.path.join(T, "ran.txt")
 rc, out, err = run("after-demo", "python3 -c \"open(r'%s','w').write('x')\"" % mark)
 e = events("after_demo_queued")
 ok(rc == 0 and e and e[-1]["id"] == 1 and e[-1]["log_path"].endswith("after-demo.log"), "after_demo_queued event with log_path")
-for _ in range(80):
+for _ in range(400):
 	if events("after_demo_done"):
 		break
 	time.sleep(0.25)
@@ -151,7 +151,7 @@ holder = subprocess.Popen([sys.executable, "-I", M, "lock-hold", "2"], env=ENV, 
 line = holder.stdout.readline().decode()
 rc, out, err = run("lock-try", "0.3")
 ok("held=True" in line and "got=False" in out, "api.lock: a second process times out while the lock is held")
-holder.communicate(timeout=30)
+holder.communicate(timeout=150)
 rc, out, err = run("lock-try", "0.3")
 ok("got=True" in out, "api.lock: free again after the holder exits")
 

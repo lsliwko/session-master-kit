@@ -14,7 +14,7 @@ sys.path.pop(0)
 
 ALLOWED = ("add -A", "add --all", "add -u", "add --update", "add .", "add a.txt src/b.txt", "add -- -odd", "add -A -- src",
            "commit -m text", "commit -m 'one; two & (three) $x'", 'commit -m "first line\nsecond!"', "commit -m title -m body",
-           "commit -F message.txt", "commit -F /tmp/message.txt", "commit -q -F message.txt", "commit --quiet -m text",
+           "commit -F message.txt", "commit -q -F /tmp/message.txt", "commit -q -F message.txt", "commit --quiet -m text",
            "commit -m text -q", "commit -m -q", "push origin main", "push origin HEAD:refs/heads/main")
 REFUSED = (
     # other options and refspecs
@@ -77,9 +77,9 @@ class GitRepos(unittest.TestCase):
         cls.addClassCleanup(env.stop)
         cls.m = tkit.load_path("repos_master", kit / "master.py")
 
-    def listed(self, value):
-        """Write VALUE as the list into the settings file of the kit folder."""
-        data = json.loads(self.plain_settings)
+    def listed(self, value, **more):
+        """Write VALUE as the list, and the settings MORE, into the settings file of the kit folder."""
+        data = dict(json.loads(self.plain_settings), **more)
         if value is not None:
             data["git_write_repos"] = value
         self.settings.write_text(json.dumps(data), encoding="utf-8")
@@ -115,7 +115,7 @@ class GitRepos(unittest.TestCase):
     def test_allowed(self):
         for args in ALLOWED:
             self.check(self.call(args), True)
-        self.check(self.call(PUSH) + "\n", True)
+            self.check("git -C %s %s\n" % (self.repo, args), True)	# as the release calls it: no quotes around the folder
 
     def test_refused_forms(self):
         for args in REFUSED:
@@ -170,10 +170,6 @@ class GitRepos(unittest.TestCase):
         self.listed([str(other)])
         self.check(self.call(PUSH, other), False)
 
-    def test_release_calls(self):
-        for args in ("add -A", "commit -q -F /tmp/message.txt", "push origin HEAD:refs/heads/main"):
-            self.check("git -C %s %s" % (self.repo, args), True)
-
     def test_harmful_repository_settings(self):
         config = self.repo / ".git" / "config"
         for text, named in HARMFUL:
@@ -214,6 +210,11 @@ class GitRepos(unittest.TestCase):
             self.check(push, False)
         with mock.patch.object(self.m, "session_pid", return_value=456):
             self.check(push, False)
+        self.listed(None, guard_whitelist=["git (stash|tag x)", "a("])	# the user allows the master two whole commands
+        self.check("git tag x", True)
+        self.assertIn("'a('", self.reason("git tag x; git stash") or "")
+        for who in ({"agent_id": "worker"}, {"session_id": "someone else"}):
+            self.check("git tag x", False, **who)
         self.m.write_lock(dict(pid=123, session_id="owner", fence_token=2))	# elected, no claim
         self.check(push, False)
         os.remove(self.m.LOCK)
@@ -257,7 +258,7 @@ class GitRepos(unittest.TestCase):
     def test_agents_cannot_change_the_list(self):
         path = str(self.home / "session-master-kit" / "session-master-config.json")
         current = json.loads(self.settings.read_text(encoding="utf-8"))
-        for changes, refused in (({"git_write_repos": ["/x"]}, True), ({"other": 1}, False)):
+        for changes, refused in (({"git_write_repos": ["/x"]}, True), ({"guard_whitelist": ["x"]}, True), ({"other": 1}, False)):
             text = json.dumps(dict(current, **changes))
             data = dict(tool_name="Write", tool_input={"file_path": path, "content": text}, cwd=str(self.home), agent_id="worker")
             self.assertEqual("git setting" in (self.m._hook_builtin_reason(data) or ""), refused, text)

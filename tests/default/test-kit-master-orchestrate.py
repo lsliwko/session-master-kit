@@ -86,7 +86,7 @@ class Hook(unittest.TestCase):
 
 	def run_kit(self, args, payload=None, **env):
 		return subprocess.run([sys.executable, "-I", os.path.join(self.kit, args[0]), *args[1:]], input=json.dumps(payload) if payload else "",
-		                      capture_output=True, text=True, env=self.env(**env), cwd=self.project, timeout=30)
+		                      capture_output=True, text=True, env=self.env(**env), cwd=self.project, timeout=150)
 
 	def hook(self, tool="Edit", inp=None, session="sid-master", script="master.py", env=None, **more):
 		payload = dict({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": inp or CODE_WRITE, "session_id": session, "cwd": self.project}, **more)
@@ -186,7 +186,7 @@ class Hook(unittest.TestCase):
 		code = ("import importlib.util as u,json,sys;s=u.spec_from_file_location('m',sys.argv[1]);m=u.module_from_spec(s);s.loader.exec_module(m);"
 		        "m.attach_facade(m);p=m.session_pid();print(json.dumps([p,m.proc_start_time(p)]))")
 		found = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(self.kit, "master.py")], capture_output=True, text=True,
-		                       env=self.env(SESSION_MASTER_PID=str(os.getpid())), cwd=self.project, timeout=30)
+		                       env=self.env(SESSION_MASTER_PID=str(os.getpid())), cwd=self.project, timeout=150)
 		pid, start = json.loads(found.stdout.splitlines()[-1])
 		self.lock("sid-master", pid, start)
 		env = {"SESSION_MASTER_PID": str(os.getpid())}
@@ -227,7 +227,7 @@ class CodexSpawn(unittest.TestCase):
 				payload = dict(self.RECORDED, hook_event_name="PreToolUse", session_id="s", turn_id="t", cwd=tmp, model="gpt-x",
 				               tool_input=dict(self.RECORDED["tool_input"], message=message))
 				return subprocess.run([sys.executable, "-I", os.path.join(kit, "agent-brief-hook.py")], input=json.dumps(payload),
-				                      capture_output=True, text=True, env=env, cwd=tmp, timeout=30)
+				                      capture_output=True, text=True, env=env, cwd=tmp, timeout=150)
 			sealed = run(self.RECORDED["tool_input"]["message"])
 			plain = run("do something")
 		self.assertNotIn("Blocked", sealed.stdout + sealed.stderr)

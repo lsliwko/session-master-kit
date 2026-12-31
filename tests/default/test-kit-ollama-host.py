@@ -87,7 +87,7 @@ class OllamaHostTest(unittest.TestCase):
 		code = ("import sys; sys.path.insert(0, sys.argv[1]); import providers as P; "
 			"print(P.ollama_base_url(), P.get_provider('ollama')._ipv4_only())")
 		r = subprocess.run([sys.executable, "-c", code, os.path.join(self.tmp, "session-master-kit")], cwd=self.tmp, env=env,
-			capture_output=True, text=True, timeout=60)
+			capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.stdout.strip(), "http://gpu-box.local:11434 True", r.stderr)
 
 	def test_precedence(self):

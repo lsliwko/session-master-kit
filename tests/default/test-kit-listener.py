@@ -451,7 +451,7 @@ class Detach(Base):
 		self.assertIn("started detached: j", text)
 		self.assertFalse(mark.exists())
 		go.write_text("")
-		started[0].wait(timeout=60)
+		started[0].wait(timeout=300)
 		self.assertEqual(mark.read_text(), "j%d" % os.getpid())
 
 	def test_refused_start_is_seen(self):

@@ -100,7 +100,7 @@ class Patterns(Temp):
 		(self.tmp / ".smk-ignore").write_text("*a" * 15 + "b.py\n" + "**/a/" * 12 + "b\n")
 		code = ("import sys; sys.path.insert(0, sys.argv[1]); from smk.search import ignored; s = ignored.skipper(sys.argv[2]);"
 		        "assert not s('a' * 70 + '.py') and not s('a/' * 60 + 'c') and s('a' * 15 + 'b.py')")
-		subprocess.run([sys.executable, "-I", "-c", code, str(tkit.kit_dir(SOURCE)), str(self.tmp)], check=True, timeout=30)
+		subprocess.run([sys.executable, "-I", "-c", code, str(tkit.kit_dir(SOURCE)), str(self.tmp)], check=True, timeout=150)
 
 	@unittest.skipUnless(RG, "rg is not installed")
 	def test_the_same_as_rg(self):
@@ -110,7 +110,7 @@ class Patterns(Temp):
 		def listed(line):
 			(top / ".smk-ignore").write_text(line + "\n")
 			out = subprocess.run([RG, "--no-ignore-parent", "--files", "--ignore-file", str(top / ".smk-ignore")], cwd=top, env=plain_env(),
-			                     capture_output=True, encoding="utf-8", timeout=30, stdin=subprocess.DEVNULL)
+			                     capture_output=True, encoding="utf-8", timeout=150, stdin=subprocess.DEVNULL)
 			return set(out.stdout.replace(os.sep, "/").splitlines())
 
 		for line in ("old/", "[[:digit:]].py", "t[[:alnum:]].py", "t?.py", "[!a-z].py", "a/**/y", "foo/**", "**/foo/**/c", "x[1-5].py",
@@ -240,7 +240,7 @@ class Indexes(Temp):
 		for name in (*DROP, "DEVIN_PROJECT_DIR"):
 			env.pop(name, None)
 		subprocess.run([sys.executable, "-I", str(home / "session-master-kit" / "master.py"), "session-hook"], cwd=home, env=env, check=True,
-		               timeout=30, input=json.dumps({"session_id": "s1", "source": "startup", "hook_event_name": "SessionStart"}),
+		               timeout=150, input=json.dumps({"session_id": "s1", "source": "startup", "hook_event_name": "SessionStart"}),
 		               capture_output=True, text=True)
 		self.assertIn("function rg {", env_file.read_text())
 
@@ -264,7 +264,7 @@ class Ripgrep(Temp):
 		self.work.mkdir()
 
 	def rg(self, folder, env, *args):
-		out = subprocess.run([RG, "-l", "needle", *args], cwd=folder, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+		out = subprocess.run([RG, "-l", "needle", *args], cwd=folder, env=env, capture_output=True, text=True, timeout=150, stdin=subprocess.DEVNULL)
 		return {line.replace(os.sep, "/") for line in out.stdout.split()}
 
 	def env(self, top, **extra):
@@ -346,7 +346,7 @@ class Ripgrep(Temp):
 
 		def run(shell, folder):
 			out = subprocess.run([shell, "-c", '. "$1"; rg --no-ignore-parent -l needle', "-", str(env_file)], cwd=folder, env=plain_env(),
-			                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+			                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150)
 			return set(out.stdout.split())
 		for shell in filter(shutil.which, ("bash", "zsh")):
 			self.assertEqual(run(shell, self.one), {"app.py"}, shell)
@@ -363,7 +363,7 @@ class Ripgrep(Temp):
 			for kind, line in own.items():
 				script = start + line + '\nset -e\n. "$1"\n. "$1"\neval "rg -l needle"\n'	# sourced twice: no call of itself
 				out = subprocess.run([shell, *(["-f"] if shell == "zsh" else []), "-c", script, "-", str(env_file)], cwd=self.one, env=plain_env(),
-				                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+				                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150)
 				self.assertEqual((out.returncode, set(out.stdout.split())), (0, {"app.py", ".hid.py"}), "%s %s %s" % (shell, kind, out.stderr))
 
 

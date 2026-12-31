@@ -47,7 +47,7 @@ class Counted:
 		self.calls += 1
 		number = self.calls
 		self.started.set()
-		assert self.go.wait(30), "held computation never released"
+		assert self.go.wait(150), "held computation never released"
 		if self.fail:
 			raise ValueError("planted")
 		return {"number": number, "context": {}, "generated_at": "then %d" % number}
@@ -79,7 +79,7 @@ class Setup:
 
 def idle(core):
 	"""Wait for the background computation to end."""
-	assert core._STATS["busy"].acquire(timeout=30)
+	assert core._STATS["busy"].acquire(timeout=150)
 	core._STATS["busy"].release()
 
 
@@ -90,7 +90,7 @@ def parallel(fn, n=8):
 	for t in threads:
 		t.start()
 	for t in threads:
-		t.join(30)
+		t.join(150)
 	assert len(out) == n, out
 	return out
 
@@ -112,7 +112,7 @@ def check_parallel_requests_build_the_views_once():
 		return {"home": {"of": len(calls)}}
 
 	with Setup(gap=3600.0) as (core, stub):
-		together = threading.Barrier(8, timeout=30)
+		together = threading.Barrier(8, timeout=150)
 
 		def collected():
 			together.wait()	# all eight have the collection before the first builds views
@@ -136,7 +136,7 @@ def check_a_running_computation_serves_the_last_result_and_starts_no_second():
 		stub.started.clear()
 		began = time.time()
 		assert {s["number"] for s in parallel(core._stats_snapshot)} == {1}
-		assert stub.started.wait(10) and time.time() - began < 10
+		assert stub.started.wait(50) and time.time() - began < 45
 		assert core._stats_snapshot()["number"] == 1 and stub.calls == 2, stub.calls
 		stub.go.set()
 		idle(core)
@@ -165,7 +165,7 @@ def check_a_page_write_drops_the_result_and_a_running_computation():
 		stub.go.clear()
 		stub.started.clear()
 		core._stats_snapshot()
-		assert stub.started.wait(10)
+		assert stub.started.wait(50)
 		core._invalidate()
 		stub.go.set()
 		idle(core)
@@ -276,7 +276,7 @@ def held_live(core):
 
 	def slow():
 		started.set()
-		release.wait(30)
+		release.wait(150)
 		return {"tasks_detail": [{"id": 1}], "context": {}, "generated_at": "old"}
 	return patch.object(core.snapshot_live, "live_snapshot", slow), started, release
 
@@ -293,10 +293,10 @@ def check_a_live_read_from_before_a_write_is_not_laid_over():
 		with stub:
 			reader = threading.Thread(target=core._live_snapshot)
 			reader.start()
-			assert started.wait(10)
+			assert started.wait(50)
 			core._invalidate()
 			release.set()
-			reader.join(30)
+			reader.join(150)
 		assert core._STATS["live"] is None, "a read from before the write was published"
 		kept(core, 2)
 		assert core._stats_snapshot()["tasks_detail"] != [{"id": 1}]

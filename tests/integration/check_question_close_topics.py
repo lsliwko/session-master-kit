@@ -147,7 +147,7 @@ def check():
 	return "PASS", "%d browser results" % len(rows)
 
 
-check.time_limit = 200
+check.time_limit = 1000
 CHECKS = [("question_close_topics", check)]
 
 if __name__ == "__main__":

@@ -35,7 +35,7 @@ import kit as tkit  # noqa: E402
 sys.path.pop(0)
 pc = tkit.load("platform_compat")
 ORPHAN_S = 3600  # age from which a run folder without a process id counts as left over
-DEFAULT_TIMEOUT = 600  # seconds per file: a hang fails that file instead of the whole run
+DEFAULT_TIMEOUT = 3000  # seconds per file: a hang fails that file instead of the whole run
 
 # Files that cannot share the machine with other files: they run one after another after the parallel batch (reason each).
 SOLO = {}

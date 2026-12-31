@@ -58,7 +58,7 @@ class Server(unittest.TestCase):
     def repair(self):
         """One round of the check, then wait until the waiting folder is taken in."""
         server_v3.republish()
-        self.assertTrue(server_v3._READY.wait(5))
+        self.assertTrue(server_v3._READY.wait(25))
 
     def test_record_of_a_running_project_is_kept(self):
         self.foreign()
@@ -184,7 +184,7 @@ class Server(unittest.TestCase):
             with patch.object(target, name, side_effect=OSError("boom")), patch.object(server_v3, "drain_waiting") as drain:
                 drain.side_effect = lambda *a: server_v3._READY.set()
                 self.assertRaises(OSError, server_v3.republish)
-                self.assertTrue(server_v3._READY.wait(5), name)
+                self.assertTrue(server_v3._READY.wait(25), name)
             self.assertEqual(drain.called, expected, name)
 
     def test_a_record_on_the_own_port_is_replaced(self):
@@ -234,7 +234,7 @@ class Intake(unittest.TestCase):
                 patch.object(server_v3, "saved_in_ledger", return_value=False), \
                 patch.object(server_client, "ping", return_value=None):
             server_v3.started(8002, "me")
-            self.assertTrue(server_v3._READY.wait(5))
+            self.assertTrue(server_v3._READY.wait(25))
             os.remove(os.path.join(self.state, "server.json"))
             (folder / "1.json").write_text(write, encoding="utf-8")
             (folder / "2.json").write_text(hook, encoding="utf-8")
@@ -304,7 +304,7 @@ class TakeIn(unittest.TestCase):
                 tried.set()
             else:
                 inside.set()
-                seen.append(tried.wait(5))  # stay inside until the second take-in has tried
+                seen.append(tried.wait(25))  # stay inside until the second take-in has tried
             return 200, {"rc": 0, "out": "", "err": ""}
 
         def take():
@@ -316,7 +316,7 @@ class TakeIn(unittest.TestCase):
         with patch.object(hook_api, "run_waiting", run), patch.object(server_v3.platform_compat, "lock_ex", lock):
             first, second = threading.Thread(target=take), threading.Thread(target=take)
             first.start()
-            self.assertTrue(inside.wait(5))
+            self.assertTrue(inside.wait(25))
             second.start()
             first.join()
             second.join()

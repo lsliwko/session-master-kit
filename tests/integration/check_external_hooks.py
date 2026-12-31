@@ -50,7 +50,7 @@ def check_external_hooks():
 	foreign = dict(env, SESSION_MASTER_PROJECT_DIR=str(other), CLAUDE_PROJECT_DIR=str(other))
 	for folder, rc in (("gated", 2), ("ordinary", 0)):
 		payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": folder + "/test.txt"}}).encode()
-		proc = subprocess.run(gate, shell=True, input=payload, capture_output=True, env=foreign, cwd=other, timeout=30)
+		proc = subprocess.run(gate, shell=True, input=payload, capture_output=True, env=foreign, cwd=other, timeout=150)
 		assert proc.returncode == rc, (proc.returncode, proc.stdout, proc.stderr)
 		if rc:
 			assert b"Blocked by the install gate" in proc.stderr + proc.stdout

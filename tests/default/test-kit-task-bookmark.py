@@ -228,7 +228,8 @@ class TaskBookmark(unittest.TestCase):
 				if isinstance(result, Exception):
 					raise result
 				return result
-			with patch.object(actions_questions.subprocess, "run", writer):
+			with patch.object(actions_questions.subprocess, "run", writer), \
+			     patch.object(actions_questions, "_run_writer", lambda argv, payload, env, ticket: writer(argv, input=payload)):
 				return self.request(path, body, status, method)
 
 		for path, ref, name in ((f"/tasks/{n}/bookmark", n, f"T{n}"), (f"/questions/{q}/bookmark", q, f"Q{q}")):

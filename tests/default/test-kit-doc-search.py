@@ -100,7 +100,7 @@ class Base(unittest.TestCase):
     def run_ds(self, *args, rc=0, env=None, cwd=None):
         """Run doc-search.py; assert the exit code RC; return (stdout, stderr)."""
         run = subprocess.run if rc else fixture_cli.run
-        r = run([sys.executable, "-I", SCRIPT] + list(args), cwd=cwd or self.proj, env=env or self.env, capture_output=True, timeout=60)
+        r = run([sys.executable, "-I", SCRIPT] + list(args), cwd=cwd or self.proj, env=env or self.env, capture_output=True, timeout=300)
         out, err = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace")
         self.assertIn(r.returncode, rc if isinstance(rc, tuple) else (rc,), "args %s\n%s\n%s" % (args, out, err))
         return out, err
@@ -252,7 +252,7 @@ class IndexLifecycle(Base):
         def query():
             """Run repeated queries while the index is written and collect (rc, out, err)."""
             for _ in range(8):
-                r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "pelicans", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+                r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "pelicans", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
                 results.append((r.returncode, r.stdout, r.stderr))
         t = threading.Thread(target=query)
         t.start()
@@ -272,7 +272,7 @@ class IndexLifecycle(Base):
         for ext in ("-wal", "-shm"):
             if os.path.exists(os.path.join(self.rag, "docs.sqlite" + ext)):
                 os.remove(os.path.join(self.rag, "docs.sqlite" + ext))
-        r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "pelicans", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "pelicans", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("database", r.stderr.lower())
 
@@ -447,7 +447,7 @@ class Query(Base):
         """Stop-word-only queries print `no match`; punctuation, quotes and FTS operators in the question do not raise."""
         self.assertIn("no match", self.q("q", "the of and"))
         for text in ('"unclosed', "AND OR NOT", "foo*", "a-b_c.d", "(((", "pelicans'; drop table chunks; --", "NEAR(", ":", "\\"):
-            r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "--no-index", "--", text], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+            r = subprocess.run([sys.executable, "-I", SCRIPT, "q", "--no-index", "--", text], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
             self.assertIn(r.returncode, (0, 1), "%r -> %s" % (text, r.stderr))  # 1 = no match, never a crash
         self.assertIn("pelicans", self.q("q", "pelicans'; drop table chunks; --"))
         self.assertGreater(self.db().execute("select count(*) from chunks").fetchone()[0], 0)

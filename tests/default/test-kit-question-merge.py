@@ -365,14 +365,17 @@ class QuestionMerge(unittest.TestCase):
 		self.assertIn(f"into={a}", self.ok("q-history", b))
 
 	def test_pending_author(self):
-		a, b = self.add("Receiving"), self.add("Pending")
+		first, a, b = self.add("Opened first"), self.add("Receiving"), self.add("Pending", "Which one?", "--task", str(t := self.task("Work")))
 		self.ok("q-answer", b, "Consider the estimate")
+		self.send("POST", f"/questions/{b}/followup", {"text": "And the cost?", "revision": self.get(b)["revision"]})
 		self.ok("q-show", b)
-		self.assertFalse(self.get(b)["answer_handled"])
 		self.ok("q-merge", a, b)
 		self.assertIn(f"act on it in Q{a}", self.ok("inbox", "--all"))
-		self.ok("q-handled", b, "Considered")
-		self.assertTrue(self.get(b)["messages"][-1]["handled"])
+		last = self.add("Opened after the merge")
+		for args, handled in ((("q-handled", b, "Considered"), False), (("t-done", t, "Finished"), False), (("q-merge", last, a), False),
+		                      (("q-write", last, "--note", "Noted."), True), (("q-merge", first, last), True)):
+			self.ok(*args)
+			self.assertIs(self.get(b)["answer_handled"], handled, args)
 
 	def test_retry(self):
 		a = self.add("Retry split")
@@ -677,6 +680,18 @@ class QuestionMerge(unittest.TestCase):
 			merged = self.send("POST", f"/questions/{a}/merge", {"other": b, "revision": self.get(a)["revision"], "other_revision": self.get(b)["revision"]})
 		for n, data in ((self.get(a)["split_into"][0], made), (b, merged)):
 			self.assertEqual(data, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."})
+
+	def test_an_answer_reaches_the_master_when_its_writer_ends_early(self):
+		from smk.dashboard import actions_questions
+		n, start = self.add("Writer ends early"), actions_questions._run_writer
+
+		def cut(argv, *args):
+			gone = "import master, os\nmaster.post = lambda *a, **k: os._exit(9)\n"
+			return start([arg.replace("import master\n", gone, 1) for arg in argv], *args)
+		q = self.get(n)
+		with patch.object(actions_questions, "_run_writer", cut):
+			self.send("POST", f"/questions/{n}/answer", {"answer": "Kept", "revision": q["revision"], "prompt": q["prompt"], "chosen": None})
+		self.assertIn(f"Author message saved in Q{n}", self.ok("inbox", "--all"))
 
 	# ---- similar
 	def drain(self):

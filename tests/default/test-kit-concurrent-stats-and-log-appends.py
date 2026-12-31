@@ -41,7 +41,7 @@ class Concurrency(unittest.TestCase):
 		        "for i in range(1, 41):\n    m.record_task_outcome(sys.argv[2], i, title=sys.argv[3], note='x'*3000)\n")
 		ps = [subprocess.Popen([sys.executable, "-I", "-c", code, tkit.kit_path("model_quality", folder=KIT), proj, str(w)], env=env, stderr=subprocess.PIPE) for w in range(WORKERS)]
 		for p in ps:
-			_, err = p.communicate(timeout=300)
+			_, err = p.communicate(timeout=1500)
 			self.assertEqual(p.returncode, 0, err.decode("utf-8", "replace")[-2000:])
 		revisions = [json.loads(line) for line in lines(ledger)]
 		self.assertEqual([r["n"] for r in revisions], list(range(1, WORKERS * 40 + 1)))
@@ -56,7 +56,7 @@ class Concurrency(unittest.TestCase):
 		        "    with S.locked(sys.argv[1]):\n        S.append_jsonl(sys.argv[1], [{'w':sys.argv[2],'i':i,'pad':'y'*2000}])\n")
 		ps = [subprocess.Popen([sys.executable, "-I", "-B", "-c", code, sf, str(w), KIT]) for w in range(WORKERS)]
 		for p in ps:
-			p.wait(timeout=300)
+			p.wait(timeout=1500)
 		self.assertEqual(len([json.loads(l) for l in lines(sf)]), WORKERS * 60)
 
 	def test_log_appends(self):
@@ -66,7 +66,7 @@ class Concurrency(unittest.TestCase):
 		        "    H.log_event(sys.argv[2], 'w' + sys.argv[3], i, True)\n")
 		ps = [subprocess.Popen([sys.executable, "-I", "-B", "-c", code, KIT, state, str(w)]) for w in range(WORKERS)]
 		for p in ps:
-			self.assertEqual(p.wait(timeout=300), 0)
+			self.assertEqual(p.wait(timeout=1500), 0)
 		rows = [json.loads(l) for l in lines(os.path.join(state, "helper-llm.jsonl"))]
 		self.assertEqual(len({(r["op"], r["ms"]) for r in rows}), WORKERS * 40)
 

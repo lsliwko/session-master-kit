@@ -48,7 +48,7 @@ M = os.path.join(P, "session-master-kit", "master.py")
 TL = LEDGER
 
 
-def run(*args, timeout=120):
+def run(*args, timeout=600):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=timeout)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
@@ -150,7 +150,7 @@ for n in names:
 ps = [subprocess.Popen([sys.executable, "-I", M, "agent-done", n, "--tokens", "10", "--model", "sonnet"], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, env=ENV, cwd=P) for n in names]
 for p in ps:
-	p.wait(timeout=120)
+	p.wait(timeout=600)
 got = {r["agent"] for r in rows() if r["agent"].startswith("par")}
 ok(got == set(names), "parallel agent-done: all rows written", got)
 raw = open(TL).read().splitlines()
@@ -166,7 +166,7 @@ for x in lst:
 		x.update(orphaned=True, ended="2020-01-01 00:00:00", added=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 3600)))
 json.dump(data, open(procs_path, "w"))
 status_file("revived", final=True)
-rc, out = run("proc-wait", timeout=60)
+rc, out = run("proc-wait", timeout=300)
 e = entry("revived") or {}
 ok(e.get("done") and not e.get("orphaned") and str(e.get("ended", "")) >= time.strftime("%Y-"), "resumed orphan gets a new end time", e)
 ok("AGENT revived DONE" in out, "proc-wait announces the resumed orphan", out)

@@ -88,7 +88,7 @@ class Order(unittest.TestCase):
 				payload = {"tool_name": "Agent", "hook_event_name": "PreToolUse", "tool_input": {"prompt": prompt, "description": "x"}}
 				result = subprocess.run([sys.executable, "-I", str(KIT / "agent-brief-hook.py")], input=json.dumps(payload), cwd=root,
 				                        env=dict(os.environ, SESSION_MASTER_PROJECT_DIR=root, SESSION_MASTER_DIR=root), text=True,
-				                        capture_output=True, timeout=30)
+				                        capture_output=True, timeout=150)
 				return result.stdout + result.stderr
 			self.assertIn("fixed parts of a prompt first", run("2026-12-27\nRead docs/hard-rules.md first.\nSTOP AFTER: report\n"))
 			dated = run("Work of myjob-7.\nRead docs/hard-rules.md first.\nStatus file: docs/agent-status/myjob-7-20261228.md\nSTOP AFTER: report\n")

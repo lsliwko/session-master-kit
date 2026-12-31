@@ -36,7 +36,7 @@ def transcript(ctx):
 def hook(cmd, payload):
 	"""Run master.py CMD with PAYLOAD on stdin; return (exit code, stdout)."""
 	r =subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), cmd], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=60)
+	                   stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=300)
 	return r.returncode, r.stdout.decode()
 
 

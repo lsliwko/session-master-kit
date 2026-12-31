@@ -47,14 +47,14 @@ class AfterDemo(unittest.TestCase):
 		game.kill()
 		game.wait()
 		try:
-			deadline = time.monotonic() + 10
+			deadline = time.monotonic() + 60
 			while not read(out) and watcher.poll() is None and time.monotonic() < deadline:
 				time.sleep(0.1)
 			self.assertEqual(read(out).count("ran"), 1)
 			self.assertIsNone(watcher.poll())
 		finally:
 			watcher.kill()
-			watcher.wait(timeout=5)
+			watcher.wait(timeout=25)
 		time.sleep(0.5)
 		g2 = sleeper()
 		P.run("after-demo", "--pid", g2.pid, "true")
@@ -74,7 +74,7 @@ class AgentFinished(base.AgentFinished):
 		write(P.p("docs/agent-status/j4.md"), "- x\nSTATUS: DONE\n")
 		P.run("status-all")
 		self.assertIn("no active file locks", P.run("file-locks").stdout, "M8: the claim of the finished agent stayed")
-		r = P.run("proc-wait", timeout=30)
+		r = P.run("proc-wait", timeout=150)
 		self.assertIn("AGENT j4 DONE", r.stdout, "M6: " + r.stdout)
 		r = P.run("agent-done", "j4", "--tokens", "1000", "--model", "m", "--kind", "x")
 		self.assertEqual(r.returncode, 0, r.stderr)
@@ -95,16 +95,16 @@ class AgentEnd(base.AgentEnd):
 	def test_proc_wait(self):
 		"""proc-wait ends an agent with a final STATUS line like the other paths and announces it once."""
 		self.close_status()
-		self.assertIn("AGENT job-x DONE (status file)", self.P.run("proc-wait", timeout=30).stdout)
+		self.assertIn("AGENT job-x DONE (status file)", self.P.run("proc-wait", timeout=150).stdout)
 		self.assertEqual(self.seen(), [("status file", None, None)])
 		self.assertEqual(self.claims(), [])
-		self.assertIn("nothing to watch", self.P.run("proc-wait", timeout=30).stdout)
+		self.assertIn("nothing to watch", self.P.run("proc-wait", timeout=150).stdout)
 		self.assertEqual(len(self.events()), 1)
 
 	def test_orphan(self):
 		"""An agent whose session is gone: ended + orphaned, claims released, folder kept, no event until it really ends."""
 		self.orphan()
-		out = self.P.run("proc-wait", timeout=30).stdout
+		out = self.P.run("proc-wait", timeout=150).stdout
 		self.assertIn("AGENT job-x ORPHANED", out)
 		e = self.entry()
 		self.assertTrue(e["orphaned"] and e["ended"])
@@ -167,7 +167,7 @@ class AgentEnd(base.AgentEnd):
 		self.close_status()
 		cmd = [sys.executable, "-I", os.path.join(self.P.kit, "master.py"), "status-all"]
 		ps = [subprocess.Popen(cmd, cwd=self.P.root, env=self.P.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(5)]
-		self.assertEqual([p.wait(timeout=60) for p in ps], [0] * 5)
+		self.assertEqual([p.wait(timeout=300) for p in ps], [0] * 5)
 		self.assertEqual(self.seen(), [("status file", None, None)])
 
 

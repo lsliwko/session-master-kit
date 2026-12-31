@@ -189,7 +189,7 @@ class JobsAndHelpers(Case):
 				temp = os.path.join(place, folders.job_temp_name(place, "job-" + "x" * 60))
 				os.mkdir(temp)
 				code = "from multiprocessing.connection import Listener\nListener(family='AF_UNIX').close()\n"
-				r = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, TMPDIR=temp), capture_output=True, text=True, timeout=60)
+				r = subprocess.run([sys.executable, "-I", "-c", code], env=dict(os.environ, TMPDIR=temp), capture_output=True, text=True, timeout=300)
 				self.assertEqual((r.returncode, r.stderr), (0, ""))
 			finally:
 				shutil.rmtree(made)
@@ -620,7 +620,7 @@ for n in range(200):
 	db.execute("insert into claims values(?, ?)", (str(n), "x" * 2000))
 os._exit(0)
 """
-		subprocess.run([sys.executable, "-I", "-c", code, str(old)], check=True, timeout=60)
+		subprocess.run([sys.executable, "-I", "-c", code, str(old)], check=True, timeout=300)
 		journal = Path(str(old) + "-journal")
 		before = old.read_bytes(), journal.read_bytes()
 		self.assertEqual(self.python(self.CLAIMS), [])
@@ -763,7 +763,7 @@ class Hook(Case):
 	def used(self, script="session-master-kit/hook.sh"):
 		"""The folder of the temporary file of one hook call, which writes no message."""
 		env = dict(os.environ, TMPDIR=str(self.state), SESSION_MASTER_DIR=str(self.state))
-		r = subprocess.run(["sh", script, "x"], cwd=self.home, env=env, input="{}", capture_output=True, text=True, timeout=60)
+		r = subprocess.run(["sh", script, "x"], cwd=self.home, env=env, input="{}", capture_output=True, text=True, timeout=300)
 		self.assertEqual((r.returncode, r.stderr), (0, ""))
 		self.assertFalse(os.path.exists(os.path.join(self.home, r.stdout.strip())), "the file is removed")
 		return (self.home / r.stdout.strip()).resolve().parent

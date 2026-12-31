@@ -66,6 +66,10 @@ _MEMO = {"lock": threading.Lock(), "at": 0.0, "snap": None, "writes": 0, "live_l
 _STATS = {"last": None, "other": None, "epoch": 0, "live": None, "busy": threading.Lock(), "views": None, "views_busy": threading.Lock()}
 
 
+QUESTIONS_MAX_AGE_S = 15.0
+_QUESTIONS = {"lock": threading.Lock(), "kept": None}	# kept = (state of the files, time, rows) of _question_snapshot
+
+
 class ApiError(Exception):
 	"""An API failure: HTTP status, machine-readable code and a message for people."""
 
@@ -137,12 +141,18 @@ def _retire_snapshots():
 	_MEMO["writes"] = snapshot_cache.invalidate_sources()
 
 
+def _ledger_paths():
+	"""The files that hold the tasks and questions. The lists are written from the ledger after every save: they count only without it."""
+	from smk.ledger import question_topics
+	ledger = shared.ledger.ledger_path()
+	lists = () if os.path.exists(ledger) else (shared.ledger.q_path(), shared.ledger.t_path())
+	return ledger, *lists, for_master(question_topics, shared.submod).state_path()
+
+
 def _check_ledger():
 	"""Discard both snapshots after a CLI write. Called with the memo lock held, before starting a read."""
 	plugin = os.path.join(shared.M.STATE, "plugins", "task_progress")
-	from smk.ledger import question_topics
-	stamp = snapshot_cache._file_sig(shared.ledger.ledger_path(), shared.ledger.q_path(), shared.ledger.t_path(),
-	                               for_master(question_topics, shared.submod).state_path(), shared.M.PROCS,
+	stamp = snapshot_cache._file_sig(*_ledger_paths(), shared.M.PROCS,
 	                               os.path.join(plugin, "reconcile.json"), os.path.join(shared.M.STATE, "observations"),
 	                               os.path.join(shared.M.STATE, "recurring-nudges.json"))
 	projects = shared.refresh_projects()
@@ -208,11 +218,47 @@ def _live_snapshot():
 			return snap
 
 
-def _invalidate():
-	"""Drop the reused snapshots after a write so the next read shows the change."""
+def _question_snapshot():
+	"""The question rows alone, reused while the ledger is unchanged: a saved answer is shown without waiting for the tasks, the agents
+	or the statistics. Requests that come together share one collection. Older than QUESTIONS_MAX_AGE_S, the rows are served once
+	more while the next ones are made: what they say about waiting tasks depends on the clock and on running jobs."""
+	with _MEMO["lock"]:
+		_check_ledger()
+	state = shared.M.PROJECTS and shared.M.PROJECTS.rows, snapshot_cache._file_sig(*_ledger_paths())
+	kept = _QUESTIONS["kept"]
+	if kept and kept[0] == state:
+		if time.monotonic() - kept[1] >= QUESTIONS_MAX_AGE_S and _QUESTIONS["lock"].acquire(blocking=False):
+			try:
+				threading.Thread(target=_renew_questions, args=(state,), daemon=True).start()
+			except RuntimeError:
+				_QUESTIONS["lock"].release()
+		return kept[2]
+	with perf.locked(_QUESTIONS["lock"]):
+		kept = _QUESTIONS["kept"]
+		state = state[0], snapshot_cache._file_sig(*_ledger_paths())	# taken before the read: a write in between makes the next call read again
+		if not kept or kept[0] != state:
+			kept = _QUESTIONS["kept"] = state, time.monotonic(), snapshot_live.question_snapshot()
+		return kept[2]
+
+
+def _renew_questions(state):
+	"""Make the rows of STATE again in the background; the caller has taken the lock."""
+	try:
+		_QUESTIONS["kept"] = state, time.monotonic(), snapshot_live.question_snapshot()
+	except Exception as ex:	# the next request makes them itself and reports the fault
+		internal_error("questions", ex)
+		_QUESTIONS["kept"] = None
+	finally:
+		_QUESTIONS["lock"].release()
+
+
+def _invalidate(stats=True):
+	"""Drop the reused snapshots after a write so the next read shows the change. STATS: the finished statistics too."""
 	with _MEMO["lock"]:
 		_retire_snapshots()
-		_drop_stats()
+		_QUESTIONS["kept"] = None
+		if stats:
+			_drop_stats()
 
 
 def _drop_stats():

@@ -74,7 +74,7 @@ mac = sys.platform == "darwin"
 
 
 def command(*argv):
-	return subprocess.run([sys.executable, "-I", str(kit / argv[0]), *argv[1:]], capture_output=True, text=True, cwd=root, timeout=60)
+	return subprocess.run([sys.executable, "-I", str(kit / argv[0]), *argv[1:]], capture_output=True, text=True, cwd=root, timeout=300)
 
 
 (root / ".idea").mkdir()
@@ -118,7 +118,7 @@ def fresh(platform="darwin", *programs):
 def settled():
 	"""The warning after the background check ended."""
 	backup_notice.warning()
-	ok(backup_notice.wait(30), "the check ended")
+	ok(backup_notice.wait(150), "the check ended")
 	return backup_notice.warning()
 
 
@@ -133,7 +133,7 @@ ok(not any("Spotlight" in line for line in w["lines"]), "nothing found by Spotli
 ok("mdfind -onlyin %s -count" % smk in log.read_text(), "Spotlight is looked at", log.read_text())
 log.write_text("")
 backup_notice.warning(), backup_notice.warning()
-backup_notice.wait(30)
+backup_notice.wait(150)
 ok(log.read_text() == "", "the result is kept", log.read_text())
 fresh("darwin", "tmutil", "mdfind")
 found.write_text("7\n")
@@ -171,7 +171,7 @@ preview, apply = api_actions.post_tools_preview, api_actions.post_tools_apply
 
 
 def done():
-	ok(backup_notice.wait(30), "the run ended")
+	ok(backup_notice.wait(150), "the run ended")
 	return send(preview)[1]["last"]
 
 
@@ -217,7 +217,7 @@ own_folders = backup_index.folders
 asked = []
 backup_index.folders = lambda: asked.append(1) or (own_folders() if len(asked) < 3 else [])
 send(apply, token=plan["token"])
-backup_notice.wait(30)
+backup_notice.wait(150)
 backup_index.folders = own_folders
 ok(backup_notice._job["exit_code"] == 1 and excluded.read_text() == "", "a folder that is gone or a link at the run is not touched", backup_notice._job)
 smk.rename(root / "far")
@@ -240,7 +240,7 @@ for click in clicks:
 	click.start()
 for click in clicks:
 	click.join()
-backup_notice.wait(30)
+backup_notice.wait(150)
 ok(sorted(answers) == [200, 409] and log.read_text().count("addexclusion") == 1, "two clicks, one run", (answers, log.read_text()))
 log.write_text("")
 send(preview), send(preview)

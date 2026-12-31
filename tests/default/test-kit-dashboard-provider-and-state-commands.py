@@ -60,7 +60,9 @@ class DashboardCommands(unittest.TestCase):
 		redirect = contextlib.redirect_stdout(self.out)
 		redirect.__enter__()
 		self.addCleanup(redirect.__exit__, None, None, None)
-		for target, name, value in ((D, "_master_env", Mock(return_value=({}, {}))), (D.subprocess, "run", Mock())):
+		from smk.dashboard import actions_questions
+		for target, name, value in ((D, "_master_env", Mock(return_value=({}, {}))), (D.subprocess, "run", Mock()),
+		                            (actions_questions, "_run_writer", lambda argv, payload, env, ticket: D.subprocess.run(argv, input=payload))):
 			p = patch.object(target, name, value)
 			p.start()
 			self.addCleanup(p.stop)

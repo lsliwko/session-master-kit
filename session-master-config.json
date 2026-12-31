@@ -29,6 +29,10 @@
 	// Bash commands only the master may run: list of regular expressions matched against the command line.
 	// master_only_commands: ["tools/build\\.sh", "tools/deploy\\.sh", "npm run (dev|start)"],
 
+	// Shell commands the user allows the claimed master although a check of the kit refuses them: list of regular expressions, each for the
+	// whole command. Never for agents; never opens the master lock. Read from session-master-kit/ only. Default: none.
+	// guard_whitelist: ["cd /srv/app && \\./publish\\.sh( --dry-run)?"],
+
 	// Text that, when it appears in a master-only command, tells the block message how to opt in ("allowed with ..."). Default: none.
 	// private_marker: "BUILD_DIR=",
 
@@ -60,7 +64,7 @@
 	// --context-reason. A joint review that overran (compacted, or ended at its limit) never passes and is queued again in two parts;
 	// repeat_on_overrun: false switches the repeat off.
 	// Which providers review is set in the dashboard: Model Limits, "Use for reviews" per provider.
-	// Added projects switch joint reviews with projects.KEY.batch.review; batch.review_group (8), batch.review_max_kb (300) and
+	// Added projects switch joint reviews with projects.KEY.batch.review; batch.review_group (4), batch.review_max_kb (300) and
 	// batch.review_max_files (100) bound one joint review.
 	reviews: { repeat_on_overrun: true },
 

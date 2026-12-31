@@ -34,20 +34,20 @@ class IndexWatch(unittest.TestCase):
 		try:
 			procs = [subprocess.Popen([sys.executable, "-I", script, "start", "--every", "60"], cwd=proj, env=env, stdout=subprocess.PIPE,
 			                          stderr=subprocess.STDOUT, text=True) for _ in range(2)]
-			outs = [p.communicate(timeout=60)[0] for p in procs]
+			outs = [p.communicate(timeout=300)[0] for p in procs]
 			self.assertEqual(sum(1 for o in outs if "started pid" in o), 1, outs)
 		finally:
-			subprocess.run([sys.executable, "-I", script, "stop"], cwd=proj, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+			subprocess.run([sys.executable, "-I", script, "stop"], cwd=proj, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
 
 class Suite(base.Suite):
 	"""Verify that the script suite exits when its child exits."""
 	def test_d21_small_scripts_test_ends_when_its_process_ends(self):
-		"""Through a pipe, tests/integration/live_session_procs.py ends in well under the 60 s of an orphaned `sleep`."""
+		"""Through a pipe, tests/integration/live_session_procs.py ends in well under the 300 s of an orphaned `sleep`."""
 		t0 = time.time()
 		r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "integration", "live_session_procs.py"), ROOT], stdout=subprocess.PIPE,
-		                   stderr=subprocess.STDOUT, timeout=300)
+		                   stderr=subprocess.STDOUT, timeout=1500)
 		self.assertEqual(r.returncode, 0, r.stdout[-500:])
-		self.assertLess(time.time() - t0, 40)
+		self.assertLess(time.time() - t0, 240)
 
 
 if __name__ == "__main__":

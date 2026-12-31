@@ -411,7 +411,7 @@ class Branches(unittest.TestCase):
 				self.assertEqual(child.stdout.readline(), b"ready\n")
 				self.assertIn(child.pid, PC._agent_run_pids(token))
 				PC.kill_agent_children(token)
-				self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+				self.assertEqual(child.wait(timeout=25), -signal.SIGKILL)
 			finally:
 				if child.poll() is None:
 					child.kill()
@@ -707,7 +707,7 @@ class OsHelpers(unittest.TestCase):
 		p = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
 		try:
 			PC.stop_process(p.pid)
-			self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
+			self.assertEqual(p.wait(timeout=50), -signal.SIGTERM)
 		finally:
 			p.kill()
 			p.wait()
@@ -727,7 +727,7 @@ class OsHelpers(unittest.TestCase):
 		finally:
 			if p.poll() is None:	# reaps the zombie; Python 3.8's kill() would signal it without polling first
 				p.kill()
-		self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
+		self.assertEqual(p.wait(timeout=50), -signal.SIGTERM)
 
 	def test_pid_zombie_without_proc_or_ps(self):
 		"""No /proc and no ps = unknown (callers fail closed); Windows has no zombies."""
@@ -970,7 +970,7 @@ class WindowsLocks(unittest.TestCase):
 			if answer == "wait":
 				cancelled.clear()
 				waiting.set()
-				self.assertTrue(cancelled.wait(20))
+				self.assertTrue(cancelled.wait(100))
 				waiting.clear()
 				answer = 995
 			error[0] = 0 if answer is True else answer

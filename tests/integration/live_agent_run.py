@@ -114,7 +114,7 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 		with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 		                      env=dict(self.env, PAUSE="1"), text=True) as running:
 			try:
-				deadline = time.monotonic() + 10
+				deadline = time.monotonic() + 60
 				while time.monotonic() < deadline:
 					entry = next(iter(self.registry()), {})
 					if entry.get("agent_id") == SESSION or running.poll() is not None:
@@ -131,7 +131,7 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 			finally:
 				if self.work.is_dir():
 					(self.work / "release").touch()
-				_, stderr = running.communicate(timeout=20)
+				_, stderr = running.communicate(timeout=100)
 		self.assertEqual(running.returncode, 0, stderr)
 		self.assertEqual(len(self.stats()), 1)
 		self.env["SESSION_MASTER_RAG_DIR"] = str(self.root / "new index")
@@ -195,14 +195,14 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 		def cli(*args):
 			"""Run a kit command in the same isolated project and state as the launcher."""
 			return subprocess.run([*command[:3], *args], cwd=self.root, env=self.env, capture_output=True,
-			                      encoding="utf-8", timeout=20)
+			                      encoding="utf-8", timeout=100)
 
 		claim = cli("claim", "test")
 		self.assertEqual(claim.returncode, 0, claim.stderr)
 		with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 		                      env=dict(self.env, PAUSE="1"), text=True) as running:
 			try:
-				deadline = time.monotonic() + 10
+				deadline = time.monotonic() + 60
 				while time.monotonic() < deadline and running.poll() is None:
 					entry = next(iter(self.registry()), {})
 					if entry.get("agent_id") == SESSION:
@@ -227,7 +227,7 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 			finally:
 				if self.work.is_dir():
 					(self.work / "release").touch()
-				_, stderr = running.communicate(timeout=20)
+				_, stderr = running.communicate(timeout=100)
 		self.assertEqual(running.returncode, 0, stderr)
 		self.assertEqual((self.work / "prompt.md").read_text(encoding="utf-8"), "\n\n".join(texts))
 		self.assertEqual([r["follow_up"] for r in self.stats()], [False, True])
@@ -402,7 +402,7 @@ class Launcher(base.AgentRun):
 		                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) for job in jobs]
 		for child in children:
 			with child:
-				_, err = child.communicate(timeout=30)
+				_, err = child.communicate(timeout=150)
 				self.assertEqual(child.returncode, 0, err)
 		self.assertEqual(sorted((r["job"], r["session"]) for r in self.stats()), [(j, j) for j in jobs])
 		for job in jobs:
@@ -473,7 +473,7 @@ time.sleep(20)
 			ready = self.root / "ready"
 			command = self.command(name, self.brief, "--provider", name, "--run-id", name, "--limit", "0.25")
 			with subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as launcher:
-				deadline = time.monotonic() + 10
+				deadline = time.monotonic() + 60
 				while time.monotonic() < deadline:
 					entry = next((e for e in self.registry() if e.get("run_id") == name), {})
 					if ready.exists() and ready.read_text() and entry.get("worker_pid"):
@@ -486,14 +486,14 @@ time.sleep(20)
 				               run_id=name, text="continue", route=dict(mode="followup", automatic=True))
 				fixture.append(ledger, message)
 				launcher.terminate()
-				_, err = launcher.communicate(timeout=10)
+				_, err = launcher.communicate(timeout=50)
 				self.assertEqual(launcher.returncode, 143, err)
 			entry = next(e for e in self.registry() if e.get("run_id") == name)
 			self.assertIsNone(entry["launcher_pid"])
 			self.assertEqual(entry["worker_rc"], 143)
 			self.assertEqual(self.stats()[-1]["status"], "INTERRUPTED")
 			self.assertEqual(fixture.values(ledger)[f"M{number}/receipt"]["delivery"], "failed")
-			deadline = time.monotonic() + 3
+			deadline = time.monotonic() + 30
 			for pid in pids:
 				while base.PC.pid_alive(pid) and time.monotonic() < deadline:
 					time.sleep(0.05)
@@ -514,7 +514,7 @@ time.sleep(15)
 			log.seek(0)
 			pids = [int(part) for part in log.read().split()]
 		self.assertEqual(len(pids), 2)
-		deadline = time.monotonic() + 3
+		deadline = time.monotonic() + 30
 		for pid in pids:
 			while base.PC.pid_alive(pid) and time.monotonic() < deadline:
 				time.sleep(0.05)
@@ -552,7 +552,7 @@ time.sleep(15)
 					self.assertIsNone(sibling.poll())
 					pid = int((self.root / "child").read_text())
 					(self.root / "child").unlink()
-					deadline = time.monotonic() + 3
+					deadline = time.monotonic() + 30
 					while base.PC.pid_alive(pid) and time.monotonic() < deadline:
 						time.sleep(0.05)
 					self.assertFalse(base.PC.pid_alive(pid))

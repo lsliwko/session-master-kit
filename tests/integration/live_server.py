@@ -33,7 +33,7 @@ ENV.update(SESSION_MASTER_DIR=STATE, SESSION_MASTER_PROJECT_DIR=PROJ, CLAUDE_PRO
 ok = tkit.ok
 
 
-def run(*args, timeout=180):
+def run(*args, timeout=900):
 	"""master.py ARGS as a client."""
 	return subprocess.run([sys.executable, "-I", MASTER, *args], env=ENV, cwd=PROJ, capture_output=True, text=True, timeout=timeout,
 	                      stdin=subprocess.DEVNULL)
@@ -42,7 +42,7 @@ def run(*args, timeout=180):
 def server(*args):
 	"""kit_cli.py server ARGS."""
 	return subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, *args], env=ENV, cwd=PROJ, capture_output=True, text=True,
-	                      timeout=120, stdin=subprocess.DEVNULL)
+	                      timeout=600, stdin=subprocess.DEVNULL)
 
 
 def record():
@@ -74,7 +74,7 @@ def kill(pid):
 	if TMP not in (tkit.load("platform_compat").command_line_of(int(pid)) or ""):	# not (or no longer) this test's server
 		return False
 	return subprocess.run([sys.executable, "-I", "-c", "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGKILL)", str(int(pid))],
-	                      capture_output=True, timeout=30, stdin=subprocess.DEVNULL).returncode == 0
+	                      capture_output=True, timeout=150, stdin=subprocess.DEVNULL).returncode == 0
 
 
 def cleanup():
@@ -92,7 +92,7 @@ def cleanup():
 atexit.register(cleanup)
 
 r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; print(master.STATE)", KIT], env=ENV,
-                   cwd=PROJ, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                   cwd=PROJ, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
 if os.path.realpath(r.stdout.strip()) != os.path.realpath(STATE):
 	sys.exit("ABORT: the kit would use %r, not the test's state folder %s %s" % (r.stdout.strip(), STATE, r.stderr[-300:]))
 r = run("claim", "srv-master")
@@ -137,7 +137,8 @@ w = threading.Thread(target=writer)
 w.start()
 kills = 0
 try:
-	for _ in range(6):
+	end = time.monotonic() + 900
+	while (kills < 4 or len(confirmed) + len(queued) < 8) and time.monotonic() < end:
 		time.sleep(2.5)
 		pid = record().get("pid")
 		if pid:
@@ -174,8 +175,8 @@ ok(len(logs) <= 20, "start logs kept: %d" % len(logs))
 server("--stop")
 FRESH = dict(ENV, SESSION_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"), CLAUDE_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"))
 r = subprocess.run([sys.executable, "-I", MASTER, "t-add", "--title", "first write", "details"], env=FRESH, cwd=PROJ, capture_output=True,
-                   text=True, timeout=180, stdin=subprocess.DEVNULL)
+                   text=True, timeout=900, stdin=subprocess.DEVNULL)
 ok(r.returncode == 0 and [t for t in titles() if t[0] == "first write"], "first write without a state folder: rc %d %s" % (r.returncode, r.stderr[-300:]))
-subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, "--stop"], env=FRESH, cwd=PROJ, capture_output=True, timeout=120,
+subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, "--stop"], env=FRESH, cwd=PROJ, capture_output=True, timeout=600,
                stdin=subprocess.DEVNULL)
 sys.exit(1 if tkit.failures() else 0)

@@ -51,7 +51,7 @@ const tip = t => (p.taskRows(Object.assign({tokens_total: 5, tokens_source: 'led
 print({text: [fmt(1.2, ['a', 'b']), fmt(0, ['a']), fmt(0, []), fmt(2)], both: tip({tokens_est_usd: 1.2, tokens_unpriced: ['a']}),
   only: tip({tokens_est_usd: 0, tokens_unpriced: ['a']}), none: tip({tokens_est_usd: 0})});"""
         out = subprocess.run(["node", "-", str(ASSETS / "app.js")], input=PANEL_TEST.HARNESS + script,
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, timeout=150)
         self.assertEqual(out.returncode, 0, out.stderr)
         got = json.loads(out.stdout)
         self.assertEqual(got["text"], ["$1.20 + no price: a, b", "no price: a", "$0.00", "$2.00"])

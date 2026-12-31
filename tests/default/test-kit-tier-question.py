@@ -41,7 +41,7 @@ ENV.pop("MASTER_TASK_PROJECT", None)
 def run(*args, **env):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(PR, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(ENV, **env), cwd=PR, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(ENV, **env), cwd=PR, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

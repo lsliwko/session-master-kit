@@ -38,7 +38,7 @@ class OllamaHostTest(base.OllamaHostTest):
 		def slow_answer(url, timeout):
 			"""Answer only after RELEASE is set."""
 			calls.append(url)
-			release.wait(10)
+			release.wait(50)
 			return "available", ["new:1b"]
 
 		real = P._probe_ollama_url
@@ -48,7 +48,7 @@ class OllamaHostTest(base.OllamaHostTest):
 			self.assertEqual(P.probe_ollama_models(), ("unavailable", []))
 			self.assertEqual(P.probe_ollama_models(), ("unavailable", []))
 			release.set()
-			for _ in range(500):
+			for _ in range(2500):
 				if P._OLLAMA_PROBE_CACHE[url][0]:
 					break
 				threading.Event().wait(0.01)

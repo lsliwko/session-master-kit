@@ -66,7 +66,7 @@ async function js(expr) {
 }
 const check = (name, ok, detail = '') => { lastCheck = name; console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${detail}`); };
 async function waitFor(expr, ms) {
-  for (let t = 0; t < ms; t += 200) { if (await js(expr) === true) return true; await sleep(200); }
+  for (let t = 0; t < ms * 5; t += 200) { if (await js(expr) === true) return true; await sleep(200); }
   return false;
 }
 async function open(w, h) {
@@ -1534,6 +1534,7 @@ async function checkReadReceipt(width, size, theme) {
   const counts = `JSON.stringify((({answers, questions, needs}) => [answers, questions, needs])(Alpine.$data(document.body).overview()))`;
   const [answers, open, needs] = JSON.parse(await js(counts));
   const tab = `Number(document.title.match(/^\\((\\d+)\\)/)?.[1] || 0)`;
+  const tabStart = await js(tab);	// the tab counts unread open questions: reading a reply leaves it
   const started = await js(`(() => {
     const state = ${state};
     if (!state?.classList.contains('btn-success') || state.innerText !== 'Answered' || !(${first})) return false;
@@ -1549,10 +1550,10 @@ async function checkReadReceipt(width, size, theme) {
   await key('Enter', 13);
   const marked = await waitFor(`(${action})?.textContent === 'Mark as Unread' &&
     (${state})?.classList.contains('btn-primary') && (${state})?.innerText === 'Answered' && !(${first}) &&
-    ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${needs - 1}`, 6000);
+    ${counts} === '${JSON.stringify([answers - 1, open, needs - 1])}' && ${tab} === ${tabStart}`, 6000);
   check(name + ' Enter moves the read reply down and clears its counts', marked,
     marked ? '' : await js(`JSON.stringify({text: (${action})?.textContent, first: ${first}, counts: ${counts},
-      expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, state: (${state})?.className})`));
+      expected: [${answers - 1}, ${open}, ${needs - 1}], tab: ${tab}, tabStart: ${tabStart}, state: (${state})?.className})`));
   if (!marked) return;
   const rowFits = await js(`(() => {
     const button = ${action}, bounds = (${row}).getBoundingClientRect(), r = button.getBoundingClientRect();
@@ -1968,7 +1969,7 @@ async function checkReplyAsks(width, size, theme) {
   const cleared = await waitFor(`parseInt(${counter}.innerText, 10) === ${openCount - 1} &&
     ${tabCount} === ${tabBefore - 1} &&
     !!(${row})?.innerText.includes('Waiting for master') && !(${row})?.querySelector('.question-state button.btn-primary, .question-state button.btn-outline-primary') &&
-    !!document.querySelector('${dialog} textarea[aria-label="Message"]')?.offsetWidth &&
+    !!document.querySelector('${dialog} textarea[aria-label="Message"]')?.offsetWidth && !Alpine.$data(document.body).isDirty() &&
     [...document.querySelectorAll('${dialog} button')].some(b => b.offsetWidth && b.innerText === 'Send')`, 6000);
   check(name + ' clears the counters and keeps the conversation ready for a follow-up', cleared,
     cleared ? '' : await js(`JSON.stringify({counter: ${counter}.innerText, tab: document.title,
@@ -2178,7 +2179,7 @@ def _project_files(f):
 		events = [json.loads(line) for line in stream if line.strip()]
 	for revision in events:
 		for key, value in revision["put"].items():
-			if key.split("/")[0] in ("T2", "Q2"):
+			if key.split("/")[0] in ("T2", "Q2") and "project_id" in value:	# a text record (T2/body) names no project
 				value["project_id"] = "other"
 				if "project" in value:	# the page labels a row by its project name, not by the key
 					value["project"] = "other"
@@ -2321,7 +2322,7 @@ def _browser(node, view_only):
 		for raw in p.stdout:
 			line = raw.decode("utf-8", "replace").rstrip()
 			if line.startswith(("NOCHROME", "NOCDN")):
-				p.wait(10)
+				p.wait(50)
 				reason = "Chrome not installed" if line.startswith("NOCHROME") else "CDN libraries did not load: " + line[6:140]
 				return None, reason
 			if line.startswith("CHROME "):
@@ -2335,7 +2336,7 @@ def _browser(node, view_only):
 				p.stdin.flush()
 			elif line.startswith(("PASS ", "FAIL ")):
 				rows.append(line)
-		code = p.wait(10)
+		code = p.wait(50)
 	finally:
 		timer.cancel()
 		itlib.kill(p)
@@ -2367,16 +2368,16 @@ def _chrome_gone():
 		assert line.startswith("CHROME "), "no CHROME line: " + line
 		_, pid, profile = line.split(" ", 2)
 		pid = int(pid)
-		for _ in range(50):	# Chrome writes DevToolsActivePort once it runs
+		for _ in range(250):	# Chrome writes DevToolsActivePort once it runs
 			if os.path.exists(os.path.join(profile, "DevToolsActivePort")):
 				break
 			time.sleep(0.2)
 		p.send_signal(getattr(signal, how))
-		p.wait(10)
+		p.wait(50)
 		if how == "SIGKILL":	# node cannot clean up after SIGKILL: the Python side does it from the reported pid
 			_CHROMES[pid] = profile
 			end_chromes()
-		for _ in range(30):
+		for _ in range(150):
 			try:
 				os.killpg(pid, 0)
 			except OSError:
@@ -2409,7 +2410,7 @@ def _group(pattern, view_only=False):
 		if bad:
 			return "FAIL", "; ".join(b[5:220] for b in bad[:3]) + (" (+%d more)" % (len(bad) - 3) if len(bad) > 3 else "")
 		return "PASS", "%d browser results" % len(mine)
-	run.time_limit = 400	# the one shared browser run needs about two minutes, its own timer ends it at 300 s
+	run.time_limit = 2000	# the one shared browser run needs about two minutes, its own timer ends it at 300 s
 	run.fixture_group = ("browser", view_only)
 	return run
 

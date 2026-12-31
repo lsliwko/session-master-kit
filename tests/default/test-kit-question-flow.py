@@ -252,7 +252,7 @@ class QuestionFlow(unittest.TestCase):
 				for step in steps:
 					self.assertTrue(self.do(step, n), step)
 				row = self.row(n)
-				self.assertEqual([row[key] for key in ("turn", "answer_handled", "master_replied", "rank")], ["closed", False, False, [5, 5]])
+				self.assertEqual([row[key] for key in ("turn", "answer_handled", "master_replied", "rank")], ["closed", False, False, [4, 4]])
 
 	def test_wait_after_handling(self):
 		"""A receipt is for one answer. A later follow-up still waits, even after a close."""
@@ -260,7 +260,7 @@ class QuestionFlow(unittest.TestCase):
 		self.assertTrue(self.do("answer", n))
 		self.master_reads(n)
 		self.handled(n)
-		for action, handled, ranks in ((None, True, [3, 4]), ("followup", False, [5, 5]), ("close", False, [5, 5])):
+		for action, handled, ranks in ((None, True, [3, 5]), ("followup", False, [4, 4]), ("close", False, [4, 4])):
 			if action:
 				self.assertTrue(self.do(action, n))
 			row = self.row(n)
@@ -438,12 +438,12 @@ class QuestionFlow(unittest.TestCase):
 			for n in (answered, acted):
 				self.user("answer", n)
 			self.handled(acted)
-		classes = {green: 1, choice: 1, fresh: 2, seen: 2, unread: 3, opened: 4, done: 4,
-		           waiting: 5, new: 5, answered: 5, closed: 6, acted: 3}
+		classes = {green: 1, choice: 1, fresh: 2, seen: 2, unread: 3, opened: 5, done: 5,
+		           waiting: 4, new: 4, answered: 4, closed: 6, acted: 3}
 		rows = self.rows()
 		self.assertEqual({n: self.place(rows[n]) for n in classes}, classes)
-		self.assertEqual(self.order(classes), [choice, green, seen, fresh, acted, unread, done, opened, answered, new, waiting, closed])
-		self.assertEqual([rows[n]["rank"] for n in (green, choice, fresh)], [[1, 4], [1, 2], [2, 2]])
+		self.assertEqual(self.order(classes), [choice, green, seen, fresh, acted, unread, answered, new, waiting, done, opened, closed])
+		self.assertEqual([rows[n]["rank"] for n in (green, choice, fresh)], [[1, 5], [1, 2], [2, 2]])
 
 	def test_place_after_each_change(self):
 		"""One question through every status change between a read and a waiting neighbour; other events move nothing."""
@@ -456,17 +456,17 @@ class QuestionFlow(unittest.TestCase):
 		with self.at(3):
 			waiting = self.new("author")
 		ids = (read, n, waiting)
-		self.assertEqual((self.order(ids), self.rows()[n]["status_at"]), ([read, waiting, n], "2026-01-02T10:02:00Z"))
+		self.assertEqual((self.order(ids), self.rows()[n]["status_at"]), ([waiting, n, read], "2026-01-02T10:02:00Z"))
 		steps = (
-			("reply", 4, 1, [n, read, waiting]),
-			("open", 4, 4, [n, read, waiting]),
-			("followup", 6, 5, [read, n, waiting]),
-			("reply_ask", 7, 1, [n, read, waiting]),
-			("answer", 8, 5, [read, n, waiting]),
-			("handled", 9, 3, [n, read, waiting]),
-			("reply", 10, 1, [n, read, waiting]),
-			("close", 11, 6, [read, waiting, n]),
-			("ask_again_bare", 12, 2, [n, read, waiting]),
+			("reply", 4, 1, [n, waiting, read]),
+			("open", 4, 5, [waiting, n, read]),
+			("followup", 6, 4, [n, waiting, read]),
+			("reply_ask", 7, 1, [n, waiting, read]),
+			("answer", 8, 4, [n, waiting, read]),
+			("handled", 9, 3, [n, waiting, read]),
+			("reply", 10, 1, [n, waiting, read]),
+			("close", 11, 6, [waiting, read, n]),
+			("ask_again_bare", 12, 2, [n, waiting, read]),
 		)
 		for minute, (action, changed, place, order) in enumerate(steps, 4):
 			with self.subTest(step=action), self.at(minute):
@@ -481,18 +481,19 @@ class QuestionFlow(unittest.TestCase):
 				row = self.rows()[n]
 				self.assertEqual((self.order(ids), self.place(row), row["status_at"]), (order, place, f"2026-01-02T10:{changed:02d}:00Z"))
 		changes = {
-			"read": lambda: self.ledger.set_question_read(n, True),
-			"unread": lambda: self.ledger.set_question_read(n, False),
+			"read": lambda: self.ledger.set_question_read(n, True), "unread": lambda: self.ledger.set_question_read(n, False),
 			"bookmark": lambda: self.ledger.set_question_bookmark(n, True),
 			"title": lambda: self.ledger.set_question_title(n, "Another title", self.thread(n)["revision"]),
 			"topic": lambda: self.ledger.chat_write("set", n, topic="Other topic", revision=self.thread(n)["revision"]),
 			"script": lambda: self.script_result(n),
+			"note": lambda: self.ledger.q_message(n, "One more line."),
 			"edit": lambda: self.ledger.q_edit(n, text="Corrected: (a) yes (b) no"),
+			"asked": lambda: self.ledger.q_asked(n),
 		}
-		for name, change in changes.items():
-			with self.subTest(event=name), self.at(50):
+		for minute, (name, change) in enumerate(changes.items(), 50):
+			with self.subTest(event=name), self.at(minute):
 				change()
-				self.assertEqual(self.rows()[n]["status_at"], "2026-01-02T10:12:00Z")
+				self.assertEqual(((row := self.rows()[n])["status_at"], f"10:{minute}:00Z" in row["asked"]), ("2026-01-02T10:12:00Z", name in ("script", "note", "edit", "asked")))
 
 	def test_status_time_of_older_records(self):
 		"""A record without a time takes the date it has, else the earlier time stays."""
@@ -500,25 +501,23 @@ class QuestionFlow(unittest.TestCase):
 			add = {"kind": "q", "id": 1, "event": "add", "title": "T", "text": "Q", "ts": "2026-01-01T00:00:00Z"}
 			return self.ledger.question_threads([add, *({"kind": "q", "id": 1, **ev} for ev in events)])[1]["status_at"]
 		self.assertEqual(status({"event": "reply", "text": "r", "date": "2026-02-02"}), "2026-02-02")
-		self.assertEqual(status({"event": "reply", "text": "r"}), "2026-01-01T00:00:00Z")
-		self.assertEqual(status({"event": "handled"}), "2026-01-01T00:00:00Z")
-		for event in ("edit",):
-			self.assertEqual(status({"event": event, "text": "x", "ts": "2026-03-03T00:00:00Z"}), "2026-01-01T00:00:00Z", event)
+		for event in ({"event": "reply", "text": "r"}, {"event": "handled"}, {"event": "edit", "text": "x", "ts": "2026-03-03T00:00:00Z"}):
+			self.assertEqual(status(event), "2026-01-01T00:00:00Z", event)
 
 	def test_class_of_a_row(self):
-		"""The badge "not handled yet" is class 5 in every turn; an unread approval question that waits for the user is class 2."""
+		"""The badge "not handled yet" is class 4 in every turn; an unread approval question that waits for the user is class 2."""
 		from smk.dashboard.questions import question_rank as rank
 		row = dict(turn="author", master_replied=True, approval=True, author_wrote=True, answer_handled=None)
 		self.assertEqual(rank(row, False), 2)
 		self.assertEqual(rank(dict(row, turn="answered", approval=False), None), 1, "never opened counts as unread")
 		for turn in ("author", "master"):
-			self.assertEqual(rank(dict(row, turn=turn, approval=False, answer_handled=False), False), 5, turn)
+			self.assertEqual(rank(dict(row, turn=turn, approval=False, answer_handled=False), False), 4, turn)
 		closed = dict(row, turn="closed", approval=False, answer_handled=False)
 		self.assertEqual(rank(closed, False), 6, "the master replied")
-		self.assertEqual(rank(dict(closed, master_replied=False), False), 5)
+		self.assertEqual(rank(dict(closed, master_replied=False), False), 4)
 		waiting = dict(row, turn="answered", approval=False, answer_handled=False)
 		self.assertEqual(rank(waiting, False), 1, "the master replied")
-		self.assertEqual(rank(dict(waiting, master_replied=False), False), 5)
+		self.assertEqual(rank(dict(waiting, master_replied=False), False), 4)
 
 	def test_topic_list(self):
 		"""Two projects, two topics, closed and archived questions: the whole output, and the filter by project."""

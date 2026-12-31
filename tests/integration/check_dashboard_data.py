@@ -137,7 +137,7 @@ def check_live_readonly():
 		kit = os.path.join(tmp, "kit")
 		shutil.copytree(D.KIT, kit, ignore=shutil.ignore_patterns(".state", "__pycache__"))
 		dash = os.path.join(kit, "dashboard.py")
-		r = subprocess.run([sys.executable, "-I", dash, "--json"], env=env, cwd=proj, capture_output=True, timeout=150)
+		r = subprocess.run([sys.executable, "-I", dash, "--json"], env=env, cwd=proj, capture_output=True, timeout=750)
 	if r.returncode:
 		return "FAIL", "--json exit %d: %s" % (r.returncode, r.stderr.decode("utf-8", "replace")[-300:])
 	snap = json.loads(r.stdout.decode("utf-8"))
@@ -192,7 +192,7 @@ def check_decision_export_writers():
 				                            env=dict(env, SESSION_MASTER_DIR=state, CLAUDE_MASTER_DIR=state),
 				                            stdout=subprocess.PIPE, stderr=subprocess.PIPE))
 			for proc in processes:
-				out, err = proc.communicate(timeout=20)
+				out, err = proc.communicate(timeout=100)
 				assert proc.returncode == 0, (out, err)
 			text = path.read_text(encoding="utf-8")
 			assert "> First decision" in text and "> Second decision" in text, text

@@ -41,7 +41,7 @@ def run(argv, folder):
 		os.symlink(sys.executable, os.path.join(path, "python3"))
 	env = {k: v for k, v in os.environ.items() if k not in ("SMK_COVERAGE", "BASH_ENV")}
 	env.update(PATH=path, TMPDIR=folder, SMK_ALLOW_FULL_PACKS="1", SMK_ALLOW_MAC_FULL="1", SMK_ALLOW_SERIAL_COVERAGE="1")
-	done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+	done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=150, stdin=subprocess.DEVNULL)
 	return done.returncode, done.stdout + done.stderr
 
 

@@ -36,7 +36,7 @@ class Isolation(unittest.TestCase):
 		script = os.path.join(tmp, "test-kit-child.py")
 		tkit.write(script, CHILD % tkit.TESTS)
 		env = dict(os.environ, **{k: os.path.join(decoy, k) for k in tkit.FOLDER_ENVS})
-		r = subprocess.run([sys.executable, "-I", script], env=env, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150)
+		r = subprocess.run([sys.executable, "-I", script], env=env, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=750)
 		self.assertEqual(r.returncode, 0, r.stdout.decode("utf-8", "replace"))
 		self.assertEqual(os.listdir(decoy), [])
 

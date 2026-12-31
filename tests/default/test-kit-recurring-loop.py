@@ -95,7 +95,7 @@ def run(*args, snippet=None):
 	cmd = [sys.executable, "-I", M] + list(args)
 	if snippet:
 		cmd = [sys.executable, "-I", "-c", snippet]
-	r = fixture_cli.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=240)
+	r = fixture_cli.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=1200)
 	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 

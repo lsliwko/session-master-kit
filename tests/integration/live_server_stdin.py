@@ -31,7 +31,7 @@ ENV.update(SESSION_MASTER_DIR=STATE, SESSION_MASTER_PROJECT_DIR=PROJ, CLAUDE_PRO
 ok = tkit.ok
 
 
-def open_stdin(argv, timeout=120):
+def open_stdin(argv, timeout=600):
 	"""Run ARGV with a stdin pipe that is never closed: (exit code, output); exit code None when it hung."""
 	p = subprocess.Popen(argv, env=ENV, cwd=PROJ, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 	chunks = []
@@ -42,7 +42,7 @@ def open_stdin(argv, timeout=120):
 	except subprocess.TimeoutExpired:
 		p.kill()
 		p.wait()
-	reader.join(5)	# a child that keeps the pipe (a detached server) must not hold the test
+	reader.join(25)	# a child that keeps the pipe (a detached server) must not hold the test
 	p.stdin.close()
 	rc = None if p.returncode == -signal.SIGKILL else p.returncode
 	return rc, b"".join(chunks).decode("utf-8", "replace")
@@ -63,12 +63,12 @@ def kill(pid):
 	if TMP not in (tkit.load("platform_compat").command_line_of(int(pid)) or ""):	# not (or no longer) this test's server
 		return False
 	return subprocess.run([sys.executable, "-I", "-c", "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGKILL)", str(int(pid))],
-	                      capture_output=True, timeout=30, stdin=subprocess.DEVNULL).returncode == 0
+	                      capture_output=True, timeout=150, stdin=subprocess.DEVNULL).returncode == 0
 
 
 def cleanup():
 	"""Stop the server of this test and remove the folder."""
-	subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, "--stop"], env=ENV, cwd=PROJ, capture_output=True, timeout=120,
+	subprocess.run([sys.executable, "-I", CLI, "server", "--dir", PROJ, "--stop"], env=ENV, cwd=PROJ, capture_output=True, timeout=600,
 	               stdin=subprocess.DEVNULL)
 	pid = record().get("pid")
 	if pid:
@@ -79,7 +79,7 @@ def cleanup():
 atexit.register(cleanup)
 
 r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; print(master.STATE)", KIT], env=ENV,
-                   cwd=PROJ, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                   cwd=PROJ, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
 if os.path.realpath(r.stdout.strip()) != os.path.realpath(STATE):
 	sys.exit("ABORT: the kit would use %r, not the test's state folder %s %s" % (r.stdout.strip(), STATE, r.stderr[-300:]))
 rc, out = open_stdin([sys.executable, "-I", MASTER, "claim", "stdin-master"])

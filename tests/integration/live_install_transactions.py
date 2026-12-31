@@ -49,7 +49,7 @@ def source(name, version, files=None, append=None, remove=()):
 def install(kit, proj, *args):
 	"""Run `master.py install PROJ ARGS` of the checkout KIT -> (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", str(kit / "master.py"), "install", str(proj)] + list(args), stdin=subprocess.DEVNULL,
-	                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, timeout=300)
+	                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -181,7 +181,7 @@ CHILD = ("import importlib.util,os,sys\nkit,proj,mode=sys.argv[1:4]\nsys.argv=['
 def child(kit, proj, mode):
 	"""Install from KIT into PROJ in a child whose file replacement misbehaves as MODE says -> (exit code, output)."""
 	r = subprocess.run([sys.executable, "-I", "-c", CHILD, str(kit), str(proj), mode], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-	                   stderr=subprocess.STDOUT, env=ENV, timeout=300)
+	                   stderr=subprocess.STDOUT, env=ENV, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -243,7 +243,7 @@ try:
 	rc, out = install(V2, P)
 	ok(rc == 2 and "another install" in out and kit_part(P) == before, "two installs at once: the second is refused: " + out.strip())
 finally:
-	holder.communicate(timeout=30)
+	holder.communicate(timeout=150)
 
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

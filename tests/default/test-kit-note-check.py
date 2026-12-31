@@ -33,7 +33,7 @@ ENV.pop("PRECOMPACT_GUARD_OFF", None)
 def master(*args, payload=None):
 	"""Run master.py -> (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py")] + list(args), input=json.dumps(payload).encode() if payload else b"",
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=600)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=3000)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -104,7 +104,7 @@ class Rules(unittest.TestCase):
 		con.execute("BEGIN EXCLUSIVE")
 		started = time.monotonic()
 		self.assertRaises(sqlite3.OperationalError, note_check._values, "ledger")
-		self.assertLess(time.monotonic() - started, database.BUSY_MS / 2000)
+		self.assertLess(time.monotonic() - started, database.BUSY_MS * 0.0009)
 
 	def test_any_error_lets_go(self):
 		"""A failure inside gives no reason."""

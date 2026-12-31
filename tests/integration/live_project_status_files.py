@@ -134,7 +134,7 @@ class Launches(FIXTURE.Projects):
 		seen.unlink(missing_ok=True)
 		env = dict(self.env, **fake_claude(self.root / "bin2", self.env["PATH"], seen, None))
 		subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), "agent-run", "t1-n", str(brief), "--provider", "claude", "--model", "haiku", "--task", "1"],
-		                       cwd=str(self.root), env=env, capture_output=True, text=True, timeout=120)
+		                       cwd=str(self.root), env=env, capture_output=True, text=True, timeout=600)
 		self.assertIn("The job status file is %s." % (home / REL / "t1-n.md"), " ".join(json.loads(seen.read_text(encoding="utf-8"))), "started in another folder")
 		self.assertEqual(os.getcwd(), here)
 

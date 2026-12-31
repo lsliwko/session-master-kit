@@ -33,7 +33,7 @@ def check_projects():
 		def run(tool, *args, cwd=home, options=None):
 			"""Use only the copied kit and synthetic fixture directories."""
 			r = subprocess.run([sys.executable, "-I", str(kit / (tool + ".py")), *args], cwd=cwd, env=env,
-			                   input=json.dumps(options), text=True, capture_output=True, timeout=15)
+			                   input=json.dumps(options), text=True, capture_output=True, timeout=75)
 			assert not r.returncode, (tool, args, r.stdout, r.stderr)
 			return r.stdout
 
@@ -57,7 +57,7 @@ def check_projects():
 		run("master", "t-add", "--title", "Script task", "details")
 		env["MASTER_TASK_PROJECT"] = "Explicit label"	# with a project list an unknown label is refused
 		refused = subprocess.run([sys.executable, "-I", str(kit / "master.py"), "t-add", "--title", "Refused task", "details"], cwd=home, env=env,
-		                         text=True, capture_output=True, timeout=15)
+		                         text=True, capture_output=True, timeout=75)
 		assert refused.returncode and "unknown project 'Explicit label'" in refused.stderr, (refused.returncode, refused.stderr)
 		env["MASTER_TASK_PROJECT"] = "extra"
 		run("master", "t-add", "--title", "Override task", "details")

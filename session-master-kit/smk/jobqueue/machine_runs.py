@@ -182,14 +182,23 @@ def _agent_rows(raw):
 	return [r for r in rows if isinstance(r, dict) and r.get("kind") == "agent" and not (r.get("archived") or r.get("ended"))] if isinstance(rows, list) else rows
 
 
+_AGENT_ROWS = {}	# process registry too large for `reuse.kept` -> (its stamp, its agent rows): the queue looks often, the file changes less
+
+
 def agents(entry):
 	"""Return the names of the running agents of the master in ENTRY, from the process registry of its state folder."""
 	found, path = [], os.path.join(entry["state"], "procs.json")
 
 	def decode(raw):
-		"""The rows of the file, parsed once for the same bytes; a large file is not kept."""
+		"""The rows of the file, parsed once for the same bytes; a large file is not kept here."""
 		return _agent_rows(raw) if len(raw) > 4194304 else reuse.kept(("machine-agents", path), raw, lambda: _agent_rows(raw))
-	for row in M.PC.state_files().load_json(path, list, decode)[1] or ():
+	stamp = reuse.stamp(path)	# before the read: a file replaced meanwhile is read again
+	seen, rows = _AGENT_ROWS.get(path, (None, None))
+	if stamp != seen:
+		status, rows, _ = M.PC.state_files().load_json(path, list, decode)
+		if status == "ok" and stamp[0] and stamp[0][1] > 4194304:	# a smaller one is read and compared at every look
+			_AGENT_ROWS[path] = stamp, rows
+	for row in rows or ():
 		try:
 			status = row.get("status")	# relative to the project of the agent, not to this one
 			if M.agent_state(dict(row, status=os.path.join(entry["project"], status) if status else None)) in ("RUNNING", "WAITING", "FINISHING"):

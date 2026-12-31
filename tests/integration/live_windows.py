@@ -49,7 +49,7 @@ PY = sys.executable
 
 def M(*a, stdin=None, env=None):
 	"""Run master.py with the arguments A; return (exit code, output)."""
-	r = subprocess.run([PY, "-I", MASTER] + list(a), input=stdin, capture_output=True, text=True, env=env or ENV, timeout=120)
+	r = subprocess.run([PY, "-I", MASTER] + list(a), input=stdin, capture_output=True, text=True, env=env or ENV, timeout=600)
 	return r.returncode, r.stdout + r.stderr
 
 
@@ -88,7 +88,7 @@ try:
 	rc, out = M("after-demo", "--pid", str(w.pid), "echo ran> " + '"' + done + '"')
 	ok(rc == 0 and "queued #1" in out, "after-demo queued")
 	w.wait()
-	for _ in range(60):
+	for _ in range(300):
 		if os.path.exists(done):
 			break
 		time.sleep(0.5)

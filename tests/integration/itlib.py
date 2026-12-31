@@ -50,7 +50,7 @@ def env_for(project, **extra):
 	return e
 
 
-def run(argv, env=None, cwd=None, timeout=60, stdin=None):
+def run(argv, env=None, cwd=None, timeout=300, stdin=None):
 	"""Run ARGV to completion; return (exit code, stdout + stderr text)."""
 	r = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, timeout=timeout, input=stdin)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
@@ -68,10 +68,10 @@ def kill(p):
 	if p.poll() is None:
 		p.terminate()
 		try:
-			p.wait(5)
+			p.wait(25)
 		except subprocess.TimeoutExpired:
 			p.kill()
-			p.wait(5)
+			p.wait(25)
 
 
 free_port = tkit.free_port

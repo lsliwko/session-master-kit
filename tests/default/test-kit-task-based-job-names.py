@@ -40,7 +40,7 @@ class T(unittest.TestCase):
 
 	def run_k(self, *args):
 		"""Run master.py ARGS in the fixture; return (exit code, stdout + stderr)."""
-		r = subprocess.run([sys.executable, "-I", self.M, *args], capture_output=True, text=True, cwd=self.P, env=self.env, timeout=60)
+		r = subprocess.run([sys.executable, "-I", self.M, *args], capture_output=True, text=True, cwd=self.P, env=self.env, timeout=300)
 		return r.returncode, r.stdout + r.stderr
 
 	def add_task(self, title):
@@ -119,7 +119,7 @@ class T(unittest.TestCase):
 		prompt = "Read docs/hard-rules.md first. Status file: docs/agent-status/t1-job.md\nSTOP AFTER: targeted checks."
 		inp = {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_input": {"description": desc, "prompt": prompt, "model": "sonnet"}}
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.P, "session-master-kit", "agent-brief-hook.py")], input=json.dumps(inp),
-		                   capture_output=True, text=True, cwd=self.P, env=self.env, timeout=60)
+		                   capture_output=True, text=True, cwd=self.P, env=self.env, timeout=300)
 		return r
 
 	def test_hook_hint_when_missing(self):

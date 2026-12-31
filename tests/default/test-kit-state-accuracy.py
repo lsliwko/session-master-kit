@@ -47,7 +47,7 @@ class Reads(unittest.TestCase):
 			thread = threading.Thread(target=lambda: results.append(api_core._snapshot()))
 			thread.start()
 			try:
-				self.assertTrue(entered.wait(10))
+				self.assertTrue(entered.wait(50))
 				api_core._invalidate()
 				with patch.object(threading.Event, "wait", side_effect=AssertionError("joined a stale flight")):
 					self.assertEqual(api_core._snapshot(), {"key": "new"})
@@ -68,13 +68,14 @@ class Reads(unittest.TestCase):
 			if entered.is_set():
 				return {"questions_detail": [{"id": 42}]}
 			entered.set()
-			release.wait(10)
+			release.wait(50)
 			return {"questions_detail": []}
-		with patch.object(snapshot_live, "live_snapshot", side_effect=collect), patch.object(api_core, "_snapshot", side_effect=AssertionError):
+		with patch.object(snapshot_live, "live_snapshot", side_effect=collect), patch.object(snapshot_live, "question_snapshot", side_effect=collect), \
+		     patch.object(api_core, "_snapshot", side_effect=AssertionError):
 			old = threading.Thread(target=api_core._live_snapshot)
 			old.start()
 			try:
-				self.assertTrue(entered.wait(10))
+				self.assertTrue(entered.wait(50))
 				before = api_core._MEMO["live_lock"]
 				api_core._invalidate()
 				self.assertIsNot(api_core._MEMO["live_lock"], before)
@@ -98,21 +99,21 @@ class Reads(unittest.TestCase):
 			"""Hold the first collection until the queued reader is waiting and the write has happened."""
 			if not entered.is_set():
 				entered.set()
-				self.assertTrue(release.wait(10))
+				self.assertTrue(release.wait(50))
 			return collect()
 		with patch.object(snapshot_live, "live_snapshot", side_effect=gated):
 			leader = threading.Thread(target=read, args=("leader",))
 			leader.start()
-			self.assertTrue(entered.wait(10))
+			self.assertTrue(entered.wait(50))
 			api_core._check_ledger.side_effect = lambda: queued.set()	# runs under the memo lock just before the reader takes its lock
 			follower = threading.Thread(target=read, args=("queued",))
 			follower.start()
-			self.assertTrue(queued.wait(10))
+			self.assertTrue(queued.wait(50))
 			api_core._check_ledger.side_effect = None
 			api_core._invalidate()	# the queued reader already holds the pre-write lock
 			release.set()
-			leader.join(10)
-			follower.join(10)
+			leader.join(50)
+			follower.join(50)
 		return results["leader"], results["queued"]
 
 	def test_live_queued_reader_shares_retired_leader(self):
@@ -173,7 +174,7 @@ class Reads(unittest.TestCase):
 		def collect(live, parts=None):
 			"""Hold the first usage read until the other chart joins it."""
 			entered.set()
-			self.assertTrue(release.wait(10))
+			self.assertTrue(release.wait(50))
 			return {"token_usage_30d_by_provider": {"all": [{"epoch": 1700000000, "requests": 7}]}}
 		live = {"questions_detail": [{"id": 42}]}
 		with patch.object(snapshot, "collect_snapshot", side_effect=collect) as full, \
@@ -183,7 +184,7 @@ class Reads(unittest.TestCase):
 		     ThreadPoolExecutor(max_workers=1) as pool:
 			first = pool.submit(api_reads.get_panel, {}, {}, "usage:24h:all")
 			try:
-				self.assertTrue(entered.wait(10))
+				self.assertTrue(entered.wait(50))
 				event, = snapshot_cache._SNAP_FLIGHT["events"].values()	# the one computation in flight
 				with patch.object(event, "wait", side_effect=AssertionError("fast panel waited on statistics")):
 					self.assertIs(api_reads._panel_snapshot({}, ["tasks", "questions", "context", "ledger"], {}), live)

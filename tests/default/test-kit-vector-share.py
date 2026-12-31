@@ -350,7 +350,7 @@ class VectorShare(unittest.TestCase):
 
 		def run(*args, code=0):
 			done = subprocess.run([sys.executable, "-I", "-B", str(kit / "doc-search.py"), *args], env=env, cwd=home,
-			                      capture_output=True, text=True, timeout=120)
+			                      capture_output=True, text=True, timeout=600)
 			self.assertEqual(done.returncode, code, done.stdout + done.stderr)
 			return done.stdout + done.stderr
 

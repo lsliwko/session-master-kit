@@ -58,7 +58,7 @@ class LockWait(unittest.TestCase):
 						pass
 			t = time.monotonic()
 			r = subprocess.run([sys.executable, "-I", "-c", CODE, self.kit] + list(args), env=self.env, cwd=self.proj, input=stdin,
-			                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+			                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 			return r.returncode, time.monotonic() - t, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 		finally:
 			for f in files:

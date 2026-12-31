@@ -147,7 +147,7 @@ class Codex(HostCase):
 		self.patch(mock.patch.dict(type(GPT).self_compact.__globals__, {"_COMPACT_SECONDS": 1}))
 		worker = threading.Thread(target=SC.run, args=("gpt", "t1"), daemon=True)
 		worker.start()
-		worker.join(10)
+		worker.join(50)
 		self.assertFalse(worker.is_alive(), "the call waits for ever")
 		line, = self.log()
 		self.assertIn("not done", line)
@@ -437,7 +437,7 @@ class EntryCase(HostCase):
 
 	def wait_for(self, check):
 		"""Wait until the check holds or the time is up, then a moment more."""
-		deadline = time.time() + 30
+		deadline = time.time() + 180
 		while not check() and time.time() < deadline:
 			time.sleep(0.1)
 		time.sleep(0.3)
@@ -450,7 +450,7 @@ class EntryCase(HostCase):
 	def stop_hook(self, payload):
 		"""Run the stop hook of the copied kit and return its output."""
 		run = subprocess.run([sys.executable, "-I", "session-master-kit/master.py", "stop-hook"], cwd=self.project, env=self.env,
-		                     input=payload, capture_output=True, text=True, timeout=60)
+		                     input=payload, capture_output=True, text=True, timeout=300)
 		self.assertEqual(run.returncode, 0, run.stderr)
 		return run.stdout
 
@@ -485,7 +485,7 @@ class Entry(EntryCase):
 		put(os.path.join(self.tmp, "run.mjs"), """import plugin from "./plugin.mjs";
 plugin.setup({location: {directory: %s}, event: {subscribe: async function* () { yield {type: "session.execution.succeeded", data: {sessionID: "ses_1"}}; }}});
 """ % json.dumps(self.project))
-		subprocess.run([shutil.which("node"), os.path.join(self.tmp, "run.mjs")], env=self.env, check=True, timeout=60)
+		subprocess.run([shutil.which("node"), os.path.join(self.tmp, "run.mjs")], env=self.env, check=True, timeout=300)
 		self.wait_for(lambda: any(c[1].endswith("/prompt") for c in server.calls))
 		self.assertEqual([c[1].rsplit("/", 1)[1] for c in server.calls if c[0] == "POST"], ["compact", "wait", "prompt"])
 
@@ -508,7 +508,7 @@ await handlers["session.idle"]({data: {}});
 process.stdout.write(JSON.stringify(seen));
 """ % json.dumps(MARK))
 		run = subprocess.run([shutil.which("node"), os.path.join(self.tmp, "run.mjs")], cwd=self.project, env=self.env,
-		                     capture_output=True, text=True, timeout=60)
+		                     capture_output=True, text=True, timeout=300)
 		self.assertEqual(json.loads(run.stdout), ["compact", "send " + SC.NUDGE], run.stderr)
 		self.assertEqual(self.rows()[0]["provider"], "copilot")
 

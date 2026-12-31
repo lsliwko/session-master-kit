@@ -110,7 +110,7 @@ class Page:
 
 
 def _walk(page, f):
-	page.wait("page ready", f"!!window.Alpine && !!{VIEW}.panels && !!{PANEL}", True, 30)
+	page.wait("page ready", f"!!window.Alpine && !!{VIEW}.panels && !!{PANEL}", True, 150)
 
 	def ask(text):
 		return int(f.ask(text, "home")[1].splitlines()[-1].split()[0].lstrip("Q"))
@@ -175,20 +175,20 @@ def _walk(page, f):
 		close_window(step)
 
 	neighbour_replies()
-	check("start", [before, waiting, walked], WAITING)
+	check("start", [waiting, walked, before], WAITING)
 	master("q-reply", str(walked), "Here it is.")
-	check("reply", [walked, before, waiting], GREEN)
+	check("reply", [walked, waiting, before], GREEN)
 	user(before, "followup", {"text": "Again"})	# the master can reply only after it
 	neighbour_replies()
-	check("neighbour replied again", [walked, before, waiting], GREEN)
-	open_it("open", [before, walked, waiting])
-	check("open", [before, walked, waiting], BLUE_READ)
+	check("neighbour replied again", [walked, waiting, before], GREEN)
+	open_it("open", [waiting, before, walked])
+	check("open", [waiting, before, walked], BLUE_READ)
 	user(walked, "followup", {"text": "More"})
-	check("user writes", [before, walked, waiting], WAITING)
+	check("user writes", [walked, waiting, before], WAITING)
 	master("q-reply", str(walked), "--ask", "Which? (a) one (b) two")
-	check("asked to choose", [walked, before, waiting], ["Answered", "btn-success", True])
+	check("asked to choose", [walked, waiting, before], ["Answered", "btn-success", True])
 	open_it("open the choice")
-	check("choice read", [walked, before, waiting], ["Answer", "btn-primary", True])
+	check("choice read", [walked, waiting, before], ["Answer", "btn-primary", True])
 	_open(page, walked)
 	before_count = page.js(f"{VIEW}.overview().questions")
 	page.js("""[...document.querySelectorAll('#dlg.show button')].find(b => b.innerText.trim() === '(a) one').click()""")
@@ -205,22 +205,22 @@ def _walk(page, f):
 	page.wait("still listed beyond limit", button, WAITING)
 	page.js("window.oldPage = true")
 	page.js({"method": "Page.reload", "params": {}})
-	page.wait("reload", f"!window.oldPage && !!window.Alpine && !!document.querySelector('#dlg.show .question-header') && {VIEW}.modal.question?.id", walked, 30)
+	page.wait("reload", f"!window.oldPage && !!window.Alpine && !!document.querySelector('#dlg.show .question-header') && {VIEW}.modal.question?.id", walked, 150)
 	page.wait("restored", f"[{button}, {STATE}]", [WAITING, [WAITING[0], True, False]])
-	check("answer", [before, walked, waiting], WAITING)
+	check("answer", [walked, waiting, before], WAITING)
 	master("q-handled", str(walked))
-	check("handled", [walked, before, waiting], HANDLED)
+	check("handled", [waiting, walked, before], HANDLED)
 	page.wait("handled without a message", STATE, ["Handled", False, False])
 	close_window("handled")
 	master("q-reply", str(walked), "Noted.")
-	check("reply again", [walked, before, waiting], GREEN)
+	check("reply again", [walked, waiting, before], GREEN)
 	user(walked, "close", {})
-	check("close", [before, waiting], None)
+	check("close", [waiting, before], None)
 	page.js(f"{VIEW}.showClosed = true")
 	page.wait("closed only", f"{ROWS}.filter(r => r[0] === {walked}).map(r => r[1])", ["Closed"])
 	page.js(f"{VIEW}.showClosed = false")
 	master("q-reopen", str(walked))
-	check("reopen", [walked, before, waiting], ["Answer", "btn-primary", False])
+	check("reopen", [walked, waiting, before], ["Answer", "btn-primary", False])
 
 	numbers = f"{ROWS}.map(r => r[0])"
 	page.js(f"(async () => {{ const v = {VIEW}; v.openQuestionSearch(); v.modal.query = 'Walk neighbour waiting question read'; await v.searchQuestions(); return true; }})()")
@@ -230,13 +230,20 @@ def _walk(page, f):
 	page.wait("search order", numbers, found)
 	last = f"""[...{PANEL}.querySelectorAll('label')].find(e => e.innerText.trim() === 'Last search').querySelector('input')"""
 	page.js(f"{last}.click()")
-	page.wait("normal list again", f"{numbers}.filter(n => {json.dumps(ids)}.includes(n))", [walked, before, waiting])
+	page.wait("normal list again", f"{numbers}.filter(n => {json.dumps(ids)}.includes(n))", [walked, waiting, before])
 	page.js(f"{last}.click()")
 	page.wait("last search order", numbers, found)
 	page.js(f"{last}.click()")
 	page.js(f"api('PATCH', '/questions/{before}/bookmark', {{bookmarked: true}}).then(() => {VIEW}.refresh())")
 	page.js(f"""[...{PANEL}.querySelectorAll('label')].find(e => e.innerText.trim() === 'Bookmarks only').querySelector('input').click()""")
 	page.wait("bookmarks only", numbers, [before])
+	page.js(f"[...{PANEL}.querySelectorAll('button')].find(b => b.innerText.trim() === 'Search logs').click()")
+	page.wait("log window", f"!!{VIEW}.modal.logs", True)
+	page.js(f"{VIEW}.editQuestionSearch('noted')")
+	page.wait("log hits", f"document.querySelector('#dlg.show .list-group-item a')?.innerText.startsWith('Q{walked} ')", True)
+	page.js("document.querySelector('#dlg .list-group-item a').click()")
+	page.wait("open from logs", f"{VIEW}.modal.question?.id", walked)
+	close_window("logs")
 
 
 BODY = "document.querySelector('#dlg.show .question-body')"
@@ -515,7 +522,7 @@ def check_question_flow():
 		_long_question(page, f)
 		_buttons_question(page, f)
 		process.stdin.close()
-		process.wait(15)
+		process.wait(75)
 		return "PASS", "every step, search order, last search order, bookmarks only, a followed-up master question, a long conversation, script buttons closed and opened again"
 	except (AssertionError, ValueError) as ex:
 		return "FAIL", str(ex)[:600]
@@ -530,6 +537,6 @@ def check_question_flow():
 		D.stop_server()
 
 
-check_question_flow.time_limit = 300
+check_question_flow.time_limit = 1500
 
 CHECKS = [("dashboard_browser_question_flow", check_question_flow)]

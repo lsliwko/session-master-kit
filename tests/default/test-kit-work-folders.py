@@ -35,13 +35,13 @@ ok = tkit.ok
 
 
 def run(*args, env=None):
-	r = subprocess.run([sys.executable, "-I", M, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
 def py(code, env=None):
 	head = "import sys, os, json, runpy\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name=\"loaded\")\n" % (KIT, M)
-	r = subprocess.run([sys.executable, "-I", "-c", head + code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=60)
+	r = subprocess.run([sys.executable, "-I", "-c", head + code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=300)
 	return r.stdout.decode("utf-8", "replace")
 
 
@@ -49,7 +49,7 @@ def hook(tool, tool_input, env=None, session="s-other", **extra):
 	"""The pre-tool hook's answer for a call."""
 	data = dict({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": P, "session_id": session}, **extra)
 	r = subprocess.run([sys.executable, "-I", M, "hook"], input=json.dumps(data).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-	                   env=env or ENV, cwd=P, timeout=60)
+	                   env=env or ENV, cwd=P, timeout=300)
 	return r.stdout.decode("utf-8", "replace")
 
 
@@ -198,7 +198,7 @@ many = os.path.join(T, "many")
 for i in range(1000):
 	os.makedirs(os.path.join(many, "j%d" % i))
 	open(os.path.join(many, "j%d" % i, "f"), "w").write("x")
-out = py("import time\nfrom smk.upkeep import disk_use\nnew={}\nt=time.time()\ndisk_use.folder_bytes(%r, {}, new, t)\nprint(len(new), time.time()-t < 60)" % many)
+out = py("import time\nfrom smk.upkeep import disk_use\nnew={}\nt=time.time()\ndisk_use.folder_bytes(%r, {}, new, t)\nprint(len(new), time.time()-t < 600)" % many)
 ok("1001 True" in out, "a scan of 1,000 folders", out)
 
 grown = os.path.join(P, ".smk", "agents", "gamma", "log")

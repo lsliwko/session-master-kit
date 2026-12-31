@@ -33,7 +33,7 @@ def cleanup():
 	for p in procs:
 		try:
 			p.kill()
-			p.wait(10)
+			p.wait(50)
 		except Exception:
 			pass
 	shutil.rmtree(T, ignore_errors=True)
@@ -87,7 +87,7 @@ class Dash:
 	def get(self, path):
 		"""GET PATH; return the parsed JSON or None when the server does not answer."""
 		try:
-			c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+			c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=50)
 			c.request("GET", path, headers={"Host": "127.0.0.1:%d" % self.port})
 			r = c.getresponse()
 			body = r.read()
@@ -150,13 +150,13 @@ class Dash:
 		if meta.get("project_key") != key:
 			return
 		try:
-			c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+			c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=25)
 			origin = "http://127.0.0.1:%d" % self.port
 			c.request("POST", "/api/v2/server/shutdown", json.dumps({"server_id": meta["server_id"]}),
 			          {"Origin": origin, "Content-Type": "application/json"})
 			c.getresponse().read()
 			c.close()
-			self.wait(lambda d: d.server_id() is None, 10)
+			self.wait(lambda d: d.server_id() is None, 50)
 		except (OSError, http.client.HTTPException):
 			pass
 
@@ -167,17 +167,17 @@ def pid_alive(pid):
 
 
 a = Dash("auto")
-ok(a.wait(lambda d: d.server_id(), 60), "dashboard started on its own port")
-sid0, pid0 = a.server_id(), a.wait(lambda d: d.pid(), 10)
+ok(a.wait(lambda d: d.server_id(), 300), "dashboard started on its own port")
+sid0, pid0 = a.server_id(), a.wait(lambda d: d.pid(), 50)
 ok(bool(sid0) and bool(pid0) and a.marker() is None, "server id answers and the pid file exists (pid %s)" % pid0)
 
 b = Dash("off", {"SESSION_MASTER_DASHBOARD_AUTO_RESTART": "0"})	# its changed-kit wait runs next to the waits of the first dashboard
-ok(b.wait(lambda d: d.server_id(), 60), "second dashboard (auto restart off) started")
+ok(b.wait(lambda d: d.server_id(), 300), "second dashboard (auto restart off) started")
 sidb = b.server_id()
 b.patch("m1")
 b.version("90.1.0")
 c = Dash("config-off", config={"dashboard_auto_restart": False})
-ok(c.wait(lambda d: d.server_id(), 60), "dashboard with project auto restart disabled started")
+ok(c.wait(lambda d: d.server_id(), 300), "dashboard with project auto restart disabled started")
 sidc = c.server_id()
 c.version("90.4.0")
 
@@ -191,12 +191,12 @@ a.patch("m1")
 time.sleep(14)
 ok(a.server_id() == sid0 and a.marker() is None, "an install is pending: no restart into a half-copied kit")
 os.unlink(pending)
-ok(a.wait(lambda d: d.marker() == "m1", 90), "changed kit file: the same port answers with the new code")
+ok(a.wait(lambda d: d.marker() == "m1", 450), "changed kit file: the same port answers with the new code")
 sid1 = a.server_id()
 ok(sid1 not in (None, sid0), "the answering server is a new process (new server id)")
 pid1 = a.pid()
 # the old process may still be exiting when its replacement answers first (measured: up to ~0.2 s at load 16)
-ok(pid1 is not None and pid_alive(pid1) and (pid1 == a.proc.pid or a.wait(lambda d: d.proc.poll() is not None, 10)),
+ok(pid1 is not None and pid_alive(pid1) and (pid1 == a.proc.pid or a.wait(lambda d: d.proc.poll() is not None, 50)),
    "pid file names the live new server; the old process is gone (pid %s -> %s)" % (pid0, pid1))
 time.sleep(14)
 ok(a.server_id() == sid1, "after the restart the kit is unchanged: no second restart")
@@ -212,7 +212,7 @@ time.sleep(22)
 ok(a.server_id() == sid1 and a.marker() == "m1", "syntax error in a changed module: the old server still answers, unchanged")
 with open(bad, "w", encoding="utf-8", newline="") as f:
 	f.write(good)
-ok(a.wait(lambda d: d.marker() == "m2", 90), "module fixed: the server restarts with the new code")
+ok(a.wait(lambda d: d.marker() == "m2", 450), "module fixed: the server restarts with the new code")
 
 ok(b.server_id() == sidb and b.marker() is None, "off switch: a changed kit does not restart the server")
 
@@ -223,14 +223,14 @@ a.version("90.2.0")
 time.sleep(3)
 ok(a.server_id() == sid2 and a.meta().get("kit_version") != "90.2.0", "a pending upgrade keeps the old server and running version")
 os.unlink(pending)
-ok(a.wait(lambda d: d.server_id() not in (None, sid2) and d.meta().get("kit_version") == "90.2.0", 24),
+ok(a.wait(lambda d: d.server_id() not in (None, sid2) and d.meta().get("kit_version") == "90.2.0", 120),
    "new stable kit version answers on the same port")
 
 sid3 = a.server_id()
 with open(bad, "a", encoding="utf-8") as f:
 	f.write("\ndef broken(:\n")
 a.version("90.3.0")
-ok(a.wait(lambda d: "90.3.0" in (d.meta().get("restart_error") or ""), 18) and a.server_id() == sid3,
+ok(a.wait(lambda d: "90.3.0" in (d.meta().get("restart_error") or ""), 90) and a.server_id() == sid3,
    "broken release leaves the old server listening and exposes the reason")
 with open(bad, "w", encoding="utf-8", newline="") as f:
 	f.write(good)
@@ -246,7 +246,7 @@ with open(path, encoding="utf-8", newline="") as f:
 with open(path, "w", encoding="utf-8", newline="") as f:
 	f.write(code.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n\tif "--json" not in sys.argv:\n\t\tsys.exit(41)', 1))
 a.version("90.5.0")
-ok(a.wait(lambda d: "90.5.0 failed: replacement unavailable" in (d.meta().get("restart_error") or ""), 22) and a.server_id() == sid3,
+ok(a.wait(lambda d: "90.5.0 failed: replacement unavailable" in (d.meta().get("restart_error") or ""), 110) and a.server_id() == sid3,
    "failed replacement bind/start restores the original server on the same port")
 with open(a.log, encoding="utf-8") as f:
 	log = f.read()

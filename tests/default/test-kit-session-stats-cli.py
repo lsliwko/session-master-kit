@@ -38,7 +38,7 @@ def ss(*args, transcripts=TD):
 	"""Run session-stats.py ARGS; return (exit code, stdout, stderr)."""
 	env = dict(ENV, CLAUDE_TRANSCRIPTS_DIR=transcripts)
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("session-stats", folder=KIT)] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=env, cwd=PROJ, timeout=120)
+	                   stderr=subprocess.PIPE, env=env, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

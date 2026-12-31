@@ -51,7 +51,7 @@ CONFIG = {"plugins": {"enabled": ["task_progress"]},
 DROP_ENV = ("CLAUDE_", "SESSION_MASTER_", "MASTER_", "CODEX_", "GEMINI_")
 
 
-def wait_for(cond, timeout=20.0, step=0.2):
+def wait_for(cond, timeout=100.0, step=0.2):
 	"""Poll COND until it returns a true value or TIMEOUT seconds pass; return its last value."""
 	end = time.time() + timeout
 	while True:
@@ -180,8 +180,8 @@ class Fixture:
 		# The detached loop notices master death on its next fence check.
 		# The SMK server a claim starts stays on purpose: stop this fixture's one.
 		cli = os.path.join(os.path.dirname(self.master), "kit_cli.py")
-		subprocess.run([sys.executable, cli, "server", "--stop", "--dir", self.project], env=self.env, capture_output=True, timeout=60)
-		wait_for(lambda: not self.procs(), 15)
+		subprocess.run([sys.executable, cli, "server", "--stop", "--dir", self.project], env=self.env, capture_output=True, timeout=300)
+		wait_for(lambda: not self.procs(), 75)
 		shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -217,7 +217,7 @@ class LoopE2E(unittest.TestCase):
 			rec = self.fx.pstate("task-loop.pid.json") or {}
 			pids = self.fx.loops()
 			return pids[0] if pids == [rec.get("pid")] and rec.get("fence_token") == fence else None
-		pid = wait_for(ready, 30)
+		pid = wait_for(ready, 150)
 		self.assertTrue(pid, "one loop for fence %s: procs %s record %s" % (fence, self.fx.loops(), self.fx.pstate("task-loop.pid.json")))
 		return pid
 
@@ -229,7 +229,7 @@ class LoopE2E(unittest.TestCase):
 		self.assertIn("task loop already running", out, err)
 		rc, out, err = self.a.run("task-loop", "status")
 		self.assertIn("task loop: running pid %d" % pid, out, err)
-		self.assertTrue(wait_for(lambda: [p for p in self.fx.inbox() if "T1" in str(p.get("text"))], 20), self.fx.inbox())
+		self.assertTrue(wait_for(lambda: [p for p in self.fx.inbox() if "T1" in str(p.get("text"))], 100), self.fx.inbox())
 		time.sleep(2)
 		self.assertEqual(self.fx.loops(), [pid])
 
@@ -271,7 +271,7 @@ class LoopE2E(unittest.TestCase):
 			except FileNotFoundError:
 				return False
 
-		self.assertTrue(wait_for(logged, 30), line)
+		self.assertTrue(wait_for(logged, 150), line)
 		self.assertFalse(any("task loop: maintenance:" in str(p.get("text")) for p in self.fx.inbox()), self.fx.inbox())
 		with open(stats, encoding="utf-8") as f:
 			self.assertEqual([json.loads(l).get("kind") for l in f], ["archive_rollup"])
@@ -299,7 +299,7 @@ class LoopE2E(unittest.TestCase):
 		fence = self.claim(b, "beta")
 		new = self.one_loop(fence)
 		self.assertNotEqual(old, new)
-		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 15), "old loop still runs")
+		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 75), "old loop still runs")
 
 	def test_same_session_reclaim_keeps_one_loop(self):
 		"""A re-claim by the same session (new fence) still ends with exactly one loop."""
@@ -311,7 +311,7 @@ class LoopE2E(unittest.TestCase):
 		"""When the master session dies, its loop exits and removes its pid record."""
 		pid = self.one_loop(self.claim(self.a, "alpha"))
 		self.a.kill()
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 20), "loop survived its master")
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 100), "loop survived its master")
 		self.assertIsNone(self.fx.pstate("task-loop.pid.json"))
 
 	def test_stop_survives_reclaims_until_start(self):
@@ -319,7 +319,7 @@ class LoopE2E(unittest.TestCase):
 		pid = self.one_loop(self.claim(self.a, "alpha"))
 		rc, out, err = self.a.run("task-loop", "stop")
 		self.assertIn("stays stopped", out, err)
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 75))
 		self.assertIsNone(self.fx.pstate("task-loop.pid.json"), "a stopped loop removes its pid record")
 		self.claim(self.a, "alpha")
 		b = self.fx.session()
@@ -341,7 +341,7 @@ class LoopE2E(unittest.TestCase):
 		fence = self.claim(self.a, "alpha")
 		pid = self.one_loop(fence)
 		self.a.run("task-loop", "stop")
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 75))
 		holder_py = os.path.join(self.fx.root, "holder.py")
 		with open(holder_py, "w") as f:
 			f.write(HOLDER)
@@ -352,13 +352,13 @@ class LoopE2E(unittest.TestCase):
 		self.assertEqual(holder.stdout.readline().strip(), b"held")
 		rc, out, err = self.a.run("task-loop", "start")
 		self.assertIn("task loop started", out, err)
-		waiter = wait_for(self.fx.loops, 10)
+		waiter = wait_for(self.fx.loops, 50)
 		self.assertTrue(waiter, "the started loop is not waiting")
 		self.assertIsNone(self.fx.pstate("task-loop.pid.json"), "a waiting loop must not write its record yet")
 		rc, out, err = self.a.run("task-loop", "stop")
 		self.assertIn("stays stopped", out, err)
-		holder.wait(20)
-		self.assertTrue(wait_for(lambda: not self.fx.loops(), 20), "the waiting loop did not exit after the stop")
+		holder.wait(100)
+		self.assertTrue(wait_for(lambda: not self.fx.loops(), 100), "the waiting loop did not exit after the stop")
 		self.assertIsNone(self.fx.pstate("task-loop.pid.json"))
 
 	def test_prompt_hook_heals_killed_loop(self):
@@ -366,7 +366,7 @@ class LoopE2E(unittest.TestCase):
 		fence = self.claim(self.a, "alpha")
 		pid = self.one_loop(fence)
 		self.a.run("task-loop", "stop")
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 75))
 		os.unlink(os.path.join(self.fx.plugin_state, "task-loop-pause.json"))
 		# Own the replacement so the crash is injected into a verified child.
 		loop = subprocess.Popen([sys.executable, "-I", self.fx.master, "task-loop", "run"],
@@ -375,8 +375,8 @@ class LoopE2E(unittest.TestCase):
 		pid = self.one_loop(fence)
 		self.assertEqual(pid, loop.pid)
 		loop.kill()
-		loop.wait(timeout=5)
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 10))
+		loop.wait(timeout=25)
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 50))
 		wanted = self.fx.pstate("task-loop-wanted.json")
 		self.assertEqual(wanted.get("fence_token"), fence)
 		with open(os.path.join(self.fx.plugin_state, "task-loop-wanted.json"), "w") as f:
@@ -398,7 +398,7 @@ class LoopE2E(unittest.TestCase):
 		fence = self.claim(self.a, "alpha")
 		old = self.one_loop(fence)
 		self.touch_kit_file()
-		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 30), "old loop still runs")
+		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 150), "old loop still runs")
 		new = self.one_loop(fence)
 		self.assertNotEqual(old, new)
 		time.sleep(3)
@@ -417,7 +417,7 @@ class LoopE2E(unittest.TestCase):
 		time.sleep(6)
 		self.assertEqual(self.fx.loops(), [old])
 		os.unlink(os.path.join(state, "install.pending"))
-		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 30), "old loop still runs")
+		self.assertTrue(wait_for(lambda: old not in self.fx.loops(), 150), "old loop still runs")
 		self.one_loop(self.fx.pstate("task-loop-wanted.json")["fence_token"])
 
 	def test_no_kit_change_keeps_pid(self):
@@ -430,7 +430,7 @@ class LoopE2E(unittest.TestCase):
 		"""A kit change after `task-loop stop` starts no loop."""
 		pid = self.one_loop(self.claim(self.a, "alpha"))
 		self.a.run("task-loop", "stop")
-		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 15))
+		self.assertTrue(wait_for(lambda: pid not in self.fx.loops(), 75))
 		self.touch_kit_file()
 		time.sleep(4)
 		self.assertEqual(self.fx.loops(), [])
@@ -441,7 +441,7 @@ class LoopE2E(unittest.TestCase):
 		"""Stop hook: a normal stop blocks with the inbox line; a chained stop blocks again only when a new post arrived."""
 		self.claim(self.a, "alpha")
 		self.a.run("task-loop", "stop")
-		self.assertTrue(wait_for(lambda: not self.fx.loops(), 15))
+		self.assertTrue(wait_for(lambda: not self.fx.loops(), 75))
 		tr = os.path.join(self.fx.root, "transcript.jsonl")
 		with open(tr, "w") as f:
 			f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}}) + "\n")

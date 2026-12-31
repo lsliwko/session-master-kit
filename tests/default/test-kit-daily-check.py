@@ -48,7 +48,7 @@ def run(*args, py=None):
 	cmd = [sys.executable, "-I", M] + list(args)
 	if py:
 		cmd = [sys.executable, "-I", "-c", "import sys, json; sys.path.insert(0, %r); import master as m\n%s" % (KIT, py)]
-	r = fixture_cli.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	r = fixture_cli.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 

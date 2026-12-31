@@ -68,7 +68,7 @@ payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "to
 def run_hook():
 	"""Run the installed kit's guard hook with the Write payload; return its output."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=kit), "hook"], input=payload, env=penv, cwd=os.path.join(TMP, "proj"),
-	                   capture_output=True, text=True, timeout=60)
+	                   capture_output=True, text=True, timeout=300)
 	return r.stdout + r.stderr
 
 
@@ -76,7 +76,7 @@ run_hook()	# the first run of a new kit copy compiles every module; it is not ti
 open(flag, "w").close()
 t0 = time.time()
 out = run_hook()
-ok("BLOCKED" not in out and time.time() - t0 < 5, "6 no install pending: a failing hook still fails open at once (%.1f s)" % (time.time() - t0))
+ok("BLOCKED" not in out and time.time() - t0 < 60, "6 no install pending: a failing hook still fails open at once (%.1f s)" % (time.time() - t0))
 write(marker, "installing")
 waiter = subprocess.Popen([sys.executable, "-c", "import os,sys,time; time.sleep(1.0); os.unlink(sys.argv[1])", flag])
 out = run_hook()

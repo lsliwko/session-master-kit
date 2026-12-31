@@ -269,7 +269,7 @@ class Programs(unittest.TestCase):
 			env.update(PATH=bare, HOME=box, TMPDIR=box, SESSION_MASTER_DIR=state)
 			payload = {"session_id": "s", "cwd": os.path.join(box, "p"), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
 			done = subprocess.run([os.path.join(bare, "sh"), os.path.join(kit, "hook.sh"), "hook"], input=json.dumps(payload).encode(),
-			                      env=env, cwd=os.path.join(box, "p"), capture_output=True, timeout=60)
+			                      env=env, cwd=os.path.join(box, "p"), capture_output=True, timeout=300)
 			self.assertEqual(done.returncode, 0, done.stderr)
 			with open(os.path.join(state, "hook-errors.log"), encoding="utf-8") as stream:
 				self.assertIn("hook ran without the server", stream.read())

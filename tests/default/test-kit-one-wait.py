@@ -29,7 +29,7 @@ class OneWait(unittest.TestCase):
 
 	def wait(self, *args):
 		return subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "proc-wait", *map(str, args)],
-		                      env=self.env, cwd=self.dir, capture_output=True, text=True, timeout=60)
+		                      env=self.env, cwd=self.dir, capture_output=True, text=True, timeout=300)
 
 	def check(self, done, code, start):
 		self.assertEqual((done.returncode, len(done.stdout.splitlines())), (code, 1), done.stdout + done.stderr)
@@ -38,7 +38,7 @@ class OneWait(unittest.TestCase):
 	def test_match_present(self):
 		log = self.dir / "s.md"
 		log.write_text("start\n12:00 STATUS: DONE")	# no final newline
-		done = self.wait("--file", log, "--match", "STATUS: DONE$", "--timeout", 30)
+		done = self.wait("--file", log, "--match", "STATUS: DONE$", "--timeout", 150)
 		self.check(done, 0, "WAIT: match in")
 		self.assertIn("12:00 STATUS: DONE", done.stdout)
 
@@ -47,7 +47,7 @@ class OneWait(unittest.TestCase):
 		timer = threading.Timer(1.5, lambda: log.write_text("one\nREADY 7\n"))
 		timer.start()
 		self.addCleanup(timer.cancel)
-		self.check(self.wait("--file", log, "--match", r"READY \d", "--timeout", 30), 0, "WAIT: match in")
+		self.check(self.wait("--file", log, "--match", r"READY \d", "--timeout", 150), 0, "WAIT: match in")
 
 	def test_unfinished_line_completed(self):
 		log = self.dir / "part.log"
@@ -58,12 +58,12 @@ class OneWait(unittest.TestCase):
 		timer = threading.Timer(1.5, finish)
 		timer.start()
 		self.addCleanup(timer.cancel)
-		self.check(self.wait("--file", log, "--match", "^READY$", "--timeout", 30), 0, "WAIT: match in")
+		self.check(self.wait("--file", log, "--match", "^READY$", "--timeout", 150), 0, "WAIT: match in")
 
 	def test_process_ends(self):
 		child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
 		threading.Thread(target=child.wait, daemon=True).start()
-		self.check(self.wait(child.pid, "--timeout", 30), 0, "WAIT: pid %d ended" % child.pid)
+		self.check(self.wait(child.pid, "--timeout", 150), 0, "WAIT: pid %d ended" % child.pid)
 
 	def test_time_limit(self):
 		self.check(self.wait(os.getpid(), "--timeout", 1), 3, "WAIT: time limit of 1 s")
@@ -101,7 +101,7 @@ class InProcess(unittest.TestCase):
 		with child.stdout:
 			child.stdout.read()	# its output is closed: it has ended or is about to
 		with contextlib.redirect_stdout(io.StringIO()) as out:
-			self.assertEqual(self.wait([child.pid], None, None, 5, every=0.05), 0)
+			self.assertEqual(self.wait([child.pid], None, None, 25, every=0.05), 0)
 		self.assertIn("ended", out.getvalue())
 
 

@@ -136,7 +136,7 @@ class Sandbox(unittest.TestCase):
 				link(files[0], os.path.join(box, "plain-link"))
 			tkit.write(os.path.join(box, "x"), "x")
 			env = dict(os.environ, KIT_TEST_SANDBOX=box, KIT_TEST_LIVE=os.path.join(live, "state"), TMPDIR=box, TEMP=box, TMP=box, HOME=box, USERPROFILE=box, **env)
-			run = subprocess.run([sys.executable, "-I", "-c", HEAD + code, tkit.kit_dir(), live, box], env=env, cwd=box, capture_output=True, text=True, timeout=60)
+			run = subprocess.run([sys.executable, "-I", "-c", HEAD + code, tkit.kit_dir(), live, box], env=env, cwd=box, capture_output=True, text=True, timeout=300)
 			left = [os.path.isfile(p) and content(p) == hashlib.sha1(b"live " * 50).hexdigest() for p in files]
 			return run, left
 
@@ -167,7 +167,7 @@ class Sandbox(unittest.TestCase):
 				script = os.path.join(folder, "test-probe.py")
 				tkit.write(script, SIBLING)
 				start = [script] if as_file else ["-c", SIBLING]
-				run = subprocess.run([sys.executable, "-I", *start, tkit.TESTS, live], env=env, capture_output=True, text=True, timeout=60)
+				run = subprocess.run([sys.executable, "-I", *start, tkit.TESTS, live], env=env, capture_output=True, text=True, timeout=300)
 				self.assertEqual((run.returncode, run.stdout.strip()), (0, "[]"), run.stderr[-1500:])
 				self.assertEqual(tkit.read(db), "live")
 
@@ -180,14 +180,14 @@ class Sandbox(unittest.TestCase):
 				tkit.write(db, "")
 				env = dict(os.environ, KIT_TEST_SANDBOX=box)
 				run = subprocess.run([sys.executable, *flags, "-c", CHILD % first, tkit.kit_dir(), db], env=env, cwd=box, capture_output=True,
-				                     text=True, timeout=60)
+				                     text=True, timeout=300)
 				self.assertEqual(run.stdout.strip(), "refused", run.stderr[-1500:])
 
 	def test_without_the_mark_nothing_is_watched(self):
 		run, _ = self.run_planted("print(getattr(sys, 'kit_test_sandbox', False))")
 		self.assertEqual(run.stdout.strip(), "True", run.stderr)
 		code = "import os, sys; os.environ.pop('KIT_TEST_SANDBOX'); sys.path.insert(0, sys.argv[1]); import kit_loader; kit_loader.install(); print(getattr(sys, 'kit_test_sandbox', False))"
-		run = subprocess.run([sys.executable, "-I", "-c", code, tkit.kit_dir()], capture_output=True, text=True, timeout=60)
+		run = subprocess.run([sys.executable, "-I", "-c", code, tkit.kit_dir()], capture_output=True, text=True, timeout=300)
 		self.assertEqual(run.stdout.strip(), "False", run.stderr)
 
 	def test_this_process_is_watched(self):

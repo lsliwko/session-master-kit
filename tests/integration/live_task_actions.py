@@ -53,7 +53,7 @@ KIT = os.path.join(P, "session-master-kit")
 def run(*args, env=None):
 	"""Run master.py with ARGS in the isolated project (ENV plus the optional EXTRA environment); return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   env=dict(ENV, **(env or {})), cwd=P, timeout=120)
+	                   env=dict(ENV, **(env or {})), cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -72,7 +72,7 @@ def call(method, path):
 	req = urllib.request.Request(BASE + "/api/v2" + path, method=method, data=b"{}" if method == "POST" else None,
 	                             headers={"Content-Type": "application/json", "Origin": BASE})
 	try:
-		with urllib.request.urlopen(req, timeout=60) as r:
+		with urllib.request.urlopen(req, timeout=300) as r:
 			return r.status, json.loads(r.read().decode("utf-8"))["data"]
 	except urllib.error.HTTPError as ex:
 		return ex.code, json.loads(ex.read().decode("utf-8"))["error"]
@@ -109,7 +109,7 @@ run("t-est", str(MIDWAY), "--state", "in_progress", "--pct", "40")
 log = open(os.path.join(T, "dashboard.log"), "wb")
 srv = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT), "--port", str(PORT)], env=ENV, cwd=P, stdout=log, stderr=log)
 try:
-	for _ in range(120):
+	for _ in range(600):
 		try:
 			call("GET", "/tasks/1")
 			break
@@ -152,7 +152,7 @@ try:
 	ok(call("POST", "/tasks/1/reopen")[0] == 409, "reopen of an open task is 409")
 finally:
 	srv.terminate()
-	srv.wait(30)
+	srv.wait(150)
 	log.close()
 
 sys.exit(1 if tkit.failures() else 0)

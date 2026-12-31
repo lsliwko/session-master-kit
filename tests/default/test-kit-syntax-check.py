@@ -55,7 +55,7 @@ class SyntaxCheck(unittest.TestCase):
 		kit = self.top / "session-master-kit"
 		argv = [str(kit / "master.py"), "post-hook"] if script == "post-hook" else [str(kit / "context-cap-hook.py")]
 		done = subprocess.run([sys.executable, "-I", *argv], input=json.dumps(event).encode(), env=self.env,
-		                      cwd=str(self.project), capture_output=True, timeout=60)
+		                      cwd=str(self.project), capture_output=True, timeout=300)
 		self.assertEqual(done.returncode, 0, done.stderr)
 		out = done.stdout.decode("utf-8").strip()
 		return json.loads(out or "{}").get("hookSpecificOutput", {}).get("additionalContext", "")
@@ -163,7 +163,7 @@ class SyntaxCheck(unittest.TestCase):
 		os.mkfifo(self.project / "p.py")
 		code = ("import sys\nsys.path.insert(0, sys.argv[1])\nfrom smk.hooks import syntax_check\n"
 		        "try:\n\tsyntax_check._read(sys.argv[2], 10)\nexcept OSError as ex:\n\tprint(ex)\n")
-		done = subprocess.run([sys.executable, "-I", "-c", code, str(KIT), str(self.project / "p.py")], capture_output=True, timeout=30)
+		done = subprocess.run([sys.executable, "-I", "-c", code, str(KIT), str(self.project / "p.py")], capture_output=True, timeout=150)
 		self.assertIn(b"not a regular file", done.stdout, done.stderr)
 
 	def test_patch_paths_start_at_the_project(self):

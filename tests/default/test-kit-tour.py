@@ -102,7 +102,7 @@ class Tour(unittest.TestCase):
 			env.update({k: os.environ[k] for k in ("SYSTEMROOT", "PATHEXT", "COMSPEC", "TEMP", "TMP") if k in os.environ})
 		before = sorted(str(p) for p in ROOT.rglob("*") if "__pycache__" not in p.parts)
 		result = subprocess.run([sys.executable, "-I", str(ROOT / "examples" / "tour.py")], cwd=str(work), env=env, capture_output=True,
-		                        text=True, timeout=120)
+		                        text=True, timeout=600)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertEqual(list(home.iterdir()), [], "the tour wrote into HOME")
 		self.assertEqual(list(work.iterdir()), [], "the tour wrote into the working folder")

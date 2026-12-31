@@ -50,7 +50,7 @@ class Refresh(unittest.TestCase):
 		cmd = [sys.executable, "-I"]
 		if now is not None:
 			cmd += ["-c", "import runpy,sys,time; sys.argv.pop(0); time.time=lambda: %r; runpy.run_path(sys.argv[0], run_name='__main__')" % now]
-		r = subprocess.run(cmd + [os.path.join(KIT, script)] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+		r = subprocess.run(cmd + [os.path.join(KIT, script)] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
 		self.assertIn(r.returncode, (0, 1), r.stdout + r.stderr)  # 1 = nothing found
 		return r.stdout, r.stderr
 

@@ -125,7 +125,7 @@ class Project:
 		"""Run master.py with ARGS; return (exit code, stdout, stderr). Keyword arguments: session, stdin and environment variables."""
 		data = kw.pop("stdin", "")
 		r = subprocess.run(self.args(*args), input=data.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.environ(**kw),
-		                   cwd=self.path, timeout=180)
+		                   cwd=self.path, timeout=900)
 		return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 	def spawn(self, *args, **kw):
@@ -183,7 +183,7 @@ def test_waiting():
 	code, _, err = B.run("heavy", "run", "--wait", "0.2", "--what", "timeout", "--", sys.executable, JOB, "never", "0")
 	ok(code == 75, "--wait gives up after its time")
 	open(os.path.join(T, "one.end"), "w").close()
-	ok(first.wait(60) == 0 and second.wait(60) == 0, "both runs end")
+	ok(first.wait(300) == 0 and second.wait(300) == 0, "both runs end")
 	ok(log_lines()[-4:] == ["start one", "end one", "start two", "end two"], "the second run starts after the end of the first")
 	ok(held() == [] and queued() == [], "slot and queue are empty afterwards")
 	to_a, to_b = A.posts(), B.posts()
@@ -213,10 +213,10 @@ def test_order():
 	ok(code == 1 and held(), "heavy end of another project frees nothing")
 	code, out, _ = A.run("heavy", "end")
 	ok(code == 0 and "is free" in out, "heavy end frees the slot")
-	ok([p.wait(120) for p in runs] == [0] * 5, "all five end")
+	ok([p.wait(600) for p in runs] == [0] * 5, "all five end")
 	ok(log_lines() == [w + " q%d" % n for n in range(5) for w in ("start", "end")], "first come, first served")
 	runs = [(A, B)[n % 2].job("c%d" % n, 0.1) for n in range(8)]
-	ok([p.wait(180) for p in runs] == [0] * 8, "eight concurrent runs end")
+	ok([p.wait(900) for p in runs] == [0] * 8, "eight concurrent runs end")
 	lines = log_lines()
 	ok(len(lines) == 16 and all(a.split()[1] == b.split()[1] for a, b in zip(lines[::2], lines[1::2])), "eight concurrent runs never overlap: %s" % lines)
 
@@ -256,7 +256,7 @@ def test_interrupt():
 		command = held()[0]["cmd_pid"]
 		# Exercise the runner's own child cleanup after its interrupt grace period.
 		p.send_signal(number)
-		ok(p.wait(30) == code and held() == [], "signal %d: exit code %d, slot free" % (number, code))
+		ok(p.wait(150) == code and held() == [], "signal %d: exit code %d, slot free" % (number, code))
 		ok(until(lambda: PC.process_row(command) is None, 10), "signal %d: the command is stopped" % number)
 		log_lines()
 
@@ -296,7 +296,7 @@ def test_limits():
 	until(lambda: len(queued()) == 2)
 	for name in ("m1", "m2"):
 		open(os.path.join(T, name + ".end"), "w").close()
-	ok([p.wait(60) for p in runs + [quiet, late]] == [0] * 4, "all end")
+	ok([p.wait(300) for p in runs + [quiet, late]] == [0] * 4, "all end")
 	ok(log_lines()[-4:] == ["start silent", "end silent", "start late", "end late"], "a quiet run starts alone and nothing starts beside it")
 	for p in (A, B):
 		p.config()
@@ -307,7 +307,7 @@ def test_lost_queue():
 	waits = B.run("claim", "beta-master"), A.run("heavy", "start", "--what", "h"), B.job("lost-place", 0)
 	until(queued)
 	os.unlink(HEAVY)
-	ok(waits[2].wait(60) == 0, "a waiting run goes on when the file is lost")
+	ok(waits[2].wait(300) == 0, "a waiting run goes on when the file is lost")
 	B.session.kill()
 	B.session.wait()
 	ok(until(lambda: "OTHER MASTER" not in A.run("status")[1], 10), "a dead master is ignored")

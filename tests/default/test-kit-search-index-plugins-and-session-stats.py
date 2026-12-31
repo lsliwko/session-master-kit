@@ -141,7 +141,7 @@ class CodeSearch(unittest.TestCase):
 	def cs(self, *args):
 		"""Run code-search.py ARGS in the project; (exit code, stdout + stderr)."""
 		r = subprocess.run([sys.executable, "-I", tkit.kit_path("code-search", folder=KIT)] + list(args), cwd=self.proj, env=self.env,
-		                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+		                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
 		return r.returncode, r.stdout
 
 	def test_d1_dangling_link_does_not_stop_the_index(self):
@@ -183,14 +183,14 @@ class DocSearch(unittest.TestCase):
 		db = os.path.join(rag, "docs.sqlite")
 		write(os.path.join(proj, "docs", "first.md"), "# First\nx\n")
 		first = self.ds(proj, env, "index", "--root", proj)	# the index exists before the parallel runs (its creation is a separate race)
-		out = first.communicate(timeout=120)[0]
+		out = first.communicate(timeout=600)[0]
 		self.assertEqual(first.returncode, 0, out)
 		for rnd in range(3):
 			for i in range(300):
 				write(os.path.join(proj, "docs", "d%03d.md" % i), "# T%d\nalpha beta %d round%d\n## S\ngamma %d\n" % (i, i, rnd, rnd))
 			procs = [self.ds(proj, env, "index", "--root", proj) for _ in range(2)]
 			for p in procs:
-				out = p.communicate(timeout=300)[0]
+				out = p.communicate(timeout=1500)[0]
 				self.assertEqual(p.returncode, 0, out)
 			con = sqlite3.connect(db)
 			try:
@@ -208,13 +208,13 @@ class DocSearch(unittest.TestCase):
 		write(os.path.join(proj, "notes", "n.txt"), "# N\nuniqueword\n")
 		for args in (["index", "--root", proj, "--glob", "docs/*.md", "--glob", "notes/*.txt"], ["index"]):
 			p = self.ds(proj, env, *args)
-			out = p.communicate(timeout=60)[0]
+			out = p.communicate(timeout=300)[0]
 			self.assertEqual(p.returncode, 0, out)
 		con = sqlite3.connect(os.path.join(rag, "docs.sqlite"))
 		self.assertIn("notes/n.txt", [r[0] for r in con.execute("select path from files")])
 		con.close()
 		p = self.ds(proj, env, "index", "--default-globs")
-		out = p.communicate(timeout=60)[0]
+		out = p.communicate(timeout=300)[0]
 		self.assertEqual(p.returncode, 0, out)
 		con = sqlite3.connect(os.path.join(rag, "docs.sqlite"))
 		self.assertNotIn("notes/n.txt", [r[0] for r in con.execute("select path from files")])
@@ -270,7 +270,7 @@ class Stats(unittest.TestCase):
 	def run_script(self, script, env, *args):
 		"""Run a kit script of the project copy; (exit code, stdout, stderr)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", script)] + list(args), cwd=self.proj, env=env,
-		                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+		                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
 		return r.returncode, r.stdout, r.stderr
 
 	def test_d11_summary_and_backfill_after_archive(self):
@@ -345,7 +345,7 @@ class Helpers(unittest.TestCase):
 		write(os.path.join(proj, "session-master-kit", "session-master-config.json"), json.dumps({"tooling": {"ledger_file": "custom-ledger.jsonl"}}))
 		env = env_for(proj, fresh("mq-state"), fresh("mq-rag"))
 		r = subprocess.run([sys.executable, "-I", tkit.kit_path("model_quality", folder=KIT), "record", "7", "--models", "claude:opus", "--quality", "4"],
-		                   cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+		                   cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertTrue(os.path.exists(os.path.join(proj, "custom-ledger.jsonl")), os.listdir(proj))
 
@@ -413,7 +413,7 @@ class Suite(unittest.TestCase):
 		        "    with contextlib.redirect_stdout(io.StringIO()): r = master.help_command(c)\n"
 		        "    if r: print(c)")
 		r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(ROOT, "session-master-kit")], stdout=subprocess.PIPE,
-		                   stderr=subprocess.PIPE, timeout=120)
+		                   stderr=subprocess.PIPE, timeout=600)
 		self.assertEqual((r.returncode, r.stdout.decode().split()), (0, []), r.stderr[-500:])
 
 	def test_d22_every_test_file_is_listed_in_the_suite(self):

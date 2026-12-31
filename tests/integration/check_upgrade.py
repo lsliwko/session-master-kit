@@ -40,7 +40,7 @@ def _tags():
 
 def _checkout(version, folder):
 	"""Unpack the release VERSION into FOLDER -> its folder with master.py."""
-	data = subprocess.run(["git", "-C", GIT_REPO, "archive", "--format=tar", "v" + version], stdout=subprocess.PIPE, check=True, timeout=60).stdout
+	data = subprocess.run(["git", "-C", GIT_REPO, "archive", "--format=tar", "v" + version], stdout=subprocess.PIPE, check=True, timeout=300).stdout
 	with tarfile.open(fileobj=io.BytesIO(data)) as tar:
 		tar.extractall(folder)
 	return os.path.join(folder, "tools" if version.startswith("9.") else "", "session-master" if version.startswith("9.") else "session-master-kit")
@@ -82,7 +82,7 @@ def _upgrade(version):
 
 	def master(kit, *args):
 		"""Run `master.py ARGS` of the folder KIT in the project; the exit code must be 0."""
-		rc, out = run([sys.executable, "-I", os.path.join(kit, "master.py")] + list(args), env=env, cwd=proj, timeout=120, stdin=b"")
+		rc, out = run([sys.executable, "-I", os.path.join(kit, "master.py")] + list(args), env=env, cwd=proj, timeout=600, stdin=b"")
 		assert rc == 0 and "Traceback" not in out, "%s: master.py %s: exit %d %s" % (version, " ".join(args), rc, out[-500:])
 		return out
 

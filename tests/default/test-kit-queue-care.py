@@ -143,7 +143,7 @@ class Ends(unittest.TestCase):
 				worker.end_left(store.load()["jobs"])
 			finally:
 				link.close()
-			lead.wait(10)
+			lead.wait(50)
 			self.assertTrue(F.gone(child))
 			self.assertEqual(self.one(number)["end_works"], [])
 
@@ -359,7 +359,7 @@ class Groups(unittest.TestCase):
 		care._signal(proc.pid, (row[0], row[1] + 1, *row[2:]), signal.SIGKILL)
 		self.assertIsNone(proc.poll())
 		care._signal(proc.pid, row, signal.SIGKILL)
-		self.assertEqual(proc.wait(10), -signal.SIGKILL)
+		self.assertEqual(proc.wait(50), -signal.SIGKILL)
 
 	def test_a_look_that_cannot_tell_is_no_proof_for_the_signals(self):
 		"""The leader began between the two clock readings around the declaration: watch and end of one round send nothing."""

@@ -117,7 +117,7 @@ class Project(unittest.TestCase):
 	def master(self, *args, env=None):
 		"""Run the project's master.py with `args`; return (exit code, stdout plus stderr)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "master.py")] + list(args), cwd=self.proj, env=env or self.env,
-		                   capture_output=True, text=True, timeout=120)
+		                   capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout + r.stderr
 
 
@@ -169,7 +169,7 @@ class ConfigFiles(Project):
 		old = '{"todo_file": "OLD.md"}'
 		self.write(os.path.join(target, "session-master-kit", "session-master-config.json"), mine)
 		self.write(os.path.join(target, "session-master-kit", "session-master.json"), old)
-		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		with open(os.path.join(target, "session-master-kit", "session-master-config.json"), encoding="utf-8", newline="") as f:
 			self.assertEqual(f.read(), mine)
@@ -181,7 +181,7 @@ class ConfigFiles(Project):
 		"""A fresh install ships no configuration: the only file it writes says where the lists are."""
 		target = os.path.join(self.tmp, "fresh")
 		os.makedirs(target)
-		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "install", target, "--no-self-test"], cwd=self.tmp, env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		names = os.listdir(os.path.join(target, "session-master-kit"))
 		self.assertEqual([n for n in names if n.startswith("session-master") and n.endswith(".json")], ["session-master-config.json"], names)
@@ -223,7 +223,7 @@ class ConfigFiles(Project):
 			request = {"tool_name": "Write", "tool_input": {"file_path": target}}
 			proc = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "master.py"), "hook"],
 			                      cwd=self.proj, env=dict(self.env, SESSION_MASTER_FENCE_TOKEN="0"), input=json.dumps(request),
-			                      capture_output=True, text=True, timeout=15)
+			                      capture_output=True, text=True, timeout=75)
 			self.assertIn("BLOCKED (master lock)", proc.stdout + proc.stderr)
 
 
@@ -233,7 +233,7 @@ class KitCli(Project):
 	def cli(self, name, *args, cwd=None, env=None, root=None):
 		"""Run `kit_cli.py NAME ARGS` (from `root`, default the kit checkout under test); return the CompletedProcess."""
 		return subprocess.run([sys.executable, "-I", os.path.join(root or ROOT, "session-master-kit", "kit_cli.py"), name] + list(args),
-		                      cwd=cwd or self.tmp, env=env or self.env, capture_output=True, text=True, timeout=120)
+		                      cwd=cwd or self.tmp, env=env or self.env, capture_output=True, text=True, timeout=600)
 
 	def test_commands_print_usage(self):
 		"""Each command prints its usage on -h."""

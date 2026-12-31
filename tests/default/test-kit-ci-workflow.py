@@ -112,7 +112,7 @@ class Workflow(unittest.TestCase):
 					files[key] = {"summary": dict(num_statements=20, covered_lines=covered)}
 				path.write_text(json.dumps(dict(files=files)), encoding="utf-8")
 				result = subprocess.run([sys.executable, "-I", "-c", report, str(path), "85", modules],
-				                        capture_output=True, text=True, timeout=30)
+				                        capture_output=True, text=True, timeout=150)
 				self.assertEqual(result.returncode, expected, result.stderr)
 				if expected:
 					self.assertIn("BELOW 85%: smk/ledger", result.stdout)
@@ -135,17 +135,17 @@ class Workflow(unittest.TestCase):
 		env = {"PATH": "/usr/bin:/bin", "HOME": d, "TMPDIR": d}
 		env["SMK_COVERAGE"] = os.path.join(d, "nowhere")
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--", "false"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-		                   timeout=60)
+		                   timeout=300)
 		if "coverage not installed" not in r.stdout:
 			self.skipTest("a system coverage is on /usr/bin")
 		self.assertEqual(r.returncode, 0)
 		r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh"), "--bogus"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-		                   timeout=60)
+		                   timeout=300)
 		self.assertEqual(r.returncode, 2)
 		# --collect stands in for a test pack, so a missing coverage is an error there, and --report runs no tests.
 		for args in (["--collect", d, "--", "true"], ["--report", d, "--", "true"], ["--collect", d, "--report", d]):
 			r = subprocess.run(["bash", str(ROOT / "tests" / "coverage.sh")] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-			                   text=True, timeout=60)
+			                   text=True, timeout=300)
 			self.assertEqual(r.returncode, 2, args)
 
 

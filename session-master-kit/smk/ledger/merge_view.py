@@ -17,6 +17,11 @@ def _merged_threads(threads, events):
 			continue
 		into = merge.root(links, source)
 		threads[source].update(merged_into=into, local_turn=threads[source]["turn"], turn="closed", status_at=when.get(source) or threads[source].get("status_at", ""))
+		at, step, replied = -1, source, False	# the master wrote where the question was read, after it came there: by the order in the ledger
+		while step in links:
+			at, step = max(at, threads.get(step, {}).get("merge_order", -1)), links[step]
+			replied = replied or threads.get(step, {}).get("master_order", -1) > at
+		threads[source]["replied"] = replied
 		if active.get(source):
 			threads[source]["merge"] = active[source]
 		if into in threads:

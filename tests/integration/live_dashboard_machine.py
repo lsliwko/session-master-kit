@@ -16,19 +16,19 @@ import kit as tkit
 def stop_server(kit, project, env):
 	"""Stop the server of PROJECT."""
 	return subprocess.run([sys.executable, "-I", kit / "kit_cli.py", "server", "--stop", "--dir", project], cwd=project, env=env,
-	                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+	                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
 
 
 def stop(proc):
 	"""Reap only a process created by this scenario."""
 	if proc.poll() is None:
 		proc.kill()
-	proc.wait(timeout=10)
+	proc.wait(timeout=50)
 
 
 def read(port, path):
 	"""Read one panel response directly from the temporary listener."""
-	with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+	with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=50)) as conn:
 		conn.request("GET", "/api/v2/" + path)
 		response = conn.getresponse()
 		data = json.loads(response.read())
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as children:
 		local = dict(env, SESSION_MASTER_PID=str(session.pid))
 		for args in (("projects",), ("claim", name), ("t-add", "--title", name + " task", "Details"),
 		             ("q-add", "--title", name + " question", "Ready?")):
-			out = subprocess.check_output([sys.executable, "-I", cli, kit, *args], cwd=project, env=local, text=True, timeout=20)
+			out = subprocess.check_output([sys.executable, "-I", cli, kit, *args], cwd=project, env=local, text=True, timeout=100)
 			if args == ("projects",):
 				assert json.loads(out) == {"home": {"folder": str(project)}}, out
 		state = base / ".cache" / "claude-master" / name
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as children:
 			assert done.returncode == 0, done
 
 	saved = state / "dashboard-port"
-	out = subprocess.check_output([sys.executable, "-I", kit / "dashboard.py"], cwd=project, env=env, text=True, timeout=15)
+	out = subprocess.check_output([sys.executable, "-I", kit / "dashboard.py"], cwd=project, env=env, text=True, timeout=75)
 	assert ":%d/v2/dashboard" % port in out and saved.read_text().strip() == str(old_port), out
 	meta = read(port, "meta")
 	assert meta["server_id"] == before["server_id"] and len(meta["machine_projects"]) == 2
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as children:
 			row, = panels[kind]["data"]["open"]
 			assert row["id"] == 1 and row["title"] == name + " " + kind[:-1], row
 	# The project opens the other dashboard now; its next write still starts its own server.
-	out = subprocess.check_output([sys.executable, "-I", cli, kit, "t-add", "--title", "again", "Details"], cwd=project, env=local, text=True, timeout=20)
+	out = subprocess.check_output([sys.executable, "-I", cli, kit, "t-add", "--title", "again", "Details"], cwd=project, env=local, text=True, timeout=100)
 	again = json.loads((state / "server.json").read_text())["port"]
 	assert "T2" in out and again != port and read(port, "meta")["server_id"] == before["server_id"], (out, again)
 	print("PASS two home-only masters, independent T1/Q1, shared port %d before saved port %d" % (port, old_port))

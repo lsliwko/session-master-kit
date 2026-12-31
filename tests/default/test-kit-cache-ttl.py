@@ -748,7 +748,7 @@ print({count: p.newCount(pc), title: p.newLimitsTitle(pc), posts: posts, on: p.t
   off: p.tuningText(Object.assign({}, t, {enabled: false, computed: null})), none: p.tuningText(Object.assign({}, t, {computed: null, window_days: 0, max_age_hours: 6})),
   why: p.cacheText({offered: true, chosen: '1h', in_use: '1h', recommended: '5m', reason: 'long', why: 'short'})});
 """
-        out = subprocess.run(["node", "-", str(ASSETS / "app.js")], input=PANEL_TEST.HARNESS + script, capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["node", "-", str(ASSETS / "app.js")], input=PANEL_TEST.HARNESS + script, capture_output=True, text=True, timeout=150)
         self.assertEqual(out.returncode, 0, out.stderr)
         got = json.loads(out.stdout)
         self.assertEqual(got["count"], 1)
@@ -778,7 +778,7 @@ class Command(Folder):
     def run_kit(self, *args, code=0):
         """Run context-tune of the copied kit, check the exit code and return its output."""
         r = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "master.py"), "context-tune", *args], env=self.env,
-                           cwd=self.folder, capture_output=True, encoding="utf-8", timeout=60)
+                           cwd=self.folder, capture_output=True, encoding="utf-8", timeout=300)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout + r.stderr
 

@@ -39,7 +39,7 @@ ok = tkit.ok
 def server(*args):
 	"""kit_cli.py server ARGS."""
 	return subprocess.run([sys.executable, "-I", os.path.join(KIT, "kit_cli.py"), "server", "--dir", HOME, *args], env=ENV, cwd=HOME,
-	                      capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+	                      capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
 
 
 def cleanup():
@@ -60,7 +60,7 @@ def write(project, owner, folder=None, client=False, **env):
 		tkit.write(body, data)
 		CALLS.append(project)
 		command = [sys.executable, "-I", os.path.join(KIT, "hook_client.py"), "hook", "client-%04d" % len(CALLS), body]
-	r = subprocess.run(command, input=data, env=env, cwd=FOLDERS[project], capture_output=True, text=True, timeout=30)
+	r = subprocess.run(command, input=data, env=env, cwd=FOLDERS[project], capture_output=True, text=True, timeout=150)
 	return r.returncode, r.stderr
 
 

@@ -45,7 +45,7 @@ class TierEffort(unittest.TestCase):
 		if not (kit / "master.py").is_file():
 			shutil.copytree(KIT, kit, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".state", "__pycache__"))
 		return subprocess.run([sys.executable, "-I", "-B", str(kit / "master.py"), *args], cwd=self.root,
-		                      env=self.env, encoding="utf-8", capture_output=True, timeout=30)
+		                      env=self.env, encoding="utf-8", capture_output=True, timeout=150)
 
 	def config(self, tiers):
 		"""Write project configuration for the real CLI."""

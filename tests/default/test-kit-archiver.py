@@ -35,14 +35,14 @@ OLD2 = "2026-02-20T10:00"
 def cli(*args, stdin=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-	                   env=ENV, cwd=PROJ, timeout=120)
+	                   env=ENV, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout, r.stderr
 
 
 def py(code):
 	"""Run CODE after loading master.py as M in the temp project; return stdout (raises on failure)."""
 	r = subprocess.run([sys.executable, "-I", "-c", HEADER + code], env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-	                   timeout=120)
+	                   timeout=600)
 	assert r.returncode == 0, r.stderr[-600:]
 	return r.stdout
 

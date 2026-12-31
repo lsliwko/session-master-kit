@@ -42,7 +42,7 @@ ok = tkit.ok
 def run(*args, stdin=None):
 	"""Run master.py ARGS (stdin STDIN); return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=ENV, cwd=R, timeout=120)
+	                   stderr=subprocess.PIPE, env=ENV, cwd=R, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace")
 
 
@@ -65,7 +65,7 @@ def hook(tool, inp):	# the PreToolUse JSON Claude Code pipes into `master.py hoo
 
 # ---- 1. fresh install (INSTRUCTIONS "Install into a project" + "Plugins"), add two fixture plugins, enable them
 _r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
+                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=600)
 ok(_r.returncode == 0 and os.path.isfile(M) and os.path.isfile(os.path.join(R, "session-master-kit", "templates", "brief-template.md")),
    "1 `master.py install PROJECT` (10.0.0) puts the kit into PROJECT/session-master-kit/ with templates/")
 ok(sorted(os.listdir(PD)) == ["master_orchestrate.py", "project_checks.py"], "fresh install switches on master_orchestrate and project_checks")
@@ -222,7 +222,7 @@ for p in (os.path.join(newer, "VERSION"), os.path.join(newer, "session-master-ki
 	with open(p, "w") as f:
 		f.write("%s.%s.%d\n" % (v[0], v[1], int(v[2]) + 1))
 _r = subprocess.run([sys.executable, "-I", os.path.join(newer, "session-master-kit", "master.py"), "install", R], stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=120)
+                    stderr=subprocess.STDOUT, env=ENV, cwd=T, timeout=600)
 ok(_r.returncode == 0 and b"plugins/, briefs/, configuration file kept" in _r.stdout, "7 `install` from the newer kit = upgrade (10.0.0)")
 after = {n: sha(os.path.join(PD, n)) for n in os.listdir(PD) if n.endswith(".py")}
 ok(before == after and "# newer kit build" in open(M, encoding="utf-8").read(), "7 kit upgrade replaced master.py and left the plugins folder untouched")

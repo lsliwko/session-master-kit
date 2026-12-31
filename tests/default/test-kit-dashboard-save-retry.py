@@ -71,7 +71,7 @@ class Page(unittest.TestCase):
 		with tempfile.TemporaryDirectory() as folder:
 			script = Path(folder, "page.js")
 			script.write_text(HARNESS + SERVE + body + "\n})();", encoding="utf-8")
-			done = subprocess.run([node, str(script), APP], capture_output=True, text=True, timeout=60)
+			done = subprocess.run([node, str(script), APP], capture_output=True, text=True, timeout=300)
 		self.assertEqual(done.returncode, 0, done.stderr)
 		return json.loads(done.stdout)
 

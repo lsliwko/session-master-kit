@@ -53,7 +53,7 @@ def run(*args, py=None, data=None):
 	cmd = [sys.executable, "-I", M] + list(args)
 	if py:
 		cmd = [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import master as m\n%s" % (KIT, py)]
-	r = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	r = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 
@@ -87,7 +87,7 @@ CODE, DOCS = (os.path.join(RAG, n) for n in ("code.sqlite", "docs.sqlite"))
 
 def search(script, *args):
 	"""Run the search SCRIPT of the project's kit with ARGS; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -118,13 +118,13 @@ def watcher(**change):
 
 def gone(pid):
 	"""Wait up to 60 s until PID has ended; return True when it has."""
-	code = "import time\nend = time.time() + 60\nwhile m.P.PC.pid_alive(%d) and time.time() < end: time.sleep(0.2)\nprint(m.P.PC.pid_alive(%d))" % (pid, pid)
+	code = "import time\nend = time.time() + 300\nwhile m.P.PC.pid_alive(%d) and time.time() < end: time.sleep(0.2)\nprint(m.P.PC.pid_alive(%d))" % (pid, pid)
 	return run(py=code)[1] == "False"
 
 
 def first_round():
 	"""Wait until the watcher finished a round; return its record."""
-	end = time.time() + 120
+	end = time.time() + 600
 	while not watcher().get("last_round") and time.time() < end:
 		time.sleep(0.2)
 	return watcher()

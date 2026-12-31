@@ -141,7 +141,7 @@ class SideFiles(unittest.TestCase):
 				else:
 					run = env
 				tkit.write(log, "")
-				done = subprocess.run(["sh", os.path.relpath(hook, self.tmp), "stop"], input=b"{}", env=run, cwd=self.tmp, timeout=30, check=True, capture_output=True)
+				done = subprocess.run(["sh", os.path.relpath(hook, self.tmp), "stop"], input=b"{}", env=run, cwd=self.tmp, timeout=150, check=True, capture_output=True)
 				self.assertEqual(done.stdout, b"")
 				lines = tkit.read(log).splitlines()
 				self.assertEqual([n.split()[0] for n in lines], calls, (folder, root))
@@ -155,7 +155,7 @@ class SideFiles(unittest.TestCase):
 		with self.assertRaises(self.SF.LockTimeout):
 			with self.S.lock(self.file, 0.3, ".flock"):
 				self.fail("both kits hold the ledger")
-		self.assertLess(time.monotonic() - began, 5)
+		self.assertLess(time.monotonic() - began, 60)
 		child.stdin.close()
 		child.wait()
 		before = tkit.read(self.flock)

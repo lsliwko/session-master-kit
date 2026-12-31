@@ -3,7 +3,8 @@
   log-search.py said "TEXT" [--all-who]   the author's messages, oldest first, with the reply before and after
   log-search.py said "A" "B" ...         several searches in one call (also failed): each message once, marked with the
 										  searches which found it, those found most often first, one --limit (10) for all
-  log-search.py decided TOPIC [TOPIC ...] author orders and answers with the chosen option, newest first
+  log-search.py decided TOPIC [TOPIC ...] author orders and answers with the chosen option, newest first, with a later answer of the
+										  question, for a task the newest answer of the questions it is linked to (times in UTC)
   log-search.py failed NAME               failed commands and tests with their error lines, newest first
   log-search.py job NAME                  one agent job: status, final report, last failures
   log-search.py show ID | FILE:LINE       one hit whole, read from its log
@@ -45,7 +46,7 @@ from smk.base.errors import KitError
 from smk.search import log_config, paths
 from smk.search.log_config import OUT
 from smk.search.log_index import SCHEMA, Env, apply_exclusions, behind, catch_up, complete, connect, hidden_name, run_index, schema
-from smk.search.log_readers import SHOW_CAP, File, decision_view, source_mark
+from smk.search.log_readers import SHOW_CAP, File, decision_view, newest_answers, source_mark
 from smk.search.log_words import (STOP, build_counted, build_embedded, change_groups, count_words, expansions, free_memory, meta, open_words,
 								  paused, related_words, same, sync_keywords, tables, task_topics)
 
@@ -228,6 +229,12 @@ def short(text, n, query=""):
 	return ("..." if start else "") + s[start:start + n] + ("..." if start + n < len(s) else "")
 
 
+def stamp(ts):
+	"""A recorded time to the second, in UTC. A date alone stays a date."""
+	at = timefmt.parse_utc(ts) if len(ts) > 10 else None
+	return ts if at is None else timefmt.format_utc(at, "%Y-%m-%d %H:%M:%S")
+
+
 def head_of(r):
 	ident, ts, project, task, job, who, path, line = r[:8]
 	tags = " ".join(x for x in (project, task, job) if x)
@@ -339,7 +346,7 @@ def cmd_decided(a):
 	c = reader(look=False, readonly=True) if a.brief else ready(a)
 	env = Env(c)
 	skip = a.texts if a.brief else ()
-	values = decision_view(c, env, skip)
+	values, made = decision_view(c, env, skip)
 	topics = task_topics(values, skip) if a.brief else a.texts
 	hidden = set(env.left_out(c, tails=True)) if a.brief else set()
 	extra, args = filters(a)
@@ -361,14 +368,14 @@ def cmd_decided(a):
 				continue
 			if r[9] in hidden or not visible(env, r):
 				continue
-			hits.setdefault(r[0], (r[1], ref or f"#{r[0]}", r[8], via))
+			hits.setdefault(r[0], (r[1], ref or f"#{r[0]}", r[8], via, None))
 			matches[r[0]].add(topic)
 			count += 1
 			if count >= limit >= 0:
 				break
 		for ident, ts, ref, body in c.execute(orders, [expr, *args, limit]):
-			hits.setdefault(-ident, (ts, ref, body, via))
-			matches[-ident].add(topic)
+			hits.setdefault(~ident, (ts, ref, body, via, made[ident]))
+			matches[~ident].add(topic)
 			count += 1
 		return count
 
@@ -395,13 +402,21 @@ def cmd_decided(a):
 				for word, _ in alts:
 					collect(topic, phrase(word), f"{word} (for {key})")
 		rows = ranked()
-	used = list(dict.fromkeys(via for _, _, _, via in rows if via))
+	used = list(dict.fromkeys(row[3] for row in rows if row[3]))
 	if used and not a.brief:
 		print("added words: " + ", ".join(used) + "   (--exact: without)")
-	for ts, ref, text, via in rows:
-		body = short(text, 160) if a.brief else " ".join(text.split())
+
+	def line(ts, ref, text):
+		return f"{stamp(ts)} {ref} " + (short(text, 160) if a.brief else " ".join(text.split()))
+
+	newest = newest_answers(values, made, [row[4] for row in rows if row[4]])
+	for ts, ref, text, via, order in rows:
 		tail = f"  [found by: {via}]" if via and not a.brief else ""
-		print(f"{ts[:10]} {ref} {body}{tail}")
+		answer = newest.get(order.key) if order else None
+		if answer:
+			tail += (" | " if a.brief else "\n   ") + ("newest linked answer: " if order.key == ref else "later answer: ")
+			tail += line(answer.ts, answer.ref, answer.text)
+		print(line(ts, ref, text) + tail)
 	return len(rows)
 
 

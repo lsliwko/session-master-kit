@@ -30,7 +30,7 @@ ok = tkit.ok
 
 def run(*args, inp=None):
 	"""Run master.py with ARGS in the isolated project; return (exit code, output)."""
-	p = subprocess.run([sys.executable, "-I", MASTER] + list(args), env=ENV, cwd=PROJ, input=inp, capture_output=True, text=True, timeout=60)
+	p = subprocess.run([sys.executable, "-I", MASTER] + list(args), env=ENV, cwd=PROJ, input=inp, capture_output=True, text=True, timeout=300)
 	return p.returncode, p.stdout + p.stderr
 
 

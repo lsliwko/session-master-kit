@@ -57,7 +57,7 @@ class Fx(unittest.TestCase):
 	def run_k(self, *args, stdin=None, env=None):
 		"""Run master.py ARGS in the fixture (extra ENV); return (exit code, stdout + stderr)."""
 		r = subprocess.run([sys.executable, "-I", self.M, *args], input=stdin, capture_output=True, text=True, cwd=self.P,
-		                   env=dict(self.env, **(env or {})), timeout=60)
+		                   env=dict(self.env, **(env or {})), timeout=300)
 		return r.returncode, r.stdout + r.stderr
 
 

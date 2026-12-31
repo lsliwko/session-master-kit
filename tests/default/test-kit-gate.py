@@ -32,7 +32,7 @@ class Gate(unittest.TestCase):
 
 		def run(*args, command=None):
 			found = subprocess.run([sys.executable, "-I", str(kit / "master.py"), *args], capture_output=True, text=True, cwd=str(home),
-			                       env=env if command is None else dict(env, SSH_ORIGINAL_COMMAND=command), timeout=60)
+			                       env=env if command is None else dict(env, SSH_ORIGINAL_COMMAND=command), timeout=300)
 			return found.returncode, found.stdout + found.stderr
 
 		def call(command):

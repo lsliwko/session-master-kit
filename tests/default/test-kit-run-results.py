@@ -62,7 +62,7 @@ class RunResults(unittest.TestCase):
 	def master(self, *args, **env):
 		"""Run a master.py command and return the completed process."""
 		return subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *args], cwd=self.root, capture_output=True,
-		                      env=dict(self.env, **env), timeout=60, encoding="utf-8")
+		                      env=dict(self.env, **env), timeout=300, encoding="utf-8")
 
 	def launch(self, report="", rc=0):
 		"""Launch the job once with REPORT written by the fake provider."""

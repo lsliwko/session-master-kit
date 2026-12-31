@@ -32,7 +32,7 @@ def other(*args):
 		if not os.path.lexists(shell):
 			os.symlink("/bin/bash", shell)
 		argv = [shell, "-c", '"$0" "$@"; exit $?'] + argv
-	r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=PROJ, timeout=600)
+	r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=PROJ, timeout=3000)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

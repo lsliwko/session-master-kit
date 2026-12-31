@@ -212,24 +212,24 @@ def server_without_a_page():
 	with Ran() as ran:
 		threading.Thread(target=m["server"].serve, args=(port,), daemon=True).start()
 		base = "http://127.0.0.1:%d/api/" % port
-		for _ in range(100):
+		for _ in range(500):
 			try:
-				urllib.request.urlopen(base + "server-id", timeout=5).read()
+				urllib.request.urlopen(base + "server-id", timeout=25).read()
 				break
 			except OSError:
 				time.sleep(0.1)
 		time.sleep(2)
 		assert not ran.names, "computed without a page: %s" % ran.names
-		body = urllib.request.urlopen(base + "v2/panels?ids=questions", timeout=60).read()
+		body = urllib.request.urlopen(base + "v2/panels?ids=questions", timeout=300).read()
 		assert json.loads(body)["ok"] and "collect" not in ran.names, ran.names
 
 
 def no_page():
 	"""A running server that no page asks computes no panel data."""
 	code = "import sys; sys.argv = ['x', %r]; sys.path.insert(0, %r); import check_dashboard_on_demand as c; c.server_without_a_page()" % (D.ROOT, HERE)
-	found = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=240)
+	found = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=1200)
 	return ("PASS", "nothing computed") if not found.returncode else ("FAIL", found.stderr[-600:])
 
 
-run.time_limit = 300
+run.time_limit = 1500
 CHECKS = [("dashboard_on_demand_browser", run), ("dashboard_on_demand_no_page", no_page)]

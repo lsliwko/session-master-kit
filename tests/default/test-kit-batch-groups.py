@@ -31,10 +31,11 @@ class Groups(BatchCase):
 
 	def joined(self, jobs=JOBS, **batch):
 		"""Join a batch of one new file per job."""
-		self.config(review=True, **batch)
+		self.config(review=False)	# with reviews on the fourth change would start the batch before the fifth is listed
 		for job in jobs:
 			self.change(job, job + ".py", None, "X = 1\n")
 			self.addCleanup(lambda path=os.path.join(PROJ, job + ".py"): os.path.exists(path) and os.remove(path))
+		self.config(review=True, **batch)
 		self.ok("batch", "start", "--now")
 		self.ok("batch", "run", "1")
 

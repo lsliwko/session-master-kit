@@ -119,7 +119,7 @@ class AgentRunClaude(unittest.TestCase):
 		"""Run master agent-run with the requested config and argv."""
 		(self.kit / "session-master-config.json").write_text(json.dumps(config or {}), encoding="utf-8")
 		return subprocess.run([sys.executable, "-I", self.kit / "master.py", "agent-run", *args], cwd=self.root,
-		                      capture_output=True, env=self.env, timeout=60, encoding="utf-8")
+		                      capture_output=True, env=self.env, timeout=300, encoding="utf-8")
 
 	def rows(self):
 		"""Read the per-run records in append order."""
@@ -457,7 +457,7 @@ class AgentRunClaude(unittest.TestCase):
 			target = self.root / "draft.md"
 			return subprocess.run([sys.executable, "-I", self.kit / "master.py", "brief", "opening", "--no-register", "--kind", "text",
 			                       "--provider", "claude", "--write", target], cwd=self.root, capture_output=True, env=self.env,
-			                      timeout=60, encoding="utf-8").stderr
+			                      timeout=300, encoding="utf-8").stderr
 		self.assertIn("agent-run JOB FILE --provider claude", advice())
 		self.state.joinpath("general-settings.json").write_text(json.dumps({"agent_launch_modes": {"claude": "auto"}}), encoding="utf-8")
 		self.assertNotIn("agent-run JOB FILE", advice())

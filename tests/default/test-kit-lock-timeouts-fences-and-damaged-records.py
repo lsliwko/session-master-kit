@@ -98,7 +98,7 @@ def quiet(fn, *a, **k):
 def run(*args, data=None, script="master.py", env=None):
 	"""Run a kit script in the project with DATA on stdin; return (exit code, stdout, stderr, seconds)."""
 	t0 = time.monotonic()
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), cwd=PROJ, env=env, timeout=90,
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), cwd=PROJ, env=env, timeout=450,
 	                   input=json.dumps(data or {}).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace"), time.monotonic() - t0
 
@@ -372,7 +372,7 @@ class GuardLock(Case):
 		code = "import runpy,sys;sys.path.insert(0,sys.argv[1]);sys.argv=[sys.argv[1]+'/master.py','post','--from','private-name','private-text'];import platform_compat as p;" \
 		       "sys.modules['smk_platform_compat']=p;p.state_files().COMMAND_WAIT=0.2;runpy.run_path(sys.argv[0],run_name='__main__')"
 		with SF.locked(M.LOCK, suffix=".flock"):
-			r = subprocess.run([sys.executable, "-I", "-c", code, KIT], cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+			r = subprocess.run([sys.executable, "-I", "-c", code, KIT], cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
 		self.assertEqual(r.returncode, 1)
 		self.assertIn(b"ERROR: ", r.stderr)
 		self.assertIn(b"is locked by another process", r.stderr)

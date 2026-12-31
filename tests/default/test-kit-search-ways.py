@@ -40,7 +40,7 @@ class SearchWays(unittest.TestCase):
 		self.metrics = self.state / "sqlite-metrics.jsonl"
 		for script in ("code-search.py", "doc-search.py"):
 			subprocess.run([sys.executable, "-I", str(self.kit / script), "index"], cwd=self.proj, env=self.env,
-			               capture_output=True, timeout=60, check=True)
+			               capture_output=True, timeout=300, check=True)
 
 	def rows(self, tool, via):
 		"""Return the recorded rows of one tool and route."""
@@ -63,7 +63,7 @@ class SearchWays(unittest.TestCase):
 		self.metrics.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
 		self.assertGreater(self.metrics.stat().st_size, 262144)
 		subprocess.run([sys.executable, "-I", str(self.kit / "code-search.py"), "def", "Sample"], cwd=self.proj, env=self.env,
-		               capture_output=True, timeout=60, check=True)
+		               capture_output=True, timeout=300, check=True)
 		for tool in ("code-search", "doc-search"):
 			for via in ("mcp", "http"):
 				self.assertEqual(len(self.rows(tool, via)), 5 if via else 0, (tool, via))

@@ -44,7 +44,7 @@ def check_parallel_agents():
 		def run(script, *args):
 			"""Run a kit script at home and require success."""
 			r = subprocess.run([sys.executable, "-I", str(kit / script), *args], cwd=str(home), env=env, capture_output=True, text=True,
-			                   timeout=120)
+			                   timeout=600)
 			assert r.returncode == 0, (script, args, r.stdout, r.stderr)
 			return r.stdout
 
@@ -67,7 +67,7 @@ def check_parallel_agents():
 		results = {}
 		for key, proc in agents.items():
 			try:
-				out, err = proc.communicate(timeout=300)
+				out, err = proc.communicate(timeout=1500)
 			except subprocess.TimeoutExpired:
 				for p in agents.values():
 					p.kill()

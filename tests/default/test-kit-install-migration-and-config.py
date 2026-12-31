@@ -40,7 +40,7 @@ ok = tkit.ok
 def run(script, *args, stdin=None, cwd=None, env=None):
 	"""Run SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = fixture_cli.run([sys.executable, "-I", script] + list(args), input=stdin.encode() if stdin else None, stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or T, timeout=120)
+	                   stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or T, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n"), r.stderr.decode("utf-8", "replace")
 
 

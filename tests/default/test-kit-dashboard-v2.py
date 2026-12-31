@@ -152,7 +152,7 @@ for what, text, needles in (
 	("non-closed tasks switch mirrors the saved completed section, visible by default", PAGE,
 	 ["Show non-closed only", ":checked=\"!opt('tasks','showRecent',true)\"", "setOpt('tasks','showRecent',!$event.target.checked)", "(opt('tasks','showRecent',true) || onlyTaskBookmarks()) && recentShown().length"]),
 	("overview strip and tab title share unread counts while the open counter includes read questions", APP + PAGE,
-	 ["this.overview().needs", "o: () => overview()", "document.title = tabTitle()", "o.unreadQuestions + o.blocked",
+	 ["this.overview().unreadQuestions", "o: () => overview()", "document.title = tabTitle()", "o.unreadQuestions + o.blocked",
 	  "o().unreadQuestions && 'bg-orange'", "countText(o().questions, 'open question'"]),
 	("the task filter and overview use the server's dependency list", APP, ["t.blocked_by?.length", "taskGroup(t) === 'blocked'"]),
 	("dependency waits are grouped together and link to task or question dialogs", APP + PAGE,

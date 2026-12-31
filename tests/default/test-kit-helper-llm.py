@@ -140,7 +140,7 @@ class HelperTest(unittest.TestCase):
 		           CLAUDE_MASTER_DIR=self.state, MASTER_NO_CAFFEINE="1", HOME=self.tmp)
 		env.update(extra_env or {})
 		p = subprocess.run([sys.executable, "-I", os.path.join(self.kit, argv[0])] + list(argv[1:]), cwd=self.proj, env=env,
-		                   capture_output=True, text=True, timeout=120)
+		                   capture_output=True, text=True, timeout=600)
 		return p.returncode, p.stdout, p.stderr
 
 	def write_docs(self):

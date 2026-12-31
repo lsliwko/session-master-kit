@@ -108,7 +108,7 @@ class Projects(unittest.TestCase):
 		program for every command takes most of the time; `agent-run` and a command with its own ENV get a real one."""
 		if env or args[0] == "agent-run":
 			r = subprocess.run([sys.executable, "-I", str(cls.kit / "master.py"), *map(str, args)], cwd=str(cls.home), env=dict(cls.env, **(env or {})),
-			                   input=stdin, capture_output=True, text=True, timeout=120)
+			                   input=stdin, capture_output=True, text=True, timeout=600)
 			rc, out, err = r.returncode, r.stdout, r.stderr
 		else:
 			rc, out, err = cls.in_process(args, stdin or "")
@@ -1911,7 +1911,7 @@ class Projects(unittest.TestCase):
 				self.assertEqual(agent_brief.status_place_block(dict(prompt=brief % status), cwd and str(cwd)), "", (status, cwd))
 			payload = dict(hook_event_name="PreToolUse", tool_name="Agent", cwd=str(deep), tool_input=dict(description="T3 deep", model="sonnet", prompt=brief % (REL + "t3-deep.md")))
 		r = subprocess.run([sys.executable, "-I", str(self.kit / "agent-brief-hook.py")], cwd=str(self.home), env=self.env, input=json.dumps(payload),
-		                   capture_output=True, text=True, timeout=60)	# as the host starts it: nothing of the kit is loaded
+		                   capture_output=True, text=True, timeout=300)	# as the host starts it: nothing of the kit is loaded
 		self.assertIn("so its status file %st3-deep.md would be" % REL, r.stdout + r.stderr)
 
 	def test_close_list_beside_a_finished_file(self):

@@ -8,6 +8,7 @@ from smk.ledger import host
 from smk.ledger import places
 from smk.ledger import store, records, revisions
 from smk.ledger import item_facts
+from smk.ledger import merge
 from smk.ledger import replay
 
 
@@ -82,6 +83,8 @@ def check_bookmarks(rows, bookmarks, project_of):
 
 def _question_releases(old, closing):
 	"""Find open tasks whose wait includes questions and becomes fully satisfied by this ledger write."""
+	if all(ev["kind"] == "q" or ev["event"] == "wait" for ev in closing) and not merge.may_wait(old, [ev["id"] for ev in closing if ev["kind"] == "q" and ev["id"]]):
+		return {}	# only questions change, and no task waits for them
 	before, after, announced = {}, {}, set()
 	replay.ledger_replay("t", old, dependencies=before, announced=announced, checks_only=True)
 	if not before:

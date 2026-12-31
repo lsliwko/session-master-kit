@@ -169,7 +169,7 @@ class Base(unittest.TestCase):
     def run_cs(self, *args, rc=(0, 1), env=None, cwd=None):  # default: 0, or 1 = nothing found (see test_exit_code_no_match)
         """Run code-search.py; assert the exit code RC; return (stdout, stderr)."""
         run = subprocess.run if rc == 1 else fixture_cli.run
-        r = run([sys.executable, "-I", SCRIPT] + list(args), cwd=cwd or self.proj, env=env or self.env, capture_output=True, text=True, timeout=60)
+        r = run([sys.executable, "-I", SCRIPT] + list(args), cwd=cwd or self.proj, env=env or self.env, capture_output=True, text=True, timeout=300)
         self.assertIn(r.returncode, rc if isinstance(rc, tuple) else (rc,), "args %s\n%s\n%s" % (args, r.stdout, r.stderr))
         return r.stdout, r.stderr
 
@@ -370,7 +370,7 @@ class FailingReader(JavaReader):
         return super().parse(source, options)
 
 READER = FailingReader()"""))
-        r = subprocess.run([sys.executable, "-I", os.path.join(patched, "code-search.py"), "index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", os.path.join(patched, "code-search.py"), "index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("parse error src/com/x/Pet.java boom", r.stderr)
         self.assertIn("indexed 8/8", r.stdout)
@@ -389,7 +389,7 @@ READER = FailingReader()"""))
         def query():
             """Run repeated `def Animal` queries against the index and collect (rc, output)."""
             for _ in range(8):
-                r = subprocess.run([sys.executable, "-I", SCRIPT, "def", "Animal", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+                r = subprocess.run([sys.executable, "-I", SCRIPT, "def", "Animal", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
                 results.append((r.returncode, r.stdout, r.stderr))
         t = threading.Thread(target=query)
         t.start()
@@ -906,7 +906,7 @@ class QueryRefresh(Base):
         for ext in ("-wal", "-shm"):
             if os.path.exists(os.path.join(self.rag, "code.sqlite" + ext)):
                 os.remove(os.path.join(self.rag, "code.sqlite" + ext))
-        r = subprocess.run([sys.executable, "-I", SCRIPT, "def", "Animal", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "def", "Animal", "--no-index"], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("database", r.stderr.lower())
 

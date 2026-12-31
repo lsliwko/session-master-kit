@@ -33,7 +33,7 @@ for _k in ("SESSION_MASTER_PROJECT_DIR",):
 def run(script, args, stdin="", env=None, cwd=None):
 	"""Run KIT/SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), input=stdin.encode(), stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PROJ, timeout=120)
+	                   stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

@@ -95,7 +95,7 @@ def _complexity(value):
 
 def task_outcome(task_id, models=None, complexity="", quality=None, confidence="", confidence_note="", category="", title="", note=""):
 	"""Validate one assessment for a standalone command or a task completion."""
-	if not re.fullmatch(r"[Tt]?[0-9]+", str(task_id)):
+	if not re.fullmatch(r"[Tt]?[1-9][0-9]*", str(task_id)):
 		raise ValueError("invalid task ID")
 	level = _complexity(complexity)
 	if level and level not in LEVELS:

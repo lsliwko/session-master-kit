@@ -146,18 +146,18 @@ def _touches(folder, other):
 	return False
 
 
-def _listed():
-	"""The value of the setting, read from the settings file of the kit folder only."""
+def listed(name=SETTING):
+	"""The value of the home setting NAME, read from the settings file of the kit folder only."""
 	try:
 		block = home.P.json5_load(home.config_paths()[-1])
 	except Exception:
 		return None
-	return block.get(SETTING) if isinstance(block, dict) else None
+	return block.get(name) if isinstance(block, dict) else None
 
 
 def problem():
 	"""What is wrong with the setting, or None."""
-	value = _listed()
+	value = listed()
 	return None if value is None else settings.HOME_CHECKS[SETTING][1](value)[1]
 
 
@@ -167,15 +167,15 @@ def check(command, session_id):
 	no = False, None
 	if home.CONFIG.get("git") != "commit" or home.CONFIG.get("git_guard") in ("read-only", "deny"):
 		return no
-	listed = settings.checked(SETTING, _listed())
+	folders = settings.checked(SETTING, listed())
 	words = _words(command)
-	if not listed or not words or len(words) < 4 or words[:2] != ["git", "-C"] or any(name in os.environ for name in _ELSEWHERE):
+	if not folders or not words or len(words) < 4 or words[:2] != ["git", "-C"] or any(name in os.environ for name in _ELSEWHERE):
 		return no
 	folder, sub, args = words[2], words[3], words[4:]
 	if not _form(sub, args):
 		return no
 	real = os.path.normcase(os.path.realpath(folder))
-	entries = [os.path.normcase(os.path.normpath(os.path.expanduser(entry))) for entry in listed]
+	entries = [os.path.normcase(os.path.normpath(os.path.expanduser(entry))) for entry in folders]
 	# neither the command nor the list may reach the folder through a link (it could be changed between this check and the run)
 	if os.path.normcase(os.path.normpath(folder)) != real or real not in entries:
 		return no

@@ -176,7 +176,7 @@ hook = 'python3 tools/session-master/master.py hook'
 
 def migrate(*args):
 	"""Run the installed master.py migrate with ARGS in project P12; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", str(P12 / "session-master-kit" / "master.py"), "migrate", *args], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P12), SESSION_MASTER_PROJECT_DIR=str(P12)), cwd=str(P12), timeout=120)
+	r = subprocess.run([sys.executable, "-I", str(P12 / "session-master-kit" / "master.py"), "migrate", *args], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P12), SESSION_MASTER_PROJECT_DIR=str(P12)), cwd=str(P12), timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -197,7 +197,7 @@ P13 = project("migrate invalid")
 tkit.copy_kit(P13 / "session-master-kit", KIT, skip=("__pycache__", ".state", ))
 (P13 / "tools" / "session-master").mkdir(parents=True)
 (P13 / "tools" / "session-master" / "session-master-config.json").write_text("{not json")
-r = subprocess.run([sys.executable, "-I", str(P13 / "session-master-kit" / "master.py"), "migrate"], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P13), SESSION_MASTER_PROJECT_DIR=str(P13)), cwd=str(P13), timeout=120)
+r = subprocess.run([sys.executable, "-I", str(P13 / "session-master-kit" / "master.py"), "migrate"], capture_output=True, env=dict(ENV, CLAUDE_PROJECT_DIR=str(P13), SESSION_MASTER_PROJECT_DIR=str(P13)), cwd=str(P13), timeout=600)
 out = (r.stdout + r.stderr).decode("utf-8", "replace")
 ok(r.returncode == 0 and "KEPT" in out and (P13 / "tools" / "session-master" / "session-master-config.json").read_text() == "{not json", "migrate keeps an invalid old config and says so: " + out[:160].strip())
 

@@ -21,7 +21,7 @@ try:
 	                          env=dict(os.environ, **F.ENV, SESSION_MASTER_DASHBOARD_AUTO_RESTART="0"),
 	                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 	try:
-		for _ in range(150):
+		for _ in range(750):
 			try:
 				urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=2).read()
 				break
@@ -29,7 +29,7 @@ try:
 				time.sleep(0.2)
 	finally:
 		server.terminate()
-		out = server.communicate(timeout=30)[0]
+		out = server.communicate(timeout=150)[0]
 	kit.ok("IGNORED: " in out and "agent_context 1 is not used" in out, "the server start names the ignored values", out)
 finally:
 	F.cleanup()

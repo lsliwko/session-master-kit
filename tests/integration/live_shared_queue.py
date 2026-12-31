@@ -42,14 +42,14 @@ def start(*args, folder=Q):
 	return p
 
 
-def cli(*args, folder=Q, timeout=60):
+def cli(*args, folder=Q, timeout=300):
 	"""Run the queue command; return its exit code and output."""
 	r = subprocess.run([sys.executable, "-I", ENTRY, "--dir", folder] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
 	                   env=ENV, timeout=timeout)
 	return r.returncode, r.stdout
 
 
-def granted(p, timeout=20):
+def granted(p, timeout=100):
 	"""The id line of a hold process (it prints the id once granted), or '' after TIMEOUT seconds."""
 	import selectors
 	sel = selectors.DefaultSelector()
@@ -64,7 +64,7 @@ def status(folder=Q):
 	return json.loads(cli("status", "--json", folder=folder)[1])
 
 
-def wait_queued(n, folder=Q, timeout=15):
+def wait_queued(n, folder=Q, timeout=75):
 	"""Wait until N jobs are queued."""
 	end = time.time() + timeout
 	while time.time() < end:
@@ -77,7 +77,7 @@ def wait_queued(n, folder=Q, timeout=15):
 def end(p):
 	"""Release a hold by closing its stdin."""
 	p.stdin.close()
-	p.wait(20)
+	p.wait(100)
 
 
 def test_order():
@@ -154,12 +154,12 @@ def test_keep_and_wait():
 	end(tiny)
 	bench = start("hold", "bench", "--minutes", "40")
 	ok(granted(bench), "the next run of the reserved job comes before the waiting one")
-	code = start("hold", "late", "--minutes", "1", "--wait", "1").wait(20)
+	code = start("hold", "late", "--minutes", "1", "--wait", "1").wait(100)
 	ok(code == 75 and [w["name"] for w in status()["waiting"]] == ["big"], "--wait: exit 75, the job leaves the queue")
 	end(bench)
 	ok(granted(big), "then the waiting job")
 	ok(cli("release", "big") == (0, "released 1\n"), "release by name from another process")
-	big.wait(20)
+	big.wait(100)
 	st = status()
 	ok(big.returncode == 0 and st["holder"] is None, "the released hold ends", "exit %s, %s" % (big.returncode, st))
 
@@ -169,12 +169,12 @@ def test_run_stop():
 	p = subprocess.Popen([sys.executable, "-I", ENTRY, "--dir", Q, "run", "slow", "--minutes", "1", "--", "sleep", "60"], env=ENV,
 	                     stderr=subprocess.DEVNULL)
 	CHILDREN.append(p)
-	end_t = time.time() + 15
+	end_t = time.time() + 90
 	while time.time() < end_t and not (status()["holder"] or {}).get("name") == "slow":
 		time.sleep(0.1)
 	time.sleep(0.5)
 	p.send_signal(signal.SIGTERM)
-	p.wait(40)
+	p.wait(200)
 	ok(status()["holder"] is None, "SIGTERM ends run, its command and the hold")
 
 
@@ -188,7 +188,7 @@ def test_until_pid_local():
 	ok(code == 0 and h and h["name"] == "bg" and h["pid"] != os.getpid(), "local --until-pid: the background half keeps the hold", out)
 	sleeper.kill()
 	sleeper.wait()
-	end_t = time.time() + 20
+	end_t = time.time() + 100
 	while time.time() < end_t and status()["holder"]:
 		time.sleep(0.2)
 	ok(status()["holder"] is None, "and ends it with the watched process")
@@ -199,10 +199,10 @@ def test_host():
 	sleeper = subprocess.Popen(["sleep", "60"])
 	CHILDREN.append(sleeper)
 	r = subprocess.run([sys.executable, "-I", ENTRY, "--host", "fake", "--dir", Q, "hold", "remote", "--minutes", "7", "--until-pid",
-	                    str(sleeper.pid)], capture_output=True, text=True, env=ENV, timeout=30)
+	                    str(sleeper.pid)], capture_output=True, text=True, env=ENV, timeout=150)
 	ok(r.returncode == 0 and len(r.stdout.strip()) == 12, "--host hold --until-pid returns after the grant with the id", r.stdout)
 	r = subprocess.run([sys.executable, "-I", ENTRY, "--host", "fake", "--dir", Q, "status"], capture_output=True, text=True, env=ENV,
-	                   timeout=30)
+	                   timeout=150)
 	ok(r.returncode == 0 and r.stdout.startswith("holder: remote"), "--host status; the hold stays while the process runs", r.stdout)
 	QM = tkit.load_path("kit_shared_queue_live", tkit.kit_path("smk/session/shared_queue.py", root=SRC))
 	old = os.environ["PATH"]
@@ -215,7 +215,7 @@ def test_host():
 	   "status-all lines over ssh", "\n".join(lines))
 	sleeper.kill()
 	sleeper.wait()
-	end_t = time.time() + 20
+	end_t = time.time() + 100
 	while time.time() < end_t and status()["holder"]:
 		time.sleep(0.2)
 	ok(status()["holder"] is None, "the hold ends with the watched process (ssh closed)")
@@ -224,7 +224,7 @@ def test_host():
 	CHILDREN.append(h)
 	ok(granted(h), "--host hold without --until-pid")
 	end(h)
-	end_t = time.time() + 20
+	end_t = time.time() + 100
 	while time.time() < end_t and status()["holder"]:
 		time.sleep(0.2)
 	ok(status()["holder"] is None, "closing the client's stdin ends the remote hold")

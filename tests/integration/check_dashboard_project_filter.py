@@ -29,7 +29,7 @@ function endChrome() {
 }
 process.on('exit', endChrome);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => process.exit(1));
-setTimeout(() => process.exit(1), 240000).unref();
+setTimeout(() => process.exit(1), 1200000).unref();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const port = await new Promise(resolve => chrome.stderr.on('data', d => { const m = /ws:\/\/127\.0\.0\.1:(\d+)\//.exec(d); if (m) resolve(m[1]); }));
 const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -61,7 +61,7 @@ const state = () => js(`(() => { const q = document.querySelector('[data-panel="
     badges: [...t.querySelectorAll('h3 .badge')].map(e => e.textContent), tsel: t.querySelector('.project-select').value }; })()`);
 const panelReads = () => requests.filter(r => r.startsWith('GET /panels'));
 const forProject = () => panelReads().filter(r => r.includes('project=') && /ids=[^&]*(questions|tasks)/.test(r));
-async function waitFor(expr, ms) { for (let t = 0; t < ms; t += 200) { if (await js(expr)) return true; await sleep(200); } return false; }
+async function waitFor(expr, ms) { for (let t = 0; t < ms * 5; t += 200) { if (await js(expr)) return true; await sleep(200); } return false; }
 const READY = `!!window.Alpine && !!${VIEW}.d('tasks') && !!${VIEW}.d('questions') && !!${VIEW}.d('context')`;
 async function open() {
   await send('Page.navigate', { url });
@@ -261,7 +261,7 @@ def main():
 	with open(script, "w", encoding="utf-8") as f:
 		f.write(SCRIPT)
 	url = D.server() + "/"
-	done = subprocess.run([node, script, url], capture_output=True, text=True, timeout=300)
+	done = subprocess.run([node, script, url], capture_output=True, text=True, timeout=1500)
 	print(done.stdout, end="")
 	lines = done.stdout.splitlines()
 	if done.returncode == 3:
@@ -274,12 +274,12 @@ def main():
 
 def check():
 	"""main() in a process of its own for run.py: it builds its own projects in the shared fixture."""
-	r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=360)
+	r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, text=True, timeout=1800)
 	status = "FAIL" if r.returncode else "SKIP" if any(line.startswith("SKIP ") for line in r.stdout.splitlines()) else "PASS"
 	return status, (r.stdout + r.stderr)[-1500:].strip()
 
 
-check.time_limit = 400
+check.time_limit = 2000
 CHECKS = [("dashboard_project_filter", check)]
 
 

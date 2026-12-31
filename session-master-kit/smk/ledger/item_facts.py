@@ -37,6 +37,21 @@ def add_notice(thread, ev):
 	thread["master_revision"] = max(thread.get("master_revision", 0), ev.get("revision", thread["revision"]))
 
 
+def aside(thread, ev, order):
+	"""An event beside the turns of THREAD: its answer is handled, it is asked again, merged, or gets a message of its own. ORDER is the place
+	of EV in the ledger."""
+	if ev["event"] == "handled":	# only the status changes
+		thread["status_at"] = ev.get("ts") or thread.get("status_at", "")
+	elif ev["event"] == "asked":
+		thread["asked_at"] = ev.get("asked_at") or ev.get("date", "")
+	elif ev["event"] == "merge":
+		thread["merge_order"] = order
+	else:
+		if not ev.get("task"):	# the result of a task is not written by the master
+			thread["master_order"] = order
+		add_notice(thread, ev)
+
+
 def progress_states(include_terminal=False, blocked_notes=None):
 	"""Read non-idle progress states, optionally including terminal states and collecting blocker notes."""
 	from smk.ledger import progress

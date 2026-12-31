@@ -94,7 +94,7 @@ class MultiRepo(unittest.TestCase):
 		"""Run a kit script of the fixture; KEY sets the agent's project variable. Returns (code, stdout, stderr)."""
 		env = dict(self.env, **({"SESSION_MASTER_PROJECT_ID": key} if key else {}))
 		r = subprocess.run([sys.executable, "-I", str((kit or self.kit) / script), *map(str, args)], cwd=str(cwd or self.home), env=env,
-		                   input=stdin, capture_output=True, text=True, timeout=120)
+		                   input=stdin, capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout, r.stderr
 
 	def session_context(self, payload=None, key=None, cwd=None, source="startup", hostenv=None):
@@ -254,7 +254,7 @@ class MultiRepo(unittest.TestCase):
 		        "assert home.PROJECTS.selected is None; os.environ['SESSION_MASTER_PROJECT_ID'] = sys.argv[2]; "
 		        "from smk.hooks import session_start; session_start.session_hook()")
 		r = subprocess.run([sys.executable, "-I", "-c", code, str(self.kit), value], cwd=str(self.home), env=self.env, capture_output=True,
-		                   text=True, timeout=120, input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(self.home)}))
+		                   text=True, timeout=600, input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(self.home)}))
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
 
@@ -481,7 +481,7 @@ class OneRepo(unittest.TestCase):
 			def run(*args):
 				"""Run master.py in the single home."""
 				r = subprocess.run([sys.executable, "-I", str(kit / "master.py"), *args], cwd=str(home), env=env, capture_output=True,
-				                   text=True, timeout=120)
+				                   text=True, timeout=600)
 				self.assertEqual(r.returncode, 0, r.stderr)
 				return r.stdout
 

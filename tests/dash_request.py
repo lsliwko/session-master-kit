@@ -37,6 +37,9 @@ class Client:
 		# The dashboard normally asks installed providers for their available models.
 		with patch.object(self.api.D.P.PC, "find_program", return_value=None):
 			getattr(h, "do_" + method)()
+		if method != "GET":	# the lists and the inbox notice of a question follow its answer
+			from smk.dashboard import actions_questions
+			actions_questions.writers_done()
 		return h.status, resp, h.wfile.getvalue()
 
 

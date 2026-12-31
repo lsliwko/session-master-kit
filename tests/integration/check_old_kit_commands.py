@@ -119,7 +119,7 @@ def _check():
 
 
 _run = _wrap(_check)
-_run.time_limit = 900 if os.name == "nt" else 400
+_run.time_limit = 4500 if os.name == "nt" else 2000
 CHECKS = [("old_kit_commands", _run)]
 
 

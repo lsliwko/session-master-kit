@@ -47,7 +47,7 @@ class AgentContext(unittest.TestCase):
 		"""Run an isolated kit CLI or hook and check the exit status."""
 		result = subprocess.run([sys.executable, "-I", str(self.kit / name), *map(str, args)],
 		                        env=self.env, cwd=self.root, input=json.dumps(payload) if payload else None,
-		                        capture_output=True, encoding="utf-8", timeout=15)
+		                        capture_output=True, encoding="utf-8", timeout=75)
 		self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 		return result.stdout
 

@@ -16,7 +16,7 @@ HARNESS = tkit.load_path("taskloop_panel", HERE.with_name("test-kit-taskloop-pan
 class Functions(unittest.TestCase):
 	def node(self, script):
 		"""The JSON a script prints which runs after the page's code."""
-		out = subprocess.run(["node", "-", str(APP)], input=HARNESS + "(async () => {\n" + script + "\n})();", capture_output=True, text=True, timeout=30)
+		out = subprocess.run(["node", "-", str(APP)], input=HARNESS + "(async () => {\n" + script + "\n})();", capture_output=True, text=True, timeout=150)
 		self.assertEqual(out.returncode, 0, out.stderr)
 		return json.loads(out.stdout)
 

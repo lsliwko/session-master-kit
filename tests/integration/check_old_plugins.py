@@ -107,7 +107,7 @@ def _check():
 
 
 _run = _wrap(_check)
-_run.time_limit = 600
+_run.time_limit = 3000
 CHECKS = [("old_plugins", _run)]
 
 

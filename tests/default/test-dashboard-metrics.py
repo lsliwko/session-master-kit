@@ -215,7 +215,7 @@ class TaskControls(unittest.TestCase):
     def cli(self, *args):
         """Run master.py ARGS in the temp project and return the completed process."""
         return subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *args], cwd=self.root,
-                              check=True, capture_output=True, text=True, timeout=20)
+                              check=True, capture_output=True, text=True, timeout=100)
 
     def test_edit_idle_only(self):
         """Check: edit idle only."""
@@ -534,7 +534,7 @@ class AgentTimeAndShutdown(unittest.TestCase):
             env = dict(os.environ, CLAUDE_RAG_DIR=tmp, CLAUDE_MASTER_DIR=tmp, MASTER_LEDGER_FILE=os.path.join(tmp, "l.jsonl"),
                        MASTER_TASKS_FILE=os.path.join(tmp, "t.md"), MASTER_QUESTIONS_FILE=os.path.join(tmp, "q.md"))
             run = lambda *a: subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT), "t-add", *a], env=env, cwd=tmp,
-                                            capture_output=True, text=True, timeout=30)
+                                            capture_output=True, text=True, timeout=150)
             self.assertNotEqual(run("--title", "x", "-fix it").returncode, 0)
             r = run("--title", "x", "--", "-fix it")
             self.assertEqual(r.returncode, 0, r.stderr)

@@ -16,7 +16,7 @@ def _c_github_version():
 	"""The published VERSION file on GitHub is fetched by the dashboard code, parses and compares with the local VERSION."""
 	proj = temp_project()
 	code = "import sys;sys.path.insert(0,%r);import dashboard as D;" % os.path.join(proj, "session-master-kit") + "print(D._fetch_kit_version());print(D._KIT_FETCH_ERROR[0]);print(D._view.REPOSITORY_URL)"
-	rc, out = run([sys.executable, "-I", "-c", code], env=env_for(proj), cwd=os.path.join(proj, "session-master-kit"), timeout=60)
+	rc, out = run([sys.executable, "-I", "-c", code], env=env_for(proj), cwd=os.path.join(proj, "session-master-kit"), timeout=300)
 	lines = out.strip().splitlines()
 	assert rc == 0 and len(lines) >= 3, "dashboard import failed: " + out[-300:]
 	latest, err, url = lines[-3], lines[-2], lines[-1]

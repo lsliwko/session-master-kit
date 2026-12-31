@@ -51,7 +51,7 @@ for _k in ("MASTER_TASK_PROJECT", "CLAUDE_RAG_DIR"):
 M = os.path.join(P, "session-master-kit", "master.py")
 
 
-def run(*args, timeout=120):
+def run(*args, timeout=600):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=timeout)
 	return r.returncode, r.stdout.decode("utf-8", "replace")

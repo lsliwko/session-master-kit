@@ -103,7 +103,7 @@ class Base(unittest.TestCase):
 		"""Run a kit script in CWD (default: the home); KEY sets the project variable. Returns (code, stdout, stderr)."""
 		full = dict(self.env, **({"SESSION_MASTER_PROJECT_ID": key} if key else {}))
 		r = subprocess.run([sys.executable, "-I", str(self.kit / script), *map(str, args)], cwd=str(cwd or self.home), env=full, input=stdin,
-		                   capture_output=True, text=True, timeout=120)
+		                   capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout, r.stderr
 
 	def text_of(self, function, *args, **kwargs):
@@ -144,7 +144,7 @@ class Values(Base):
 		           "messages.blocked_protected": None, "messages.brief_fill": None, "reread_guard.search_dir": None, "master_only_commands": None,
 		           "protected_files": None, "disk_stop_gb": None, "pitfalls": None, "code_search": None, "doc_search": None, "copies.test": None, "copies.ignore": None,
 		           "copies.keep_both": None, "copies.next": True, "copies.merge_export": False, "copies.hardlink_readonly": None, "agent_env": None, "batch.quiet_minutes": 10, "batch.max_minutes": 60,
-		           "batch.max_lines": 2000, "batch.review": False, "batch.review_every_minutes": 60, "batch.review_group": 8, "batch.review_max_kb": 300, "batch.review_max_files": 100, "batch.auto_check": True, "batch.check_test": None, "batch.check_minutes": 10}
+		           "batch.max_lines": 2000, "batch.review": False, "batch.review_every_minutes": 60, "batch.review_group": 4, "batch.review_max_kb": 300, "batch.review_max_files": 100, "batch.auto_check": True, "batch.check_test": None, "batch.check_minutes": 10}
 		values, lines = self.warned(lambda: {name: self.h.own(name, "beta") for name in self.settings.SETTINGS})
 		self.assertEqual((values, lines), (neutral, []))
 		self.assertEqual(self.h.own("private_marker", "not-registered"), "")

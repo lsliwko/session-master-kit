@@ -472,10 +472,17 @@ def _latest_stats(rows, latest):
 UNUSED_FIELDS = frozenset(reuse.PACKED) | {"activities", "tools", "activity_hours", "reread"}
 
 
+_LATEST = {}	# statistics file -> (its stamp and that of its cache, the latest rows): a service reads an unchanged file once
+
+
 def _latest_stats_from_disk(state_dir, stats_path):
 	"""`_latest_stats` of the whole file STATS_PATH: the lines read before, unchanged byte for byte, come from STATS_CACHE.
 	The file is read a block and a line at a time, never held whole."""
 	cache = os.path.join(state_dir, STATS_CACHE)
+	stamp = reuse.stamp(stats_path, cache)
+	kept = _LATEST.get(stats_path)
+	if kept and kept[0] == stamp:
+		return kept[1]
 	seen, hashed, latest = 0, b"", {}
 	try:
 		with open(cache, "rb") as f:
@@ -517,7 +524,10 @@ def _latest_stats_from_disk(state_dir, stats_path):
 		except (OSError, ValueError):	# the cache only saves time
 			with contextlib.suppress(OSError):
 				os.remove(temp)
-	return _latest_stats(_json_rows(tail), latest)
+	latest = _latest_stats(_json_rows(tail), latest)
+	if None not in stamp and stamp == reuse.stamp(stats_path, cache):	# both files are there and nothing was written meanwhile
+		_LATEST[stats_path] = stamp, latest
+	return latest
 
 
 def _json_rows(lines):

@@ -58,14 +58,14 @@ class MarkerProgram(unittest.TestCase):
 
 	def plain(self, *args, cwd=None):
 		"""Run git without any of the kit's settings."""
-		subprocess.run([GIT, *args], cwd=cwd or self.repo, check=True, capture_output=True, timeout=30)
+		subprocess.run([GIT, *args], cwd=cwd or self.repo, check=True, capture_output=True, timeout=150)
 
 	def guard(self, folder, *args):
 		"""The exit code of the agents' git launcher in FOLDER."""
 		work = self.marker.parent / "guard"
 		work.mkdir(exist_ok=True)
 		shutil.copyfile(KIT / "git_guard.py", work / "git")
-		done = subprocess.run([sys.executable, "-I", str(work / "git"), *args], cwd=folder, capture_output=True, timeout=30,
+		done = subprocess.run([sys.executable, "-I", str(work / "git"), *args], cwd=folder, capture_output=True, timeout=150,
 		                      env=dict(os.environ, PATH=str(work) + os.pathsep + os.path.dirname(GIT)))
 		return done.returncode
 

@@ -498,19 +498,20 @@ def rows_of(part):
 		yield _decode(line)
 
 
-def history(path, key=None, at=None, holding=None):
-	"""Yield past revisions, optionally restricted to one record and sequence; with HOLDING only those whose line has these bytes."""
+def history(path, key=None, at=None, holding=None, after=0):
+	"""Yield past revisions, optionally restricted to one record and sequence, or to those AFTER a sequence; with HOLDING only those whose
+	line has these bytes."""
 	archives, data = _parts(path)
 	for part in [*archives, None]:
-		if part and at is not None:
+		if part and (after or at is not None):
 			first, last, _ = part.stem.split("-")
-			if not int(first) <= at <= int(last):
+			if int(last) <= after or at is not None and not int(first) <= at <= int(last):
 				continue
 		for line in (_verified(part) if part else data).splitlines():
 			if holding is not None and holding not in line:
 				continue
 			row = _decode(line)
-			if (at is None or at == row["n"]) and (key is None or key in row["put"]):
+			if row["n"] > after and (at is None or at == row["n"]) and (key is None or key in row["put"]):
 				yield row
 
 

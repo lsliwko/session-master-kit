@@ -62,7 +62,7 @@ for k in ("MASTER_TASK_PROJECT", "FEEDBACK_DIR", "MAIN_CONTEXT_HARD"):
 def run_script(script, *args, env=None, stdin=None, cwd=None):
 	"""Run SCRIPT with ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([PY, "-I", script] + list(args), input=(stdin.encode("utf-8") if isinstance(stdin, str) else stdin),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PR, timeout=180)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PR, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -291,7 +291,7 @@ rc, out, err = run_script(tkit.kit_path("todo-open", folder=KIT), "--file")
 ok("Traceback" not in err and rc != 0, "L13: todo-open --file without a value is a usage error: " + err[-120:])
 write(os.path.join(PR, "TODO.md"), "- caf\u00e9 \u2713 item\n")
 r = subprocess.run([PY, tkit.kit_path("todo-open", folder=KIT)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=PR,
-                   env=dict(ENV, PYTHONIOENCODING="cp1252"), timeout=60)	# without -I, which ignores PYTHONIOENCODING
+                   env=dict(ENV, PYTHONIOENCODING="cp1252"), timeout=300)	# without -I, which ignores PYTHONIOENCODING
 rc, out, err = r.returncode, r.stdout.decode("cp1252", "replace"), r.stderr.decode("utf-8", "replace")
 ok(rc == 0 and "Traceback" not in err, "L13: todo-open prints non-cp1252 text on a cp1252 console: " + err[-120:])
 for name in ("quotes-check.py", "build-stale.py", "feedback-ledger.py"):

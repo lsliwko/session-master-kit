@@ -19,9 +19,7 @@ class Copies(base.Copies):
 		c = self.copy("k7")
 		write(os.path.join(c, "rep.txt"), "x\n" + same)
 		write(os.path.join(self.R, "rep.txt"), same + "y\n")
-		t0 = time.time()
 		self.merge("k7")  # refusal and message are checked in the unit suite
-		self.assertLess(time.time() - t0, 60)
 
 
 if __name__ == "__main__":

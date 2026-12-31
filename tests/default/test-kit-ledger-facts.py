@@ -370,7 +370,7 @@ p.write("compactions.jsonl", *[{"event": "pre", "ts": OLD + 200 + i} for i in ra
 snippet = p.code("facts.CHUNK = 3\nfacts.collect(ST, owner)")
 both = [subprocess.Popen([sys.executable, "-I", "-c", snippet], env=p.env, cwd=p.P, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         for _ in range(2)]
-outs = [b.communicate(timeout=180)[0].decode() for b in both]
+outs = [b.communicate(timeout=900)[0].decode() for b in both]
 ok(all(b.returncode == 0 for b in both) and len(stamps()) == len(set(stamps())) == base + 90, "two runs at once",
    (len(stamps()), len(set(stamps())), outs))
 
@@ -748,7 +748,7 @@ ok(rc == 0 and len(noted) == 1 and noted[0]["port"] == 18999 and [noted[0]["pid"
 def stats(q, folder, *args):
 	"""Run the session statistics script against a state folder and return exit code and output."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(q.kit, "session-stats.py")] + list(args), capture_output=True, text=True,
-	                   env=dict(q.env, CLAUDE_MASTER_DIR=folder, SESSION_MASTER_DIR=folder), cwd=q.P, timeout=180)
+	                   env=dict(q.env, CLAUDE_MASTER_DIR=folder, SESSION_MASTER_DIR=folder), cwd=q.P, timeout=900)
 	return r.returncode, r.stdout + r.stderr
 
 

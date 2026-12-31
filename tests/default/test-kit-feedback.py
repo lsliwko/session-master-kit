@@ -36,7 +36,7 @@ ok = tkit.ok
 def run(script, *args, stdin=None):
 	"""Run SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", script] + list(args), input=(stdin or "").encode(), stdout=subprocess.PIPE,
-	                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=120)
+	                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

@@ -152,7 +152,7 @@ payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Write", "to
 def run_hook():
 	"""Run the installed kit's guard hook with the Write payload; return its output."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=kit), "hook"], input=payload, env=penv, cwd=os.path.join(TMP, "proj"),
-	                   capture_output=True, text=True, timeout=60)
+	                   capture_output=True, text=True, timeout=300)
 	return r.stdout + r.stderr
 
 

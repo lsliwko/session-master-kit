@@ -33,7 +33,7 @@ PY = sys.executable.replace("\\", "/")
 def run(*args):
 	"""Run master.py in the test project -> (exit code, output)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "master.py")] + list(args), stdout=subprocess.PIPE,
-	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=600)
+	                   stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=3000)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

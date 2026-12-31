@@ -72,11 +72,11 @@ class Install(unittest.TestCase):
 			env.update(PATH="", HOME=tmp, USERPROFILE=tmp, SESSION_MASTER_PROJECT_DIR=str(project),
 			           SESSION_MASTER_DIR=str(Path(tmp) / "state"), MASTER_NO_CAFFEINE="1")
 			source = tkit.copy_kit(Path(tmp) / KIT.name)
-			subprocess.run(PYTHON + [source / "master.py", "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=150)
+			subprocess.run(PYTHON + [source / "master.py", "install", project, "--no-self-test"], cwd=project, env=env, check=True, timeout=750)
 			cmd = PYTHON + [project / KIT.name / "master.py"]
 			for arg in commands:
-				subprocess.run(cmd + [arg], cwd=project, env=env, check=True, timeout=30)
-			version = subprocess.check_output(cmd + ["version"], cwd=project, env=env, timeout=30).decode().strip()
+				subprocess.run(cmd + [arg], cwd=project, env=env, check=True, timeout=150)
+			version = subprocess.check_output(cmd + ["version"], cwd=project, env=env, timeout=150).decode().strip()
 			print(version)
 			if version != (ROOT / "VERSION").read_text(encoding="ascii").strip():
 				raise ValueError("installed version does not match VERSION")

@@ -60,11 +60,11 @@ class InstallLock(unittest.TestCase):
 	def tearDown(self):
 		self.release.set()
 		for t in self.threads:
-			t.join(20)
+			t.join(100)
 
 	def hold(self, *_a):
 		self.inside.set()
-		self.release.wait(20)
+		self.release.wait(100)
 		return 1
 
 	def second(self, kind):
@@ -89,7 +89,7 @@ class InstallLock(unittest.TestCase):
 		if self.inside.is_set():
 			self.assertEqual(third, 2, "a third install entered while the second holds the lock")
 			self.release.set()
-			self.threads[0].join(20)
+			self.threads[0].join(100)
 			if kind == "install":
 				self.assertEqual(Path(self.marker).read_text(), "upgrade")
 		else:
@@ -122,17 +122,17 @@ class InstallLock(unittest.TestCase):
 				def late(f):
 					if threading.current_thread().name == "B" and not opened.is_set():
 						opened.set()
-						gone.wait(20)
+						gone.wait(100)
 					return real(f)
 
 				def action(marker):
 					self.second(kind)
-					self.assertTrue(opened.wait(20))
+					self.assertTrue(opened.wait(100))
 					return 0
 				with mock.patch.object(PC, "lock_try", late), mock.patch.object(M, "lock_try", late):
 					self.assertEqual(installer._with_marker(self.dest, action), 0)
 					gone.set()
-					self.assertTrue(self.inside.wait(20))
+					self.assertTrue(self.inside.wait(100))
 					self.check_third(kind)
 				self.tearDown()
 

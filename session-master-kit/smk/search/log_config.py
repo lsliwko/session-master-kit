@@ -15,6 +15,7 @@ from smk.base.errors import KitError
 from smk.ledger import places
 from smk.project import config as project_config
 from smk.project import folders, registry as project_folders
+from smk.project.names import Names
 
 try:
 	import smk_kit_loader as _KL
@@ -304,6 +305,7 @@ class Settings:
 			folder = _typed(_block(table, key, "projects.%s" % key), "folder", str, "projects.%s" % key)
 			if folder:
 				self._folders[key] = self._path(folder)
+		self.listed = Names(config, self.project_dir)
 		self._names = _strings(cfg.get("exclude_projects", []), "exclude_projects")
 		excluded = [self._folders[n] if n in self._folders else self._path(n) for n in self._names]
 		canonical = project_folders.canonical
@@ -474,6 +476,13 @@ class Settings:
 			patterns = [p.pattern for key in rules for p in self.project_topics[key]] + [p.pattern for p in self.topics]
 			self._marks[rules] = tuple(sorted({*map(_mark, patterns), *([self._folder_mark] if self._mentions else [])}))
 		return Kept(keys[0] if keys else "", self._marks[rules])
+
+	def shows(self, keys, texts):
+		"""A question or task may be shown as a whole: every project of KEYS and every one of its TEXTS stays. A project which is only a name
+		has no folder: its key is left out only when it is named itself."""
+		names = [key for key in keys if key not in self._folders and self.listed.row_of_key(key)]
+		return (not any(key in self._names for key in names) and not self._refuses(texts, names)
+		        and all(self.decide({}, None, "", *texts, project=key) for key in keys if key not in names))
 
 	def again(self, known, kind, project, job, cwd, text):
 		"""The decision about a stored entry, by what is stored with it."""

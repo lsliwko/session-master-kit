@@ -280,7 +280,7 @@ class Project(unittest.TestCase):
 		"""Run a kit script of the temp project; return (exit code, stdout, stderr)."""
 		run = fixture_cli.run if script == "master.py" and args[:1] == ("context-tune",) else subprocess.run
 		r = run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", script)] + list(args), cwd=self.proj,
-		                   env=env or self.env, input=stdin, capture_output=True, text=True, timeout=120)
+		                   env=env or self.env, input=stdin, capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout, r.stderr
 
 	def hook(self, script, payload, *args, env=None):

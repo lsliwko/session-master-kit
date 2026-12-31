@@ -66,7 +66,7 @@ def env(**extra):
 def run(project, *args, **extra):
 	"""Run master.py of PROJECT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(project, "session-master-kit", "master.py")] + list(args), cwd=project, env=env(**extra),
-	                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+	                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -295,7 +295,7 @@ class StateFolder(unittest.TestCase):
 		put(os.path.join(proj, "session-master-kit", "session-master-config.json"), {"state_dir": os.path.join(T, "linked", "state")})
 		shutil.copytree(os.path.join(A, "session-master-kit"), tool, ignore=shutil.ignore_patterns("session-master-config.json", ".state"))
 		r = subprocess.run([sys.executable, "-I", os.path.join(tool, "master.py"), "claim", "linked"], cwd=proj, env=env(SESSION_MASTER_PROJECT_DIR=proj),
-		                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+		                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout[-500:])
 		self.assertEqual(get(os.path.join(T, "linked", "state", "master.json"))["name"], "linked")
 		self.assertEqual(state_folders(), [])

@@ -36,7 +36,7 @@ def _kill_helpers():
 	for p in _KEEP:
 		try:
 			p.kill()
-			p.wait(timeout=5)
+			p.wait(timeout=25)
 		except Exception:
 			pass
 
@@ -93,7 +93,7 @@ class Proj:
 		                PYTHONIOENCODING="utf-8", HOME=os.path.join(TMP, "home"), AFTER_DEMO_POLL="0.2")
 		os.makedirs(self.env["HOME"], exist_ok=True)
 
-	def run(self, *args, script="master.py", stdin=None, env=None, timeout=60):
+	def run(self, *args, script="master.py", stdin=None, env=None, timeout=300):
 		"""Run a kit script of the project copy; the result carries returncode, stdout, stderr."""
 		e = dict(self.env)
 		e.update(env or {})

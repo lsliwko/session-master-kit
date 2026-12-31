@@ -34,7 +34,7 @@ if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
 	sys.argv = [sys.argv[0]] + sys.argv[2:]
 
 
-def v2_call(port, method, path, body=None, timeout=30):
+def v2_call(port, method, path, body=None, timeout=150):
 	"""Send one request to /api/v2 + PATH of the dashboard on PORT; return (status, parsed JSON)."""
 	import urllib.error
 	import urllib.request
@@ -64,7 +64,7 @@ def v2_action(port, action, body):
 	return status, dict(res.get("data") or {}, ok=res.get("ok"))
 
 
-def v2_data(port, path, timeout=30):
+def v2_data(port, path, timeout=150):
 	"""The `data` of GET /api/v2 + PATH (200 expected)."""
 	status, body = v2_call(port, "GET", path, timeout=timeout)
 	assert status == 200, (path, status, body)
@@ -90,7 +90,7 @@ def stop_dashboard(srv):
 	"""Drain both pipes and reap the child even when a test fails."""
 	srv.terminate()
 	try:
-		srv.communicate(timeout=5)
+		srv.communicate(timeout=25)
 	except subprocess.TimeoutExpired:
 		srv.kill()
 		srv.communicate()
@@ -107,7 +107,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		project = os.path.join(cls.template, "proj")
 		os.makedirs(project)
 		subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT_SRC), "install", project],
-		               capture_output=True, check=True, timeout=120, env=dict(os.environ, SESSION_MASTER_STATE_ROOT=os.path.join(cls.template, "state-root")))	# as the other install runs: about 19 s in a loaded test pack
+		               capture_output=True, check=True, timeout=600, env=dict(os.environ, SESSION_MASTER_STATE_ROOT=os.path.join(cls.template, "state-root")))	# as the other install runs: about 19 s in a loaded test pack
 		os.remove(os.path.join(project, "session-master-kit", "session-master-config.json"))	# the tests are about a project without the list places of a new one
 
 	def setUp(self):
@@ -148,7 +148,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			env.update(env_extra)
 		run = fixture_cli.run if __name__ == "__main__" else subprocess.run
 		return run([sys.executable, "-I", os.path.join(self.kit, script), *args],
-		                      input=inp, encoding="utf-8", capture_output=True, cwd=self.proj, env=env, timeout=30)
+		                      input=inp, encoding="utf-8", capture_output=True, cwd=self.proj, env=env, timeout=150)
 
 	def set_master_provider(self, provider):
 		"""Fix the isolated master identity so provider-policy tests are independent of the host running the suite."""
@@ -570,7 +570,7 @@ class TestV1050Enhancements(unittest.TestCase):
 		env_t["SMK_QUOTA_CACHE_ONLY"] = "1"  # Use fixture telemetry even when Codex is installed.
 		r_st = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
-			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_st.returncode, 0, r_st.stderr + r_st.stdout)
 		st = json.loads(r_st.stdout)
@@ -604,7 +604,7 @@ class TestV1050Enhancements(unittest.TestCase):
 			)
 		r_st2 = subprocess.run(
 			[sys.executable, "-I", os.path.join(self.kit, "provider_quota.py"), "status", "--json"],
-			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=10,
+			cwd=self.proj, env=env_t, capture_output=True, text=True, timeout=50,
 		)
 		self.assertEqual(r_st2.returncode, 0, r_st2.stderr + r_st2.stdout)
 		gq2 = json.loads(r_st2.stdout)["gemini"]

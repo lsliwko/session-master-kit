@@ -119,7 +119,7 @@ class Listings(unittest.TestCase):
 
 	def run_code(self, code, *args):
 		done = subprocess.run([sys.executable, "-I", "-c", code, str(self.kit / "master.py"), *args], cwd=self.home, env=self.env,
-		                      capture_output=True, text=True, timeout=120)
+		                      capture_output=True, text=True, timeout=600)
 		self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 		return done
 

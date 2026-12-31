@@ -68,7 +68,7 @@ class Runners(unittest.TestCase):
 		env = tkit.clean_env(CI="true", HOME=str(self.root), USERPROFILE=str(self.root))
 		env.pop("PYTHONDONTWRITEBYTECODE", None)
 		r = subprocess.run([sys.executable, "-I", "tests/run-packs.py", "--smoke"], cwd=self.root,
-		                   env=env, capture_output=True, text=True, timeout=30)
+		                   env=env, capture_output=True, text=True, timeout=150)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertIn("smoke: 1 PASS", r.stdout)
 		self.assertFalse(list(self.root.rglob("__pycache__")))

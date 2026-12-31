@@ -343,7 +343,9 @@ def _write_views(kinds, report=None, *, _read=None):
 		settle_side_files()
 		events = _read.events() if _read else store.ledger_events()
 		current = ready is not None and (events if _read else revisions.load(places.ledger_path())) is ready[0]
-		prepared = ready[1] if current else None	# another writer was first: all of it is worked out again
+		if not current and ready is not None and tries:	# another writer was first: worked out again, outside the lock while there are tries
+			return None
+		prepared = ready[1] if current else None
 		hashes = _views_file()
 		views = host.up("_read_json")(hashes, {})
 
@@ -377,8 +379,11 @@ def _write_views(kinds, report=None, *, _read=None):
 		_name_former(views)
 		publish()
 		return complete
-	ready = _prepare()
-	return store._with_ledger_lock(_do_write)
+	for tries in (2, 1, 0):
+		ready = _prepare()
+		done = store._with_ledger_lock(_do_write)
+		if done is not None:
+			return done
 
 
 def ledger_hint():

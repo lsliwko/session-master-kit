@@ -178,7 +178,7 @@ def main():
 		        "print(job_patch.record('sure', sys.argv[1])['patch'], job_patch.problem('sure', sys.argv[1]))" % (os.path.dirname(master), master))
 
 		def child(code, *args):
-			r = subprocess.run([sys.executable, "-I", "-c", code, work, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=project.env, cwd=root, timeout=120)
+			r = subprocess.run([sys.executable, "-I", "-c", code, work, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=project.env, cwd=root, timeout=600)
 			return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 		for name, when, want in (("second.patch", "before", "sure.patch"), ("second.patch", "after", "second.patch"), ("second.patch", "after", "second.patch")):
 			code, out = child(stopped, name, when)

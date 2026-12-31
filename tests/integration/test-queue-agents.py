@@ -69,7 +69,7 @@ sys.exit(rc and 1)
 
 
 def queue(*args, **kw):
-	return subprocess.run([sys.executable, "-I", os.path.join(Q.kit, "master.py"), "queue", *args], capture_output=True, text=True, timeout=90, **kw)
+	return subprocess.run([sys.executable, "-I", os.path.join(Q.kit, "master.py"), "queue", *args], capture_output=True, text=True, timeout=450, **kw)
 
 
 def get(number):
@@ -194,7 +194,7 @@ with fx.Env(Q) as env:
 	            SESSION_MASTER_RAG_DIR=env.folder("index"), PATH=folder + os.pathsep + os.environ["PATH"], CLAUDE_SESSION_PID=str(os.getpid()), SESSION_MASTER_PROVIDER="gpt")
 
 	def master(*args):
-		r = subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py"), *args], cwd=root, env=real, capture_output=True, text=True, timeout=90)
+		r = subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py"), *args], cwd=root, env=real, capture_output=True, text=True, timeout=450)
 		ok(r.returncode == 0, "master.py " + " ".join(args[:3]), r.stdout + r.stderr)
 		return r.stdout
 

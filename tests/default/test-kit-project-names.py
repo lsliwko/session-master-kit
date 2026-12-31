@@ -169,7 +169,7 @@ class Base(unittest.TestCase):
 	def run_k(self, *args, env=None):
 		"""Run master.py and return (exit code, output)."""
 		r = fixture_cli.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "master.py"), *args], cwd=self.proj,
-		                   env=dict(self.env, **(env or {})), capture_output=True, text=True, timeout=120)
+		                   env=dict(self.env, **(env or {})), capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout + r.stderr
 
 	def ok(self, *args, **kw):
@@ -213,7 +213,7 @@ class Base(unittest.TestCase):
 	def dash(self, path):
 		"""Data of one dashboard request."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(TESTS, "dash_request.py"), os.path.join(self.proj, "session-master-kit"), path, "{}"],
-		                   cwd=self.proj, env=self.env, capture_output=True, timeout=120)
+		                   cwd=self.proj, env=self.env, capture_output=True, timeout=600)
 		head, _, body = r.stdout.partition(b"\n")
 		self.assertEqual(json.loads(head)[0], 200, body + r.stderr)
 		return json.loads(body)["data"]
@@ -290,7 +290,7 @@ class Commands(Base):
 		"""Start an author conversation, as the dashboard does; q-reply answers it."""
 		code = ("import sys; sys.path.insert(0, %r); import master as m\n"
 		        "m._submod('ledger').chat_write('ask', text=%r, project=%r)") % (os.path.join(self.proj, "session-master-kit"), text, project)
-		r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 	def test_display_name_gives_the_folder_id(self):
@@ -326,7 +326,7 @@ class Commands(Base):
 		script = os.path.join(self.proj, "session-master-kit", "doc-search.py")
 		for label, good in (("Beta Site AI", True), ("Gamma", False)):
 			r = subprocess.run([sys.executable, "-I", script, "q", "anything", "--project", label], cwd=self.proj, env=self.env,
-			                   capture_output=True, text=True, timeout=120)
+			                   capture_output=True, text=True, timeout=600)
 			if good:
 				self.assertIn("[beta]", r.stdout + r.stderr)
 			else:
@@ -400,7 +400,7 @@ class Commands(Base):
 	def python(self, code):
 		"""Run CODE with the fixture kit loaded as `m` (master) in its own process; return what it prints."""
 		head = "import sys; sys.path.insert(0, %r); import master as m; L = m._submod('ledger')\n" % os.path.join(self.proj, "session-master-kit")
-		r = subprocess.run([sys.executable, "-I", "-c", head + code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", head + code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		return r.stdout
 
@@ -600,7 +600,7 @@ class Commands(Base):
 		        "for v in ('\"Beta Site AI\"', \"'beta-site'\", 'beta', 'Beta-Site', '\"Tool Box\"'):\n"
 		        "	p = 'run master.py rules --project %%s --kind docs' %% v\n"
 		        "	print(H.names_rules(p), H.needs_stop_after(p), H._asks_rules_of('beta', p))\n") % kit
-		r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertEqual(r.stdout.split("\n")[:-1], ["True False True"] * 4 + ["True False False"])
 
@@ -632,7 +632,7 @@ class Dashboard(Base):
 		self.assertEqual([t["title"] for t in self.dash("/api/v2/tasks?project=Beta-Site")["open"]], ["one"])
 		for path in ("/api/v2/tasks?project=Gamma", "/api/v2/inbox?project=Gamma", "/api/v2/questions/search?q=one&project=Gamma"):
 			r = subprocess.run([sys.executable, "-I", os.path.join(TESTS, "dash_request.py"), os.path.join(self.proj, "session-master-kit"), path, "{}"],
-			                   cwd=self.proj, env=self.env, capture_output=True, timeout=120)
+			                   cwd=self.proj, env=self.env, capture_output=True, timeout=600)
 			head, _, body = r.stdout.partition(b"\n")
 			self.assertEqual(json.loads(head)[0], 400, path)
 			self.assertIn(b"known: Alpha App, Tool Box, Beta-Site", body, path)
@@ -652,7 +652,7 @@ class Dashboard(Base):
 	def status(self, path):
 		"""Status and body of one dashboard request."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(TESTS, "dash_request.py"), os.path.join(self.proj, "session-master-kit"), path, "{}"],
-		                   cwd=self.proj, env=self.env, capture_output=True, timeout=120)
+		                   cwd=self.proj, env=self.env, capture_output=True, timeout=600)
 		head, _, body = r.stdout.partition(b"\n")
 		return json.loads(head)[0], body
 
@@ -705,7 +705,7 @@ class Dashboard(Base):
 		script = os.path.join(self.tmp, "page.js")
 		with open(script, "w", encoding="utf-8") as f:
 			f.write(PAGE_HARNESS + body)
-		r = subprocess.run([node, script, os.path.join(self.proj, "session-master-kit", "assets", "v2", "app.js")], capture_output=True, text=True, timeout=120)
+		r = subprocess.run([node, script, os.path.join(self.proj, "session-master-kit", "assets", "v2", "app.js")], capture_output=True, text=True, timeout=600)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return json.loads(r.stdout)
 

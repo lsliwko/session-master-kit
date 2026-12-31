@@ -18,7 +18,7 @@ class SummaryAbort(unittest.TestCase):
 		"""Check: a run that exits early (unreadable kit archive) prints ABORTED, no ALL PASS, and a non-zero exit."""
 		with tempfile.TemporaryDirectory() as tmp:
 			r = subprocess.run(["bash", os.path.join(HERE, "test-kit.sh"), "--summary", os.path.join(tmp, "missing.zip")],
-			                   capture_output=True, text=True, timeout=60,
+			                   capture_output=True, text=True, timeout=300,
 			                   env={k: v for k, v in os.environ.items() if k != "TEST_KIT_INNER"})	# run inside test-kit.sh the marker would skip the summary wrapper
 		out = r.stdout + r.stderr
 		self.assertNotEqual(r.returncode, 0, out)

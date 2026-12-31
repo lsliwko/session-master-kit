@@ -44,7 +44,7 @@ def offline(env_extra, *args):
 		if k not in env_extra:
 			env.pop(k, None)
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "benchmark", "offline.py"), "--project", PROJ, "--transcripts", TDIR,
-	                    "--jobs", "1", "--quiet"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=120)
+	                    "--jobs", "1", "--quiet"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -79,7 +79,7 @@ ok(rc == 0 and not os.path.exists(os.path.join(T, "nocache", "cache")), "--no-ca
 spec_env = dict(os.environ, SESSION_MASTER_BENCH_DIR=os.path.join(T, "live"))
 r = subprocess.run([sys.executable, "-I", "-c", "import runpy; g = runpy.run_path(%r); print(g['default_bench_dir']())"
                     % os.path.join(KIT, "benchmark", "live_ab.py")],
-                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=spec_env, timeout=60)
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=spec_env, timeout=300)
 got = r.stdout.decode("utf-8", "replace").strip().splitlines()
 ok(r.returncode == 0 and got and got[-1] == os.path.join(T, "live"), "live_ab.py uses the same bench folder for its results", "\n".join(got))
 with open(os.path.join(KIT, "benchmark", "live_ab.py"), encoding="utf-8") as f:

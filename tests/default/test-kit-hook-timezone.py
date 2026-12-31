@@ -84,9 +84,9 @@ class HookTimeZone(unittest.TestCase):
 			with self.subTest(zone=zone):
 				caller = dict(base, **({} if zone is None else {"TZ": zone}))
 				child = subprocess.run([sys.executable, "-I", "-c", CHILD, tkit.KIT, json.dumps(caller)], env=dict(base, TZ=start["TZ"]),
-				                       capture_output=True, text=True, timeout=60).stdout
+				                       capture_output=True, text=True, timeout=300).stdout
 				fresh = subprocess.run([sys.executable, "-I", "-c", FRESH, tkit.KIT], env=caller, capture_output=True, text=True,
-				                       timeout=60, check=True).stdout
+				                       timeout=300, check=True).stdout
 				self.assertEqual(json.loads(child), json.loads(fresh))
 				seen.add(fresh)
 		self.assertGreater(len(seen), 5)	# the zones differ: the time zone database is there

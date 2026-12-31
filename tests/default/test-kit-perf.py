@@ -355,7 +355,7 @@ def test_post_and_reads_through_the_api():
 	"""The route refuses what the page does not send; the reads of the page are logged, the route itself is not."""
 	F.build()
 	tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-	r = subprocess.run([sys.executable, "-I", "-c", _DRIVER, F.KIT, tests], capture_output=True, env=F.ENV, cwd=F.PROJ, timeout=120)
+	r = subprocess.run([sys.executable, "-I", "-c", _DRIVER, F.KIT, tests], capture_output=True, env=F.ENV, cwd=F.PROJ, timeout=600)
 	assert r.returncode == 0, r.stderr.decode("utf-8", "replace")[-900:]
 	out = json.loads(r.stdout.decode("utf-8").splitlines()[-1])
 	text = out.pop("text")

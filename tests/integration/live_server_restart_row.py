@@ -39,7 +39,7 @@ try:
 	server = subprocess.Popen([sys.executable, "-I", os.path.join(PROJ, "session-master-kit", "dashboard.py"), "--port", str(port)],
 	                          env=ENV, cwd=PROJ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	try:
-		for _ in range(150):
+		for _ in range(750):
 			if rows() or server.poll() is not None:
 				break
 			time.sleep(0.2)
@@ -47,7 +47,7 @@ try:
 		tkit.ok(len(noted) == 1 and noted[0]["port"] == port and noted[0]["pid"] == server.pid, "the server start is a restart", noted)
 	finally:
 		server.terminate()
-		server.wait(30)
+		server.wait(150)
 finally:
 	shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(1 if tkit.failures() else 0)

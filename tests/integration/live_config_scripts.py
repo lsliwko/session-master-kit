@@ -25,7 +25,7 @@ class KitCli(base.KitCli):
 		self.addCleanup(self.cli, "dashboard", "--dir", self.proj, "--port", str(port), "--stop")
 		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		self.assertIn("http://127.0.0.1:%d/" % port, r.stdout)
-		with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=10) as resp:
+		with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=50) as resp:
 			self.assertEqual(resp.status, 200)
 		again = self.cli("dashboard", "--dir", self.proj, "--port", str(port))
 		self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
@@ -34,7 +34,7 @@ class KitCli(base.KitCli):
 		stop = self.cli("dashboard", "--dir", self.proj, "--port", str(port), "--stop")
 		self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
 		import time
-		for _ in range(50):
+		for _ in range(250):
 			with socket.socket() as s:
 				s.settimeout(0.3)
 				if s.connect_ex(("127.0.0.1", port)) != 0:

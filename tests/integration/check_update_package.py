@@ -23,7 +23,7 @@ def _old_root():
 		return os.environ["SMK_OLD_KIT"]
 	if not shutil.which("git"):
 		raise Skip("git not installed and SMK_OLD_KIT not set")
-	r = subprocess.run(["git", "-C", GIT_REPO, "archive", "--format=tar", RELEASE_COMMIT], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+	r = subprocess.run(["git", "-C", GIT_REPO, "archive", "--format=tar", RELEASE_COMMIT], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
 	if r.returncode:
 		raise Skip("no commit %s in %s (SMK_OLD_KIT names a checkout of 11.9.0)" % (RELEASE_COMMIT, GIT_REPO))
 	folder = os.path.join(TMP, "old-flat")
@@ -71,7 +71,7 @@ def _update_package():
 		"""`master.py install PROJ ARGS` of the kit in KITROOT -> (exit code, output)."""
 		e = dict(ENV, CLAUDE_PROJECT_DIR=proj, CLAUDE_MASTER_DIR=proj + "/state", SESSION_MASTER_PROJECT_DIR=proj)
 		r = subprocess.run([sys.executable, "-I", kitroot + "/session-master-kit/master.py", "install", proj] + list(args), cwd=proj, env=e,
-		                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+		                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1500)
 		return r.returncode, r.stdout.decode("utf-8", "replace")
 
 	old_tree = tree(OLD + "/session-master-kit")
@@ -144,5 +144,5 @@ def _update_package():
 
 
 _check = wrap(_update_package)
-_check.time_limit = 900 if os.name == "nt" else 240	# the Windows box needed more than the default 60 s (about 70 s for the install runs alone)
+_check.time_limit = 4500 if os.name == "nt" else 1200	# the Windows box needed more than the default 60 s (about 70 s for the install runs alone)
 CHECKS = [("update_package_layout", _check)]

@@ -406,12 +406,12 @@ t12, t13 = task("left"), task("right")
 for t in (t12, t13):
 	run("t-link", t, "--q", q_two)
 procs = [start("t-done", t, "Done %d." % t) for t in (t12, t13)]
-ok(all((p.communicate(timeout=120), p.returncode)[1] == 0 for p in procs), "both close")
+ok(all((p.communicate(timeout=600), p.returncode)[1] == 0 for p in procs), "both close")
 ok(len(texts(q_two)) == 2, str(texts(q_two)))
 t14 = task("twice")
 run("t-link", t14, "--q", q_two)
 for p in [start("t-done", t14, "Same.") for _ in range(2)]:
-	p.communicate(timeout=120)
+	p.communicate(timeout=600)
 ok(len(texts(q_two)) == 3, "two closes of one task: %s" % texts(q_two))
 # the dashboard page: an unread task message is a reply to read, also on a closed question, which then is listed
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "session-master-kit", "assets", "v2", "app.js"), encoding="utf-8") as f:

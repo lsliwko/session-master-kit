@@ -245,7 +245,7 @@ class Folder(Case):
 		(self.root / "home" / ".state").mkdir()
 		for config, second in (({}, "None"), ({"projects": {"one": {"folder": "../one"}}}, str(self.one / ".smk" / "tmp"))):
 			(kit / "session-master-config.json").write_text(json.dumps(config))
-			r = subprocess.run([sys.executable, "-I", "-c", code, str(kit), *map(str, paths)], env=env, cwd=self.root, capture_output=True, text=True, timeout=60)
+			r = subprocess.run([sys.executable, "-I", "-c", code, str(kit), *map(str, paths)], env=env, cwd=self.root, capture_output=True, text=True, timeout=300)
 			self.assertEqual(r.stdout.split("\n")[:4], [str(self.root / "home" / ".smk" / "tmp"), second, "None", "None"], r.stderr)
 
 

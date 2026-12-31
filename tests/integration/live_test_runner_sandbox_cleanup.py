@@ -51,16 +51,16 @@ class Parallel(base.Parallel):
 		open(suite, "w").write('python3 "$P/tests/c-hang.py"\n')
 		p = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "run-parallel.py"), "--kit", self.kit, "--suite", suite], env=env,
 		                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-		for _ in range(100):
+		for _ in range(500):
 			if any(b"ready" in log.read_bytes() for log in Path(self.tmp).glob("smkt-*/w*/out.txt")):
 				break
 			time.sleep(0.1)
 		else:
 			p.terminate()
-			p.communicate(timeout=30)
+			p.communicate(timeout=150)
 			self.fail("hanging child never started")
 		p.send_signal(signal.SIGTERM)
-		p.communicate(timeout=30)
+		p.communicate(timeout=150)
 		self.assertEqual(os.listdir(self.tmp), [])
 
 	def killed_run(self):
@@ -70,7 +70,7 @@ class Parallel(base.Parallel):
 			f.write('python3 "$P/tests/c-hang.py"\n')
 		p = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "run-parallel.py"), "--kit", self.kit, "--suite", suite],
 		                     env=dict(os.environ, TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-		end = time.time() + 60
+		end = time.time() + 300
 		while time.time() < end and not [d for d in os.listdir(self.tmp) if os.path.isfile(os.path.join(self.tmp, d, "run.pid"))]:
 			time.sleep(0.1)
 		p.kill()

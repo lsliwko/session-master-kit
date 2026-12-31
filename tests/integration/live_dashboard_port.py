@@ -36,7 +36,7 @@ def cleanup():
 	for p in procs:
 		try:
 			p.kill()
-			p.wait(10)
+			p.wait(50)
 		except Exception:
 			pass
 	if os.path.isdir(KIT):
@@ -98,7 +98,7 @@ ENV.pop("MASTER_TASK_PROJECT", None)
 PIDDIR = tkit.kit_state(KIT, ENV)
 
 
-def run(script, *args, timeout=90):
+def run(script, *args, timeout=450):
 	"""Run kit script SCRIPT with ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script), *args], env=ENV, cwd=root, capture_output=True, text=True, timeout=timeout)
 	return r.returncode, r.stdout, r.stderr
@@ -107,7 +107,7 @@ def run(script, *args, timeout=90):
 def server_id(port):
 	"""The id the dashboard on PORT answers, else None."""
 	try:
-		c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+		c = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
 		c.request("GET", "/api/server-id", headers={"Host": "127.0.0.1:%d" % port})
 		r = c.getresponse()
 		body = r.read()
@@ -147,9 +147,9 @@ def start_and_stop(port, *args):
 	code, out, err = run("kit_cli.py", "dashboard", "--dir", root, *args)
 	ok(code == 0 and "dashboard started" in out and ("127.0.0.1:%d/v2/dashboard" % port) in out,
 	   "dashboard binds %d (%s %s)" % (port, out.strip(), err.strip()))
-	ok(wait(lambda: recorded(port), 60), "the dashboard on %d is recorded" % port)
+	ok(wait(lambda: recorded(port), 300), "the dashboard on %d is recorded" % port)
 	code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
-	ok(code == 0 and wait(lambda: server_id(port) is None, 20), "test dashboard stopped (%s %s)" % (out.strip(), err.strip()))
+	ok(code == 0 and wait(lambda: server_id(port) is None, 100), "test dashboard stopped (%s %s)" % (out.strip(), err.strip()))
 
 
 # 1. the start port is taken by another program: the next one is bound
@@ -158,7 +158,7 @@ srv1 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder
 procs.append(srv1)
 # Reap foreground children while the separate --stop command waits for PID disappearance.
 threading.Thread(target=srv1.wait, daemon=True).start()
-ok(wait(lambda: server_id(BASE + 1), 60), "start port taken: the dashboard listens on the next port (%d)" % (BASE + 1))
+ok(wait(lambda: server_id(BASE + 1), 300), "start port taken: the dashboard listens on the next port (%d)" % (BASE + 1))
 ok(pidfiles() == ["dashboard-%d.pid" % (BASE + 1)], "the pid file names the port in use")
 sid1 = server_id(BASE + 1)
 
@@ -178,7 +178,7 @@ ok(code != 0 and str(BASE + 1) in err and "Traceback" not in err, "explicit port
 
 # 4. stop (no port) stops this project's dashboard only
 code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
-ok(code == 0 and ("port %d" % (BASE + 1)) in out and wait(lambda: server_id(BASE + 1) is None, 20), "--stop without a port stops the recorded dashboard (%s)" % out.strip())
+ok(code == 0 and ("port %d" % (BASE + 1)) in out and wait(lambda: server_id(BASE + 1) is None, 100), "--stop without a port stops the recorded dashboard (%s)" % out.strip())
 ok(pidfiles() == [], "the pid file is removed by --stop")
 code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
 ok(code != 0, "--stop with nothing recorded: exit %s" % code)
@@ -188,7 +188,7 @@ block(BASE + 1)
 block(BASE + 2)
 code, out, err = run("kit_cli.py", "dashboard", "--dir", root)
 ok(code == 0 and ("127.0.0.1:%d/v2/dashboard" % (BASE + 3)) in out, "three ports taken: kit_cli starts on %d (%s)" % (BASE + 3, out.strip()))
-sid3 = wait(lambda: server_id(BASE + 3), 30)
+sid3 = wait(lambda: server_id(BASE + 3), 150)
 ok(bool(sid3) and pidfiles() == ["dashboard-%d.pid" % (BASE + 3)], "detached dashboard answers and records its port")
 
 # 6. restart keeps the port (changed kit file)
@@ -199,21 +199,21 @@ old = '{"server_id": server_id}'
 assert old in code_text
 with open(path, "w", encoding="utf-8", newline="") as f:
 	f.write(code_text.replace(old, '{"server_id": server_id, "marker": "m1"}', 1))
-ok(wait(lambda: (server_id(BASE + 3) not in (None, sid3)), 90), "kit file changed: the restarted dashboard answers on the same port %d" % (BASE + 3))
+ok(wait(lambda: (server_id(BASE + 3) not in (None, sid3)), 450), "kit file changed: the restarted dashboard answers on the same port %d" % (BASE + 3))
 ok(pidfiles() == ["dashboard-%d.pid" % (BASE + 3)] and not server_id(BASE + 4), "the restart did not move to the next port")
 
-ok(wait(lambda: recorded(BASE + 3), 60), "the restarted dashboard is recorded")
+ok(wait(lambda: recorded(BASE + 3), 300), "the restarted dashboard is recorded")
 
 # 7. stale pid file of a dead process is ignored; port 8765-range untouched
 code, out, err = run("kit_cli.py", "dashboard", "--dir", root, "--stop")
-ok(code == 0 and wait(lambda: server_id(BASE + 3) is None, 20), "stop after the restart")
+ok(code == 0 and wait(lambda: server_id(BASE + 3) is None, 100), "stop after the restart")
 stale = os.path.join(PIDDIR, "dashboard-%d.pid" % (BASE + 5))
 with open(stale, "w", encoding="utf-8") as f:
 	f.write("999999")
 srv2 = subprocess.Popen([sys.executable, "-I", tkit.kit_path("dashboard", folder=KIT)], env=ENV, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 procs.append(srv2)
 threading.Thread(target=srv2.wait, daemon=True).start()
-ok(wait(lambda: server_id(BASE + 3), 60), "a stale pid file for another port does not stop a new start (port %d)" % (BASE + 3))
+ok(wait(lambda: server_id(BASE + 3), 300), "a stale pid file for another port does not stop a new start (port %d)" % (BASE + 3))
 Path(stale).unlink(missing_ok=True)  # The launcher can already have cleared this dead PID.
 
 # 8. a second project whose pid file names the dashboard of the first one (reused pid): it is neither announced nor stopped
@@ -227,7 +227,7 @@ for what in ("--stop", "--port"):
 		f.write(str(srv2.pid))
 	args = ["--stop"] if what == "--stop" else ["--port", str(BASE + 3)]
 	r = subprocess.run([sys.executable, "-I", os.path.join(KIT2, "kit_cli.py"), "dashboard", "--dir", root2] + args, env=ENV, cwd=root2, stdin=subprocess.DEVNULL,
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=90)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=450)
 	ok(r.returncode != 0 and srv2.poll() is None and server_id(BASE + 3), "another project's dashboard is left alone by %s (%s)" % (what, r.stdout.strip()))
 
 # 9. a successful exact bind becomes the next automatic choice, even when a lower port is free

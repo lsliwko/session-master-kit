@@ -8,6 +8,7 @@ import re
 import sys
 import time
 
+from smk.base import timefmt
 from smk.base.choices import labelled_options
 from smk.ledger import revisions
 from smk.search import log_config
@@ -106,7 +107,17 @@ def chosen(values, key, answer):
 	return text, question
 
 
-def ledger_orders(env, values, originals, skip):
+def when(row):
+	"""The recorded time of a turn or task, else its date, else ""."""
+	day = row.get("date") or row.get("added") or ""
+	return moment(row.get("answered_at") or row.get("ts")) or (day if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else "")
+
+
+# an order of the author; `key` is its place in the ledger, `text` what was said without the title before it
+Order = collections.namedtuple("Order", "ref body project ts text key")
+
+
+def ledger_orders(env, values, originals):
 	"""Author turns and user tasks from the current ledger view. Test the whole text before making it searchable."""
 	for key in values:
 		turn = TURN.fullmatch(key)
@@ -121,7 +132,7 @@ def ledger_orders(env, values, originals, skip):
 				text, question = chosen(values, key, row)
 				if not question and env.excludes():
 					continue
-		elif key in originals and key not in skip:
+		elif key in originals:
 			ref, item, row = key, values[key], originals[key]
 			if not row or row.get("source") not in ("user", "author", "dashboard") or row.get("text_set"):
 				continue
@@ -138,15 +149,54 @@ def ledger_orders(env, values, originals, skip):
 		                              f"{ref} {' '.join(body.split())}",
 		                              project=project, subject=ref if turn else ""):
 			continue
-		ts = moment(row.get("answered_at") or row.get("ts"))
-		if not ts and re.fullmatch(r"\d{4}-\d\d-\d\d", row.get("date") or row.get("added") or ""):
-			ts = row.get("date") or row.get("added")
-		if ts or not skip:
-			yield ref, body, project, ts
+		yield Order(ref, body, project, when(row), text, key)
+
+
+def newest_answers(values, orders, hits):
+	"""{place: the recorded answer to name with it} for the orders HITS: for a turn the newest later answer of its question, for a task the
+	newest answer of the questions it is linked to. By facts of the records alone: the turn is an answer of the author and may be shown (it is
+	one of ORDERS), the link is written in the task or the question; a wait for a question is no link. A merged question is one with
+	the question it is read in. An answer which recorded the tasks waiting for it is linked to these by itself, so a later answer of that
+	question is not."""
+	from smk.ledger import merge
+	merged = merge.recorded({key: row for key, row in values.items() if "merge/" in key})
+	linked = {o.ref: set() for o in hits if o.key == o.ref}
+
+	def question(number):
+		return merge.root(merged, int(number))
+
+	def age(order):
+		return timefmt.parse_utc(order.ts) or 0, int(order.key.partition("/")[2] or 0)
+
+	for key, row in values.items() if linked else ():
+		ref, _, part = key.partition("/")
+		if not isinstance(row, dict):
+			continue
+		if ref in linked and (not part or part.startswith("link/")):
+			tasks, asked = [ref], re.findall(r"\d+", str(row.get("q") or ""))
+		elif row.get("turn") == "add" and TURN.fullmatch(key):
+			tasks, asked = ["T" + n for n in re.findall(r"\d+", f"{row.get('task')} {row.get('blocks')}")], [ref[1:]]
+		else:
+			continue
+		for task in linked.keys() & set(tasks):
+			linked[task].update(map(question, asked))
+	answers = [(question(o.ref[1:]), {"T%s" % n for n in values[o.key].get("answer_tasks") or ()}, o)
+	           for o in orders if o.ts and values[o.key].get("turn") == "answer"]
+	out = {}
+	for hit in hits:
+		if hit.key == hit.ref:
+			found = [o for n, tasks, o in answers if n in linked[hit.ref] or hit.ref in tasks]
+		else:
+			asked, at = question(hit.ref[1:]), age(hit)
+			found = [o for n, _, o in answers if n == asked and age(o) > at]
+		if found:
+			out[hit.key] = max(found, key=age)
+	return out
 
 
 def decision_view(c, env, skip):
-	"""One transient full-text table for all topics. Never save question titles or option texts in the log database."""
+	"""(the ledger values, the orders by their row in one transient full-text table for all topics). Never save question titles or option
+	texts in the log database. SKIP: the tasks of a brief, which are no earlier orders."""
 	# The brief supplies its resolved ledger path. Keep the first task wording alongside the current project and task topics.
 	path = os.environ.get("MASTER_LEDGER_FILE") or env.ledger
 	state, originals = revisions.State(), {}
@@ -163,8 +213,10 @@ def decision_view(c, env, skip):
 	values = state.values
 	env.learn_records((k, values[k]) for k in values if "/" not in k and isinstance(values[k], dict))
 	c.execute("create virtual table temp.orders using fts5(ref, text, project unindexed, ts unindexed, tokenize='porter unicode61')")
-	c.executemany("insert into orders values(?,?,?,?)", ledger_orders(env, values, originals, skip))
-	return values
+	orders = list(ledger_orders(env, values, originals))
+	c.executemany("insert into orders(rowid, ref, text, project, ts) values(?,?,?,?,?)",
+	              ((n, *o[:4]) for n, o in enumerate(orders) if not skip or o.ts and o.key not in skip))
+	return values, orders
 
 
 def new_state(env, path, kind):

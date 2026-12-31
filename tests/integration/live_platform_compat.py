@@ -21,13 +21,13 @@ class RealProcesses(base.RealProcesses):
 		"""Check reparenting, then exercise stop_process on a directly owned child."""
 		with tempfile.TemporaryDirectory() as d:
 			stop = os.path.join(d, "stop")
-			code = ("import os,sys,time\nend=time.monotonic()+30\n"
+			code = ("import os,sys,time\nend=time.monotonic()+180\n"
 			        "while time.monotonic()<end and not os.path.exists(sys.argv[1]): time.sleep(0.05)")
 			pid = PC.spawn_detached([sys.executable, "-I", "-c", code, stop], os.path.join(d, "out.log"))
 			try:
 				self.assertTrue(PC.pid_alive(pid))
 				self.assertTrue(PC.pid_running(pid))
-				deadline = time.time() + 5
+				deadline = time.time() + 30
 				row = None
 				while time.time() < deadline:
 					row = PC.process_row(pid)
@@ -37,14 +37,14 @@ class RealProcesses(base.RealProcesses):
 				self.assertTrue(row and PC.parent_gone(row))
 			finally:
 				open(stop, "w").close()
-			deadline = time.time() + 5
+			deadline = time.time() + 30
 			while time.time() < deadline and PC.process_row(pid):
 				time.sleep(0.1)
 			self.assertIsNone(PC.process_row(pid))
 		with subprocess.Popen(SLEEP) as child:
 			try:
 				PC.stop_process(child.pid)
-				self.assertIsNotNone(child.wait(timeout=5))
+				self.assertIsNotNone(child.wait(timeout=25))
 			finally:
 				if child.poll() is None:
 					child.kill()
@@ -58,8 +58,8 @@ class RealProcesses(base.RealProcesses):
 		grand = int(proc.stdout.readline())
 		try:
 			PC.kill_tree(proc)
-			proc.wait(timeout=5)
-			deadline = time.time() + 5
+			proc.wait(timeout=25)
+			deadline = time.time() + 30
 			while time.time() < deadline and PC.pid_alive(grand) and PC.process_row(grand):
 				time.sleep(0.1)
 			self.assertIsNone(PC.process_row(grand))

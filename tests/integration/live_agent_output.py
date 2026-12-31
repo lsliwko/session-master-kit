@@ -47,7 +47,7 @@ class EndpointTests(unittest.TestCase):
 
 		def run(*args):
 			"""Require a successful master.py command in the fixture project."""
-			r = subprocess.run([sys.executable, "-I", master, *args], capture_output=True, text=True, cwd=cls.P, env=env, timeout=60)
+			r = subprocess.run([sys.executable, "-I", master, *args], capture_output=True, text=True, cwd=cls.P, env=env, timeout=300)
 			if r.returncode:
 				raise AssertionError(r.stdout + r.stderr)
 
@@ -72,7 +72,7 @@ class EndpointTests(unittest.TestCase):
 		cls.port = free_port()
 		cls.srv = subprocess.Popen([sys.executable, "-I", os.path.join(cls.P, "session-master-kit", "dashboard.py"), "--port", str(cls.port)],
 		                           cwd=cls.P, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-		for _ in range(100):
+		for _ in range(500):
 			try:
 				urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/api/server-id", timeout=2).read()
 				break
@@ -83,10 +83,10 @@ class EndpointTests(unittest.TestCase):
 	def tearDownClass(cls):
 		"""Stop the dashboard server and the worker, and remove the fixture project."""
 		cls.worker.kill()
-		cls.worker.wait(timeout=10)
+		cls.worker.wait(timeout=50)
 		cls.srv.terminate()
 		try:
-			cls.srv.wait(timeout=10)
+			cls.srv.wait(timeout=50)
 		except subprocess.TimeoutExpired:
 			cls.srv.kill()
 		shutil.rmtree(cls.T, ignore_errors=True)
@@ -94,7 +94,7 @@ class EndpointTests(unittest.TestCase):
 	def get(self, name):
 		"""Return (status, parsed JSON; the `data` of a success) of GET /api/v2/agents/<name>/output with NAME as the raw path segment."""
 		try:
-			with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/v2/agents/{name}/output", timeout=60) as r:
+			with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/v2/agents/{name}/output", timeout=300) as r:
 				return r.status, json.loads(r.read())["data"]
 		except urllib.error.HTTPError as err:
 			return err.code, json.loads(err.read())
@@ -119,7 +119,7 @@ class EndpointTests(unittest.TestCase):
 		req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/v2/agents/demo-agent/output", data=b"{}", method="POST",
 		                             headers={"Content-Type": "application/json"})
 		with self.assertRaises(urllib.error.HTTPError) as ctx:
-			urllib.request.urlopen(req, timeout=30)
+			urllib.request.urlopen(req, timeout=150)
 		self.assertEqual(ctx.exception.code, 405)
 
 

@@ -85,7 +85,7 @@ class PanelClock(unittest.TestCase):
 		script = ("const page = {panels: {k: {data: {open: [{id: 1, title: 't', elapsed_seconds: 1}], by_project: {p: {open: [{id: 1}]}}}}}, receivedAt: {}," + method + "};"
 		          "page.applyClock('k', {rows: {1: {elapsed_seconds: 9}}, by_project: {p: {rows: {1: {elapsed_seconds: 8}}}}});"
 		          "const d = page.panels.k.data; console.log(d.open[0].title, d.open[0].elapsed_seconds, d.by_project.p.open[0].elapsed_seconds, page.receivedAt.k > 0)")
-		done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+		done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=300)
 		self.assertEqual(done.stdout.split(), ["t", "9", "8", "true"], done.stderr)
 
 

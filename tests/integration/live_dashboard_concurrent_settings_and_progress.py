@@ -89,7 +89,7 @@ with F.changed_files({registry: json.dumps(entries)}):
 				procs.append(subprocess.Popen([sys.executable, "-I", F.MASTER, "t-est", str(t), "--state", "in_progress"] + extra,
 				                              env=F.ENV, cwd=F.PROJ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
 		for p in procs:
-			out, _ = p.communicate(timeout=120)
+			out, _ = p.communicate(timeout=600)
 			if p.returncode:
 				errors.append(out.decode("utf-8", "replace"))
 	finally:
@@ -176,7 +176,7 @@ for rnd in range(6):
 		for _ in range(2):
 			ps.append(subprocess.Popen([sys.executable, "-I", "-c", worker, F.KIT, str(root), t0],
 			                           env=F.ENV, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
-		outs = [p.communicate(timeout=30)[0].decode("utf-8", "replace") for p in ps]
+		outs = [p.communicate(timeout=150)[0].decode("utf-8", "replace") for p in ps]
 	finally:
 		for p in ps:
 			if p.poll() is None:

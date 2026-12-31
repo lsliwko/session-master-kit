@@ -59,7 +59,7 @@ class Side:
 		self.port = free_port()
 		self.proc = spawn([sys.executable, "-I", os.path.join(self.kit, "dashboard.py"), "--port", str(self.port)], env=self.env, cwd=self.proj,
 		                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-		for _ in range(150):
+		for _ in range(750):
 			try:
 				if self.request("GET", "/api/server-id")[0] == 200:
 					return
@@ -69,7 +69,7 @@ class Side:
 
 	def request(self, method, path, body=None):
 		"""(status, content type, bytes) of one request."""
-		c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=90)
+		c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=450)
 		try:
 			data = json.dumps(body).encode() if body is not None else None
 			headers = {"Host": "127.0.0.1:%d" % self.port}

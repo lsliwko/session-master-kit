@@ -604,7 +604,7 @@ class Shims(unittest.TestCase):
 		put(path, script)
 		rest = "" if self.only_fake else os.pathsep + os.environ["PATH"]
 		env = dict(os.environ, PATH=os.path.join(self.tmp, "bin") + rest)
-		run = subprocess.run([shutil.which("node"), path], capture_output=True, text=True, timeout=60, env=env, cwd=self.tmp)
+		run = subprocess.run([shutil.which("node"), path], capture_output=True, text=True, timeout=300, env=env, cwd=self.tmp)
 		self.assertEqual(run.returncode, 0, run.stderr)
 		return json.loads(run.stdout)
 

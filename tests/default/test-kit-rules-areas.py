@@ -53,7 +53,7 @@ class Areas(unittest.TestCase):
 	def master(self, *args, ok=True):
 		"""Run master.py ARGS; return the finished process."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.P, "session-master-kit", "master.py")] + list(args), cwd=self.P, env=self.env,
-		                   capture_output=True, text=True, encoding="utf-8", timeout=60)
+		                   capture_output=True, text=True, encoding="utf-8", timeout=300)
 		if ok:
 			self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		return r
@@ -63,7 +63,7 @@ class Areas(unittest.TestCase):
 		code = ("import json,sys; sys.path.insert(0, sys.argv[1]); import master as M;"
 		        "a=json.loads(sys.argv[2]); print(M._submod('hard_rules').launch_line(a[0], 'home', a[1], a[2]), end='')")
 		r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(self.P, "session-master-kit"), json.dumps([brief, explicit, extra])],
-		                   cwd=self.P, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+		                   cwd=self.P, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return r.stdout
 
@@ -81,7 +81,7 @@ class Areas(unittest.TestCase):
 		for extra, want in (({}, "False"), ({"hard_rules": "docs/hard-rules.md"}, "True")):
 			self.config(projects={"other": dict({"folder": other, "hard_rules_areas": "custom"}, **extra)})
 			r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(self.P, "session-master-kit")], cwd=self.P, env=self.env,
-			                   capture_output=True, text=True, encoding="utf-8", timeout=60)
+			                   capture_output=True, text=True, encoding="utf-8", timeout=300)
 			self.assertEqual(r.stdout.strip(), want, r.stdout + r.stderr)
 
 	def test_rules_command(self):
@@ -161,7 +161,7 @@ class Areas(unittest.TestCase):
 			prompt="Read docs/hard-rules.md first (whole): the hard rules for this job (kinds: %s)." % kinds, model="sonnet", description="x")))
 		for kinds, blocked in (("docs", False), ("code", True)):
 			r = subprocess.run([sys.executable, "-I", os.path.join(self.P, "session-master-kit", "agent-brief-hook.py")], input=payload(kinds),
-			                   cwd=self.P, env=self.env, capture_output=True, text=True, timeout=60)
+			                   cwd=self.P, env=self.env, capture_output=True, text=True, timeout=300)
 			self.assertEqual("STOP AFTER" in r.stdout + r.stderr, blocked, kinds + r.stdout + r.stderr)
 
 	def test_scaffold_makes_master_area(self):
@@ -172,7 +172,7 @@ class Areas(unittest.TestCase):
 	def code(self, body):
 		"""Run BODY with the kit's master module as M in the temp project; return its output."""
 		r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master as M\n" + body,
-		                    os.path.join(self.P, "session-master-kit")], cwd=self.P, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+		                    os.path.join(self.P, "session-master-kit")], cwd=self.P, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return r.stdout.strip()
 

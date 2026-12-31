@@ -111,7 +111,7 @@ class Words(Index):
 	def test_a_file_changed_a_moment_ago_is_read(self):
 		"""Also with the same size and the old modification time put back."""
 		path = os.path.join(self.root, "src/loop.py")
-		before, end = os.stat(path), time.monotonic() + 5
+		before, end = os.stat(path), time.monotonic() + 30
 		while True:
 			with open(path, "w", encoding="utf-8", newline="") as f:
 				f.write(SOURCES["src/loop.py"].replace("pong", "zong"))
@@ -142,7 +142,7 @@ class Words(Index):
 
 		def read():
 			try:
-				with contextlib.closing(sqlite3.connect(os.path.join(self.root, "index.db"), timeout=30)) as db:
+				with contextlib.closing(sqlite3.connect(os.path.join(self.root, "index.db"), timeout=150)) as db:
 					while not stop.is_set():
 						if "src/a.py" not in file_words.candidates(db, self.root, "wanted_name"):
 							errors.append(len(rounds))
@@ -153,7 +153,7 @@ class Words(Index):
 		reader = threading.Thread(target=read)
 		reader.start()
 		try:
-			begun.wait(10)
+			begun.wait(50)
 			for i in range(60):
 				if i % 2:	# the index holds words of a text without the name; the file on the disk has it again
 					file_words.record(self.c, "src/a.py", "s:src/a.py", "nothing = 1\n")

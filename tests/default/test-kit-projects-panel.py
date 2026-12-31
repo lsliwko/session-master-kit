@@ -63,7 +63,7 @@ class Panel(unittest.TestCase):
 	def setUp(self):
 		"""An empty cache and log and a settings file with the added projects."""
 		for thread in list(self.p._READING.values()):
-			thread.join(20)
+			thread.join(100)
 		self.p._CACHE.clear()
 		(self.tmp / "git.log").unlink(missing_ok=True)
 		for name in ("one", "two"):
@@ -166,7 +166,7 @@ class Panel(unittest.TestCase):
 			self.assertTrue(thread.daemon)
 			self.assertEqual(self.p.last_commit(str(self.one), 0), ("reading", ""))
 			self.assertIs(self.p._READING[str(self.one)], thread)
-			thread.join(20)
+			thread.join(100)
 		self.assertEqual(self.p.last_commit(str(self.one), 0), ("not readable", ""))
 		self.assertEqual(len(self.calls()), 1)
 
@@ -184,7 +184,7 @@ class Panel(unittest.TestCase):
 		self.assertEqual((len(self.calls()), self.p._READING), (1, {}))
 		with mock.patch.object(self.p, "TTL", 0):
 			self.assertEqual(self.p.last_commit(folder, time.monotonic() + 15), ("ok", DATE))
-			self.p._READING[folder].join(20)
+			self.p._READING[folder].join(100)
 		self.assertEqual(self.p.last_commit(folder, 0), ("ok", "later"))
 
 	def test_cache_time(self):
@@ -197,7 +197,7 @@ class Panel(unittest.TestCase):
 				with mock.patch.object(self.p.time, "monotonic", return_value=read_at + later):
 					self.p.last_commit(folder, 0)
 				if folder in self.p._READING:
-					self.p._READING[folder].join(20)
+					self.p._READING[folder].join(100)
 				self.assertEqual(len(self.calls()), reads, later)
 
 	def test_failed_reader(self):
@@ -465,18 +465,18 @@ class Panel(unittest.TestCase):
 			"""Hold the lock until released."""
 			with state_files.locked(os.path.join(state, "git-setting")):
 				holding.set()
-				release.wait(30)
+				release.wait(150)
 
 		thread = threading.Thread(target=hold)
 		thread.start()
-		holding.wait(20)
+		holding.wait(100)
 		before = self.config.read_bytes()
 		try:
 			with mock.patch.object(self.p, "LOCK_WAIT", 0.2):
 				self.switch("one", True, 503)
 		finally:
 			release.set()
-			thread.join(20)
+			thread.join(100)
 		with mock.patch.object(state_files, "write_file", side_effect=PermissionError(13, "Permission denied")):
 			self.assertIn("Permission denied", self.switch("one", True, 500)["message"])
 		self.assertEqual(self.config.read_bytes(), before)

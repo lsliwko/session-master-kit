@@ -66,21 +66,21 @@ with fx.Env(Q) as env:
 	size = shown(done)[0]
 	ok(0 < size < 20 * 1024, "it takes less than 20 MB (%d KB)" % size)
 	end(first, "failed", 7, "exit code 7", "one\ntwo ü\n".encode())
-	out, err = done.communicate(timeout=20)
+	out, err = done.communicate(timeout=100)
 	ok(done.returncode == 7, "its exit code is that of the job")
 	ok(out == "one\ntwo ü\n", "the whole log is passed on once")
 	ok("queue job %d failed on one, exit code 7, 2.0 min (exit code 7)" % first in err, "the last line names state, machine and time")
-	ok(failed.wait(20) == 7 and "two ü" in failed.stdout.read(), "`queue wait` of a second process ends the same way")
+	ok(failed.wait(100) == 7 and "two ü" in failed.stdout.read(), "`queue wait` of a second process ends the same way")
 
 	late = client("wait", str(first))
-	ok(late.wait(20) == 7, "a wait for a job that has ended returns at once")
+	ok(late.wait(100) == 7, "a wait for a job that has ended returns at once")
 	store.update(lambda s: store.job(s, first).update(state="waiting", ended_ts=None))
 	ok(not os.path.exists(store.note_file(first)), "a job that starts again has no end note")
 	stopped = client("wait", str(first))
 	until(lambda: "queue_waiter.py" in shown(stopped)[1])
 	ok(stopped.poll() is None, "it waits for the new run")
 	end(first, "cancelled", None)
-	ok(stopped.wait(20) == 130, "a cancelled job ends the wait with 130")
+	ok(stopped.wait(100) == 130, "a cancelled job ends the wait with 130")
 	end(first, "done", 0)
 	store.update(lambda s: s["jobs"][0].update(ended_ts=1.0))
 	store.update(lambda s: store.tidy(s, {"keep_days": 1, "keep_jobs": 0}))
@@ -88,7 +88,7 @@ with fx.Env(Q) as env:
 
 	# no note was written (the job is gone, or a service of another version ended it): the waiter asks for one
 	gone = subprocess.run([sys.executable, "-I", "-S", os.path.join(Q.kit, "smk", "cli", "queue_waiter.py"), store.log_file(99), store.note_file(99),
-	                       store.log_file(99) + ".beat-1", "0", sys.executable, "-I", MASTER, "queue", "note", "99"], capture_output=True, text=True, timeout=30)
+	                       store.log_file(99) + ".beat-1", "0", sys.executable, "-I", MASTER, "queue", "note", "99"], capture_output=True, text=True, timeout=150)
 	ok(gone.returncode == 1 and "queue job 99 is not in the queue" in gone.stderr, "a job that is gone ends the wait")
 print("FAILS: %d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

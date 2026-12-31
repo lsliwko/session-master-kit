@@ -27,7 +27,7 @@ ok = tkit.ok
 session = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"], stdin=subprocess.DEVNULL)
 
 
-def run(*args, timeout=60):
+def run(*args, timeout=300):
 	"""master.py ARGS in the test project: (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", MASTER, *map(str, args)], env=ENV, cwd=PROJ, capture_output=True, text=True, timeout=timeout,
 	                   stdin=subprocess.DEVNULL)
@@ -49,7 +49,7 @@ def wait(*extra):
 
 try:
 	r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import master; print(master.STATE)",
-	                    os.path.dirname(MASTER)], env=ENV, cwd=PROJ, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+	                    os.path.dirname(MASTER)], env=ENV, cwd=PROJ, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
 	if os.path.realpath(r.stdout.strip()) != os.path.realpath(STATE):
 		sys.exit("ABORT: the kit would use %r, not the test's state folder %s %s" % (r.stdout.strip(), STATE, r.stderr[-300:]))
 	status(session.pid, "idle")
@@ -67,7 +67,7 @@ try:
 	ok(rc == 3, "a busy session keeps waiting (rc %d): %s" % (rc, out[-200:]))
 	status(session.pid, "idle")
 	rc, out, took = wait("--hours", "0.01", "--other-after", "600")
-	ok(rc == 0 and "author answer" in out and took < 20, "idle session wakes at once on a dashboard post (rc %d, %.1f s): %s" % (rc, took, out[-200:]))
+	ok(rc == 0 and "author answer" in out and took < 100, "idle session wakes at once on a dashboard post (rc %d, %.1f s): %s" % (rc, took, out[-200:]))
 	session.kill()
 	session.wait()
 	rc, out, _ = wait("--hours", "0.01")

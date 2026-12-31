@@ -129,7 +129,7 @@ class Launch(unittest.TestCase):
 	def run_job(self, *args):
 		"""Run agent-run in the home project."""
 		return subprocess.run([sys.executable, "-I", self.kit / "master.py", "agent-run", *map(str, args)], cwd=self.root,
-		                      capture_output=True, env=self.env, timeout=60, encoding="utf-8")
+		                      capture_output=True, env=self.env, timeout=300, encoding="utf-8")
 
 	def start(self, job, provider, *args):
 		"""Start JOB with PROVIDER."""

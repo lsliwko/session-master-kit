@@ -244,7 +244,7 @@ class Ledger(unittest.TestCase):
 			with mock.patch.object(store, "CARRY_WAIT", -1.0, create=True):
 				waiter = threading.Thread(target=lambda: used.append(store._carried_over(old, new)), daemon=True)
 				waiter.start()
-				waiter.join(10)
+				waiter.join(50)
 			self.assertEqual(used, [old])
 		self.assertFalse(os.path.exists(new))
 

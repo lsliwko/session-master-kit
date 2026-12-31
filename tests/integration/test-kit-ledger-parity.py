@@ -95,7 +95,7 @@ class LedgerParity(unittest.TestCase):
 			with self.assertRaisesRegex(self.master.KitError, "BLOCKED"):
 				self.ledger.t_done(1, "Done", quality=4)
 			proc = subprocess.run([sys.executable, "-I", "-B", str(self.kit / "model_quality.py"),
-			                       "record", "1", "--quality", "4"], cwd=self.home, capture_output=True, text=True, timeout=20)
+			                       "record", "1", "--quality", "4"], cwd=self.home, capture_output=True, text=True, timeout=100)
 		self.assertEqual(self.path.read_bytes(), before, proc.stdout)
 		self.assertNotEqual(proc.returncode, 0)
 		self.assertNotIn("Traceback", proc.stderr)

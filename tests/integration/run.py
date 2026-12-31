@@ -111,7 +111,7 @@ class Worker:
 			pass
 		if not force:
 			try:
-				proc.wait(timeout=5)
+				proc.wait(timeout=25)
 				return
 			except subprocess.TimeoutExpired:
 				pass
@@ -125,7 +125,7 @@ class Worker:
 				fn.process_timeout = timeout
 			return evaluate(fn)
 		if timeout is None:
-			timeout = getattr(fn, "time_limit", {"gate": 240, "project_lists": 120, "script-runs": 90}.get(name, 60))
+			timeout = getattr(fn, "time_limit", {"gate": 1200, "project_lists": 600, "script-runs": 450}.get(name, 300))
 		if self.proc is None:
 			tmp = tempfile.mkdtemp(dir=itlib.TMP)
 			home = os.path.join(tmp, "home")

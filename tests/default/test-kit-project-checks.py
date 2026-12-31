@@ -176,7 +176,7 @@ class Checks(unittest.TestCase):
 		passed = {"batches": {"1": {"project": "home", "state": "passed"}}}
 		with mock.patch.object(batch, "read", lambda: passed), mock.patch.object(self.module, "stored", meanwhile), mock.patch("builtins.print"):
 			self.module.release_review(["1.2.3", "1"])
-			other[0].join(30)
+			other[0].join(150)
 		self.assertEqual({"home 1.2.3": "1", "home 1.2.4": "1"}, read("reviews.json", {}))
 
 	def test_recorded_yes_needs_the_option(self):
@@ -220,7 +220,7 @@ class Upgrade(unittest.TestCase):
 
 		def install():
 			done = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), "install", project], env=env, cwd=tmp,
-				capture_output=True, text=True, timeout=120)
+				capture_output=True, text=True, timeout=600)
 			self.assertEqual(0, done.returncode, done.stdout + done.stderr)
 
 		install()

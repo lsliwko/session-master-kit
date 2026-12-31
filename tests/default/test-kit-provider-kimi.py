@@ -159,7 +159,7 @@ class TestKimiQuota(unittest.TestCase):
 		env = dict(os.environ, https_proxy="http://127.0.0.1:1", SYSTEMROOT=os.environ.get("SYSTEMROOT", ""),
 		           SMK_TEST_ISOLATED=str(self.home))	# a fixture child: tests/kit.py keeps this environment
 		done = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT / "tests"), str(ROOT / "session-master-kit"), str(NOW)],
-		                      env=env, capture_output=True, text=True, timeout=60)
+		                      env=env, capture_output=True, text=True, timeout=300)
 		self.assertEqual((done.returncode, done.stdout.strip()), (0, "(None, [])"), done.stderr)
 
 	def test_missing_expired_and_rejected_credentials(self):

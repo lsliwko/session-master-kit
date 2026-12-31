@@ -139,7 +139,7 @@ class Behaviour(unittest.TestCase):
 	def node(self, script):
 		"""Run a script with the page harness in node and return its printed JSON."""
 		out = subprocess.run(["node", "-", str(ASSETS / "app.js")], input=HARNESS + "(async () => {\n" + script + "\n})();",
-		                     capture_output=True, text=True, timeout=30)
+		                     capture_output=True, text=True, timeout=150)
 		self.assertEqual(out.returncode, 0, out.stderr)
 		return json.loads(out.stdout)
 
@@ -191,7 +191,7 @@ print({late, typed: p.loop.rows[0].text});""")
 const p = page(), loads = []; let read = 0;
 p.schedule = () => {}; p.load = async (ids, phase) => loads.push([phase, ids.includes('task-loop')]); p.loadLoop = async () => read++;
 await p.poll(); print({loads, read});""")
-		self.assertEqual(out, {"loads": [["live", True], ["sqlite", False], ["stats", False]], "read": 1})
+		self.assertEqual(out, {"loads": [["questions", False], ["live", True], ["sqlite", False], ["stats", False]], "read": 1})
 
 	def test_provider_switch_saves_only_what_changed(self):
 		"""Saving sends only changed provider switches, and switching back leaves no change."""

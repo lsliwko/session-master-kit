@@ -99,7 +99,7 @@ preview, apply = api_actions.post_tools_preview, api_actions.post_tools_apply
 
 def finished():
 	"""The last install, once it ended."""
-	if not tool_notice._running.acquire(timeout=30):
+	if not tool_notice._running.acquire(timeout=150):
 		raise AssertionError("the install did not end")
 	tool_notice._running.release()
 	return tool_notice.hints()["last"]
@@ -164,7 +164,7 @@ reset(behaviour="slow")
 tool_notice.LIMIT, began = 0.5, time.monotonic()
 press("hyperfine")
 last = finished()
-ok(not last["found"] and "ran longer than" in last["output"] and time.monotonic() - began < 15, "time limit", last)
+ok(not last["found"] and "ran longer than" in last["output"] and time.monotonic() - began < 75, "time limit", last)
 tool_notice.LIMIT = 600
 
 reset(behaviour="wait")

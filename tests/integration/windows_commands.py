@@ -39,7 +39,7 @@ def real_tests():
 	ok(m.is_detached(os.getpid()) in (True, False), "is_detached runs")
 	check_session_pid(m, s.pid)
 	m.terminate(s.pid)
-	s.wait(timeout=10)
+	s.wait(timeout=50)
 	m._WIN_CACHE[0] = 0
 	ok(not m.alive(s.pid), "terminate: child gone")
 	# q-add / t-add

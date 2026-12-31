@@ -711,7 +711,7 @@ class NewProject(unittest.TestCase):
 				os.remove(os.path.join(kit, name))
 		env = {k: v for k, v in os.environ.items() if not any(part in k for part in ("MASTER", "PROJECT_DIR", "RAG_DIR", "SMK_"))}
 		env.update(SESSION_MASTER_DIR=state, MASTER_NO_CAFFEINE="1", MASTER_NO_STATS="1", MASTER_NO_PLUGINS="1")
-		done = subprocess.run([sys.executable, "-I", "-c", REFRESH, kit, home], env=env, cwd=home, capture_output=True, text=True, timeout=120)
+		done = subprocess.run([sys.executable, "-I", "-c", REFRESH, kit, home], env=env, cwd=home, capture_output=True, text=True, timeout=600)
 		self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 		self.assertEqual(json.loads(done.stdout.splitlines()[-1]), [False, [True, False], [True, True], [False, True], True], done.stderr[-2000:])
 

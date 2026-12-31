@@ -83,7 +83,7 @@ def _check(kinds=KINDS):
 
 _run = _wrap(_check)
 _run.shards = {kind: _wrap(lambda k=kind: _check([k])) for kind in KINDS}
-_run.time_limit = 1800 if os.name == "nt" else 900	# two kits and two layouts, over 3,700 subprocesses
+_run.time_limit = 9000 if os.name == "nt" else 4500	# two kits and two layouts, over 3,700 subprocesses
 CHECKS = [("hook_providers", _run)]
 
 

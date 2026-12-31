@@ -50,7 +50,7 @@ class Watch(unittest.TestCase):
     def tearDown(self):
         """Stop the watcher (and kill a leftover process) and remove the temp project."""
         self.watch("stop")
-        end = time.time() + 20
+        end = time.time() + 100
         while time.time() < end and any(pid_alive(p) for p in self.pids):
             time.sleep(0.2)
         left = [p for p in self.pids if pid_alive(p)]
@@ -68,7 +68,7 @@ class Watch(unittest.TestCase):
 
     def watch(self, *args):
         """Run index-watch.py ARGS and return its stdout."""
-        r = subprocess.run([sys.executable, "-I", self.script] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, "-I", self.script] + list(args), cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
         self.pids.update(int(x) for x in re.findall(r"started pid (\d+)", r.stdout))
         return r.stdout + r.stderr
 
@@ -151,7 +151,7 @@ class Watch(unittest.TestCase):
         self.assertFalse(os.path.exists(mp), "rounds must not record metrics")
         self.watch("stop")
         r = subprocess.run([sys.executable, "-I", tkit.kit_path("code-search", folder=KIT), "def", "first_function"], cwd=self.proj, env=self.env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(mp))
         with open(mp, encoding="utf-8") as f:
@@ -184,7 +184,7 @@ class Watch(unittest.TestCase):
                 self.wait(lambda: self.state_rec().get("last_round"), "first round")
                 self.assertEqual(self.state_rec()["pid"], child.pid)
                 self.assertTrue(tkit.signal_fixture(child.pid, signal.SIGTERM, self.script))
-                self.assertEqual(child.wait(timeout=60), 0)
+                self.assertEqual(child.wait(timeout=300), 0)
                 self.assertIsNone(self.state_rec()["pid"])
             finally:
                 if child.poll() is None:
@@ -236,7 +236,7 @@ class Plugin(unittest.TestCase):
     def tearDown(self):
         """Stop the watcher and remove the temp project."""
         subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop"],
-                       cwd=self.proj, env=self.env, capture_output=True, timeout=60)
+                       cwd=self.proj, env=self.env, capture_output=True, timeout=300)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def config(self, plugin_cfg):
@@ -247,7 +247,7 @@ class Plugin(unittest.TestCase):
     def hook(self, name, payload):
         """Run `master.py NAME` with the JSON PAYLOAD on stdin."""
         return subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "master.py"), name], input=json.dumps(payload),
-                              cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=60)
+                              cwd=self.proj, env=self.env, capture_output=True, text=True, timeout=300)
 
     def pid(self):
         """The watcher pid from the state file, or None."""
@@ -259,7 +259,7 @@ class Plugin(unittest.TestCase):
 
     def wait_pid(self, want):
         """Wait up to 20 s until a live watcher exists (WANT True) or none does (WANT False)."""
-        end = time.time() + 20
+        end = time.time() + 100
         while time.time() < end:
             p = self.pid()
             if bool(p and pid_alive(p)) == want:
@@ -284,8 +284,8 @@ class Plugin(unittest.TestCase):
         self.hook("prompt-hook", {"prompt": "hello", "session_id": "s1"})
         pid = self.wait_pid(True)
         subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop"], cwd=self.proj, env=self.env,
-                       capture_output=True, timeout=60)
-        end = time.time() + 10
+                       capture_output=True, timeout=300)
+        end = time.time() + 60
         while pid_alive(pid) and time.time() < end:
             time.sleep(0.2)
         self.hook("prompt-hook", {"prompt": "again", "session_id": "s1"})

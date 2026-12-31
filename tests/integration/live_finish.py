@@ -32,7 +32,7 @@ HEAD = "--- a/a.txt\n+++ b/a.txt\n"
 A_TXT = HEAD + "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n"
 NEW, GONE = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+fresh\n", "--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
 RUNS = "open(%r, 'a').write('x')" % RAN
-WAITS = ("import os, time\nwith open(%r, 'w') as f: f.write(str(os.getpid()))\nend = time.time() + 60\n"
+WAITS = ("import os, time\nwith open(%r, 'w') as f: f.write(str(os.getpid()))\nend = time.time() + 300\n"
          "while not os.path.exists(%r) and time.time() < end: time.sleep(0.05)\n%s" % (READY, GO, RUNS))	# for GO
 BARE = ("import os, sys; os.dup2(os.open(os.devnull, os.O_RDONLY), 0); os.execve(sys.executable, [sys.executable, '-I', '-c', %r], {})"
         % WAITS)	# the same without its input and its environment
@@ -44,7 +44,7 @@ def text_of(path):
 
 def until(true, what):
 	"""Wait until TRUE() holds."""
-	end = time.monotonic() + 30
+	end = time.monotonic() + 180
 	while not true():
 		if time.monotonic() > end:
 			raise AssertionError("not within 30 s: " + what)
@@ -79,7 +79,7 @@ def writes(path, text):
 
 
 def run(*args):
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=120)
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "master.py"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -317,7 +317,7 @@ class Finish(unittest.TestCase):
 		self.config(step(BARE))
 		proc = self.started()
 		proc.send_signal(signal.SIGTERM)
-		self.assertEqual(proc.wait(30), 130)
+		self.assertEqual(proc.wait(150), 130)
 		until(ended, "the end of the step")
 		self.stops("last step: tests")
 
@@ -359,7 +359,7 @@ class Finish(unittest.TestCase):
 		                     (settings(step(name="compile"), second=dict(more, git="deny")), True), (same, False)):
 			call = {"tool_name": "Edit", "agent_id": "a1", "session_id": "s1", "cwd": PROJ,
 			        "tool_input": {"file_path": CONFIG, "old_string": tkit.read(CONFIG), "new_string": json.dumps(new)}}
-			r = subprocess.run(FINISH[:3] + ["hook"], input=json.dumps(call).encode(), env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+			r = subprocess.run(FINISH[:3] + ["hook"], input=json.dumps(call).encode(), env=ENV, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
 			self.assertEqual(r.returncode == 2 and b"BLOCKED" in r.stdout, refused, r.stdout)
 
 

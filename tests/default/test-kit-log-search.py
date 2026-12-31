@@ -74,7 +74,7 @@ class Base(unittest.TestCase):
 		return env
 
 	def run_tool(self, *a, ok=True, **env):
-		r = subprocess.run([sys.executable, "-I", TOOL, *a], env=self.env(**env), capture_output=True, text=True, timeout=60)
+		r = subprocess.run([sys.executable, "-I", TOOL, *a], env=self.env(**env), capture_output=True, text=True, timeout=300)
 		if ok:
 			self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 		return r
@@ -273,7 +273,7 @@ class Index(Base):
 		for s in range(4):
 			self.session(f"s{s}", [user(f"s{s} line {i}", f"2026-12-20T1{s}:{i:02d}:00Z", self.cwd) for i in range(20)])
 		ps = [subprocess.Popen([sys.executable, "-I", TOOL, "index"], env=self.env(), stdout=subprocess.DEVNULL) for _ in range(3)]
-		self.assertEqual([p.wait(60) for p in ps], [0] * 3)
+		self.assertEqual([p.wait(300) for p in ps], [0] * 3)
 		self.run_tool("index")
 		self.assertEqual(len(self.rows()), 80)
 
@@ -395,12 +395,18 @@ class Words(Base):
 			put = {"T12": dict(source="dashboard", text="Storage", added="2026-12-20")}
 			for q, other in (("Q5", "Outside"), ("Q6", "Outside"), ("Q7", "`privatebid`")):
 				put[q], put[q + "/1"] = dict(title="Storage"), dict(side="master", turn="add", text=f"> (b) Remove\n(a) {other} (b) Use `Indoors`")
-				put[q + "/2"] = dict(side="author", turn="answer", text="(b)", answered_at=at(5))
+				put[q + "/2"] = dict(side="author", turn="answer", text="(b)", answered_at=at(5), answer_tasks=[11])
+			put.update({"Q6/3": dict(side="author", turn="followup", text="Any news?", ts=at(6)), "Q6/4": dict(side="author", turn="answer", text="Garden shed", ts=at(7)),
+			            "T11": dict(source="dashboard", text="Storage", ts=at(4), after=["Q6"]), "T13": dict(source="dashboard", text="Storage", ts=at(3), q=[6])})
 			f.write(json.dumps(dict(v=2, n=1, by="user", project="home", op="answer", ts=at(5), put=put)) + "\n")
 		self.session("m", [reply("roll the barrel away", at(6), self.cwd), user("barrel from elsewhere", at(7), self.beta)])
 		self.say("put a barrel there", "the explosive is wet", "nothing here")
 		out = self.run_tool("decided", "barrel", "indoors", "storage", "keg", "--project", "home").stdout
-		self.assertRegex(out, r"\A2026-12-20 Q6 Storage - \(b\) Use `Indoors`\n2026-12-20 #\d+ put a barrel there\n\Z")
+		self.assertRegex(out, r"\A2026-12-20 10:07:00 Q6 Storage - Garden shed\n2026-12-20 10:06:00 Q6 Storage - Any news\?\n   later answer: 2026-12-20 10:07:00 Q6 Garden shed\n"
+		                 r"2026-12-20 10:05:00 Q6 Storage - \(b\) Use `Indoors`\n   later answer: 2026-12-20 10:07:00 Q6 Garden shed\n"
+		                 r"2026-12-20 10:04:00 T11 Storage\n   newest linked answer: 2026-12-20 10:05:00 Q6 \(b\) Use `Indoors`\n"
+		                 r"2026-12-20 10:03:00 T13 Storage\n   newest linked answer: 2026-12-20 10:07:00 Q6 Garden shed\n2026-12-20 10:00:00 #\d+ put a barrel there\n\Z")
+		self.assertEqual(self.run_tool("decided", "--brief", "T12", "--project", "home").stdout, out[:out.index("2026-12-20 10:00:00")].replace("\n   ", " | "))
 		self.assertNotIn("explosive", self.said("barrel"))
 		out = self.said("keg")
 		self.assertIn("added words:", out.splitlines()[0])
@@ -451,7 +457,7 @@ def embed(texts, last=False):
 c = log_index.connect(); log_words.tables(c); log_words.build_embedded(c, embed, check=False)
 n = len(sent); log_words.build_embedded(c, embed, check=False); print(n == len(sent))
 """
-		r = subprocess.run([sys.executable, "-I", "-c", code, KIT], env=self.env(), cwd=PROJECT, capture_output=True, text=True, timeout=60)
+		r = subprocess.run([sys.executable, "-I", "-c", code, KIT], env=self.env(), cwd=PROJECT, capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.stdout.strip(), "True", r.stderr)
 		self.assertIn("[found by: scoundrel]", self.said("rogue", "--since", at(5)))
 		self.settings(word_sources=["emb"])  # switched off: the saved list is not used

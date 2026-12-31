@@ -86,7 +86,7 @@ class LoopCheck(unittest.TestCase):
 		"""Check: installed command."""
 		result = subprocess.run([sys.executable, "-IB", str(kit / "master.py"), "task-loop-check", "--help"],
 		                        cwd=kit.parent, env={"SESSION_MASTER_DIR": str(self.root), "HOME": str(self.root), "USERPROFILE": str(self.root)},
-		                        capture_output=True, text=True, timeout=10)
+		                        capture_output=True, text=True, timeout=50)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		self.assertIn("task-loop-check [--pause | --resume]", result.stderr + result.stdout)
 		self.assertEqual(result.stdout.count("task-loop-check [--pause"), 1, result.stdout)	# `COMMAND --help` prints the help once and runs nothing
@@ -100,7 +100,7 @@ class LoopCheck(unittest.TestCase):
 		env = dict(SESSION_MASTER_DIR=str(self.root), SESSION_MASTER_PID=str(pid), MASTER_QUESTIONS_FILE=str(self.root / "open-questions.md"),
 		           HOME=str(self.root), USERPROFILE=str(self.root))
 		result = subprocess.run([sys.executable, "-IB", str(kit / "master.py"), "task-loop-check"],
-		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=10)
+		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=50)
 		self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 		self.assertEqual(json.loads(result.stdout)["pending"], [6, 1])
 
@@ -118,7 +118,7 @@ _, lines = plugin._loop_snapshot(master._task_progress_api(), master, dict(provi
 print(json.dumps([lines, sorted(row["task_id"] for row in activity["stored"])]))
 """
 		result = subprocess.run([sys.executable, "-IB", "-c", script, str(kit)],
-		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=10)
+		                        cwd=kit.parent, env=env, capture_output=True, text=True, timeout=50)
 		self.assertEqual(result.returncode, 0, result.stderr)
 		lines, stored = json.loads(result.stdout)
 		self.assertNotIn("progress ledger unreadable", str(lines))

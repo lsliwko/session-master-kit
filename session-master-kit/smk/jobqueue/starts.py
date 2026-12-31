@@ -4,6 +4,7 @@ provider. Nothing is started or written here. The service asks at every look and
 An agent row is a job of kind "agent" with the dict `start` (a job without it is an ordinary one, whatever its kind): job, brief, sha, providers, options, follow_up, fence, base, base_id,
 expect, when (the conditions), passed (what stays accepted), held (its own hold), begun (the start that was made), later (the wrapper
 said no: not again before that time), told (what the master was woken for). A reminder is a row of kind "next": it has no room, provider or approval, only conditions and a text."""
+import functools
 import hashlib
 import json
 import os
@@ -614,7 +615,13 @@ OLD_HOLD = "agents-hold.json"	# the one hold of all installations, written by ki
 
 def _hold_name():
 	"""The queue is shared by the user's installations; each has a hold of its own."""
-	return "agents-hold-%s.json" % hashlib.sha1(os.path.realpath(home.STATE).encode()).hexdigest()[:12]
+	return "agents-hold-%s.json" % _state_digest(home.STATE)
+
+
+@functools.lru_cache(maxsize=8)
+def _state_digest(state):
+	"""The short name of the installation whose state folder is STATE, resolved once: it does not move while a process runs."""
+	return hashlib.sha1(os.path.realpath(state).encode()).hexdigest()[:12]
 
 
 def _released_name():

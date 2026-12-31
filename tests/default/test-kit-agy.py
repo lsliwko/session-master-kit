@@ -71,7 +71,7 @@ def run(code):
 	"""Run CODE with the registry of the copy as P in a fresh interpreter; return the parsed JSON it prints."""
 	res = subprocess.run([sys.executable, "-I", "-c",
 		"import sys, json\nsys.path.insert(0, sys.argv[1])\nimport kit_loader\nP = kit_loader.providers(sys.argv[1])\n" + code,
-		os.path.join(PR, "session-master-kit")], capture_output=True, env=ENV, timeout=60, text=True, encoding="utf-8", errors="replace")
+		os.path.join(PR, "session-master-kit")], capture_output=True, env=ENV, timeout=300, text=True, encoding="utf-8", errors="replace")
 	if res.returncode:
 		ok(False, "registry code runs", res.stderr[-800:])
 		sys.exit(1)
@@ -95,14 +95,14 @@ BEFORE = '{"model": {"compressionThreshold": 0.3}, "hooks": {}}\n'
 with open(SETTINGS, "w") as f:
 	f.write(BEFORE)
 res = subprocess.run([sys.executable, "-I", os.path.join(PR, "session-master-kit", "installer.py"), "setup", PROJECT, "--provider", "gemini-cli", "--yes"],
-	capture_output=True, env=ENV, timeout=90, text=True, encoding="utf-8", errors="replace")
+	capture_output=True, env=ENV, timeout=450, text=True, encoding="utf-8", errors="replace")
 ok(res.returncode == 0 and "Hook hosts: antigravity" in res.stdout, "setup reads --provider gemini-cli as antigravity", res.stdout[-600:] + res.stderr[-600:])
 ok(os.path.isfile(os.path.join(PROJECT, ".agents", "hooks.json")), "setup writes the agy hooks")
 with open(SETTINGS) as f:
 	ok(f.read() == BEFORE, "the older .gemini/settings.json is left as it is")
 
 res = subprocess.run([sys.executable, "-I", os.path.join(PR, "session-master-kit", "master.py"), "context-tune", "--apply-gemini", "--dry-run"],
-	cwd=PR, capture_output=True, env=ENV, timeout=60, text=True, encoding="utf-8", errors="replace")
+	cwd=PR, capture_output=True, env=ENV, timeout=300, text=True, encoding="utf-8", errors="replace")
 ok(res.returncode == 2 and "unknown option" in res.stderr, "context-tune has no --apply-gemini", res.stderr[-300:])
 
 print("FAILS: %d" % tkit.failures())

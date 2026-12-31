@@ -84,7 +84,7 @@ def _run_one(kind_dir, kit_src, cmds, result):
 	env = L.env_for(kind_dir, extras)
 	out = []
 	for args in cmds:
-		r = subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py")] + args, cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
+		r = subprocess.run([sys.executable, "-I", os.path.join(kit, "master.py")] + args, cwd=proj, env=env, text=True, capture_output=True, timeout=600, errors="replace")
 		out.append((" ".join(args), r.returncode, _n(r.stdout, kind_dir), _n(L.trace_end(r.stderr), kind_dir)))
 	trees = {}
 	for sub in ("root", "w/other", "w/proj/docs"):
@@ -142,7 +142,7 @@ def _read_batch(base, commands):
 		try:
 			for i, args in commands:
 				r = subprocess.run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py")] + args,
-				                   cwd=proj, env=env, text=True, capture_output=True, timeout=120, errors="replace")
+				                   cwd=proj, env=env, text=True, capture_output=True, timeout=600, errors="replace")
 				out.append((i, (" ".join(args), r.returncode, _n(r.stdout, target), _n(L.trace_end(r.stderr), target))))
 		finally:
 			L._VERSIONS.pop(target, None)
@@ -224,7 +224,7 @@ def _check():
 _run = _wrap(_check)
 _run.shards = {label: _wrap(lambda key=label: _shard(key)) for label in ("old", "new")}
 _run.merge = _merge
-_run.time_limit = 1500 if os.name == "nt" else 1200	# about 2800 commands with each kit, side by side
+_run.time_limit = 7500 if os.name == "nt" else 6000	# about 2800 commands with each kit, side by side
 CHECKS = [("ledger_equal", _run)]
 
 

@@ -15,7 +15,7 @@ import urllib.request
 
 def wait_for_server(origin, previous=None):
 	"""Poll ORIGIN until the dashboard answers (with a server id different from PREVIOUS); return its server id."""
-	for _ in range(100):
+	for _ in range(500):
 		try:
 			with urllib.request.urlopen(origin + "/api/server-id", timeout=1) as response:
 				current = json.load(response)["server_id"]
@@ -32,7 +32,7 @@ def restart(origin, server_id, expected):
 	request = urllib.request.Request(origin + "/api/v2/server/restart", json.dumps({"server_id": server_id}).encode(),
 	                                 {"Content-Type": "application/json", "Origin": origin})
 	try:
-		with urllib.request.urlopen(request, timeout=35) as response:
+		with urllib.request.urlopen(request, timeout=175) as response:
 			status = response.status
 	except urllib.error.HTTPError as error:
 		status = error.code
@@ -43,16 +43,16 @@ def restart(origin, server_id, expected):
 def stop_restarted(project, origin):
 	"""Shut down the replacement process only when it serves this temporary project."""
 	try:
-		with urllib.request.urlopen(origin + "/api/v2/meta", timeout=5) as response:
+		with urllib.request.urlopen(origin + "/api/v2/meta", timeout=25) as response:
 			meta = json.load(response)["data"]
 	except OSError:
 		return
 	assert meta["project_key"] == hashlib.sha256(os.fsencode(os.path.realpath(project))).hexdigest()[:20]
 	request = urllib.request.Request(origin + "/api/v2/server/shutdown", json.dumps({"server_id": meta["server_id"]}).encode(),
 	                                 {"Content-Type": "application/json", "Origin": origin})
-	with urllib.request.urlopen(request, timeout=10) as response:
+	with urllib.request.urlopen(request, timeout=50) as response:
 		assert response.status == 202
-	for _ in range(100):
+	for _ in range(500):
 		try:
 			with urllib.request.urlopen(origin + "/api/server-id", timeout=1):
 				pass
@@ -70,7 +70,7 @@ def wait_for_guard(kit):
 	finally:
 		sys.path.pop(0)
 	path = os.path.realpath(kit / "dashboard.py")
-	for _ in range(300):
+	for _ in range(1500):
 		if not any("server-guard" in (row["cmd"] or "") and platform_compat.names_path(row["cmd"], path)
 		           for row in platform_compat.list_processes()):
 			return
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as project:
 	origin = "http://127.0.0.1:%d" % port
 	command = [sys.executable, "-I", str(script)]
 	for flag in ("--help", "--json", "--once"):	# older servers use --json or --once as a restart check
-		subprocess.run(command + [flag], cwd=project, timeout=60, check=True, stdout=subprocess.DEVNULL)
+		subprocess.run(command + [flag], cwd=project, timeout=300, check=True, stdout=subprocess.DEVNULL)
 	with subprocess.Popen(command + ["--port", str(port)], cwd=project, stderr=subprocess.DEVNULL) as server:
 		try:
 			current = wait_for_server(origin)
@@ -113,11 +113,11 @@ with tempfile.TemporaryDirectory() as project:
 			template.write_text(template.read_text(encoding="utf-8").replace("Reset layout</button>", "Edit loaded</button>"), encoding="utf-8")
 			restart(origin, current, 202)
 			wait_for_server(origin, current)
-			with urllib.request.urlopen(origin + "/", timeout=30) as page:
+			with urllib.request.urlopen(origin + "/", timeout=150) as page:
 				body = page.read()
 			assert b'Edit loaded</button>' in body
 		finally:
 			server.terminate()
-			server.wait(timeout=10)
+			server.wait(timeout=50)
 			stop_restarted(project, origin)
 			wait_for_guard(kit)

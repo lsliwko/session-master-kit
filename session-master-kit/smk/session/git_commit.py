@@ -1,11 +1,15 @@
 """`master.py git-commit`: the master commits the named files of a project and pushes its branch, for a project whose `git` setting is
 "commit". Every check runs before the first file is staged; what is committed is compared with what was checked before the push."""
 import collections
+import contextlib
 import fnmatch
+import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 
 from smk.ledger import access
@@ -21,6 +25,7 @@ UNFINISHED = (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-appl
               ("REVERT_HEAD", "revert"))
 GIT_SECONDS, PUSH_SECONDS, CHECK_SECONDS = 600, 1800, 600
 LOG, LOCK = "git-commit.jsonl", "git-commit.lock"
+COPY = "smk-index-"	# folder in the git folder with the copy of the index; the last commit before the run follows
 LOGIN_FILES = (".env", ".env.*", "auth.json", "*oauth*.json", "*credentials*", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
                "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk")	# compared with the lower-case file name
 SECRETS = (
@@ -34,6 +39,7 @@ SECRETS = (
 # the only GIT_ variables of the caller that git and its hooks get: transport, configuration files and identity
 _USER_VARIABLES = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME",
                    "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+NO_DOWNLOAD = {"GIT_NO_LAZY_FETCH": "1"}
 
 
 def _environment(keep=()):
@@ -76,18 +82,31 @@ class _Repository:
 		if not self.git:
 			raise KitError("git-commit: no git program on PATH")
 		self.env = _environment(_USER_VARIABLES)
+		self.light = False
 
-	def run(self, *args, paths=None, seconds=GIT_SECONDS):
-		"""(exit code, standard output, error output) as bytes; PATHS go to git on standard input."""
+	def set_light(self):
+		"""light.history=true (a clone without old file contents): no git call of this run may download one."""
+		code, out, err = self.run("config", "--local", "--type=bool", "--get", "light.history")
+		if code not in (0, 1):	# 1: not set
+			raise KitError("git-commit: cannot read the setting light.history of %s:\n%s" % (self.folder, _said(err)))
+		self.light = out.strip() == b"true"
+		if self.light:
+			version = self.text("version") or "no version"
+			if [int(n) for n in re.findall(r"\d+", version)[:3]] < [2, 45, 1]:	# before, some reads download in spite of NO_DOWNLOAD
+				raise KitError("git-commit: light.history needs git 2.45.1 or later, this is: " + version)
+			self.env.update(NO_DOWNLOAD)
+
+	def run(self, *args, paths=None, seconds=GIT_SECONDS, data=b""):
+		"""(exit code, standard output, error output) as bytes; PATHS, or DATA, go to git on standard input."""
 		if paths is not None:
 			args += ("--pathspec-from-file=-", "--pathspec-file-nul")
-		data = b"" if paths is None else b"".join(os.fsencode(p) + b"\0" for p in paths)
+			data = b"".join(os.fsencode(p) + b"\0" for p in paths)
 		try:	# a session of its own has no terminal: git and ssh fail instead of asking
 			done = subprocess.run([self.git, *PC.GIT_SAFE, *args], cwd=self.folder, env=self.env, input=data, capture_output=True, timeout=seconds, **PC.detach_kwargs())
 		except (OSError, subprocess.TimeoutExpired) as error:
 			if isinstance(error, subprocess.TimeoutExpired):
 				_ended()
-			return 1, b"", str(error).encode("utf-8", "replace")
+			return -1, b"", str(error).encode("utf-8", "replace")
 		if done.returncode < 0:
 			_ended()
 		return done.returncode, done.stdout, done.stderr
@@ -145,6 +164,11 @@ def _check_state(repo):
 	if branch != DEFAULT_BRANCH:
 		raise KitError("git-commit: the repository is on %s, not on %s" % (branch or "no branch", DEFAULT_BRANCH))
 	git_dir = os.path.join(repo.folder, repo.text("rev-parse", "--git-dir"))
+	for left in glob.glob(os.path.join(glob.escape(git_dir), COPY + "*")):
+		made = _changes(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", os.path.basename(left).split("-")[2], "HEAD")
+		raise KitError("git-commit: an earlier run was killed here. When no git works in this repository, delete %s and, if it is there, index.lock beside it. %s" % (left, (
+			"Its commit was made and the index holds the reverse of it: then run `git reset -q`, which brings the index to the last commit and changes no file."
+			if set(made) & set(_staged(repo, "HEAD")) else "Nothing else: the index is right, a reset would only lose what is staged.")))
 	for name, label in UNFINISHED:
 		if os.path.exists(os.path.join(git_dir, name)):
 			raise KitError("git-commit: the repository is in the middle of: " + label)
@@ -201,8 +225,14 @@ def _check_index(found, files):
 
 
 def _added(repo, before, path, new):
-	"""The lines of the content NEW that the file PATH of commit BEFORE does not have."""
-	_, old, _ = repo.run("cat-file", "blob", "%s:%s" % (before, path))
+	"""(the lines of the content NEW that the file PATH of commit BEFORE does not have, whether that file cannot be read)."""
+	name = "%s:%s" % (before, path)
+	code, old, _ = repo.run("cat-file", "blob", name)
+	lost = 1
+	if code:	# a new file (1), or a content that is not in the repository (0)
+		lost, _, err = repo.run("rev-parse", "--quiet", "--verify", name)
+		if lost not in (0, 1):
+			raise KitError("git-commit: cannot look for %s in the last commit:\n%s" % (path, _said(err)))
 	known = collections.Counter(line.rstrip(b"\r") for line in old.split(b"\n"))	# a new file: no output
 	out = []
 	for line in new.split(b"\n"):
@@ -211,17 +241,23 @@ def _added(repo, before, path, new):
 			known[line] -= 1
 		else:
 			out.append(line)
-	return b"\n".join(out)
+	return b"\n".join(out), lost == 0
+
+
+def _load(before, path):
+	"""How to get the last version of PATH that a light repository does not have."""
+	return "its last version is not in this repository. To load that one file: git cat-file -e " + shlex.quote("%s:%s" % (before, path))
 
 
 def _check_content(repo, before, path, size, read):
-	"""Refuse a too large content and an added password, key or token; READ returns the content."""
+	"""Refuse a too large content and an added password, key or token; READ returns the content. True when the last version cannot be read."""
 	if size > MAX_BYTES:
 		raise KitError("git-commit: %s has %d MB, more than %d MB" % (path, size // (1024 * 1024), MAX_BYTES // (1024 * 1024)))
-	added = _added(repo, before, path, read())
+	added, lost = _added(repo, before, path, read())
 	for label, pattern in SECRETS:
 		if re.search(pattern, added):
-			raise KitError("git-commit: likely %s in the added lines of %s" % (label, path))
+			raise KitError("git-commit: likely %s in the added lines of %s%s" % (label, path, "; old lines count as added: " + _load(before, path) if lost else ""))
+	return lost
 
 
 def _read(full):
@@ -280,7 +316,10 @@ def _check_staged(repo, before, files):
 		code, content, err = repo.run("cat-file", "blob", oid)
 		if size is None or code:
 			raise KitError("git-commit: cannot read what is staged of %s:\n%s" % (path, _said(err)))
-		_check_content(repo, before, path, int(size), lambda: content)
+		if _check_content(repo, before, path, int(size), lambda: content):	# git keeps CRLF only when it can see it in the last version
+			code, out, err = repo.run("ls-files", "--eol", "--", *_literal([path]))
+			if code or re.match(rb"i/lf +w/(crlf|mixed) +attr/(?!-text)", out):
+				raise KitError(("git-commit: git would change the line ends of %s; %s\n%s" % (path, _load(before, path), _said(err))).strip())
 	return staged
 
 
@@ -295,7 +334,7 @@ def _upstream(repo):
 	return remote, merge, before, out.decode("utf-8", "replace").splitlines()
 
 
-def _project_check(key, folder):
+def _project_check(key, repo):
 	"""Run the optional `git_check` command of the project; a failure stops the commit."""
 	command = home.CONFIG.get("git_check") if key == "home" else home.PROJECTS.rows[key].get("git_check")
 	if command is None or command == []:
@@ -303,7 +342,7 @@ def _project_check(key, folder):
 	if not isinstance(command, list) or not all(isinstance(w, str) for w in command) or not command[0].strip():
 		raise KitError("git-commit: git_check of %s is not a list of words" % key)
 	try:
-		done = subprocess.run(command, cwd=folder, env=_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+		done = subprocess.run(command, cwd=repo.folder, env={**_environment(), **(NO_DOWNLOAD if repo.light else {})}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
 		                      stderr=subprocess.STDOUT, timeout=CHECK_SECONDS)
 	except subprocess.TimeoutExpired:
 		raise KitError("git-commit: git_check did not end within %d seconds" % CHECK_SECONDS)
@@ -313,61 +352,92 @@ def _project_check(key, folder):
 		raise KitError("git-commit: git_check failed with exit code %d:\n%s" % (done.returncode, _said(done.stdout)))
 
 
-def _unstage(repo, tree, before, stage, mine):
-	"""Put the index entries that differ from TREE back. After a commit of someone else only those that are still as this run
-	staged them (MINE) and that the commit did not change; the others are named. The work tree is not touched."""
+@contextlib.contextmanager
+def _own_index(repo, before, row):
+	"""Let git work on a copy of the index, in the folder that this returns. The index.lock of git keeps other programs from staging and
+	committing meanwhile. The copy takes the place of the index only when the commit stands: else, and after a kill, the index is as before."""
+	path = repo.text("rev-parse", "--git-path", "index")
+	if not path:
+		raise KitError("git-commit: cannot find the index; nothing is staged")
+	index = os.path.realpath(os.path.join(repo.folder, path))
 	try:
-		now = _staged(repo, tree)
-		head = repo.text("rev-parse", "HEAD")
-		ours = sorted(now)
-		if head != before:
-			theirs = _changes(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", before, head or "")
-			ours = [p for p in ours if p in mine and now[p] == mine[p] and p not in theirs]
-		left = sorted(set(now) - set(ours))
-		if ours and repo.run("reset", "-q", tree, paths=_literal(ours))[0]:
-			left = sorted(now)
-	except KitError:
-		left = stage
-	if left:
-		print("git-commit: WARNING: not unstaged, look at the index before any commit: " + ", ".join(left))
+		os.close(os.open(index + ".lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+	except OSError as error:
+		raise KitError("git-commit: the index is in use; nothing is staged: %s" % error)
+	try:
+		with tempfile.TemporaryDirectory(prefix="%s%s-" % (COPY, before), dir=os.path.dirname(index), ignore_cleanup_errors=True) as folder:
+			own = repo.env["GIT_INDEX_FILE"] = shutil.copy2(index, os.path.join(folder, "index"))	# with its time: git compares it with those of the files
+			try:
+				yield folder
+			finally:
+				repo.env["GIT_INDEX_FILE"] = own
+				head = repo.text("rev-parse", "HEAD")
+				if row["commit"] or head != before and head and not repo.run("diff-index", "--cached", "--quiet", head)[0]:	# or ended after the commit
+					PC.replace_atomic(own, index)
+				elif head != before:
+					print("git-commit: WARNING: the last commit changed during the run, look at the index before any commit")
+				del repo.env["GIT_INDEX_FILE"]
+	except OSError as error:
+		raise KitError("git-commit: NOTHING PUSHED, cannot copy or replace the index: %s%s" % (
+			error, "\nCommit %s stays in the local repository." % row["commit"][:12] if row["commit"] else ""))
+	finally:
+		with contextlib.suppress(FileNotFoundError):
+			os.unlink(index + ".lock")
+
+
+def _make_commit(repo, folder, files, message):
+	"""`git commit` of the index. With a light history it reads a second copy in FOLDER, where all entries but FILES are marked as not in the
+	work tree: git downloads the contents of all others that are missing."""
+	options = []
+	if repo.light:
+		code, out, err = repo.run("ls-files", "-z")
+		if code == 0:
+			repo.env["GIT_INDEX_FILE"] = shutil.copy2(repo.env["GIT_INDEX_FILE"], os.path.join(folder, "marked"))
+			others = b"".join(name + b"\0" for name in out.split(b"\0")[:-1] if os.fsdecode(name) not in files)
+			code, out, err = repo.run("update-index", "--skip-worktree", "-z", "--stdin", data=others)
+		if code:
+			return code, out, err
+		options = ["-c", "sparse.expectFilesOutsideOfPatterns=true"]	# else git takes the marks off files that are there
+	return repo.run(*options, "commit", "-q", "-m", message)	# without paths: the index, not the work tree
 
 
 def _commit(repo, before, files, found, message, row):
-	"""Stage FILES, check what is staged, commit it and compare the commit; return its id. A failure takes back the staging."""
+	"""Stage FILES in a copy of the index, check what is staged, commit it and compare the commit; return its id."""
 	stage = [p for p in files if any(c[1] != " " for c in found[p])]	# the others are staged already
-	tree = repo.text("write-tree")	# the index as it is now
-	if not tree:
-		raise KitError("git-commit: cannot save the index; nothing is staged")
-	mine = {}	# the index entries that this run made
-	try:
+	with _own_index(repo, before, row) as folder:
 		if stage:
 			code, out, err = repo.run("add", "-A", "-f", paths=_literal(stage))	# files as status lists them: -f for tracked ones in ignored folders
-			mine = {p: entry for p, entry in _staged(repo, tree).items() if p in stage}
 			if code:
 				raise KitError("git-commit: staging failed:\n" + _said(out, err))
 		staged = _check_staged(repo, before, files)
-		code, out, err = repo.run("commit", "-q", "-m", message)	# without paths: the index, not the work tree
+		code, out, err = _make_commit(repo, folder, set(files), message)
+		now = _staged(repo, before)
+		note = "\nA hook changed the index, that is not kept: " + _differences(now, staged) if now != staged else ""
 		if code:
-			raise KitError("git-commit: the commit failed:\n" + _said(out, err))
-	except BaseException:
-		_unstage(repo, tree, before, stage, mine)
-		raise
-	after = row["commit"] = repo.text("rev-parse", "HEAD")
-	if not after:
-		raise KitError("git-commit: committed, but the commit cannot be read; nothing pushed")
-	on_top = ((repo.text("rev-list", "--parents", "-n", "1", after) or "").split()[1:] == [before]
-	          and repo.text("symbolic-ref", "--quiet", "--short", "HEAD") == DEFAULT_BRANCH)
-	wrong = "another commit or branch came in between"
-	if on_top:
-		committed = _changes(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", before, after)
-		if committed == staged:
-			return after
-		wrong = "the commit differs in: " + _differences(committed, staged)
-		if not repo.run("update-ref", "refs/heads/" + DEFAULT_BRANCH, before, after)[0]:
-			row["commit"] = None
-			_unstage(repo, tree, before, stage, mine)
-			raise KitError("git-commit: NOTHING PUSHED, %s. The commit is undone; the work tree is as it is now." % wrong)
-	raise KitError("git-commit: NOTHING PUSHED, %s. Commit %s STAYS in the local repository; check it before any push." % (wrong, after[:12]))
+			raise KitError("git-commit: the commit failed:\n" + _said(out, err) + note)
+		after = row["commit"] = repo.text("rev-parse", "HEAD")
+		if not after:
+			raise KitError("git-commit: committed, but the commit cannot be read; nothing pushed")
+		if repo.light:	# the marked copy goes: what a hook changed since the commit into the other one
+			late = _staged(repo, after)
+			if err.strip():	# also a refusal of git to let a hook stage a marked file
+				print("git-commit: git and its hooks said:\n" + _said(err))
+			repo.env["GIT_INDEX_FILE"] = os.path.join(folder, "index")
+			repo.run("update-index", "-z", "--index-info", data=b"".join(os.fsencode("%s %s\t%s\0" % (*entry, p)) for p, entry in late.items()))
+			if _staged(repo, before) != now:
+				print("git-commit: WARNING: what a hook changed is not in the index: " + _differences(_staged(repo, before), now))
+		on_top = ((repo.text("rev-list", "--parents", "-n", "1", after) or "").split()[1:] == [before]
+		          and repo.text("symbolic-ref", "--quiet", "--short", "HEAD") == DEFAULT_BRANCH)
+		wrong = "another commit or branch came in between"
+		if on_top:
+			committed = _changes(repo, "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", before, after)
+			if committed == staged:
+				return after
+			wrong = "the commit differs in: " + _differences(committed, staged)
+			if not repo.run("update-ref", "refs/heads/" + DEFAULT_BRANCH, before, after)[0]:
+				row["commit"] = None
+				raise KitError("git-commit: NOTHING PUSHED, %s. The commit is undone; the work tree is as it is now.%s" % (wrong, note))
+		raise KitError("git-commit: NOTHING PUSHED, %s. Commit %s STAYS in the local repository; check it before any push." % (wrong, after[:12]))
 
 
 def _record(number, key, row):
@@ -395,8 +465,9 @@ def run(number, project, message, paths, dry_run=False, with_earlier=False):
 			raise KitError("git-commit: the message is empty")
 		message = message if message is not None else "T%d: %s" % (number, title)
 		repo = _Repository(home.PROJECT if key == "home" else home.PROJECTS.folder(key))
+		repo.set_light()
 		if not dry_run:
-			_project_check(key, repo.folder)	# may take long: everything about the repository is read after it
+			_project_check(key, repo)	# may take long: everything about the repository is read after it
 		with open(os.path.join(home.STATE, LOCK), "a+") as lock:
 			locking.lock_ex(lock)	# one run at a time
 			_commit_and_push(repo, message, paths, dry_run, with_earlier, row)
@@ -441,7 +512,7 @@ def _commit_and_push(repo, message, paths, dry_run, with_earlier, row):
 		_claimed()
 	except KitError as error:
 		raise KitError("%s\ngit-commit: nothing pushed; commit %s stays in the local repository." % (error, commit[:12]))
-	code, out, err = repo.run("push", "--no-follow-tags", remote, "%s:%s" % (commit, branch), seconds=PUSH_SECONDS)
+	code, out, err = repo.run("push", "--no-follow-tags", *(["--no-thin"] if repo.light else []), remote, "%s:%s" % (commit, branch), seconds=PUSH_SECONDS)
 	if code:
 		raise KitError("git-commit: PUSH FAILED. Commit %s stays in the local repository; nothing is retried or reset. "
 		               "The same command with --with-earlier pushes it.\n%s" % (commit[:12], _said(out, err)))

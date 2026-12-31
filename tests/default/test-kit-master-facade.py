@@ -197,7 +197,7 @@ class Ways(unittest.TestCase):
 	def _sub(self, code, e, env, args):
 		"""Run the interpreter with CODE."""
 		r = subprocess.run([sys.executable, "-I", "-c", code] + list(args), env=e, cwd=env["CLAUDE_PROJECT_DIR"], stdout=subprocess.PIPE,
-		                   stderr=subprocess.PIPE, timeout=120)
+		                   stderr=subprocess.PIPE, timeout=600)
 		return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 	def test_a_main(self):

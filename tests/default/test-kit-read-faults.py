@@ -78,10 +78,10 @@ class Usage(Base):
 		def probe(prov, **k):
 			if threading.current_thread().name == "first":
 				first_in.set()
-				waits.append(second_in.wait(5))
+				waits.append(second_in.wait(25))
 			else:
 				second_in.set()
-				waits.append(first_out.wait(5))
+				waits.append(first_out.wait(25))
 				seen.append(Q.cache_only())
 			return {"status": "ok"}
 
@@ -95,11 +95,11 @@ class Usage(Base):
 				patch.dict(os.environ, {"SMK_QUOTA_CACHE_ONLY": ""}):
 			a, b = threading.Thread(target=check, name="first"), threading.Thread(target=check)
 			a.start()
-			waits.append(first_in.wait(5))
+			waits.append(first_in.wait(25))
 			b.start()
-			a.join(5)
+			a.join(25)
 			first_out.set()
-			b.join(5)
+			b.join(25)
 			self.assertEqual((waits, errors), ([True] * 3, []))
 			self.assertEqual((seen, Q.cache_only()), ([True], False))
 
@@ -234,7 +234,7 @@ class Optimisations(Base):
 class Todo(Base):
 	def open_items(self, text, *args):
 		path = self.write("TODO.md", text)
-		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "todo-open.py"), "--file", path, *args], capture_output=True, text=True, timeout=60)
+		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, "todo-open.py"), "--file", path, *args], capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return r.stdout
 

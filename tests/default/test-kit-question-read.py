@@ -34,6 +34,15 @@ class QuestionRead(unittest.TestCase):
 		cls.client = Client(F.KIT)
 		cls.ledger = cls.client.api.D.M._submod("ledger")
 
+	def setUp(self):
+		"""The writer runs to its end within subprocess.run, which these tests replace. A second notice is no part of them."""
+		from smk.dashboard import actions_questions
+		for name, stand_in in (("_run_writer", lambda argv, payload, env, ticket: subprocess.run(
+				argv, cwd=actions_questions.shared.M.PROJECT, env=env, input=payload, capture_output=True, encoding="utf-8", timeout=actions_questions.WRITE_TIMEOUT)), ("_notice_again", lambda n: None)):
+			p = patch.object(actions_questions, name, stand_in)
+			p.start()
+			self.addCleanup(p.stop)
+
 	def request(self, path, body=None, status=200, method=None):
 		"""Send a request to the dashboard API, assert the status and return the data or error payload."""
 		code, _, raw = self.client.request(method or ("GET" if body is None else "PATCH"), "/api/v2" + path,

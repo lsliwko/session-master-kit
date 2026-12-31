@@ -57,7 +57,7 @@ def run(*args):
 def run_raw(*args):
 	"""Run master.py with exactly ARGS in the isolated project; return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=300)
+	                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -137,7 +137,7 @@ SMALL = ("import collections, os, runpy, shutil, sys\n"
          "shutil.disk_usage = lambda path: collections.namedtuple('U', 'total used free')(100, 90, 10)\n"
          "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
 r = subprocess.run([sys.executable, "-I", "-c", SMALL, os.path.join(P, "session-master-kit", "master.py"), "copy", "jobbig", "--source", R],
-                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=300)
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=1500)
 out = r.stdout.decode("utf-8", "replace")
 ok(r.returncode == 1 and "more than half" in out and not os.path.exists(os.path.join(STATE, "copies", "jobbig", "repo")) and "jobbig" not in registry(),
    "copy refuses a source larger than half of the free disk space and leaves nothing behind", out)

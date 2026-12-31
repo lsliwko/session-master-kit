@@ -73,7 +73,7 @@ class Gate(unittest.TestCase):
 	def run_probe(self, name, *args, **env):
 		"""(exit code, stdout, stderr) of the probe NAME started with `-I -B -X utf8` and the environment plus ENV."""
 		r = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", os.path.join(self.kit, name)] + list(args), stdout=subprocess.PIPE,
-		                   stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(self.env, **env), timeout=60)
+		                   stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(self.env, **env), timeout=300)
 		return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 	def python_state(self):
@@ -142,12 +142,12 @@ class OldInterpreter(unittest.TestCase):
 		old = "/usr/bin/python3"
 		if os.name == "nt" or not os.path.isfile(old):
 			self.skipTest("no " + old)
-		r = subprocess.run([old, "-I", "-c", "import sys; print(sys.version_info < (3, 12))"], stdout=subprocess.PIPE, timeout=30)
+		r = subprocess.run([old, "-I", "-c", "import sys; print(sys.version_info < (3, 12))"], stdout=subprocess.PIPE, timeout=150)
 		if r.stdout.strip() != b"True":
 			self.skipTest(old + " is Python 3.12 or newer")
 		env = {"PATH": "/usr/bin:/bin", "HOME": tempfile.gettempdir(), "SESSION_MASTER_PYTHON": sys.executable}
 		r = subprocess.run([old, "-I", tkit.kit_path("master.py"), "version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-		                   stdin=subprocess.DEVNULL, env=env, timeout=60)
+		                   stdin=subprocess.DEVNULL, env=env, timeout=300)
 		with open(os.path.join(tkit.KIT, "VERSION"), encoding="utf-8") as f:
 			version = f.read().strip()
 		self.assertEqual(r.returncode, 0, r.stderr)

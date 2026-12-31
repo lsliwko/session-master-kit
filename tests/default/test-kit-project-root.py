@@ -44,7 +44,7 @@ class ProjectRootTests(unittest.TestCase):
     def run_python(self, *args, cwd=None, **overrides):
         """Run a kit entry point with the test's temporary HOME, USERPROFILE, and state."""
         return subprocess.run([sys.executable, "-I", "-X", "utf8", *map(str, args)], cwd=cwd or self.start,
-                              env={**self.env, **overrides}, capture_output=True, encoding="utf-8", timeout=30)
+                              env={**self.env, **overrides}, capture_output=True, encoding="utf-8", timeout=150)
 
     def index_root(self, db):
         """Read the indexed root from a database in the test state folder."""

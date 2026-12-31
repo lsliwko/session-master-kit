@@ -2,6 +2,7 @@
 from collections import Counter
 import re
 
+from smk.base import timefmt
 from smk.base.choices import BUTTON
 from smk.dashboard import shared
 from smk.dashboard import snapshot_cache
@@ -263,14 +264,25 @@ def _news(thread):
 	return {"notice": True} if thread["messages"][-1].get("notice") and "merged_into" not in thread else {}
 
 
+def _asked(asked, thread):
+	"""ASKED, the days of a list row, with the time of the last change of THREAD in place of the last day: its status, a message, a note, a
+	script result, an edited text or asking again. `status_at` stays the time of the status alone, because the list is sorted by it."""
+	times = [thread["status_at"], thread.get("edited_at"), thread.get("asked_at"), *(m["time"] for name in ("messages", "script_lines") for m in thread.get(name, ())[-1:])]
+	at = max((t for t in times if t), key=lambda t: timefmt.parse_local(t) or 0, default="")
+	if len(at) <= 10:	# older records hold a day only
+		return asked
+	first, _, last = asked.partition(" (last: ")
+	return f"{first} (last: {at})" if last else at
+
+
 def question_rank(row, read):
 	"""The class of a list ROW with the read receipt READ; the page sorts by it, then by `status_at`, newest first.
-	1 an unread master reply (green button), 2 to be answered by the user (blue button), 3 unread, 4 read,
-	5 the user wrote or answered and the master has not handled it, 6 closed."""
+	1 an unread master reply (green button), 2 to be answered by the user (blue button), 3 unread,
+	4 the user wrote or answered and the master has not handled it, 5 read, 6 closed."""
 	turn = row["turn"]
 	# The row shows "Waiting for master" unless the user is asked again or the master has replied.
 	if row["answer_handled"] is False and not (turn in ("answered", "closed") and row["master_replied"]):
-		return 5
+		return 4
 	if row.get("notice") and read is not True:	# an unread task message
 		return 1
 	reply = turn == "answered" or (turn == "author" and row["master_replied"] and not row.get("approval"))
@@ -281,8 +293,8 @@ def question_rank(row, read):
 	if turn == "closed":
 		return 6
 	if turn == "master" and row["answer_handled"] is None:
-		return 5
-	return 3 if read is False else 4
+		return 4
+	return 3 if read is False else 5
 
 
 def _ranked(row):
@@ -300,14 +312,17 @@ def _collect_questions_detail(dependencies=None):
 	ledger = shared.ledger
 	opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True, include_exports=True)
 	can_bookmark = ledger.ledger_mode()
-	impacts = ledger.question_task_waits(dependencies)
+	if dependencies is None:	# the open questions alone: no replay of all tasks
+		impacts = {n: found[n] for n in map(ledger.q_num, opn_q) for found in [ledger.question_task_waits(only=n)] if n in found}
+	else:
+		impacts = ledger.question_task_waits(dependencies)
 	links = _question_task_links()
 	for block in sorted(opn_q, key=shared.ledger.q_num):
 		first = block.splitlines()[0] if block else ""
 		open_questions.append(first.replace("### ", "", 1))
 		thread = threads[shared.ledger.q_num(block)]
 		questions_detail.append(_ranked(dict(_question_detail(block, impacts.get(shared.ledger.q_num(block), ()), links),
-		                             **offered(thread), starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
+		                             **offered(thread), asked=_asked(shared.ledger.q_field(block, "Asked"), thread), starter=thread["starter"], turn="author", master_replied=thread.get("master_replied", False),
 		                             author_wrote=thread["author_wrote"], status_at=thread["status_at"],
 		                             **({"merged_into": thread["merged_into"]} if "merged_into" in thread else {}),
 		              **({"reply_at": thread["messages"][-1]["time"]} if thread.get("master_replied") else {}),
@@ -336,7 +351,7 @@ def _collect_questions_detail(dependencies=None):
 		              "can_bookmark": can_bookmark and "merged_into" not in thread, "bookmarked": thread["bookmarked"], "exchange_count": thread["exchange_count"],
 		              "status_at": thread["status_at"],
 		              **_news(thread),
-		              "revision": thread["revision"], "asked": thread["messages"][-1]["time"][:10]}))
+		              "revision": thread["revision"], "asked": _asked(thread["messages"][-1]["time"][:10], thread)}))
 	return open_questions, questions_detail, other
 
 

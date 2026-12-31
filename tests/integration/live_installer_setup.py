@@ -37,7 +37,7 @@ def project(name):
 def setup(proj, *args, stdin=""):
 	"""Run `installer.py setup PROJ ARGS` (provider claude); return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", str(INSTALLER), "setup", str(proj), "--provider", "claude", *args], input=stdin.encode(),
-	                   capture_output=True, env=ENV, timeout=180)
+	                   capture_output=True, env=ENV, timeout=900)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -77,7 +77,7 @@ ok(len(bk) == 1 and bk[0].read_bytes() == orig, "exactly one backup, byte-identi
 ok((P1 / "session-master-kit" / "master.py").is_file() and (P1 / "session-master-kit" / "VERSION").is_file(), "kit files installed into the project path with spaces and Unicode")
 kit_version = (KIT / "VERSION").read_text().strip()
 ok((P1 / "session-master-kit" / "VERSION").read_text().strip() == kit_version, "installed VERSION matches the kit")
-r = subprocess.run([sys.executable, "-I", str(INSTALLER), "--drift", str(P1)], capture_output=True, env=ENV, timeout=60)
+r = subprocess.run([sys.executable, "-I", str(INSTALLER), "--drift", str(P1)], capture_output=True, env=ENV, timeout=300)
 ok(r.returncode == 0, "--drift reports the fresh install as identical: " + r.stdout.decode()[:200])
 
 # ---- 2. repeat run: idempotent
@@ -155,7 +155,7 @@ code = ("import os,sys,importlib.util\n"
         "n=[0]\nreal=os.replace\n"
         "def die(a,b):\n n[0]+=1\n if n[0]>12: os._exit(9)\n real(a,b)\n"
         "os.replace=die\nsys.exit(m.cli())\n") % (str(P8), str(INSTALLER))
-r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, env=ENV, timeout=180)
+r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, env=ENV, timeout=900)
 ok(r.returncode == 9, f"installer killed after 12 file replacements (exit {r.returncode})")
 payload = [p_ for p_ in (P8 / "session-master-kit").rglob("*") if p_.is_file()]
 ok(0 < len(payload) < len(inst.kit_payload(str(KIT))) + 50, "half-finished install has some files")
@@ -164,7 +164,7 @@ ok(temps and not any(".tmp" in q.name for q in payload), "the kill left its temp
 ok(not (P8 / ".claude" / "settings.json").exists(), "killed before the hooks step: no settings.json written")
 rc, out = setup(P8, "--yes")
 ok(rc == 0 and (P8 / ".claude" / "settings.json").is_file(), "rerun after the kill completes: " + out[-150:].strip())
-r = subprocess.run([sys.executable, "-I", str(INSTALLER), "--drift", str(P8)], capture_output=True, env=ENV, timeout=60)
+r = subprocess.run([sys.executable, "-I", str(INSTALLER), "--drift", str(P8)], capture_output=True, env=ENV, timeout=300)
 leftovers = [l for l in r.stdout.decode().splitlines() if l.startswith("  ")]
 ok(r.returncode == 0 and not leftovers, "after the rerun the install matches the kit, stray temporary files are gone: " + "; ".join(leftovers[:3]))
 

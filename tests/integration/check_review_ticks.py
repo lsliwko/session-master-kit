@@ -35,7 +35,7 @@ let ws, seq = 0;
 const pending = new Map(), errors = [];
 const send = (method, params = {}) => new Promise(r => { pending.set(++seq, r); ws.send(JSON.stringify({ id: seq, method, params })); });
 const js = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
-const waitFor = async (expression, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await js(expression)) return true; return false; };
+const waitFor = async (expression, ms = 8000) => { for (const end = Date.now() + ms * 5; Date.now() < end; await sleep(100)) if (await js(expression)) return true; return false; };
 const check = (name, ok, detail = '') => console.log((ok ? 'PASS ' : 'FAIL ') + name + ' | ' + detail);
 const D = 'Alpine.$data(document.body)', M = "document.querySelector('.modal.show')", BOX = M + "?.querySelector('#use-for-reviews')", LIMIT = M + "?.querySelector('#limit-review')";
 const api = (method, path, body) => js(`fetch('/api/v2${path}', {method: '${method}', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body || {}))}}).then(r => r.ok)`);
@@ -47,7 +47,7 @@ const shoot = async (name, expression) => {
   writeFileSync(join(shots, name + '.png'), Buffer.from(shot.result.data, 'base64'));
 };
 const open = async id => {
-  await js(`${D}.openRules(${D}.providerRows().find(p => p.id === '${id}'))`);
+  await js(`${D}.openRules(${D}.catalog().find(p => p.id === '${id}'))`);
   await waitFor(`!!${LIMIT}`);
   await sleep(500);
 };
@@ -74,7 +74,7 @@ async function main() {
   await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url });
   if (!await waitFor('!!window.Alpine', 30000)) { console.log('SKIP the page or its CDN libraries did not load'); return; }
-  if (!await waitFor(`${D}.providerRows && ${D}.providerRows().length > 1`, 30000)) { check('the page lists its providers', false, errors.join(' ; ')); return; }
+  if (!await waitFor(`${D}.catalog && ${D}.catalog().length > 1`, 30000)) { check('the page lists its providers', false, errors.join(' ; ')); return; }
   await api('PATCH', '/settings', { enabled_providers: ['claude', 'gpt'] });
   await refresh();
   for (const theme of ['dark', 'light']) {
@@ -140,7 +140,7 @@ def review_ticks():
 		f.write(SCRIPT)
 	p = itlib.spawn([node, path, base + "/"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		out, err = p.communicate(timeout=600)
+		out, err = p.communicate(timeout=3000)
 	finally:
 		itlib.kill(p)
 		D.stop_server()

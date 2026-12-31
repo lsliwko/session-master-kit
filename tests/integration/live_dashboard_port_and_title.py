@@ -34,7 +34,7 @@ def env():
 	return e
 
 
-def run(script, *argv, cwd=None, extra=None, timeout=120):
+def run(script, *argv, cwd=None, extra=None, timeout=600):
 	"""Run python SCRIPT with ARGV; return (exit code, stdout + stderr)."""
 	e = env()
 	e.update(extra or {})
@@ -68,14 +68,14 @@ def check_dashboard(proj):
 	threading.Thread(target=srv.serve_forever, daemon=True).start()
 	port = srv.server_address[1]
 	try:
-		code, out = run(proj / "session-master-kit" / "dashboard.py", "--port", str(port), cwd=proj, extra={"SESSION_MASTER_DASHBOARD_BIND_WAIT": "0.3"}, timeout=60)
+		code, out = run(proj / "session-master-kit" / "dashboard.py", "--port", str(port), cwd=proj, extra={"SESSION_MASTER_DASHBOARD_BIND_WAIT": "0.3"}, timeout=300)
 		ok(code == 1 and "held by the dashboard of project other-proj" in out, "port in use: names the project that holds it (%r)" % out[-120:])
 	finally:
 		srv.shutdown()
 	with socket.socket() as s:	# a port held by something that is no dashboard
 		s.bind(("127.0.0.1", 0))
 		s.listen(1)
-		code, out = run(proj / "session-master-kit" / "dashboard.py", "--port", str(s.getsockname()[1]), cwd=proj, extra={"SESSION_MASTER_DASHBOARD_BIND_WAIT": "0.3"}, timeout=60)
+		code, out = run(proj / "session-master-kit" / "dashboard.py", "--port", str(s.getsockname()[1]), cwd=proj, extra={"SESSION_MASTER_DASHBOARD_BIND_WAIT": "0.3"}, timeout=300)
 		ok(code == 1 and "already in use" in out and "held by" not in out, "port held by another program: the old text only")
 	port = free_port()
 	e = env()
@@ -83,7 +83,7 @@ def check_dashboard(proj):
 	                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	try:
 		page = None
-		for _ in range(60):
+		for _ in range(300):
 			try:
 				page = urllib.request.urlopen("http://127.0.0.1:%d/v2/dashboard" % port, timeout=2).read().decode("utf-8")
 				break

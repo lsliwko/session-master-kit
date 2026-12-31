@@ -2414,7 +2414,7 @@ def register(api):
 		was made by a loop that was killed before it wrote, and is not made again."""
 		M = _main()
 		entry = {"ts": datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="seconds"), "from": "task-loop", "pid": os.getpid(),
-		         "text": text, "project_id": project_id or "home"}
+		         "text": str(text), "project_id": project_id or "home"}
 		if record:
 			try:
 				stamp = os.stat(record).st_mtime_ns

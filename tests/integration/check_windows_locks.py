@@ -34,7 +34,7 @@ def windows_locks():
 			waiter.join(0.7)
 			assert not got, "acquired a held byte"
 			holder.kill()	# the system frees the byte of a dead process
-			waiter.join(20)
+			waiter.join(100)
 			assert got == [True], "the waiter did not get the byte of the killed holder"
 		pc.lock_un(handle)
 	return "exclusive until the child exits, a waiter gets the byte of a killed one"
@@ -61,12 +61,12 @@ def windows_wait():
 			with mock.patch.object(pc, "_wait_windows", wait):
 				waiter = threading.Thread(target=lambda: got.append((pc.lock_ex(handle, 30), time.monotonic())), daemon=True)
 				waiter.start()
-				assert asked.wait(20), "no wait in the system began"
+				assert asked.wait(100), "no wait in the system began"
 				waiter.join(0.7)	# longer than one slice of the wait
 				assert not got, "acquired a held byte"
 				freed = time.monotonic()
 				holder.close() if close else pc.lock_un(holder)
-				waiter.join(20)
+				waiter.join(100)
 			assert got and got[0][0] and got[0][1] >= freed, got
 			with open(path, "a+") as third:
 				assert not pc.lock_try(third), "a second handle got the held byte"

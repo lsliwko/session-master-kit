@@ -42,7 +42,7 @@ def project(name, md=False):
 def run(P, env, *args):
 	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -95,7 +95,7 @@ with patch.object(store, "ts_now", return_value="2026-01-01T00:00:00+00:00"):
 batch_file = os.path.join(T, "batch.jsonl")
 open(batch_file, "w", encoding="utf-8").close()
 subprocess.run([sys.executable, "-I", "-c", batch_code, os.path.join(PR, "session-master-kit")],
-               cwd=PR, env=dict(ER, MASTER_LEDGER_FILE=batch_file), check=True, timeout=120)
+               cwd=PR, env=dict(ER, MASTER_LEDGER_FILE=batch_file), check=True, timeout=600)
 batch_ids = [e["batch"] for e in events(batch_file)]
 ok(batch_ids[:2] == ["first", "first"] and batch_ids[2] != "first", "one session shares a batch through 20 seconds and starts another at 21")
 
@@ -118,7 +118,7 @@ tkit.drop_ledger_database(state=S2)	# the rewritten file holds other events than
 with open(os.path.join(P2, "session-master-kit", "session-master-config.json"), "w", encoding="utf-8") as f:
 	json.dump({"state_dir": S2, "tooling": {"ledger_file": L2, "questions_file": Q2F, "tasks_file": T2F}}, f)
 upgrade = subprocess.run([sys.executable, "-I", os.path.join(SRC, "session-master-kit", "master.py"), "install", P2],
-                         cwd=SRC, env=E2, capture_output=True, text=True, timeout=120)
+                         cwd=SRC, env=E2, capture_output=True, text=True, timeout=600)
 ok(upgrade.returncode == 0 and "Converted" in upgrade.stdout, "automatic upgrade of unversioned ledger lines: " + upgrade.stderr)
 rc, out, err = run(P2, E2, "t-list")
 ok(rc == 0 and "T3 [doing: more (2026-01-08)]" in out and "tokens" not in out.split("T3 ")[1] and "WARNING" not in err, "old ledger lines (no offset, no kit) load after upgrade")

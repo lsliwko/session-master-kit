@@ -64,7 +64,7 @@ class SearchCopy(unittest.TestCase):
 		if prefix:
 			env["SESSION_MASTER_SEARCH_PREFIX"] = prefix
 		r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), cwd=self.proj, env=env,
-		                   capture_output=True, text=True, timeout=60)
+		                   capture_output=True, text=True, timeout=300)
 		self.assertIn(r.returncode, code, r.stdout + r.stderr)	# 1 = nothing found
 		return r.stdout, r.stderr
 

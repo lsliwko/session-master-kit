@@ -22,9 +22,23 @@ STALE_S = 900
 _BUSY = threading.Lock()
 
 
+_SIZES = {}	# file -> (its identity, size and times, private bytes): a folder read again asks only about the files that changed
+_SIZES_MOST = 200000
+
+
 def _size(entry):
 	st = entry.stat(follow_symlinks=False)
-	return PC.private_bytes(entry.path, st) if st.st_nlink <= 1 else 0
+	if st.st_nlink > 1:
+		return 0
+	stamp = st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+	known = _SIZES.get(entry.path)
+	if known and known[0] == stamp:
+		return known[1]
+	if len(_SIZES) >= _SIZES_MOST:
+		_SIZES.clear()
+	size = PC.private_bytes(entry.path, st)
+	_SIZES[entry.path] = stamp, size
+	return size
 
 
 def folder_bytes(top, old, new, now):
@@ -87,6 +101,8 @@ def scan(full=False):
 	that grew does not change the time stamp of its folder."""
 	now, last = time.time(), read()
 	full = full or now - (last.get("full") or 0) > FULL_S
+	if full:
+		_SIZES.clear()	# a clone takes bytes from a file without changing it
 	old = {} if full else last.get("folders") or {}
 	new, projects = {}, {}
 	keys = {os.path.join(root, folders.TEMP): key for key, root in _projects().items()}

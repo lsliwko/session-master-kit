@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from smk.base.errors import KitError
 
 _read_scope = ContextVar("ledger_read_scope", default={})
+question_settled = ContextVar("question_settled", default=None)
 _posts = ContextVar("ledger_answer_posts", default=None)	# Q681 3: the inbox posts of one author answer, sent as one message
 _resolver = None
 _loader = None
@@ -138,7 +139,15 @@ def one_post():
 	try:
 		yield
 	finally:
+		send_posts()
 		_posts.reset(token)
+
+
+def send_posts():
+	"""Send what `one_post` has collected so far; later posts of the scope make a second message."""
+	box = _posts.get() or []
+	token = _posts.set(None)
+	try:
 		groups = {}
 		for p in box:
 			groups.setdefault(p["project_id"], []).append(p)
@@ -150,6 +159,17 @@ def one_post():
 				           answer_id=next((p["answer_id"] for p in posts if p["answer_id"]), None))
 			except (OSError, KitError) as ex:
 				print(f"Answer saved. Inbox notification unavailable: {ex}", file=sys.stderr)
+	finally:
+		box.clear()
+		_posts.reset(token)
+
+
+def settled():
+	"""The message is saved, its result printed and the master told: a waiting page is answered now, the lists follow."""
+	tell = question_settled.get()
+	if tell:
+		send_posts()
+		tell()
 
 
 def collect_post(sender, text, quiet, project_id, answer_id):

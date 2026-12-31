@@ -39,7 +39,7 @@ ok = tkit.ok
 def run(*args, stdin=None, env=None):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", M] + list(args), input=stdin.encode() if stdin is not None else None,
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -242,7 +242,7 @@ os.remove(os.path.join(PD, "g_badon.py"))
 # ---- sqlite ----
 pr = [subprocess.Popen([sys.executable, "-I", M, "sq-write", w, "150"], env=ENV, cwd=P, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
       for w in ("p1", "p2")]
-errs = [p.communicate(timeout=120)[1].decode() for p in pr]
+errs = [p.communicate(timeout=600)[1].decode() for p in pr]
 ok(all(p.returncode == 0 for p in pr), "api.sqlite: two processes write concurrently without errors %s" % [x[:200] for x in errs if x])
 rc, out, err = run("sq-info")
 ok("count=300" in out, "api.sqlite: all 300 rows of both writers present")

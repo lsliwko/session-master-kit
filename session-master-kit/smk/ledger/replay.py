@@ -36,11 +36,8 @@ def question_threads(events):
 		elif action == "script_result":	# a line of its own: no turn, no revision
 			threads[n].setdefault("script_lines", []).append({"side": "script", "time": ev.get("ts", ""), "text": ev.get("text", "")})
 			continue
-		elif action == "handled":	# no turn, no revision: only the status changes
-			threads[n]["status_at"] = ev.get("ts") or threads[n].get("status_at", "")
-			continue
-		elif action == "notice":
-			item_facts.add_notice(threads[n], ev)
+		elif action in ("handled", "asked", "merge", "notice"):
+			item_facts.aside(threads[n], ev, order)
 			continue
 		elif action not in ("set", "edit", "reply", "followup", "answer", "superseded", "reopen", "close", "continuous"):
 			continue
@@ -135,6 +132,7 @@ def question_threads(events):
 		if action == "followup" and thread["starter"] == "master":
 			message["followup"] = True	# talk about the question, not a decision
 		thread["messages"].append(message)
+		thread["master_order"] = order if side == "master" else thread.get("master_order", -1)
 		item_facts.written(thread, message, ev.get("revision", thread["revision"]))
 		if side == "author" and not ev.get("closure"):	# smk.ledger.seen
 			thread.setdefault("author_marks", []).append((ev.get("revision", thread["revision"]), len(thread["messages"]) - 1))

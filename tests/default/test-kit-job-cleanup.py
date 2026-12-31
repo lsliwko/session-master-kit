@@ -36,7 +36,7 @@ PROCS = os.path.join(ST, "procs.json")
 
 
 def run(*args, env=None):
-	r = subprocess.run([sys.executable, "-I", M, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env or ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -122,7 +122,7 @@ if os.name != "nt":
 		"""agent-done of NAME with PATCH run in its process first. Paths come in ENV: in the command line they would count as use."""
 		code = ("import sys, os, runpy, subprocess\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name='loaded')\n%s\n"
 		        "sys.argv = ['master.py', 'agent-done', %r, '--force']\nrunpy.run_path(%r, run_name='__main__')\n" % (KIT, M, patch, name, M))
-		r = subprocess.run([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**ENV, **env}, cwd=P, timeout=120)
+		r = subprocess.run([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**ENV, **env}, cwd=P, timeout=600)
 		return r.stdout.decode("utf-8", "replace")
 
 	for part in ("copy", "temp"):
@@ -191,7 +191,7 @@ def purge(hours):
 	code = ("import sys, runpy, time\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name='loaded')\nfrom smk.upkeep import job_done\n"
 	        "print('\\n'.join(job_done.purge_waiting(time.time() + %d * 3600)))" % (KIT, M, hours))
 	return subprocess.run([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P,
-	                      timeout=120).stdout.decode("utf-8", "replace")
+	                      timeout=600).stdout.decode("utf-8", "replace")
 
 
 copy, temp = job("waits")

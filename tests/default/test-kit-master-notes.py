@@ -38,7 +38,7 @@ def check(condition, label, out="", err=""):
 def run(*args, env=None, data=None):
 	"""Run master.py ARGS in the project; return (exit code, stdout, stderr)."""
 	p = subprocess.run([sys.executable, "-I", str(PROJECT / "session-master-kit" / "master.py"), *args],
-	                   cwd=PROJECT, env=env or ENV, input=data, text=True, capture_output=True, timeout=45)
+	                   cwd=PROJECT, env=env or ENV, input=data, text=True, capture_output=True, timeout=225)
 	return p.returncode, p.stdout, p.stderr
 
 
@@ -111,7 +111,7 @@ for n in range(4):
 	                              "--master", MASTER_NAME, "--title", "Concurrent %d" % n,
 	                              "--details", "Concurrent append validates cross-process ID allocation."],
 	                             cwd=PROJECT, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-results = [p.communicate(timeout=45) for p in procs]
+results = [p.communicate(timeout=225) for p in procs]
 all_rows = [json.loads(line) for line in NOTES.read_text(encoding="utf-8").splitlines()]
 add_ids = [row["note_id"] for row in all_rows if row.get("event") == "add"]
 check(all(p.returncode == 0 for p in procs) and len(add_ids) == len(set(add_ids)) and len(add_ids) == 7,
@@ -167,7 +167,7 @@ try:
 	        "q-promote", "QREQ-0003", "--provider", "cline", "--master", "cline-agent", env=other_env)
 finally:
 	other.terminate()
-	other.wait(timeout=5)
+	other.wait(timeout=25)
 
 rc, out, err = run("q-requests", "--all")
 check(rc == 0 and "QREQ-0001 [promoted]" in out and "QREQ-0002 [dismissed]" in out

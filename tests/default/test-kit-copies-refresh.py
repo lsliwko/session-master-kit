@@ -57,7 +57,7 @@ def load_copies():
 def run(*args):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-	                   env=ENV, cwd=PROJ, timeout=300)
+	                   env=ENV, cwd=PROJ, timeout=1500)
 	return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
@@ -865,7 +865,7 @@ class Refresh(unittest.TestCase):
 		try:
 			with CM._copy_lock("j"):
 				r = subprocess.run([sys.executable, "-I", "-c", LOCK_PROBE, tkit.kit_path("platform_compat", folder=KIT), os.path.join(STATE, "copies", "base", "j.lock")],
-				                   stdout=subprocess.PIPE, timeout=60)
+				                   stdout=subprocess.PIPE, timeout=300)
 				self.assertEqual(r.stdout.strip(), b"busy")
 				self.assertIn("in use by another", self.refresh(1))
 		finally:

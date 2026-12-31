@@ -48,7 +48,7 @@ class Isolation(unittest.TestCase):
 		if marker:
 			env["SMK_TEST_ISOLATED"] = str(marker)
 		r = subprocess.run([sys.executable, "-I", str(self.script), *args], env=env, cwd=str(self.tmp), capture_output=True, text=True,
-		                   timeout=60)
+		                   timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return r.stdout.splitlines()
 

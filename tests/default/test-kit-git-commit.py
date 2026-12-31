@@ -52,14 +52,22 @@ def entry(name, content=None, mode="100644"):
 def plain(names):
 	assert all(n.startswith(":(literal)") for n in names), names
 	return [n[10:] for n in names]
+if args[0] == "config":	# also read before git_check: the repository starts after it
+	out(state["config"][args[2]] + "\n") if args[2] in state["config"] else fail()
+index = os.environ.get("GIT_INDEX_FILE") or os.path.join(state["git_dir"], "index")
 def keep():
 	with open(os.environ["FAKE_GIT"] + ".run", "w", encoding="utf-8") as f:
 		json.dump(run, f)
+	os.makedirs(os.path.dirname(index), exist_ok=True)
+	with open(index, "w", encoding="utf-8") as f:
+		json.dump(run["index"], f)
 try:
 	with open(os.environ["FAKE_GIT"] + ".run", encoding="utf-8") as f:
 		run = json.load(f)
+	with open(index, encoding="utf-8") as f:
+		run["index"] = json.load(f)
 except FileNotFoundError:
-	run = dict(index={}, saved={}, committed={}, blobs={}, head=state["before"], branch=state["branch"], parent=None)
+	run = dict(index={}, committed={}, blobs={}, head=state["before"], branch=state["branch"], parent=None)
 	for row in state["status"]:
 		if row[0] not in " ?":
 			run["index"][row[3:]] = entry(row[3:])
@@ -71,11 +79,13 @@ if cmd == "rev-parse":
 		out(state["top"] + "\n")
 	if args[1] == "--git-dir":
 		out(state["git_dir"] + "\n")
+	if args[1] == "--git-path":
+		out(os.path.join(state["git_dir"], args[2]) + "\n") if state["index_rc"] == 0 else fail()
+	if args[1] == "--quiet":
+		sys.exit(state["name_rc"])
 	out(run["head"] + "\n")
 if cmd == "symbolic-ref":
 	out(run["branch"] + "\n") if run["branch"] else fail()
-if cmd == "config":
-	out(state["config"][args[2]] + "\n") if args[2] in state["config"] else fail()
 if cmd == "log":
 	out("".join(row + "\n" for row in state["ahead"])) if state["log_rc"] == 0 else fail()
 if cmd == "status":
@@ -92,27 +102,20 @@ if cmd == "cat-file":
 		fail(1, "blob is lost")
 	sys.stdout.buffer.write(run["blobs"][args[2]].encode("latin-1"))
 	sys.exit(0)
-if cmd == "write-tree":
-	run["saved"] = dict(run["index"])
-	keep()
-	out(state["tree"] + "\n") if state["tree"] else fail()
 if cmd in ("diff-index", "diff-tree"):
-	tree = args[-1] == state["tree"] and cmd == "diff-index"
-	if state["tree_diff_rc" if tree else cmd + "_rc"]:
+	if state[cmd + "_rc"]:
 		fail(1, "no diff")
-	now = run["committed"] if cmd == "diff-tree" else run["index"]
-	base = run["saved"] if tree else {}
-	for name in sorted({*now, *base}):
-		if now.get(name) != base.get(name):
-			mode, oid = now.get(name) or ["000000", "0" * 40]
-			sys.stdout.write(":100644 %s %s %s M\0%s\0" % (mode, "1" * 40, oid, name))
+	if "--quiet" in args:
+		sys.exit(1 if run["index"] else 0)
+	for name, (mode, oid) in sorted((run["committed"] if cmd == "diff-tree" else run["index"]).items()):
+		sys.stdout.write(":100644 %s %s %s M\0%s\0" % (mode, "1" * 40, oid, name))
 	sys.exit(0)
 if cmd == "rev-list":
 	out("%s %s\n" % (args[-1], run["parent"]))
 if cmd == "update-ref":
 	if state["update_rc"] or run["head"] != args[3]:
 		fail(1, "cannot lock ref")
-	run["head"], run["index"] = args[2], dict(run["committed"])
+	run["head"] = args[2]
 	keep()
 	sys.exit(0)
 if cmd == state["kill"]:
@@ -127,7 +130,6 @@ if cmd == "add":
 		run["index"][name] = entry(name, content)
 	if state["moves"]:
 		run["head"] = state["sha"]
-		run["committed"] = {name: run["index"].get(name, ["100644", "2" * 40]) for name in state["theirs"]}
 	for name, mode in state["late_mode"].items():
 		run["index"][name][0] = mode
 	for name in state["late_drop"]:
@@ -139,8 +141,6 @@ if cmd == "add":
 if cmd == "commit":
 	for name, content in state["hook"].items():
 		run["index"][name] = entry(name, content)
-	for name, content in state["hand"].items():
-		run["index"][name] = entry(name, content)
 	if state["commit_rc"]:
 		keep()
 		fail(state["commit_rc"], "commit was rejected")
@@ -150,16 +150,6 @@ if cmd == "commit":
 	run["parent"], run["head"], run["index"] = state["parent"] or run["head"], state["sha"], {}
 	run["branch"] = state["branch_after"] or run["branch"]
 	keep()
-	sys.exit(0)
-if cmd == "reset":
-	for name in plain(data):
-		if name in run["saved"]:
-			run["index"][name] = run["saved"][name]
-		else:
-			run["index"].pop(name, None)
-	keep()
-	if state["reset_rc"]:
-		fail(state["reset_rc"], "reset was rejected")
 	sys.exit(0)
 if cmd == "push":
 	time.sleep(state["push_seconds"])
@@ -262,9 +252,9 @@ class FakeGit(Base):
 		self.write("new.txt", "one\n")
 		self.state = dict(top=str(self.home), branch="main", config={"branch.main.remote": "origin", "branch.main.merge": "refs/heads/main"},
 		                  ahead=[], log_rc=0, status=["?? new.txt"], status_rc=0, ignored=[], head={}, sha="a" * 40, add_rc=0, commit_rc=0,
-		                  push_rc=0, reset_rc=0, git_dir=".git", push_seconds=0, before="b" * 40, tree="t" * 40, late={}, late_add={}, late_mode={},
-		                  late_drop=[], hook={}, post={}, parent=None, branch_after="", moves=False, theirs=[], hand={}, kill="", size_rc=0, cat_rc=0, update_rc=0,
-		                  tree_diff_rc=0, **{"diff-index_rc": 0, "diff-tree_rc": 0})
+		                  push_rc=0, git_dir=".git", push_seconds=0, before="b" * 40, index_rc=0, name_rc=1, late={}, late_add={}, late_mode={},
+		                  late_drop=[], hook={}, post={}, parent=None, branch_after="", moves=False, kill="", size_rc=0, cat_rc=0, update_rc=0,
+		                  **{"diff-index_rc": 0, "diff-tree_rc": 0})
 		self.save()
 
 	def save(self, **change):
@@ -288,15 +278,17 @@ class FakeGit(Base):
 
 	def writes(self):
 		"""The calls that change something."""
-		return self.calls("add", "commit", "push", "reset", "update-ref")
+		return self.calls("add", "commit", "push", "update-ref")
 
 	def kinds(self):
 		"""The names of the calls that change something."""
 		return [r["args"][0] for r in self.writes()]
 
 	def repository(self):
-		"""The index, head and branch that the fake program holds."""
-		return json.loads(Path(str(self.state_file) + ".run").read_text(encoding="utf-8"))
+		"""The index, head and branch that the fake program holds; the command left no lock and no copy of the index."""
+		self.assertEqual([p.name for p in (self.home / ".git").glob("index*")], ["index"])
+		return dict(json.loads(Path(str(self.state_file) + ".run").read_text(encoding="utf-8")),
+		            index=json.loads((self.home / ".git" / "index").read_text(encoding="utf-8")))
 
 	def clear(self):
 		"""Forget the recorded calls."""
@@ -325,7 +317,7 @@ class FakeGit(Base):
 		self.assertEqual(self.calls("status")[0]["args"], ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])
 		self.assertEqual(self.calls("log")[0]["args"], ["log", "--format=%h %s", "@{u}.." + "b" * 40])
 		self.assertEqual([r["args"] for r in self.calls("diff-index")],
-		                 [["diff-index", "--cached", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", c * 40] for c in "tb"])
+		                 [["diff-index", "--cached", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "b" * 40]] * 2)
 		self.assertEqual(self.calls("diff-tree")[0]["args"],
 		                 ["diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "b" * 40, "a" * 40])
 		self.assertIn("pushed to origin refs/heads/main", printed)
@@ -348,7 +340,8 @@ class FakeGit(Base):
 		self.assertEqual(json.loads(out.read_text()), [])
 		out.unlink()
 		for call in self.calls("add", "commit", "push", "status"):
-			self.assertEqual(call["env"], kept, call["args"])
+			index = call["env"].pop("GIT_INDEX_FILE", None)	# the copy of the index
+			self.assertEqual((call["env"], bool(index)), (kept, call["args"][0] in ("add", "commit")), call["args"])
 
 	def test_message_and_project(self):
 		"""--message replaces the title; an added project runs in its own folder."""
@@ -389,7 +382,7 @@ class FakeGit(Base):
 		self.assertEqual([r["args"][0] for r in self.writes()], ["commit", "push"])
 
 	def test_interrupted_commit(self):
-		"""Also an interrupt unstages."""
+		"""An interrupt leaves the index as it was."""
 		repository = self.module_of()._Repository
 		real = repository.run
 
@@ -401,7 +394,7 @@ class FakeGit(Base):
 
 		with mock.patch.object(repository, "run", run), self.assertRaises(KeyboardInterrupt):
 			self.commit("--task", "1", "--", "new.txt")
-		self.assertEqual(self.kinds(), ["add", "reset"])
+		self.assertEqual((self.kinds(), self.repository()["index"]), (["add"], {}))
 		self.assertEqual(self.rows()[-1]["result"], "commit-failed")
 
 	def test_slow_push(self):
@@ -417,7 +410,7 @@ class FakeGit(Base):
 	def test_git_cannot_start(self):
 		"""A git program that cannot run is a refusal, not a crash."""
 		Path(os.environ["PATH"].split(os.pathsep)[0], "git").write_text("#!/no/such/interpreter\n", encoding="utf-8")
-		self.refused("is not the top folder")
+		self.refused("cannot read the setting light.history")
 
 	def test_log_and_state_folder(self):
 		"""A log that cannot be written is a warning; a missing state folder is made."""
@@ -463,12 +456,7 @@ class FakeGit(Base):
 		error, _ = self.commit("--task", "1", "--", "gone.txt", "b.txt", "new.txt")
 		self.assertIn("the commit failed", error)
 		self.assertEqual(self.calls("add")[0]["paths"], [":(literal)b.txt"])
-		self.assertEqual(self.calls("reset")[0]["paths"], [":(literal)b.txt"])
 		self.assertEqual(self.repository()["index"], self.repository()["first"])
-		self.clear()
-		self.save(status=["A  new.txt"])
-		self.assertIn("the commit failed", self.commit("--task", "1", "--", "new.txt")[0])
-		self.assertEqual(self.kinds(), ["commit"], "nothing to take back")
 
 	def test_partly_staged(self):
 		"""A file staged by hand and changed again is refused by name before anything is staged."""
@@ -477,49 +465,25 @@ class FakeGit(Base):
 			self.refused("staged by hand and changed again, stage or unstage first: new.txt")
 
 	def test_failures_unstage(self):
-		"""A failed add or commit puts the index back, also what a hook added to it."""
-		self.save(commit_rc=1, hook={"other.txt": "from the hook"})
-		error, printed = self.commit("--task", "1", "--", "new.txt")
-		self.assertIn("commit was rejected", error)
-		self.assertEqual(self.calls("reset")[0]["args"], ["reset", "-q", "t" * 40, "--pathspec-from-file=-", "--pathspec-file-nul"])
-		self.assertEqual(self.calls("reset")[0]["paths"], [":(literal)new.txt", ":(literal)other.txt"])
+		"""A failed add or commit leaves the index as it was, also what a hook added to it; an index in use stops the run."""
+		for change, message in ((dict(commit_rc=1, hook={"other.txt": "from the hook"}), "commit was rejected\nA hook changed the index, that is not kept: other.txt"), (dict(add_rc=1), "staging failed")):
+			self.save(**change)
+			error, printed = self.commit("--task", "1", "--", "new.txt")
+			self.assertIn(message, error)
+			self.assertNotIn("WARNING", printed)
+			self.assertEqual((self.repository()["index"], self.calls("push")), ({}, []))
+			self.assertEqual((self.rows()[-1]["result"], self.rows()[-1]["commit"]), ("commit-failed", None))
+		self.save(moves=True)
+		self.assertIn("the last commit changed during the run", self.commit("--task", "1", "--", "new.txt")[1])
 		self.assertEqual(self.repository()["index"], {})
-		self.assertNotIn("WARNING", printed)
-		self.assertEqual(self.calls("push"), [])
-		self.assertEqual((self.rows()[0]["result"], self.rows()[0]["commit"]), ("commit-failed", None))
 		self.clear()
-		self.save(add_rc=1, commit_rc=0, hook={})
-		self.assertIn("staging failed", self.commit("--task", "1", "--", "new.txt")[0])
-		self.assertEqual(self.kinds(), ["add", "reset"])
-		self.save(reset_rc=1)
-		self.assertIn("before any commit: new.txt", self.commit("--task", "1", "--", "new.txt")[1])
-		self.save(reset_rc=0, tree_diff_rc=1)
-		error, printed = self.commit("--task", "1", "--", "new.txt")
-		self.assertIn("cannot compare", error)
-		self.assertIn("before any commit: new.txt", printed)
-
-	def test_unstage_after_another_commit(self):
-		"""Only entries that are still as this run staged them and that the other commit did not change are taken back."""
-		self.write("b.txt", "b\n")
-		for change, taken, left in (
-				(dict(hand={"new.txt": "staged by someone else"}), ["b.txt"], "new.txt"),
-				(dict(), ["b.txt", "new.txt"], ""),
-				(dict(theirs=["new.txt"]), ["b.txt"], "new.txt"),
-				(dict(late_add={"extra.txt": "x"}), ["b.txt", "new.txt"], "extra.txt"),
-		):
-			self.clear()
-			before = dict(self.state)
-			self.save(status=["?? new.txt", "?? b.txt"], commit_rc=1, moves=True, **change)
-			error, printed = self.commit("--task", "1", "--", "new.txt", "b.txt")
-			self.assertTrue(error, change)
-			self.assertEqual(self.calls("reset")[0]["paths"], [":(literal)" + p for p in taken], change)
-			self.assertEqual("before any commit: %s\n" % left in printed, bool(left), (change, printed))
-			self.assertEqual("WARNING" in printed, bool(left), (change, printed))
-			self.state = before
-		self.clear()
-		self.save(status=["?? new.txt"], commit_rc=1, moves=True, theirs=["new.txt"])
-		self.assertIn("before any commit: new.txt", self.commit("--task", "1", "--", "new.txt")[1])
-		self.assertEqual(self.calls("reset"), [], "nothing of this run is left to take back")
+		lock = self.write(".git/index.lock", "of another program")
+		self.refused("the index is in use; nothing is staged")
+		self.assertEqual(lock.read_text(), "of another program")
+		self.save(index_rc=1)
+		self.refused("cannot find the index; nothing is staged")
+		self.write(".git/smk-index-x-y/index", "of a killed run")
+		self.refused("index.lock beside it. Nothing else: the index is right")
 
 	def test_claim_lost(self):
 		"""The claim is read again after git_check and the lock, and before the push."""
@@ -593,8 +557,8 @@ class FakeGit(Base):
 		with mock.patch.object(self.module_of(), "MAX_BYTES", 4):
 			self.assertIn("new.txt has 0 MB", self.commit("--task", "1", "--", "new.txt")[0])
 		self.clear()
-		self.save(late={}, tree="")
-		self.refused("cannot save the index; nothing is staged")
+		self.save(late={}, name_rc=128)
+		self.refused("cannot look for new.txt in the last commit")
 
 	def test_commit_differs(self):
 		"""A commit that is not what was checked is not pushed; it is undone when it is the only new commit on main."""
@@ -621,7 +585,7 @@ class FakeGit(Base):
 			self.assertIn(message, error)
 			if "diff-tree_rc" not in change:
 				self.assertIn("Commit %s STAYS in the local repository" % ("a" * 12), error)
-			self.assertEqual(self.calls("push", "reset"), [], change)
+			self.assertEqual(self.calls("push"), [], change)
 			self.assertEqual((self.repository()["head"], self.rows()[-1]["commit"]), ("a" * 40, "a" * 40), change)
 
 	def test_refused_push(self):
@@ -963,7 +927,7 @@ class FakeGit(Base):
 			with mock.patch.object(locking, "LOCK_WAIT", 0.2), self.assertRaises(PC.state_files().LockTimeout):
 				with mock.patch.dict(self.m.CONFIG, git_check=check):
 					self.commit("--task", "1", "--", "new.txt")
-		self.assertEqual(self.calls(), [], "the repository is read inside the lock")
+		self.assertEqual({r["args"][0] for r in self.calls()}, {"config"}, "the repository is read inside the lock, only its setting before")
 		self.assertTrue((self.home / "checked").exists(), "git_check runs before the lock")
 		(self.home / "checked").unlink()
 
@@ -1073,7 +1037,7 @@ def _writes_possible():
 	if not shutil.which("git"):
 		return "no git on PATH"
 	try:
-		done = subprocess.run(["git", "init", "-q", tkit.temp_dir("git-probe-")], capture_output=True, timeout=60)
+		done = subprocess.run(["git", "init", "-q", tkit.temp_dir("git-probe-")], capture_output=True, timeout=300)
 	except (OSError, subprocess.TimeoutExpired) as error:
 		return "git init failed: %s" % error
 	return None if done.returncode == 0 else "git writes are blocked: " + done.stderr.decode("utf-8", "replace").strip()
@@ -1117,7 +1081,7 @@ class RealGit(Base):
 
 	def git(self, *args, cwd=None):
 		"""Run git in the repository."""
-		return subprocess.run(["git", *args], cwd=cwd or self.extra, check=True, capture_output=True, text=True, timeout=60).stdout
+		return subprocess.run(["git", *args], cwd=cwd or self.extra, check=True, capture_output=True, text=True, timeout=300).stdout
 
 	def write(self, name, text):
 		"""Write a file of the repository."""
@@ -1214,6 +1178,26 @@ class RealGit(Base):
 	def pushed(self):
 		"""Files of the last commit on the remote."""
 		return sorted(self.git("show", "--name-status", "--format=%s", "main", cwd=self.remote).split("\n")[2:-1])
+
+	def test_light_history(self):
+		"""light.history=true in a clone without file contents: exactly the named changes are committed, nothing is downloaded."""
+		self.git("config", "uploadpack.allowFilter", "true", cwd=self.remote)
+		shutil.rmtree(self.extra)
+		self.git("clone", "-q", "--filter=blob:none", "--no-checkout", self.remote.as_uri(), str(self.extra), cwd=self.remote)
+		self.git("reset", "-q", "--no-refresh")
+		self.git("config", "light.history", "true")
+		self.write(".gitignore", "*.log\n")	# there, unchanged, and its content not in the repository
+		self.git("config", "core.autocrlf", "input")
+		self.write("old.txt", "changed\r\n")
+		self.assertIn("would change the line ends of old.txt; its last version is not in this repository", self.run_command("old.txt")[0])
+		self.write("old.txt", "changed\n")
+		self.write("new.txt", "new\n")
+		self.hook("post-commit", "cp new.txt late.txt; git add late.txt; git rm -q --cached new.txt\n")
+		missing = lambda: sorted(r for r in self.git("rev-list", "--objects", "--all", "--missing=print").split() if r.startswith("?"))
+		self.assertEqual(len(absent := missing()), 3)
+		self.assertIsNone(self.run_command("gone.txt", "old.txt", "new.txt")[0])
+		self.assertEqual((missing(), self.pushed()), (absent, ["A\tnew.txt", "D\tgone.txt", "M\told.txt"]))
+		self.assertEqual(self.git("status", "--porcelain") + self.git("ls-files", "-v"), "R  new.txt -> late.txt\n?? new.txt\nH .gitignore\nH late.txt\nH old.txt\n")
 
 	def test_commit_reaches_the_remote(self):
 		"""New, changed, deleted and dot files with strange names; other changes stay."""

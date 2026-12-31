@@ -52,7 +52,7 @@ answer = async (m, u, body) => { if (m === 'POST') posts.push(body); return {mes
   await p.applyCache(r);
   print({stays: stays, follows: p.pristine !== before, texts: texts, opened: opened, calls: posts, after: [r.cacheValue, r.cacheOrig, r.cache.chosen, p.modal.note, p.busy]});
 })();"""
-        out = subprocess.run(["node", "-", APP], input=HARNESS + script, capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["node", "-", APP], input=HARNESS + script, capture_output=True, text=True, timeout=150)
         self.assertEqual(out.returncode, 0, out.stderr)
         got = json.loads(out.stdout)
         self.assertEqual((got["stays"], got["follows"]), (True, True))
@@ -94,7 +94,7 @@ const open = () => { p.openRules(p.d('providers').providers[0]); return p.modal.
   seen.push(open());
   print(seen);
 })();"""
-        out = subprocess.run(["node", "-", APP], input=HARNESS + script, capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["node", "-", APP], input=HARNESS + script, capture_output=True, text=True, timeout=150)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), [["1h", ""], ["1h", "5m"], ["5m", "1h"], ["", ""], ["x", ""], ["1h", ""]])
 

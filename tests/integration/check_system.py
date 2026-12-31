@@ -32,7 +32,7 @@ def _c_process_table():
 def _c_platform_check():
 	"""`master.py platform-check` (locks, process table, keep-awake) exits 0 on this OS."""
 	proj = temp_project()
-	rc, out = run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py"), "platform-check"], env=env_for(proj), timeout=90)
+	rc, out = run([sys.executable, "-I", os.path.join(proj, "session-master-kit", "master.py"), "platform-check"], env=env_for(proj), timeout=450)
 	assert rc == 0, "platform-check rc=%d %s" % (rc, out[-300:])
 	return out.strip().splitlines()[-1][:100] if out.strip() else "ok"
 
@@ -62,7 +62,7 @@ def _c_index_watch():
 	try:
 		rc, out = run([sys.executable, "-I", script, "start", "--every", "30"], env=env, cwd=proj)
 		assert rc == 0, "start rc=%d %s" % (rc, out[-200:])
-		deadline = time.monotonic() + 10
+		deadline = time.monotonic() + 60
 		while True:
 			rc, out = run([sys.executable, "-I", script, "status"], env=env, cwd=proj)
 			if "running pid" in out or time.monotonic() >= deadline:

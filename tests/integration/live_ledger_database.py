@@ -173,7 +173,7 @@ class LedgerDatabase(unittest.TestCase):
 			index = (int(got[-1][1].split("/")[1]) + 1 if got else index) + 1
 			behind += self._behind(p)
 		final = p.writer("1", WRITES, WRITES + 1)
-		out, err = final.communicate(timeout=300)
+		out, err = final.communicate(timeout=1500)
 		self.assertEqual(final.returncode, 0, err[-800:])
 		confirmed += [(int(l.split()[1]), "1/%s" % l.split()[3]) for l in out.splitlines() if l.startswith("saved")]
 		total = p.check(self, confirmed)
@@ -204,12 +204,12 @@ class LedgerDatabase(unittest.TestCase):
 		for t in threads:
 			t.start()
 		for proc in procs:
-			proc.wait(timeout=900)
+			proc.wait(timeout=4500)
 		for t in threads:
 			t.join()
 		Path(stop).touch()
 		for proc in procs + readers:
-			out, err = proc.communicate(timeout=300)
+			out, err = proc.communicate(timeout=1500)
 			self.assertEqual((proc.returncode, "Traceback" in err), (0, False), err[-800:])
 		confirmed = [c for g in got for c in g]
 		self.assertEqual(len(confirmed), 4 * count)

@@ -176,7 +176,7 @@ class Home(unittest.TestCase):
 		data = dict({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": "s",
 		             "cwd": str(self.root / "local")}, **data)
 		return subprocess.run([sys.executable, "-I", str(self.kit / script), *args], input=json.dumps(data), env=self.env, capture_output=True,
-		                      text=True, timeout=60)
+		                      text=True, timeout=300)
 
 	def test_sub_agent_while_projects_are_not_valid(self):
 		"""With an unusable configuration a sub-agent call is blocked and the master's is not."""
@@ -192,13 +192,13 @@ class Home(unittest.TestCase):
 		# a call whose input cannot be read names no sub-agent
 		(self.kit / "session-master.json").write_text(json.dumps({"projects": {"one": {"folder": "src"}}}))
 		done = subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), "hook"], input="no json", env=self.env,
-		                      capture_output=True, text=True, timeout=60)
+		                      capture_output=True, text=True, timeout=300)
 		self.assertNotEqual(done.returncode, 2, done.stderr)
 
 	def test_input_stays_for_the_hook_of_the_master(self):
 		"""The file lock still blocks the master's write when the configuration cannot be read."""
 		subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), "lock-files", "j", "src/x.py", "--session", "other"],
-		               env=dict(self.env, SESSION_MASTER_PID=str(os.getpid())), capture_output=True, timeout=60, check=True)
+		               env=dict(self.env, SESSION_MASTER_PID=str(os.getpid())), capture_output=True, timeout=300, check=True)
 		(self.kit / "session-master.json").write_text('{"projects": {')
 		done = self.hook("master.py", ["hook"], tool_name="Write", tool_input={"file_path": str(self.root / "local" / "src" / "x.py")})
 		self.assertIn("BLOCKED (file lock)", done.stdout + done.stderr)

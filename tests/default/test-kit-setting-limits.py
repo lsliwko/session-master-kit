@@ -481,7 +481,7 @@ class Limits(unittest.TestCase):
 		        "embedding_queue.running = contextlib.nullcontext\n"
 		        "server.serve(18999)\n") % F.KIT
 		out = subprocess.run([sys.executable, "-I", "-c", code], cwd=F.PROJ, env=dict(os.environ, **F.ENV, SESSION_MASTER_DASHBOARD_AUTO_RESTART="0"),
-		                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout
+		                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300).stdout
 		self.assertIn("IGNORED: ", out)
 		self.assertIn("agent_context 1 is not used", out)
 

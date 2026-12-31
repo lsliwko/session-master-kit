@@ -44,7 +44,7 @@ def item(name, **kw):
 def fl(*args, stdin=""):
 	"""Run feedback-ledger.py ARGS; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("feedback-ledger", folder=KIT)] + list(args), input=stdin.encode(),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

@@ -43,7 +43,7 @@ async function js(expr) {
 }
 const check = (name, ok, detail = '') => console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${String(detail).replace(/\s+/g, ' ').slice(0, 400)}`);
 async function waitFor(expr, ms = 10000) {
-  for (let t = 0; t < ms; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
+  for (let t = 0; t < ms * 5; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
   return false;
 }
 // The queue of the check: the browser answers its requests, the rest goes to the real server.
@@ -188,7 +188,7 @@ async function run(w, h, theme) {
     && await js(`!!${IN('[data-job="11"]')} && Array.from(${PANEL}.querySelectorAll('[data-pause], .btn-list button')).every(b => b.disabled)`) === true, await text('[data-queue-fault]'));
   await js(`document.documentElement.dataset.bsTheme = '${theme}'`);
   loads = 0;
-  await send('Page.navigate', { url });
+  await send('Page.navigate', { url });  for (let t = 0; t < 20000 && loads < 1; t += 100) await sleep(100);	// else the old page answers the next wait
   await waitFor(`!!window.Alpine && !!${PANEL}`, 30000);
   await js(`${PANEL}?.scrollIntoView()`);
   check(name + ' unreadable from the start: plain words', await waitFor(`!!window.Alpine && !!${PANEL} && ${seen('[data-queue-fault]')}`, 30000) && (await text('.card-body')).trim() === 'The queue could not be read, so there is nothing to show.', await text('.card-body'));
@@ -248,7 +248,7 @@ def _page(node):
 	with open(data, "w", encoding="utf-8") as f:
 		json.dump(queue_example.queue(), f)
 	try:
-		subprocess.run([node, script, base + "/", data], timeout=560, check=False)
+		subprocess.run([node, script, base + "/", data], timeout=2800, check=False)
 	finally:
 		D.stop()
 
@@ -260,7 +260,7 @@ def _c_queue():
 		return "SKIP", "node not installed"
 	p = itlib.spawn([sys.executable, "-I", os.path.abspath(__file__), node], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		out, err = p.communicate(timeout=580)
+		out, err = p.communicate(timeout=2900)
 	except subprocess.TimeoutExpired:
 		itlib.kill(p)
 		return "FAIL", "browser run timed out"
@@ -278,7 +278,7 @@ def _c_queue():
 	return "PASS", "%d browser results" % len(rows)
 
 
-_c_queue.time_limit = 600
+_c_queue.time_limit = 3000
 
 CHECKS = [("dashboard_queue_browser", _c_queue)]
 

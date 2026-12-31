@@ -28,9 +28,9 @@ class AgentTimeAndShutdown(base.AgentTimeAndShutdown):
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
             try:
                 base = f"http://127.0.0.1:{port}"
-                for _ in range(100):
+                for _ in range(500):
                     try:
-                        sid = json.load(urllib.request.urlopen(base + "/api/server-id", timeout=5))["server_id"]
+                        sid = json.load(urllib.request.urlopen(base + "/api/server-id", timeout=25))["server_id"]
                         break
                     except Exception:
                         time.sleep(0.2)
@@ -43,23 +43,23 @@ class AgentTimeAndShutdown(base.AgentTimeAndShutdown):
                         h["Origin"] = origin
                     req = urllib.request.Request(base + "/api/v2/server/shutdown", json.dumps({"server_id": sid}).encode(), h)
                     try:
-                        return urllib.request.urlopen(req, timeout=10).status
+                        return urllib.request.urlopen(req, timeout=50).status
                     except urllib.error.HTTPError as err:
                         return err.code
                 self.assertEqual(post("http://evil.example"), 403)
                 self.assertEqual(post(None), 403)
                 try:	# a GET must not shut the server down; a slow reply (timeout) is not a failure of this check
-                    urllib.request.urlopen(base + "/api/v2/server/shutdown", timeout=15)
+                    urllib.request.urlopen(base + "/api/v2/server/shutdown", timeout=75)
                 except Exception:
                     pass
                 self.assertIsNone(proc.poll())
                 self.assertEqual(post(base), 202)
-                self.assertEqual(proc.wait(timeout=15), 0)
+                self.assertEqual(proc.wait(timeout=75), 0)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=10)
+                        proc.wait(timeout=50)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
@@ -76,15 +76,15 @@ class AgentTimeAndShutdown(base.AgentTimeAndShutdown):
             proc = subprocess.Popen([sys.executable, "-I", str(KIT / "dashboard.py"), "--port", str(port)], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=tmp)
             try:
-                for _ in range(100):
+                for _ in range(500):
                     try:
-                        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=5)
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/server-id", timeout=25)
                         break
                     except Exception:
                         time.sleep(0.2)
                 def req(method, path, headers, body=None):
                     """Send a raw HTTP request with the given headers and return (status, body)."""
-                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=50)
                     c.putrequest(method, path, skip_host=True)
                     for k, v in headers.items():
                         c.putheader(k, v)
@@ -99,7 +99,7 @@ class AgentTimeAndShutdown(base.AgentTimeAndShutdown):
                     self.assertEqual(req("POST", "/api/v2/tasks/1/close", dict(good, Origin=origin, **{"Content-Type": "application/json"}), body), 403)
             finally:
                 proc.terminate()
-                proc.wait(timeout=10)
+                proc.wait(timeout=50)
 
 
 if __name__ == "__main__":

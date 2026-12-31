@@ -36,7 +36,7 @@ def in_thread(*calls):
 	for t in threads:
 		t.start()
 	for t in threads:
-		t.join(10)
+		t.join(50)
 	return out
 
 
@@ -89,13 +89,13 @@ class Threads(unittest.TestCase):
 
 		def first():
 			"""Ends while the second one runs."""
-			self.api._act("a", lambda: (started.set(), inside.wait(5), print("hidden")))
+			self.api._act("a", lambda: (started.set(), inside.wait(25), print("hidden")))
 			first_done.set()
 
 		def second():
 			"""Begins while the first one runs."""
-			started.wait(5)
-			return self.api._act("b", lambda: (inside.set(), first_done.wait(5), print("hidden"), "result")[-1])
+			started.wait(25)
+			return self.api._act("b", lambda: (inside.set(), first_done.wait(25), print("hidden"), "result")[-1])
 		try:
 			self.assertEqual(in_thread(first, second)[1], "result")
 			after = sys.stdout, sys.stderr
@@ -112,7 +112,7 @@ class Threads(unittest.TestCase):
 
 		def together(_event, **_fields):
 			"""Every emit is inside before one returns."""
-			gate.wait(5)
+			gate.wait(25)
 
 		def nested(_event, **_fields):
 			"""Emit again."""

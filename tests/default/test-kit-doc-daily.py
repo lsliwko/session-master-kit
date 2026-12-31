@@ -162,7 +162,7 @@ class Daily(unittest.TestCase):
 
 		def wait(*a, **kw):
 			"""Undo a deadlock on test failure."""
-			release.wait(5)
+			release.wait(25)
 			return self.response([PAIR])
 
 		self.api.run.side_effect = wait

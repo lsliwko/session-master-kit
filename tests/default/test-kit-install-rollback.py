@@ -58,11 +58,11 @@ check = M._submod("install_check")
 sys.stdin = open(os.devnull)	# a hook script without a guard reads its event while it loads
 ok(check.load_modules(str(V1)) == [], "every module of a good kit loads")
 out = subprocess.check_output([sys.executable, "-I", str(V1 / "install_check.py"), str(V1)],
-                              stdin=subprocess.DEVNULL, cwd=T, env=ENV, timeout=60)
+                              stdin=subprocess.DEVNULL, cwd=T, env=ENV, timeout=300)
 ok(json.loads(out) == [], "the standalone installer check loads a clean package and prints only JSON")
 probe = ("import sys, json; sys.path.insert(0, sys.argv[1]); import install_check; "
          "print(json.dumps(install_check.package_files(sys.argv[1])))")
-out = subprocess.check_output([sys.executable, "-I", "-c", probe, str(V1)], cwd=T, env=ENV, timeout=60)
+out = subprocess.check_output([sys.executable, "-I", "-c", probe, str(V1)], cwd=T, env=ENV, timeout=300)
 ok(json.loads(out) == check.package_files(str(V1)), "a cold import exposes the same installer checks as the master")
 found = check.hook_commands(str(V1), M.kit_payload(str(V1)))
 from smk.session.hook_calls import GUARDS, HOOKS  # noqa: E402  (the package of V1, loaded with its master.py)

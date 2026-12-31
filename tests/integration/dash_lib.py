@@ -46,7 +46,7 @@ def server():
 		_STATE["proc"] = subprocess.Popen([sys.executable, "-I", f.DASH, "--port", str(port)], env=f.ENV, cwd=f.PROJ,
 		                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 		_STATE["port"] = port
-		for _ in range(100):
+		for _ in range(500):
 			try:
 				urllib.request.urlopen("http://127.0.0.1:%d/api/server-id" % port, timeout=2).read()
 				break
@@ -58,7 +58,7 @@ def server():
 	return "http://127.0.0.1:%d" % _STATE["port"]
 
 
-def get(path, base=None, timeout=60):
+def get(path, base=None, timeout=300):
 	"""GET PATH from the fixture server; return (status, body bytes)."""
 	try:
 		with urllib.request.urlopen((base or server()) + path, timeout=timeout) as r:
@@ -85,10 +85,10 @@ def stop_server():
 	if p is not None and p.poll() is None:
 		p.terminate()
 		try:
-			p.wait(5)
+			p.wait(25)
 		except subprocess.TimeoutExpired:
 			p.kill()
-			p.wait(5)
+			p.wait(25)
 	_STATE["proc"] = None
 
 

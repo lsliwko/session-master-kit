@@ -53,7 +53,7 @@ for k in ("MASTER_TASK_PROJECT", "FEEDBACK_DIR", "MAIN_CONTEXT_SOFT", "MAIN_CONT
 def run_script(script, *args, env=None, stdin=None, cwd=None):
 	"""Run SCRIPT with ARGS in the temp project; return (exit code, stdout, stderr)."""
 	r = subprocess.run([PY, "-I", script] + list(args), input=(stdin.encode("utf-8") if isinstance(stdin, str) else stdin),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PR, timeout=180)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or ENV, cwd=cwd or PR, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 

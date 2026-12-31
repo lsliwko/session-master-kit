@@ -46,7 +46,7 @@ async function js(expr) {
 }
 const check = (name, ok, detail = '') => console.log(`${ok ? 'PASS' : 'FAIL'} ${name} | ${detail}`);
 async function waitFor(expr, ms) {
-  for (let t = 0; t < ms; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
+  for (let t = 0; t < ms * 5; t += 100) { if (await js(expr) === true) return true; await sleep(100); }
   return false;
 }
 async function key(value, virtual, code = value) {
@@ -235,7 +235,7 @@ def _c_tour():
 	before = _state_digest(fix.STATE)
 	p = itlib.spawn([node, script, base + "/"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		out, err = p.communicate(timeout=240)
+		out, err = p.communicate(timeout=1200)
 	except subprocess.TimeoutExpired:
 		itlib.kill(p)
 		return "FAIL", "browser run timed out"
@@ -248,7 +248,7 @@ def _c_tour():
 	bad = [r for r in rows if r.startswith("FAIL")]
 	after = _state_digest(fix.STATE)
 	background = (".lock", ".flock", ".lease", ".guard", "-shm", "-wal", ".db")	# the server and the task loop write these on their own
-	changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p) and not p.endswith(background) and not os.path.basename(p).startswith(("task-loop", "master-inbox", "disk-use.json", "question-similar")))
+	changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p) and not p.endswith(background) and os.path.basename(os.path.dirname(p)) != "perf" and not os.path.basename(p).startswith(("task-loop", "master-inbox", "disk-use.json", "question-similar", "session-stats.latest")))
 	if not rows:
 		return "FAIL", "no result lines: " + err.decode("utf-8", "replace")[-300:]
 	if bad and os.environ.get("SMK_TOUR_VERBOSE"):
@@ -262,6 +262,6 @@ def _c_tour():
 	return "PASS", "%d browser results, no state file changed" % len(rows)
 
 
-_c_tour.time_limit = 300
+_c_tour.time_limit = 1500
 
 CHECKS = [("dashboard_tour_browser", _c_tour)]

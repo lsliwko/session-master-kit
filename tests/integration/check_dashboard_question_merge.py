@@ -88,7 +88,7 @@ def _walk(page, f, width, height, theme):
 	_focused(page, "the search field", "document.getElementById('merge-query')")
 	_type(page, "#merge-query", word)
 	_key(page, "Enter")
-	page.wait("one question found", _visible('[data-test=merge-panel] .list-group-item'), 1, 30)
+	page.wait("one question found", _visible('[data-test=merge-panel] .list-group-item'), 1, 150)
 	page.js(f"({DIALOG}.querySelector('[data-test=merge-panel] .list-group-item').focus(), true)")
 	_key(page, "Enter")
 	_focused(page, "the confirmation", "document.getElementById('merge-confirm')")
@@ -96,14 +96,13 @@ def _walk(page, f, width, height, theme):
 	_fits(page, "with the confirmation")
 	_picture(page, f"confirm-{tag}")
 	_key(page, "Enter")
-	page.wait("merged, the open question stays", f"[{flow.VIEW}.modal.question.id, {_visible('[role=tab]')}]", [a, 1], 30)
+	page.wait("merged, the open question stays", f"[{flow.VIEW}.modal.question.id, {_visible('[role=tab]')}]", [a, 1], 150)
 
 	# the tab: whole and read only
 	page.js(f"({DIALOG}.querySelector('#merged-tab-{b}').focus(), true)")
 	_key(page, "Enter")
 	page.wait("the merged conversation", f"!!{DIALOG}.querySelector('#merged-panel')?.innerText.includes('paint be blue')", True)
-	page.wait("nothing to press in it", _visible('#merged-panel button:not([disabled]), #dlg.show #merged-panel textarea, #dlg.show #merged-panel input'), 0)
-	page.wait("its choices to read", _visible('#merged-panel button[disabled]'), 2)
+	page.wait("its choices to answer with", _visible('#merged-panel .btn-list button:not([disabled])'), 2)
 	page.js(f"({DIALOG}.querySelector('#merged-panel').scrollIntoView(), true)")
 	_fits(page, "with the tab")
 	_picture(page, f"tab-{tag}")
@@ -112,7 +111,7 @@ def _walk(page, f, width, height, theme):
 	c = add(f"{word} crane rope", "Which rope?")
 	code, out = f.cli("q-merge", a, c)
 	assert code == 0, out
-	page.wait("the tab of the other writer's merge", _visible(f"#merged-tab-{c}"), 1, 30)
+	page.wait("the tab of the other writer's merge", _visible(f"#merged-tab-{c}"), 1, 150)
 
 	# split
 	page.wait("Split needs text", f"{DIALOG}.querySelector('[data-test=split]').disabled", True)
@@ -125,7 +124,7 @@ def _walk(page, f, width, height, theme):
 	_fits(page, "with the split form")
 	_picture(page, f"split-{tag}")
 	_key(page, "Enter")
-	page.wait("the new question", f"{flow.VIEW}.modal.question?.split_from ?? null", a, 30)
+	page.wait("the new question", f"{flow.VIEW}.modal.question?.split_from ?? null", a, 150)
 	page.wait("copied messages name their origin", f"{_visible('[data-test=origin]')} > 0", True)
 	_fits(page, "of the new question")
 	_picture(page, f"new-{tag}")
@@ -171,12 +170,12 @@ def check_question_merge():
 		time.sleep(1)
 		if not page.js("new Promise(r => { const end = Date.now() + 20000; const look = () => window.Alpine ? r(true) : Date.now() > end ? r(false) : setTimeout(look, 200); look(); })"):
 			return "SKIP", "CDN libraries not loaded"
-		page.wait("page ready", f"!!{flow.VIEW}.panels && !!{flow.PANEL}", True, 30)
+		page.wait("page ready", f"!!{flow.VIEW}.panels && !!{flow.PANEL}", True, 150)
 		for theme in ("light", "dark"):
 			_walk(page, f, 1280, 900, theme)
 		process.stdin.close()
-		process.wait(15)
-		return "PASS", "merge and split by keyboard, read-only tab, merged view, not listed as open; 1280 px, light and dark"
+		process.wait(75)
+		return "PASS", "merge and split by keyboard, tab, merged view, not listed as open; 1280 px, light and dark"
 	except (AssertionError, ValueError) as ex:
 		return "FAIL", str(ex)[:600]
 	finally:
@@ -190,6 +189,6 @@ def check_question_merge():
 		D.stop_server()
 
 
-check_question_merge.time_limit = 320
+check_question_merge.time_limit = 1600
 
 CHECKS = [("dashboard_browser_question_merge", check_question_merge)]

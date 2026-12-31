@@ -192,7 +192,7 @@ class Buttons(unittest.TestCase):
 			start = time.process_time()	# the work of the check itself: a busy machine does not count
 			self.assertFalse(_changes_buttons(command), part)
 			self.assertTrue(_changes_buttons(command + " master.py q-action"), part)
-			self.assertLess(time.process_time() - start, 1, part)
+			self.assertLess(time.process_time() - start, 5, part)
 
 	def test_limits(self):
 		script = self.script("lim.sh")

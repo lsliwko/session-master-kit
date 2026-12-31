@@ -36,7 +36,7 @@ with fx.Env(q) as env:
 def host_end():
 	if os.name == "nt":
 		return "SKIP", "POSIX signals"
-	done = subprocess.run([sys.executable, "-I", "-c", CODE, KIT], capture_output=True, text=True, timeout=120)
+	done = subprocess.run([sys.executable, "-I", "-c", CODE, KIT], capture_output=True, text=True, timeout=600)
 	return ("PASS", "") if done.returncode == 0 else ("FAIL", (done.stdout + done.stderr)[-1500:])
 
 

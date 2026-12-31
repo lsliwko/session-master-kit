@@ -57,7 +57,7 @@ def run(*args, py=None, data=None):
 	cmd = [sys.executable, "-I", M] + list(args)
 	if py:
 		cmd = [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import master as m\n%s" % (KIT, py)]
-	r = fixture_cli.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	r = fixture_cli.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 
@@ -392,7 +392,7 @@ CODE, DOCS = (os.path.join(RAG, n) for n in ("code.sqlite", "docs.sqlite"))
 
 def search(script, *args):
 	"""Run the search SCRIPT of the project's kit with ARGS; return (exit code, output)."""
-	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=180)
+	r = subprocess.run([sys.executable, "-I", os.path.join(KIT, script)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=P, timeout=900)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

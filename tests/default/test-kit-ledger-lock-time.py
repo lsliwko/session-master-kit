@@ -237,9 +237,9 @@ class LockTime(unittest.TestCase):
 		self.assertNotIn(b"BLOCKED: waits for Q1", after[0])
 
 	def test_a_writer_between_the_answer_and_its_lists(self):
-		"""What was prepared is dropped, and the lists show both changes."""
+		"""What was prepared is dropped and made again before the lock is taken, and the lists show both changes."""
 		self.fill()
-		self.assertIn("q", self.answer(lambda: self.append.ledger_append([fact("q", 1, "set", title="Renamed")])))
+		self.assertEqual(self.answer(lambda: self.append.ledger_append([fact("q", 1, "set", title="Renamed")])), ["t"])
 		before, after = self.written()
 		self.assertEqual(before, after)
 		self.assertIn(b"Q1 | Renamed", after[1])

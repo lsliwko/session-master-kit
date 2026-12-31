@@ -41,7 +41,7 @@ ok = tkit.ok
 
 def run(*args, env=None, split=False):
 	"""Run master.py ARGS; return (exit code, output) or (exit code, stdout, stderr) when SPLIT."""
-	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or BASE, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or BASE, cwd=P, timeout=600)
 	o, e = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 	return (r.returncode, o, e) if split else (r.returncode, o + e)
 

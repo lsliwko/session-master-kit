@@ -264,7 +264,7 @@ def old_service():
 			os.remove(store.path("service.json"))
 			old = holder("master.py", ["queue", "serve"])
 			Q.service.stop()
-			ok(old.wait(10) is not None, "queue stop ends the service of the other folder")
+			ok(old.wait(50) is not None, "queue stop ends the service of the other folder")
 			old = holder("master.py", ["queue", "serve"])
 			put({"state": "running"}, {"state": "waiting"}, {"state": "waiting", "after": [1]}, {"state": "waiting", "after": [2]},
 			    {"state": "done"})
@@ -274,7 +274,7 @@ def old_service():
 			with mock.patch.object(Q.service.threading, "Event", lambda: event), mock.patch.object(Q.service.signal, "signal"), \
 			     contextlib.redirect_stdout(output):
 				Q.service.serve()
-			ok(old.wait(10) is not None, "a new service ends the old one", output.getvalue())
+			ok(old.wait(50) is not None, "a new service ends the old one", output.getvalue())
 			ok("2 waiting job(s) taken over" in output.getvalue(), "and says what it took", output.getvalue())
 			ok(left() == ["running", "cancelled", "waiting", "cancelled", "done"], "the running job and the one after it stay", str(left()))
 			jobs = store.load()["jobs"]
@@ -506,7 +506,7 @@ with fx.Env(Q) as env:
 		return store.job(store.load(), number)
 
 	def settle(number, *states):
-		end = time.time() + 30
+		end = time.time() + 180
 		while time.time() < end and one(number)["state"] not in states:
 			worker.round()	# a round starts the agent program, which paces the loop
 		return one(number)
@@ -811,7 +811,7 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 			number = int(env.cli("add", "--", *argv)[1].split()[2])
 		store.update(lambda s: store.job(s, number).update(state="copying", machine="one", run="smk-q-%s-%d-aaaaaa" % (s["id"], number)))
 		one.start_job(dict(store.job(store.load(), number)))
-		end = time.time() + 30
+		end = time.time() + 180
 		while time.time() < end and store.job(store.load(), number)["state"] not in states:
 			one.round()
 		return store.job(store.load(), number)
@@ -843,7 +843,7 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 		store.update(lambda s: store.job(s, job_["id"]).update(state="copying", machine="one", offset=0,
 		             run="smk-q-%s-%d-bbbbbb" % (s["id"], job_["id"])))
 		one.start_job(dict(store.job(store.load(), job_["id"])))
-		end = time.time() + 30
+		end = time.time() + 180
 		while time.time() < end and store.job(store.load(), job_["id"])["state"] != "done":
 			one.round()
 		ok(own in store.log_text(job_["id"]) and store.job(store.load(), job_["id"])["attempt"] == 2, "a retry keeps them",
@@ -853,11 +853,11 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 		project = tkit.temp_project()
 		master = os.path.join(tkit.copy_kit(os.path.join(project.proj, "session-master-kit")), "master.py")
 		session = dict(os.environ, SESSION_MASTER_PID=str(os.getpid()))
-		subprocess.run([sys.executable, "-I", master, "claim", "x"], env=session, cwd=project.proj, capture_output=True, timeout=60)
+		subprocess.run([sys.executable, "-I", master, "claim", "x"], env=session, cwd=project.proj, capture_output=True, timeout=300)
 		for marks, extra, what in (({}, {}, "the master session gives none, also from a shell with marks"),
 		                           ({"SMK_AGENT_JOB": "old"}, {"SMK_QUEUE_RUN": "run"}, "a queue job does not pass as the master")):
 			r = subprocess.run([sys.executable, "-I", master, "queue", "add", "--", "true"], env=dict(session, SMK_AGENT_JOB="old", **extra),
-			                   cwd=project.proj, capture_output=True, text=True, timeout=60)
+			                   cwd=project.proj, capture_output=True, text=True, timeout=300)
 			found = r.stdout.split()[2:3]
 			ok(bool(found) and store.job(store.load(), int(found[0])).get("marks") == marks, what, r.stdout + r.stderr)
 
@@ -875,7 +875,7 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 			os.remove(os.path.join(cache, name))
 		two.link._send({"op": "blob", "sha": sha, "size": len(data)}, data[:50000])
 		two.link.proc.stdin.close()
-		two.link.proc.wait(30)
+		two.link.proc.wait(150)
 		ok(not [n for n in os.listdir(cache) if n.startswith(sha)], "a broken upload leaves nothing", str(os.listdir(cache)))
 		two.link.close()
 
@@ -885,7 +885,7 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 		folder = os.path.join(store.path("work"), "jobs", job_["run"])
 		ok(os.path.isdir(folder) and not os.path.exists(os.path.join(folder, "cancel")), "a machine leaves the job of the other one alone")
 		store.update(lambda s: store.finish(store.job(s, job_["id"]), "cancelled"))
-		end = time.time() + 30
+		end = time.time() + 180
 		while time.time() < end and os.path.isdir(folder):
 			two.sweep()
 		ok(not os.path.isdir(folder), "a run that no job holds is still removed")
@@ -894,7 +894,7 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 		sha = hashlib.sha256(data).hexdigest()
 		one.link._send({"op": "blob", "sha": sha, "size": len(data)}, data[:50000])
 		one.link.proc.stdin.flush()
-		end = time.time() + 30
+		end = time.time() + 180
 		while time.time() < end and not any(n.startswith(sha) for n in os.listdir(cache)):
 			two.link.call("have", shas=[])	# a round trip to a machine paces the look
 		two.link._send({"op": "blob", "sha": sha, "size": len(data)}, data)

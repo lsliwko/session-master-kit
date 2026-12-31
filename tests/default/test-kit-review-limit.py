@@ -188,9 +188,9 @@ class HourlyPrice(Temp):
 
 
 class JointBounds(Temp):
-	"""A joint review above 8 changes, 300 KB or 100 files is refused with a split."""
+	"""A joint review above 4 changes, 300 KB or 100 files is refused with a split."""
 
-	def bounded(self, changes, kb=300, files=100, count=8):
+	def bounded(self, changes, kb=300, files=100, count=4):
 		from smk.upkeep import batch, batch_review, batch_run
 		values = {"review_max_kb": kb, "review_max_files": files, "review_group": count}
 		part = [{"job": "j%d" % i} for i in range(changes)]
@@ -203,8 +203,8 @@ class JointBounds(Temp):
 		got = [settings.DEFAULTS["batch.review_" + n][0] for n in ("group", "max_kb", "max_files")] if hasattr(settings, "DEFAULTS") else None
 		if got is None:
 			text = (KIT / "smk" / "project" / "settings.py").read_text(encoding="utf-8")
-			got = [8, 300, 100] if all('"batch.review_%s": (%d,' % (n, v) in text for n, v in (("group", 8), ("max_kb", 300), ("max_files", 100))) else None
-		self.assertEqual(got, [8, 300, 100])
+			got = [4, 300, 100] if all('"batch.review_%s": (%d,' % (n, v) in text for n, v in (("group", 4), ("max_kb", 300), ("max_files", 100))) else None
+		self.assertEqual(got, [4, 300, 100])
 
 	def test_each_limit_refuses_with_a_split(self):
 		for name, changes, limits in (("kb", 3, dict(kb=250, files=1000)), ("files", 3, dict(kb=10000, files=70)),
@@ -214,7 +214,7 @@ class JointBounds(Temp):
 					self.bounded(changes, **limits)
 
 	def test_inside_the_limits(self):
-		self.bounded(3, kb=300, files=100, count=8)
+		self.bounded(3, kb=300, files=100, count=4)
 
 
 class CacheDefault(Temp):

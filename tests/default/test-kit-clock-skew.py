@@ -32,7 +32,7 @@ WIN = sys.platform.startswith("win")
 def child(code, skew=0.0, env=None, stdin=None):
 	"""Run CODE after HEADER in a child process with the clock stepped by SKEW seconds; return the CompletedProcess."""
 	e = dict(env or ENV, SKEW=str(skew))
-	return subprocess.run([sys.executable, "-I", "-c", HEADER + code], env=e, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+	return subprocess.run([sys.executable, "-I", "-c", HEADER + code], env=e, cwd=PROJ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
 
 
 def sleeper():

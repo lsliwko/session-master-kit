@@ -44,7 +44,7 @@ def run(script, *args, inp=None, env=None, cwd=None, now=None):
 	if now is not None:
 		cmd += ["-c", "import runpy,sys,time; sys.argv.pop(0); time.time=lambda: %r; runpy.run_path(sys.argv[0], run_name='__main__')" % now]
 	r = subprocess.run(cmd + [os.path.join(TOOLS, script)] + list(args), input=inp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-	                   env=env or BASE, cwd=cwd or P, timeout=120)
+	                   env=env or BASE, cwd=cwd or P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace")
 
 

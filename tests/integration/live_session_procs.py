@@ -26,7 +26,7 @@ class SmallScripts(base.SmallScripts):
 		if os.name == "nt":
 			return
 		pc = base.tkit.load("platform_compat")
-		sess = subprocess.Popen([sys.executable, "-c", "import subprocess,time; subprocess.Popen(['sleep','60']); time.sleep(60)"],
+		sess = subprocess.Popen([sys.executable, "-c", "import subprocess,time; subprocess.Popen(['sleep','300']); time.sleep(300)"],
 		                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **pc.group_kwargs())
 		tag = "kitsmalljob%d" % os.getpid()
 		other = os.path.join(TMP, "other-project")	# has its own kit: its job of the same name is not listed

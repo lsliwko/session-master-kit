@@ -49,11 +49,14 @@ def _throwaway():
 def folder():
 	"""The queue's folder, made when missing; OSError when another user owns it."""
 	path = os.environ.get("SMK_QUEUE_DIR") or os.path.join(_throwaway() or P.state_root(), P.MACHINE_FOLDER, "queue")
-	os.makedirs(os.path.join(path, "logs"), mode=0o700, exist_ok=True)
+	logs = os.path.join(path, "logs")
+	if not os.path.isdir(logs):	# one look in place of makedirs on a folder that is there
+		os.makedirs(logs, mode=0o700, exist_ok=True)
 	if hasattr(os, "getuid"):
-		if os.stat(path).st_uid != os.getuid():
+		found = os.stat(path)
+		if found.st_uid != os.getuid():
 			raise OSError("the queue folder belongs to another user: " + path)
-		if os.stat(path).st_mode & 0o077:
+		if found.st_mode & 0o077:
 			os.chmod(path, 0o700)
 	return path
 

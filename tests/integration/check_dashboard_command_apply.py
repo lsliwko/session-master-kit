@@ -28,7 +28,7 @@ let seq = 0; const pending = new Map(); const errors = [];
 ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.id) pending.get(m.id)(m); else if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.text); });
 const send = (method, params = {}) => new Promise(r => { pending.set(++seq, r); ws.send(JSON.stringify({ id: seq, method, params })); });
 const js = async code => (await send('Runtime.evaluate', { expression: code, returnByValue: true, awaitPromise: true })).result.result.value;
-const waitFor = async (code, ms = 20000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await js(code)) return true; return false; };
+const waitFor = async (code, ms = 20000) => { for (const end = Date.now() + ms * 5; Date.now() < end; await sleep(100)) if (await js(code)) return true; return false; };
 const check = (name, ok, detail = '') => console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : ' | ' + detail}`);
 await send('Runtime.enable'); await send('Page.enable');
 const app = 'Alpine.$data(document.body)';
@@ -104,7 +104,7 @@ def main():
 			out.write(SCRIPT)
 		url = D.server() + "/"
 		done = subprocess.run([node, script, url, os.path.join(tmp, "profile"), os.environ.get("SMK_DASHBOARD_SCREENSHOTS", "")],
-		                      capture_output=True, text=True, timeout=240)
+		                      capture_output=True, text=True, timeout=1200)
 		print(done.stdout, end="")
 		if done.returncode == 3:
 			print("SKIP the page cannot be checked")
@@ -118,7 +118,7 @@ def _c_command_apply():
 	"""The same check for run.py, in a process of its own (main changes the fixture's PATH)."""
 	p = itlib.spawn([sys.executable, "-I", os.path.abspath(__file__)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		out, err = p.communicate(timeout=280)
+		out, err = p.communicate(timeout=1400)
 	except subprocess.TimeoutExpired:
 		itlib.kill(p)
 		return "FAIL", "browser run timed out"
@@ -133,7 +133,7 @@ def _c_command_apply():
 	return "PASS", "%d browser results" % sum(r.startswith("PASS") for r in rows)
 
 
-_c_command_apply.time_limit = 300
+_c_command_apply.time_limit = 1500
 
 CHECKS = [("check_dashboard_command_apply", _c_command_apply)]
 

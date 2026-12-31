@@ -230,7 +230,7 @@ class Parallel(unittest.TestCase):
 		env = dict(os.environ, HOME=caller, USERPROFILE=caller, TMPDIR=self.tmp, TMP=self.tmp, TEMP=self.tmp,
 		           SESSION_MASTER_STATE_ROOT=caller, CODEX_MASTER_DIR=caller)
 		env.pop("SMK_TEST_SANDBOX", None)
-		r = subprocess.run([sys.executable, "-I", script], env=env, capture_output=True, text=True, timeout=20)
+		r = subprocess.run([sys.executable, "-I", script], env=env, capture_output=True, text=True, timeout=100)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		home = r.stdout.strip()
 		self.assertEqual(os.path.realpath(os.path.dirname(os.path.dirname(home))), os.path.realpath(self.tmp))

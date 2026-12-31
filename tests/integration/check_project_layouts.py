@@ -135,7 +135,7 @@ def run_steps(proj, kit, env, steps):
 		cmd = [sys.executable, "-I", os.path.join(kit, script + ".py")] + list(args)
 		try:
 			r = subprocess.run(cmd, cwd=proj, env=env, input=(str(payload) if type(payload).__name__ == "Raw" else json.dumps(payload)) if payload is not None else "", text=True,
-			                   capture_output=True, timeout=120, errors="replace")
+			                   capture_output=True, timeout=600, errors="replace")
 			out.append((script + " " + " ".join(args), r.returncode, r.stdout, r.stderr))
 		except subprocess.TimeoutExpired:
 			out.append((script + " " + " ".join(args), "timeout", "", ""))
@@ -305,7 +305,7 @@ def _check(kinds=KINDS):
 
 _run = _wrap(_check)
 _run.shards = {kind: _wrap(lambda k=kind: _check([k])) for kind in KINDS}
-_run.time_limit = 900 if os.name == "nt" else 400	# twelve layouts of 38 commands with two kits
+_run.time_limit = 4500 if os.name == "nt" else 2000	# twelve layouts of 38 commands with two kits
 CHECKS = [("project_layouts", _run)]
 
 

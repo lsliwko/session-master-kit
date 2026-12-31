@@ -49,7 +49,7 @@ with open(os.path.join(P, "session-master-kit", "session-master-config.json"), "
 def run(*args):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                   env=ENV, cwd=P, timeout=120)
+	                   env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 

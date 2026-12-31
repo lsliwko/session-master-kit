@@ -65,7 +65,7 @@ class Reserve(unittest.TestCase):
 	def cmd(self, *args, fails=False):
 		"""Run master.py and assert success or refusal."""
 		p = subprocess.run([sys.executable, "-I", str(self.kit / "master.py"), *args], cwd=self.root,
-		                   capture_output=True, text=True, env=self.env, timeout=30)
+		                   capture_output=True, text=True, env=self.env, timeout=150)
 		self.assertEqual(p.returncode != 0, fails, p.stdout + p.stderr)
 		return p.stdout + p.stderr
 

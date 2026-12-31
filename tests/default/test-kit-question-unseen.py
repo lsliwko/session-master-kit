@@ -502,17 +502,17 @@ class UnseenAuthorMessage(unittest.TestCase):
 
 		def slow(data):
 			inside.set()
-			release.wait(10)
+			release.wait(50)
 			data.setdefault("sessions", {})["31"] = {}
 		first = threading.Thread(target=self.seen._update, args=(slow,))
 		second = threading.Thread(target=self.seen.mark, args=({1: [1]}, 32))
 		first.start()
-		self.assertTrue(inside.wait(10))
+		self.assertTrue(inside.wait(50))
 		second.start()
 		second.join(0.3)	# without the lock it ends here and the first writer replaces its row
 		release.set()
-		first.join(10)
-		second.join(10)
+		first.join(50)
+		second.join(50)
 		self.assertLessEqual({"31", "32"}, set(self.seen._load()["sessions"]))
 
 	def test_record_that_cannot_be_written(self):

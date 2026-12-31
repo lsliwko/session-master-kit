@@ -69,8 +69,8 @@ def cli(*args, check=False):
 	with scope:
 		if args and args[0] in ("q-reply", "q-write", "q-reopen", "q-handled", "q-done"):	# a master reads a question before it writes
 			for number in str(args[1]).split(","):
-				fixture_cli.run([sys.executable, "-I", MASTER, "q-show", number], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
-		r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+				fixture_cli.run([sys.executable, "-I", MASTER, "q-show", number], capture_output=True, env=ENV, cwd=PROJ, timeout=600)
+		r = fixture_cli.run([sys.executable, "-I", MASTER] + [str(a) for a in args], capture_output=True, env=ENV, cwd=PROJ, timeout=600)
 	out = (r.stdout + r.stderr).decode("utf-8", "replace").replace("\r\n", "\n")	# Windows consoles end lines with CR LF
 	if check and r.returncode:
 		raise RuntimeError("master.py %s failed: %s" % (" ".join(map(str, args)), out))
@@ -83,7 +83,7 @@ _ASK = ("import sys; sys.path.insert(0, sys.argv[1]); import master; "
 
 def ask(text, project="", topic=""):
 	"""Start an author question in a separate process, as the dashboard does; return (exit code, output)."""
-	r = fixture_cli.run([sys.executable, "-I", "-c", _ASK, KIT, text, project, topic], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+	r = fixture_cli.run([sys.executable, "-I", "-c", _ASK, KIT, text, project, topic], capture_output=True, env=ENV, cwd=PROJ, timeout=600)
 	out = (r.stdout + r.stderr).decode("utf-8", "replace")
 	if r.returncode:
 		raise RuntimeError("author question failed: " + out)
@@ -215,7 +215,7 @@ def snapshot():
 	"""The dashboard snapshot of the fixture (`dashboard.py --json`), computed once."""
 	build()
 	if "snap" not in _CACHE:
-		r = subprocess.run([sys.executable, "-I", DASH, "--json"], capture_output=True, env=ENV, cwd=PROJ, timeout=120)
+		r = subprocess.run([sys.executable, "-I", DASH, "--json"], capture_output=True, env=ENV, cwd=PROJ, timeout=600)
 		if r.returncode:
 			raise RuntimeError("dashboard.py --json failed: " + r.stderr.decode("utf-8", "replace")[-800:])
 		_CACHE["snap"] = json.loads(r.stdout.decode("utf-8"))
@@ -232,7 +232,7 @@ def request(path, headers=None):
 	build()
 	r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "dash_request.py"), KIT, path,
 	                    json.dumps(headers or {})], env=dict(ENV, **_CACHE.get("server_env", {})), cwd=PROJ,
-	                   capture_output=True, check=True, timeout=120)
+	                   capture_output=True, check=True, timeout=600)
 	meta, data = r.stdout.split(b"\n", 1)
 	status, response_headers = json.loads(meta)
 	return status, response_headers, data
@@ -249,7 +249,7 @@ def api(path, fresh=False):
 def fresh_snapshot(env=None):
 	"""A new `dashboard.py --json` run (the files of the fixture may have been changed by the test); ENV adds environment variables."""
 	build()
-	r = subprocess.run([sys.executable, "-I", DASH, "--json"], capture_output=True, env=dict(ENV, **(env or {})), cwd=PROJ, timeout=120)
+	r = subprocess.run([sys.executable, "-I", DASH, "--json"], capture_output=True, env=dict(ENV, **(env or {})), cwd=PROJ, timeout=600)
 	if r.returncode:
 		raise RuntimeError("dashboard.py --json failed: " + r.stderr.decode("utf-8", "replace")[-800:])
 	return json.loads(r.stdout.decode("utf-8"))

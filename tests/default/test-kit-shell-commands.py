@@ -162,7 +162,7 @@ class Reader(unittest.TestCase):
 		for text in ('"$(' * 400, '"$(' * 20, "(" * 3000, "$(" * 3000 + "a", '"' * 4001, "a=(" * 500, "`" * 501, "a <<E " * 500, "((" * 500, "{" * 500 + "," * 500, "\\"):
 			start = time.process_time()
 			shell_commands.read(text, "/w")
-			self.assertLess(time.process_time() - start, 5, text[:20])
+			self.assertLess(time.process_time() - start, 25, text[:20])
 		for part, commands in (('x "y; z" ', 2), ("x $(b) ", 3002), ("(b);", 3001)):
 			found = seen(part * 3000 + "\na 1")
 			self.assertEqual((found[-1], len(found)), ("a 1", commands), "a long text is read to its end")

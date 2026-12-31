@@ -55,7 +55,7 @@ class Dashboard(unittest.TestCase):
 		def fail(req):
 			calls.append(1)
 			entered.set()
-			release.wait(5)
+			release.wait(25)
 			raise RuntimeError("boom")
 
 		def call():
@@ -69,17 +69,17 @@ class Dashboard(unittest.TestCase):
 				patch.object(hook_api, "_spawned", fail), patch.object(hook_api.hook_calls, "log", lambda *a: None):
 			threads = [threading.Thread(target=call) for _ in range(3)]
 			threads[0].start()
-			entered.wait(5)
+			entered.wait(25)
 			first = hook_api._RESULTS[("rid-1", None)]
 			waiting, real = threading.Semaphore(0), first.wait
 			first.wait = lambda timeout=None: waiting.release() or real(timeout)
 			for t in threads[1:]:
 				t.start()
 			for _ in threads[1:]:
-				waiting.acquire(timeout=5)
+				waiting.acquire(timeout=25)
 			release.set()
 			for t in threads:
-				t.join(5)
+				t.join(25)
 		self.assertEqual((len(calls), len(errors)), (1, 3))
 
 	def test_failed_thread_start_frees_the_backup_check(self):

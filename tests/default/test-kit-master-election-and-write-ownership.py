@@ -215,7 +215,7 @@ class ResumedSession(unittest.TestCase):
 
 	def finish(self, p):
 		"""Wait for the hook process P; returns (its output, the lock afterwards)."""
-		out, err = p.communicate(timeout=60)
+		out, err = p.communicate(timeout=300)
 		self.assertEqual(p.returncode, 0, err)
 		return out, json.loads(Path(self.state, "master.json").read_text())
 

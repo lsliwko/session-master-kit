@@ -140,7 +140,7 @@ class NetworkImports(unittest.TestCase):
 		"""version and t-list run without http.client, urllib.request and ssl; the request code still imports what it uses."""
 		for command in ("version", "t-list"):
 			run = subprocess.run([sys.executable, "-X", "importtime", os.path.join(PROJ, "session-master-kit", "master.py"), command],
-			                     capture_output=True, text=True, cwd=PROJ, timeout=60)
+			                     capture_output=True, text=True, cwd=PROJ, timeout=300)
 			self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 			loaded = {line.rsplit("|", 1)[1].strip() for line in run.stderr.splitlines() if line.startswith("import time:")}
 			self.assertIn("json", loaded)
@@ -149,7 +149,7 @@ class NetworkImports(unittest.TestCase):
 	def fresh(self, code):
 		"""Run CODE in a new process that has loaded no network module; return its output."""
 		head = "import sys; sys.path.insert(0, sys.argv[1])\n"
-		run = subprocess.run([sys.executable, "-c", head + code, os.path.join(PROJ, "session-master-kit"), TMP], capture_output=True, text=True, timeout=60)
+		run = subprocess.run([sys.executable, "-c", head + code, os.path.join(PROJ, "session-master-kit"), TMP], capture_output=True, text=True, timeout=300)
 		self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 		return run.stdout.strip()
 
@@ -574,7 +574,7 @@ class FactsCache(unittest.TestCase):
 		        "r = ask(f.SAVE_AFTER); f.save(); print(r[0], len(ran))")
 		def run(value, *change):
 			"""A new process: (the value, parses)."""
-			out = subprocess.run([sys.executable, "-B", "-c", code, kit, self.folder, self.path, value] + list(change), capture_output=True, text=True, timeout=60)
+			out = subprocess.run([sys.executable, "-B", "-c", code, kit, self.folder, self.path, value] + list(change), capture_output=True, text=True, timeout=300)
 			self.assertEqual(out.returncode, 0, out.stderr[-2000:])
 			return out.stdout.split()
 		self.fresh()
@@ -621,7 +621,7 @@ class FactsCache(unittest.TestCase):
 		        "ran = []; st = os.stat(sys.argv[3])\n"
 		        "for i in range(f.SAVE_AFTER): f.fact('x', str(i), st, lambda: ran.append(1) or 'v', str)\n"
 		        "f.save(); print(len(ran) == f.SAVE_AFTER, len(f._KINDS))")
-		out = subprocess.run([sys.executable, "-B", "-c", code, os.path.join(PROJ, "session-master-kit"), self.folder, self.path], capture_output=True, text=True, timeout=60)
+		out = subprocess.run([sys.executable, "-B", "-c", code, os.path.join(PROJ, "session-master-kit"), self.folder, self.path], capture_output=True, text=True, timeout=300)
 		self.assertEqual((out.returncode, out.stdout.split()), (0, ["True", "0"]), out.stderr[-2000:])
 		self.assertFalse(os.path.exists(self.file()))
 

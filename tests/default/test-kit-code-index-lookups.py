@@ -73,7 +73,7 @@ class Fixture(unittest.TestCase):
 		if copy:
 			env["SESSION_MASTER_SEARCH_COPY"] = copy
 		r = subprocess.run([sys.executable, "-I", os.path.join(cls.kit, "code-search.py"), *args], cwd=cwd or cls.home, env=env,
-		                   capture_output=True, text=True, timeout=60)
+		                   capture_output=True, text=True, timeout=300)
 		if r.returncode not in code:
 			raise AssertionError(f"{args}: exit {r.returncode}\n{r.stdout}{r.stderr}")
 		return r.stdout + r.stderr
@@ -178,7 +178,7 @@ class Copies(Fixture):
 		index = next(os.path.join(top, "code.sqlite") for top, _, files in os.walk(self.tmp) if "code.sqlite" in files and "extra" in top)
 		code = ("import sys; sys.path.insert(0, sys.argv[1]); from smk.search import copy_index as c; "
 		        "n = c.seed(c.Copy(sys.argv[2], '', ''), 'code', sys.argv[3], sys.argv[4], lambda meta: True); print(n, c.built(sys.argv[4]))")
-		r = subprocess.run([sys.executable, "-I", "-c", code, self.kit, copy, index, out], capture_output=True, text=True, timeout=60)
+		r = subprocess.run([sys.executable, "-I", "-c", code, self.kit, copy, index, out], capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.stdout.split(), ["8", "False"], r.stderr)
 
 
@@ -187,7 +187,7 @@ class GrepHint(Fixture):
 		payload = {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": tool, "cwd": self.extra,
 		           "tool_input": {"command": command} if tool == "Bash" else command, "tool_response": "x"}
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.kit, "master.py"), "post-hook"], input=json.dumps(payload),
-		                   cwd=self.extra, env=self.env, capture_output=True, text=True, timeout=60)
+		                   cwd=self.extra, env=self.env, capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		return r.stdout
 

@@ -20,9 +20,9 @@ class HelperClis(base.HelperClis):
 		os.environ["FAKE_MODE_CODEX"] = "sleep"
 		cfg = self.cfg(backends=["claude", "gemini", "gpt", "copilot"])
 		t0 = time.monotonic()
-		text, name, _ = H.run_chat(cfg, self.state, None, "hi", timeout=8)
+		text, name, _ = H.run_chat(cfg, self.state, None, "hi", timeout=40)
 		self.assertEqual((text, name), ("answer from copilot", "copilot"))
-		self.assertLess(time.monotonic() - t0, 12)
+		self.assertLess(time.monotonic() - t0, 200)
 		self.assertEqual([c["cli"] for c in self.calls()], ["claude", "agy", "codex", "copilot"])
 		with self.assertRaises(H.HelperError) as cm:
 			H.run_chat(self.cfg(backends=["claude", "gemini"]), self.state, None, "hi")

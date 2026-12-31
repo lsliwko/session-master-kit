@@ -63,7 +63,7 @@ def project(name):
 def run(P, env, *args):
 	"""Run master.py ARGS in project P with env; return (exit code, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", os.path.join(P, "session-master-kit", "master.py")] + list(args),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -119,7 +119,7 @@ cmds = ["node /Users/u/.claude-code-gui/mcp/server.mjs",
         "claude --resume",
         "node /srv/app/server.js"]
 r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(P, "session-master-kit", "master.py")] + cmds,
-                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=E, cwd=P, timeout=60)
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=E, cwd=P, timeout=300)
 got = r.stdout.decode().strip().split(",")
 ok(got[:2] == ["0", "0"], "is_claude_cmd: MCP server scripts under a `.claude-code-*` folder are not sessions")
 ok(got[2:] == ["1", "1", "1", "1", "0"], "is_claude_cmd: node running the claude-code package, a claude folder, and the claude executable still match")

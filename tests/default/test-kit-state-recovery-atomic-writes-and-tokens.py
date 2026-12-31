@@ -76,7 +76,7 @@ class Project(unittest.TestCase):
 	def run_k(self, *args, stdin=None, env=None, cwd=None):
 		"""Run master.py of the temp project with `args` and return (exit code, stdout plus stderr)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "master.py")] + list(args), cwd=cwd or self.proj,
-		                   env=env or self.env, input=stdin, capture_output=True, text=True, timeout=120)
+		                   env=env or self.env, input=stdin, capture_output=True, text=True, timeout=600)
 		return r.returncode, r.stdout + r.stderr
 
 	def ok(self, *args, **kw):

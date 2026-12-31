@@ -43,7 +43,7 @@ PY = sys.executable
 
 def M(*a, stdin=None, env=None):
 	"""Run master.py with the arguments A; return (exit code, output)."""
-	r = subprocess.run([PY, "-I", MASTER] + list(a), input=stdin, capture_output=True, text=True, env=env or ENV, timeout=120)
+	r = subprocess.run([PY, "-I", MASTER] + list(a), input=stdin, capture_output=True, text=True, env=env or ENV, timeout=600)
 	return r.returncode, r.stdout + r.stderr
 
 

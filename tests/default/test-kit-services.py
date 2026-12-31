@@ -148,7 +148,7 @@ class Services(unittest.TestCase):
 	def _end(p):
 		"""Stop a stand-in session process."""
 		p.stdin.close()
-		p.wait(10)
+		p.wait(50)
 
 	def _kill_started(self):
 		"""Stop every program the fixture service started."""
@@ -164,21 +164,21 @@ class Services(unittest.TestCase):
 		"""Kill PID from a helper process and wait (at most 60 s) until it has ended, gone or a zombie: the fixture's programs are
 		detached grandchildren, which the test runner's signal guard does not let this process signal."""
 		if os.name == "nt":	# signal 0 is Ctrl+C for the whole console there
-			subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=30)
+			subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=150)
 			subprocess.run([sys.executable, "-I", "-c", "import sys, time\nsys.path.insert(0, sys.argv[2])\nfrom smk.base import platform_compat as PC\n"
-			                "end = time.time() + 10\nwhile PC.pid_alive(int(sys.argv[1])) is not False and time.time() < end:\n\ttime.sleep(0.02)",
-			                str(pid), self.K], timeout=30)
+			                "end = time.time() + 60\nwhile PC.pid_alive(int(sys.argv[1])) is not False and time.time() < end:\n\ttime.sleep(0.02)",
+			                str(pid), self.K], timeout=150)
 			return
 		subprocess.run([sys.executable, "-I", "-c", "import os, sys, time\npid = int(sys.argv[1])\ntry:\n\tos.kill(pid, int(sys.argv[2]))\n"
-		                "except OSError:\n\tpass\nend = time.time() + 60\nwhile time.time() < end:\n\ttry:\n\t\tos.kill(pid, 0)\n"
+		                "except OSError:\n\tpass\nend = time.time() + 300\nwhile time.time() < end:\n\ttry:\n\t\tos.kill(pid, 0)\n"
 		                "\texcept OSError:\n\t\tbreak\n\ttry:\n\t\twith open('/proc/%d/stat' % pid, 'rb') as f:\n"
 		                "\t\t\tif f.read().rsplit(b')', 1)[1].split()[0] == b'Z':\n\t\t\t\tbreak\n\texcept OSError:\n\t\tpass\n\ttime.sleep(0.02)",
-		                str(pid), str(int(getattr(signal, "SIGKILL", 9)))], timeout=90)
+		                str(pid), str(int(getattr(signal, "SIGKILL", 9)))], timeout=450)
 
 	def run_k(self, *args, stdin=None, env=None):
 		"""Run master.py ARGS; return (exit code, output)."""
 		r = subprocess.run([sys.executable, "-I", os.path.join(self.K, "master.py"), *args], input=stdin, capture_output=True, text=True,
-		                   cwd=self.P, env=env or self.env, timeout=120)
+		                   cwd=self.P, env=env or self.env, timeout=600)
 		return r.returncode, r.stdout + r.stderr
 
 	def fake_rec(self):
@@ -304,7 +304,7 @@ class Services(unittest.TestCase):
 		line = self.claim()
 		self.assertIn("restarted for this session", line)
 		self.assertIn("no recorded owner", line)
-		p.wait(10)
+		p.wait(50)
 
 	def test_left_alone_states(self):
 		"""Unconfirmed, stopped on purpose and foreign programs are never started or stopped; config off says so."""
@@ -339,7 +339,7 @@ class Services(unittest.TestCase):
 		for t in threads:
 			t.start()
 		for t in threads:
-			t.join(180)
+			t.join(900)
 		self.assertTrue(all(code == 0 for code, _ in outs), outs)
 		with open(self.fake + ".pids") as f:
 			pids = [int(x) for x in f.read().split()]
@@ -485,7 +485,7 @@ class Leftovers(unittest.TestCase):
 
 		def run(*args):
 			"""Run master.py ARGS in the fixture project; return its output."""
-			r = subprocess.run([sys.executable, "-I", M, *args], capture_output=True, text=True, cwd=proj, env=env, timeout=60)
+			r = subprocess.run([sys.executable, "-I", M, *args], capture_output=True, text=True, cwd=proj, env=env, timeout=300)
 			return r.stdout + r.stderr
 
 		run("claim", "M1")
@@ -496,7 +496,7 @@ class Leftovers(unittest.TestCase):
 		        "print('\\n'.join(M.watchdog_lines(minutes=9999)))")
 		lines = []
 		for _ in range(2):
-			r = subprocess.run([sys.executable, "-I", "-c", code, M], capture_output=True, text=True, cwd=proj, env=env, timeout=60)
+			r = subprocess.run([sys.executable, "-I", "-c", code, M], capture_output=True, text=True, cwd=proj, env=env, timeout=300)
 			lines.append(r.stdout + r.stderr)
 			subprocess.run([sys.executable, "-I", "-c", "import json,sys; json.dump({'time': 0}, open(sys.argv[1], 'w'))",
 			                os.path.join(state, "watchdog-leftovers.json")], check=True)

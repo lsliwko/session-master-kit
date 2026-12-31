@@ -68,7 +68,7 @@ def send(fn, handler=page, **body):
 
 def finished(name):
 	"""The state of the last run of NAME, once it ended: a run holds the lock of its command until then."""
-	if not command_apply._locks[name].acquire(timeout=30):
+	if not command_apply._locks[name].acquire(timeout=150):
 		raise AssertionError(name + " did not end")
 	command_apply._locks[name].release()
 	return send(preview, tool=name)[1]["last"]

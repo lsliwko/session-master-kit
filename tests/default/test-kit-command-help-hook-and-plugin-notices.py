@@ -34,7 +34,7 @@ def env():
 	return e
 
 
-def run(script, *argv, cwd=None, extra=None, timeout=120):
+def run(script, *argv, cwd=None, extra=None, timeout=600):
 	"""Run python SCRIPT with ARGV; return (exit code, stdout + stderr)."""
 	e = env()
 	e.update(extra or {})

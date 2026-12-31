@@ -40,6 +40,25 @@ def live_snapshot():
 	return _with_proc_table(build)
 
 
+def question_snapshot():
+	"""The question rows of the live part alone: no tasks, agents or gauges are collected for them."""
+	with once.reads(files=True), facts_cache.on(), reuse.on():
+		at = timefmt.format_local()
+		_, opened, other = questions._collect_questions_detail()
+		_own_projects((("q", opened + other),), shared.ledger.ledger_events(False))
+		shared.name_rows(opened + other)
+		return {"generated_at": at, "questions_detail": opened, "other_questions": other}
+
+
+def _own_projects(rows, events):
+	"""Give the ROWS, ((kind, items), ...), the project that EVENTS name for them."""
+	if shared.M.PROJECTS:
+		owners = shared.ledger.project_ids(events)
+		for kind, items in rows:
+			for item in items:
+				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
+
+
 def _with_proc_table(build):
 	"""BUILD() with one process-table read for all its PID lookups and one task replay per ledger state."""
 	with once.reads(files=True), facts_cache.on(), reuse.on():
@@ -154,11 +173,7 @@ def _collect_live():
 	if warnings:
 		ledger_metrics["warnings"] = warnings
 	questions._add_task_question_links(tasks_detail + recent_done_tasks, questions_detail, other_questions, events)
-	if shared.M.PROJECTS:
-		owners = ledger.project_ids(events)
-		for kind, items in (("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)):
-			for item in items:
-				item.setdefault("project_id", owners.get((kind, str(item["id"])), "home"))
+	_own_projects((("t", tasks_detail + recent_done_tasks), ("q", questions_detail + other_questions)), events)
 	shared.name_rows(tasks_detail + recent_done_tasks + questions_detail + other_questions)
 	by_task = {}
 	for name, entry in active_agents.items():

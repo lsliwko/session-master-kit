@@ -32,7 +32,7 @@ ok = tkit.ok
 
 def run(*args):
 	"""Run master.py ARGS in the temp project; return (exit code, stdout, stderr)."""
-	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", M] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -46,7 +46,7 @@ if os.name != "nt":
 		                     env=ENV, cwd=P)
 		time.sleep(3)
 		w.send_signal(signal.SIGTERM)
-		o, e = w.communicate(timeout=30)
+		o, e = w.communicate(timeout=150)
 		ok(w.returncode == 143 and b"re-arm: start proc-wait again" in o, "proc-wait stopped by SIGTERM: re-arm hint, exit 143")
 	finally:
 		sleeper.kill()

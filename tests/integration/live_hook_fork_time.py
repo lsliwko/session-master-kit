@@ -48,6 +48,6 @@ served.send_msg(mine, {"env": {k: v for k, v in os.environ.items() if k != "TZ"}
 sys.stdout.write(served.recv_msg(mine)["out"])
 '''
 us = float(subprocess.run([sys.executable, "-I", "-c", CHILD, KIT], env=dict(base, **({"TZ": start} if start else {})), capture_output=True, text=True,
-                          timeout=60, check=True).stdout)
+                          timeout=300, check=True).stdout)
 tkit.ok(us < 20, "a local time reading in a forked hook child takes %.1f us of CPU (limit 20)" % us)
 sys.exit(1 if tkit.failures() else 0)

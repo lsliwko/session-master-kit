@@ -74,7 +74,7 @@ class Critical(unittest.TestCase):
 
 		with mock.patch.object(processes, "proc_start_time", return_value="111"), mock.patch.object(os, "fdopen", paused):
 			first = leases.lease_acquire(lease, 30, "A", 0)
-			threads[0].join(10)
+			threads[0].join(50)
 		self.assertEqual((first["holder"], other, leases._lease_read(lease)["holder"]), ("A", [None], "A"))
 
 
@@ -225,7 +225,7 @@ class Server(unittest.TestCase):
 
 		with mock.patch.object(server_client, "read_record", interleave):
 			server_client.clear_record(state, "a")
-		threads[0].join(10)
+		threads[0].join(50)
 		self.assertEqual(real(state)["server_id"], "b")
 
 	def test_adopted_server_with_a_reused_pid_ends_the_wait(self):

@@ -8,6 +8,36 @@ All notable changes to Session Master Kit. The format follows [Keep a Changelog]
 
 Versions 1.0.0 to 9.0.0 are the numbers given retroactively to the releases before the `VERSION` file existed (9.1.0); they have no date.
 
+## 15.16.0 - 2026-12-31
+
+### Added
+
+- Setting `guard_whitelist`: shell commands the user allows the claimed master although a check of the kit refuses them, as regular expressions for the whole command. It never counts for agents and never opens the master lock.
+- **Search logs** in the Questions panel searches what was said in questions and tasks, as the ledger holds it now, with the reasons of `t-block`, status texts and task results, and opens the question or task of a message. A note that only the progress or the release record of a task holds is not found. Excluded projects and topics stay out.
+- `log-search.py decided` shows the time to the second and names a later answer of the same question. Briefs show the same lines.
+
+### Changed
+
+- The **Questions** panel lists the questions waiting for the master above the read ones.
+- `master.py git-commit` stages in a copy of the index: a run that fails or is killed before the commit leaves the index as it was, and a change that another program stages meanwhile is no longer taken back. With the Git setting `light.history` set to `true` it works in a clone without old file contents and downloads none of them (Git 2.45.1 or later).
+- A joint review holds at most 4 changes, and a waiting batch starts early at 4 (both were 8). `batch.review_group` sets another size of a review.
+- The browser tab shows the number of unread open questions, without blocked tasks.
+- A question row shows its last change with date and time; an edited text, a note, a script result and asking again count too.
+- An answer, reply or new question sent in the dashboard is confirmed once it is saved and the master is notified; the lists are written afterwards. The **Questions** panel no longer waits for the tasks and statistics.
+- The dashboard and the queue repeat less work: unchanged token statistics are not read again, nor a process registry above 4 MB, and between two full scans the disk use measures mostly changed files only.
+
+### Fixed
+
+- A follow-up in a merged question stays "Waiting for master" until the master writes in the question it went into. The result of a finished task does not count.
+- **Add question** shows "Waiting for master" only while the message is being sent.
+- A model assessment for task number 0 is refused.
+- The task loop writes its reminders to the inbox as plain text.
+
+### Tests
+
+- Time limits of tests are five times as long: they stop a hanging test, not one on a slow machine.
+- The browser check of the dashboard runs again; its test data had a field that ledger format 3 does not know.
+
 ## 15.15.1 - 2026-12-30
 
 ### Fixed

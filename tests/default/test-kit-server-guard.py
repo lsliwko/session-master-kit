@@ -464,7 +464,7 @@ class AgentStart(unittest.TestCase):
         env.update(SESSION_MASTER_DIR=state, SESSION_MASTER_PROJECT_DIR=project, CLAUDE_SESSION_PID=str(os.getpid()),
                    SESSION_MASTER_SERVER="off", MASTER_LEDGER_FILE=os.path.join(project, "ledger.jsonl"), MASTER_NO_CAFFEINE="1",
                    MASTER_NO_STATS="1")
-        r = subprocess.run([sys.executable, "-I", "-c", code], env=env, cwd=project, capture_output=True, text=True, timeout=60,
+        r = subprocess.run([sys.executable, "-I", "-c", code], env=env, cwd=project, capture_output=True, text=True, timeout=300,
                            stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         self.assertIn("left 0", r.stdout)

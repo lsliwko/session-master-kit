@@ -46,7 +46,7 @@ KIT = os.path.join(P, "session-master-kit")
 def run(*args, env=ENV):
 	"""Run master.py with ARGS in the isolated project; return (exit code, stdout + stderr)."""
 	r = fixture_cli.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + list(args), stdout=subprocess.PIPE,
-	                    stderr=subprocess.PIPE, env=env, cwd=P, timeout=120)
+	                    stderr=subprocess.PIPE, env=env, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -97,7 +97,7 @@ probe = ("import importlib.util, json, sys\n"
          "d = load('dashboard', sys.argv[1])\n"
          "print(json.dumps(d._parse_md_fields(sys.stdin.read())[0]))\n")
 r = subprocess.run([sys.executable, "-I", "-c", probe, tkit.kit_path("dashboard", folder=KIT)], input=show.encode(), stdout=subprocess.PIPE,
-                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=60)
+                   stderr=subprocess.PIPE, env=ENV, cwd=P, timeout=300)
 fields = json.loads(r.stdout or b"{}")
 ok("Second addition" in fields.get("Extra instructions", "") and fields.get("Task") == "Add CSV export to the report view",
    "dashboard fields keep the additions apart from the description: %s %s" % (fields, r.stderr.decode()[-300:]))

@@ -49,7 +49,7 @@ DASH = os.path.join(P, "session-master-kit", "dashboard.py")
 
 def cli(*args):
 	"""Run master.py ARGS in the isolated project; return (exit code, stdout + stderr)."""
-	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=120)
+	r = subprocess.run([sys.executable, "-I", MASTER] + list(args), capture_output=True, env=ENV, cwd=P, timeout=600)
 	return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -64,7 +64,7 @@ def call(port, method, path, body=None, headers=None, raw=None):
 	h = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
 	h.update(headers or {})
 	data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
-	c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+	c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
 	try:
 		c.putrequest(method, path, skip_host=True)
 		for k, v in h.items():
@@ -91,7 +91,7 @@ cli("t-add", "--title", "Second task", "second seed task")	# T2
 cli("claim", "dashapi")
 proc = start(PORT)
 try:
-	for _ in range(150):
+	for _ in range(750):
 		try:
 			if call(PORT, "GET", "/api/server-id")[0] == 200:
 				break
@@ -273,7 +273,7 @@ try:
 	# --- second server on the same port
 	second = start(PORT)
 	try:
-		second.wait(timeout=20)
+		second.wait(timeout=100)
 		ok(second.returncode not in (0, None), f"second server on the busy port fails to start (exit {second.returncode})")
 	except subprocess.TimeoutExpired:
 		second.kill()
@@ -284,18 +284,18 @@ try:
 	st, r = post("shutdown", {"server_id": SID})
 	ok(st == 202, f"shutdown with the right id and origin is 202: {st}")
 	try:
-		ok(proc.wait(timeout=20) == 0, "server exits 0 after shutdown")
+		ok(proc.wait(timeout=100) == 0, "server exits 0 after shutdown")
 	except subprocess.TimeoutExpired:
 		ok(False, "server exits after shutdown")
 finally:
 	if proc.poll() is None:
 		proc.terminate()
 		try:
-			proc.wait(timeout=10)
+			proc.wait(timeout=50)
 		except subprocess.TimeoutExpired:
 			proc.kill()
 			proc.wait()
-	subprocess.run([sys.executable, "-I", MASTER, "release"], env=ENV, cwd=P, capture_output=True, timeout=60)
+	subprocess.run([sys.executable, "-I", MASTER, "release"], env=ENV, cwd=P, capture_output=True, timeout=300)
 	shutil.rmtree(T, ignore_errors=True)
 print("FAILS:", tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

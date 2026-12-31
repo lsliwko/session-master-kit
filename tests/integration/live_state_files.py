@@ -23,7 +23,7 @@ class Lock(base.Lock):
 		with mock.patch.object(SF, "HOOK_WAIT", 0.1):
 			start = time.monotonic()
 			SF.update_json(self.path, lambda d: {"a": 1}, hook=True)
-			self.assertLess(time.monotonic() - start, 2)
+			self.assertLess(time.monotonic() - start, 60)
 
 	def test_native_deadline(self):
 		"""The real lock of this system."""

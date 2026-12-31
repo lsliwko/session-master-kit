@@ -22,7 +22,7 @@ MASTER = os.path.join(Q.kit, "master.py")
 
 
 def queue(*args, **kw):
-	return subprocess.run([sys.executable, "-I", MASTER, "queue", *args], capture_output=True, text=True, timeout=90, **kw)
+	return subprocess.run([sys.executable, "-I", MASTER, "queue", *args], capture_output=True, text=True, timeout=450, **kw)
 
 
 def add(*args):

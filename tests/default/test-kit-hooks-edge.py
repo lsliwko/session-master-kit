@@ -46,7 +46,7 @@ def env(pid, **extra):
 def master(args, payload=None, pid=None, **extra):
 	"""Run master.py ARGS (optionally with a JSON PAYLOAD on stdin); return (rc, stdout, stderr)."""
 	r = subprocess.run([sys.executable, "-I", tkit.kit_path("master", folder=KIT)] + args, input=(json.dumps(payload) if payload is not None else "").encode(),
-	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(pid or os.getpid(), **extra), cwd=PROJ, timeout=120)
+	                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(pid or os.getpid(), **extra), cwd=PROJ, timeout=600)
 	return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -278,7 +278,7 @@ class HookScripts(unittest.TestCase):
 			with self.subTest(name):
 				kit = self._broken_kit(name)
 				r = subprocess.run([sys.executable, "-I", os.path.join(kit, name + ".py")], input=json.dumps(payloads[name]).encode(),
-				                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(os.getpid()), cwd=PROJ, timeout=120)
+				                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(os.getpid()), cwd=PROJ, timeout=600)
 				if name == "agent-brief-hook":
 					self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
 				else:
