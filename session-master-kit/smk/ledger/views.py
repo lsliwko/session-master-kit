@@ -26,9 +26,9 @@ open = PC.text_open  # text files are UTF-8 on every OS
 
 def question_task_waits(dependencies=None, *, only=None):
 	"""Map each open question to its waiting tasks and the dependencies that would remain after answering it. ONLY = one question
-	number: replay just the tasks that concern it; the result is complete for that question."""
+	number or several: replay just the tasks that concern them; the result is complete for these questions."""
 	if only is not None:
-		dependencies = items.waits_for(only)
+		dependencies = items.waits_for(*([only] if isinstance(only, int) else only))
 	if dependencies is None:
 		dependencies = {}
 		t_load(dependencies=dependencies)

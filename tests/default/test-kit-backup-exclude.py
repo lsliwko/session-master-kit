@@ -286,6 +286,26 @@ ok(editors() == {}, "workspace file", editors())
 ok(editors() == {"home": ["VS Code family"]}, "another workspace file without the setting", editors())
 (root / "q.code-workspace").unlink()
 ws.unlink()
+# Java: its own list; a workspace file of another project counts for the folders it names.
+from smk.upkeep import disk_use
+other = root / "elsewhere"
+other.mkdir()
+(other / "pom.xml").write_text("")
+ws = other / "o.code-workspace"
+named = '{"folders": [{"path": ".."}], "settings": {"files.watcherExclude": {"**/.smk/**": true}, "search.exclude": {"**/.smk": true}%s}}'
+ws.write_text(named % "")
+own_projects, disk_use._projects = disk_use._projects, lambda: {"home": str(root), "other": str(other)}
+backup_notice.forget()
+w = settled()
+ok(w and w["editors"] == ["home: VS Code family does not skip .smk; missing: java.import.exclusions, java.project.resourceFilters"], "Java lists missing", w)
+posts.clear()
+ok(send(api_actions.post_skip_smk)[0] == 201 and len(posts) == 1 and w["editors"][0] in posts[0][1], "one request to the master", posts)
+ws.write_text(named % ', "java.import.exclusions": ["**/.smk/**"], "java.project.resourceFilters": ["node_modules", "\\\\.smk"]')
+ok(editors() == {}, "the workspace file of another project counts", editors())
+ok(send(api_actions.post_skip_smk)[0] == 409, "nothing to ask: refused")
+disk_use._projects = own_projects
+ws.unlink()
+posts.clear()
 (root / ".idea").mkdir()
 ok(editors() == {"home": ["JetBrains"]}, "JetBrains")
 (root / ".idea" / "p.iml").write_text('<content url="file://$MODULE_DIR$"><excludeFolder url="file://$MODULE_DIR$/.smk" /></content>')

@@ -73,6 +73,29 @@ def _agent_tags(entry, state, cache):
 	return tags
 
 
+LONG_GONE = 3 * 86400
+ENDED = ("DONE", "FAILED", "PARTIAL", "BLOCKED", "CANCELLED", "STOPPED", "ORPHANED", "HANDOFF")
+
+
+def waited_agents(ledger):
+	"""Names of the agents an open task waits for."""
+	return {name for block in ledger.t_load()[1] for name in re.findall(r"\bagent ([\w.\-]+)", ledger.wait_reason(block) or "")}
+
+
+def long_gone(entry, state, waited, now):
+	"""True for an agent which ended more than 3 days ago and for which no open task waits: the lists leave it out.
+	A STATE outside ENDED (a living process, or one which cannot be checked) always stays, and so does an end of unknown time."""
+	if state not in ENDED or entry.get("agent") in waited:
+		return False
+	stamps = [value if type(value) in (int, float) else timefmt.parse_local(value) for value in (entry.get("ended"), entry.get("worker_exit"))]
+	path = status_files.status_abspath(entry)
+	stamps.append(PC.safe_mtime(path) if path else 0)
+	# the earliest: `ended` can be the time at which the registry first saw the end; never before the agent was added
+	ended = min([t for t in stamps if t], default=0)
+	ended = max(ended, timefmt.parse_local(entry.get("added")) or 0)
+	return bool(ended) and now - ended > LONG_GONE
+
+
 def procs_list(show_all=False):
 	"""Print the registered processes and agents (state, owner, status file, copy folder, recent files); show_all adds finished ones."""
 	for e in unregistered.sync_status_done():
@@ -145,6 +168,7 @@ def status_all(full=False):
 	resolved = [(e, registry.execution.resolve(e, home.REPO, home.STATE, probe=processes.owner_state, locate=status_files.status_abspath)) for e in agents]
 	rows = []
 	active_paths = set()
+	waited, now, hidden = waited_agents(ledger), time.time(), set()
 	for e, facts in resolved:
 		path = status_files._norm_status(e)
 		st, line = facts["state"], facts["reason"] or facts["line"]
@@ -153,6 +177,9 @@ def status_all(full=False):
 		if st == "RUNNING" and not re.match(r"^STATUS: (DONE|FAILED|PARTIAL|HANDOFF|BLOCKED)\b", facts["line"]) and time.time() - status_files._status_mtime(e) > 3600:
 			st = "QUIET"
 		active_paths.add(path)
+		if not full and long_gone(e, st, waited, now):
+			hidden.add(e["agent"])
+			continue
 		handoff_pending = st == "HANDOFF" and not (status_files.open_successors(e, procs)
 		                  or registry._linked_tasks_closed(e.get("tasks"), closed))
 		if not full and st == "HANDOFF" and not handoff_pending:
@@ -167,6 +194,10 @@ def status_all(full=False):
 	reports = [r for r in status_files.unregistered_status_files(procs=procs, include_old_registered=True, helpers=helpers) if r[0] not in active_paths]
 	if full:
 		unregistered.unreg_lines(rows=reports)
+	else:
+		old = [r for r in reports if r[3] == "NO STATUS LINE" and now - r[1] > LONG_GONE and os.path.splitext(os.path.basename(r[0]))[0] not in waited]
+		hidden.update(os.path.splitext(os.path.basename(r[0]))[0] for r in old)
+		reports = [r for r in reports if r not in old]
 	runs = workflows.lines(full)
 	if not rows and not reports and not runs:
 		print("no running agents")
@@ -210,6 +241,8 @@ def status_all(full=False):
 	for line in ledger.copies_lines():
 		print(PC.terminal_text(line))
 	signals.show("status")
+	if hidden:
+		print(f"{len(hidden)} agent(s) which ended more than 3 days ago not shown (status-all --full)")
 	if not full:
 		print(f"{len(proven)} finished without a status line, {sum(r[3] == 'UNREGISTERED' for r in reports)} unregistered (status-all --full)")
 

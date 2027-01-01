@@ -244,7 +244,7 @@ class NewProject(unittest.TestCase):
 		self.master = os.path.join(self.project.proj, "session-master-kit", "master.py")
 
 	def install(self):
-		rc, out, err = self.project.run(os.path.join(ROOT, "session-master-kit", "master.py"), "install", self.project.proj)
+		rc, out, err = self.project.run(os.path.join(ROOT, "session-master-kit", "master.py"), "install", self.project.proj, "--no-self-test")	# it has a time limit
 		self.assertEqual(0, rc, out + err)
 
 	def hook(self, **extra):

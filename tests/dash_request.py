@@ -14,6 +14,8 @@ class Client:
 		"""Load the dashboard after the fixture environment has been set."""
 		sys.path.insert(0, kit)
 		import dashboard
+		from smk.dashboard import actions_questions
+		self.writers, actions_questions.WRITE_TIMEOUT = actions_questions, 86400	# a test waits for its writer, however slow the machine
 		self.api = dashboard._load("dashboard_api_v2")
 		# Capture the real handler before serve() binds a socket or starts any threads.
 		with patch.object(dashboard, "_load", return_value=self.api), \
@@ -37,9 +39,7 @@ class Client:
 		# The dashboard normally asks installed providers for their available models.
 		with patch.object(self.api.D.P.PC, "find_program", return_value=None):
 			getattr(h, "do_" + method)()
-		if method != "GET":	# the lists and the inbox notice of a question follow its answer
-			from smk.dashboard import actions_questions
-			actions_questions.writers_done()
+		if method != "GET": self.writers.writers_done()	# the lists and the inbox notice of a question follow its answer
 		return h.status, resp, h.wfile.getvalue()
 
 

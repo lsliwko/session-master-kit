@@ -57,14 +57,41 @@ def service_lines():
 		return []
 
 
-def _session_project(data, protocol):
-	"""Key of the registered project a session belongs to for its whole life: the folder in the host's project variable of this call,
-	else home for the session of the master lock, else the folder of the hook input (it can follow a `cd`)."""
+def _host(data, protocol):
+	"""Provider of the host of this SessionStart call, or None."""
 	if "transcript_path" in data:	# Codex SessionStart has no turn_id and reads as the default protocol; its transcript is a rollout file or null
 		codex, path = P.protocol_owner("codex"), data["transcript_path"]
 		if codex and (path is None or os.path.basename(str(path)).startswith(codex.SESSION_KEY_PREFIX)):
-			protocol = "codex"
-	owner = P.protocol_owner(protocol)
+			return codex
+	return P.protocol_owner(protocol)
+
+
+def _imported_at_start(data, protocol):
+	"""Real paths of the files the host loads through an import of an instruction file in its project folder or above.
+
+	Empty for a host without imports or without a project folder variable. A file outside the folder of the importing file does not
+	count: a host may ask before it loads one.
+	"""
+	owner = _host(data, protocol)
+	if not owner or not owner.INSTRUCTION_IMPORTS or os.environ.get("DEVIN_PROJECT_DIR"):
+		return set()
+	folder = next((os.environ[k] for k in owner.PROJECT_DIR_ENVS if os.environ.get(k)), None)
+	loaded = set()
+	while folder:
+		root = os.path.join(os.path.realpath(folder), "")
+		for name in owner.INSTRUCTION_FILES:
+			found = []
+			handover._start_imports(os.path.join(folder, name), set(), found)
+			loaded.update(p for p in map(os.path.realpath, found[1:]) if p.startswith(root))
+		parent = os.path.dirname(folder)
+		folder = parent if parent != folder else None
+	return loaded
+
+
+def _session_project(data, protocol):
+	"""Key of the registered project a session belongs to for its whole life: the folder in the host's project variable of this call,
+	else home for the session of the master lock, else the folder of the hook input (it can follow a `cd`)."""
+	owner = _host(data, protocol)
 	folder = next((os.environ[k] for k in (owner.PROJECT_DIR_ENVS if owner else ()) if os.environ.get(k)), None)
 	if not folder:
 		sid = data.get("session_id")
@@ -121,7 +148,11 @@ def session_hook():
 			own = agent_of or _session_project(data, proto)
 		except Exception:	# a session never ends up without a handover
 			own = "home"
-		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home"))
+		try:
+			loaded = _imported_at_start(data, proto)
+		except Exception:	# loaded twice is better than not at all
+			loaded = set()
+		extra.append(home.PROJECTS.handovers(handover.HANDOVER, own if own in home.PROJECTS.rows else "home", loaded))
 	if not sub and source != "compact":
 		try:
 			from smk.install import install_check

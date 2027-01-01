@@ -15,6 +15,7 @@ Config (project config file):
                   "disk_min_gb": 10}
   enabled=false switches off the periodic run and the hook warning of `status` and `claim` (the command still works).
 Python standard library only."""
+import contextlib
 import glob
 import os
 import re
@@ -465,6 +466,41 @@ def _close_idle_step(now):
 	return "closed without a message: " + ", ".join(f"Q{n}" for n in closed) if closed else None
 
 
+_COMPRESS = ("import sys\n"
+             "sys.path.insert(0, sys.argv[1])\n"
+             "import master\n"
+             "from smk.cli import compression\n"
+             "compression.main()\n")
+
+
+_COMPRESS_FAILED = [0.0]	# time of the last failed start in this process: one message a day
+
+
+def _compression_step(now):
+	"""Start the daily compression of old work files (smk/cli/compression.py, macOS only) when its hour has come. It checks its settings itself.
+	The time of its log tells when it ran last. A failure never stops the round."""
+	block = M.CONFIG.get("compression")
+	block = block if isinstance(block, dict) else {}
+	if M.P.PC.platform_name() != "darwin" or getattr(sys, "kit_test_sandbox", False) or block.get("enabled") is False or 0 <= now - _COMPRESS_FAILED[0] < 86400:
+		return
+	at = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", str(block.get("at")))
+	year, month, day = time.localtime(now)[:3]
+	hour, minute = map(int, at.groups()) if at else (3, 0)
+	today, yesterday = (time.mktime((year, month, d, hour, minute, 0, 0, 0, -1)) for d in (day, day - 1))
+	path = os.path.join(os.path.realpath(M.STATE), "compression.log")
+	try:
+		if os.path.lexists(path) and (today if today <= now else yesterday) <= os.lstat(path).st_mtime <= now:
+			return
+		with M.P.PC.protected_append(path) as log:
+			os.utime(log.fileno(), (now, now))
+			M.P.PC.spawn_detached([sys.executable, "-I", "-B", "-c", _COMPRESS, M.KIT_DIR], log,
+			                      env=dict(os.environ, SESSION_MASTER_DIR=M.STATE, SESSION_MASTER_PROJECT_DIR=M.PROJECT))
+	except Exception as ex:
+		_COMPRESS_FAILED[0] = now
+		with contextlib.suppress(Exception):
+			M.post("maintenance", "compression of old work files: not started (%s)" % ex, quiet=True)
+
+
 def loop_step(now=None):
 	"""One round of the master's task loop: run the enabled parts when the interval is over or the master fence is new.
 
@@ -486,6 +522,7 @@ def loop_step(now=None):
 	conf = settings()
 	if not conf["enabled"]:
 		return closed
+	_compression_step(now)
 	fence = M.current_fence_token()
 	state = M._read_state_json(_state_path(), dict)
 	if state.get("fence") == fence and 0 <= now - _num(state.get("last")) < conf["interval_hours"] * 3600:

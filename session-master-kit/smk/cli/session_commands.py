@@ -339,7 +339,7 @@ def cmd_context_tune(name, args):
 
 
 def _is_master(session_id):
-	"""True when the master claim names session SESSION_ID (the rule of the hint at 75 %)."""
+	"""True when the master claim names session SESSION_ID (the rule of the self-compaction hint)."""
 	lock = master_lock.read_lock() or {}
 	return bool(session_id and lock.get("name") and str(lock.get("session_id") or lock.get("thread_id")) == session_id)
 

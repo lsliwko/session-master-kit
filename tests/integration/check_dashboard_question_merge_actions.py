@@ -16,7 +16,7 @@ const ctx = {
   window: { addEventListener() {} }, performance, console, MutationObserver: class { observe() {} }, crypto: require('crypto').webcrypto,
   document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null,
               addEventListener(name, f) { if (name === 'alpine:init') ctx.init = f; } },
-  Alpine: { data(name, factory) { if (name === 'dash') ctx.dash = factory; }, raw: x => x }
+  requestAnimationFrame: f => f(), Alpine: { data(name, factory) { if (name === 'dash') ctx.dash = factory; }, raw: x => x }
 };
 vm.runInNewContext(source, ctx);
 ctx.init();

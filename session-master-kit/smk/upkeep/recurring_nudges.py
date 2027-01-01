@@ -13,6 +13,7 @@ Config (project config file):
   text          task text (required); title (default: the id) gets the date appended, e.g. "Weekly review (2026-01-31)"
   every_hours   default 24, at least 0.0833 (5 minutes), 0.5 = every 30 minutes; or window "HH:MM-HH:MM" (local time, one run per day
                 inside the window; "HH:MM" = from then until the end of the day)
+  cron          instead of the two above: a crontab line of five fields in local time (see crontab.py)
   project, priority, kind   optional: ledger project, `[priority: X]` in the text, kind of the allowance reserve rules
   ask_providers "top" (every enabled provider) or a list of provider ids: the task text names the top model of each provider that is
                 usable now (installation, enablement, allowance, reserve rules); the others are listed with the reason
@@ -32,11 +33,13 @@ import os
 import re
 import sys
 import time
+from types import SimpleNamespace
 from smk.base.binding import for_master
 from smk.ledger import access
 from smk.base import bounds
 from smk.base.errors import KitError
 from smk.base import timefmt
+from smk.upkeep import crontab
 
 M = globals().get("M")	# injected by master._submod()
 
@@ -47,7 +50,7 @@ RETRY_MIN_S = 60
 RETRY_MAX_S = 3600
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WINDOW_RE = re.compile(r"(\d{1,2}):(\d{2})(?:-(\d{1,2}):(\d{2}))?$")
-KNOWN_KEYS = ("id", "preset", "title", "text", "every_hours", "window", "project", "priority", "kind", "ask_providers", "enabled", "mode", "min_age_hours", "stale_days")
+KNOWN_KEYS = ("id", "preset", "title", "text", "every_hours", "window", "cron", "project", "priority", "kind", "ask_providers", "enabled", "mode", "min_age_hours", "stale_days")
 
 KIT_ENHANCEMENTS_TEXT = (
 	"Daily Session Master Kit improvement round. 1. Ask each top model below for a few ranked, small, testable kit improvements "
@@ -102,6 +105,8 @@ def _entry(raw, index):
 		if preset is None:
 			return None, "%s: unknown preset %r (known: %s)" % (where, raw["preset"], ", ".join(sorted(PRESETS)))
 		base = dict(preset)
+		if "cron" in raw:
+			base.pop("every_hours", None)
 	e = dict(base, **{k: v for k, v in raw.items() if k != "preset"})
 	unknown = [k for k in e if k not in KNOWN_KEYS]
 	if unknown:
@@ -119,7 +124,15 @@ def _entry(raw, index):
 	out = {"id": eid, "mode": mode, "text": text.strip(), "title": str(e.get("title") or eid).strip()[:120] or eid, "enabled": e.get("enabled") is not False}
 	if "enabled" in e and not isinstance(e["enabled"], bool):
 		return None, "%s: enabled must be true or false" % where
-	if "window" in e:
+	if "cron" in e:
+		if "every_hours" in e or "window" in e:
+			return None, "%s: use only one of cron, every_hours and window" % where
+		try:
+			crontab.parse(e["cron"])
+		except ValueError as ex:
+			return None, "%s: cron: %s" % (where, ex)
+		out["cron"] = e["cron"].strip()
+	elif "window" in e:
 		window = parse_window(e["window"])
 		if window is None:
 			return None, "%s: window must look like 09:00-11:00, 22:00-02:00 or 09:00 (start and end must differ)" % where
@@ -228,6 +241,16 @@ def open_task(entry, rec=None, dry_run=False, *, inbox=None):
 	return None
 
 
+def _last(entry, rec):
+	"""Time from which the next run of ENTRY counts: its last run, for a cron line without one the time the loop first saw it."""
+	return _num(rec.get("last")) if "cron" in entry or _ran(rec) else None
+
+
+def _ran(rec):
+	"""Whether the state record REC holds a run: the one of a cron line only seen so far has no task and no post."""
+	return "task" in rec or "post" in rec
+
+
 def _day_start(now, minute, days=0):
 	"""Epoch of local MINUTE, offset by calendar days so daylight saving changes are respected."""
 	t = time.localtime(now)
@@ -241,7 +264,13 @@ def decide(entry, last, task, now):
 		return False, "off", None
 	if _num(last) is not None and last > now + 60:
 		last = now	# the clock went back: count from now
-	if "window" in entry:
+	if "cron" in entry:
+		nxt = crontab.next_after(crontab.parse(entry["cron"]), now if last is None else last)
+		if nxt is None:
+			return False, "no further run", None
+		if last is not None and nxt <= now:
+			nxt = now
+	elif "window" in entry:
 		start, end = entry["window"]
 		wraps = end is not None and end < start	# over midnight: it closes on the next day
 		day = -1 if wraps and now <= _day_start(now, end) else 0	# still in the window that opened yesterday
@@ -422,7 +451,7 @@ def _failure(rec, entry, now, fence, ex):
 	count = int(_num(rec.get("failure_count", rec.get("failures"))) or 0) + 1
 	message = str(ex) or type(ex).__name__
 	retry = now + min(RETRY_MAX_S, RETRY_MIN_S * 2 ** min(6, max(0, count - 1)))
-	_, _, nxt = decide(entry, _num(rec.get("last")), None, retry)
+	_, _, nxt = decide(entry, _last(entry, rec), None, retry)
 	return dict(rec, last_attempt=now, attempt_fence=fence, error=message,
 	            error_category="master_lock" if "BLOCKED (master lock)" in message else "execution",
 	            failure_count=count, failures=count, next_retry=nxt)
@@ -443,8 +472,12 @@ def run_due(now, only=None, force=False, owner=None):
 		if only and e["id"] != only:
 			continue
 		rec = runs.get(e["id"]) if isinstance(runs.get(e["id"]), dict) else {}
+		if "cron" in e and e["enabled"] and not force and _num(rec.get("last")) is None:
+			runs[e["id"]] = dict(rec, last=now)	# first seen: only times from now on count
+			changed = True
+			continue
 		retry = _retry_at(rec, now, fence)
-		due, _, _ = decide(e, _num(rec.get("last")), None, now)
+		due, _, _ = decide(e, _last(e, rec), None, now)
 		if not e["enabled"] or (not force and (not due or (retry is not None and retry > now))):
 			continue
 		key = "post" if e["mode"] == "questions" else "task"
@@ -459,6 +492,9 @@ def run_due(now, only=None, force=False, owner=None):
 				lines.append("recovered recurring %s (existing %s %s)" % (e["id"], key, task))
 			else:
 				sizes = context_sizes() if e.get("measure_files") else None
+				# Saved first: after a stop before the result is saved, the next round takes up the open task instead of running again.
+				runs[e["id"]] = dict(rec, last_attempt=now, error="stopped before the result was saved")
+				_write_state(st)
 				n = post_questions(e, now, owner) if e["mode"] == "questions" else add_now(e, now, owner, sizes, rec.get("sizes"))
 				runs[e["id"]] = {"last": now, "last_attempt": now, key: n}
 				if sizes or rec.get("sizes"):
@@ -530,11 +566,11 @@ def describe(now=None, *, inbox=None):
 			task = open_task(e, rec, dry_run=True, inbox=inbox)
 		except Exception:
 			task = None
-		due, why, nxt = decide(e, _num(rec.get("last")), task, now)
+		due, why, nxt = decide(e, _last(e, rec), task, now)
 		retry = _retry_at(rec, now, fence)
 		if due and retry is not None and retry > now:
 			due, why, nxt = False, "retry pending", retry
-		out.append({"id": e["id"], "title": e["title"], "state": "on" if e["enabled"] else "off", "last": _num(rec.get("last")),
+		out.append({"id": e["id"], "title": e["title"], "state": "on" if e["enabled"] else "off", "last": _num(rec.get("last")) if _ran(rec) else None,
 		            "task": None if e["mode"] == "questions" else task, "post": task if e["mode"] == "questions" else None,
 		            "next": nxt, "due": due, "why": why, "last_attempt": _num(rec.get("last_attempt", rec.get("last"))),
 		            "error": rec.get("error"), "error_category": rec.get("error_category"),
@@ -561,11 +597,11 @@ def status_lines(now=None):
 		return []
 
 
-USAGE = "usage: master.py recurring [list] | recurring dry-run [ID] | recurring run ID"
+USAGE = "usage: master.py recurring [list] | recurring today | recurring dry-run [ID] | recurring run ID"
 
 
 def cli(args, out=print):
-	"""`master.py recurring [list | dry-run [ID] | run ID]`; return the exit code. `run` is master-only and adds the task of the entry
+	"""`master.py recurring [list | today | dry-run [ID] | run ID]`; return the exit code. `run` is master-only and adds the task of the entry
 	now (unless its previous task is still open)."""
 	sub = args[0] if args else "list"
 	rest = args[1:]
@@ -575,14 +611,22 @@ def cli(args, out=print):
 		out("WARNING: " + w)
 	if sub == "list" and not rest:
 		rows = describe(now)
+		crons = {e["id"]: e["cron"] for e in entries if "cron" in e}
 		if not rows:
 			out("no recurring entries (config task_loop.recurring; built-in presets: %s)" % ", ".join(sorted(PRESETS)))
 		for r in rows:
 			out("%-22s %-3s last %-16s next %-16s %s" % (r["id"], r["state"], _when(r["last"], now) if r["last"] else "never",
 			                                               _when(r["next"], now), "T%d open" % r["task"] if r["task"] else
 			                                               "nudge #%d unread" % r["post"] if r.get("post") else ""))
+			if r["id"] in crons:
+				out("  cron: " + crons[r["id"]])
 			if r["error"]:
 				out("  %s failures, last attempt %s: %s" % (r["failure_count"], timefmt.format_local(r["last_attempt"]), r["error"]))
+		return 0
+	if sub == "today" and not rest:
+		from smk.upkeep import recurring_day
+		for line in recurring_day.lines(recurring_day.today(SimpleNamespace(**globals()), now)):
+			out(line)
 		return 0
 	if sub == "dry-run" and len(rest) <= 1:
 		shown = False

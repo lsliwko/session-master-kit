@@ -24,7 +24,7 @@ MARKS = ("SMK_AGENT_JOB", "SMK_AGENT_RUN", "SESSION_MASTER_RUN_ID")	# set in the
 REFUSED = frozenset("""
 	ack after-demo after-demo-clear after-demo-watch agent-add agent-done agent-run agent-tell archive archive-state brief-launch caffeine
 	claim close-status demo-open doc-exclude git-gate handover-refresh inbox inbox-wait install listen kit-restore ledger-import maintenance migrate
-	optimize push-record scaffold q-add q-answer q-asked q-done q-edit q-handled q-merge q-note q-picture q-read q-reopen q-similar q-split
+	optimize push-record scaffold q-add q-answer q-asked q-done q-edit q-handled q-merge q-note q-picture q-read q-reopen q-said q-similar q-split
 	q-reply q-topic q-write start-load state-rebuild t-add t-amend t-block t-dep-done t-done t-link
 	t-pause t-postrelease t-prerelease t-project t-release t-reopen t-resume t-set t-spend t-status t-tokens t-topic
 	workflow write-allow gate person-add person-list person-off gate-log finish

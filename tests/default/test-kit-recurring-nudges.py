@@ -171,7 +171,7 @@ ok(step(often + 600) == step(often + 1200) == "None" and count("recurring:often"
 rc, out = run("recurring", "dry-run", "often")
 ok(rc == 0 and "would add nothing: T%d is still open" % json.load(open(STATE_FILE))["entries"]["often"]["task"] in out, "every 10 minutes: the dry run names the open task", out)
 run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok")
-json.dump({"entries": {"often": {"last": often}}}, open(STATE_FILE, "w"))
+json.dump({"entries": {"often": {"last": often, "task": 1}}}, open(STATE_FILE, "w"))
 ok(step(often + 599) == "None", "every 10 minutes: not after 599 seconds")
 ok(step(often + 600).startswith("recurring: added") and count("recurring:often") == 1, "every 10 minutes: the next task after 600 seconds")
 run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok")
@@ -182,7 +182,7 @@ run("t-done", str(json.load(open(STATE_FILE))["entries"]["often"]["task"]), "ok"
 config(dict(ENTRY, id="often"))
 json.dump({"task_loop_nudges": {"task:often": {"seconds": 600}}}, open(os.path.join(ST, "general-settings.json"), "w"))
 for age, want in ((660, "would add a task now"), (540, "would add nothing: not due")):
-	json.dump({"entries": {"often": {"last": time.time() - age}}}, open(STATE_FILE, "w"))
+	json.dump({"entries": {"often": {"last": time.time() - age, "task": 1}}}, open(STATE_FILE, "w"))
 	rc, out = run("recurring", "dry-run", "often")
 	ok(rc == 0 and want in out, "dashboard interval of 10 minutes, last run %d seconds ago: %s" % (age, want), out)
 os.remove(os.path.join(ST, "general-settings.json"))
@@ -326,7 +326,7 @@ for rel in ("AGENTS.md", os.path.join("docs", "handover.md"), ".mcp.json"):
 	os.remove(os.path.join(P, rel))
 
 # A detached caller may only add a recurring task through the captured live owner fence.
-config(dict(ENTRY, id="retry"), dict(ENTRY, id="partial"), dict(ENTRY, id="unknown"))
+config(dict(ENTRY, id="retry"), dict(ENTRY, id="partial"), dict(ENTRY, id="unknown"), dict(ENTRY, id="stopped"))
 rc, out = run(py='''
 from unittest.mock import patch
 from smk.base.errors import KitError
@@ -380,10 +380,10 @@ with patch.object(m, "session_pid", return_value=None):
     else:
         raise AssertionError("recurring fence accepted for an ordinary task")
     # A failure after the ledger write must not create another task during retry.
-    original = led.t_add
+    original, failures = led.t_add, [KeyboardInterrupt(), RuntimeError("view update failed")]
     def commit_then_fail(*args, **kwargs):
         original(*args, **kwargs)
-        raise RuntimeError("view update failed")
+        raise failures.pop()
     with patch.object(led, "t_add", side_effect=commit_then_fail):
         lines, _ = r.run_due(now, only="partial", owner=owner)
     assert "view update failed" in lines[0], lines
@@ -391,10 +391,13 @@ with patch.object(m, "session_pid", return_value=None):
     lines, _ = r.run_due(now + 60, only="partial", owner=owner)
     assert lines[0].startswith("recovered recurring partial"), lines
     assert not next(e for e in r.describe(now + 60) if e["id"] == "partial")["error"]
+    with patch.object(led, "t_add", side_effect=commit_then_fail), r.contextlib.suppress(KeyboardInterrupt):	# stopped before the state is saved
+        r.run_due(now, only="stopped", owner=owner)
+    assert "recovered recurring stopped" in str(r.run_due(now + 1, only="stopped", owner=owner)[0])
 print("retry, fencing and replay passed")
 ''' % NOW)
 ok(rc == 0 and "retry, fencing and replay passed" in out, "denied recurring writes persist backoff, recover on new fence and retain ordinary write protection", out)
-ok(count("recurring:retry") == 1 and count("recurring:partial") == 1, "recovery keeps exactly one open task per rule")
+ok(count("recurring:retry") == 1 and count("recurring:partial") == count("recurring:stopped") == 1, "recovery keeps exactly one open task per rule")
 
 # Hourly task review uses the loop's ledger/progress snapshot and persistent post receipt.
 tp = tkit.load_path("task_progress_review_test", os.path.join(P, "examples", "plugins", "task_progress.py"))
@@ -439,6 +442,61 @@ activity["titles"][5] = {"open": True, "ledger_status": "open"}
 review(NOW + 100 * H)
 review(NOW + 100 * H)
 ok(posts == [review_text] * 4, "task review: one catch-up after restart or long sleep")
+
+# cron lines: words, clock changes, refusals, first sight, catch-up, the plan of the day, the panel's save
+os.environ["TZ"] = "Europe/London"
+time.tzset()
+sys.path.insert(0, KIT)
+from smk.upkeep import crontab, nudges  # noqa: E402
+def runs(line, *start):
+	return [time.strftime("%d.%m %H:%M", time.localtime(t)) for t in crontab.upcoming(crontab.parse(line), time.mktime(start + (12, 0, 0, 0, 0, -1)), 2)]
+for line, start, want in (("30 1 * * *", (2027, 3, 27), ["28.03 02:30", "29.03 01:30"]), ("30 1 * * *", (2027, 10, 30), ["31.10 01:30", "01.11 01:30"]),
+                          ("0 0 31 * *", (2027, 1, 31), ["31.03 00:00", "31.05 00:00"]), ("@yearly", (2027, 1, 1), ["01.01 00:00", "01.01 00:00"]),
+                          ("0 0 29 feb *", (2027, 1, 1), ["29.02 00:00", "29.02 00:00"]), ("0 9 13 * fri", (2027, 1, 9), ["13.01 09:00", "15.01 09:00"]),
+                          ("0,30 8-9/1 * jan mon-fri", (2027, 1, 1), ["04.01 08:00", "04.01 08:30"]), ("0 0 * * 7", (2027, 1, 1), ["03.01 00:00", "10.01 00:00"])):
+	ok(runs(line, *start) == want, "cron " + line, str(runs(line, *start)))
+for line in ("0 0 31 2 *", "61 * * * *", "* * * *", "5-1 * * * *", "*/0 * * * *", "@reboot", "0 0 * * funday"):
+	ok(nudges._cron_reason(line) is not None, "cron refused: " + line)
+from smk.dashboard import api_loop  # noqa: E402
+ok("words" in api_loop.get_cron(None, {"line": ["@daily"]}) and "error" in api_loop.get_cron(None, {}), "the preview route answers with its data alone")
+ok(crontab.words(crontab.parse("0 9 * * mon-fri")) == "At 09:00 on Monday to Friday", "cron in words")
+CRON = {"id": "cr", "title": "Cron round", "text": "Do it.", "cron": "0 9 * * *"}
+config(dict(CRON, every_hours=2))
+ok("only one of cron" in step(NOW) and count("recurring:cr") == 0, "two kinds of schedule are refused")
+config(CRON)
+ten = time.mktime((2027, 3, 1, 10, 0, 0, 0, 0, -1))
+ok(step(ten) == "None" and step(ten + 60) == "None" and count("recurring:cr") == 0, "a new cron entry does not run for a time before it")
+def plan(at):
+	return run(py="from smk.upkeep import recurring_day as d\nprint([(r['time'], r['state']) for r in d.today(m._submod('recurring_nudges'), %r)])" % at)[1]
+ok("('09:00', 'waiting')" in plan(ten + 23 * H + 60), "an overdue first run stands at its time of today")
+r = step(ten + 23 * H)
+ok("added T" in r and step(ten + 9 * 24 * H) == "None" and count("recurring:cr") == 1, "due at 9, never a second open task", r)
+run("t-done", r.split("added T")[1].split(":")[0], "ok")
+ok("added T" in step(ten + 9 * 24 * H) and count("recurring:cr") == 1, "one catch-up after the sleep")
+rc, out = run("recurring", "list")
+ok(rc == 0 and "cron: 0 9 * * *" in out, "list shows the line", out)
+json.dump([{"kind": "agent", "agent": "gone", "archived": True, "tasks": [json.load(open(STATE_FILE))["entries"]["cr"]["task"]]}], open(os.path.join(ST, "procs.json"), "w"))
+rc, out = run("recurring", "today")
+ok(rc == 0 and "waiting" in out and "Cron round (T" in out, "today shows the open task", out)
+run("t-done", str(json.load(open(STATE_FILE))["entries"]["cr"]["task"]), "ok")
+config({"id": "cr", "text": "t", "every_hours": 1})
+json.dump({"entries": {"cr": {"last": ten}}}, open(STATE_FILE, "w"))
+for at in (ten + 60, ten + 60 + H):
+	ok("added T" in step(at), "a cron line cleared before its first run leaves no run behind")
+	run("t-done", str(json.load(open(STATE_FILE))["entries"]["cr"]["task"]), "ok")
+ok(plan(ten + H + 120).count("'done'") == 2, "both runs of a day stay in the plan", plan(ten + H + 120))
+cfg = {"task_loop": {"recurring": [dict(CRON, cron="0 9 * * *"), {"id": "h", "text": "t"}]}}
+rows = nudges.editor_rows(cfg, {}, [])
+saved = nudges.update(cfg, {}, nudges.patched(cfg, {}, [{"id": "task:h", "cron": "@daily"}], [], []), [])
+ok(nudges.effective_config(cfg, saved)["task_loop"]["recurring"][1] == {"id": "h", "text": "t", "cron": "@daily"}, "the panel's line replaces the interval")
+over = {"task_loop_nudges": {"task:cr": {"cron": "@daily"}}}
+saved = nudges.update(cfg, over, nudges.patched(cfg, over, [{"id": "task:cr", "cron": ""}], [], []), [])
+ok(nudges.effective_config(cfg, saved)["task_loop"]["recurring"][0] == CRON, "an empty field returns to the configured line")
+try:
+	nudges.update(cfg, {}, nudges.patched(cfg, {}, [{"id": "task:h", "cron": "0 0 31 2 *"}], [], []), [])
+	ok(False, "the panel refuses a line which never fits")
+except ValueError as ex:
+	ok("Schedule" in str(ex), "the panel refuses with the reason", str(ex))
 
 print("fails=%d" % tkit.failures())
 sys.exit(1 if tkit.failures() else 0)

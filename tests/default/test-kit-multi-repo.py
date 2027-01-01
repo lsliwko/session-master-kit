@@ -113,13 +113,15 @@ class MultiRepo(unittest.TestCase):
 			self.addCleanup(path.unlink, missing_ok=True)
 
 	def test_session_start_home(self):
-		"""A home session gets the home handover and one line per added project, after a compaction too."""
+		"""A home session gets the home handover (only its path where CLAUDE.md imports it) and one line per added project."""
 		self.handover_files()
-		for source in ("startup", "compact"):
-			text = self.session_context({"cwd": str(self.home)}, source=source)
-			self.assertIn("HOME_HANDOVER", text)
-			self.assertNotIn("ALPHA_HANDOVER", text)
-			self.assertNotIn("BETA_HANDOVER", text)
+		own, rules = self.home / "docs" / "handover.md", self.home / "CLAUDE.md"
+		self.addCleanup(rules.unlink, missing_ok=True)
+		for source, imports in (("startup", ""), ("compact", "@docs/handover.md\n"), ("compact", "```\n@docs/handover.md\n```\n")):
+			write(rules, imports)
+			text = self.session_context({"cwd": str(self.home)}, source=source, hostenv={"CLAUDE_PROJECT_DIR": str(self.home)})
+			self.assertEqual(("HOME_HANDOVER" in text, str(own) in text), (imports != "@docs/handover.md\n", True), (imports, text))
+			self.assertNotRegex(text, "ALPHA_HANDOVER|BETA_HANDOVER")
 			for key, repo in (("alpha", self.alpha), ("beta", self.beta)):
 				line = "[%s] %s: handover %s (read it when you work on this project)" % (key, key, repo / "docs" / "handover.md")
 				self.assertEqual(text.splitlines().count(line), 1, text)
@@ -128,10 +130,8 @@ class MultiRepo(unittest.TestCase):
 		"""A session or agent of an added project gets that handover only: the variable wins, else the folder of the session."""
 		self.handover_files()
 		cases = (("BETA", {"payload": {"cwd": str(self.beta / "src")}}),	# the payload folder, not the hook process folder
-		         ("BETA", {"payload": {"cwd": str(self.beta)}, "source": "compact"}),
-		         ("BETA", {"cwd": self.beta}),	# a host that sends no folder
-		         ("ALPHA", {"key": "alpha"}),
-		         ("ALPHA", {"key": "alpha", "payload": {"cwd": str(self.beta)}}))
+		         ("BETA", {"payload": {"cwd": str(self.beta)}, "source": "compact"}), ("BETA", {"cwd": self.beta}),	# then no folder sent
+		         ("ALPHA", {"key": "alpha"}), ("ALPHA", {"key": "alpha", "payload": {"cwd": str(self.beta)}}))
 		for mark, kwargs in cases:
 			text = self.session_context(**kwargs)
 			for other in ("HOME", "ALPHA", "BETA"):

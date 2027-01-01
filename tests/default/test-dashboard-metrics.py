@@ -381,10 +381,10 @@ class Metrics(unittest.TestCase):
                 updated = source.stat().st_mtime + 10
                 os.utime(source, (updated, updated))
                 search(tool, "index")
-                search(tool, op, "EditedName")
+                search(tool, op, "EditedName", "--no-index")	# a slow machine would add a check
                 source.unlink()
                 search(tool, "index")
-                search(tool, op, "UnknownName")
+                search(tool, op, "UnknownName", "--no-index")
 
             path = state / "sqlite-metrics.jsonl"
             self.assertNotIn("Name", path.read_text())

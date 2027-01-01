@@ -162,7 +162,7 @@ def copy_rank(rel):
 	rel = rel.replace(os.sep, "/")
 	if rel == "smk/ledger/topic_files.py":
 		return -2	# question_topics imports these helpers
-	if rel in ("smk/agents/brief_files.py", "smk/base/binding.py", "smk/ledger/access.py", "smk/ledger/question_topics.py"):
+	if rel in ("smk/agents/brief_files.py", "smk/base/binding.py", "smk/base/trigger_words.py", "smk/cli/text_guard.py", "smk/ledger/access.py", "smk/ledger/question_topics.py"):
 		return -1	# publish new import targets before their callers
 	if rel == "smk/providers/__init__.py":
 		return 1	# publish the registry interface only after its adapters and compatibility helpers

@@ -1193,6 +1193,7 @@ class RealGit(Base):
 		self.write("old.txt", "changed\n")
 		self.write("new.txt", "new\n")
 		self.hook("post-commit", "cp new.txt late.txt; git add late.txt; git rm -q --cached new.txt\n")
+		self.hook("pre-push", 'case "$GIT_CONFIG_PARAMETERS" in *pack.window*) ;; *) exit 1 ;; esac\n')	# --no-thin is not enough for https
 		missing = lambda: sorted(r for r in self.git("rev-list", "--objects", "--all", "--missing=print").split() if r.startswith("?"))
 		self.assertEqual(len(absent := missing()), 3)
 		self.assertIsNone(self.run_command("gone.txt", "old.txt", "new.txt")[0])

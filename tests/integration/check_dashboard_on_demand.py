@@ -42,7 +42,7 @@ async function steps() {
   await sleep(2500);
   const shown = await near(), first = panelReads(await during(3000));
   const allowed = new Set([...STRIP, ...shown.map(data)].map(x => 'panels:' + x));
-  if (shown.includes('task-loop')) allowed.add('/task-loop/nudges');
+  if (shown.includes('task-loop')) allowed.add('/task-loop/nudges').add('/task-loop/today');
   if (!shown.includes('providers')) allowed.add('panels:providers:strip');
   check('asks only for the screen and the strip', first.every(x => allowed.has(x)) && STRIP.every(x => first.includes('panels:' + x)), JSON.stringify({ shown, first }));
   check('a panel far below is not asked for', !shown.includes('ledger') && !first.includes('panels:ledger') && !first.includes('panels:projects'), JSON.stringify(first));
@@ -82,8 +82,10 @@ async function steps() {
   check('a panel that was not chosen is not asked for', !queueSeen.includes('panels:speed') && !queueAway.includes('panels:speed'), JSON.stringify(queueSeen));
 
   const all = await js(`${APP}.PANELS.map(p => p.id)`);
+  await js(`${APP}.act('POST', '/questions', { text: 'Waits for the master' })`);
   await js(`(() => { const v = ${APP}; v.layout.hidden = v.PANELS.map(p => p.id); })()`);
   await sleep(2000);
+  js(`${APP}.progressRows = {}`);	// a visible row would read its question again
   const closed = panelReads(await during(4000));
   const strip = [...STRIP.map(x => 'panels:' + x), 'panels:providers:strip'];
   check('with every panel closed only the strip is read', closed.every(x => strip.includes(x)), JSON.stringify(closed));

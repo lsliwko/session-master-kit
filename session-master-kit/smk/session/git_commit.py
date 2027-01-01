@@ -512,7 +512,9 @@ def _commit_and_push(repo, message, paths, dry_run, with_earlier, row):
 		_claimed()
 	except KitError as error:
 		raise KitError("%s\ngit-commit: nothing pushed; commit %s stays in the local repository." % (error, commit[:12]))
-	code, out, err = repo.run("push", "--no-follow-tags", *(["--no-thin"] if repo.light else []), remote, "%s:%s" % (commit, branch), seconds=PUSH_SECONDS)
+	# light history: packing must not ask for old versions; git drops --no-thin for https, pack.window=0 (no deltas) holds for every remote
+	code, out, err = repo.run(*(["-c", "pack.window=0"] if repo.light else []), "push", "--no-follow-tags", *(["--no-thin"] if repo.light else []),
+	                          remote, "%s:%s" % (commit, branch), seconds=PUSH_SECONDS)
 	if code:
 		raise KitError("git-commit: PUSH FAILED. Commit %s stays in the local repository; nothing is retried or reset. "
 		               "The same command with --with-earlier pushes it.\n%s" % (commit[:12], _said(out, err)))

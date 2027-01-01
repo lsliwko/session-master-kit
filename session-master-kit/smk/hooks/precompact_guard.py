@@ -28,6 +28,9 @@ PC = sys.modules.setdefault("smk_platform_compat", platform_compat)
 
 STATE_FILE = "precompact-guard.json"
 CRITICAL = "CRITICAL: write handover, reference docs, memory BEFORE compaction"
+# the first step of every text the master gets before a compaction
+KEEP = ("move everything worth keeping that stands only in this conversation (orders and decisions of the user, facts, commands, "
+        "lessons) into the docs, one place per fact")
 
 
 def config(cfg):
@@ -140,6 +143,6 @@ def critical_text(reasons, event="compaction"):
 	why = "; ".join(reasons)
 	if reasons and all(type(r).__name__ == "Released" for r in reasons):
 		return "WARNING: " + why
-	if event == "stop":
-		return "%s (%s). Write them now, then end the turn." % (CRITICAL, why)
-	return "%s (%s). Rewrite the handover, update the docs HOW TOs and the memory index first; no compaction before that." % (CRITICAL, why)
+	end = "Write them now, then end the turn" if event == "stop" else "No compaction before that"
+	return ("%s (%s). In this order: 1) %s; 2) rewrite the handover and update the memory index; 3) then end the answer with "
+	        "[[compact now]] where the session compacts itself. %s." % (CRITICAL, why, KEEP, end))

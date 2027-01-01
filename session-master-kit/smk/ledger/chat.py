@@ -1,8 +1,10 @@
 """Question conversations: replies, bookmarks, read receipts, pictures of follow-ups, snapshots."""
 import json
+import operator
 import re
 import sys
 from smk.ledger import access
+from smk.base import reuse
 from smk.base.errors import KitError
 from smk.ledger import items
 from smk.ledger import host
@@ -92,11 +94,13 @@ def chat_write(action, n=None, text="", project=None, revision=None, topic=None,
 				if ev["project"] == entries.PROJECT_UNDECIDED:
 					notice += f" Choose a project with master.py q-reply {n} --project NAME."
 			else:
-				threads = replay.question_threads(store.ledger_events(False))
+				threads = replay.question_threads(items.events(["Q%d" % q for q in merge.component(n)]))
 				turn = threads[n]
+				if not turn.get("topic"):	# the hint names the topics of the others
+					threads = replay.question_threads(store.ledger_events(False))
 				notice = reply_hint(n, turn, threads) + f" (project: {turn['project']})"
-			host.up("post")("dashboard", notice, quiet=True, project_id=store.project_ids(store.ledger_events(False)).get(("q", str(n))))
-		except OSError as ex:
+			host.up("post")("dashboard", notice, quiet=True, project_id=store.project_ids(items.events(["Q%d" % n])).get(("q", str(n))))
+		except (OSError, KitError) as ex:
 			print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
 	print(f"Q{n} saved")
 	host.settled()
@@ -204,9 +208,7 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 	"""Read conversation blocks and turns, optionally including requested or bookmarked archives. ONLY = one question number: read
 	just that conversation, from its own records."""
 	events = store.ledger_events() if only is None else items.events(["Q%d" % q for q in merge.component(only)])
-	author = {}
-	threads = replay.question_threads(events)
-	opened, answered = replay.ledger_replay("q", events, author=author, threads=threads)
+	opened, answered, author, threads = (_kept_questions if only is None and reuse.active() else _replayed)(events)
 	bookmarks = question_bookmarks(events)
 	receipts = {int(ev["id"]): ev.get("master_revision") for ev in events
 	            if ev["kind"] == "q" and ev["event"] == "read" and str(ev["id"]).isdigit()}
@@ -243,6 +245,61 @@ def question_snapshot(archive_ids=(), include_bookmarked_archives=False, include
 		thread["exchange_count"] = sum(m["side"] == thread["starter"] and not m.get("superseded") and not m.get("copied")
 		                               for m in item_facts.turns(thread))
 	return opened, answered, author, threads
+
+
+def _replayed(events, closings=None):
+	"""(open blocks, answered blocks, author conversations, threads) of the replay of EVENTS."""
+	author, threads = {}, replay.question_threads(events)
+	return *replay._replay("q", events, author=author, threads=threads, closings=closings), author, threads
+
+
+_CONVERSATIONS = {}	# ledger path -> {lowest number: (events, their replay)} of the last read by the dashboard
+
+
+def _kept_questions(events):
+	"""_replayed(EVENTS) for a long-running reader: a conversation, with those merged with it, is replayed again only when one of its
+	events is another object. The orders that go across conversations are taken from the places of the events now."""
+	own, place, group = {}, {}, {}
+
+	def lowest(n):
+		"""The lowest number of the conversations tied to N."""
+		while group.get(n, n) != n:
+			n = group[n]
+		return n
+
+	for at, ev in enumerate(events):
+		if ev["kind"] != "q" or ev["event"] == "watermark" or not str(ev["id"]).isdigit():
+			continue
+		n = int(ev["id"])
+		own.setdefault(n, []).append(ev)
+		place[id(ev)] = at
+		if ev["event"] == "merge":
+			low, high = sorted((lowest(n), lowest(int(ev["into"]))))
+			group[high] = low
+	parts = {}
+	for n, evs in own.items():
+		parts.setdefault(lowest(n), []).extend(evs)
+	path = places.ledger_path()
+	kept, new = _CONVERSATIONS.get(path, {}), {}
+	opened, closed, author, threads = [], [], {}, {}
+	for first, evs in parts.items():
+		if group:
+			evs.sort(key=lambda ev: place[id(ev)])
+		hit = kept.get(first)
+		if not hit or len(hit[0]) != len(evs) or not all(map(operator.is_, hit[0], evs)):
+			closings = {}
+			hit = evs, _replayed(evs, closings), closings
+		new[first] = hit
+		(opn, answered, wrote, found), closings = hit[1:]
+		opened += opn
+		for block in answered:
+			n = replay.q_num(block)	# one that a merge closed comes last
+			closed.append(((0, place[id(closings[n])]) if closings[n] else (1, place[id(own[n][0])]), block))
+		author.update(wrote)
+		for n, thread in found.items():
+			threads[n] = dict(thread, **({"reply_order": place[id(evs[thread["reply_order"]])]} if "reply_order" in thread else {}))
+	_CONVERSATIONS[path] = new
+	return sorted(opened, key=replay.q_num), [block for _, block in sorted(closed, key=operator.itemgetter(0))], author, threads
 
 
 def picture_root(project):

@@ -56,6 +56,7 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 /* Tasks header: the controls take one full row, the gear at its right end (no row of its own). */
 @media (min-width: 577px) { [data-panel="tasks"] .card-actions { flex: 1 0 100%; flex-wrap: nowrap; } [data-panel="tasks"] .card-actions .gear { margin-left: auto; } }
 [data-panel="tasks"] .card-actions select { max-width: 100%; min-width: 0; }
+@media (min-width: 577px) { [data-panel="questions"] .card-actions { flex: 1 0 100%; flex-wrap: nowrap; justify-content: flex-end; gap: .25rem !important; margin-left: -.5rem; margin-right: -.5rem; max-width: calc(100% + 1rem); } [data-panel="questions"] .card-actions .btn { flex-shrink: 0; padding-left: .5rem; padding-right: .5rem; } [data-panel="questions"] .card-actions select { flex: 1 1 0; max-width: 8rem; padding-left: .375rem; padding-right: 1.25rem; background-position: right .25rem center; background-size: 12px; } }
 .question-message { max-width: 92%; }
 /* Buttons that run a script: an outline colour used nowhere else, so they do not read as answer buttons. */
 .question-script { border: 2px solid var(--tblr-pink, #d6336c); white-space: normal; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
@@ -98,7 +99,7 @@ a.question-project.question-done { color: var(--tblr-secondary); }
 .note-head { align-items: flex-start; }
 .note-head > .badge { flex: none; margin-top: .15rem; }
 .note-head > .btn { flex: none; }	/* the title wraps, the Comment button keeps its padding */
-.question-state { flex-shrink: 0; max-width: 40%; white-space: normal; }
+.question-state { flex-shrink: 0; max-width: 48%; white-space: normal; }
 .question-body .btn-list .btn { white-space: normal; overflow-wrap: anywhere; }
 .question-preview-options .btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .question-pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .5rem; }

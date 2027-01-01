@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -275,6 +276,34 @@ class AnswerHandling(unittest.TestCase):
 		answered = self.ledger._epoch(self.ledger.unhandled_answers()[0]["answered_at"])
 		tick(900, 3)
 		self.assertIn(f"Q{missing} Missing post: Persisted", self.master.read_inbox()[0][-1]["text"])
+
+	def test_words_typed_in_chat_answer_a_question(self):
+		"""q-said records only words the author typed, whole and after the last change; a letter chooses the option."""
+		folder = Path(F.ENV["HOME"], "transcripts", "p")
+		folder.mkdir(parents=True, exist_ok=True)
+		def said(n, text, words, at="2099-01-01T00:00:00Z"):
+			F.write_jsonl(str(folder / "s.jsonl"), [{"type": "user", "cwd": str(F.KIT), "timestamp": at, "message": {"content": text}}])
+			return F.cli("q-said", n, words)[1]
+		pictures = []
+		for name in ("one.gif", "two.gif"):
+			Path(F.PROJ, name).write_bytes(b"GIF89a\1\0\1\0" + name.encode())
+			pictures += ["--picture", name]
+		with patch.dict(F.ENV, CLAUDE_TRANSCRIPTS_DIR=str(folder.parent)):
+			self.cli("claim", "chatmaster")
+			with patch.object(time, "time", return_value=1.7e9):	# asked in 2023
+				n = int(re.search(r"added Q(\d+)", self.cli("q-add", "--title", "Chat", "Which one?\n(a) Keep it\n(b) Lose it"))[1])
+				review = self.add("Review", "--approval", *pictures)
+			for text, words in ((f"Q{n}aQ{n + 50}b", f"aQ{n + 50}b"), (f"Q{n} --help", "-help"), (f"Q{n}:: a", ": a"), (f"Q{n}: -b", "-b"), (f"Q{n}: A  B.jpg", "A B.jpg"),
+			                    (f"Q{n}: Yes\nQ{review} must be resolved first or my answer is no.", "Yes")):
+				self.assertIn("with its number alone", said(n, text, words))
+			self.cli("q-edit", n, "--text", "Which one?\n(a) Keep it\n(b) Drop it")
+			self.cli("q-edit", review, *pictures[2:], *pictures[:2])
+			for number, words in ((n, "b"), (review, "A")):
+				self.assertIn("since the question last changed", said(number, f"Q{number}{words}", words, "2024-01-01T00:00:00Z"))
+			self.assertIn(f"Q{n} answered", said(n, f"Q{n}b\nQ{review}: A", f"Q{n}b"))
+		turn = self.request(f"/{n}")["messages"][-1]
+		self.assertEqual(turn["text"], "Drop it")
+		self.assertIn(f"source=chat", self.cli("q-show", n))
 
 	def test_page_has_no_second_label_for_an_unhandled_answer(self):
 		"""Check that the page shows no badge beside the state of a question."""

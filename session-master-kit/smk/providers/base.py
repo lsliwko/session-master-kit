@@ -55,6 +55,7 @@ class Provider(object):
 	LOCAL = False	# a local model server: no account quota, models come from local_models()
 	PROJECT_DIRS = ()	# project folders this host keeps (".x"): project markers; skills in <dir>/skills/*/SKILL.md load at start
 	INSTRUCTION_FILES = ()	# project files the host loads into every session (counted by start-load)
+	INSTRUCTION_IMPORTS = False	# the host also loads the files an instruction file imports with an `@path` line
 
 	# ---- models and prices ----
 	TIERS = {}	# tier name (top, mid, light, deep) -> model id

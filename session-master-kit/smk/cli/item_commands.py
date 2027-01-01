@@ -60,6 +60,15 @@ def _split_literal(args):
 	return args[:cut], literal
 
 
+def _allow_trigger(args):
+	"""Take the switch before the remaining text, leaving an identical token inside the text alone."""
+	i = int(args[:1] == ["--newlines"])
+	if args[i:i + 1] != [text_guard.ALLOW_TRIGGER]:
+		return False
+	del args[i]
+	return True
+
+
 def _refuse_stray(args, literal):
 	if literal.given and args:
 		sys.exit(f"{args[0][:60]!r} stands before --: the whole text goes after -- and options need their names. Nothing was changed.")
@@ -145,6 +154,7 @@ def cmd_q_add(name, args):
 		args.remove("--new-topic")
 	pv = {k: options._opt(args, "--" + k, usage=usage) for k in ("task", "agent", "session", "model", "source", "category", "blocks", "batch")}	# 10.2.0
 	project = options._opt(args, "--project", usage=usage)	# 10.9.0: validated by q_add
+	allow = _allow_trigger(args)
 	question = _message_text(args, literal)
 	_refuse_stray(args, literal)
 	words = args + literal
@@ -152,6 +162,7 @@ def cmd_q_add(name, args):
 		sys.exit(options.missing_args_text(usage, kw.get("title"), words, "question text"))
 	_check_message(question, words)
 	text_guard.refuse_options(question, (*_Q_ADD, "--action", "--end-action"), 'q-add --title T [--action "LABEL" SCRIPT] -- "TEXT"')
+	text_guard.trigger_check(allow, kw["title"], question, kw.get("default"), *(item["text"] for item in kw.get("proposed_answers", ())))
 	text_guard.answer_check(question, proposed_answers=kw.get("proposed_answers"), asks=True, no_answer=no_answer, default=kw.get("default"),
 	                        actions=bool(actions), approval=bool(kw.get("approval")), blocks=bool(pv["blocks"]))
 	skipped = text_guard.button_check(question, adding=bool(actions), reason=reason)
@@ -231,12 +242,14 @@ def cmd_q_chat(name, args):
 		args.remove("--ask")
 	if default is not None and not ask and not no_answer:
 		sys.exit("--default requires q-reply --ask.")
+	allow = _allow_trigger(args)
 	text = _message_text(args, literal)
 	if any(x.startswith("--") for x in args):
 		sys.exit(f"Unknown option for {name}. Use -- before literal text.")
 	_refuse_stray(args, literal)
 	_check_message(text, args + literal)
 	text_guard.refuse_options(text, text_guard.QUESTION, 'q-reply N [--ask] -- "TEXT"')
+	text_guard.trigger_check(allow, text, default)
 	text_guard.answer_check(text, n, asks=ask, no_answer=no_answer, ask=ask, default=default, clear=clear)
 	text_guard.stays_open(n, "reply", ask=ask, clear=clear)
 	skipped = text_guard.button_check(text, None if clear else n, reason=reason)
@@ -264,12 +277,14 @@ def _cleared(n, clear):
 def _q_note_message(args, literal, n, tasks, refused, reason=None, clear=False):
 	"""--note: a plain message into question N which leaves its state as it is."""
 	args.remove("--note")
+	allow = _allow_trigger(args)
 	text = _message_text(args, literal)
 	if refused or not text.strip() or any(x.startswith("--") for x in args):
 		sys.exit("usage: master.py q-write N --note [--newlines] [--task N[,N]] [--] \"TEXT\"  (no --ask, --default, --picture, --project or --action)")
 	_refuse_stray(args, literal)
 	_check_message(text, args + literal)
 	text_guard.refuse_options(text, text_guard.QUESTION, 'q-write N --note -- "TEXT"')
+	text_guard.trigger_check(allow, text)
 	text_guard.stays_open(n, "note", clear=clear)
 	skipped = text_guard.button_check(text, None if clear else n, reason=reason)
 	access.current(_submod).q_message(n, text, tasks, also=_removal(n, clear))
@@ -314,12 +329,14 @@ def cmd_q_write(name, args):
 	for flag, given in (("--ask", ask), ("--replace", replace)):
 		if given:
 			args.remove(flag)
+	allow = _allow_trigger(args)
 	text = _message_text(args, literal)
 	if not text.strip() or any(x.startswith("--") for x in args):
 		sys.exit(usage)
 	_refuse_stray(args, literal)
 	_check_message(text, args + literal)
 	text_guard.refuse_options(text, text_guard.QUESTION, 'q-write N [--action "LABEL" SCRIPT] -- "TEXT"')
+	text_guard.trigger_check(allow, text, default)
 	text_guard.answer_check(text, n, asks=ask or default is not None, no_answer=no_answer, ask=ask, default=default, how="write",
 	                        actions=bool(actions), clear=clear)
 	text_guard.stays_open(n, "write", ask=ask or default is not None, attaching=bool(actions), clear=clear)
@@ -477,6 +494,15 @@ def cmd_q_answer(name, args):
 	ledger.q_answer(checks.item_number(args[0]), text, date, atype, chosen=chosen, prompt=prompt,
 	                root=checks.item_number(root) if root else None, revision=checks.item_number(revision) if revision else None,
 	                root_revision=checks.item_number(root_revision) if root_revision else None)
+
+
+def cmd_q_said(name, args):
+	"""q-said N [--] WORDS: record the author's words from chat as the answer."""
+	words = args[2:] if args[1:2] == ["--"] else args[1:]
+	if not words:
+		return table.NO_MATCH
+	from smk.cli import said
+	said.record(access.current(_submod), checks.item_number(args[0]), " ".join(words))
 
 
 def cmd_q_handled(name, args):

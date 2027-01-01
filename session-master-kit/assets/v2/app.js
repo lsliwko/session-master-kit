@@ -901,7 +901,7 @@ document.addEventListener('alpine:init', function () {
     return {
       TASK_GROUPS: TASK_GROUPS, taskQuery: '', questionQuery: '', showClosed: false,	// quick filter texts of the Tasks and Questions panels, not stored
       tasksReview: false,	// "N in review" of the overview strip: a passing filter over the saved task group, not stored (the view settings keep only real groups)
-      questionSearch: null, showSearchResults: false, sendingQuestions: {},
+      questionSearch: null, showSearchResults: false, sendingQuestions: {}, progressRows: {},
       taskError: '', tasksRefreshing: false, snapshotPending: false,
       PANELS: PANELS, LOOP_SECTIONS: LOOP_SECTIONS, fmtGap: fmtGap, SORTS: SORTS, cap: cap, hint: hint, fmtK: fmtK, fmtDur: fmtDur, fmtSeconds: fmtSeconds, fmtBytes: fmtBytes, fmtUsd: fmtUsd, fmtMs: fmtMs, fmtStart: fmtStart, fmtMoment: fmtMoment, fmtPct: fmtPct, HEIGHTS: HEIGHTS, LIMITED: LIMITED,
       meta: { project: '', kit_version: '', providers: [], panels: [], usage_ranges: [], task_categories: [], task_priorities: [],
@@ -912,7 +912,7 @@ document.addEventListener('alpine:init', function () {
       tableSort: {}, rowCount: 0,	// header sorting per table; the counter numbers rows without an identity of their own
       kitUpdate: null, toasts: [], modal: { kind: null }, busy: false, timer: null,
       saveTry: '', saveFail: null,	// a save being tried again, or one that failed three times
-      loop: { rows: null, saved: null, config: null, edits: {}, errors: {}, request: 0 },	// Task Loop panel: rows as edited, as saved, provider switches not saved yet
+      loop: { rows: null, saved: null, config: null, edits: {}, errors: {}, request: 0, today: [], todayError: '', cronSeen: {} },	// Task Loop panel: rows as edited, as saved, provider switches not saved yet
       usedAt: Date.now(), revision: null, turn: 0,	// pace of the reads: last use, the revision last shown
       pristine: null, skipConfirm: false, planned: false, hiding: false,	// dialog input snapshot (unsaved-change check), planned page reload
       theme: document.documentElement.dataset.bsTheme,	// Tabler colour mode; set in the page head
@@ -1726,8 +1726,12 @@ document.addEventListener('alpine:init', function () {
           const q = this.questionRow(id) || this.modal.tabs?.[id] || this.modal.question;
           if (q?.id === id) this.sendingQuestion({ ...q, revision: body.other_revision ?? body.revision });
         }
+        const m = this.modal, sent = method + path + JSON.stringify(body);
+        const allowed = m.warnedSend === sent;
+        if (!allowed && m.warnedSend) delete m.warnedSend;
         try {
-          const data = await api(method, path, body);
+          const data = await api(method, path, allowed ? { ...body, allow_trigger: true } : body);
+          delete m.warnedSend;
           if (method === 'POST' && path === '/questions' && data.question_id && !this.questionRow(data.question_id)) {
             this.sendingQuestion({ id: data.question_id, revision: 0, starter: 'author', title: body.text.trim().split('\n')[0].slice(0, 90),
               project: body.project, topic: body.topic, bookmarked: !!body.bookmarked, exchange_count: 1 });
@@ -1737,7 +1741,8 @@ document.addEventListener('alpine:init', function () {
           return data || {};
         } catch (e) {
           if (id) delete this.sendingQuestions[id];
-          if (this.modal.kind) this.modal.error = e.message; else this.toast(e.message, 'danger');
+          if (e.code === 'trigger_words') m.warnedSend = sent;
+          if (this.modal === m && m.kind) m.error = e.message; else this.toast(e.message, 'danger');
           return null;
         } finally { this.busy = false; }
       },
@@ -2489,7 +2494,7 @@ document.addEventListener('alpine:init', function () {
         const top = first.getBoundingClientRect().top, from = this.modal.from;
         this.modal.stopFollowing?.();
         this.modal.showEarlier = true;
-        this.$nextTick(() => { body.scrollTop += body.querySelectorAll('.question-message')[from].getBoundingClientRect().top - top; });
+        this.$nextTick(() => requestAnimationFrame(() => { body.scrollTop += body.querySelectorAll('.question-message')[from].getBoundingClientRect().top - top; }));	// x-show hides the button in the next frame
       },
       // The dialog stays at its end while texts and pictures are drawn, until the user does something in it.
       followEnd(m) {
@@ -2726,6 +2731,44 @@ document.addEventListener('alpine:init', function () {
         m.answer = item.text;
         m.chosen = q.open ? item.id : null;
       },
+      // "Ask for progress?": the message "Progress?" of the author, sent as a follow-up. Never where a question waits for the
+      // answer of the author: there a message is the answer. A list row has no messages: the question is read for them.
+      canAskProgress(q) { return !q.archived && !q.merged_into && q.turn !== 'author'; },
+      progressAsked(full) {
+        const last = full.messages?.findLast(m => m.side !== 'script');	// the result of a script is no reply
+        return last?.side === 'author' && last.text.trim() === 'Progress?' && this.questionWaits(full);
+      },
+      progressPending(q) {
+        if (q.messages) return this.progressAsked(q);
+        const known = this.progressRows[q.id];
+        return this.questionWaits(q) && known?.revision === q.revision && known.asked;
+      },
+      async checkProgress(q) {
+        const id = q.id, revision = q.revision;
+        if (this.isHidden('questions') || !this.shownPanels.includes('questions')) return;	// asked for once the panel is on the screen
+        if (!this.canAskProgress(q) || !this.questionWaits(q) || this.progressRows[id]?.revision === revision) return;
+        this.progressRows[id] = { revision, asked: false };
+        try {
+          const full = await api('GET', '/questions/' + id);
+          this.progressRows[id] = { revision, asked: this.progressAsked(full) };
+        } catch {}	// the click reads the question again
+      },
+      async askProgress(q) {
+        if (this.busy || this.hiding || !this.canAskProgress(q)) return;
+        const dialog = this.modal.question?.id === q.id ? this.modal : null;
+        this.busy = true;
+        let full;
+        try { full = await api('GET', '/questions/' + q.id); }
+        catch (e) { this.toast(e.message, 'danger'); return; }
+        finally { this.busy = false; }
+        if (!this.canAskProgress(full) || this.progressAsked(full)) return this.refresh();
+        const saved = await this.act('POST', '/questions/' + q.id + '/followup', { text: 'Progress?', revision: full.revision });
+        if (!saved || !dialog || this.modal !== dialog) return;
+        this.busy = true;
+        try { await this.refreshQuestion(true); }
+        finally { this.busy = false; }
+        this.showLastMessage(dialog);
+      },
       async sendQuestion(close = false) {
         const m = this.modal, q = m.question, text = m.answer;
         if (this.busy || this.hiding || (!close && !text.trim())) return;
@@ -2733,7 +2776,7 @@ document.addEventListener('alpine:init', function () {
           m.sending = true;
           const added = await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined });
           m.sending = false;
-          if (added) {
+          if (added && this.modal === m) {
             this.showClosed = false;
             this.showSearchResults = false;
             if ((m.project || this.meta.default_project) && !this.inProject(m, 'questions')) this.setOpt('questions', 'project', '');
@@ -2805,7 +2848,7 @@ document.addEventListener('alpine:init', function () {
       },
       cancelMerge() {
         this.modal.merge = null;
-        this.$nextTick(() => document.getElementById('merge-open')?.focus());
+        this.$nextTick(() => requestAnimationFrame(() => document.getElementById('merge-open')?.focus()));	// x-show shows it in the next frame
       },
       async searchMerge() {
         const m = this.modal, merge = m.merge, query = merge.query.trim();
@@ -2817,6 +2860,7 @@ document.addEventListener('alpine:init', function () {
           const data = await api('GET', '/questions/search?q=' + encodeURIComponent(query) + '&for=' + m.question.id, undefined, false, READ_TIMEOUT_MS);
           if (this.modal !== m || m.merge !== merge) return;
           merge.items = data.items.slice(0, 20);
+          merge.refused = data.refused || [];
           merge.error = data.busy ? 'The search is busy: try again.' : '';
         } catch (e) { merge.error = e.message; } finally { merge.loading = false; }
       },
@@ -3365,8 +3409,25 @@ document.addEventListener('alpine:init', function () {
           this.loop.config = data.config || null;
           this.loop.maxSeconds = data.max_seconds;
           this.showLoopRows(data.rows);
+          for (const r of data.rows) if (r.cron) this.previewCron(r.cron);
+          this.loadToday();
           delete this.loop.errors.rows;
         } catch (e) { if (request === this.loop.request) this.loop.errors.rows = e.message; }
+      },
+      async loadToday() {
+        try {
+          const data = await api('GET', '/task-loop/today');
+          this.loop.today = data.today || [];
+          this.loop.todayError = data.error || '';
+        } catch (e) { this.loop.todayError = e.message; }
+      },
+      // The meaning of a cron line and its next runs, or why it is refused.
+      async previewCron(line) {
+        if (!line) return;
+        try {
+          const data = await api('GET', '/task-loop/cron?line=' + encodeURIComponent(line));
+          this.loop.cronSeen[line] = data;
+        } catch (e) { this.loop.cronSeen[line] = { error: e.message }; }
       },
       setLoopProvider(pc, on) {
         if (on === !!pc.task_loop_enabled) delete this.loop.edits[pc.id];
@@ -3408,7 +3469,7 @@ document.addEventListener('alpine:init', function () {
         const old = byId(JSON.parse(this.loop.saved)), mine = byId(this.loop.rows);
         const changes = [];
         for (const [id, row] of mine) {
-          const was = old.get(id), fields = was ? ['text', 'enabled', 'seconds'].filter(k => row[k] !== was[k]) : [];
+          const was = old.get(id), fields = was ? ['text', 'enabled', 'seconds', 'cron'].filter(k => row[k] !== was[k]) : [];
           if (was && !fields.length) continue;
           const whole = !was || !server.some(r => r.id === id);
           changes.push(whole ? row : { id, ...Object.fromEntries(fields.map(k => [k, row[k]])) });

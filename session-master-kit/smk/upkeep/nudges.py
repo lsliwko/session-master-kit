@@ -2,7 +2,7 @@
 import re
 
 from smk.base import bounds
-from smk.upkeep import recurring_nudges
+from smk.upkeep import crontab, recurring_nudges
 
 _CUSTOM = re.compile(r"custom_[a-zA-Z0-9_-]{1,73}")
 _SPECIAL = (
@@ -70,8 +70,11 @@ def _defaults(config, settings):
 			timing = "Daily at " + "–".join("%02d:%02d" % divmod(t, 60) for t in window if t is not None)
 		row = dict(id="task:" + entry["id"], kind="task", text=entry["text"], enabled=entry["enabled"],
 		           source=entry["source"],
-		           seconds=None if window else round(entry["every_hours"] * 3600), timing=timing, title=entry["title"])
-		if not window:
+		           seconds=None if window or "cron" in entry else round(entry["every_hours"] * 3600), timing=timing, title=entry["title"])
+		row["cron"] = entry.get("cron", "")
+		if row["cron"]:
+			row.update(seconds=None, timing="Cron")
+		elif not window:
 			row["min_seconds"] = recurring_nudges.MIN_SECONDS
 		if entry["mode"] == "questions":
 			row.update(kind="special", text=entry["title"] + " when questions need review")
@@ -100,10 +103,22 @@ def rows(config, settings):
 				row["text"] = text.strip()
 		if isinstance(patch.get("enabled"), bool):
 			row["enabled"] = patch["enabled"]
+		if "cron" in row and patch.get("cron") and _cron_reason(patch["cron"]) is None:
+			row.update(cron=patch["cron"], seconds=None, timing="Cron")
+			row.pop("min_seconds", None)
 		seconds = patch.get("seconds")
 		if row["seconds"] is not None and _valid_delay(key, seconds):
 			row["seconds"] = seconds
 	return [row for row in defaults.values() if row["text"]]
+
+
+def _cron_reason(line):
+	"""Why LINE is no crontab line, or None."""
+	try:
+		crontab.parse(line)
+	except ValueError as ex:
+		return str(ex)
+	return None
 
 
 def _lowest(key):
@@ -141,7 +156,7 @@ def update(config, settings, proposed, intervals):
 	changes = {"task_loop_nudges": overrides}
 	seen = set()
 	for row in proposed:
-		if not isinstance(row, dict) or set(row) - {"id", "kind", "source", "text", "enabled", "seconds", "min_seconds", "timing", "title"}:
+		if not isinstance(row, dict) or set(row) - {"id", "kind", "source", "text", "enabled", "seconds", "min_seconds", "timing", "title", "cron"}:
 			raise ValueError("Invalid reminder fields")
 		key = row.get("id")
 		if not isinstance(key, str) or key in seen or (key not in current and not _CUSTOM.fullmatch(key)):
@@ -164,13 +179,22 @@ def update(config, settings, proposed, intervals):
 			if old["seconds"] is None:
 				raise ValueError("Reminder %s has a fixed trigger: it takes no interval" % name)
 			raise ValueError("Reminder %s: the interval must be a whole number of seconds from %d to %d" % (name, _lowest(key), bounds.SECONDS_MAX))
+		if "cron" in row and row["cron"] != old.get("cron"):
+			if "cron" not in old or not isinstance(row["cron"], str):
+				raise ValueError("Only a scheduled task takes a cron line")
+			row = dict(row, cron=row["cron"].strip())
+			name = old.get("title") or key
+			if row["cron"] and _cron_reason(row["cron"]):
+				raise ValueError("Schedule %s: cron: %s" % (name, _cron_reason(row["cron"])))
 		if key == "doc_consolidation":
 			if row["enabled"] != old["enabled"]:
 				changes["suggest_doc_consolidations"] = row["enabled"]
 			continue
-		values = {k: row[k] for k in ("text", "seconds", "enabled") if key not in current or old.get(k) != row[k]}
+		values = {k: row[k] for k in ("text", "seconds", "enabled", "cron") if k in row and (key not in current or old.get(k) != row[k])}
 		if values:
 			overrides[key] = dict(_mapping(overrides.get(key)), **values)
+			if values.get("cron") == "":	# back to the configured schedule
+				del overrides[key]["cron"]
 	for key in current.keys() - seen:
 		if current[key]["kind"] == "special":
 			raise ValueError("Cannot delete a special condition")
@@ -219,6 +243,10 @@ def effective_config(config, settings):
 				raw["enabled"] = row["enabled"]
 			if row["kind"] == "task" and entry["text"] != row["text"]:
 				raw["text"] = row["text"]
+			if row.get("cron") and row["cron"] != entry.get("cron"):
+				raw.pop("every_hours", None)
+				raw.pop("window", None)
+				raw["cron"] = row["cron"]
 			if row["seconds"] is not None and row["seconds"] != round(entry["every_hours"] * 3600):
 				raw["every_hours"] = row["seconds"] / 3600
 		entries.append(raw)

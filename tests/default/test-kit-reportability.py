@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -80,7 +81,7 @@ class Reporting(unittest.TestCase):
 		"""Use a unique name, status and attempt for every job."""
 		name = "job%d" % i
 		return dict(kind="agent", agent=name, owner="lead", pid=10, lstart="session", what="check",
-		            status=str(self.status / (name + ".md")), added="2026-01-01 00:00:00",
+		            status=str(self.status / (name + ".md")), added=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 3600)),
 		            run_id="run%d" % i, tasks=[i % 8 + 1], **extra)
 
 	def compare(self, agents):

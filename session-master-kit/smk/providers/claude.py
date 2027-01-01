@@ -65,6 +65,7 @@ class ClaudeProvider(Provider):
 	_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 	PROJECT_DIRS = (".claude",)
 	INSTRUCTION_FILES = ("CLAUDE.md",)
+	INSTRUCTION_IMPORTS = True
 	TIERS = {"top": "opus", "mid": "sonnet", "light": "haiku", "deep": "fable"}
 	# USD per 1M tokens (input, cache_read, 5-minute cache_creation, output), platform.claude.com/docs pricing page of 2026-12-23
 	PRICING = {

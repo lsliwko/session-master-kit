@@ -313,7 +313,7 @@ def _collect_questions_detail(dependencies=None):
 	opn_q, answered, author, threads = ledger.question_snapshot(include_bookmarked_archives=True, include_exports=True)
 	can_bookmark = ledger.ledger_mode()
 	if dependencies is None:	# the open questions alone: no replay of all tasks
-		impacts = {n: found[n] for n in map(ledger.q_num, opn_q) for found in [ledger.question_task_waits(only=n)] if n in found}
+		impacts = ledger.question_task_waits(only=tuple(map(ledger.q_num, opn_q)))
 	else:
 		impacts = ledger.question_task_waits(dependencies)
 	links = _question_task_links()
@@ -402,10 +402,19 @@ def add_links(q, thread):
 
 
 def mergeable(n, rows):
-	"""Of the search result ROWS only the questions which may be merged into question N."""
+	"""Return (the rows of the search result ROWS which may be merged into question N, why the others may not: at most 5 sentences)."""
 	threads = shared.ledger.question_snapshot()[3]
 	links = {source: t["merged_into"] for source, t in threads.items() if "merged_into" in t}
-	return [row for row in rows if not shared.ledger.merge_refusal(links, threads, n, row["id"])]
+	items, refused, own = [], [], []
+	for row in rows:
+		why = shared.ledger.merge_refusal(links, threads, n, row["id"])
+		if not why:
+			items.append(row)
+			continue
+		if "different projects" in why and row.get("project"):
+			why = "Q%d belongs to %s. Only questions of the same project can be merged." % (row["id"], row["project"])
+		(own if row["id"] == n else refused).append(why)
+	return items, (refused or ([] if items else own))[:5]
 
 
 def scripts_of(n):

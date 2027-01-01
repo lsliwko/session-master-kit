@@ -15,6 +15,7 @@ from smk.base.errors import KitError
 from smk.upkeep import facts
 from smk.upkeep import perf
 from smk.session import identity
+from smk.dashboard import actions_questions
 from smk.dashboard import embedding_queue
 from smk.dashboard import metrics_sqlite
 from smk.dashboard import ownership
@@ -388,6 +389,7 @@ def serve(port=None, args=()):
 				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
 			threading.Thread(target=lambda: script_runs.watch(shutting_down), daemon=True).start()
 			perf.LOG.start()
+			actions_questions._AHEAD["on"] = True
 			if shared.PQ is not None and hasattr(shared.PQ, "BACKGROUND"):
 				shared.PQ.BACKGROUND[0] = True	# a panel read shows the last provider limits and never waits for the next
 			with embedding_queue.running():

@@ -385,6 +385,13 @@
 		archive_days: 30, log_max_mb: 5, log_keep: 3, temp_days: 2, state_days: 30, disk_min_gb: 10,
 	},
 
+	// ---- Compression of old work files, macOS only (`compression`) --------------------------------------------------------
+
+	// Once a day, old text files in the work folders of ended agent jobs are compressed by the file system. enabled: false switches it off.
+	// folders: ".smk" for every project, or the absolute paths of the .smk folders of single projects. older_than_days: age of the last change, at least 3.
+	// max_minutes: time per day. at: local time of the start. A wrong value or an unknown field: nothing is compressed.
+	compression: { schema: 1, enabled: true, folders: [".smk"], older_than_days: 3, max_minutes: 60, at: "03:00" },
+
 	// ---- Tooling (briefs, agents, build hints) -------------------------------------------------------------------------
 
 	// An added project has its own busy, build_check, build_cmd, install_board_line, code_exts, skip_dirs and brief_write in

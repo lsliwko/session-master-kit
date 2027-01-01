@@ -3,6 +3,8 @@ dashboard shows them."""
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -16,6 +18,40 @@ from dash_request import Client  # noqa: E402
 
 SAY_OPTION = "stands in the text: put options before '--'"
 SAY_BUTTON = "text names buttons, the question has none"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PageWarning(unittest.TestCase):
+	def test_each_add_question_form_warns(self):
+		folder = Path(__file__).resolve().parent
+		harness = tkit.load_path("taskloop_panel", folder / "test-kit-taskloop-panel.py").HARNESS
+		app = folder.parents[1] / "session-master-kit/assets/v2/app.js"
+		script = """
+(async () => {
+  const p = page(), dlg = {classList: {contains: () => false}};
+  stub.document.getElementById = () => dlg;
+  stub.document.activeElement = {closest: () => null};
+  p.$nextTick = () => {}; // only form state, with no Bootstrap rendering
+  p.closeModal = () => { p.modal = {kind: null}; };
+  const open = () => p.openModal('addQuestion', {answer: 'A red quux'});
+  answer = async (method, path, body) => {
+    if (!body.allow_trigger) throw Object.assign(new Error('Trigger warning'), {code: 'trigger_words'});
+    return {};
+  };
+  open();
+  await p.sendQuestion(); // warns
+  await p.sendQuestion(); // confirms and closes
+  open();
+  await p.sendQuestion(); // fresh form, identical draft
+  p.closeModal(); // discard a warned draft
+  open();
+  await p.sendQuestion(); // fresh form again
+  print(calls.filter(c => c[1] === '/questions').map(c => [c[2].text, !!c[2].allow_trigger]));
+})();
+"""
+		run = subprocess.run(["node", "-", str(app)], input=harness + script, capture_output=True, text=True, timeout=15)
+		self.assertEqual(run.returncode, 0, run.stderr)
+		self.assertEqual(json.loads(run.stdout), [["A red quux", allow] for allow in (False, True, False, False)])
 
 
 class Guard(unittest.TestCase):
@@ -107,6 +143,38 @@ class Guard(unittest.TestCase):
 		self.ok("q-write", n, "--note", "--", "The button stays.")
 		self.assertIn("The button stays.", self.shown(n)[1])
 		self.assertIn(f"Q{n}: no buttons", self.ok("q-add", "--title", "Plain", "Which?").replace(f"Q{n + 1}:", f"Q{n}:"))
+
+	def test_trigger_words_warn_once_and_never_block(self):
+		config = Path(F.KIT) / "session-master-config.json"
+		words = {"question_trigger_words": ["zorble", "red quux"]}
+		self.addCleanup(config.write_text, config.read_text(encoding="utf-8"), encoding="utf-8")
+		config.write_text(json.dumps(dict(F.CONFIG, **words)), encoding="utf-8")
+		n = self.added("Which zorbles or zorbled ones?")	# clean: only whole words count
+		for command in (("q-add", "--title", "T", "A Zorble?"), ("q-add", "--title", "red quux", "Which?"),
+		                ("q-write", n, "--replace", "--", "The zorble"), ("q-write", n, "--note", "--", "The zorble"),
+		                ("q-reply", n, "The zorble")):
+			self.refused("can trigger safeguards", *command)
+		for extra, question, expected in (
+		    (("--proposed-answers", json.dumps([{"id": "a", "text": "Keep it"}, {"id": "b", "text": "Pick zorble"}])), "Which?", "Pick zorble"),
+		    (("--default", "Pick red quux"), "Which?\n(a) Keep it\n(b) Change it", "Pick red quux"),
+		):
+			with self.subTest(option=extra[0]):
+				command = ("q-add", "--title", "T", *extra)
+				self.refused("can trigger safeguards", *command, question)
+				added = self.ok(*command, "--allow-trigger", "--", question)
+				new_id = int(added.split("added Q")[1].split(":")[0])
+				self.assertIn(expected, self.shown(new_id)[1])
+		self.ok("q-write", n, "--replace", "--allow-trigger", "--", "The zorble")
+		self.assertIn("The zorble", self.shown(n)[1])
+		headers = {"Content-Type": "application/json", "Origin": "http://127.0.0.1:8000"}
+		post = lambda **body: self.client.request("POST", "/api/v2/questions", headers, json.dumps(body).encode())
+		with mock.patch.dict(self.client.api.D.M.CONFIG, words):
+			before = len(self.ledger.ledger_events(False))
+			status, _, raw = post(text="A red quux")
+			self.assertEqual((status, len(self.ledger.ledger_events(False))), (422, before), raw)
+			self.assertIn("red quux", json.loads(raw)["error"]["message"])
+			self.assertEqual(post(text="A red quux", allow_trigger=True)[0], 201)
+			self.assertEqual(post(text="Plain wording")[0], 201)
 
 	def test_button_words_need_a_working_button(self):
 		n = self.added("Which one?")

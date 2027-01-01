@@ -128,6 +128,18 @@ class Listings(unittest.TestCase):
 		calls = int(done.stderr.split("CALLS")[-1])
 		self.assertLess(calls, AGENTS * 8, "file checks of status-all with %d old agents" % AGENTS)
 
+	def test_long_ended_agents_are_left_out(self):
+		status = self.home / "docs" / "agent-status" / "gone.md"
+		status.write_text("STATUS: FAILED broke\n", encoding="utf-8")
+		os.utime(status, (time.time() - 4 * 86400,) * 2)
+		procs = self.state / "procs.json"
+		kept = procs.read_text(encoding="utf-8")
+		self.addCleanup(procs.write_text, kept, encoding="utf-8")
+		procs.write_text(json.dumps(json.loads(kept) + [dict(kind="agent", agent="gone", status="docs/agent-status/gone.md", project_id="home",
+		                                                     owner="fixture", what="gone", added="2020-01-01 00:00:00")]), encoding="utf-8")
+		self.assertNotIn("gone FAILED", self.run_code(COUNT, "status-all").stdout)
+		self.assertIn("gone FAILED", self.run_code(COUNT, "status-all", "--full").stdout)
+
 	def test_answers_of_the_file_system(self):
 		folder = self.state.parent / "probe"
 		(folder / "sub").mkdir(parents=True)

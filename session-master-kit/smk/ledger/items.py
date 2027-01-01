@@ -92,11 +92,10 @@ def _successors(facts):
 	        if ev["kind"] == "q" and ev.get("event") == event and str(ev.get(field)).isdigit()}
 
 
-def waits_for(n):
-	"""The stored waits (ledger_replay `dependencies`) of the tasks which may wait for question N."""
+def waits_for(*numbers):
+	"""The stored waits (ledger_replay `dependencies`) of the tasks which may wait for one of the questions NUMBERS."""
 	links = merge.stored()	# waits for a merged question are waits for this one
-	numbers = {n, *merge.members(links, n)}
-	refs = {"Q%d" % q for q in numbers}
+	refs = {"Q%d" % q for n in numbers for q in (n, *merge.members(links, n))}
 	tasks = {t: waits for t, (waits, _) in _refs().items() if refs.intersection(waits)}
 	if not tasks:
 		return {}
@@ -108,7 +107,7 @@ def waits_for(n):
 	while more := _successors(found) - heads:	# the other questions of these tasks may live on in a later one
 		heads |= more
 		found = events(heads)
-	replay.ledger_replay("t", found, dependencies=dependencies)
+	replay.ledger_replay("t", found, dependencies=dependencies, checks_only=True)
 	return dependencies
 
 

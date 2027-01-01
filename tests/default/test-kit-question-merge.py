@@ -261,8 +261,9 @@ class QuestionMerge(unittest.TestCase):
 	def test_api_merge(self):
 		a, b = self.add("Api target"), self.add("Api source")
 		self.add("Api elsewhere", "Which?", "--project", "otherproj")
-		found = [row["id"] for row in self.send("GET", f"/questions/search?q=Api&for={a}&keywords=1")["items"]]
-		self.assertEqual(found, [b])
+		found = self.send("GET", f"/questions/search?q=Api&for={a}&keywords=1")
+		self.assertEqual([row["id"] for row in found["items"]], [b])
+		self.assertEqual(found["refused"], [f"Q{b + 1} belongs to otherproj. Only questions of the same project can be merged."])
 		self.send("POST", f"/questions/{a}/merge", {"other": b, "revision": self.get(a)["revision"], "other_revision": self.get(b)["revision"]})
 		target, source = self.get(a), self.get(b)
 		self.assertEqual((target["merged"], source["merged_into"], source["open"], source["options"]), ([b], a, False, []))

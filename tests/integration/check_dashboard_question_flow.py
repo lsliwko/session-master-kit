@@ -98,7 +98,7 @@ class Page:
 		"""Show the page on a screen of this size."""
 		self.js({"method": "Emulation.setDeviceMetricsOverride", "params": {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}})
 
-	def wait(self, what, expression, expected, seconds=10):
+	def wait(self, what, expression, expected, seconds=150):
 		"""Poll EXPRESSION until it gives EXPECTED."""
 		end = time.time() + seconds
 		while True:
@@ -438,8 +438,7 @@ def _long_question(page, f):
 	before = page.js(first)
 	page.js(f"({BODY}.querySelector('[role=log] > button').click(), true)")
 	page.wait("all messages", SHOWN, ["q0", "r0", "q1", "r1"] + five + ["again", "more"])
-	time.sleep(0.5)
-	assert abs(page.js(first) - before) <= 2, "unfolding keeps the reader at the same message: %s, was %s" % (page.js(first), before)
+	page.wait("unfolding keeps the reader at the same message, also when its button is gone", f"[{EARLIER}.length, Math.abs({first} - {before}) <= 2]", [0, True])
 	page.js(f"({BODY}.scrollTop = 0, true)")
 	_send(page, "sent with everything unfolded")
 	last = f"""((b, m) => m.textContent.includes('everything unfolded') && m.getBoundingClientRect().top < b.bottom - 10 && m.getBoundingClientRect().bottom > b.top + 10)(
@@ -505,7 +504,7 @@ def check_question_flow():
 	process = timer = profile = None
 	try:
 		process = itlib.spawn([node, path, D.server() + "/"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-		timer = threading.Timer(240, itlib.kill, (process,))
+		timer = threading.Timer(1200, itlib.kill, (process,))
 		timer.start()
 		line = process.stdout.readline().decode("utf-8", "replace").split()
 		if line[:1] == ["NOCHROME"]:

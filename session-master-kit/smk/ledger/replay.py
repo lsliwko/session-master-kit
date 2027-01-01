@@ -3,7 +3,7 @@ import json
 import re
 import time
 from smk.base.errors import KitError
-from smk.base import timefmt
+from smk.base import reuse, timefmt
 from smk.ledger import host, store, entries, format, timing, token_sums, item_facts
 from smk.ledger.entries import _with_topic
 from smk.ledger.item_facts import _answer_records, continuous_questions  # noqa: F401
@@ -228,10 +228,10 @@ def ledger_replay(kind, events, waits=None, active_waits=None, dependencies=None
 
 
 def _replay(kind, events, waits=None, active_waits=None, dependencies=None, announced=None, author=None, threads=None, *, question_view=None, checks_only=False,
-            numbers_only=False):
+            numbers_only=False, closings=None):
 	"""A paired refresh can supply its own question replay for task dependency checks. NUMBERS_ONLY: only the references of the open
-	questions, without their facts, conversations and links."""
-	blocks, base, state, closed, rawc = {}, {}, {}, [], set()
+	questions, without their facts, conversations and links. CLOSINGS (a dict) receives {number: the event that closed it, None for a merge}."""
+	blocks, base, state, closed, rawc = {}, {}, {}, {}, set()
 	author_ids = set()
 	info_ids = set()	# of these: the questions which are there only because they are for information
 	waiting = set()	# answered questions which are not closed yet
@@ -266,7 +266,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 			if e != "followup":	# a plain question of the master again
 				author_ids.discard(n)
 				if n in closed:
-					closed.remove(n)
+					del closed[n]
 					blocks[n] = _raw_open_form(kind, base[n])
 				blocks[n] = _new_prompt(blocks[n], ev, d)
 				state[n] = "open"
@@ -276,7 +276,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 				author_ids.add(n)
 				info_ids.add(n)
 				if n in closed:
-					closed.remove(n)
+					del closed[n]
 					blocks[n] = _raw_open_form(kind, base[n])
 			state[n] = "chat"
 			if e != "reply":
@@ -315,7 +315,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 		elif kind == "q" and e == "reply" and n in waiting and n not in author_ids and item_facts._asks_author(ev):
 			author_ids.add(n)	# the master asks again about an answered question: it goes on as a conversation
 			if n in closed:
-				closed.remove(n)
+				del closed[n]
 				blocks[n] = _raw_open_form(kind, base[n])
 			blocks[n] = _new_prompt(blocks[n], ev, d)
 			state[n] = "open"
@@ -340,7 +340,7 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 		elif kind == "q" and n not in author_ids and e == "followup":	# a master question becomes a chat
 			author_ids.add(n)
 			if n in closed:
-				closed.remove(n)
+				del closed[n]
 				blocks[n] = _raw_open_form(kind, base[n])
 			state[n] = "chat"
 		elif n in author_ids and e in ("followup", "answer", "close", "superseded"):
@@ -398,24 +398,24 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 				rawc.discard(n)
 				base[n] = _raw_open_form(kind, b)
 				state[n] = "closed"
-				closed.append(n)
+				closed[n] = ev
 			elif kind == "q" and e in ("answer", "superseded"):
 				text = ev.get("text", "") if e == "answer" else f"superseded by Q{ev.get('by')}"
 				base[n] = b
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: answered {d}", b).rstrip("\n") + f"\n- Answer: {entries._message_lines(text)}\n"
 				state[n] = "closed"
-				closed.append(n)
+				closed[n] = ev
 			elif kind == "t" and e == "done":
 				waits.pop(n, None)
 				base[n] = b
 				blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: f"- Status: done {d}", b).rstrip("\n") + f"\n- Result: {ev.get('text', '')}\n"
 				state[n] = "closed"
-				closed.append(n)
+				closed[n] = ev
 		elif e == "reopen" and n in base:
 			# A task returns to the queue, not to a prior "doing" or "review" status.
 			blocks[n] = _raw_open_form(kind, base[n]) if kind == "t" else _new_prompt(base[n], ev, d)
 			state[n] = "open"
-			closed.remove(n)
+			del closed[n]
 	if numbers_only:	# whether a question is open is decided by the events above; nothing below changes it
 		return {"Q%d" % n for n in blocks if state[n] == "open"}
 	stored_only = checks_only and dependencies is None	# nobody asks whether a wait is over
@@ -497,6 +497,8 @@ def _replay(kind, events, waits=None, active_waits=None, dependencies=None, anno
 	if kind == "q":
 		for n in item_facts.plain_approvals(events) & blocks.keys():
 			blocks[n] = re.sub(r"(?m)^- Approval options: \d+\n", "", blocks[n])
+	if closings is not None:
+		closings.update(closed)
 	return [blocks[n] for n in sorted(blocks) if state[n] == "open"], [blocks[n] for n in closed]
 
 
@@ -533,7 +535,7 @@ def _open_numbers(events, blocks, state, waits, question_view=None):
 	marks = {str(ev.get("kind")).upper(): int(format._num(ev.get("max_id"))) for ev in events if ev.get("event") == "watermark"}
 	version = _release_version(host.up("kit_version")()) if any(ref.startswith("version ") for refs, _, _ in waits.values() for ref in refs) else None
 	jobs = {ref[6:] for refs, _, _ in waits.values() for ref in refs if ref.startswith("agent ")}
-	finished = _finished_jobs(jobs) if jobs else set()
+	finished = reuse.kept("finished jobs", (jobs, reuse.stamp(f"{host.up('STATE')}/procs.json")), lambda: _finished_jobs(jobs)) if jobs else set()
 	now = time.time()
 	shut = {ref for refs, _, _ in waits.values() for ref in refs if ref[0] == "Q" and ref in known and ref not in questions}
 	threads = question_threads(events) if shut else {}

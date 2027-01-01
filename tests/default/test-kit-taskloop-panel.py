@@ -359,6 +359,16 @@ print({ids, own, gone, a: run(own), b: run(gone), c: run([])});""")
 		self.assertEqual(out["b"].index("task-loop"), out["b"].index("tasks") + 1)
 		self.assertEqual(out["c"], ids + ["plugin-x"])
 
+	def test_cron_line_is_explained_and_saved(self):
+		"""A typed cron line is explained by the server and saved as the only change of its row."""
+		out = self.node("""
+const p = page(); const row = {id: 'task:a', kind: 'task', source: 'user', enabled: true, text: 't', seconds: 3600, timing: 'Every', cron: ''};
+answer = async (method, path) => path.startsWith('/task-loop/cron') ? {words: 'At 09:00'} : {rows: [row]};
+await p.loadLoop(); p.loop.rows[0].cron = '0 9 * * *'; await p.previewCron('0 9 * * *'); calls.length = 0; await p.saveLoop();
+print({seen: p.loop.cronSeen, sent: calls.find(c => c[0] === 'PATCH')[2]});""")
+		self.assertEqual(out["seen"], {"0 9 * * *": {"words": "At 09:00"}})
+		self.assertEqual(out["sent"], {"changes": [{"id": "task:a", "cron": "0 9 * * *"}], "deleted": []})
+
 	def test_new_reminder_and_provider_limits_dialog(self):
 		"""A new reminder gets defaults and focus, and the provider dialog lists its fields."""
 		out = self.node("""

@@ -59,4 +59,4 @@ def _link_lines(blocks, state, closed, threads):
 			blocks[n] = re.sub(r"(?m)^- Status: .*$", lambda m: status, blocks[n], count=1)
 			if state[n] == "open":
 				state[n] = "closed"
-				closed.append(n)
+				closed[n] = None

@@ -109,6 +109,61 @@ def write_jsonl(path, rows):
 		f.write("".join(json.dumps(r) + "\n" for r in rows))
 
 
+# ---- compression: outside macOS a dictionary stands for the attributes of the file
+COMPRESSION = """
+import contextlib, json, os, pathlib, struct, types
+from smk.base import decmpfs as D, platform_compat as PC
+from smk.cli import compression
+kept, D.PIECE, path, text = {}, 512, pathlib.Path(%r, "a.log").resolve(), (b"a line of an ended job\\n" * 9000)[:3 * D.BLOCK]	# whole blocks: an append makes a new one
+def store(fd, name, value, at=0):
+	if not at and name in kept: raise FileExistsError
+	kept[name] = kept.get(name, b"")[:at] + value
+	os.utime(fd)
+def finish(fd, times): os.utime(fd, ns=struct.unpack("<qq32x", times))
+mac = dict(store=store, read=lambda fd, name, at=0, length=4096: kept[name][at:at + length] if name in kept else None, remove=lambda fd, name: kept.pop(name, 0), sync=os.fsync,
+           times=lambda fd: struct.pack("<qq32x", os.fstat(fd).st_atime_ns, os.fstat(fd).st_mtime_ns), finish=finish)
+mac, PC.mac_files = vars(PC.mac_files()) if PC.platform_name() == "darwin" else mac, lambda: types.SimpleNamespace(**mac)
+def attempt(own=1 << 30, free=lambda: True, tick=lambda: None, sync=None):
+	path.write_bytes(text)
+	os.utime(path, (10**9, 10**9))
+	turn, calls = compression.Round(), PC.mac_files()
+	turn.tick, turn.mac, calls.sync, calls.private = tick, calls, sync or calls.sync, lambda fd: own
+	return turn.file(os.open(path.parent, os.O_RDONLY), path.name, path.stat(), free)
+def holds(now=text):
+	return path.read_bytes() == now and not kept and (path.stat().st_mtime == 10**9) == (now is text)
+def late(calls, at, mode):	# another program appends (ab) or writes over the start (r+b) at the call number AT
+	calls.append(1)
+	return len(calls) != at or path.open(mode).write(b"late")
+print("shared", attempt(own=0) == "shares_space" and holds())
+print("written", attempt() == "compressed" and holds() and all(attempt(**{n: lambda *_, c=[]: late(c, at, mode)}) == "in_use"
+      and holds(text + b"late" if mode == "ab" else b"late" + text[4:]) for n, at, mode in (("tick", 2, "ab"), ("free", 2, "ab"), ("sync", 1, "ab"), ("sync", 1, "r+b"), ("free", 3, "ab"))))
+def left(call="read"):
+	with path.open("r+b") as f: return [mac[call](f.fileno(), n) for n in (D.FORK, D.HEAD)]
+def stopped(name):	# nothing runs after the call NAME; what is left then stays, and the next round leaves the file alone
+	good, dead = dict(mac), []
+	def call(n, *a):
+		if dead or n == name and (good[n](*a) or True): raise dead.append(1) or KeyboardInterrupt
+		return good[n](*a)
+	mac.update({n: lambda *a, n=n: call(n, *a) for n in good})
+	with contextlib.suppress(KeyboardInterrupt): attempt()
+	whole, was = mac.update(good) or dead and path.read_bytes() == text, path.write_bytes(text) and left()
+	return whole and (attempt() == "in_use") == any(was) and (not any(was) or left() == was) and path.read_bytes() == text and path.write_bytes(text) and left("remove")
+with contextlib.suppress(OSError): attempt(sync=lambda fd: mac["store"](fd, D.FORK, b"theirs", 1))	# another program writes into the fork: it stays
+print("stopped", left()[0][1:7] == b"theirs" and left("remove") and all([stopped(n) for n in ("store", "sync", "read", "finish")])
+      and not mac["store"](os.open(path, os.O_RDWR), D.FORK, b"\\0") and (attempt(), left()) == ("in_use", [b"\\0", None]))	# a fork from before, which could be the beginning of ours
+top, enter, seen, procs, D.try_out = str(path.parent / "p/.smk"), compression._enter, [], path.parent / "procs", lambda mac: None
+class Turn(compression.Round): tick = wait = mac = lambda self: None; folder = lambda self, top, job, agents, known: seen.append(job) or known.update(agents={})
+compression.running.PROCS, compression._enter = str(procs), lambda f: enter(f) or f == "state" and os.symlink(path, "compression.jsonl")	# a link at the last moment
+for done, place in os.makedirs(top + "/agents/j") or pathlib.Path(top, ".gitignore").write_text("*\\n") and (("false", top), (True, top + "2"), (True, top)):
+	with contextlib.suppress(OSError): procs.write_text(json.dumps([dict(agent="j", work_dir=place + "/agents/j", done=done)])) and Turn().project(top) or seen.append("left out")
+print("ended", seen == ["left out", "left out", "j"] and os.path.islink(top + "/state/compression.jsonl") and path.read_bytes() == text)
+"""
+if os.name == "posix":
+	said = run(py=COMPRESSION % tempfile.mkdtemp(dir=T))[1]
+	for word, what in (("shared", "leaves a file alone that shares its space"), ("written", "keeps what is written during the work"), ("stopped", "loses nothing when it is stopped"), ("ended", "takes only the recorded folder of an ended job and writes over no link")):
+		ok(word + " True" in said, "compression " + what + ": " + said[-300:])
+
+
 # ---- settings
 config(interval_hours=-1, archive_days="x", log_keep=2, parts={"temp": False, "logs": "no"}, temp_days=True)
 rc, out = run(py="import json; print(json.dumps(m._submod('maintenance').settings()))")

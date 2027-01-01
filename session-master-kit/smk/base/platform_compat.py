@@ -2128,6 +2128,66 @@ def load_average():
 		return None
 
 
+def mac_files():
+	"""The calls of macOS for smk/base/decmpfs.py, on open files. Each raises OSError when the system refuses it."""
+	import ctypes
+	import struct
+	import types
+	lib = ctypes.CDLL(None, use_errno=True)
+	size_t, position, no_options = ctypes.c_size_t, ctypes.c_uint32, ctypes.c_ulong(0)
+
+	def check(rc):
+		"""RC of a call, OSError when it is negative."""
+		if rc < 0:
+			raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+		return rc
+
+	def wanted(flags=0):
+		return struct.pack("<HH5I", 5, 0, 0x1600 | flags, 0, 0, 0, 0)	# created, changed and read, each to the nanosecond
+
+	def times(fd):
+		data = ctypes.create_string_buffer(52)
+		check(lib.fgetattrlist(fd, wanted(), data, size_t(52), no_options))
+		return data.raw[4:]
+
+	def finish(fd, stamps):
+		"""Mark the file as compressed (UF_COMPRESSED) and set its times, in one call."""
+		check(lib.fsetattrlist(fd, wanted(0x40000), stamps + struct.pack("<I", 0x20), size_t(52), no_options))
+		if not os.fstat(fd).st_flags & 0x20:
+			raise OSError(errno.ENOTSUP, "the volume does not compress")
+
+	def read(fd, name, at=0, length=4096):
+		"""LENGTH bytes of the extended attribute NAME from AT on (an offset only in the resource fork); None when there is none."""
+		data = ctypes.create_string_buffer(length)
+		got = lib.fgetxattr(fd, name, data, size_t(length), position(at), 0x20)	# XATTR_SHOWCOMPRESSION
+		return None if got < 0 and ctypes.get_errno() == 93 else data.raw[:check(got)]	# ENOATTR
+
+	def store(fd, name, value, at=0):
+		"""Write VALUE into the attribute NAME from AT on; from 0 on only when there is none yet, else FileExistsError."""
+		check(lib.fsetxattr(fd, name, value, size_t(len(value)), position(at), 0x20 if at else 0x22))	# XATTR_CREATE
+
+	def remove(fd, name):
+		if lib.fremovexattr(fd, name, 0x20) and ctypes.get_errno() != 93:
+			check(-1)
+
+	def private(fd):
+		"""The bytes of the contents that no copy (APFS clone) shares."""
+		data = ctypes.create_string_buffer(32)
+		check(lib.fgetattrlist(fd, struct.pack("<HH5I", 5, 0, 0, 0, 0, 0, 0x8), data, size_t(32), ctypes.c_ulong(0x20)))
+		return struct.unpack_from("<IQ", data.raw)[1]
+
+	def apfs(fd):
+		"""True when the open file lies on a volume with APFS."""
+		data = ctypes.create_string_buffer(4096)	# struct statfs, f_fstypename at 72
+		check((getattr(lib, "fstatfs$INODE64", None) or lib.fstatfs)(fd, data))
+		return data.raw[72:77] == b"apfs\0"
+
+	lib.setiopolicy_np(2, 0, 1)	# what this process reads keeps its time of the last read
+	import fcntl
+	return types.SimpleNamespace(times=times, finish=finish, read=read, store=store, remove=remove, private=private, apfs=apfs,
+	                             sync=lambda fd: fcntl.fcntl(fd, 85))	# F_BARRIERFSYNC: nothing done later reaches the disk before this
+
+
 def _mac_memory_level():
 	"""kern.memorystatus_level read from the kernel, or None: then the program `sysctl` answers."""
 	lib = _mac_calls()

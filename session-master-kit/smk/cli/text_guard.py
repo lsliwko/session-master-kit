@@ -5,6 +5,7 @@ import re
 import sys
 
 from smk.ledger import access
+from smk.base import trigger_words
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
 from smk.cli import options
@@ -16,6 +17,7 @@ _BUTTON = re.compile(r"(?i)(?<![\w-])buttons?(?![\w-])")
 # every command which writes into a question has these
 CLEAR = "--clear-buttons"
 NO_ANSWER = "--no-answer-needed"
+ALLOW_TRIGGER = "--allow-trigger"
 QUESTION = (CLEAR, NO_ANSWER, "--action", "--end-action", "--picture", "--ask", "--default", "--note", "--replace", "--task", "--newlines", "--project", SKIP)
 
 
@@ -34,6 +36,18 @@ def refuse_options(text, own, order):
 	if found and not _from_dashboard():
 		raise KitError(f"'{found}' stands in the text: put options before '--', the text goes last ({order}). "
 		               "A text which means the word itself puts it in backticks. Nothing was changed.", code=2)
+
+
+def trigger_check(allowed, *texts):
+	"""Refuse the first write of TEXTS which hold a configured trigger word; `--allow-trigger` (ALLOWED) writes them unchanged."""
+	if allowed or _from_dashboard():
+		return
+	access.current(_submod)
+	from smk.ledger import host
+	words = trigger_words.found(host.up("CONFIG"), *texts)
+	if words:
+		raise KitError(f"WARNING: wording which can trigger safeguards: {', '.join(words)}. Reword it, or repeat the command with "
+		               f"{ALLOW_TRIGGER} before the message (and before any --action) to write it unchanged. Nothing was changed.", code=2)
 
 
 def skip_reason(args):

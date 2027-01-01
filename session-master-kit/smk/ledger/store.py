@@ -1,5 +1,6 @@
 """Ledger projection, project write lock, atomic publication and ownership checks."""
 from contextlib import closing
+import gc
 import hashlib
 import math
 import os
@@ -178,15 +179,19 @@ class _AnswerRead:
 	"""Keep derived facts only while the same state is current."""
 
 	def __init__(self):
-		"""Create an independent reader for each answer, including nested answers."""
+		"""Create an independent reader for each answer, including nested answers. A process which has read the ledger ahead (`read_ahead`)
+		keeps to that restore."""
 		self.reader = revisions._Read()
 		self.state = None
 
 	def events(self):
 		"""Project the verified revision once."""
-		state = self.reader.load(places.ledger_path())
+		if AHEAD:
+			state, active, _ = shared_facts()
+		else:
+			state, active = self.reader.load(places.ledger_path()), None
 		if state is not self.state:
-			self.rows = _AnswerEvents(records.active(state))
+			self.rows = _AnswerEvents(records.active(state) if active is None else active)
 			self.state = state
 		return self.rows
 
@@ -194,9 +199,24 @@ class _AnswerRead:
 		"""Detach the rechecked state before handing it to the writer and progress plugin."""
 		reader, self.reader = self.reader, revisions._Read()
 		self.state = self.rows = None
-		return reader.load(path)
+		return revisions.load(path, fresh=True) if AHEAD else reader.load(path)
 
 
+AHEAD = []	# not empty: this process read the ledger before it knew its write
+
+
+def read_ahead():
+	"""Read what every write needs before the write is known; the write itself then reads only what changed since."""
+	try:
+		ledger_events(False)
+	except Exception:	# the write reports the problem
+		return
+	AHEAD.append(True)
+	host.progress_plugin()
+	gc.freeze()	# the ledger stays: no collection goes through it again
+
+
+_MADE = {}	# path -> what records.facts keeps from one restore to the next
 _EVENTS = {}	# path -> (shared restore, its active facts, all its facts): reused while revisions.load returns the same restore
 
 
@@ -206,7 +226,7 @@ def shared_facts():
 	state = revisions.load(path)
 	hit = _EVENTS.get(path)
 	if hit is None or hit[0] is not state:
-		facts = records.facts(state)
+		facts = records.facts(state, _MADE.setdefault(path, {}))
 		active = records.active(state, facts)
 		if hit and hit[1] == active and hit[2] == facts:	# a write without a ledger fact (a run record, a measurement): the lists stay
 			active, facts = hit[1], hit[2]

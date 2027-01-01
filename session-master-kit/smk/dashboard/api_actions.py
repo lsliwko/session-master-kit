@@ -24,6 +24,7 @@ from smk.dashboard import question_search
 from smk.dashboard import restart
 from smk.dashboard import settings
 from smk.dashboard import shared
+from smk.base import trigger_words
 from smk.session import script_runs
 from smk.upkeep import perf
 
@@ -117,9 +118,10 @@ def post_task_action(_ctx, body, tid, action):
 
 def post_question(_ctx, body):
 	"""Create an author question on the shared sequence."""
-	if set(body) - {"text", "project", "topic", "bookmarked", "continuous"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
+	if set(body) - {"text", "project", "topic", "bookmarked", "continuous", "allow_trigger"} or any(not isinstance(body[key], str) for key in {"project", "topic"} & body.keys()) \
 	        or any(key in body and type(body[key]) is not bool for key in ("bookmarked", "continuous")):
 		raise api_core.ApiError(400, "bad_request", "Provide text and an optional project, topic and bookmarked")
+	_warn_trigger_words(body, "text")
 	return api_core._result(*actions_questions._question_write("ask", text=body.get("text"), project=body.get("project"), topic=body.get("topic"),
 	                                                          bookmark_new=body.get("bookmarked") is True), status=201)	# "continuous" of an older page is ignored
 
@@ -184,8 +186,24 @@ def ledger_ready(q):
 	return q["can_set_project"]
 
 
+TRIGGER_TEXT_FIELDS = {"answer": "answer", "followup": "text", "review": "note"}
+
+
+def _warn_trigger_words(body, key):
+	"""Refuse the author's text BODY[KEY] once when it holds a trigger word; the page sends it again with `allow_trigger`."""
+	allowed = body.pop("allow_trigger", False)
+	if type(allowed) is not bool:
+		raise api_core.ApiError(400, "bad_request", "Provide allow_trigger as true or false")
+	words = [] if allowed else trigger_words.found(shared.M.CONFIG, body.get(key))
+	if words:
+		raise api_core.ApiError(422, "trigger_words", "Wording which can trigger safeguards: %s. Send again to write it unchanged." % ", ".join(words))
+
+
 def post_question_action(_ctx, body, qid, action):
 	"""Check the visible turn here and again under the ledger lock in the writer."""
+	if action in TRIGGER_TEXT_FIELDS:
+		# A proposed or default choice is sent as answer text and checked against the offer by the writer.
+		_warn_trigger_words(body, TRIGGER_TEXT_FIELDS[action])
 	q = api_reads.get_question(None, None, qid)
 	rev = body.get("revision", q["revision"])
 	if type(rev) is not int or rev != q["revision"]:
@@ -493,6 +511,19 @@ def post_search_setup(ctx, body, handler=None):
 	except OSError:
 		raise api_core.ApiError(503, "unavailable", "Could not send the request to the master inbox.")
 	return 201, {"inbox_post": number, "message": f"Installation request sent to the master inbox (#{number})."}
+
+
+def post_skip_smk(ctx, body, handler=None):
+	"""Ask the master to make the editors skip .smk; no editor setting is changed here."""
+	api_core._require_server(ctx, handler, body)
+	text = backup_notice.skip_request()
+	if not text:
+		raise api_core.ApiError(409, "conflict", "No editor misses .smk now. Refresh the Context window.")
+	try:
+		number = shared.M.post("dashboard", text, quiet=True)
+	except (KitError, OSError):
+		raise api_core.ApiError(503, "unavailable", "Could not send the request to the master inbox.")
+	return 201, {"inbox_post": number, "message": f"Request sent to the master inbox (#{number}). No settings changed."}
 
 
 def post_sqlite_leftovers(ctx, body, handler=None):

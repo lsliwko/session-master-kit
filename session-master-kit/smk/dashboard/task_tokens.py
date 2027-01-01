@@ -1,5 +1,6 @@
 """Token usage and progress per task for the task rows."""
 import json
+import operator
 import os
 import pickle
 from collections import deque
@@ -113,14 +114,16 @@ _USAGE = (None, b"")	# (what the task usage was computed from, the pickled resul
 
 
 def _usage_inputs(stats_sig):
-	"""Everything _collect_task_usage_by_id reads: the signature of the statistics file STATS_SIG, the ledger states (another object
-	after any change), the run logs, the registry, the master lock, the saved settings and the price and model tables."""
-	from smk.ledger import places, revisions
+	"""Everything _collect_task_usage_by_id reads: the signature of the statistics file STATS_SIG, the run logs, the registry, the master
+	lock, the saved settings, the price and model tables, and the records of the ledger it uses: the facts of the tasks, and the runs with
+	their measurements, also those not charged to a task. A changed record is another object; a write to a question changes none of them."""
+	from smk.ledger import revisions, store
 	state = shared.M.STATE
 	files = snapshot_cache._file_sig(os.path.join(state, "codex-runs.jsonl"), os.path.join(state, "agent-runs.jsonl"), shared.M.PROCS,
 	                                 shared.M.LOCK, os.path.join(state, "general-settings.json"))
 	config = json.dumps([shared.M.CONFIG.get("pricing"), shared.M.CONFIG.get("model_tiers")], sort_keys=True, default=str)
-	return stats_sig, files, config, revisions.load(places.ledger_path()), revisions.load(shared.M.LEDGER)
+	tasks = [fact for fact in store.shared_facts()[1] if fact["kind"] == "t" and fact["event"] != "watermark"]
+	return stats_sig, files, config, tasks, [value for key, value in revisions.load(shared.M.LEDGER).values.items() if key.startswith("R:")]
 
 
 def cached_task_usage(stats_rows, stats_sig):
@@ -132,7 +135,7 @@ def cached_task_usage(stats_rows, stats_sig):
 	except Exception:
 		return _collect_task_usage_by_id(stats_rows=stats_rows)
 	seen, blob = _USAGE
-	if seen is not None and seen[:3] == inputs[:3] and seen[3] is inputs[3] and seen[4] is inputs[4]:
+	if seen is not None and seen[:3] == inputs[:3] and all(len(a) == len(b) and all(map(operator.is_, a, b)) for a, b in zip(seen[3:], inputs[3:])):
 		return pickle.loads(blob)
 	usage = _collect_task_usage_by_id(stats_rows=stats_rows)
 	_USAGE = inputs, pickle.dumps(usage, pickle.HIGHEST_PROTOCOL)

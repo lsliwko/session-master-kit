@@ -50,7 +50,7 @@ class ReadinessFunction(unittest.TestCase):
 class CompactReadyCommand(BASE.Project):
 	"""`master.py compact-ready` in an isolated project: the READY case and each deferral reason."""
 
-	CONFIG = {"main_context": {"auto_compact": {"enabled": True}}}
+	CONFIG = {"main_context": {"auto_compact": {"enabled": True, "ready_timeout": 86400}}}	# the hook waits for the answer of the check
 
 	def setUp(self):
 		"""Claim the master role and write a fresh handover."""
@@ -203,8 +203,8 @@ class CompactReadyCommand(BASE.Project):
 		self.assertNotIn("deferred", out)
 
 	def test_hook_recent_activity_defers(self):
-		"""The hook passes its transcript: a request seconds ago defers, an old one asks for /compact."""
-		self.assertIn("compaction deferred: last activity", self.prompt(self.stamped_transcript("busy", 2)))
+		"""The hook passes its transcript: a request just now (0 s, also with a later stamp) defers, an old one asks for /compact."""
+		self.assertIn("compaction deferred: last activity", self.prompt(self.stamped_transcript("busy", -3600)))
 		self.assertIn("COMPACT NOW", self.prompt(self.stamped_transcript("quiet", 900)))
 
 	def test_hook_require_idle_off(self):

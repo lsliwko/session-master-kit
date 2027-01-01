@@ -521,7 +521,7 @@ class HookCompact(Project):
 		out = self.prompt(self.claude_transcript("c", 310000))
 		self.assertIn("COMPACT NOW", out)
 		self.assertIn("type `/compact`", out)
-		self.assertIn("Rewrite the handover first", out)
+		self.assertIn("2) Rewrite the handover", out)
 		self.assertNotIn("TIME FOR NEW SESSION", out)
 		self.assertIn("type `/compact`", self.prompt(self.codex_transcript("x", 310000)))
 		self.assertEqual(self.prompt(self.codex_transcript("y", 100000)), "")

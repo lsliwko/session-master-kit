@@ -24,7 +24,7 @@ _SECRET_OK = {"SESSION_MASTER_FENCE_TOKEN"}
 
 # Built-in commands that write the ledger, the questions/tasks views or the inbox through the ledger: they run in the server.
 WRITES = frozenset((
-	"q-add", "q-picture", "q-edit", "q-answer", "q-asked", "q-done", "q-handled", "q-reply", "q-reopen", "q-read", "q-write", "q-topic", "q-merge", "q-split", "q-similar",
+	"q-add", "q-picture", "q-edit", "q-answer", "q-asked", "q-done", "q-said", "q-handled", "q-reply", "q-reopen", "q-read", "q-write", "q-topic", "q-merge", "q-split", "q-similar",
 	"q-note", "ledger-import", "t-reopen", "t-add", "t-done", "t-status", "t-amend", "t-pause", "t-resume", "t-dep-done", "t-block",
 	"t-postrelease", "t-prerelease", "t-project", "t-set", "t-spend", "t-link", "t-topic", "archive"))
 _DRY = ("--dry-run", "--check", "-h", "--help")

@@ -353,9 +353,10 @@ class Registry:
 			self.selected = key
 		print("[%s]" % self.current(), flush=True)
 
-	def handovers(self, home_file, own="home"):
+	def handovers(self, home_file, own="home", loaded=()):
 		"""Read the bounded summary of project OWN, without creating anything in a code folder. The home project also gets one line per
-		added project; an added project gets nothing about the others."""
+		added project; an added project gets nothing about the others. A handover whose real path is in LOADED
+		is in the session already: only its path is printed."""
 		out = []
 		for key, row in self.rows.items():
 			if own not in ("home", key):
@@ -363,6 +364,9 @@ class Registry:
 			path = os.path.join(row["folder"], row.get("handover", home_file if key == "home" else "docs/handover.md"))
 			if key != own:
 				out.append("[%s] %s: handover %s (read it when you work on this project)" % (key, row["name"], path))
+				continue
+			if os.path.realpath(path) in loaded:
+				out.append("[%s] %s (loaded through the instruction file)" % (key, path))
 				continue
 			try:
 				with open(path, encoding="utf-8", errors="replace") as stream:

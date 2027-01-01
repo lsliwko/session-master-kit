@@ -1,4 +1,5 @@
 """Build complete ledger records after command validation, and project current facts for views."""
+import operator
 import re
 import sys
 
@@ -373,82 +374,116 @@ def allocations(run, usage):
 		yield dict(ev, kind="t", event="tokens", id=int(task))
 
 
-def facts(state):
-	"""Project current records into the structured facts consumed by the existing views."""
-	out = []
-	for key, value in state.values.items():
-		head, _, sub = key.partition("/")
-		if key.startswith("next/"):
-			kind = next(k for k, v in KINDS.items() if v == key[-1])
-			out.append(dict(kind=kind, id=0, event="watermark", max_id=value - 1))
-			continue
-		if key.startswith("R:") and key.endswith("/usage") and value.get("charged", True):
-			out.extend(allocations(state.values[key[:-6]], value))
-			continue
-		if head.startswith("P:"):
-			out.append(dict(value, kind="push", id=0, event="push"))
-			continue
-		if not re.fullmatch("[TQM][0-9]+", head) or sub in ("progress", "body") or sub.startswith(("correction/", "assessment/")):
-			continue
-		n = int(head[1:])
-		action = sub.split("/")[0]
-		data = dict(value)
-		if head.startswith("T"):
-			kind = "t"
-			if not sub:
-				action = "add"
-				dep = data.pop("dependency", None)
-				after = data.pop("after", [])
-				if dep and after:
-					out.append(dict(dep, kind=kind, id=n, event="block", on=after))
-				elif after:
-					data["on"] = after
-				data.pop("stage", None)
-			elif action == "stage":
-				action = data.pop("stage")
-		elif head.startswith("Q"):
-			kind = "q"
-			if not sub:
-				continue
-			if action in ("picture", "edit") and data.get("_attachments"):
-				from smk.ledger import question_wire
-				data = question_wire.picture_change(state, head, data)
-			if action == "merge" and key in state.stored:
-				data["_edge"] = key
-			if head in state.values:
-				data["thread_revision"] = state.values[head]["revision"]
-			if sub.isdigit():
-				action = data.pop("turn")
-				if data.get("side") == "master" and key in state.versions:
-					data["_prompt"] = f"{key}@{state.versions[key]}"
-				if data.get("_default_id") and data["_default_id"] != "default":
-					data["default"] = "(" + data["_default_id"] + ") " + data["default"]
-				if sub == "1":
-					q = state.values[head]
-					for field in ("title", "project", "project_id", "topic"):
-						if field in q:
-							data[field] = q[field]
-			elif sub.endswith("/handled"):
-				action = "handled"
-			if head in state.values and action in ("add", "ask", "reply", "edit", "set"):
-				for field in ("project", "project_id"):
-					if field in state.values[head]:
-						data[field] = state.values[head][field]
+def facts(state, made=None):
+	"""Project current records into the structured facts consumed by the existing views. MADE = a dict which one reader keeps: facts whose
+	records are still the same objects are taken from its last call, so only changed records cost anything. Nobody may change those."""
+	names, values = host.project_names(), state.values
+	token = names and dict(vars(names))
+	old = made["rows"] if made and made["token"] == token else {}
+	rows, new = [], {}
+	for key, value in values.items():
+		needs = _needs(values, key, value) if made is not None else None
+		hit = old.get(key) if needs else None
+		if hit and hit[0] == state.versions.get(key) and len(hit[1]) == len(needs) and all(map(operator.is_, hit[1], needs)):
+			found = hit[2]
 		else:
-			kind = "agent_message"
-			action = data.pop("delivery") if sub else "send"
-		out.append(dict(data, kind=kind, id=n, event=action))
-	out.sort(key=lambda data: data.get("order", [0, 0]))
-	names = host.project_names()
-	for fact in out:
-		fact.pop("order", None)
-		# Stored lines keep their old spelling; every reader gets the listed name.
-		if names and isinstance(fact.get("project"), str):
-			fact["project"] = names.read(fact["project"], fact.get("project_id"))
-		# A prior status or answer must not undo a later project assignment.
-		prefix = KINDS.get(fact["kind"])
-		current = state.values.get(prefix + str(fact["id"]), {}) if prefix in ("T", "Q") else {}
-		fact["project_id"] = current.get("project_id", fact.get("project_id", "home"))
+			found = [_placed(fact, values, names) for fact in _of_record(state, key, value)]
+		if needs:
+			new[key] = state.versions.get(key), needs, found
+		rows.extend(found)
+	if made is not None:
+		made.update(token=token, rows=new)
+	rows.sort(key=operator.itemgetter(0))
+	return [fact for _, fact in rows]
+
+
+def _needs(values, key, value):
+	"""The records which the facts of the record KEY are made of; None when they cannot be told from its key."""
+	head, _, sub = key.partition("/")
+	if head[:1] == "R":
+		if sub != "usage" or not isinstance(value, dict):
+			return (value,)
+		run = values.get(head)
+		return (value, run, *(values.get("T%s" % task) for task in (run or {}).get("tasks", ())))
+	if head[:1] == "Q" and sub.split("/")[0] in ("picture", "edit", "merge"):	# these look at other turns or at the stored form
+		return None
+	return value, values.get(head)
+
+
+def _placed(fact, values, names):
+	"""(order, FACT with its present project)."""
+	order = fact.pop("order", None) or [0, 0]
+	# Stored lines keep their old spelling; every reader gets the listed name.
+	if names and isinstance(fact.get("project"), str):
+		fact["project"] = names.read(fact["project"], fact.get("project_id"))
+	# A prior status or answer must not undo a later project assignment.
+	prefix = KINDS.get(fact["kind"])
+	current = values.get(prefix + str(fact["id"]), {}) if prefix in ("T", "Q") else {}
+	fact["project_id"] = current.get("project_id", fact.get("project_id", "home"))
+	return order, fact
+
+
+def _of_record(state, key, value):
+	"""The facts of one record."""
+	head, _, sub = key.partition("/")
+	if key.startswith("next/"):
+		kind = next(k for k, v in KINDS.items() if v == key[-1])
+		return [dict(kind=kind, id=0, event="watermark", max_id=value - 1)]
+	if key.startswith("R:") and key.endswith("/usage") and value.get("charged", True):
+		return list(allocations(state.values[key[:-6]], value))
+	if head.startswith("P:"):
+		return [dict(value, kind="push", id=0, event="push")]
+	if not re.fullmatch("[TQM][0-9]+", head) or sub in ("progress", "body") or sub.startswith(("correction/", "assessment/")):
+		return []
+	out = []
+	n = int(head[1:])
+	action = sub.split("/")[0]
+	data = dict(value)
+	if head.startswith("T"):
+		kind = "t"
+		if not sub:
+			action = "add"
+			dep = data.pop("dependency", None)
+			after = data.pop("after", [])
+			if dep and after:
+				out.append(dict(dep, kind=kind, id=n, event="block", on=after))
+			elif after:
+				data["on"] = after
+			data.pop("stage", None)
+		elif action == "stage":
+			action = data.pop("stage")
+	elif head.startswith("Q"):
+		kind = "q"
+		if not sub:
+			return []
+		if action in ("picture", "edit") and data.get("_attachments"):
+			from smk.ledger import question_wire
+			data = question_wire.picture_change(state, head, data)
+		if action == "merge" and key in state.stored:
+			data["_edge"] = key
+		if head in state.values:
+			data["thread_revision"] = state.values[head]["revision"]
+		if sub.isdigit():
+			action = data.pop("turn")
+			if data.get("side") == "master" and key in state.versions:
+				data["_prompt"] = f"{key}@{state.versions[key]}"
+			if data.get("_default_id") and data["_default_id"] != "default":
+				data["default"] = "(" + data["_default_id"] + ") " + data["default"]
+			if sub == "1":
+				q = state.values[head]
+				for field in ("title", "project", "project_id", "topic"):
+					if field in q:
+						data[field] = q[field]
+		elif sub.endswith("/handled"):
+			action = "handled"
+		if head in state.values and action in ("add", "ask", "reply", "edit", "set"):
+			for field in ("project", "project_id"):
+				if field in state.values[head]:
+					data[field] = state.values[head][field]
+	else:
+		kind = "agent_message"
+		action = data.pop("delivery") if sub else "send"
+	out.append(dict(data, kind=kind, id=n, event=action))
 	return out
 
 

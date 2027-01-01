@@ -793,7 +793,7 @@ class StateCommands(unittest.TestCase):
 
 	def test_clear_while_waiting(self):
 		"""Both wait modes re-read the queue while the blocker is still present."""
-		for pid in (None, 42):
+		for pid in (None, 1 << 30):	# above every process number: the end of a process of that number would end the wait
 			M._write_json(M.AFTER_Q, [dict(id=4, pid=pid, cmd="old")])
 			with patch.object(M, "proc_start_time", return_value="start"), patch.object(M, "proc_alive", return_value=True), \
 			     patch.object(M, "busy_matches", return_value=True), patch.object(M, "run_shell") as run, \

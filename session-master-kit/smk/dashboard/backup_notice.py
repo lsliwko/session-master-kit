@@ -1,4 +1,4 @@
-"""The warning of the Context window panel that .smk folders are backed up or indexed, and its Apply button. The check runs in the
+"""The warning of the Context window panel that .smk folders are backed up, indexed or not skipped by editors, and its Apply button. The check runs in the
 background and its result is kept; the page sends only the name and the token of the preview. The setting "tool_hints" silences it
 (false, or "smk-exclude" in its "ignore" list)."""
 import hashlib
@@ -72,12 +72,17 @@ def warning():
 				_busy.release()
 				raise
 		result = _last.get("result")
-		if not result or not backup_index.system_open(result):
+		if not result or not (backup_index.system_open(result) or result["editors"]):
 			return None
 		return dict(tool=NAME, text=backup_index.WHY, lines=backup_index.lines(result), command=backup_index.command_text(result),
-		            apply=bool(backup_index.commands(result)))
+		            apply=bool(backup_index.commands(result)), editors=backup_index.editor_lines(result["missing"]))
 	except Exception:	# a warning must never break the panel
 		return None
+
+
+def skip_request():
+	"""The text of the request to the master, looked up now; "" when there is nothing to ask."""
+	return "" if _silenced() else backup_index.skip_request()
 
 
 def _token(argvs):

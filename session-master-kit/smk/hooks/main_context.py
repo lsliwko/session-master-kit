@@ -13,6 +13,7 @@ if not P._CONTEXT_TUNING_MODULE:
 # Installed in <project>/session-master-kit/ -> the project is the folder above it; config in that folder (or .claude/)
 from smk import project as _project  # noqa: E402
 from smk.project import folders  # noqa: E402
+from smk.hooks.precompact_guard import KEEP  # noqa: E402
 from smk.providers.protocol import audit_ids
 from smk.search import paths
 from smk.session import tier_notice
@@ -148,8 +149,8 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None, own=False):
 		reasons = compact_deferral(own=True)
 		if reasons:
 			return deferred_line(ctx, hard, reasons)
-		return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. Rewrite the handover first (state, running agents, next steps), "
-		        "then end the answer with [[compact now]]: the session compacts itself." % (ctx // 1000, hard // 1000))
+		return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) %s. 2) Rewrite the handover (state, running agents, next "
+		        "steps). 3) Then end the answer with [[compact now]]: the session compacts itself." % (ctx // 1000, hard // 1000, KEEP.capitalize()))
 	cmd = compact_mode(prov, protocol, path)
 	point = None if cmd else compaction_point(prov, path)
 	if point:
@@ -162,10 +163,10 @@ def hard_message(ctx, hard, banner, prov, path=None, protocol=None, own=False):
 	reasons = compact_deferral(path)
 	if reasons:
 		return deferred_line(ctx, hard, reasons)
-	return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) Rewrite the handover first (state, running agents, next steps): "
-	        "it is what survives compaction. 2) Then ask the user for exactly one action, to type `%s`, and end EVERY output with the "
+	return ("CONTEXT %dk >= %dk (main-context-hook): COMPACT NOW. 1) %s. 2) Rewrite the handover (state, running agents, next steps): "
+	        "it is what survives compaction. 3) Then ask the user for exactly one action, to type `%s`, and end EVERY output with the "
 	        "line `TIME TO COMPACT: type %s` until the context is small again. Master role, lock and running agents are re-checked and "
-	        "added back after compaction by the kit's compaction hooks." % (ctx // 1000, hard // 1000, cmd, cmd))
+	        "added back after compaction by the kit's compaction hooks." % (ctx // 1000, hard // 1000, KEEP.capitalize(), cmd, cmd))
 
 
 def retune_if_stale(now=None):
@@ -177,7 +178,8 @@ def retune_if_stale(now=None):
 		return None
 
 
-HINT_AT = 0.75	# share of the master's hard limit from which the self-compaction hint is due ...
+HINT_AT = 0.93	# share of the master's hard limit from which the self-compaction hint is due ...
+HINT_RESERVE = 20000	# ... earlier where that leaves fewer tokens than this to save the notes ...
 HINT_MIN = 100000	# ... but not below this context: the mod ignores the marker there
 
 
@@ -197,11 +199,13 @@ def self_compacts(sid, prov):
 
 
 def self_compaction_hint(tier_sid, ctx, hard):
-	"""Return the hint of a self-compacting master (`self_compacts`), once per crossing of HINT_AT of its HARD limit, else None.
+	"""Return the hint of a self-compacting master (`self_compacts`), once per crossing of its threshold, else None.
+
+	The threshold is HINT_AT of the HARD limit, at least HINT_RESERVE below it.
 
 	A context below the threshold, a compaction (tier_notice.reset) or a deferral (`compact_deferral`) arms it again.
 	"""
-	over = ctx >= max(hard * HINT_AT, HINT_MIN)
+	over = ctx >= max(min(hard * HINT_AT, hard - HINT_RESERVE), HINT_MIN)
 	try:
 		fresh, changed = tier_notice.deliver(STATE, tier_sid, "compact-hint", {"over": "1" if over else ""})
 	except Exception:
@@ -211,8 +215,8 @@ def self_compaction_hint(tier_sid, ctx, hard):
 	if compact_deferral(own=True):
 		tier_notice.deliver(STATE, tier_sid, "compact-hint", {"over": ""})	# due again when nothing puts it off
 		return None
-	return ("Context %dk of %dk: compact at the next clean point: save handover and notes, then end the answer with [[compact now]]"
-	        % (ctx // 1000, hard // 1000))
+	return ("Context %dk of %dk: compact at the next clean point: 1) %s; 2) rewrite the handover; 3) then end the answer with "
+	        "[[compact now]]" % (ctx // 1000, hard // 1000, KEEP))
 
 
 def reinject_after_compaction(sid, ctx):

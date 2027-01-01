@@ -133,21 +133,70 @@ def _covers(pattern):
 	return re.sub(r"(?:/\*{0,2})+$", "", pattern) in (layout.TEMP, ".*")
 
 
-def _vscode(root, names):
+def _folder_filter(expression):
+	"""True when the regular EXPRESSION on folder names (java.project.resourceFilters) leaves .smk out."""
+	try:
+		return re.fullmatch(str(expression), layout.TEMP) is not None
+	except re.error:
+		return False
+
+
+# the lists of the Java server, both needed: the import, and the walk through the folders at each refresh
+JAVA_LISTS = (("java.import.exclusions", _covers), ("java.project.resourceFilters", _folder_filter))
+
+
+def _java(root, names):
+	"""True when ROOT or a folder directly in it holds Java build or project files."""
+	want = {"pom.xml", "build.gradle", ".project", ".classpath"}
+	return bool(want.intersection(names)) or any(want.intersection(_listing(os.path.join(root, n))) for n in names if not n.startswith("."))
+
+
+def _workspaces(root, names):
+	"""The workspace files of ROOT, and those of other registered projects that name ROOT as a folder."""
+	from smk.upkeep import disk_use
+
+	def real(path):
+		return os.path.normcase(os.path.realpath(path))
+
 	files = [os.path.join(root, n) for n in names if n.endswith(".code-workspace")]
+	for other in disk_use._projects().values():
+		if real(other) == real(root):
+			continue
+		for f in (os.path.join(other, n) for n in _listing(other) if n.endswith(".code-workspace")):
+			rows = _json(f).get("folders")
+			if any(isinstance(r, dict) and isinstance(r.get("path"), str) and real(os.path.join(other, r["path"])) == real(root)
+			       for r in (rows if isinstance(rows, list) else [])):
+				files.append(f)
+	return files
+
+
+def _vscode(root, names):
+	"""None when not used, else the settings that miss .smk."""
+	files = _workspaces(root, names)
 	if not files and ".vscode" not in names:
 		return None
 	own = _json(os.path.join(root, ".vscode", "settings.json"))
+	java = _java(root, names)
 
-	def closed(workspace):
-		"""True when .smk is excluded with the settings of WORKSPACE and, over them, of the folder."""
+	def missing(workspace):
+		"""What misses .smk with the settings of WORKSPACE and, over them, of the folder."""
+		rows = [d for d in (workspace, own) if isinstance(d, dict)]
+
 		def has(key):
-			values = [d.get(key) for d in (workspace, own) if isinstance(d, dict)]
-			merged = {k: on for v in values if isinstance(v, dict) for k, on in v.items()}
+			merged = {k: on for d in rows if isinstance(d.get(key), dict) for k, on in d[key].items()}
 			return any(on is True and _covers(pattern) for pattern, on in merged.items())
-		return has("files.watcherExclude") and (has("search.exclude") or has("files.exclude"))
+		out = [] if has("files.watcherExclude") else ["files.watcherExclude"]
+		if not (has("search.exclude") or has("files.exclude")):
+			out.append("search.exclude")
+		if java:
+			for name, covers in JAVA_LISTS:
+				value = next((d[name] for d in reversed(rows) if name in d), None)	# a list: not merged
+				if not (isinstance(value, list) and any(covers(p) for p in value)):
+					out.append(name)
+		return out
 
-	return all(closed(_json(f).get("settings")) for f in files) if files else closed({})
+	found = [missing(_json(f).get("settings")) for f in files] if files else [missing({})]
+	return list(dict.fromkeys(key for rows in found for key in rows))
 
 
 def _jetbrains(root, names):
@@ -202,10 +251,10 @@ def _pyright(root, names):
 	return any(_covers(r) for r in rows)
 
 
-# name -> (look: None not used, True excluded, False not; the usual setting)
+# name -> (look: None not used; True or [] excluded; False or the missing settings not; the usual setting)
 EDITORS = {
 	"VS Code family": (_vscode, 'in .vscode/settings.json (or "settings" of the workspace file) "**/.smk/**": true in files.watcherExclude, '
-	                   '"**/.smk": true in search.exclude and files.exclude; its Java server: java.import.exclusions "**/.smk/**"; '
+	                   '"**/.smk": true in search.exclude and files.exclude; its Java server, for Java projects: "**/.smk/**" in the list java.import.exclusions and "\\\\.smk" in the list java.project.resourceFilters (keep their other entries); '
 	                   'its Python server: python.analysis.exclude "**/.smk"'),
 	"JetBrains": (_jetbrains, 'an excluded folder in the .iml module: <excludeFolder url="file://$MODULE_DIR$/.smk" /> in <content> '
 	              '(or "Mark Directory as > Excluded")'),
@@ -215,13 +264,24 @@ EDITORS = {
 }
 
 
+# the setting of an editor whose look answers only yes or no
+SETTING = {"JetBrains": "excluded folder in the .iml module", "Zed": "file_scan_exclusions", "Sublime Text": "folder_exclude_patterns",
+           "pyright": "exclude in pyrightconfig.json"}
+
+
 def _editors(rows):
-	"""{project key: the editors it uses that do not exclude .smk}."""
+	"""{project key: {editor it uses that does not exclude .smk: the settings that miss it}}."""
 	out = {}
 	for key, path in rows:
 		root = os.path.dirname(path)
 		names = _listing(root)
-		open_ = [name for name, (look, _help) in EDITORS.items() if look(root, names) is False]
+		open_ = {}
+		for name, (look, _help) in EDITORS.items():
+			found = look(root, names)
+			if found is False:
+				found = [SETTING[name]]
+			if found and found is not True:
+				open_[name] = found
 		if open_:
 			out[key] = open_
 	return out
@@ -230,10 +290,12 @@ def _editors(rows):
 # ---- the check ----
 def check():
 	"""{"folders", "backup": folders the backup copies, "indexed": [(folder, files or None)], "unknown": what could not be checked, "notes",
-	"editors"}."""
+	"editors", "missing": the settings of those editors}."""
 	rows, unknown = folders(), []
 	paths = [path for _key, path in rows]
-	out = dict(folders=paths, backup=[], indexed=[], unknown=unknown, notes=[], editors=_editors(rows))
+	missing = _editors(rows)
+	out = dict(folders=paths, backup=[], indexed=[], unknown=unknown, notes=[], editors={k: list(v) for k, v in missing.items()},
+	           missing=missing)
 	if PLATFORM == "darwin":
 		out.update(backup=_not_backed_out(paths, unknown), indexed=_spotlight(paths, unknown))
 	elif PLATFORM == "win32":
@@ -293,6 +355,19 @@ def lines(result):
 		if out:
 			out += result["notes"]
 	return out
+
+
+def editor_lines(missing):
+	"""One line per project and editor of MISSING."""
+	return ["%s: %s does not skip .smk; missing: %s" % (key, name, ", ".join(settings))
+	        for key, editors in missing.items() for name, settings in editors.items()]
+
+
+def skip_request():
+	"""The request to the master to make the editors skip .smk, "" when all do."""
+	rows = editor_lines(_editors(folders()))
+	return rows and "\n".join(["Make the editors skip .smk: add the pattern in the project's file or the workspace file and name the reload "
+	                           "the user has to do (INSTRUCTIONS.md, \".smk out of backups and indexes\"). Missing:", *("- " + r for r in rows)]) or ""
 
 
 def editor_text(key, names):

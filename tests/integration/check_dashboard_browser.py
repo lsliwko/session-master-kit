@@ -515,6 +515,7 @@ async function checkPanels() {
         await checkQuestionSearch(L);
       }
       await checkDecisionExport(L, theme);
+      await checkEditorSkip(L, theme);
       await checkMasterModelWarning(L, theme);
       await checkReadReceipt(w, L, theme);
       await checkQuestionTitle(w, L, theme);
@@ -750,6 +751,27 @@ async function checkDecisionExport(size, theme) {
   const off = await waitFor(`(${dialog})?.checked === false && !(${dialog})?.disabled`, 5000);
   check(name + ' turns on and off', on && off);
   await closeModals();
+}
+
+async function checkEditorSkip(size, theme) {
+  const result = await js(`(async () => {
+    const view = Alpine.$data(document.body), original = view.act, poll = view.poll, sent = [];
+    const data = view.panels[view.panelKey({id: 'context'})].data.context, saved = data.exclude_warning;
+    view.poll = async () => {};
+    view.act = async (method, path) => { sent.push(method + ' ' + path); return {}; };
+    data.exclude_warning = {tool: 'smk-exclude', text: '', lines: [], command: '', apply: false,
+      editors: ['home: VS Code family does not skip .smk; missing: java.import.exclusions, java.project.resourceFilters']};
+    await Alpine.nextTick();
+    const box = document.querySelector('[data-editor-skip]'), button = box.querySelector('button'), before = button.innerText;
+    const right = box.closest('[data-panel]').getBoundingClientRect().right;
+    const fits = document.documentElement.scrollWidth <= innerWidth && [box, ...box.querySelectorAll('*')].every(e => e.getBoundingClientRect().right <= right + 1);
+    button.click(); await Alpine.nextTick(); button.click();
+    const after = button.innerText;
+    view.act = original; view.poll = poll; data.exclude_warning = saved;
+    return {fits, before, after, sent};
+  })()`);
+  check(`${size} ${theme}: editor skip panel asks the master once, no overflow`, result.fits === true && result.before === 'Ask Master to skip .smk' &&
+    result.after === 'Request sent' && JSON.stringify(result.sent) === '["POST /context/skip-smk"]', JSON.stringify(result));
 }
 
 async function checkMasterModelWarning(size, theme) {
@@ -1397,7 +1419,7 @@ async function checkQuestionSearch(size) {
   })()`);
   check(name + ' offers setup only when needed and posts once', setup === true, JSON.stringify(setup));
   const panel = 'document.querySelector(\'[data-panel="questions"]\')';
-  const searchButton = `[...(${panel}).querySelectorAll('button')].find(b => b.textContent.trim() === 'Search')`;
+  const searchButton = `[...(${panel}).querySelectorAll('button')].find(b => b.textContent.trim() === 'Search questions')`;
   const toggle = `[...(${panel}).querySelectorAll('label')].find(l => l.textContent.trim() === 'Last search').querySelector('input')`;
   const titleRows = root => `[...(${root}).querySelectorAll('.list-group-item a.fw-bold')].map(a => a.textContent.trim())`;
   const dialog = "document.querySelector('#dlg.show')";
@@ -1543,7 +1565,7 @@ async function checkReadReceipt(width, size, theme) {
     state.focus();
     return true;
   })()`);
-  if (started) await key('Tab', 9);
+  if (started) { await key('Tab', 9); await key('Tab', 9); }	// Ask for progress? stands first, left of the read button
   const nameOK = started && await js(`document.activeElement === ${action} && /^Mark as Read for Q\\d+$/.test((${action}).ariaLabel)`);
   check(name + ' row is reachable by Tab and has a question-specific name', nameOK);
   if (!nameOK) return;
@@ -1615,6 +1637,17 @@ async function checkReadReceipt(width, size, theme) {
   }
   await js(`document.querySelector('#dlg.show .btn-close')?.click()`);
   await waitFor(`!Alpine.$data(document.body).modal.kind`, 4000);
+  // Ask for progress?: one click sends one message; a question which waits for the author's answer has no such button.
+  const ask = `[...((${row})?.querySelectorAll('button') || [])].find(b => b.textContent === 'Ask for progress?')`;
+  const hidden = await js(`[...${panel}.querySelectorAll('.list-group-item')].every(e => e.querySelector('.question-state button')?.innerText !== 'Answer' ||
+    ![...e.querySelectorAll('button')].some(b => b.textContent === 'Ask for progress?' && b.offsetWidth))`);
+  await js(`(${ask})?.click()`);
+  const asked = await waitFor(`!Alpine.$data(document.body).busy && (${ask})?.disabled && (${row}).innerText.includes('Waiting for master') &&
+    !!(${ask}).parentElement.title`, 6000);
+  const sent = asked && await js(`fetch('/api/v2/questions/' + (${ask}).ariaLabel.split('Q')[1]).then(r => r.json())
+    .then(d => (d.data || d).messages.filter(m => m.text === 'Progress?' && m.side === 'author').length)`);
+  check(name + ' Ask for progress? sends one message, then is disabled, and never shows on a question to answer',
+    hidden && asked && sent === 1, JSON.stringify({hidden, asked, sent}));
 }
 
 // Quick filter of the Tasks and Questions lists: one matcher, page only (no request), refresh keeps the field, hidden rows keep their state.

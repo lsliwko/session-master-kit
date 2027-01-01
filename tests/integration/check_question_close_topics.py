@@ -104,7 +104,7 @@ def _script():
 def _data(f):
 	"""An open, a waiting and a closed question, two topics and a task with a topic of its own."""
 	for title in ("Still asked", "Now waiting", "Now closed"):
-		f.cli("q-add", "--title", title, "--default", "a", "Go? (a) yes", check=True)
+		f.cli("q-add", "--title", title, "--default", "a", "Go? (a) yes (b) no", check=True)
 	ledger_ids = {}
 	for line in f.cli("q-list", check=True)[1].splitlines():
 		for title in ("Still asked", "Now waiting", "Now closed"):

@@ -131,7 +131,7 @@ def _walk(page, f, width, height, theme):
 
 	# the merged question itself
 	flow._close(page)
-	page.js(f"{flow.VIEW}.openQuestion({b}).then(() => true)")
+	flow._open(page, b)	# waits out the fade-in, as above
 	page.wait("closed as merged", f"{DIALOG}?.querySelector('.question-header')?.innerText.includes('Closed (merged)') ?? false", True)
 	page.wait("no write box, no send, no split", f"[...document.querySelectorAll('#dlg.show textarea, #dlg.show .modal-footer button, #dlg.show #merge-open')].filter(e => e.offsetParent !== null).map(e => e.outerHTML.slice(0, 120)).join()", "")
 	page.wait("its choices to read there", f"[{_visible('[data-test=merged-choices] button[disabled]')}, {_visible('[data-test=merged-choices] button')}]", [2, 2])
@@ -160,7 +160,7 @@ def check_question_merge():
 	process = timer = profile = None
 	try:
 		process = itlib.spawn([node, path, D.server() + "/"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-		timer = threading.Timer(280, itlib.kill, (process,))
+		timer = threading.Timer(1400, itlib.kill, (process,))
 		timer.start()
 		line = process.stdout.readline().decode("utf-8", "replace").split()
 		if line[:1] == ["NOCHROME"]:

@@ -159,16 +159,16 @@ class Panel(unittest.TestCase):
 	def test_slow_repository(self):
 		"""A slow git is ended at the limit; a panel read does not wait for it and starts one reader only."""
 		self.answer(self.one, out=DATE, sleep=30)
-		with mock.patch.object(self.p, "GIT_SECONDS", 1):
-			began = time.monotonic()
-			self.assertEqual(self.p.last_commit(str(self.one), began + 0.2), ("reading", ""))
-			thread = self.p._READING[str(self.one)]
-			self.assertTrue(thread.daemon)
+		from smk.session import git_commit
+		real, go = git_commit.git, threading.Event()
+		with mock.patch.object(self.p, "GIT_SECONDS", 1), mock.patch.object(git_commit, "git", side_effect=lambda *a, **kw: go.wait() and real(*a, **kw)) as git:
+			self.assertEqual(self.p.last_commit(str(self.one), time.monotonic() + 0.2), ("reading", ""))
+			self.assertTrue((thread := self.p._READING[str(self.one)]).daemon)
 			self.assertEqual(self.p.last_commit(str(self.one), 0), ("reading", ""))
 			self.assertIs(self.p._READING[str(self.one)], thread)
-			thread.join(100)
+			go.set() or thread.join(100)	# the reader starts git only now: the checks above do not race with its limit
 		self.assertEqual(self.p.last_commit(str(self.one), 0), ("not readable", ""))
-		self.assertEqual(len(self.calls()), 1)
+		git.assert_called_once()	# not by its log: a slow start ends before the first line
 
 	def test_first_read_waits(self):
 		"""A folder without an entry is waited for until the deadline."""

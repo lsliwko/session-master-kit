@@ -93,7 +93,8 @@ def _collect_live():
 	entry), "_inbox" (posts, cursor), "_stats_rows" and "_stats_sig" (its file signature) the other parts are built from."""
 	lock = shared.M.read_lock() or {}
 	from smk.agents.devices import devices_for_agent
-	from smk.agents import state
+	from smk.agents import overview, state
+	waited = overview.waited_agents(shared.ledger)
 	device_cache = {}
 	master_state = shared.M.owner_state(lock)
 	procs = []
@@ -114,6 +115,8 @@ def _collect_live():
 			facts = dict(state=native["state"], active=native["state"] in state.LIVE, source="native")
 		st = facts["state"] if agent else ("RUNNING" if shared.M.proc_alive(e) else "DONE")
 		active = facts.get("active")
+		if agent and overview.long_gone(e, st, waited, time.time()):
+			continue
 		devices = devices_for_agent(e, device_cache) if active and facts.get("source") != "native" else []
 		if active:
 			active_agents[e["agent"]] = dict(e, devices=devices, execution=st, wait=facts.get("wait"), native=bool(native))

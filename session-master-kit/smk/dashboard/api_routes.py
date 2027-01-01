@@ -14,7 +14,7 @@ from smk.base.errors import KitError
 from smk.dashboard import revision
 from smk.dashboard import api_actions
 from smk.dashboard import api_core
-from smk.dashboard import api_reads
+from smk.dashboard import api_loop, api_reads
 from smk.dashboard import api_views
 from smk.dashboard import machine
 from smk.dashboard import projects_panel
@@ -147,6 +147,8 @@ ROUTES = (
 	("POST", r"/questions/" + _SEG + r"/(answer|close|followup|project|topic|review|export|merge|split)", api_actions.post_question_action),
 	("PATCH", r"/settings", api_actions.patch_settings),
 	("GET", r"/task-loop/nudges", api_reads.get_nudges),
+	("GET", r"/task-loop/cron", api_loop.get_cron),
+	("GET", r"/task-loop/today", api_loop.get_today),
 	("PATCH", r"/task-loop/nudges", api_actions.patch_nudges),
 	("PUT", r"/providers/" + _SEG + r"/quota", api_actions.put_quota),
 	("DELETE", r"/providers/" + _SEG + r"/quota", api_actions.delete_quota),
@@ -170,6 +172,7 @@ ROUTES = (
 	("POST", r"/kit/upgrade", api_actions.post_kit_upgrade),
 	("POST", r"/git-setting", projects_panel.post_git_setting),
 	("POST", r"/context/ask-master", api_actions.post_context_advice),
+	("POST", r"/context/skip-smk", api_actions.post_skip_smk),
 	("POST", r"/hooks/preview", api_actions.post_hooks_preview),
 	("POST", r"/hooks/apply", api_actions.post_hooks_apply),
 	("POST", r"/tools/preview", api_actions.post_tools_preview),
@@ -181,7 +184,7 @@ ROUTES = (
 )
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup, api_actions.post_sqlite_leftovers,
                   api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
-                  api_actions.patch_question_title, api_actions.post_context_advice, api_actions.post_hooks_preview, api_actions.post_hooks_apply,
+                  api_actions.patch_question_title, api_actions.post_context_advice, api_actions.post_skip_smk, api_actions.post_hooks_preview, api_actions.post_hooks_apply,
                   api_actions.post_tools_preview, api_actions.post_tools_apply,
                   api_actions.post_question_script, post_ledger_snapshot,
                   projects_panel.post_git_setting, api_actions.post_perf)
@@ -269,7 +272,10 @@ def _serve_page(handler, route):
 	_send(handler, 200, body, ctype, {"Referrer-Policy": "no-referrer"})
 
 
-def _read_body(handler, limit=None):
+_TRIGGER_RETRY_SUFFIX = b',"allow_trigger":true}'  # JSON.stringify adds this field last
+
+
+def _read_body(handler, limit=None, *, trigger_retry=False):
 	"""Parsed JSON object body of a write ({} when empty); 400/413/415 ApiError on a bad body."""
 	headers = handler.headers
 	lengths = headers.get_all("Content-Length", ["0"]) if hasattr(headers, "get_all") else [headers.get("Content-Length", "0")]
@@ -277,8 +283,11 @@ def _read_body(handler, limit=None):
 		raise api_core.ApiError(400, "bad_request", "invalid Content-Length")
 	length = int(lengths[0])
 	limit = limit or api_core.MAX_BODY
+	overflow = None
 	if length > limit:
-		raise api_core.ApiError(413, "too_large", "The request is too large: the body must be at most %d bytes (it has %d)" % (limit, length))
+		overflow = api_core.ApiError(413, "too_large", "The request is too large: the body must be at most %d bytes (it has %d)" % (limit, length))
+		if not trigger_retry or length > limit + len(_TRIGGER_RETRY_SUFFIX) - 1:
+			raise overflow
 	if length == 0:
 		return {}
 	if (handler.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
@@ -287,6 +296,8 @@ def _read_body(handler, limit=None):
 		raw = handler.rfile.read(length)
 		if len(raw) != length:
 			raise api_core.ApiError(400, "bad_request", "incomplete request body")
+		if overflow and not raw.endswith(_TRIGGER_RETRY_SUFFIX):
+			raise overflow  # the closing brace was already counted in the original body
 		data = json.loads(raw.decode("utf-8"))
 		json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")  # reject non-finite numbers and lone surrogates
 	except (socket.timeout, TimeoutError):
@@ -397,7 +408,8 @@ def _handle(handler, method, ctx):
 		port = handler.server.server_port
 		if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
 			raise api_core.ApiError(403, "forbidden", "cross-origin request blocked")
-		body = _read_body(handler, api_core.ROUTE_MAX_BODY.get((method, route[len(api_core.PREFIX):])))
+		trigger_retry = fn is api_actions.post_question or fn is api_actions.post_question_action and args[-1] in api_actions.TRIGGER_TEXT_FIELDS
+		body = _read_body(handler, api_core.ROUTE_MAX_BODY.get((method, route[len(api_core.PREFIX):])), trigger_retry=trigger_retry)
 		if "project" in urllib.parse.parse_qs(split.query) or any(str(body.get(k, "")).startswith("machine:") for k in ("project", "project_id")):
 			raise api_core.ApiError(400, "bad_request", "Independent projects are read-only. Make changes in the owning project.")
 		if fn is api_actions.post_perf:	# changes nothing: no writer lock, the snapshots stay

@@ -810,9 +810,13 @@ def heal_inbox(path):
 	cur = _inbox_number(cursor)
 	if os.path.exists(path + ".pending"):	# an interrupted archive is finished first
 		return False
-	rows = read_jsonl(path, is_object, errors="replace")
-	if cur <= len(rows) and not (_inbox_number(path + ".top") > _inbox_number(path + ".offset") + len(rows)):
+	try:
+		count = sum(1 for line in _read_bytes(path).split(b"\n") if line.strip())
+	except FileNotFoundError:
+		count = 0
+	if cur <= count and not (_inbox_number(path + ".top") > _inbox_number(path + ".offset") + count):
 		return False
+	rows = read_jsonl(path, is_object, errors="replace")
 	out = [row if row is not None and row.pop("handled", None) is not None else raw for _, row, raw in rows]
 	out.append({"schema": 1, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "project_id": "home", "from": "inbox", "pid": None,
 	            "text": "INBOX ALARM: the read position (%d) was past the %d row(s) of %s: it was overwritten or cut, posts may be lost. "

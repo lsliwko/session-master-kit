@@ -60,9 +60,9 @@ def stored():
 
 def recorded(values):
 	"""The links of the merge records among the ledger values VALUES."""
-	cancelled = {v["merge"] for k, v in values.items() if re.match(r"Q\d+/unmerge/", k)}
+	cancelled = {v["merge"] for k, v in values.items() if "/unmerge/" in k and re.match(r"Q\d+/unmerge/", k)}
 	found = [(value.get("order", [0, 0]), int(match[1]), int(value["into"]))
-	         for key, value in values.items() for match in [re.match(r"Q(\d+)/merge/", key)] if match and key not in cancelled]
+	         for key, value in values.items() if "/merge/" in key for match in [re.match(r"Q(\d+)/merge/", key)] if match and key not in cancelled]
 	links = {}
 	for _, source, into in sorted(found):
 		link(links, source, into)
@@ -266,14 +266,25 @@ def wait_tasks(events, n):
 	return [t for t, action in last.items() if action == "start"]
 
 
-def may_wait(events, numbers):
-	"""True when a task ever waited for one of the questions NUMBERS, or for one which a merge or a successor ties to it."""
+def _tied(events, numbers):
+	"""The questions NUMBERS with all which a merge, also one taken back, or a successor ties to them."""
 	tied = [{int(ev["id"]), int(ev[field])} for ev in events for event, field in (("merge", "into"), ("superseded", "by"))
 	        if ev["event"] == event and ev["kind"] == "q" and str(ev.get(field)).isdigit()]
 	group = set(map(int, numbers))
 	while more := [pair for pair in tied if pair & group and not pair <= group]:
 		group.update(*more)
-	refs = {f"Q{n}" for n in group}
+	return group
+
+
+def near(events, numbers):
+	"""The question events among EVENTS which the conversations and blocks of the questions NUMBERS are made of."""
+	group = {str(n) for n in _tied(events, numbers)}
+	return [ev for ev in events if ev["kind"] == "q" and str(ev["id"]) in group]
+
+
+def may_wait(events, numbers):
+	"""True when a task ever waited for one of the questions NUMBERS, or for one which a merge or a successor ties to it."""
+	refs = {f"Q{n}" for n in _tied(events, numbers)}
 	return any(ev["kind"] == "t" and refs.intersection(map(str, ev.get("on") or ())) for ev in events)
 
 

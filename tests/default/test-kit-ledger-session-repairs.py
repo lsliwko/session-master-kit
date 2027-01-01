@@ -569,13 +569,13 @@ class Lookups(unittest.TestCase):
 			f.write(json.dumps(dict({"ts": ts, "tool": "doc-search", "op": "q", "ok": True, "project_id": "home", "agent": "mine"}, **more)) + "\n")
 
 	def test_which_rows_count(self):
-		for name, rows, counts in (("its own", [(1, {})], True), ("an older row saved last", [(1, {}), (-2, {})], True),
+		for n, (name, rows, counts) in enumerate((("its own", [(1, {})], True), ("an older row saved last", [(1, {}), (-2, {})], True),
 		                           ("one from before, then a failed one", [(-0.6, {}), (0.1, {"ok": False})], False),
-		                           ("one of another job", [(1, {"agent": "other"})], False), ("one with its name", [(1, {"agent": "mine"})], True)):
+		                           ("one of another job", [(1, {"agent": "other"})], False), ("one with its name", [(1, {"agent": "mine"})], True))):
 			with self.subTest(name):
 				start = self.search()
-				for after, more in rows:
-					self.ran(start + after, **more)
+				for after, more in rows:	# not a row of an earlier case again: two searches can start in one tick of the file clock
+					self.ran(start + after + n / 1000, **more)
 				self.assertIs(docs_first._completed(self.note, "home"), counts)
 				os.remove(self.rows)
 

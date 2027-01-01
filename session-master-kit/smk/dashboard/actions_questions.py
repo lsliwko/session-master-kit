@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from smk.ledger import access
 from smk.dashboard import actions_core
@@ -45,7 +45,7 @@ _GOING_ON = set()	# the threads that wait for the children which still write lis
 
 
 class _Late:
-	"""Output of the child after its answer: it goes on also when the server that reads it has ended."""
+	"""Output of the child: it saves, tells the master and writes the lists also when the server that reads it has ended."""
 
 	def __init__(self, out):
 		"""OUT = the stream."""
@@ -68,11 +68,91 @@ class _Late:
 		return getattr(self.out, name)
 
 
+# One child is started before an answer comes: its modules are loaded and the ledger is read, so the answer pays for its own write alone.
+# "on": the dashboard server runs. "child": (what it was started with, process).
+_AHEAD = {"on": False, "lock": threading.Lock(), "child": None}
+AHEAD_SECONDS = 1200	# an unused one ends then: a page that shows a question starts the next
+
+
+def _start(argv, env):
+	"""Start the writer child ARGV; it outlives this server."""
+	return subprocess.Popen(argv, cwd=shared.M.PROJECT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	                        **{**shared.PC.text_kwargs(), **shared.PC.detach_kwargs()})
+
+
+def _started_with(argv, env):
+	"""What must be the same for a waiting child to be used: command, environment with the master's identity, kit version and settings."""
+	from smk.dashboard import snapshot_cache
+	from smk.project import config
+	record = getattr(shared.M, "PROJECT_RECORD", None)
+	return argv, env, snapshot_cache._file_sig(*shared.M.VERSION_PATHS, *(config.config_paths(record.path, record.kit_dir) if record else ()))
+
+
+def _taken(argv, env):
+	"""The waiting child, or None when there is none for this write."""
+	with _AHEAD["lock"]:
+		child, _AHEAD["child"] = _AHEAD["child"], None
+	if child and child[0] == _started_with(argv, env) and child[1].poll() is None:
+		return child[1]
+	_end(child)
+	return None
+
+
+def _end(child):
+	"""End the waiting child CHILD, which has no write yet: without data it only leaves."""
+	if child:
+		for pipe in (child[1].stdin, child[1].stdout, child[1].stderr):
+			with suppress(OSError):
+				pipe.close()
+		_go_on(child[1].wait)
+
+
+def start_ahead():
+	"""Have a writer child ready for the next answer, started in the background."""
+	if _AHEAD["on"] and _AHEAD["child"] is None:
+		threading.Thread(target=_start_ahead, daemon=True).start()
+
+
+def _start_ahead():
+	argv = [sys.executable, "-I", "-c", _WRITER, shared.KIT_DIR]
+	try:
+		with _AHEAD["lock"]:
+			if _AHEAD["child"] is not None:
+				return
+			env, _ = actions_core._master_env()
+			child = _AHEAD["child"] = _started_with(argv, env), _start([*argv, "ahead"], env)
+	except Exception as ex:	# the answer starts its own
+		print(f"dashboard: no question writer ahead: {ex}", file=sys.stderr)
+		return
+	timer = threading.Timer(AHEAD_SECONDS, _unused, (child,))
+	timer.daemon = True
+	timer.start()
+
+
+def _unused(child):
+	"""End CHILD when it still waits."""
+	with _AHEAD["lock"]:
+		if _AHEAD["child"] is not child:
+			return
+		_AHEAD["child"] = None
+	_end(child)
+
+
+def _payload():
+	"""In the child: the data of its write. One started ahead reads the ledger first; None when no data comes, then it leaves."""
+	if len(sys.argv) > 2:
+		from smk.base.flat import submod
+		access.current(submod)
+		from smk.ledger import store
+		store.read_ahead()
+	text = sys.stdin.read()
+	return json.loads(text) if text else None
+
+
 def _run_writer(argv, payload, env, ticket):
 	"""Run the one-shot child ARGV: a CompletedProcess once it ended or said on both streams that its answer is complete (TICKET:done).
 	It then goes on by itself, and what it still reports goes to the log. TimeoutExpired as from subprocess.run."""
-	proc = subprocess.Popen(argv, cwd=shared.M.PROJECT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-	                        **{**shared.PC.text_kwargs(), **shared.PC.detach_kwargs()})	# it outlives this server
+	proc = _taken(argv, env) or _start(argv, env)
 	texts, told, marks = ([], []), (threading.Event(), threading.Event()), []
 
 	def read(pipe, lines, done):
@@ -105,12 +185,22 @@ def _run_writer(argv, payload, env, ticket):
 	except subprocess.TimeoutExpired as ex:
 		proc.kill()
 		proc.wait()
+		told[1].wait(1)	# what it said last is still on its way
 		ex.stderr = "".join(texts[1])
 		raise
 	if len(marks) == 2:
 		_GOING_ON.difference_update([t for t in _GOING_ON if not t.is_alive()])
-		_go_on(proc.wait)
+		_go_on(lambda: _ended(proc, argv, env, ticket))
 	return subprocess.CompletedProcess(argv, 0 if len(marks) == 2 else proc.returncode, "".join(texts[0]), "".join(texts[1]))
+
+
+def _ended(proc, argv, env, ticket):
+	"""Wait for the end of the answered child PROC, let another one write the lists it could not write, and have the next one ready."""
+	if proc.wait():
+		lists = subprocess.run(argv, cwd=shared.M.PROJECT, env=env, capture_output=True, input=json.dumps([ticket, "lists", None, "", None, None]), **shared.PC.text_kwargs())
+		if lists.returncode:
+			print("dashboard: the task and question lists are not up to date: " + lists.stderr.strip(), file=sys.stderr)
+	start_ahead()
 
 
 def _go_on(work):
@@ -159,10 +249,10 @@ def _question_writer(ticket, *, auto_export=False, settles=False):
 		host.question_settled.set(None)
 		locking.LOCK_WAIT = 60.0	# nobody waits for the lists any more, and no other write may bring them up to date
 		for name in ("stdout", "stderr"):
-			print(f"\n{ticket}:done", file=getattr(sys, name), flush=True)
-			setattr(sys, name, _Late(getattr(sys, name)))
+			print(f"\n{ticket}:done", file=getattr(sys, name))
 
 	if settles:
+		sys.stdout, sys.stderr = _Late(sys.stdout), _Late(sys.stderr)
 		host.question_settled.set(settled)
 	try:
 		yield
@@ -173,6 +263,48 @@ def _question_writer(ticket, *, auto_export=False, settles=False):
 		raise KitError(f"\n{ticket}:busy") from ex
 
 
+# The one-shot child of _question_write. Its argument after the kit folder: read ahead, then wait for the data.
+_WRITER = (
+	"import json, sys\n"
+	"sys.path.insert(0, sys.argv[1])\n"
+	"import master\n"
+	"from smk.cli import command_errors\n"
+	"from smk.dashboard.actions_questions import SETTLED_ACTIONS, _payload, _question_writer\n"
+	"ticket, action, n, text, project, revision, *extra = _payload() or sys.exit()\n"
+	"options = extra[0] if extra else {}\n"
+	"with command_errors(), _question_writer(ticket, auto_export=action == 'export' and options.get('auto') is not None, settles=action in SETTLED_ACTIONS):\n"
+	"    from smk.base.binding import for_master\n"
+	"    from smk.ledger import api as ledger\n"
+	"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True, prompt=options.get('prompt'), chosen=options.get('chosen'), root=options.get('root'), root_revision=options.get('revision'))\n"
+	"    elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False, closure='author')\n"
+	"    elif action == 'review':\n"
+	"        ledger.q_review(n, revision=revision, dashboard=True, root=options.get('root'), root_revision=options.get('revision'), prompt=options.get('prompt'), **options['decision'])\n"
+	"    elif action == 'bookmark':\n"
+	"        ledger.set_question_bookmark(n, options['bookmarked'])\n"
+	"        print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
+	"    elif action == 'task-bookmark':\n"
+	"        ledger.set_task_bookmark(n, options['bookmarked'])\n"
+	"        print(json.dumps({'task_id': n, 'bookmarked': options['bookmarked']}))\n"
+	"    elif action == 'title':\n"
+	"        ledger.set_question_title(n, text, revision)\n"
+	"        print(json.dumps({'question_id': n}))\n"
+	"    elif action == 'read':\n"
+	"        ledger.set_question_read(n, options['read'], revision)\n"
+	"        print(json.dumps({'question_id': n, 'read': options['read']}))\n"
+	"    elif action == 'lists':\n"
+	"        from smk.ledger import views\n"
+	"        views.write_view('t', 'q')\n"
+	"    elif action == 'merge': ledger.q_merge(options['open'], n, {options['open']: options['revisions'][0], n: options['revisions'][1]}, dashboard=True)\n"
+	"    elif action == 'split': ledger.q_split(options['source'], text, options['title'], revision, author=True)\n"
+	"    elif action == 'export':\n"
+	"        from smk.ledger import question_topics\n"
+	"        topics, auto = for_master(question_topics, master._submod), options.get('auto')\n"
+	"        try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
+	"        except OSError as ex: raise master.KitError('Could not export decisions: ' + str(ex))\n"
+	"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')))}))\n"
+)
+
+
 def _question_write(action, n=None, text="", project=None, revision=None, topic=None, decision=None, bookmarked=None, read=None, auto=None, bookmark_new=False, link=None):
 	"""Send data on stdin to the guarded ledger writer in the same environment as other dashboard actions."""
 	from smk.dashboard import api_core
@@ -181,44 +313,9 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	payload = [ticket, action, n, text, project, revision]
 	if topic is not None or decision is not None or bookmarked is not None or read is not None or auto is not None or bookmark_new or link:
 		payload.append({"topic": topic, "decision": decision, "bookmarked": bookmarked, "read": read, "auto": auto, "bookmark_new": bookmark_new, **(link or {})})
-	script = (
-		"import json, sys\n"
-		"sys.path.insert(0, sys.argv[1])\n"
-		"import master\n"
-		"from smk.cli import command_errors\n"
-		"from smk.dashboard.actions_questions import SETTLED_ACTIONS, _question_writer\n"
-		"ticket, action, n, text, project, revision, *extra = json.load(sys.stdin)\n"
-		"options = extra[0] if extra else {}\n"
-		"with command_errors(), _question_writer(ticket, auto_export=action == 'export' and options.get('auto') is not None, settles=action in SETTLED_ACTIONS):\n"
-		"    from smk.base.binding import for_master\n"
-		"    from smk.ledger import api as ledger\n"
-		"    if action == 'answer': ledger.q_answer(n, text, revision=revision, dashboard=True, prompt=options.get('prompt'), chosen=options.get('chosen'), root=options.get('root'), root_revision=options.get('revision'))\n"
-		"    elif action == 'close-prompt': ledger.q_answer(n, text, revision=revision, track=False, closure='author')\n"
-		"    elif action == 'review':\n"
-		"        ledger.q_review(n, revision=revision, dashboard=True, root=options.get('root'), root_revision=options.get('revision'), prompt=options.get('prompt'), **options['decision'])\n"
-		"    elif action == 'bookmark':\n"
-		"        ledger.set_question_bookmark(n, options['bookmarked'])\n"
-		"        print(json.dumps({'question_id': n, 'bookmarked': options['bookmarked']}))\n"
-		"    elif action == 'task-bookmark':\n"
-		"        ledger.set_task_bookmark(n, options['bookmarked'])\n"
-		"        print(json.dumps({'task_id': n, 'bookmarked': options['bookmarked']}))\n"
-		"    elif action == 'title':\n"
-		"        ledger.set_question_title(n, text, revision)\n"
-		"        print(json.dumps({'question_id': n}))\n"
-		"    elif action == 'read':\n"
-		"        ledger.set_question_read(n, options['read'], revision)\n"
-		"        print(json.dumps({'question_id': n, 'read': options['read']}))\n"
-		"    elif action == 'merge': ledger.q_merge(options['open'], n, {options['open']: options['revisions'][0], n: options['revisions'][1]}, dashboard=True)\n"
-		"    elif action == 'split': ledger.q_split(options['source'], text, options['title'], revision, author=True)\n"
-		"    elif action == 'export':\n"
-		"        from smk.ledger import question_topics\n"
-		"        topics, auto = for_master(question_topics, master._submod), options.get('auto')\n"
-		"        try: print(json.dumps(topics.export(n, revision) if auto is None else topics.set_auto(n, auto == 'on', revision)))\n"
-		"        except OSError as ex: raise master.KitError('Could not export decisions: ' + str(ex))\n"
-		"    else: print(json.dumps({'question_id': ledger.chat_write(action, n, text, project, revision, options.get('topic'), bookmark=bool(options.get('bookmark_new')))}))\n"
-	)
+
 	try:
-		argv = [sys.executable, "-I", "-c", script, shared.KIT_DIR]
+		argv = [sys.executable, "-I", "-c", _WRITER, shared.KIT_DIR]
 		if action in SETTLED_ACTIONS:
 			proc = _run_writer(argv, json.dumps(payload), env, ticket)
 		else:
@@ -236,7 +333,8 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 	receipt = re.search(rf"(?m)^{ticket}:({expected})\r?\n", err)
 	if receipt:
 		n = int(receipt[1])
-		if action in NOTICED_ACTIONS and (interrupted or proc.returncode or re.search(r"(?m)^.* saved\. Inbox (notification )?unavailable:", err)):
+		unheard = re.search(r"(?m)^.* saved\. Inbox (notification )?unavailable:", err)
+		if action in NOTICED_ACTIONS and (interrupted or proc.returncode or unheard):
 			_go_on(lambda: _notice_again(n))
 		if action == "task-bookmark" and (interrupted or proc.returncode):
 			return True, {"task_id": n, "bookmarked": bookmarked, "message": f"T{n} saved. View refresh or notification may be incomplete. Do not resend."}
@@ -247,7 +345,7 @@ def _question_write(action, n=None, text="", project=None, revision=None, topic=
 			if action == "bookmark":
 				data["bookmarked"] = bookmarked
 			return True, data
-		if f"Q{n} saved. Inbox unavailable:" in err:
+		if unheard:
 			return True, {"question_id": n, "message": f"Q{n} saved. Inbox notification unavailable. Do not resend."}
 	item = "" if n is None else ("T%d" if action == "task-bookmark" else "Q%d") % n
 	# Only exports can succeed without publishing a question to the ledger.

@@ -192,15 +192,29 @@ def read_inbox(locked=False, dry_run=False, *, wait=None):
 	return posts, cur
 
 
+def _holds(path, text):
+	"""False when the file PATH does not hold TEXT, True also when it cannot be read."""
+	try:
+		with open(path, "rb") as f:
+			return text.encode("ascii") in f.read()
+	except FileNotFoundError:
+		return False
+	except OSError:
+		return True
+
+
 def _answer_post_id(answer_id):
 	"""Find an existing answer post under GUARD, including acknowledged and archived posts."""
-	posts, _ = read_inbox(locked=True)
-	for post in posts:
-		if post.get("answer_id") == answer_id:
-			return post["inbox_id"]
-	folder = os.path.join(os.path.dirname(master_lock.INBOX), "archive")
+	plain = re.fullmatch("[0-9a-f]{32}", answer_id)	# such a one stands in the file as it is: a file without it needs no parsing
 	sf = PC.state_files()
+	if not plain or _holds(master_lock.INBOX, answer_id):
+		for post in read_inbox(locked=True)[0]:
+			if post.get("answer_id") == answer_id:
+				return post["inbox_id"]
+	folder = os.path.join(os.path.dirname(master_lock.INBOX), "archive")
 	for path in glob.iglob(os.path.join(glob.escape(folder), "master-inbox-*.jsonl")):
+		if plain and not _holds(path, answer_id):
+			continue
 		for _, post, _ in sf.preview_inbox(path, heal=False):
 			if post and post.get("answer_id") == answer_id:
 				return post["inbox_id"]

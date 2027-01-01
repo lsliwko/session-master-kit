@@ -447,12 +447,12 @@ def q_handled(numbers, note=""):
 		print("Already handled, unchanged" + (" (note not recorded)" if note else "") + ": " + ", ".join(f"Q{n}" for n in outcome["already"]))
 
 
-def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None):
+def q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None, said=None):
 	"""Record an answer or a structured picture decision through the regular closing and task-release flow.
 	CLOSURE "master" (q-done) or "author" (Close in the dashboard), with track=False, is stored as the event key `closure`: the explicit marker of
 	a close without an answer."""
 	with host.one_post():
-		_q_answer(n, text, date, atype, revision, decision, dashboard=dashboard, track=track, closure=closure, prompt=prompt, chosen=chosen, root=root, root_revision=root_revision)
+		_q_answer(n, text, date, atype, revision, decision, dashboard=dashboard, track=track, closure=closure, prompt=prompt, chosen=chosen, root=root, root_revision=root_revision, said=said)
 		if closure == "master":
 			_print_held(n)
 
@@ -468,7 +468,7 @@ def _print_held(n):
 			print("T%d stays blocked: Q%s was closed without an answer (after a yes of the author: `t-set %d --after none`)" % (t, n, t))
 
 
-def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None):
+def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, dashboard=False, track=True, closure=None, prompt=None, chosen=None, root=None, root_revision=None, said=None):
 	"""q_answer inside its one-post scope."""
 	if not text.strip():
 		raise KitError("Answer cannot be empty")
@@ -476,12 +476,15 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	if closure == "master" and places.ledger_mode():
 		seen.refuse([n])	# also when the question left the open list with that message
 	if not track and places.ledger_mode():	# a conversation, or a question the plain prompt has left behind, takes a close event
-		thread = replay.question_threads(read.events()).get(n)
+		thread = replay.question_threads(merge.near(read.events(), [n])).get(n)
 		if thread and thread["turn"] != "closed" and (thread["chat"] or thread["turn"] != "author"):
 			chat.chat_write("close", n, text, revision=thread["revision"] if revision is None else revision, closure=closure)
 			return
 	if root is not None:
-		opn = replay.ledger_replay("q", [ev for ev in read.events() if not ev.get("_edge")])[0]
+		opn = replay.ledger_replay("q", [ev for ev in merge.near(read.events(), [n]) if not ev.get("_edge")])[0]
+	elif places.ledger_mode():
+		views.view_check("q")
+		opn = replay.ledger_replay("q", merge.near(read.events(), [n]))[0]
 	else:
 		_, opn, _ = views.q_load(_read=read)
 	e = append.q_find(n, opn)
@@ -489,12 +492,14 @@ def _q_answer(n, text, date=None, atype=None, revision=None, decision=None, *, d
 	d = date or timefmt.format_local(fmt="%Y-%m-%d")
 	answer = {"kind": "q", "id": n, "event": "answer", "date": d, "text": text, "answered_at": store.ts_now(),
 	          "answer_type": atype or answer_type(text, host.up("q_default")(e))}
+	if said is not None:	# typed in chat: SOURCE says so, RAW keeps the words where TEXT is the chosen option
+		answer.update(source="chat", raw=said)
 	author_chat = False
 	blocked = []
 	owner = None	# read before the save: afterwards the whole ledger would be read again for it
 	if places.ledger_mode():
 		evs = read.events()
-		thread = replay.question_threads(evs).get(n)
+		thread = replay.question_threads(merge.near(evs, [n])).get(n)
 		author_chat = thread and thread["chat"]
 		if author_chat:
 			revision = thread["revision"] if revision is None else revision
@@ -529,11 +534,11 @@ def _notice_answer(n, text, answer, decision, dashboard, project=None):
 	          else f"Answer for Q{n}: " + " ".join(text.split())[:200] + f". See master.py q-show {n}.")
 	try:
 		host.up("post")("dashboard" if dashboard else "question-answer", notice, quiet=True, project_id=project, answer_id=answer.get("answer_id"))
-	except OSError as ex:
+	except (OSError, KitError) as ex:
 		print(f"Q{n} saved. Inbox unavailable: {ex}", file=sys.stderr)
 
 
-def q_review(n, action, option=None, note="", revision=None, *, dashboard=False, root=None, root_revision=None, prompt=None):
+def q_review(n, action, option=None, note="", revision=None, *, dashboard=False, root=None, root_revision=None, prompt=None, said=None):
 	"""Validate an approval decision and save a readable answer with the choice and note."""
 	opened, _, _, threads = chat.question_snapshot()
 	if root is not None:
@@ -568,7 +573,7 @@ def q_review(n, action, option=None, note="", revision=None, *, dashboard=False,
 	if note:
 		text += "\n" + note
 	q_answer(n, text, revision=threads[n]["revision"] if revision is None else revision, decision=decision, dashboard=dashboard,
-	         root=root, root_revision=root_revision, prompt=prompt)
+	         root=root, root_revision=root_revision, prompt=prompt, said=said)
 
 
 def _waiting_tasks(read=None):

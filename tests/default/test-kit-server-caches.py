@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ledger_fixture import legacy
 import kit as tkit  # noqa: E402,F401  (shared test helper; a direct run gets folders of its own)
@@ -133,7 +133,7 @@ class Tasks(_Ledger):
 
 		with patch.object(views, "view_check"), patch.object(views, "_view_head", return_value="head"), \
 		     patch.object(views.places, "t_path", return_value=""), patch.object(views.replay, "ledger_replay", replayed), \
-		     patch.object(store.records, "facts", lambda state: [None] * state.n), patch.object(store.records, "active", lambda state, facts: facts):
+		     patch.object(store.records, "facts", lambda state, made=None: [None] * state.n), patch.object(store.records, "active", lambda state, facts: facts):
 			with once.reads():
 				self.assertEqual(views.t_load(), ("head", ["open 1"], ["done"]))
 				active, waits = {}, {}
@@ -606,10 +606,14 @@ class DashboardRules(unittest.TestCase):
 	"""Single rules of the dashboard's reuse, figures, labels and limits."""
 
 	def test_task_usage_is_computed_again_when_a_ledger_state_changes(self):
-		"""Task usage is computed anew after a ledger state changes."""
-		first, other = object(), object()
-		with patch.object(task_tokens, "_usage_inputs", side_effect=[(1, 2, 3, first, first), (1, 2, 3, first, first), (1, 2, 3, other, first),
-		                                                              (1, 2, 3, other, other)]), \
+		"""Task usage is computed anew after another fact of a task or another run record, also an uncharged one, not after one of a question."""
+		def fact(kind):
+			"""A new record of KIND."""
+			return {"kind": kind, "id": 1, "event": "tokens"}
+		task, other, run = fact("t"), fact("t"), {"agent": "a"}
+		steps = [(task, run), (task, run), (other, run), (other, dict(run))]
+		with patch.object(store, "shared_facts", side_effect=[(None, [first, fact("q")], []) for first, _ in steps]), \
+		     patch.object(R, "load", side_effect=[Mock(values={"R:1": last, "Q1": {}}) for _, last in steps]), \
 		     patch.object(task_tokens, "_collect_task_usage_by_id", return_value={}) as built, patch.object(task_tokens, "_USAGE", (None, None)):
 			counts = [(task_tokens.cached_task_usage([], None), built.call_count)[1] for _ in range(4)]
 		self.assertEqual(counts, [1, 1, 2, 3])

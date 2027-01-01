@@ -288,7 +288,7 @@ def _check_author_read(w):
 		return
 	ev = w.evs[0]
 	n = ev["id"]
-	threads = replay.question_threads(w.old)
+	threads = replay.question_threads(merge.near(w.old, [n]))
 	if n not in threads:
 		archive.archived_questions({n}, threads)
 	thread = threads.get(n)
@@ -334,13 +334,15 @@ def _prepare_answers_and_edits(w):
 	"""Link answers to tasks. Resolve defaults against the final proposals in the writer."""
 	answers = [ev for ev in w.closing if ev["kind"] == "q" and ev["event"] == "answer"]
 	if w.edits or answers:
-		opened = replay.ledger_replay("q", w.old)[0]
+		opened = replay.ledger_replay("q", merge.near(w.old, [ev["id"] for ev in w.edits + answers]))[0]
 		for ev in w.edits + answers:
 			block = q_find(ev["id"], opened)
 			if ev.get("answer_id"):
 				_record_answer_links(ev, block, w.old)
 				if w.actor:
 					ev["recorded_by"] = w.actor
+				elif ev.get("source") == "chat":
+					raise KitError("q-said needs the claimed master session.")
 			if ev["event"] == "edit" and ev.get("default") and approval_options(block):
 				raise KitError(f"Q{ev['id']} requires an explicit picture choice.")
 
@@ -349,7 +351,7 @@ def _check_turns(w):
 	"""Check every conversation turn against the thread and snapshot the tasks that do not wait for an asking turn."""
 	if not w.turns:
 		return
-	threads = replay.question_threads(w.old)
+	threads = replay.question_threads(merge.near(w.old, [ev["id"] for ev in w.turns]))
 	for ev in w.turns:
 		_check_turn(ev, threads)
 		if ev.get("closure") == "master" and ev["event"] == "close":
@@ -513,8 +515,10 @@ def _record_answer_links(ev, block, events):
 	"""Record the task links present at the answer, including tasks waiting on it."""
 	n = ev["id"]
 	tasks = [int(t) for t in re.findall(r"T(\d+)", entries.q_field(block, "Tasks"))]
-	tasks.extend(t for t, facts in item_facts.task_facts(events).items() if n in entries.task_ids(facts.get("q")))
-	if any(e["kind"] == "t" and "on" in e for e in events):
+	named = {int(e["id"]) for e in events if e["kind"] == "t" and e.get("q")}	# only these can have a link to a question
+	tasks.extend(t for t, facts in item_facts.task_facts([e for e in events if e["kind"] == "q" and e["event"] == "add" and e["id"] == n
+	             or e["kind"] == "t" and e["id"] in named]).items() if n in entries.task_ids(facts.get("q")))
+	if merge.may_wait(events, [n]):
 		waits = {}
 		replay.ledger_replay("t", events, waits=waits, checks_only=True)
 		tasks.extend(t for t, (refs, _, _) in waits.items() if f"Q{n}" in refs)

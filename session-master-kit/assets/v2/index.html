@@ -219,12 +219,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                     <textarea class="form-control form-control-sm my-1" :id="'nudge-' + r.id" :aria-label="section.label + ' text ' + (i + 1)" rows="3" maxlength="3500" required x-model="r.text" :disabled="busy"></textarea>
                     <button type="button" class="btn btn-sm btn-ghost-danger" :disabled="busy" :aria-label="'Delete ' + (r.title || r.text)" @click="loop.rows = loop.rows.filter(item => item.id !== r.id)">Delete</button>
                   </details>
+                  <template x-if="r.cron !== undefined"><div class="w-100" data-cron>
+                    <input class="form-control form-control-sm font-monospace my-1" type="text" maxlength="120" placeholder="cron: min hour day month weekday" :aria-label="'Cron line for ' + (r.title || r.text)" x-model="r.cron" @input="previewCron(r.cron.trim())" :disabled="busy">
+                    <template x-if="r.cron &amp;&amp; loop.cronSeen?.[r.cron.trim()]"><div class="small">
+                      <div class="text-danger" role="alert" data-cron-error x-show="loop.cronSeen[r.cron.trim()].error" x-text="loop.cronSeen[r.cron.trim()].error"></div>
+                      <div data-cron-words x-text="loop.cronSeen[r.cron.trim()].words"></div>
+                      <div class="text-secondary" data-cron-next x-show="loop.cronSeen[r.cron.trim()].next" x-text="'Next: ' + (loop.cronSeen[r.cron.trim()].next || []).join(' · ')"></div>
+                    </div></template>
+                  </div></template>
                 </div>
                 <div class="loop-timing">
                   <span class="small text-secondary" x-text="r.timing || 'Every'"></span>
                   <template x-if="r.seconds !== null"><div class="input-group input-group-sm w-auto">
-                    <input class="form-control" type="number" step="any" style="width:4.5rem" :aria-label="'Interval for ' + (r.title || r.text)" :title="intervalRange(r)" x-effect="if (typeof r.amount === 'number' &amp;&amp; ($el.value === '' || Number($el.value) !== r.amount)) $el.value = r.amount; $el.setCustomValidity(nudgeError(r))" @input="r.amount = $el.value === '' ? '' : Number($el.value)" :disabled="busy">
-                    <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" @change="setNudgeUnit(r, Number($event.target.value))" :disabled="busy">
+                    <input class="form-control" type="number" step="any" style="width:4.5rem" :aria-label="'Interval for ' + (r.title || r.text)" :title="intervalRange(r)" x-effect="if (typeof r.amount === 'number' &amp;&amp; ($el.value === '' || Number($el.value) !== r.amount)) $el.value = r.amount; $el.setCustomValidity(nudgeError(r))" @input="r.amount = $el.value === '' ? '' : Number($el.value)" :disabled="busy || !!r.cron">
+                    <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" @change="setNudgeUnit(r, Number($event.target.value))" :disabled="busy || !!r.cron">
                       <template x-for="u in (r.min_seconds ? [60, 3600] : [1, 60, 3600])" :key="u"><option :value="u" :selected="u === r.unit" x-text="{ 1: 'seconds', 60: 'minutes', 3600: 'hours' }[u]"></option></template>
                     </select>
                   </div></template>
@@ -247,17 +255,36 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                 <div x-text="r.text"></div>
                 <div class="small text-secondary" data-nudge-source x-text="r.source"></div>
                 <div class="small text-secondary" x-show="r.id.startsWith('plugin:')">Runs on the next loop tick after the interval.</div>
+                <template x-if="r.cron !== undefined"><div class="w-100" data-cron>
+                  <input class="form-control form-control-sm font-monospace my-1" type="text" maxlength="120" placeholder="cron: min hour day month weekday" :aria-label="'Cron line for ' + (r.title || r.text)" x-model="r.cron" @input="previewCron(r.cron.trim())" :disabled="busy">
+                  <template x-if="r.cron &amp;&amp; loop.cronSeen?.[r.cron.trim()]"><div class="small">
+                    <div class="text-danger" role="alert" data-cron-error x-show="loop.cronSeen[r.cron.trim()].error" x-text="loop.cronSeen[r.cron.trim()].error"></div>
+                    <div data-cron-words x-text="loop.cronSeen[r.cron.trim()].words"></div>
+                    <div class="text-secondary" data-cron-next x-show="loop.cronSeen[r.cron.trim()].next" x-text="'Next: ' + (loop.cronSeen[r.cron.trim()].next || []).join(' · ')"></div>
+                  </div></template>
+                </div></template>
               </div>
               <div class="loop-timing">
                   <span class="small text-secondary" x-text="r.timing || 'Every'"></span>
                   <template x-if="r.seconds !== null"><div class="input-group input-group-sm w-auto">
-                    <input class="form-control" type="number" step="any" style="width:4.5rem" :aria-label="'Interval for ' + (r.title || r.text)" :title="intervalRange(r)" x-effect="if (typeof r.amount === 'number' &amp;&amp; ($el.value === '' || Number($el.value) !== r.amount)) $el.value = r.amount; $el.setCustomValidity(nudgeError(r))" @input="r.amount = $el.value === '' ? '' : Number($el.value)" :disabled="busy">
-                    <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" @change="setNudgeUnit(r, Number($event.target.value))" :disabled="busy">
+                    <input class="form-control" type="number" step="any" style="width:4.5rem" :aria-label="'Interval for ' + (r.title || r.text)" :title="intervalRange(r)" x-effect="if (typeof r.amount === 'number' &amp;&amp; ($el.value === '' || Number($el.value) !== r.amount)) $el.value = r.amount; $el.setCustomValidity(nudgeError(r))" @input="r.amount = $el.value === '' ? '' : Number($el.value)" :disabled="busy || !!r.cron">
+                    <select class="form-select time-unit" :aria-label="'Time unit for ' + (r.title || r.text)" @change="setNudgeUnit(r, Number($event.target.value))" :disabled="busy || !!r.cron">
                       <template x-for="u in (r.min_seconds ? [60, 3600] : [1, 60, 3600])" :key="u"><option :value="u" :selected="u === r.unit" x-text="{ 1: 'seconds', 60: 'minutes', 3600: 'hours' }[u]"></option></template>
                     </select>
                   </div></template>
                 </div>
                 <div class="loop-error small text-danger" data-nudge-error role="alert" x-show="nudgeError(r)" x-text="nudgeError(r)"></div>
+            </div>
+          </template>
+        </section>
+        <section class="mt-3" data-today x-show="loop.today?.length || loop.todayError">
+          <h4 class="mb-1">Today</h4>
+          <div class="small text-danger" role="alert" x-show="loop.todayError" x-text="loop.todayError"></div>
+          <template x-for="(t, i) in loop.today || []" :key="t.id + i">
+            <div class="d-flex gap-2 small border-bottom py-1" data-today-row>
+              <span class="font-monospace text-nowrap" x-text="t.time"></span>
+              <span class="flex-fill text-break" x-text="t.title + (t.task ? ' · T' + t.task : '') + (t.more ? ' (+' + t.more + ' more today)' : '')"></span>
+              <span class="badge text-nowrap" title="State of this scheduled task today" :class="{ done: 'bg-green-lt', running: 'bg-blue-lt', waiting: 'bg-yellow-lt', 'still to come': 'bg-secondary-lt' }[t.state]" x-text="t.state"></span>
             </div>
           </template>
         </section>
@@ -337,9 +364,9 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       </template>
       <template x-for="w in (c().exclude_warning ? [c().exclude_warning] : [])" :key="w.tool">
         <div class="small mt-2" role="note" data-exclude-warning x-data="{ p: null, r: null, error: '' }">
-          <div class="text-warning fw-semibold">⚠ .smk folders are backed up or indexed</div>
+          <div class="text-warning fw-semibold" x-show="w.lines.length">⚠ .smk folders are backed up or indexed</div>
           <template x-for="line in w.lines" :key="line"><div class="text-break" x-text="line"></div></template>
-          <div class="text-secondary text-break" x-text="w.text"></div>
+          <div class="text-secondary text-break" x-show="w.lines.length" x-text="w.text"></div>
           <div x-show="w.command"><code class="text-break user-select-all" x-text="w.command"></code></div>
           <template x-if="w.apply && !machineKey && !opt('context','project','')"><div>
             <button type="button" class="btn btn-sm btn-outline-warning mt-1" x-show="!p" :disabled="busy || !meta.server_id || !!(r && r.running)" aria-label="Apply: exclude the .smk folders" data-exclude-preview
@@ -353,6 +380,14 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           </div></template>
           <div class="text-break" role="status" x-show="r && (r.running || r.exit_code !== 0)" x-text="r ? (r.running ? 'Running' : 'Exit code ' + (r.exit_code ?? 'none') + ': ' + r.output) : ''"></div>
           <div class="text-danger text-break" role="alert" x-show="error" x-text="error"></div>
+          <template x-if="(w.editors || []).length"><div data-editor-skip x-data="{ sent: false }">
+            <div class="text-warning fw-semibold mt-1">⚠ Editors do not skip .smk folders</div>
+            <template x-for="line in w.editors" :key="line"><div class="text-break" x-text="line"></div></template>
+            <div class="text-secondary text-break">Such an editor imports the copies of agents too: slow start, long import, high load.</div>
+            <button type="button" class="btn btn-sm btn-outline-warning text-wrap mt-1" x-show="!machineKey" :disabled="busy || !meta.server_id || sent"
+                    @click="if (!busy && !sent) act('POST', '/context/skip-smk', { server_id: meta.server_id }).then(saved => { sent = !!saved })"
+                    x-text="sent ? 'Request sent' : 'Ask Master to skip .smk'"></button>
+          </div></template>
         </div>
       </template>
       <template x-for="r in ((c().tool_hints || {}).last ? [c().tool_hints.last] : [])" :key="r.tool">
@@ -633,11 +668,11 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 
 <div data-panel="questions" :class="panelClass('questions')" x-show="!isHidden('questions')">
   <div class="card"><div class="card-header"><h3 class="card-title" x-text="'Questions · ' + questionsShown().length"></h3>
-    <button class="btn btn-sm py-0 ms-3 text-nowrap" style="min-height: 0" @click="openQuestionSearch(true)">Search logs</button>
     <div class="card-actions d-flex gap-2 align-items-center">
       <select class="form-select form-select-sm project-select" aria-label="Filter by project" x-show="projectPanels().includes('questions')" x-effect="syncProjectSelect($el, 'questions')" @change="setOpt('questions','project',$event.target.value)"></select>
       <select class="form-select form-select-sm project-select topic-select" aria-label="Filter by topic" x-effect="syncTopicSelect($el)" @change="setOpt('questions','topic',$event.target.value)"></select>
-      <button class="btn btn-sm" @click="openQuestionSearch()">Search</button>
+      <button class="btn btn-sm" @click="openQuestionSearch()">Search questions</button>
+      <button class="btn btn-sm" @click="openQuestionSearch(true)">Search logs</button>
       <button class="btn btn-sm btn-primary" @click="openModal('addQuestion', { answer: '', project: UNDECIDED, topic: '', bookmarked: false })">+ Add question</button>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'questions' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
@@ -691,8 +726,12 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
                   :title="questionWantsAnswer(q) ? 'Answer this question' : questionUnreadReply(q) ? 'Read the master reply' : 'Open conversation'"
                   @click="openQuestion(q.id)" x-text="questionAction(q)"></button>
           <span class="small" x-show="q.turn === 'author' && questionHasReply(q)" x-text="questionState(q)"></span>
-          <button type="button" class="btn btn-sm btn-ghost-secondary text-wrap" x-show="q.read != null" :aria-disabled="busy" :class="{ disabled: busy }"
+          <div class="d-flex flex-wrap gap-1 justify-content-end">
+          <span x-show="canAskProgress(q)" x-effect="checkProgress(q)" :title="progressPending(q) ? 'Progress already asked; no reply yet' : null"><button type="button" class="btn btn-sm btn-ghost-secondary text-nowrap"
+                  :disabled="busy || progressPending(q)" :aria-label="'Ask for progress on Q' + q.id" @click="askProgress(q)">Ask for progress?</button></span>
+          <button type="button" class="btn btn-sm btn-ghost-secondary text-nowrap" x-show="q.read != null" :aria-disabled="busy" :class="{ disabled: busy }"
                   :aria-label="questionReadLabel(q) + ' for Q' + q.id" @click="toggleQuestionRead(q, $el)" x-text="questionReadLabel(q)"></button>
+          </div>
         </div></div></template>
     </div></template>
     <div class="small text-secondary" x-show="(inQuestionSearch() || d('questions')) && !questionsMatching().length"
@@ -1048,7 +1087,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
 <div class="modal modal-blur fade" id="dlg" tabindex="-1" data-bs-backdrop="static" aria-hidden="true">
   <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
   <template x-if="modal.kind === 'questionSearch'"><div class="d-contents">
-    <div class="modal-header"><h5 class="modal-title" x-text="modal.logs ? 'Search logs' : 'Question search'"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-header"><h5 class="modal-title" x-text="modal.logs ? 'Search logs' : 'Search questions'"></h5><button class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
       <form @submit.prevent="searchQuestions()">
         <label class="form-label" for="question-search-query" x-text="modal.logs ? 'Words said in questions and tasks, or a number such as Q12' : 'Keywords or sentences'"></label>
@@ -1276,6 +1315,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <button class="btn btn-sm btn-primary" :disabled="busy || !modal.titleDraft.trim()">Save</button>
         <button type="button" class="btn btn-sm" :disabled="busy" @click="cancelTitleEdit()">Cancel</button></form></template>
       <span class="small" :class="questionWaits(modal.question) ? 'badge bg-yellow-lt' : modal.question.turn === 'answered' ? 'text-success' : 'text-secondary'" x-text="questionState(modal.question)"></span></div>
+      <span x-show="canAskProgress(modal.question)" :title="progressPending(modal.question) ? 'Progress already asked; no reply yet' : null"><button type="button" class="btn btn-sm text-wrap"
+              :disabled="busy || progressPending(modal.question)" @click="askProgress(modal.question)">Ask for progress?</button></span>
       <button type="button" class="btn btn-sm text-wrap" x-show="modal.question.read != null" :aria-disabled="busy" :class="{ disabled: busy }"
               @click="toggleQuestionRead(modal.question, $el)" x-text="questionReadLabel(modal.question)"></button>
       <button type="button" class="btn question-bookmark flex-shrink-0" x-show="modal.question.can_bookmark" :disabled="busy"
@@ -1408,7 +1449,8 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           <button class="btn btn-sm" :disabled="modal.merge.loading || !modal.merge.query.trim()">Search</button>
           <button type="button" class="btn btn-sm" @click="cancelMerge()">Cancel</button></form>
         <div class="alert alert-danger py-1 mt-2 mb-0" role="alert" x-show="modal.merge.error" x-text="modal.merge.error"></div>
-        <div class="small text-secondary mt-1" role="status" x-show="modal.merge.items && !modal.merge.items.length">No question found.</div>
+        <div class="small text-secondary mt-1" role="status" x-show="modal.merge.items && !modal.merge.items.length && !modal.merge.refused?.length">No question found.</div>
+        <template x-for="why in (modal.merge.refused || [])" :key="why"><div class="small text-secondary mt-1 text-break" role="status" data-merge-refused x-text="why"></div></template>
         <div class="list-group mt-2" x-show="!modal.merge.chosen"><template x-for="row in (modal.merge.items || [])" :key="row.id">
           <button type="button" class="list-group-item list-group-item-action py-1 text-break" @click="chooseMerge(row.id)" x-text="'Q' + row.id + ' ' + row.title"></button></template></div>
         <template x-if="modal.merge.chosen"><div class="mt-2">

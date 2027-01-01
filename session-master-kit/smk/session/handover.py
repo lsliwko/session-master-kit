@@ -166,9 +166,11 @@ def _start_imports(path, seen, out):
 		lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
 	except OSError:
 		return
+	fenced = False
 	for l in lines:
+		fenced ^= l.lstrip().startswith(("```", "~~~"))
 		m = re.match(r"^@(\S+)\s*$", l.strip())
-		if m:
+		if m and not fenced:
 			_start_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen, out)
 
 

@@ -288,6 +288,7 @@ def get_question_scripts(_ctx, _query, qid):
 
 def get_question(_ctx, query, qid):
 	"""One question, its linked message text, picture metadata and available answer controls."""
+	if query is not None: actions_questions.start_ahead()	# a page shows it: its answer comes next
 	thread = {}
 	block, is_open = _find_question(qid, thread, include_exports=query is not None)
 	ledger = shared.ledger
@@ -449,7 +450,7 @@ def get_question_search(_ctx, query):
 		raise api_core.ApiError(400, "bad_request", "unknown project" + shared.known_projects())
 	found = questions.search_questions(text, "all" if "for" in query else project, preview=query.get("keywords") == ["1"])
 	if "for" in query:
-		found["items"] = questions.mergeable(api_core._parse_id(query["for"][0], "Q"), found["items"])
+		found["items"], found["refused"] = questions.mergeable(api_core._parse_id(query["for"][0], "Q"), found["items"])
 	return found
 
 

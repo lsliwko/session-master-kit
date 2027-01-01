@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-compaction: provider fields, saved setting (CLI, dashboard), the hint of the master at 75 % and the installed Claude mod.
+"""Self-compaction: provider fields, saved setting (CLI, dashboard), the hint of the master near its limit and the installed Claude mod.
 Run: python3 -I tests/default/test-kit-self-compaction.py [KIT_ROOT]"""
 import contextlib
 import fnmatch
@@ -26,7 +26,7 @@ ROOT = F.SRC
 SRC_KIT = os.path.join(ROOT, "session-master-kit")
 MOD = ".claude/skills/compact-on-request"
 FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.ts", "tests/register.test.ts", "README.md")
-HINT = "Context %dk of %dk: compact at the next clean point: save handover and notes, then end the answer with [[compact now]]"
+HINT = "Context %dk of %dk: compact at the next clean point: 1) move everything worth keeping that stands only in this conversation (orders and decisions of the user, facts, commands, lessons) into the docs, one place per fact; 2) rewrite the handover; 3) then end the answer with [[compact now]]"
 
 
 def text(*parts):
@@ -137,32 +137,32 @@ class Hook(unittest.TestCase):
 		context = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
 		return context
 
-	def test_once_per_crossing_of_75_percent(self):
-		"""Nothing under 150k of 200k; one hint at it; none while above; a fall below arms it again."""
-		self.assertEqual(self.hints(149999), [])
-		self.assertEqual(self.hints(150000), [HINT % (150, 200)])
-		self.assertEqual(self.hints(170000), [])
+	def test_once_per_crossing(self):
+		"""Nothing under 180k of 200k (20k stay for the notes); one hint at it; none while above; a fall below arms it again."""
+		self.assertEqual(self.hints(179999), [])
+		self.assertEqual(self.hints(180000), [HINT % (180, 200)])
+		self.assertEqual(self.hints(190000), [])
 		self.assertEqual(self.hints(90000), [])
-		self.assertEqual(self.hints(160000), [HINT % (160, 200)])
+		self.assertEqual(self.hints(185000), [HINT % (185, 200)])
 
 	def test_share_of_the_limit(self):
 		"""The threshold moves with the hard limit."""
 		self.env["MAIN_CONTEXT_HARD"] = "400000"
-		self.assertEqual(self.hints(299999), [])
-		self.assertEqual(self.hints(300000), [HINT % (300, 400)])
+		self.assertEqual(self.hints(371999), [])
+		self.assertEqual(self.hints(372000), [HINT % (372, 400)])
 
 	def test_armed_again_after_a_compaction(self):
 		"""The compaction hook of the host arms the hint again, although the context is still above the share."""
-		self.assertEqual(len(self.hints(160000)), 1)
+		self.assertEqual(len(self.hints(185000)), 1)
 		self.run_kit("master.py", "event-hook", payload={"session_id": "s1", "hook_event_name": "PostCompact", "trigger": "manual"})
-		self.assertEqual(len(self.hints(160000)), 1)
+		self.assertEqual(len(self.hints(185000)), 1)
 
 	def test_only_with_the_setting(self):
 		"""Off: no hint; switched on later: the hint comes."""
 		self.setting(False)
-		self.assertEqual(self.hints(160000), [])
+		self.assertEqual(self.hints(185000), [])
 		self.setting(True)
-		self.assertEqual(len(self.hints(160000)), 1)
+		self.assertEqual(len(self.hints(185000)), 1)
 
 	def test_no_saved_value_is_on(self):
 		"""No saved value: the command says "on" and the hint comes; not for a provider that cannot compact itself."""
@@ -189,7 +189,7 @@ class Hook(unittest.TestCase):
 		for raw in ('{"self_compaction": false}}', "[]"):
 			put(os.path.join(self.state, "general-settings.json"), raw)
 			self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off", raw)
-			self.assertEqual(self.hints(160000), [], raw)
+			self.assertEqual(self.hints(185000), [], raw)
 		os.remove(os.path.join(self.state, "general-settings.json"))
 		os.mkdir(os.path.join(self.state, "general-settings.json"))	# cannot be opened
 		self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off")
@@ -226,7 +226,7 @@ class Hook(unittest.TestCase):
 		"""Any other saved value counts as off, for the hint and for the command."""
 		for value in ("false", "yes", 1, [1], {"on": True}, None):
 			self.setting(value)
-			self.assertEqual(self.hints(160000), [], value)
+			self.assertEqual(self.hints(185000), [], value)
 			self.assertEqual(self.run_kit("master.py", "self-compaction").strip(), "off", value)
 
 	def test_damaged_lock(self):
@@ -268,7 +268,7 @@ class Hook(unittest.TestCase):
 	def compact_setup(self, **more):
 		"""Compact mode with `require_idle` as by default."""
 		put(os.path.join(self.proj, "session-master-kit", "session-master-config.json"),
-		    json.dumps({"main_context": {"auto_compact": dict({"mode": "compact"}, **more)}}))
+		    json.dumps({"main_context": {"auto_compact": dict({"mode": "compact", "ready_timeout": 86400}, **more)}}))	# waits for the answer
 
 	def reminder(self, tokens=205000):
 		"""(the whole hook context, its hard-limit line)."""
@@ -301,7 +301,7 @@ class Hook(unittest.TestCase):
 		self.setting(False)
 		self.assertIn("sub-agent(s) running", self.reminder()[1])
 		self.setting(True)
-		self.assertEqual(len(self.hints(160000)), 1)	# the hint comes although an agent runs
+		self.assertEqual(len(self.hints(185000)), 1)	# the hint comes although an agent runs
 		self.assertIn("COMPACT NOW", self.reminder()[1])
 		self.run_kit("master.py", "proc-add", "--from", "boss", str(os.getpid()), "a long run")
 		put(os.path.join(self.tmp, "idle.jsonl"), json.dumps({"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -342,16 +342,16 @@ class Hook(unittest.TestCase):
 		"""No claim, a claim without name or session, another session: nothing. A claim by thread id counts."""
 		for fields in ({}, {"session_id": "s1"}, {"name": "boss"}, {"name": "boss", "session_id": "s9"}):
 			self.lock(**fields)
-			self.assertEqual(self.hints(160000), [], fields)
+			self.assertEqual(self.hints(185000), [], fields)
 		os.remove(os.path.join(self.state, "master.json"))
-		self.assertEqual(self.hints(160000), [])
+		self.assertEqual(self.hints(185000), [])
 		self.lock(name="boss", thread_id="s1")
-		self.assertEqual(len(self.hints(160000)), 1)
+		self.assertEqual(len(self.hints(185000)), 1)
 
 	def test_never_a_sub_agent(self):
 		"""A call of a sub-agent of the master session gets no hint and does not use up the master's."""
-		self.assertEqual(self.hints(160000, agent_id="a1"), [])
-		self.assertEqual(len(self.hints(160000)), 1)
+		self.assertEqual(self.hints(185000, agent_id="a1"), [])
+		self.assertEqual(len(self.hints(185000)), 1)
 
 	def test_provider_without_a_call(self):
 		"""A Codex master gets no hint; a Claude Code master at the same context does."""
