@@ -125,9 +125,16 @@ def hook_command(box, provider):
 	return 'for message in %s/*.msg*; do [ -f "$message" ] || continue; %s || true; break; done' % (shlex.quote(str(box / "new")), " ".join(map(shlex.quote, run)))
 
 
-def instructions(provider, job):
+def instructions(provider, job, root=None):
 	"""-> the lines of an agent run about messages, for the provider object PROVIDER."""
 	master = '"%s" -I "%s"' % (sys.executable, KIT_DIR / "master.py")
+	if provider.AGENT_RELATIVE_PATHS and PC.is_windows():
+		master = "& '%s' -I '%s'" % (sys.executable.replace("'", "''"), str(KIT_DIR / "master.py").replace("'", "''"))
+	elif root is not None and provider.AGENT_RELATIVE_PATHS:
+		try:
+			master = 'python3 -I "%s"' % os.path.relpath(KIT_DIR / "master.py", root)
+		except ValueError:
+			pass	# keep the absolute launcher
 	lines = ["## Messages between you and the master\n"]
 	if provider.AGENT_MAIL == "hook":
 		lines.append("- Messages of the master can arrive between two tool calls (MESSAGE FROM THE MASTER). They count: the brief\n"

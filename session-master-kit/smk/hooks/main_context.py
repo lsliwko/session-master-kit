@@ -372,6 +372,7 @@ def provider_policy_notice():
 		try:
 			pq.set_cache_only(True)
 			quotas = pq.probe_all_providers(state_dir=STATE, config=_FULL_CFG, general_settings=gs, providers=enabled)
+			quotas = {pid: P.get_provider(pid).worker_quota(q) for pid, q in quotas.items()}
 			thresholds = pq.resolve_thresholds(config=_FULL_CFG, general_settings=gs)
 		except Exception:
 			quotas = {}
@@ -696,20 +697,27 @@ def main():
 		pass
 	raw = json.load(sys.stdin)
 	proto, data = P.normalize_hook_payload(raw)
+	if proto == "copilot" and data.get("hook_event_name") != "SessionStart":
+		return	# command prompt output can be discarded. Leave notices pending for agentStop.
+	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", notices(proto, data, raw))
+
+
+def notices(proto, data, raw):
+	"""Build context only for a hook whose output the host uses."""
+	if os.environ.get("MAIN_CONTEXT_OFF") == "1" or CFG.get("enabled") is False:
+		return None
 	sid = str(data.get("session_id") or "default")
 	tier_sid = audit_ids(data)[0]
 	nudges = P.pop_nudges(proto, STATE, sid)	# [] unless the protocol has "queued_nudges"
 	# some hosts fire the per-turn hook before every model call of a turn; evaluate the context size once per user turn
 	if P.repeat_invocation(proto, raw):
-		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", "\n".join(nudges) if nudges else None)
-		return
+		return "\n".join(nudges) if nudges else None
 	rag_msg = shared_rag_notice()
 	agent_id = data.get("agent_id") or P.hook_agent_id(data)	# inside a sub-agent
 	if agent_id:
 		rag_msg = provider_block("%s#%s" % (tier_sid or sid, agent_id), rag_msg, "search") if rag_msg else None
 		sub_combined = "\n".join([x for x in ([rag_msg] + nudges) if x])
-		P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", sub_combined or None)
-		return
+		return sub_combined or None
 	tp = os.path.expanduser(data.get("transcript_path") or "")
 	is_subagent = bool(tp and P.is_agent_transcript(tp))
 	msg = None
@@ -750,4 +758,4 @@ def main():
 			policy_msg = "\n".join(x for x in (policy_msg, tier) if x) or None
 	rag_msg = provider_block(tier_sid, rag_msg, "search") if rag_msg else None
 	combined = "\n".join([x for x in ([msg, inbox_msg, policy_msg, rag_msg] + nudges) if x])
-	P.emit_context_injection(proto, data.get("hook_event_name") or "UserPromptSubmit", combined or None)
+	return combined or None

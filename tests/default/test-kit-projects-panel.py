@@ -111,6 +111,8 @@ class Panel(unittest.TestCase):
 		self.p.panel(None, {})
 		for thread in list(self.p._READING.values()):
 			thread.join()
+		for thread in list(self.p._SCANNING.values()):
+			thread.join()
 
 	def rows(self):
 		"""The rows of the panel by key, the folders read."""
@@ -131,7 +133,7 @@ class Panel(unittest.TestCase):
 		with mock.patch.dict(os.environ, GIT_DIR="/elsewhere", GIT_WORK_TREE="/elsewhere"):
 			self.assertEqual(self.p.read_repository(str(self.one)), ("ok", DATE))
 		call = self.calls()[-1]
-		self.assertEqual(call["args"], ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-c", "log.showSignature=false", "log","-1", "--format=%cI"])
+		self.assertEqual(call["args"], ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-c", "log.showSignature=false", "log","-1", "--format=%cI %H"])
 		self.assertEqual((call["cwd"], call["alone"], call["stdin"]), (str(self.one), True, ""))
 		self.assertEqual(call["env"], {"LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0"})
 		for answer, status in ((dict(rc=128, err="fatal: your current branch 'main' does not have any commits yet"), "no commits"),
@@ -213,7 +215,8 @@ class Panel(unittest.TestCase):
 		rows = self.api("GET", "/panels/projects")["rows"]
 		self.assertEqual([r["key"] for r in rows], ["home", "one", "two", "listed"])
 		stamp = hashlib.sha256(self.text.encode()).hexdigest()
-		self.assertEqual(rows[1], dict(key="one", name="First", path=str(self.one), status="ok", date=DATE, git="read-only", stamp=stamp))
+		self.assertEqual(rows[1], dict(key="one", name="First", path=str(self.one), status="ok", date=DATE, git="read-only", stamp=stamp,
+		                               archived=False, size=rows[1]["size"]))
 		self.assertEqual((rows[0]["name"], rows[0]["path"], rows[0]["status"], rows[0]["git"]), ("Home Name", F.PROJ, "no repository", "read-only"))
 		self.assertEqual((rows[2]["name"], rows[2]["git"]), ("two", "read-only"))
 		self.assertEqual((rows[3]["path"], rows[3]["status"], rows[3]["date"]), ("", "no repository", ""))
@@ -270,6 +273,62 @@ class Panel(unittest.TestCase):
 			self.assertEqual(self.rows()["home"]["git"], "commit")
 			self.switch("home", False)
 			self.assertEqual(self.config.read_bytes().decode(), changed.replace('"git": "commit"', '"git": "read-only"'))
+
+	def test_repository_switch(self):
+		"""The second extra repository has its own switch and the same protection as the project."""
+		text = self.text.replace('"name": "First"', '"name": "First", repos: [{path: "~/first"}, /* other */ {path: "~/second", git: "read-only"}]')
+		self.save(text)
+		rows = self.rows()
+		self.assertEqual(list(rows)[1:4], ["one", "one/0", "one/1"])
+		with mock.patch.dict(os.environ, SMK_AGENT_JOB="job"):
+			self.switch("one/1", True, 403)
+		self.switch("one/1", True)
+		self.assertEqual(self.config.read_bytes(), text.replace('git: "read-only"', 'git: "commit"').encode())
+		self.switch("one/0", True)
+		self.assertEqual([r["git"] for r in self.rows().values()][1:4], ["read-only", "commit", "commit"])
+
+	def test_archive(self):
+		"""The same GitHub answer marks the row and refuses a switch and a commit."""
+		from smk.session import git_commit
+		gh = self.tmp / "bin" / "gh"
+		gh.write_text('#!%s\nimport sys\nassert sys.argv[1:] == ["repo","view","demo/maps","--json","isArchived"]\nprint(\'{"isArchived":true}\')\n' % sys.executable)
+		gh.chmod(0o755)
+		self.addCleanup(gh.unlink)
+		(self.one / ".git/config").write_text('[remote "origin"]\nurl = git@github.com:demo/maps.git\n')
+		self.assertEqual(self.p.registry.github_repository(self.one), "demo/maps")
+		(self.one / ".git/config").write_text('[remote "origin"]\nurl = https://alice@github.com/demo/maps.git\n')
+		self.assertIn("archived", self.switch("one", True, 422)["message"])
+		with self.assertRaisesRegex(git_commit.KitError, "demo/maps is archived"):
+			git_commit._check_archive(str(self.one))
+		row = self.rows()["one"]
+		self.assertEqual((row["archived"], row["status"], row["date"]), (True, "ok", DATE))
+
+	def test_without_gh(self):
+		"""An unavailable CLI leaves the project switch usable."""
+		from smk.session import git_commit
+		(self.one / ".git/config").write_text('[remote "origin"]\nurl = https://github.com/demo/atlas.git\n')
+		with mock.patch.dict(os.environ, PATH=str(self.tmp / "bin")):
+			git_commit._check_archive(str(self.one))
+			self.assertFalse(self.rows()["one"]["archived"])
+			self.switch("one", True)
+
+	def test_repository_size(self):
+		"""The scan includes .git, counts a hard link once and leaves link targets alone."""
+		root = self.tmp / "size"
+		store = root / ".git"
+		store.mkdir(parents=True)
+		blob = store / "blob"
+		blob.write_bytes(b"x" * 8192)
+		os.link(blob, root / "copy")
+		link = root / "outside"
+		link.symlink_to(self.one)
+		alias = self.tmp / "checkout"
+		alias.symlink_to(root)
+		root = alias
+		self.assertIsNone(self.p._size(str(root), "a"))
+		if worker := self.p._SCANNING.get(str(root)):
+			worker.join()
+		self.assertEqual(self.p._size(str(root), "a"), sum(p.lstat().st_blocks * 512 for p in (root.resolve(), store, blob, link)))
 
 	def test_message_and_mode(self):
 		"""The reply names project and value, the file keeps its permission bits and the next snapshot is fresh."""
@@ -490,7 +549,7 @@ class Page(unittest.TestCase):
 		assets = Path(tkit.kit_dir()) / "assets" / "v2"
 		page, app = (assets / "index.html").read_text(encoding="utf-8"), (assets / "app.js").read_text(encoding="utf-8")
 		for text in ("""<div data-panel="projects" :class="panelClass('projects')" x-show="!isHidden('projects')">""", "SMK commits and pushes here",
-		             """:checked="r.git === 'commit'" :disabled="busy || !!machineKey || r.git === 'deny' || !r.path" @change="setCommit(r, $el)\"""",
+		             """:checked="!r.archived && r.git === 'commit'" :disabled="busy || !!machineKey || r.archived || r.git === 'deny' || !r.path" @change="setCommit(r, $el)\"""",
 		             "d('projects')?.rows || []", "openModal('panel', { pid: 'projects' })"):
 			self.assertIn(text, page)
 		for text in ("box.checked = row.git === 'commit';", "this.askConfirm('Commit and push', 'SMK will commit and push in ' + row.name + ' (' + row.path + ').'",

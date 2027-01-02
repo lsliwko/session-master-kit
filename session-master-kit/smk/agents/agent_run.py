@@ -18,9 +18,8 @@ from smk.project import agent_env
 from smk.search import rg_ignore
 from smk.session import batching
 from smk.session import identity, locking, observations, processes, running
-from smk.agents import briefs, chain, launch, registry, results, status_files, test_changes, workdirs
+from smk.agents import brief_files, briefs, chain, launch, registry, results, status_files, test_changes, workdirs
 from smk.project import folders
-from smk.agents import brief_files
 from smk.providers import models as launch_modes
 from smk.session import detach, home, work_zone
 
@@ -260,7 +259,7 @@ def _launch_selection(opts, provider, brief, registered, kind):
 		line = M.BRIEF_MODEL_LINE.search(text)
 		if line:
 			model = line[1].split()[0]
-			if M.P.infer_provider_from_model(model) in (None, pid):
+			if provider.AGENT_OPT_IN or M.P.infer_provider_from_model(model) in (None, pid):
 				hint = M.BRIEF_EFFORT_LINE.match(text, line.end() + 1)
 				brief_model, brief_effort = model, hint[1] if hint else ""
 	requested = opts.model or launch.kind_tier(kind, M.CONFIG)
@@ -554,8 +553,9 @@ def _run(opts, queued=(), dry=False):
 	reviewing = context_of.is_review(kind)
 	if reviewing and not follow_up and review_run.BRIEF_LINE not in brief.decode("utf-8-sig", errors="replace"):
 		rules += review_run.BRIEF_LINE.encode("utf-8") + b"\n\n"
-	mail = mailbox.instructions(provider, opts.job) if rules else b""	# names the job: after the standing text and the brief
+	mail = mailbox.instructions(provider, opts.job, root) if rules else b""	# names the job: after the standing text and the brief
 	before = launch.check_quota(provider.NAME)
+	args = provider.agent_plan_args(args, before)
 	if dry:
 		return None
 	work.mkdir(parents=True, exist_ok=True)
@@ -598,7 +598,7 @@ def _run(opts, queued=(), dry=False):
 	if M.PROJECTS:
 		env["SESSION_MASTER_PROJECT_ID"] = key
 	named = [str(located(status))] if status else []
-	named += brief_files.writable_files(assignment.decode("utf-8-sig", errors="replace"), str(root), str(work), opts.job)
+	named += provider.agent_writable_files(assignment.decode("utf-8-sig", errors="replace"), str(root), str(work), opts.job, brief_files.writable_files)
 	named = list(dict.fromkeys(named + list((previous or {}).get("may_write") or ())))	# a follow-up adds to what the first brief named
 	env.update({work_zone.WORK_ENV: str(work), work_zone.FILES_ENV: os.pathsep.join(named)})
 	folder = str(M.PROJECTS.folder(key) if M.PROJECTS else M.REPO)
@@ -987,7 +987,7 @@ def _main(argv):
 	parser.add_argument("--workspace", action="store_true", help="require the Codex workspace sandbox")
 	parser.add_argument("--runs-log", type=Path, help="also append each run to this JSONL file")
 	parser.add_argument("--provider-arg", action="append", default=[], help="one additional provider argument")
-	parser.add_argument("--provider", help="gpt (default), gemini, kimi or claude; claude runs `claude -p` on the account's own login")
+	parser.add_argument("--provider", help="gpt (default), gemini, copilot, kimi or claude; claude runs `claude -p` on the account's own login")
 	parser.add_argument("--model")
 	parser.add_argument("--effort")
 	parser.add_argument("--context-reason", metavar="TEXT", help="why a review gets less than the largest window")

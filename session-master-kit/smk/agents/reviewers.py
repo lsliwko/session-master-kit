@@ -1,5 +1,5 @@
 """Which providers may run reviews: the "Use for reviews" tick of each provider (`provider_rules.<provider>.use_for_reviews` of the
-general settings). With every provider ticked nothing is restricted; a provider that is off in the Providers settings never reviews."""
+general settings). Copilot joins automatic selection through that tick. A provider that is off in the Providers settings never reviews."""
 import re
 import sys
 from smk.base.binding import for_master
@@ -19,13 +19,15 @@ def agent_providers(P=None):
 	return [p.NAME for p in (P or _home().P).iter_providers() if p.AGENT_STARTUP in ("header", "response")]
 
 
-def ticked(provider, settings, config):
-	"""The tick of PROVIDER. Nothing saved: ticked; with the older `reviews.prefer_codex: true` only gpt is."""
+def ticked(provider, settings, config, *, explicit=False):
+	"""A saved tick wins. With no saved tick, Copilot requires explicit selection."""
 	rules = settings.get("provider_rules")
 	rule = rules.get(provider) if isinstance(rules, dict) else None
 	value = rule.get("use_for_reviews") if isinstance(rule, dict) else None
 	if isinstance(value, bool):
 		return value
+	if provider == "copilot" and not explicit:
+		return False
 	reviews = config.get("reviews") if isinstance(config, dict) else None
 	return provider == "gpt" or not (isinstance(reviews, dict) and reviews.get("prefer_codex") is True)
 
@@ -39,7 +41,8 @@ def enabled(settings, master=None, P=None):
 	if not master:
 		from smk.session import master_lock
 		master = (master_lock.read_lock() or {}).get("provider") or P.env_provider_hint()
-	return [master if master in P.PROVIDERS else P.DEFAULT_PROVIDER]
+	name = master if master in P.PROVIDERS else P.DEFAULT_PROVIDER
+	return [] if P.get_provider(name).AGENT_OPT_IN else [name]
 
 
 def _settings():
@@ -47,12 +50,16 @@ def _settings():
 	return home.P.saved_settings(home.STATE, home.CONFIG)
 
 
-def reviewers(settings=None, config=None, master=None, P=None):
-	"""-> None while every provider is ticked, else the providers that may run reviews: ticked and enabled (can be empty)."""
+def reviewers(settings=None, config=None, master=None, P=None, *, explicit=False):
+	"""-> None when unrestricted, else the enabled reviewers. Explicit selection still respects saved ticks."""
 	settings = _settings() if settings is None else settings
 	config = _home().CONFIG if config is None else config
 	names = agent_providers(P)
-	chosen = [p for p in names if ticked(p, settings, config)]
+	chosen = [p for p in names if ticked(p, settings, config, explicit=True)]
+	if not explicit and "copilot" in chosen:
+		on = enabled(settings, master, P)
+		if "copilot" in on:
+			return [p for p in chosen if p in on and ticked(p, settings, config)]
 	if chosen == names:
 		return None
 	on = enabled(settings, master, P)
@@ -81,15 +88,20 @@ def check(kind, provider, model=None):
 	from smk.base.flat import submod
 	home = _home()
 	from smk.agents import agent_context
+	host = home.P.get_provider(provider)
+	if host and host.AGENT_OPT_IN:
+		settings = _settings()
+		if settings.get("follow_master_only", True) or provider not in (settings.get("enabled_providers") or []):
+			raise ValueError("%s: enable delegation in the Providers settings first" % provider)
 	if not for_master(agent_context, submod).is_review(kind):
 		return
-	allowed = reviewers()
+	allowed = reviewers(explicit=True)
 	if allowed is None:
 		return
 	if provider not in allowed:
 		raise ValueError(refusal(provider, allowed))
 	own = home.P.model_tiers(home.CONFIG, _settings()).get(provider, {}).values()
-	other = home.P.infer_provider_from_model(model) if model and model not in own else None
+	other = home.P.infer_provider_from_model(model) if model and model not in own and not (host and host.AGENT_OPT_IN) else None
 	if other and other not in allowed:
 		raise ValueError("model %s: %s" % (model, refusal(other, allowed)))
 

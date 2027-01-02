@@ -120,11 +120,20 @@ def cmd_scaffold(name, a):
 
 
 def cmd_kit_check(name, a):
-	"""kit-check: name the kit files that differ from the install; exit 1 when there is one."""
-	if a:
-		sys.exit("usage: master.py kit-check")
+	"""Report changed kit files or repeat the installer's self-test without installing."""
 	from smk.install import install_check as install_check_module
 	install_check = for_master(install_check_module, _submod)
+	if a == ["--self-test"]:
+		from smk.install import installer
+		failed = install_check.run(home.KIT_DIR, installer.kit_payload(home.KIT_DIR), limit=600)
+		for check, reason in failed:
+			print("self-test: %s: %s" % (check, reason), file=sys.stderr)
+		if failed:
+			sys.exit(1)
+		print("self-test: the installed kit works")
+		return
+	if a:
+		sys.exit("usage: master.py kit-check [--self-test]")
 	found = install_check.differences(home.KIT_DIR)
 	if found is None:
 		why = install_check.record_mismatch(home.KIT_DIR)

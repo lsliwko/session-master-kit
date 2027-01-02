@@ -367,8 +367,12 @@ def temp_folder(path):
 
 def temp_name(path, sequence=None):
 	"""Each caller can keep its own sequence of project-local temporary names."""
-	return "%s.tmp.%d.%d.%d" % (os.path.join(temp_folder(path), os.path.basename(path)), os.getpid(), int(time.time() * 1e6),
-	                           next(_SEQ if sequence is None else sequence))
+	folder = temp_folder(path)
+	suffix = ".tmp.%d.%d.%d" % (os.getpid(), int(time.time() * 1e6), next(_SEQ if sequence is None else sequence))
+	tmp = os.path.join(folder, os.path.basename(path) + suffix)
+	if PC.is_windows() and len(tmp.encode("utf-16-le", "surrogatepass")) >= 520:	# MAX_PATH includes the terminating zero
+		return os.path.join(folder, "smk" + suffix)
+	return tmp
 
 
 def write_file(path, data, fsync=True, replace=None, mode=0o666, *, stage=False, installer_temp=None):

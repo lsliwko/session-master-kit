@@ -176,9 +176,13 @@ def quota_snapshot(provider):
 def check_quota(provider):
 	"""Use the same live, cached and manual quota signals as the dashboard."""
 	quota = quota_snapshot(provider)
+	host = home.P.get_provider(provider)
+	if host.agent_quota_advisory(quota.get("source")):
+		print(f"agent-run: {provider}: {host.QUOTA_HINT}", file=sys.stderr)
+		return host.worker_quota(quota)
 	if quota.get("status") == "login_required":
 		raise ValueError(f"{provider}: {quota['detail']}")
-	refusal = home.P.get_provider(provider).agent_quota_refusal(quota)
+	refusal = host.agent_quota_refusal(quota)
 	if refusal:
 		raise QuotaRefused(refusal)
 	remaining = quota.get("remaining_pct")

@@ -49,6 +49,7 @@ SHELLS = {
 	"codex exec_command": lambda c: event("PreToolUse", turn_id="1", tool_name="exec_command", tool_input={"cmd": c}),
 	"codex without a turn": lambda c: event("PreToolUse", tool_name="exec_command", tool_input={"cmd": c}),
 	"copilot": lambda c: {"toolName": "bash", "toolArgs": json.dumps({"command": c})},
+	"copilot windows": lambda c: {"toolName": "powershell", "toolArgs": json.dumps({"command": c})},
 	"cursor": lambda c: event("beforeShellExecution", command=c),
 	"cursor terminal": lambda c: event("preToolUse", cursor_version="1", tool_name="run_terminal_cmd", tool_input={"command": c}),
 	"cline": lambda c: event("PreToolUse", tool_name="execute_command", tool_input={"command": c}),

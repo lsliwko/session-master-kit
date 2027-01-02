@@ -357,10 +357,20 @@ class Reviewers(unittest.TestCase):
 	def tick(self, **values):
 		self.settings["provider_rules"] = {name: {"use_for_reviews": value} for name, value in values.items()}
 
-	def test_nothing_set_restricts_nothing(self):
-		"""Every provider ticked: no restriction, also for a provider that is off."""
+	def test_nothing_saved_keeps_copilot_out_of_auto_selection(self):
 		self.assertIsNone(self.reviewers.reviewers())
 		self.reviewers.check("review", "gemini")
+		with self.assertRaisesRegex(ValueError, "enable delegation"):
+			self.reviewers.check("code", "copilot")
+		self.settings["enabled_providers"].append("copilot")
+		self.assertEqual(self.reviewers.reviewers(), ["claude", "gpt"])
+		self.reviewers.check("review", "copilot")
+		self.settings["enabled_providers"] = ["copilot"]
+		self.tick(copilot=True)
+		self.assertEqual(self.reviewers.reviewers(), ["copilot"])
+		self.settings["enabled_providers"] += ["claude", "gpt"]
+		self.tick(claude=False, gpt=False, copilot=True)
+		self.assertEqual(self.reviewers.reviewers(), ["copilot"])
 
 	def test_older_setting_ticks_only_gpt_until_a_tick_is_saved(self):
 		self.config["reviews"] = {"prefer_codex": True}

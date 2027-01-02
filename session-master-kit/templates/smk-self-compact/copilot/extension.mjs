@@ -1,7 +1,7 @@
 // kit file: "name": "smk-self-compact"
 // Copilot CLI extension of the session-master kit: when an answer of the main agent ends with the exact last line
 // [[compact now]] and the kit agrees (master.py self-compact), the session compacts itself and gets one nudge.
-import { joinSession } from "@github/copilot-sdk/extension";
+import { joinSession } from "@microsoft/copilot-sdk/extension";
 import { execFile } from "node:child_process";
 
 const session = await joinSession({});
@@ -15,12 +15,12 @@ const requested = (text) => text.trimEnd().split("\n").at(-1).trim() === "[[comp
 
 const kit = (extra) => new Promise((resolve, reject) => {
   const args = ["-I", "session-master-kit/master.py", "self-compact", "--provider", "copilot", "--session", session.sessionId, ...extra];
-  const run = (python, next) => execFile(python, args, { cwd: process.cwd() }, (error, stdout) => {
+  const run = (python, next) => execFile(python, python === "py" ? ["-3", ...args] : args, { cwd: process.cwd() }, (error, stdout) => {
     if (error && error.code === "ENOENT" && next) next();
     else if (error) reject(error);
     else resolve(JSON.parse(stdout));
   });
-  run("python3", () => run("python"));
+  run("python3", () => run("python", process.platform === "win32" ? () => run("py") : undefined));
 });
 
 session.on("assistant.message", (event) => {

@@ -1160,6 +1160,11 @@ def open_desktop_path(path, *, directory):
 
 # ---- spawn / kill ----
 
+def low_priority_kwargs():
+	"""Start a below-normal priority child without a console window on Windows."""
+	return {"creationflags": getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
 def detach_kwargs():
 	"""Popen kwargs that detach the child from this process/terminal."""
 	if is_windows():
@@ -1870,6 +1875,20 @@ def clone_or_raise(src, dst):
 		raise OSError(e, os.strerror(e), src)
 
 
+def allocated_bytes(path, info):
+	"""Allocated blocks on Unix, compressed size including sparse file savings on Windows."""
+	if hasattr(info, "st_blocks"):
+		return info.st_blocks * 512
+	if not stat.S_ISREG(info.st_mode):
+		return 0
+	import ctypes
+	high = ctypes.c_uint32()
+	low = ctypes.windll.kernel32.GetCompressedFileSizeW(path, ctypes.byref(high)) & 0xffffffff
+	if low == 0xffffffff and ctypes.windll.kernel32.GetLastError():
+		return 0
+	return high.value << 32 | low
+
+
 _PRIVATE_SIZE = []	# the C library of macOS, loaded once
 
 
@@ -1980,14 +1999,16 @@ def text_kwargs():
 	return {"encoding": "utf-8", "errors": "replace"}
 
 
-def lower_priority():
-	"""Lower the scheduling priority of this process where the OS has os.nice; no-op elsewhere. Returns True when applied."""
+def lower_priority(*, strict=False):
+	"""Lower process priority where os.nice exists. Return True when applied. In strict mode propagate a failed call."""
 	if not hasattr(os, "nice"):
 		return False
 	try:
 		os.nice(19)
 		return True
 	except OSError:
+		if strict:
+			raise
 		return False
 
 

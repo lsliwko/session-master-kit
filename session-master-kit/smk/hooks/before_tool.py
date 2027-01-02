@@ -231,10 +231,41 @@ def _git_calls(commands):
 	return out
 
 
+def _repository_places():
+	"""A separate lookup for Git writes only, including a home without registered projects."""
+	roots = {}
+	projects = home.PROJECTS.rows if home.PROJECTS else {}
+	for key, row in {**projects, "home": home.CONFIG}.items():
+		entries = row.get("repos", [])
+		if not isinstance(entries, list):
+			raise KitError("repos must be a list for " + key)
+		for i, entry in enumerate(entries):
+			roots[key, i] = os.path.normcase(registry_paths.repository_path(home.PROJECT, entry))
+	return registry_paths.Places(roots)
+
+
 def _project_git(caller, commands):
 	"""Why one of COMMANDS may not run git in the project that it works in or names a path of, else None."""
+	extra = None
 	for command, words, reads, _ in _git_calls(commands):
 		paths = [command.cwd or "/"] + [shell_commands.joined(command.cwd, w.split("=", 1)[-1]) or "/" for w in words]
+		if not reads:
+			try:
+				extra = extra or _repository_places()
+			except KitError as error:
+				return "git policy: %s" % error
+			if extra.keys:
+				cwd, args = command.cwd, iter(words)
+				for word in args:
+					if word.startswith("-C"):
+						cwd = shell_commands.joined(cwd, word[2:] or next(args, ""))
+						if cwd:
+							paths.append(cwd)
+				for path in paths:
+					if owner := extra.holder(path):
+						return "git policy for %s: direct writes to further repositories are not allowed" % owner[0]
+		if not home.PROJECTS:
+			continue
 		for key in sorted({home.PROJECTS.on_disk(p) for p in paths} - {None}):
 			if (key != "home" or caller.key not in (None, "home")) and (home.PROJECTS.rows[key].get("git") == "deny" or not reads):
 				return "git policy for %s (`git %s` is not allowed here)" % (key, next((w for w in words if not w.startswith("-") and "/" not in w), ""))
@@ -529,7 +560,7 @@ def _git_values(text):
 	try:
 		data = config_mod.json5_loads(text.lstrip("\ufeff"))
 		return data.get("git_write_repos"), data.get("guard_whitelist"), {(k, name): v[name] for k, v in [("", data), *(data.get("projects") or {}).items()] if isinstance(v, dict)
-		                                     for name in ("git", "finish_steps") if name in v}
+		                                     for name in ("git", "repos", "finish_steps") if name in v}
 	except Exception:
 		return None
 
@@ -645,7 +676,7 @@ def _tool_restriction(data, agent, listed=False):
 	checked = write_places.is_agent(data)
 	cmd = inp.get("command", "").replace("\0", "") if tool == "Bash" else ""
 	master = not checked and _is_master(data)
-	commands = shell_commands.read(cmd, common._hook_cwd(data), os.environ) if cmd and (checked or master or home.PROJECTS) else []
+	commands = shell_commands.read(cmd, common._hook_cwd(data), os.environ) if cmd and (checked or master or home.PROJECTS or home.CONFIG.get("repos")) else []
 	if checked and end_by_name.refused(data, commands):
 		return "BLOCKED (agent): " + end_by_name.REASON
 	writes = write_places.shell_writes(commands)
@@ -700,6 +731,9 @@ def _tool_restriction(data, agent, listed=False):
 		if checked and (write_places.names_code(ran, "git-setting", cwd) or write_places.names_code(ran, "projects_panel", cwd)):
 			return "BLOCKED (agent): only the user can change the git setting, in the dashboard. Ask for it with master.py post."
 		home_cmd = text
+		if not home.PROJECTS and "repos" in home.CONFIG and not listed:
+			if reason := _project_git(None, commands):
+				return "BLOCKED: " + reason
 		if home.PROJECTS:
 			away = []
 			deny, reason = _project_shell(caller, text, commands, writes, away)

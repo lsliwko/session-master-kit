@@ -4,19 +4,21 @@ import collections
 import contextlib
 import fnmatch
 import glob
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 from smk.ledger import access
 from smk.base import platform_compat as PC
 from smk.base.errors import KitError
 from smk.base.flat import submod as _submod
-from smk.project import names, settings
+from smk.project import names, registry, settings
 from smk.session import git_gate, home, locking
 
 DEFAULT_BRANCH = "main"
@@ -40,6 +42,51 @@ SECRETS = (
 _USER_VARIABLES = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME",
                    "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
 NO_DOWNLOAD = {"GIT_NO_LAZY_FETCH": "1"}
+_ARCHIVES = {}	# GitHub owner/name -> (archived, next check, pending thread)
+_ARCHIVE_LOCK = threading.Lock()
+
+
+def _read_archive(name):
+	"""Only an explicit positive answer from the optional GitHub CLI blocks a commit."""
+	result = False
+	try:
+		gh = shutil.which("gh")
+		if gh:
+			done = subprocess.run([gh, "repo", "view", name, "--json", "isArchived"], timeout=5, stdin=subprocess.DEVNULL,
+			                      capture_output=True, env=dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1",
+			                                                    GH_NO_UPDATE_NOTIFIER="1"), **PC.detach_kwargs())
+			if done.returncode == 0:
+				result = json.loads(done.stdout)["isArchived"] is True
+	except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+		pass
+	finally:
+		with _ARCHIVE_LOCK:
+			_ARCHIVES[name.casefold()] = result, time.monotonic() + 3600, None
+
+
+def archived(name, *, wait=False):
+	"""Share the hourly check across clones. A commit or a settings write waits for an outstanding answer."""
+	if not name:
+		return False
+	key = name.casefold()
+	with _ARCHIVE_LOCK:
+		value, until, worker = _ARCHIVES.get(key, (False, 0, None))
+		if worker is None and time.monotonic() >= until:
+			worker = threading.Thread(target=_read_archive, args=(name,), daemon=True)
+			_ARCHIVES[key] = value, until, worker
+			worker.start()
+	if worker and wait:
+		worker.join(6)
+		with _ARCHIVE_LOCK:
+			return _ARCHIVES[key][0]
+	return value
+
+
+def _check_archive(folder):
+	"""Refuse before running the project check or staging any file."""
+	name = registry.github_repository(folder)
+	if archived(name, wait=True):
+		raise KitError("git-commit: %s is archived on GitHub and cannot accept commits." % name)
 
 
 def _environment(keep=()):
@@ -140,6 +187,26 @@ def _project(name):
 	if key != "home" and not (home.PROJECTS and key in home.PROJECTS.rows):
 		raise KitError("git-commit: unknown project: " + str(name))
 	return key
+
+
+def _repository(key, name):
+	"""Folder and independent policy of the project itself or one unambiguous extra repository."""
+	if name is None:
+		return (home.PROJECT if key == "home" else home.PROJECTS.folder(key)), policy(key)
+	project = home.CONFIG if key == "home" else home.PROJECTS.rows[key]
+	entries = project.get("repos", [])
+	if not isinstance(entries, list):
+		raise KitError("git-commit: expected a list of repos for " + key)
+	choices = [(registry.repository_path(home.PROJECT, e), e) for e in entries]
+	matches = [(path, e) for path, e in choices if os.path.basename(path) == name and name]
+	if len(matches) != 1:
+		raise KitError("git-commit: %s repository %r for %s. Repositories: %s" % (
+			"ambiguous" if matches else "unknown", name, key, ", ".join(p for p, _ in choices) or "(none)"))
+	path, entry = matches[0]
+	projects = home.PROJECTS.places() if home.PROJECTS else registry.Places({"home": registry.canonical(home.PROJECT)})
+	if projects.at(os.path.normcase(path)):
+		raise KitError("git-commit: %s is a project folder. Use --project without --repo." % path)
+	return path, settings.checked("git", entry.get("git"), "%s.%s." % (key, name))
 
 
 def _title(number, key):
@@ -448,25 +515,29 @@ def _record(number, key, row):
 		print("git-commit: WARNING: the run is not in the log: %s" % error)
 
 
-def run(number, project, message, paths, dry_run=False, with_earlier=False):
+def run(number, project, message, paths, dry_run=False, with_earlier=False, repo_name=None):
 	"""Check, commit and push PATHS of PROJECT for task NUMBER; raises KitError with the reason when it stops."""
 	row = dict(commit=None, files=0, result="refused")
+	if repo_name is not None:
+		row["repo"] = repo_name
 	os.makedirs(home.STATE, exist_ok=True)
 	key = project or "home"
 	try:
 		_claimed()
 		key = _project(project)
-		if policy(key) != "commit":
-			raise KitError('git-commit: the "git" setting of %s is not "commit"' % key)
+		folder, mode = _repository(key, repo_name)
+		if mode != "commit":
+			raise KitError('git-commit: the "git" setting of %s is not "commit"' % (key if repo_name is None else folder))
 		title = _title(number, key)
 		if not paths:
 			raise KitError("git-commit: name at least one path after --")
 		if message is not None and not message.strip():
 			raise KitError("git-commit: the message is empty")
 		message = message if message is not None else "T%d: %s" % (number, title)
-		repo = _Repository(home.PROJECT if key == "home" else home.PROJECTS.folder(key))
+		repo = _Repository(folder)
+		_check_archive(folder)
 		repo.set_light()
-		if not dry_run:
+		if not dry_run and repo_name is None:
 			_project_check(key, repo)	# may take long: everything about the repository is read after it
 		with open(os.path.join(home.STATE, LOCK), "a+") as lock:
 			locking.lock_ex(lock)	# one run at a time

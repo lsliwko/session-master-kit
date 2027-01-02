@@ -371,7 +371,7 @@ class Routes(unittest.TestCase):
 		with F.changed_files({path: None}):
 			initial = settings._read_general_settings()[key]
 			both = lambda short, long=None: {"short": short, "long": long or short}
-			self.assertEqual(initial, {pid: {"gpt": both("native_fresh", "process"), "claude": both("process")}.get(pid, both("auto")) for pid in shared.P.PROVIDERS})
+			self.assertEqual(initial, {pid: {"gpt": both("native_fresh", "process"), "claude": both("process"), "copilot": both("process")}.get(pid, both("auto")) for pid in shared.P.PROVIDERS})
 			panel = self.call("GET", "/panels/providers")
 			self.assertEqual(panel["settings"][key], initial)
 			native = {"gpt": ["native_fresh", "native_inherited"], "claude": ["native_fresh"]}

@@ -410,10 +410,21 @@ def commit_files(words, folder):
 	if not args or args[0] not in ("add", "commit"):
 		return None
 	verb, rest = args[0], args[1:]
-	root = git(where, "rev-parse", "--show-toplevel").strip()
+	try:
+		root = git(where, "rev-parse", "--show-toplevel").strip()
+	except FileNotFoundError:
+		print("project_checks: Git is unavailable. Cannot preview files for git %s." % verb, file=sys.stderr)
+		return None
+	except OSError:
+		print("project_checks: Cannot identify the Git work tree for git %s. Check the working folder." % verb, file=sys.stderr)
+		return None
 	if verb == "add":
 		rest = [w for w in rest if w not in ("-p", "--patch", "-i", "--interactive", "-e", "--edit")]
-		lines = git(where, "add", "--dry-run", *rest).splitlines()
+		try:
+			lines = git(where, "add", "--dry-run", *rest).splitlines()
+		except OSError:
+			print("project_checks: git add preview failed in %r. Check the path %r." % (where, rest[-1] if rest else "."), file=sys.stderr)
+			return None
 		return root, [m[1] for m in (re.match(r"(?:add|remove) '(.*)'$", line) for line in lines) if m], False
 	changed = git(root, "diff", "--cached", "--name-only", "--no-renames").splitlines()
 	if any(w == "--all" or re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", w) for w in rest):

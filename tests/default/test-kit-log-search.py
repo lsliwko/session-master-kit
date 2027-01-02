@@ -125,9 +125,21 @@ class Exclusions(Base):
 			f.write(json.dumps({"type": "session_meta", "payload": {"cwd": self.vault}}) + "\n")
 			f.write(json.dumps({"type": "event_msg", "timestamp": at(0), "payload": {"type": "item_completed", "item": {
 				"type": "UserMessage", "content": [{"type": "text", "text": "hidden-codex line"}]}}}) + "\n")
+		copilot_home = self.home + "/custom-copilot"
+		for name, cwd, prompt in (("public", self.cwd, "copilot question"), ("hidden", self.vault, "hidden-copilot line")):
+			dirpath = f"{copilot_home}/session-state/{name}"
+			os.makedirs(dirpath)
+			with open(dirpath + "/events.jsonl", "w") as f:
+				for kind, data in (("session.start", {"context": {"cwd": cwd}}),
+				                   ("user.message", {"content": prompt, "transformedContent": "hidden-hook"}),
+				                   ("user.message", {"content": "hidden-correction", "delivery": "queued"}),
+				                   ("tool.execution_start", {"toolName": "powershell", "toolCallId": "p", "arguments": {"command": "check"}}),
+				                   ("tool.execution_complete", {"toolCallId": "p", "shellExecution": {"exitCode": 2}}),
+				                   ("assistant.message", {"phase": "final_answer", "content": "copilot answer"})):
+					f.write(json.dumps({"type": kind, "timestamp": at(0), "data": data}) + "\n")
 		self.settings(exclude_projects=["vault"], exclude_topics=["zebradeal"])
-		self.run_tool("index")
-		self.assertEqual(self.texts(), ["Q2 answer: open answer", "plain line"])
+		self.run_tool("index", COPILOT_HOME=copilot_home)
+		self.assertEqual(self.texts(), ["$ check\nExit code 2", "Q2 answer: open answer", "copilot answer", "copilot question", "plain line"])
 		data = self.stored()
 		for word in (b"hidden-", b"zebradeal", b"vaultproj", self.vault.encode() + b"/"):
 			self.assertNotIn(word, data, word)

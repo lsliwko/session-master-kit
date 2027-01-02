@@ -707,11 +707,19 @@ def _auth_error(*parts):
 	return any(_AUTH_ERROR.search(str(part)) for part in parts if part)
 
 
+def _saved_login(provider, source):
+	"""Use the same account check when reading and when comparing under the file lock."""
+	if source and P.provider(provider) and P.provider(provider).agent_quota_advisory(source, saved=True):
+		return None
+	return source
+
+
 def _login_source(state_dir, provider):
 	"""Return the source of the last unresolved sign-in failure, independent of the quota cache TTL."""
 	if not state_dir:
 		return None
-	return PC.state_files().read_json(os.path.join(state_dir, "provider-login-errors.json"), default={}, kind=dict).get(provider)
+	source = PC.state_files().read_json(os.path.join(state_dir, "provider-login-errors.json"), default={}, kind=dict).get(provider)
+	return _saved_login(provider, source)
 
 
 def login_warning(state_dir, provider):
@@ -724,7 +732,7 @@ def _update_login_source(state_dir, provider, expected, failed):
 	"""Change only the refusal observed before probing. A missed write cannot confirm recovery."""
 	def update(errors):
 		"""Check the provider again under the file lock."""
-		if errors.get(provider) != expected:
+		if _saved_login(provider, errors.get(provider)) != expected:
 			raise OSError("the saved login failure changed during the check")
 		if failed:
 			errors[provider] = failed
@@ -760,6 +768,8 @@ def retire_probe(state_dir, config, provider):
 	previous = PC.state_files().read_json(path, default={}, kind=dict).get("fetched_at")
 	now = time.time()
 	probe = pobj.quota_live(_QUOTA, state_dir, config, now, force_refresh=True)
+	# Worker token probes always run live and never write the shared display cache.
+	live_worker = (probe or {}).get("source") == "github-cli-worker"
 	if probe is None:
 		probe, _ = pobj.quota_native(_QUOTA, state_dir, config, now, force_refresh=True)
 	snapshot = PC.state_files().read_json(path, default={}, kind=dict)
@@ -767,8 +777,8 @@ def retire_probe(state_dir, config, provider):
 		matches = snapshot.get("probe") == probe
 	else:
 		matches = snapshot.get("source") == (probe or {}).get("source") == "claude-usage"
-	if (not probe or not probe.get("source") or probe.get("status") == "login_required" or not matches
-	        or snapshot.get("error") or previous == now or snapshot.get("fetched_at") != now):
+	fresh_cache = matches and not snapshot.get("error") and previous != now and snapshot.get("fetched_at") == now
+	if not probe or not probe.get("source") or probe.get("status") == "login_required" or not (live_worker or fresh_cache):
 		return False, f"{prov}: no fresh account reading. The custom probe failure remains in effect."
 	try:
 		_update_login_source(state_dir, prov, "probe-cmd", None)
@@ -915,7 +925,8 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 			with open(os.path.join(state_dir, pobj.QUOTA_CACHE[0]), encoding="utf-8") as f:
 				cache = json.load(f)
 			last = cache["probe"]
-			if (not cache.get("error") and cache["fetched_at"] <= now_ts < (_parse_iso_epoch(last["resets_at"]) or 0)
+			if (isinstance(last, dict) and not cache.get("error") and not pobj.agent_quota_advisory(last.get("source"), saved=True)
+			        and cache["fetched_at"] <= now_ts < (_parse_iso_epoch(last["resets_at"]) or 0)
 			        and last["remaining_pct"] <= thresholds["block_below_pct"]):
 				probe = dict(last, window=last.get("window", ""), source=last.get("source", "cache"), detail=last.get("detail", ""))
 		except (OSError, ValueError, KeyError, TypeError):
@@ -939,7 +950,7 @@ def probe_provider_quota(provider, state_dir=None, config=None, general_settings
 	if blocked == "probe-cmd" and not command:
 		probe["detail"] = f"Custom quota command missing. Restore it or run `provider_quota.py retire-probe {prov}`."
 	failed = probe["source"] if probe and probe.get("status") == "login_required" else None
-	if state_dir and failed != blocked:
+	if state_dir and _saved_login(prov, failed) != blocked:
 		try:
 			_update_login_source(state_dir, prov, blocked, failed)
 		except OSError:
@@ -1064,9 +1075,14 @@ def cached_order(state, config, settings, master=None, backends=None, now=None, 
 	if pool is None:
 		pool = [p for p in settings.get("enabled_providers") or [] if p in P.PROVIDERS]
 		if settings.get("follow_master_only", True) or not pool:
+			if master in P.PROVIDERS and P.get_provider(master).AGENT_OPT_IN:
+				if notes is not None:
+					notes.append(f"{master}: enable delegation in the Providers settings first")
+				return [], {}
 			pool = [master]
 	with cache_only_here():
 		quotas = probe_all_providers(state, config or {}, settings, now=now, providers=pool)
+	quotas = {pid: P.get_provider(pid).worker_quota(q) for pid, q in quotas.items()}
 	usable = []
 	for pid in dict.fromkeys(pool):
 		q = quotas.get(pid, {})
@@ -1141,6 +1157,8 @@ def provider_usable(provider, state_dir=None, config=None, general_settings=None
 		master = str(master_provider or "").strip().lower()
 		if master not in P.PROVIDERS:
 			master = P.env_provider_hint() or P.DEFAULT_PROVIDER
+		if P.get_provider(prov).AGENT_OPT_IN:
+			return False, f"{prov}: enable delegation in the Providers settings first"
 		if prov != master:
 			return False, f"{prov} is not allowed for sessions and agents (the Providers settings follow the master provider {master} only)"
 	elif prov not in listed:
@@ -1156,6 +1174,8 @@ def provider_usable(provider, state_dir=None, config=None, general_settings=None
 			warning = login_warning(state_dir, prov)	# a saved sign-in or probe block needs no usage figures
 			if warning:
 				return False, f"{prov}: {warning}"
+	if isinstance(quota, dict) and P.get_provider(prov).agent_quota_advisory(quota.get("source")):
+		return True, ""
 	if isinstance(quota, dict) and quota.get("status") == "login_required":
 		return False, f"{prov}: {quota['detail']}"
 	if isinstance(quota, dict) and quota.get("status") == "exhausted" and (quota.get("thresholds") or DEFAULT_THRESHOLDS).get("skip_exhausted", True):
@@ -1170,12 +1190,13 @@ def check_delegation(provider, state_dir=None, config=None, general_settings=Non
 	"""Evaluate whether delegating work to PROVIDER is advisable given current quota & thresholds."""
 	prov = str(provider or "").strip().lower()
 	all_q = probe_all_providers(state_dir=state_dir, config=config, general_settings=general_settings, now=now, force_refresh=force_refresh)
+	all_q = {pid: P.get_provider(pid).worker_quota(q) for pid, q in all_q.items()}
 	if prov not in all_q:
 		return {"allowed": False, "provider": prov, "status": "unknown", "reason": f"unknown provider: {prov}", "alternatives": [], "ranked_providers": []}
 	q = all_q[prov]
 	th = q["thresholds"]
 	# 10.8.1: without an enabled list only providers that are installed here (CLI / config dir, local server answering) are suggested
-	full_pool = [p for p in (enabled_providers or [x for x in P.provider_ids() if x == prov or _provider_present(x)]) if p in all_q]
+	full_pool = [p for p in (enabled_providers or [x for x in P.provider_ids() if x == prov or _provider_present(x) and not P.get_provider(x).AGENT_OPT_IN]) if p in all_q]
 	ranked_all = rank_providers_by_quota([p for p in full_pool if all_q[p]["status"] != "login_required"], all_q)
 	pool = [p for p in ranked_all if p != prov]
 	alts = [p for p in pool if all_q[p]["status"] in ("ok", "unknown")]

@@ -242,9 +242,9 @@ def queue_repeat(job, brief, tasks, provider, model, project, root):
 		start["review"] = True
 		if len(tasks) > 1:
 			start["tasks"] = list(tasks)
-		allowed = reviewers.reviewers()
+		allowed = reviewers.reviewers(explicit=True)
 		if allowed is not None and provider not in allowed:	# unticked since the first start
-			start["providers"] = allowed or [provider]
+			start["providers"] = reviewers.reviewers() or [provider]
 			start["options"] = {"kind": "review"}
 		row = _row("agent", job, tasks[0], start, 0, project if home.PROJECTS else None)
 		name = start["providers"][0]

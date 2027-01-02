@@ -25,8 +25,8 @@ kit-folder file wins per key), see INSTRUCTIONS.md.
 	"git-gate": """  python3 -I session-master-kit/master.py git-gate open [--for commit|push|both] [--minutes N]
                                                # claimed master only, one plain home Git command (default commit, 5 minutes). Both permits either once. Not with "git": "commit": there git-commit is the way.""",
 	"perf": """  python3 -I session-master-kit/master.py perf [--days N] [--json]   # speed log of the dashboard: per panel median, 95th percentile, longest and time-outs, the page's first load and refresh, server load, each day and kit version of the last 14 days (--days N: period of the first part, default 1); off: "dashboard": {"perf_log": false}; warning post when a refresh stays over "dashboard": {"perf_warn_seconds": 5} (0 = no warnings)""",
-	"git-commit": """  python3 -I session-master-kit/master.py git-commit --task N [--project KEY] [--message TEXT] [--dry-run] [--with-earlier] -- PATH...
-                                               # claimed master only, project with "git": "commit": commit exactly PATH... and push. --dry-run shows what would happen.""",
+	"git-commit": """  python3 -I session-master-kit/master.py git-commit --task N [--project KEY] [--repo NAME] [--message TEXT] [--dry-run] [--with-earlier] -- PATH...
+                                               # claimed master only, repository with "git": "commit". --repo selects an extra repository by folder name. --dry-run shows what would happen.""",
 	"write-allow": """  python3 -I session-master-kit/master.py write-allow [PATH "REASON" [--hours 24] | PATH --remove] [--project KEY]
                                                # claimed master only: agents may write PATH, outside docs, tools and the code folders, because the user asked for it; no arguments = list""",
 	"post": """  python3 -I session-master-kit/master.py post --from NAME "TEXT"   # durable copy of a report/question for the master; prints master name""",
@@ -267,7 +267,8 @@ python3 -I session-master-kit/master.py gate --person NAME         # started by 
                                                # exit 1 = failed, previous version back; 3 = incomplete
                                                # general tools come with it: session-master-kit/tools/README.md""",
 	"scaffold": """python3 -I session-master-kit/master.py scaffold [--project KEY] [--dry-run]   # create the missing starter files of docs/ and tools/ (home, or a registered project); an existing file is never changed; install runs it for the installed project, claim names what is missing""",
-	"kit-check": """python3 -I session-master-kit/master.py kit-check | kit-restore PATH ... | --all [--dry-run]   # name kit files changed, missing or added since the install; put originals back (a changed file is saved in the kit's side folder first); own behaviour belongs in a plugin""",
+	"kit-check": """python3 -I session-master-kit/master.py kit-check --self-test   # rerun the installation checks with a ten-minute limit
+python3 -I session-master-kit/master.py kit-check | kit-restore PATH ... | --all [--dry-run]   # name kit files changed, missing or added since the install; put originals back (a changed file is saved in the kit's side folder first); own behaviour belongs in a plugin""",
 	"migrate": """python3 -I session-master-kit/master.py migrate [--from DIR] [--update-settings] [--dry-run]   # 10.0.0: move an older install (tools/session-master/ or
                                                # a forked folder) here: plugins, briefs, config; thin forwarders at the old paths""",
 	"text-4": """Works on macOS, Linux and Windows (Python 3.12+, stdlib only; an older python3 starts the command again with a 3.12+ one); all OS differences are in platform_compat.py.

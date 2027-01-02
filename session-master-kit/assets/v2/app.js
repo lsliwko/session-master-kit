@@ -1706,7 +1706,7 @@ document.addEventListener('alpine:init', function () {
               const rows = (await api('GET', '/panels/projects')).rows, now = rows.find(r => r.key === row.key);
               this.showProjects(rows);
               // Only the stamp was old: the project is as the author saw it, so the click is sent once more.
-              if (!now || now.git !== row.git || now.path !== row.path || now.stamp === row.stamp) throw e;
+              if (!now || now.archived || now.git !== row.git || now.path !== row.path || now.stamp === row.stamp) throw e;
               data = await post(now.stamp);
             }
             this.toast(data.message || 'Saved');

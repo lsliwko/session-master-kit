@@ -511,7 +511,7 @@ def cli_path(name):
 def provider_choice(state, config=None):
 	"""Return the provider ids the Providers settings explicitly choose, or None when they are untouched (master-only default).
 
-	Untouched means every installed CLI is a candidate; once the settings hold a list (follow_master_only false), a provider that is
+	Untouched skips providers requiring opt-in. Once the settings hold a list (follow_master_only false), a provider that is
 	not in it is switched off for the helper.
 	"""
 	P = _providers()
@@ -545,7 +545,8 @@ def backend_list(cfg, state, config=None, rank=True):
 		names = [n for n in explicit if n in HTTP_BACKENDS or cli_path(n)]
 	else:
 		choice = provider_choice(state, config)
-		names = [n for n in BACKEND_ORDER if n in HTTP_BACKENDS or (cli_path(n) and (choice is None or n in choice)
+		names = [n for n in BACKEND_ORDER if n in HTTP_BACKENDS or (cli_path(n)
+		         and (n in choice if choice is not None else not _providers().get_provider(n).AGENT_OPT_IN)
 		         and not (CLI_SPECS[n].get("free_only") and not is_free_model(backend_model(cfg, n), n)))]
 	return _quota_order(names, state, config, explicit and explicit != "auto") if rank else names
 
@@ -855,7 +856,7 @@ def backend_status(cfg, state, config=None):
 				path = path or PC.find_program(b, prov.BIN_DIRS)
 		d = {"name": name, "installed": bool(path), "path": path, "headless": headless,
 		     "enabled": name in (cfg.get("backends") or []) or not cfg.get("backends") and (cfg["enabled"] if name in HTTP_BACKENDS else
-		                (choice is None or name in choice) if headless else name in (choice or ())),
+		                (name in choice if choice is not None else not P.get_provider(name).AGENT_OPT_IN) if headless else name in (choice or ())),
 		     "order": chosen.index(name) + 1 if name in chosen else None, "last_ms": last.get(name)}
 		if headless:
 			m = backend_model(cfg, name)

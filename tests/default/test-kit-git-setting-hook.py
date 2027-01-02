@@ -65,6 +65,7 @@ class Hook(unittest.TestCase):
 		on = dict(old_string='"read-only"', new_string='"commit"')
 		for tool, inp in (("Edit", on), ("Edit", dict(old_string='"deny"', new_string='"commit"')),
 		                  ("Edit", dict(old_string='"y": {}', new_string='"y": {"git": "commit"}')),
+		                  ("Edit", dict(old_string='"y": {}', new_string='"y": {"repos": [{"path": "/tmp/r", "git": "commit"}]}')),
 		                  ("Edit", dict(old_string="1", new_string='1, "git": "commit"', replace_all=True)),
 		                  ("MultiEdit", dict(edits=[dict(old_string='"a": 1', new_string='"a": 2'), on])),
 		                  ("Write", dict(content=text.replace("read-only", "commit"))), ("Write", dict(content="{ broken"))):

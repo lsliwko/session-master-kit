@@ -113,7 +113,7 @@ def main(argv):
 	if name not in served.HOOKS:
 		sys.stderr.write("SMK hooks: unknown hook %s\n" % name)
 		return 0
-	if body_file == "-":	# the launcher could not write a temp file (disk full): the input is still on stdin
+	if body_file == "-":	# hook.cmd or a POSIX launcher without a temporary file
 		stdin = sys.stdin.buffer.read()
 	else:
 		with open(body_file, "rb") as f:
@@ -146,8 +146,21 @@ def main(argv):
 		sys.stdout.buffer.write(out)
 		sys.stderr.buffer.write(err)
 		return rc
+	if os.environ.get("COPILOT_HOOK_DIR") and name in ("session-hook", "main-context", "stop-hook", "event-hook"):
+		# These Copilot hooks need an immediate response or observation even without the server.
+		rc, out, err = _run_local(name, stdin)
+		sys.stdout.buffer.write(out)
+		sys.stderr.buffer.write(err)
+		return rc
 	if name in served.QUEUED:
-		env = {k: v for k, v in os.environ.items() if k in server_client._SECRET_OK or not server_client._SECRET.search(k)}
+		if home.PC.is_windows():
+			# The replay child needs the same home and state root to locate the kit's compiled files.
+			keys = ("SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SESSION_MASTER_STATE_ROOT",
+			        "SESSION_MASTER_PROJECT_ID", "SESSION_MASTER_PROVIDER", "SESSION_MASTER_PID",
+			        "SESSION_MASTER_SESSION_ID", "SMK_AGENT_JOB")
+			env = {k: os.environ[k] for k in keys if k in os.environ}
+		else:
+			env = {k: v for k, v in os.environ.items() if k in server_client._SECRET_OK or not server_client._SECRET.search(k)}
 		env["SESSION_MASTER_PROJECT_DIR"] = home.PROJECT	# a server of another installation must not run it
 		path = server_client.queue(state, {"id": rid, "hook": name, "stdin": stdin.decode("latin-1"), "env": env, "cwd": os.getcwd(),
 		                                   "caller": os.getppid(), "sent": time.time()})

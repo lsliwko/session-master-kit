@@ -140,7 +140,7 @@ def agent_launch_mode(provider, settings, length="long"):
 		return mode
 	if provider == "gpt":
 		return "native_fresh" if length == "short" else "process"
-	return "process" if provider == "claude" else "auto"
+	return "process" if provider in ("claude", "copilot") else "auto"
 
 
 def agent_launch_modes(provider, settings):

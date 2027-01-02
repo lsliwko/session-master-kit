@@ -997,14 +997,15 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: 'projects' })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body p-0">
     <div class="list-group list-group-flush">
-      <template x-for="r in (d('projects')?.rows || [])" :key="r.key"><div class="list-group-item" :data-project="r.key">
+      <template x-for="r in (d('projects')?.rows || [])" :key="r.key"><div class="list-group-item" :class="{ 'ps-5': r.key.includes('/') }" :data-project="r.key">
         <div class="d-flex flex-wrap align-items-center gap-2">
-          <strong class="text-break me-auto" x-text="r.name"></strong>
-          <label class="form-check mb-0"><input class="form-check-input" type="checkbox" :checked="r.git === 'commit'" :disabled="busy || !!machineKey || r.git === 'deny' || !r.path" @change="setCommit(r, $el)">
+          <div class="text-break me-auto"><strong x-text="r.name"></strong>
+            <span class="badge bg-secondary-lt ms-1" title="Archived on GitHub" x-show="r.archived">archive</span></div>
+          <label class="form-check mb-0"><input class="form-check-input" type="checkbox" :checked="!r.archived && r.git === 'commit'" :disabled="busy || !!machineKey || r.archived || r.git === 'deny' || !r.path" @change="setCommit(r, $el)">
             <span class="form-check-label">SMK commits and pushes here</span></label>
         </div>
         <div class="small text-secondary text-break" x-text="r.path || 'No folder'"></div>
-        <div class="small" x-text="'Last commit: ' + (r.status === 'ok' ? fmtStart(r.date) : r.status === 'reading' ? 'reading…' : r.status)"></div>
+        <div class="small" x-text="'Last commit: ' + (r.status === 'ok' ? fmtStart(r.date) : r.status === 'reading' ? 'reading…' : r.status) + (!r.path || r.status === 'no repository' ? '' : r.size == null ? ', size: reading' : ', ' + fmtBytes(r.size) + ' on disk')"></div>
         <div class="small text-warning" x-show="r.git === 'deny'">Git is set to "deny" here; change it in the settings file.</div>
       </div></template>
     </div>
@@ -1614,7 +1615,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
             </div>
           </template>
         </div>
-        <div class="small text-secondary mt-1">These choices save immediately. Auto lets the host choose. Unavailable native modes use a separate process.</div>
+        <div class="small text-secondary mt-1">These choices save immediately. Auto lets the host choose. Unavailable native modes use a separate process. Resume the same agent only for short follow-ups and include the needed text in the follow-up. Start a fresh agent or separate process when the parent conversation is large.</div>
       </div>
       <p class="text-secondary">Top and deep require a linked task and a justification for registered briefs.</p>
       <div class="row g-3"><template x-for="[tier, use] in [['light','Scans, mechanical work'],['mid','Default coding'],['top','Master, complex coding'],['deep','Architecture, design']]" :key="tier">

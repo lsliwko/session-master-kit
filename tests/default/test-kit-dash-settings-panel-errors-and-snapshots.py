@@ -368,8 +368,12 @@ def tick(name, value):
 
 with F.changed_files({gpath: json.dumps({"enabled_providers": ["claude", "gpt"], "follow_master_only": False})}):
 	rows = catalog()
-	ok(rows["claude"]["use_for_reviews"] and rows["gpt"]["use_for_reviews"] and not rows["gpt"]["reviews_last"],
-	   "reviews: nothing saved, every provider is ticked")
+	from smk.agents import reviewers
+	from smk.dashboard import shared
+	ok(any(row["role"] == "review" for row in rows["copilot"]["limits"]) == ("copilot" in reviewers.agent_providers(shared.P)),
+	   "reviews: the Copilot context limit follows the reviewer pool")
+	ok(rows["claude"]["use_for_reviews"] and rows["gpt"]["use_for_reviews"] and not rows["gpt"]["reviews_last"] and not rows["copilot"]["use_for_reviews"],
+	   "reviews: Copilot stays out of automatic selection by default")
 	good, payload = tick("claude", False)
 	rows = catalog()
 	ok(good and rows["claude"]["use_for_reviews"] is False and rows["gpt"]["reviews_last"], "reviews: a tick is saved; the other is the last one", str(payload))
@@ -379,7 +383,7 @@ with F.changed_files({gpath: json.dumps({"enabled_providers": ["claude", "gpt"],
 	ok(not good and "stays ticked" in payload["error"] and catalog()["gpt"]["use_for_reviews"], "reviews: the last tick stays", str(payload))
 	good, payload = tick("gpt", "no")
 	ok(not good and "boolean" in payload["error"], "reviews: the tick is a boolean", str(payload))
-	for change in ({"enabled_providers": ["claude"]}, {"follow_master_only": True}, {"enabled_providers": ["claude"], "provider_rules": {"claude": {"instructions": "y"}}}):
+	for change in ({"enabled_providers": ["copilot"]}, {"enabled_providers": ["claude"]}, {"follow_master_only": True}, {"enabled_providers": ["claude"], "provider_rules": {"claude": {"instructions": "y"}}}):
 		good, payload = D._save_general_settings(**change)
 		ok(not good and "stays ticked" in payload["error"] and D._read_general_settings()["enabled_providers"] == ["claude", "gpt"],
 		   "reviews: the last ticked provider is not switched off", str((change, payload)))
@@ -419,7 +423,7 @@ with F.changed_files({gpath: json.dumps({"enabled_providers": ["claude", "gpt"],
 	from smk.jobqueue import starts
 	kinds = ("code,Review", "REVIEW", "review", "preview", "", None)
 	mixed = [{"kind": "agent", "state": "waiting", "state_dir": shared.M.STATE, "start": {"options": {"kind": kind}}} for kind in kinds]
-	with patch.object(starts.reviewers, "reviewers", lambda: []), patch.object(starts.reviewers, "refusal", lambda *a: "no"):
+	with patch.object(starts.reviewers, "reviewers", lambda **_: []), patch.object(starts.reviewers, "refusal", lambda *a: "no"):
 		held = sum(starts.review_block(job["start"], "gpt") is not None for job in mixed)
 	with patch.object(job_store, "load", lambda: {"jobs": mixed}):
 		ok(review_allowance.warning()["waiting"] == held == 3, "a job recorded without the review mark counts as the queue counts it", str(held))

@@ -588,7 +588,7 @@ def provider_block(name, lock, kind, cfg):
 	if not ok:
 		return why
 	left = seen.get("remaining_pct") if isinstance(seen, dict) else None
-	if left is not None and left <= cfg["min_quota_pct"]:
+	if left is not None and left <= cfg["min_quota_pct"] and not home.P.get_provider(name).agent_quota_advisory(seen.get("source")):
 		return "%s %g percent left, %g kept" % (name, left, cfg["min_quota_pct"])
 	return None
 
@@ -598,7 +598,7 @@ def review_block(start, name):
 	from smk.agents import agent_context
 	if not (start.get("review") or for_master(agent_context, submod).is_review(start["options"].get("kind"))):
 		return None
-	allowed = reviewers.reviewers()
+	allowed = reviewers.reviewers(explicit=True)
 	return None if allowed is None or name in allowed else reviewers.refusal(name, allowed)
 
 

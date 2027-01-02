@@ -11,7 +11,7 @@ system cannot do the job.
 | `plugins/master_orchestrate.py` | keeps the master session to delegation, `inline` can refuse long inline programs, `master-allow` is the urgent exception (PLUGINS.md 4.4.1); switched on in new projects | `plugins.master_orchestrate` | - |
 | `move-files.py` | moves files of a project and corrects the references to them; `undo` puts them back | none (`--root`, `--map`) | - |
 | `dedupe.py` | identical files become copy-on-write clones of one file; dry run unless `--write` | `dedupe.folders`, `dedupe.skip` | macOS with APFS |
-| `keep-awake.py` | keeps the computer awake for some hours | none | caffeinate, systemd-inhibit or PowerShell |
+| `keep-awake.py` | keeps the computer awake for some hours | none | caffeinate, systemd-inhibit or the Windows API via Python |
 | `ci-logs.py` | GitHub Actions results and logs, and waiting for the runs of a commit | `ci_repo` | network; `GH_TOKEN` for logs |
 
 ## Settings

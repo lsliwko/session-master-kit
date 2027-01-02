@@ -1,4 +1,5 @@
 """Metrics: stored usage rows of the transcripts and their cache."""
+from itertools import chain
 import json
 import os
 import re
@@ -237,9 +238,16 @@ def _store_usage_events(since):
 	             and isinstance(entry.get("path"), str) and "\0" not in entry["path"] and os.path.isabs(entry["path"]))
 	belongs = {}
 	events = []
+	jobs = reg.PC.state_files().read_json(os.path.join(shared.M.STATE, "procs.json"), default=[], kind=list)
+	stores = {}
+	for job in jobs:
+		run = job.get("agent_run") if isinstance(job, dict) else None
+		if isinstance(run, dict) and isinstance(run.get("provider"), str) and isinstance(run.get("work"), str) and os.path.isabs(run["work"]):
+			stores.setdefault(run.get("provider"), set()).add(run["work"])
 	for provider in reg.iter_providers():
 		seen = set()
-		for row in provider.usage_events(since):
+		managed = (provider.managed_usage(work, since) for work in stores.get(provider.NAME, ()))
+		for row in chain(provider.usage_events(since), chain.from_iterable(managed)):
 			mid, _stamp, sid, cwd = row[:4]
 			if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd):
 				continue

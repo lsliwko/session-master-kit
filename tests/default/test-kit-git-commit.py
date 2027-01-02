@@ -353,6 +353,27 @@ class FakeGit(Base):
 		self.assertEqual(self.calls("commit")[0]["cwd"], str(self.extra))
 		self.assertEqual(self.rows()[0]["project"], "extra")
 
+	def test_further_repository(self):
+		"""A real folder name selects one independent policy and keeps the project's task."""
+		root = Path(tkit.temp_dir("further-")).resolve()
+		self.write("new.txt", "x\n", root)
+		self.save(top=str(root))
+		entry = {"path": "$MORE"}
+		args = ("--project", "extra", "--repo", root.name, "--", "new.txt")
+		with mock.patch.dict(self.m.PROJECTS.rows["extra"], repos=[entry], git_check=["missing-check"]), mock.patch.dict(os.environ, MORE=str(root)):
+			self.refused('not "commit"', *args, task="2")
+			entry["git"] = "commit"
+			self.refused(root.name, "--project", "extra", "--repo", "unknown", "--", "new.txt", task="2")
+			with mock.patch.dict(self.m.PROJECTS.rows["extra"], repos=[entry, entry]):
+				self.refused("ambiguous", *args, task="2")
+			del os.environ["MORE"]
+			self.refused("MORE", *args, task="2")
+			os.environ["MORE"] = str(root)
+			with mock.patch.dict(self.m.PROJECTS.rows["extra"], git="read-only"):
+				self.assertIsNone(self.commit("--task", "2", *args)[0])
+			self.assertEqual((self.kinds(), {r["cwd"] for r in self.calls()}), (["add", "commit", "push"], {str(root)}))
+			self.assertEqual(self.rows()[-1]["repo"], root.name)
+
 	def test_name_of_the_project_and_done_task(self):
 		"""--project takes the listed name; a finished task counts; "t" before the number is accepted."""
 		self.write("new.txt", "x\n", self.extra)
@@ -1182,21 +1203,24 @@ class RealGit(Base):
 	def test_light_history(self):
 		"""light.history=true in a clone without file contents: exactly the named changes are committed, nothing is downloaded."""
 		self.git("config", "uploadpack.allowFilter", "true", cwd=self.remote)
-		shutil.rmtree(self.extra)
+		self.extra = Path(tkit.temp_dir("light-")).resolve()	# leave the project's own repository in place
+		self.stack.enter_context(mock.patch.dict(os.environ, LIGHT_ROOT=str(self.extra)))
+		self.stack.enter_context(mock.patch.dict(self.m.PROJECTS.rows["extra"], repos=[{"path": "$LIGHT_ROOT", "git": "commit"}]))
+		args = ("--task", "2", "--project", "extra", "--repo", self.extra.name, "--")
 		self.git("clone", "-q", "--filter=blob:none", "--no-checkout", self.remote.as_uri(), str(self.extra), cwd=self.remote)
 		self.git("reset", "-q", "--no-refresh")
 		self.git("config", "light.history", "true")
 		self.write(".gitignore", "*.log\n")	# there, unchanged, and its content not in the repository
 		self.git("config", "core.autocrlf", "input")
 		self.write("old.txt", "changed\r\n")
-		self.assertIn("would change the line ends of old.txt; its last version is not in this repository", self.run_command("old.txt")[0])
+		self.assertIn("would change the line ends of old.txt; its last version is not in this repository", self.commit(*args, "old.txt")[0])
 		self.write("old.txt", "changed\n")
 		self.write("new.txt", "new\n")
 		self.hook("post-commit", "cp new.txt late.txt; git add late.txt; git rm -q --cached new.txt\n")
 		self.hook("pre-push", 'case "$GIT_CONFIG_PARAMETERS" in *pack.window*) ;; *) exit 1 ;; esac\n')	# --no-thin is not enough for https
 		missing = lambda: sorted(r for r in self.git("rev-list", "--objects", "--all", "--missing=print").split() if r.startswith("?"))
 		self.assertEqual(len(absent := missing()), 3)
-		self.assertIsNone(self.run_command("gone.txt", "old.txt", "new.txt")[0])
+		self.assertIsNone(self.commit(*args, "gone.txt", "old.txt", "new.txt")[0])
 		self.assertEqual((missing(), self.pushed()), (absent, ["A\tnew.txt", "D\tgone.txt", "M\told.txt"]))
 		self.assertEqual(self.git("status", "--porcelain") + self.git("ls-files", "-v"), "R  new.txt -> late.txt\n?? new.txt\nH .gitignore\nH late.txt\nH old.txt\n")
 

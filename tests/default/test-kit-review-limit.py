@@ -283,6 +283,11 @@ class Overrun(Temp):
 		self.assertEqual(self.state_of(limit=900), "limit")
 		self.rollout(self.tokens(1000), {"type": "compacted", "timestamp": "2026-01-01T00:00:01Z", "payload": {}})
 		self.assertEqual(self.state_of(), "compacted")
+		folder = self.root / "copilot-home" / "session-state" / SESSION
+		folder.mkdir(parents=True)
+		(folder / "events.jsonl").write_text('{"type":"session.start"}\n{"type":"session.compaction_start"}\n{"type":"session.compaction_complete","data":{"success":false}}\n')
+		self.patch(P.get_provider("copilot"), "_worker_usage", lambda *_: {1: (0, 0, 0, "", "", 30, 0, 0, 0)})
+		self.assertEqual(self.state_of(provider="copilot", log=self.root / "copilot.log"), "clean")
 
 	def test_an_error_record_counts_and_read_text_does_not(self):
 		log = self.root / "claude.log"
@@ -505,6 +510,9 @@ class Queued(Temp):
 		self.patch(agent_job, "_hand_in", lambda row, files: added.append(row))
 		self.assertEqual(agent_job.queue_repeat("rev-a", str(brief), [1], "gpt", "m", "home", str(self.root)), "")
 		self.assertEqual(added[0]["start"]["options"], {"kind": "review", "model": "m"})
+		self.patch(agent_job.reviewers, "reviewers", lambda explicit=False: ["claude", "copilot"] if explicit else ["claude"])
+		self.assertEqual(agent_job.queue_repeat("rev-c", str(brief), [1], "gpt", "m", "home", str(self.root)), "")
+		self.assertEqual(added[-1]["start"]["providers"], ["claude"])
 		self.patch(starts, "live_lock", lambda: None)
 		self.assertIn("master", agent_job.queue_repeat("rev-b", str(brief), [1], "gpt", None, "home", str(self.root)))
 		self.assertIsNotNone(store)

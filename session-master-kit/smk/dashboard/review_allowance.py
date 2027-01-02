@@ -11,6 +11,8 @@ _UNDER_PCT = 2	# the launcher starts nothing at or under this
 
 def _empty(provider, quota):
 	"""True when the queue would keep a job from PROVIDER, or a launch be refused, for its allowance."""
+	if shared.P.get_provider(provider).agent_quota_advisory(quota.get("source")):
+		return False
 	skip = (quota.get("thresholds") or {}).get("skip_exhausted", True)	# off: what is left decides alone
 	if quota.get("status") == "exhausted" and skip or shared.P.get_provider(provider).agent_quota_refusal(quota):
 		return True

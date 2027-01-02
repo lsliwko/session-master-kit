@@ -1,5 +1,5 @@
-"""Hints of the Context window panel for optional developer tools that are not found, and their Apply button. The kit never needs and never
-runs these tools. The commands come from the fixed tables here; the page sends only a tool name and the token of the preview.
+"""Hints of the Context window panel for optional developer tools that are not found, and their Apply button.
+The commands come from the fixed tables here; the page sends only a tool name and the token of the preview.
 Linux commands need sudo: they are shown, never run."""
 import hashlib
 import os
@@ -23,6 +23,7 @@ TOOLS = {
 	"ugrep": ("ugrep: search inside archives and compressed files, and fuzzy search.", "https://github.com/Genivia/ugrep", "Genivia.ugrep"),
 	"ast-grep": ("ast-grep: search and change code by its structure.", "https://github.com/ast-grep/ast-grep", "ast-grep.ast-grep"),
 	"hyperfine": ("hyperfine: measures and compares the run times of commands.", "https://github.com/sharkdp/hyperfine", "sharkdp.hyperfine"),
+	"gh": ("GitHub CLI: checks whether a repository is archived on GitHub.", "https://cli.github.com/", "GitHub.cli"),
 }
 _PACKAGE = {"rg": "ripgrep"}	# package name where it differs from the command
 # Linux package manager -> (install command, tools it has no package for)

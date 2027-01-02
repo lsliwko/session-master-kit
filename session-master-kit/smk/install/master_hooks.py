@@ -100,6 +100,9 @@ def refresh(claim):
 			except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
 				result = "FAILED (%s)" % exc
 			rows.append("%s %s: %s" % (host, rel, result))
+			if host == "copilot" and installer.PC.is_windows():
+				rows.append("Windows Copilot hooks require CLI 1.0.52 or newer for native exec. "
+				            "Earlier versions skip these guards. Check copilot --version and /env before using tools.")
 		rows.append("Inspect these project settings and review hook trust in the host. Reload if required.")
 		rows.append("Run master.py hook-status for configuration, reported trust and recent execution. Supply --host-report FILE for saved host evidence.")
 	inbox.post("master-hooks", "\n".join(rows), to=owner["name"], quiet=True, owner=owner)
@@ -154,7 +157,7 @@ def _entries(settings, key):
 				raise ValueError("invalid hook list")
 			for hook in hooks:
 				if hook.get("type", "command") == "command":
-					yield event, group.get("matcher") or "", hook.get("bash") or hook.get("command")
+					yield event, group.get("matcher") or "", installer._hook_command(hook)
 
 
 def _covers(current, expected):

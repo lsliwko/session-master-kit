@@ -817,9 +817,17 @@ class Served(unittest.TestCase):
 		     mock.patch.object(client, "_send", return_value=(200, 0, b"", b"")) as send:
 			self.assertEqual(client.main(["hook", "request-client", str(self.state / "input")]), 0)
 			self.assertEqual(hook_calls.split_body(send.call_args.args[4]), (b"{}", dict(os.environ)))
+			places = dict(USERPROFILE=r"C:\Users\worker", HOMEDRIVE="C:", HOMEPATH=r"\Users\worker", SESSION_MASTER_STATE_ROOT=str(self.state))
+			with mock.patch.dict(os.environ, places), mock.patch.object(self.api.PC, "is_windows", return_value=True), mock.patch.object(server_client, "queue") as queue:
+				send.return_value = (400, None, b"", b"")
+				client.main(["post-hook", "request-queued", str(self.state / "input")])
+				saved = queue.call_args.args[1]["env"]
+				self.assertEqual(saved["SESSION_MASTER_PROJECT_ID"], "one")
+				self.assertEqual({k: saved[k] for k in places}, places)
+				self.assertNotIn("TEXT", saved)
 
 	def test_environment_of_the_other_launcher(self):
-		"""hook.cmd sends the output of `set`: used only when no line of it can be the rest of a value."""
+		"""Older launchers sent the output of `set` when no line could be the rest of a value."""
 		good = b"ProgramFiles(x86)=C:\\Program Files (x86)\r\nEMPTY=\r\nTEXT= a=b \r\nSESSION_MASTER_PROJECT_ID=one\r\n"
 		code, args = self.post(b"{}&" + good, X_SMK_Env_Bytes=str(len(good)))
 		self.assertEqual((code, args and args[:3]), (200, ("hook", b"{}", {"ProgramFiles(x86)": "C:\\Program Files (x86)", "EMPTY": "", "TEXT": " a=b ",
@@ -854,8 +862,8 @@ class Served(unittest.TestCase):
 		self.assertEqual(self.post(lines), (400, None))
 		self.assertEqual(self.post(hook_calls.join_body(b"{}", {"A": "1"}), X_SMK_Hook_Name=None, X_SMK_Hook="hook"), (400, None))
 		kit = self.home / "session-master-kit"
-		for name in ("hook.sh", "hook.cmd"):
-			self.assertIn('"%s: ' % hook_calls.NAME_HEADER, (kit / name).read_text(encoding="utf-8"), name)
+		self.assertIn('"%s: ' % hook_calls.NAME_HEADER, (kit / "hook.sh").read_text(encoding="utf-8"))
+		self.assertIn("served.NAME_HEADER: name", (kit / "smk/hooks/hook_client.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

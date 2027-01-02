@@ -22,11 +22,14 @@ import providers  # noqa: E402
 sys.path.pop(0)
 
 SESSION = "0211a7af-e029-41ed-9da0-61a4cbf524e3"
-PROGRAMS = dict(claude="claude", gpt="codex", gemini="agy", kimi="kimi")
+PROGRAMS = dict(claude="claude", gpt="codex", gemini="agy", kimi="kimi", copilot="copilot")
 REASON = "the change needs the strongest model for its design"
 FAKE = r'''
 import json, os, pathlib, sys
 args = sys.argv[1:]
+if pathlib.Path(sys.argv[0]).name == "gh":
+	print(json.dumps({"copilot_plan":"individual","quota_snapshots":{"premium_interactions":{"remaining":80,"entitlement":100}}}))
+	sys.exit()
 work = pathlib.Path(os.environ["SMK_AGENT_WORK"])
 name = pathlib.Path(sys.argv[0]).name
 sid = os.environ["FAKE_SESSION"]
@@ -38,6 +41,33 @@ if name == "codex":
 elif name == "claude":
 	print(json.dumps({"type": "result", "result": "report", "session_id": sid, "is_error": False,
 	                  "usage": {"input_tokens": 1, "output_tokens": 2}}))
+elif name == "copilot":
+	print("private-account", file=sys.stderr)
+	print(json.dumps({"type":"session.error","data":{"message":"private-account"}}))
+	os.environ.pop("SESSION_MASTER_WORK_ZONE", None)  # exercise the actual guard even in a temporary test project
+	home = pathlib.Path(os.environ["COPILOT_HOME"])
+	hooks = json.loads((home / "hooks/session-master.json").read_text())["hooks"]
+	import subprocess
+	def send(event, **fields):
+		cmd = hooks[event][0]
+		return subprocess.run([cmd["exec"], *cmd["args"]], input=json.dumps(dict(fields, sessionId=sid, cwd=os.getcwd())),
+		                      capture_output=True, text=True)
+	context = json.loads(send("sessionStart", source="resume" if "--resume" in args else "new").stdout)["additionalContext"]
+	assert "Do the job" in context and context.splitlines()[0] in args[-1]
+	sys.path.insert(0, str(pathlib.Path.cwd() / "session-master-kit"))
+	from smk.agents import mailbox
+	mailbox.send(mailbox.box_of(work), "read this update")
+	reply = send("postToolUse", toolName="view", toolArgs={"path": "brief.md"}, toolResult={"resultType": "success"})
+	assert "read this update" in json.loads(reply.stdout)["additionalContext"], reply.stdout
+	assert "deny" in send("preToolUse", toolName="apply_patch", toolArgs="*** Begin Patch\n*** Add File: outside.txt\n+bad\n*** End Patch\n").stdout
+	path = home / "session-state" / sid
+	path.mkdir(parents=True, exist_ok=True)
+	(path / "events.jsonl").touch()
+	with open(os.environ["FAKE_STATUS"], "a") as out:
+		out.write("STATUS: DONE\n")
+	print(json.dumps({"type":"assistant.message","data":{"model":"gpt-6-luna","content":"report"}}))
+	print(json.dumps({"type":"assistant.message","data":{"phase":"commentary","content":"aside"}}))
+	print(json.dumps({"type":"result","sessionId":sid,"exitCode":0}))
 elif name == "kimi":
 	print(json.dumps({"role": "assistant", "content": "report"}))
 	print(json.dumps({"role": "meta", "type": "session.resume_hint", "session_id": sid}))
@@ -72,7 +102,7 @@ class Contract(unittest.TestCase):
 					agents.append(provider.NAME)
 		self.assertEqual(sorted(agents), sorted(PROGRAMS), "a provider with agent jobs needs a fake program in this test")
 		defaults = {p: providers.get_provider(p).AGENT_DEFAULT_MINUTES for p in PROGRAMS}
-		self.assertEqual(defaults, dict(claude=None, gpt=None, gemini=180, kimi=60))
+		self.assertEqual(defaults, dict(claude=None, gpt=None, gemini=180, kimi=60, copilot=60))
 
 	def test_gemini_five_hour_window(self):
 		"""The short window refuses below 5% and only there."""
@@ -115,12 +145,12 @@ class Launch(unittest.TestCase):
 		                FAKE_SESSION=SESSION, KIMI_CODE_BASE_URL="https://example.invalid/coding/v1", AGY_BIN=str(self.bin / "agy"),
 		                HOME=str(self.root.parent), USERPROFILE=str(self.root.parent),
 		                PATH=str(self.bin) + os.pathsep + str(Path(sys.executable).parent))
-		for program in PROGRAMS.values():
+		for program in (*PROGRAMS.values(), "gh"):
 			path = self.bin / program
 			path.write_bytes(("#!/usr/bin/env python3\n" + FAKE).encode())
 			PC.apply_mode(str(path), 0o755)
 			path.with_suffix(".cmd").write_bytes(f'@"{sys.executable}" -I "%~dp0{program}" %*\r\n'.encode())
-		self.config({})
+		self.config({"general_settings": {"enabled_providers": list(PROGRAMS), "follow_master_only": False}})
 
 	def config(self, extra):
 		"""Write the kit config."""
@@ -134,7 +164,7 @@ class Launch(unittest.TestCase):
 	def start(self, job, provider, *args):
 		"""Start JOB with PROVIDER."""
 		self.env["FAKE_STATUS"] = str(self.root / (job + ".md"))
-		extra = ["--status", self.env["FAKE_STATUS"]] if provider == "gemini" else []
+		extra = ["--status", self.env["FAKE_STATUS"]] if provider in ("gemini", "copilot") else []
 		return self.run_job(job, self.brief, "--provider", provider, *extra, *args)
 
 	def work(self, job):
@@ -153,8 +183,17 @@ class Launch(unittest.TestCase):
 		for provider in PROGRAMS:
 			with self.subTest(provider):
 				job = "job-" + provider
+				if provider == "copilot":
+					(self.root / "a.py").touch()
+					(self.root / "b.py").touch()
+					self.brief.write_bytes(b"Do the job. Compare a.py with b.py and list the changes.\nWRITE: out.py\n")
 				first = self.start(job, provider)
 				self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+				if provider == "copilot":
+					self.assertEqual([v for v in self.argv(job) if v.startswith("--allow-tool=write(") and not v.endswith("/**)")],
+					                 [f"--allow-tool=write({(self.root / name).as_posix()})" for name in (job + ".md", "out.py")])
+					self.assertEqual((self.work(job) / "final.md").read_text(), "report")
+					self.assertNotIn("private-account", first.stderr + "".join(p.read_text() for p in self.work(job).glob("copilot*.log")))
 				self.assertNotIn(SESSION, " ".join(self.argv(job)))
 				prompt = (self.work(job) / "prompt.md").read_text(encoding="utf-8")
 				self.assertIn("# GROUND RULES", prompt)

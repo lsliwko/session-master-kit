@@ -88,6 +88,9 @@ ok(check._judge_hook("write-gate-hook.py", "{broken").startswith("invalid JSON")
 
 # ---- 10. the .smk/ folder of a first install that fails
 installer = M._submod("installer")
+with mock.patch.object(check, "LIMIT", -1), contextlib.redirect_stderr(io.StringIO()) as warning:
+	ok(installer.install_kit(str(HOME), report_hooks=False) == 0 and (HOME / "session-master-kit/master.py").is_file()
+	   and "kit-check --self-test" in warning.getvalue(), "an expired self-test keeps the install and gives the retry command")
 
 
 def first_install(name, code, data=(), had=False):

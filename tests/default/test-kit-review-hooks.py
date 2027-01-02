@@ -132,6 +132,8 @@ class Master(unittest.TestCase):
 			with open(inbox, "a", encoding="utf-8") as f:
 				f.write(json.dumps({"from": "b", "text": "STOP now", "urgent": True}) + "\n")
 			self.assertEqual(main_context.inbox_key(notice), before)
+			with mock.patch.object(stop.common, "_holds_master", return_value=True), mock.patch("smk.hooks.main_context.notices", return_value="changed policy"):
+				self.assertIn("changed policy", stop._stop_nudge_text({"_protocol": "copilot", "session_id": "B"}))
 		finally:
 			os.remove(inbox)
 

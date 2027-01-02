@@ -428,10 +428,12 @@ class Failure(HostCase):
 		spawn.assert_called_once()
 
 	def test_unreadable_copilot_settings(self):
-		"""Copilot settings that are broken or not an object count as not possible."""
+		"""Copilot settings that are invalid or disable extensions prevent self-compaction."""
 		for text in ("[]", "{"):
 			put(os.path.join(self.tmp, "copilot", "settings.json"), text)
 			self.assertRegex(COPILOT.self_compaction_problem(), "^not possible")
+		put(os.path.join(self.tmp, "copilot", "settings.json"), '{"experimental":true,"extensions":{"enabled":false}}')
+		self.assertIn("extensions are disabled", COPILOT.self_compaction_problem())
 
 
 class Kinds(HostCase):
@@ -654,7 +656,7 @@ setTimeout(() => { stop(); process.stdout.write(JSON.stringify([plugin.id, types
 	def extension(self, events, success=True, after=""):
 		"""Load the extension with a fake SDK, send the events and return its actions."""
 		source = (KIT / "templates/smk-self-compact/copilot/extension.mjs").read_text(encoding="utf-8")
-		put(os.path.join(self.tmp, "ext.mjs"), source.replace('"@github/copilot-sdk/extension"', '"./sdk.mjs"'))
+		put(os.path.join(self.tmp, "ext.mjs"), source.replace('"@microsoft/copilot-sdk/extension"', '"./sdk.mjs"'))
 		put(os.path.join(self.tmp, "sdk.mjs"), """
 export const seen = [], handlers = {};
 export const joinSession = async () => ({ sessionId: "c1", on: (n, f) => { handlers[n] = f; },

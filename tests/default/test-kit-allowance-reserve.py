@@ -97,6 +97,8 @@ class Reserve(unittest.TestCase):
 		with patch.dict(os.environ, self.env), patch.object(pq, "provider_usable", lambda *a, **k: (True, "")):
 			shipped = dict(follow_master_only=False, enabled_providers=["ollama", "claude"])	# no saved rating: ollama's own
 			self.assertEqual(pq.cached_order(str(self.state), {}, shipped, "claude", now=self.now)[0], ["claude", "ollama"])
+			self.assertEqual(pq.cached_order(str(self.state), {}, {}, "copilot", now=self.now)[0], [])
+			self.assertEqual(order("medium", enabled=["copilot"]), ["copilot"])
 
 	def test_route_and_designated_kind(self):
 		"""Code goes elsewhere at 13 percent; art may still use the reserved provider; the note says why."""

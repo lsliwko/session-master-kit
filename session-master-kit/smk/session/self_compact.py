@@ -177,7 +177,7 @@ def run(name, session_id):
 			_unlock(lock)
 
 
-def extension(name, session_id, tokens=None, done=False, failed=None):
+def extension(name, session_id, tokens=None, done=False, failed=None, notes_check=None):
 	"""The answers for a host extension that compacts itself: the plan before its call, or the outcome after it."""
 	if failed is not None:
 		_failed(session_id, "%s %s: not done: %s" % (name, session_id, failed))
@@ -192,10 +192,13 @@ def extension(name, session_id, tokens=None, done=False, failed=None):
 	if reason:
 		log("%s %s: skipped, %s" % (name, session_id, reason))
 		return {"compact": False, "reason": reason}
+	if notes_check and (reason := notes_check(prov, session_id)):
+		log("%s %s: skipped, %s" % (name, session_id, reason))
+		return {"compact": False, "reason": reason}
 	return {"compact": True, "nudge": NUDGE}
 
 
-def command(args):
+def command(args, notes_check=None):
 	"""self-compact --provider NAME --session ID [--tokens N | --done | --failed TEXT]: see the module text."""
 	opts, flags = {}, set()
 	it = iter(args)
@@ -217,6 +220,6 @@ def command(args):
 	if P.get_provider(name).SELF_COMPACT == "extension":
 		tokens = opts.get("--tokens", "")
 		print(json.dumps(extension(name, sid, int(tokens) if re.fullmatch("[0-9]{1,12}", tokens) else 0,
-		                           "--done" in flags, opts.get("--failed"))))
+		                           "--done" in flags, opts.get("--failed"), notes_check)))
 		return 0
 	return 0 if run(name, sid) else 1

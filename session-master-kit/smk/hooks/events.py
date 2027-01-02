@@ -1,5 +1,6 @@
 """Lifecycle events for plugins and compaction."""
 import json
+import re
 
 from smk.base.binding import for_master
 from smk.hooks import common
@@ -48,9 +49,20 @@ def event_hook():
 	ev = loader.HOOK_EVENT_NAMES.get(name)
 	if ev:
 		loader.plugin_hook_event(ev, data)
+	if proto == "copilot" and name == "SubagentStart":
+		agent = data.get("agent_id")
+		if isinstance(agent, str) and re.fullmatch(r"[\w.-]{1,128}", agent):
+			return P.emit_context_injection(proto, name,
+			       f"Before editing a shared file, claim it with `master.py lock-files {agent} PATH...`.")
 	if name == "SubagentStop":
 		try:
-			common._record_native_stop(data)
+			if proto == "copilot" and data.get("agent_id") and data.get("session_id"):
+				from smk.session import file_locks, processes
+				pid = processes.session_pid()
+				if pid:
+					file_locks.unlock_agent_files(data["agent_id"], data["session_id"], pid)
+			else:
+				common._record_native_stop(data)
 		except Exception:
 			pass
 	if name == "PreCompact" and not P.hook_agent_id(data):

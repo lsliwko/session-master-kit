@@ -124,11 +124,12 @@ class SessionStart(unittest.TestCase):
 			self.assertIn(MARK, out["hookSpecificOutput"]["additionalContext"])
 
 	def test_other_events_and_empty_answers(self):
-		"""Only the session-start answer of Copilot and Cursor has a format of its own; without a text nothing is printed."""
+		"""Copilot replies with top-level context across its native hooks. Cursor does so at startup only."""
 		providers = tkit.load("providers", root=str(self.home))
 		for protocol, key in (("copilot", "additionalContext"), ("cursor", "additional_context")):
-			for event, text, expected in (("UserPromptSubmit", "t", {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-			                              "additionalContext": "t"}}), ("SessionStart", "t", {key: "t"}), ("SessionStart", None, None)):
+			prompt = {"additionalContext": "t"} if protocol == "copilot" else {
+				"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "t"}}
+			for event, text, expected in (("UserPromptSubmit", "t", prompt), ("SessionStart", "t", {key: "t"}), ("SessionStart", None, None)):
 				with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
 					self.assertEqual(providers.emit_context_injection(protocol, event, text), 0)
 				self.assertEqual(json.loads(out.getvalue() or "null"), expected, (protocol, event, text))
@@ -179,9 +180,10 @@ class Folder(unittest.TestCase):
 		self.assertEqual(self.cwd(b"{}\x1eCD=/c\0\0"), "/c")
 
 	def test_hook_cmd(self):
-		"""hook.cmd sets PWD to its folder, once, before `set` writes the environment, and sends no folder header."""
+		"""hook.cmd sets PWD and sends stdin directly to the client without dumping the environment."""
 		text = Path(tkit.KIT, "hook.cmd").read_text(encoding="utf-8")
-		before = text[:text.index('set > "%_SMKT%.e"')]
+		before = text[:text.index('hook_client.py" "%_SMKN%" "%_SMKI%" -')]
+		self.assertNotRegex(text, r"(?im)^\s*set\s*>")
 		self.assertEqual(re.findall(r'(?im)^[ \t]*set[ \t]+("?PWD=.*?)[ \t]*$', before), ['"PWD=%CD%"'])
 		self.assertNotIn("-H \"X-SMK-Cwd", text)
 

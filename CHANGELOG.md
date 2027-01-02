@@ -1,31 +1,26 @@
 # Changelog
 
+## 15.19.0 - 2027-01-02
+
+- Run Copilot CLI agents now or put them in the queue. Enable Copilot in **Providers**, turn off **Master provider only**, and pass `--provider copilot` to `master.py agent-run` or `master.py queue agent`.
+- Let Copilot review changes automatically by turning on **Use for reviews** under **Model Limits**. To pick up a Copilot job where it left off, keep its work folder and run `master.py agent-run --follow-up JOB BRIEF`.
+- Set up Copilot CLI 1.0.52 or later on Windows from Command Prompt with `py -3 -I session-master-kit/installer.py setup "PROJECT" --provider copilot`. You can run setup from the extracted source ZIP without Git or administrator rights.
+- Manage commits to more than one Git repository per project. Add each extra repository under `repos` in the project settings, give it its own Git permissions and select it with `master.py git-commit --repo NAME`.
+- See how much disk space your repositories use in **Projects**. With the optional GitHub CLI (`gh`), the kit flags archived GitHub repositories and blocks commits to them.
+- Search Copilot CLI prompts, replies and failed commands with `log-search.py`. The same project and topic filters work for Copilot logs.
+- Copilot now gets kit notices at the start of a session and, in the main session, at the end of a turn. The kit saves handover notes before Copilot trims the conversation.
+- If installation checks run out of time, the kit keeps the installed files and lists the unfinished checks. Rerun them from the project folder with `python3 -I session-master-kit/master.py kit-check --self-test` (Windows: use `py -3`).
+
 ## 15.18.0 - 2027-01-01
 
-- Queue jobs obey `--only` even without `--why-only` and print a notice that points to `--prefer`.
-- After three memory evictions, a background job runs alone and fails with a master notification if evicted again.
-- Requeued jobs keep their original queue age.
-- Queue planning estimates time remaining for overruns from elapsed time and the job's time limit.
-- Code and document indexing report when another index run holds the database lock.
-- Recurring task recovery recognizes a task completed before the scheduler restarted.
-- Log search builds vectors in the background, resumes interrupted fills, and reports vector coverage.
-- `q-said` records or refuses chat answers using the configured ledger path.
-- `q-said` rejects chat answers sent before a title-only edit.
-- The JetBrains exclusion check resolves `$MODULE_DIR$` from each `.iml` file under `.idea/modules`.
-- Process registry reads reuse validated records while the registry file is unchanged on Unix.
-- Queue views reuse validated records while the queue contents are unchanged.
-- Gemini agents stop on quota exhaustion, report the reset time when available, and retain their work.
-- Use APFS file-sharing flags to allow compression of files held only by local snapshots.
-- Warn in Context when Windows NTFS or Linux Btrfs agent folders lack new-file compression, with a preview and Apply.
-- Group queue dependency suggestions for chain parts, retain per-part decision keys, and exclude planned and inactive-owner dependencies.
-- Check the README introduction against the public repository description in the integration pack.
-- The dashboard replies under load and sweeps waiting commands once a minute.
-- Reuse cached queue metrics and task replays for faster queue and daily plan reads.
-- Add Ignore for Context window warnings and Show again in the panel options.
-- Clear dashboard question drafts when a refresh confirms the answer was saved, even if the save reply arrives late or is lost.
-- Add work filters and token shares to the Token Usage panel.
-- Question replies retry one stale revision for unchanged prompts, confirm new prompts and clear outdated choices.
-- Keep local hook requests and dashboard probes off HTTP proxies.
+- See where your tokens go in **Token Usage**. Use **Work** to filter by coding tasks, reviews, research or other work, and see each category’s share for the selected period and provider.
+- Pin a queued job to specific machines with `--only`, even without `--why-only`. Use `--prefer` if the job may run elsewhere.
+- Background jobs stopped to free memory keep the time they’ve already waited. After three such stops, the job gets a machine to itself and the main session is notified if low memory stops it again.
+- Hide individual warnings with **Ignore** in **Context window**. Bring them back with **Show again** under **Panel options** → **Ignored warnings**.
+- On Windows NTFS and Linux Btrfs, **Context window** warns when new files in agent work folders lack compression. Where available, **Apply** previews the change and lets you enable compression for new files.
+- If the scheduler stops just after adding a recurring task, it can now find that task on restart even if you’ve already completed it.
+- With meaning-based log search enabled, `log-search.py stats` shows how many words are ready for that kind of search.
+- Code and document indexing now tell you when another run is already using the index.
 
 ## 15.17.0 - 2027-01-01
 

@@ -50,8 +50,8 @@ bad.write_bytes(b'{"hooks": {}, "hooks": []}')
 second = claim("two")
 updated = json.loads(codex.read_bytes())
 ok("refreshed" in second and "FAILED" in second and "duplicate JSON key" in second and
-   bad.read_bytes() == b'{"hooks": {}, "hooks": []}', "a broken host is reported and left intact without blocking another")
-ok(updated["hooks"]["Stop"] == original["hooks"]["Stop"] and updated["extra"] == "local" and
+   bad.read_bytes() == b'{"hooks": {}, "hooks": []}', "a broken host is reported and left intact without blocking another", second)
+ok(updated["hooks"].get("Stop") == original["hooks"]["Stop"] and updated["extra"] == "local" and
    updated["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["command"] == "keep-local" and
    updated["hooks"]["PreToolUse"][0]["hooks"][0] == dict(original["hooks"]["PreToolUse"][0]["hooks"][0], timeout=77),
    "missing and stale commands repaired, custom settings and options preserved")
@@ -85,6 +85,24 @@ for host, name in installer._HOOK_HOSTS.items():
 		ok(sum(cmd.endswith(" hook") for cmd in commands) == 1 and
 		   sum(cmd.endswith(" write-gate") for cmd in commands) == 1, "a broader matcher keeps one write gate")
 		ok(merge_file(fresh, kit, host, provider).startswith("unchanged"), "broader matcher stays stable")
+	if host == "copilot":
+		path = fresh / provider.hook_file(host)
+		settings = json.loads(path.read_bytes())
+		for event in ("userPromptSubmitted", "agentStop", "preCompact", "subagentStart", "subagentStop"):
+			del settings["hooks"][event]
+		if os.name == "nt":
+			for hook in settings["hooks"]["preToolUse"]:
+				hook["bash"] = "sh session-master-kit/hook.sh " + hook.pop("args")[-1]
+				del hook["exec"]
+		settings["hooks"]["sessionStart"].append({"type": "command", "bash": "keep-local"})
+		path.write_text(json.dumps(settings), encoding="utf-8")
+		ok(merge_file(fresh, kit, host, provider).startswith("refreshed"), "upgrade old Copilot hooks")
+		upgraded = json.loads(path.read_bytes())["hooks"]
+		managed = [h for group in upgraded.values() for h in group if h.get("bash") != "keep-local"]
+		ok(len(managed) == 11 and all((h.get("exec") == "cmd.exe" and h["args"][:-1] == ["/d", "/c", r"session-master-kit\hook.cmd"]
+		   and "powershell" not in h and "bash" not in h) if os.name == "nt" else "bash" in h for h in managed), "native Copilot launchers")
+		ok(upgraded["sessionStart"] == settings["hooks"]["sessionStart"] and len(upgraded) == 8,
+		   "upgrade preserves startup hooks and adds each missing event once")
 	report = hook_status(fresh, kit, Path(case.state), host)
 	ok(report["hosts"][0]["configured"] == "yes" and not report["warnings"], "diagnose " + host)
 sys.exit(bool(tkit.failures()))

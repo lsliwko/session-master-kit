@@ -62,8 +62,13 @@ class Contract(unittest.TestCase):
 				if provider.AGENT_MAIL != "hook":
 					self.assertEqual((args, provider.AGENT_MAIL_EVENTS), (["cli"], ()))
 					continue
-				self.assertNotEqual(args, ["cli"])
-				self.assertIn("the hook command", "".join(p.read_text() for p in box.iterdir()) + " ".join(args))
+				if provider.NAME == "copilot":  # command hooks in the private home, independent of the shell
+					provider._prepare_worker(PROJECT, {"COPILOT_HOME": str(box)}, box, box, None, box)
+					hooks = json.loads((box / "hooks/session-master.json").read_text())["hooks"]
+					self.assertEqual(hooks["postToolUse"][0]["args"][2], "postToolUse")
+				else:
+					self.assertNotEqual(args, ["cli"])
+					self.assertIn("the hook command", "".join(p.read_text() for p in box.iterdir()) + " ".join(args))
 				for event in provider.AGENT_MAIL_EVENTS:
 					out = io.StringIO()
 					with mock.patch("sys.stdout", out):
@@ -76,6 +81,10 @@ class Contract(unittest.TestCase):
 			self.assertIn('post --from j1 "QUESTION:', text)
 		self.assertIn("between two tool calls", texts["hook"])
 		self.assertNotIn("agent-mail", texts["hook"])
+		with mock.patch.object(mailbox.PC, "is_windows", return_value=True), mock.patch.object(sys, "executable", "D:/Python Dir/python.exe"), mock.patch.object(mailbox, "KIT_DIR", Path("C:/O'Neil/Kit Dir")):
+			command = "& 'D:/Python Dir/python.exe' -I 'C:/O''Neil/Kit Dir/master.py'"
+			text = mailbox.instructions(P.get_provider("copilot"), "j1", ".").decode().replace("\\", "/")
+			self.assertIn(command + " post --from j1", text)
 		self.assertIn("agent-mail", texts["mailbox"])
 		self.assertNotIn("message", texts[""].split("\n", 1)[1].split("To ask")[0])
 

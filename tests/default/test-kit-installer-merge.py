@@ -12,6 +12,7 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -127,7 +128,7 @@ inst.bind(SimpleNamespace(KIT_DIR=str(KIT)))
 old = root / ".gemini/settings.json"
 old.parent.mkdir()
 old.write_bytes(b'{"hooks": {}}')
-inst._sync_gemini_compaction_hooks(str(root))
+inst._sync_upgrade_hooks(str(root))
 ok(old.read_bytes() == b'{"hooks": {}}' and not backups(old), "sync leaves .gemini/settings.json alone")
 
 # Antigravity setup and upgrade both install the two PreInvocation hooks.
@@ -140,23 +141,37 @@ ok({inst._kit_hook_id(h["command"]) for h in fresh} == {("master.py", "prompt-ho
 original = {"session-master": {"PreInvocation": [dict(fresh[0], timeout=123), {"command": "custom"}]}, "other": 1}
 raw = json.dumps(original).encode()
 ag.write_bytes(raw)
-inst._sync_gemini_compaction_hooks(str(root), True)
+cop = root / ".github/hooks/session-master.json"
+cop.parent.mkdir(parents=True)
+guard = {"type": "command", "bash": "sh session-master-kit/hook.sh hook", "timeoutSec": 77}
+cop.write_bytes(json.dumps({"version": 1, "hooks": {"preToolUse": [guard, dict(guard, bash="custom", powershell="mine")]}}).encode())
+inst._sync_upgrade_hooks(str(root), True)
 ok(ag.read_bytes() == raw and not backups(ag), "Antigravity sync dry run is read-only")
-inst._sync_gemini_compaction_hooks(str(root))
+inst._sync_upgrade_hooks(str(root))
+guards = json.loads(cop.read_bytes())["hooks"]["preToolUse"]
+template = json.loads((KIT / "templates/hooks.copilot.example.json").read_bytes())
+with mock.patch.object(inst.PC, "is_windows", return_value=True):
+	mixed = inst._merge_hooks({"hooks": {"preToolUse": [dict(guard, powershell="local")]}}, template)
+	ok(mixed["hooks"]["preToolUse"][1] == {"type": "command", "powershell": "local", "timeoutSec": 77} and
+	   mixed == inst._merge_hooks(deepcopy(mixed), template), "preserve the Windows half of a mixed hook once")
+	win = inst._merge_hooks(json.loads(cop.read_bytes()), template)
+	ok(win == inst._merge_hooks(deepcopy(win), template) and win["hooks"]["preToolUse"][:2] == [
+	   {"type": "command", "exec": "cmd.exe", "args": ["/d", "/c", r"session-master-kit\hook.cmd", "hook"], "timeoutSec": 77},
+	   dict(guard, bash="custom", powershell="mine")], "native Windows command, no duplicates, local options kept")
 merged = json.loads(ag.read_bytes())
 ok(merged["session-master"]["PreInvocation"] == original["session-master"]["PreInvocation"] + [fresh[1]] and merged["other"] == 1,
    "Antigravity sync adds the context hook alongside the prompt and custom hooks")
 ok([inst._kit_hook_id(h["command"]) for h in merged["session-master"].get("SessionStart", [])] == [("master.py", "session-hook")],
    "Antigravity sync adds the SessionStart hook")
 installed = ag.read_bytes()
-inst._sync_gemini_compaction_hooks(str(root))
+inst._sync_upgrade_hooks(str(root))
 ok(ag.read_bytes() == installed and [b.read_bytes() for b in backups(ag)] == [raw],
    "Antigravity sync backs up the original once and is idempotent")
 stop = tmpl["session-master"]["Stop"]
 ok(merged["session-master"].get("Stop") == stop, "Antigravity sync adds the Stop hook once")
 ag.write_bytes(json.dumps({"session-master": {"Stop": [{"type": "command", "command": "my-stop"}]}}).encode())
 for _ in range(2):
-	inst._sync_gemini_compaction_hooks(str(root))
+	inst._sync_upgrade_hooks(str(root))
 ok([h["command"] for h in json.loads(ag.read_bytes())["session-master"]["Stop"]] == ["my-stop", stop[0]["command"]],
    "Antigravity sync keeps a Stop hook of the user and adds the kit's once")
 

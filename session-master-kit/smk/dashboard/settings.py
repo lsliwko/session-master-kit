@@ -117,10 +117,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 	cfg_efforts = shared.P.model_tier_efforts(shared.M.CONFIG, raw)
 	quotas = shared.PQ.probe_all_providers(state_dir=shared.M.STATE, config=shared.M.CONFIG, general_settings=raw, usage_stats=usage_stats,
 	                               measured_usage=usage_stats is not None) if shared.PQ is not None else {}
-	thresholds = (
-		shared.PQ.resolve_thresholds(config=shared.M.CONFIG, general_settings=raw)
-		if shared.PQ is not None else {}
-	)
+	thresholds = shared.PQ.resolve_thresholds(config=shared.M.CONFIG, general_settings=raw) if shared.PQ is not None else {}
 	quota_warnings = []
 	catalog = []
 	try:	# 10.8.1: one quality summary per snapshot (was re-read once per provider inside the loop)
@@ -157,7 +154,7 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 		}
 		if pid in native_providers:
 			q["store_usage"] = True
-		if pid in effective and q.get("status") in ("exhausted", "low", "login_required"):
+		if pid in effective and q.get("status") in ("exhausted", "low", "login_required") and not prov.agent_quota_advisory(q.get("source")):
 			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
 			skip = q["status"] == "login_required" or (q["status"] == "exhausted" and thresholds.get("skip_exhausted", True))
 			pct_s = f"{q['remaining_pct']:.0f}%" if q.get("remaining_pct") is not None else ""
@@ -172,9 +169,12 @@ def _read_general_settings(master_provider=None, usage_stats=None, native_provid
 			lbl = provider_limits._PROVIDER_LABELS.get(pid, pid)
 			quota_warnings.append(f"No local models installed for {lbl}" if model_discovery == "empty" else f"Model probe unavailable for {lbl}")
 		prule = merged_rules.get(pid) or {}
+		review_pool = reviewers.agent_providers(shared.P)
 		_limit_rows = provider_limits._role_limit_rows(pid, raw)
+		if pid == "copilot" and pid not in review_pool:
+			_limit_rows = [r for r in _limit_rows if r["role"] != "review"]
 		_ticks = {"provider_rules": merged_rules}
-		_reviewing = [p for p in reviewers.agent_providers(shared.P) if p in effective and reviewers.ticked(p, _ticks, shared.M.CONFIG)]
+		_reviewing = [p for p in review_pool if p in effective and reviewers.ticked(p, _ticks, shared.M.CONFIG)]
 		catalog.append({
 			"id": pid,
 			"label": provider_limits._PROVIDER_LABELS.get(pid, pid),
@@ -363,7 +363,7 @@ def _save_general_settings_locked(
 				clean.append(ps)
 		if not clean:
 			return False, {"error": "select at least one provider"}
-		is_default = (clean == [mp])
+		is_default = (clean == [mp] and not shared.P.get_provider(mp).AGENT_OPT_IN)
 		doc["follow_master_only"] = is_default
 		doc["enabled_providers"] = [] if is_default else clean
 	elif nudge_rows is _UNSET and merge_defaults and "follow_master_only" not in doc:
@@ -496,7 +496,7 @@ def _save_general_settings_locked(
 			if "use_for_reviews" in v:
 				cur_rules[pid]["use_for_reviews"] = v["use_for_reviews"]
 		doc["provider_rules"] = cur_rules
-	# a tick taken away (or a rule removed), or its provider switched off, must leave one enabled provider for reviews
+	# Keep one enabled provider eligible for automatic reviews.
 	unticked = any(v is None or v.get("use_for_reviews") is False for v in (provider_rules or {}).values())
 	switched = (enabled_providers is not None or follow_master_only is not None) and reviewers.reviewers(before, shared.M.CONFIG, mp, shared.P) != []
 	if (unticked or switched) and reviewers.reviewers(doc, shared.M.CONFIG, mp, shared.P) == []:

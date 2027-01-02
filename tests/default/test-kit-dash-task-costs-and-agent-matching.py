@@ -106,6 +106,11 @@ def test_master_context_is_not_an_agent_session():
 	mine = {"kind": "session", "session": "boss", "last_context": 77}
 	assert parts._context_part(live, [mine, agent], [], quick=True)[0]["last_tokens"] == 77
 	assert parts._context_part(live, [agent, mine], [], quick=True)[0]["last_tokens"] == 77
+	from unittest.mock import patch
+	live["_lock"]["provider"] = "copilot"
+	with patch.object(parts.shared.P.get_provider("copilot"), "usage_events", return_value=[("e", 1, "boss", "", "m", 40, 2, 5, 35)]):
+		gauge = parts._context_part(live, [agent], [], quick=True)[0]
+		assert (gauge["last_tokens"], gauge["model"]) == (77, "m")
 
 
 def test_own_program_agent_old_rows_and_same_minute():

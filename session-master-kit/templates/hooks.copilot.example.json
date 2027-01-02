@@ -5,6 +5,9 @@
       { "type": "command", "bash": "sh session-master-kit/hook.sh session-hook", "timeoutSec": 8 },
       { "type": "command", "bash": "sh session-master-kit/hook.sh main-context", "timeoutSec": 8 }
     ],
+    "userPromptSubmitted": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh main-context", "timeoutSec": 8 }
+    ],
     "preToolUse": [
       { "type": "command", "bash": "sh session-master-kit/hook.sh hook", "timeoutSec": 8 },
       { "type": "command", "bash": "sh session-master-kit/hook.sh agent-brief", "timeoutSec": 8 },
@@ -12,6 +15,18 @@
     ],
     "postToolUse": [
       { "type": "command", "bash": "sh session-master-kit/hook.sh post-hook", "timeoutSec": 8 }
+    ],
+    "agentStop": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh stop-hook", "timeoutSec": 8 }
+    ],
+    "preCompact": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh event-hook", "timeoutSec": 8 }
+    ],
+    "subagentStart": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh event-hook", "timeoutSec": 8 }
+    ],
+    "subagentStop": [
+      { "type": "command", "bash": "sh session-master-kit/hook.sh event-hook", "timeoutSec": 8 }
     ]
   }
 }

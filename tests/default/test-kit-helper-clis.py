@@ -140,7 +140,7 @@ class HelperClis(unittest.TestCase):
 	def test_disabled_and_missing_backends_skipped(self):
 		"""Default order: untouched Providers settings = every installed CLI (ollama without a model is passed over); an explicit list switches the others off."""
 		cfg = self.cfg()
-		self.assertEqual(H.backend_list(cfg, self.state), ["ollama", "claude", "gemini", "gpt", "copilot", "aider"])
+		self.assertEqual(H.backend_list(cfg, self.state), ["ollama", "claude", "gemini", "gpt", "aider"])
 		self.assertEqual(H.run_chat(cfg, self.state, None, "hi")[1], "claude")
 		self.assertEqual(len(self.calls()), 1)
 		os.remove(self.log)

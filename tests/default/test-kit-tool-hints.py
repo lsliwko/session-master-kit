@@ -114,9 +114,9 @@ def press(tool):
 # Missing and present.
 reset()
 rows = items()
-ok(sorted(rows) == ["ast-grep", "hyperfine", "rg", "ugrep"], "all four missing", rows)
+ok(sorted(rows) == ["ast-grep", "gh", "hyperfine", "rg", "ugrep"], "all five missing", rows)
 ok(rows["rg"]["command"] == "brew install ripgrep" and rows["rg"]["apply"] and not rows["rg"]["url"], "macOS command and button", rows["rg"])
-reset(present=("rg", "ugrep", "sg", "hyperfine"))
+reset(present=("rg", "ugrep", "sg", "hyperfine", "gh"))
 ok(list(items()) == ["ast-grep"], "present tools give no hint; sg is not ast-grep", items())
 reset()
 script(login_dir / "rg", "")
@@ -180,7 +180,7 @@ ok(log.read_text().count("install") == 1, "one run", log.read_text())
 # Silenced.
 reset()
 config["tool_hints"] = {"ignore": ["ugrep", "rg"]}
-ok(sorted(items()) == ["ast-grep", "hyperfine"] and send(preview, tool="rg")[0] == 409, "ignored tools", items())
+ok(sorted(items()) == ["ast-grep", "gh", "hyperfine"] and send(preview, tool="rg")[0] == 409, "ignored tools", items())
 config["tool_hints"] = False
 ok(items() == {} and send(preview, tool="ast-grep")[0] == 409, "all hints off")
 config.clear()

@@ -494,7 +494,7 @@ plugin.setup({location: {directory: %s}, event: {subscribe: async function* () {
 		"""The Copilot extension compacts and sends the nudge when the session is idle."""
 		put(os.path.join(self.tmp, "copilot", "settings.json"), '{"experimental": true}')
 		source = (KIT / "templates/smk-self-compact/copilot/extension.mjs").read_text(encoding="utf-8")
-		put(os.path.join(self.tmp, "ext.mjs"), source.replace('"@github/copilot-sdk/extension"', '"./sdk.mjs"'))
+		put(os.path.join(self.tmp, "ext.mjs"), source.replace('"@microsoft/copilot-sdk/extension"', '"./sdk.mjs"'))
 		put(os.path.join(self.tmp, "sdk.mjs"), """export const seen = [], handlers = {};
 export const joinSession = async () => ({ sessionId: "c1", on: (n, f) => { handlers[n] = f; },
   rpc: { history: { compact: async () => { seen.push("compact"); return { success: true }; } } },

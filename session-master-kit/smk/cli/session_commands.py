@@ -97,14 +97,14 @@ def cmd_git_commit(name, args):
 		return table.NO_MATCH
 	head, paths = args[:args.index("--")], args[args.index("--") + 1:]
 	try:
-		task, project, message = (options._opt(head, o) for o in ("--task", "--project", "--message"))
+		task, project, repo, message = (options._opt(head, o) for o in ("--task", "--project", "--repo", "--message"))
 	except SystemExit:	# an option without its value: the usage line of this command
 		return table.NO_MATCH
 	flags = set(head)
 	number = (task or "").lstrip("Tt")
-	if not number.isdigit() or flags - {"--dry-run", "--with-earlier"} or any(v.startswith("--") for v in (project, message) if v):
+	if not number.isdigit() or flags - {"--dry-run", "--with-earlier"} or any(v.startswith("--") for v in (project, repo, message) if v):
 		return table.NO_MATCH
-	git_commit.run(int(number), project, message, paths, "--dry-run" in flags, "--with-earlier" in flags)
+	git_commit.run(int(number), project, message, paths, "--dry-run" in flags, "--with-earlier" in flags, repo)
 
 
 def cmd_write_allow(name, args):
@@ -366,7 +366,19 @@ def cmd_self_compaction(name, args):
 
 def cmd_self_compact(name, args):
 	"""self-compact --provider NAME --session ID: the self-compaction call of a host without a mod."""
-	sys.exit(self_compact.command(args))
+	def notes_check(provider, session_id):
+		if provider.NAME != "copilot":
+			return ""
+		from smk.hooks import common, precompact_guard
+		from smk.session import master_lock
+		data = {"session_id": session_id, "transcript_path": provider._session_path(session_id)}
+		if common._holds_master(master_lock.read_lock() or {}, data):
+			reasons = common.guard_reasons(data, blocking=True)
+			if reasons:
+				return precompact_guard.critical_text(reasons)
+		return ""
+
+	sys.exit(self_compact.command(args, notes_check))
 
 
 def cmd_compact_ready(name, args):

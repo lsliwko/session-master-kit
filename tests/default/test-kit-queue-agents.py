@@ -1161,7 +1161,7 @@ with Env(Q):
 			except ValueError as ex:
 				ok("Use for reviews" in str(ex), "another provider or model is refused", str(ex))
 		record = {"agent": "t1-old", "job_kind": "review", "agent_run": {"provider": "gpt"}}
-		with mock.patch.object(reviewers, "reviewers", lambda *a: ["claude", "gpt"]), mock.patch.object(home.P.get_provider("claude"), "agent_executable", lambda name: name), \
+		with mock.patch.object(reviewers, "reviewers", lambda *a, **k: ["claude", "gpt"]), mock.patch.object(home.P.get_provider("claude"), "agent_executable", lambda name: name), \
 				mock.patch.object(agent_job.agent_asks, "rows", lambda: [record]):
 			start, _ = hand("t1-old", "--follow-up")
 			ok(start["providers"] == ["gpt"], "a follow-up review goes on with the provider of its saved session", str(start["providers"]))

@@ -93,6 +93,13 @@ class UsageTests(unittest.TestCase):
 		"""Cache tokens have their own buckets, and registered copies join the main project."""
 		seed_copilot(self.cp, self.stamp, self.project, self.copy)
 		self.assertEqual(len(list(self.copilot.usage_events(self.now - 120))), 3)
+		private = self.root / "copilot-home"
+		private.mkdir()
+		self.cp.rename(private / self.cp.name)
+		with closing(sqlite3.connect(private / self.cp.name)) as conn, conn:
+			conn.execute("ALTER TABLE assistant_usage_events ADD COLUMN total_nano_aiu INTEGER DEFAULT 187892500")
+		self.assertEqual(next(self.copilot.managed_usage(self.root, 0))[9], 0.001878925)
+		(self.root / "procs.json").write_text(json.dumps([{"agent_run": {"work": str(self.root), "provider": "copilot"}}]))
 		master = SimpleNamespace(PROJECT=str(self.project), STATE=str(self.root), P=P)
 		(self.root / "copies.json").write_text(json.dumps({"job": {"path": str(self.copy)}}), encoding="utf-8")
 		with patch.object(DM, "M", master, create=True), patch.object(DM, "P", P), patch.object(P, "known_project_dirs", return_value=[]), \
@@ -352,7 +359,7 @@ class QuotaTests(unittest.TestCase):
 		return PQ.probe_provider_quota("copilot", self.state, {}, now=self.now if now is None else now, force_refresh=force)
 
 	def test_paid_snapshot_and_cache(self):
-		"""Premium allowance governs routing on a paid plan, and refreshes at most every five minutes."""
+		"""Premium allowance governs paid routing. Launch probes refresh even inside the cache interval."""
 		data = {"copilot_plan": "pro", "quota_reset_date": "2027-01-01", "quota_snapshots": {
 			"chat": {"unlimited": True}, "premium_interactions": {
 				"entitlement": 300, "remaining": 12, "percent_remaining": 4, "overage_permitted": False},
@@ -361,13 +368,38 @@ class QuotaTests(unittest.TestCase):
 		self.assertEqual((q["plan"], q["resets_at"], q["remaining_pct"], q["status"]), ("pro", "2027-01-01", 4, "low"))
 		self.assertIn("12 / 300", q["detail"])
 		self.assertIn("Overage off", " ".join(API._quota_view(q)["details"]))
-		self.assertEqual(self.probe({}, now=self.now + 299, force=True)["remaining_pct"], 4)
+		self.assertEqual(self.probe({}, now=self.now + 299)["remaining_pct"], 4)
 		PQ.set_cache_only()
 		self.assertEqual(self.probe({}, now=self.now + 301, force=True)["remaining_pct"], 4)
 		self.assertEqual(self.runner.call_count, 1)
 		PQ.set_cache_only(False)
-		self.probe(data, now=self.now + 301)
-		self.assertEqual(self.runner.call_count, 2)
+		data["quota_snapshots"]["premium_interactions"].update(remaining=0, percent_remaining=0)
+		from smk.dashboard import review_allowance
+		settings = dict(follow_master_only=False, enabled_providers=["copilot"])
+		with patch.dict(os.environ, COPILOT_GITHUB_TOKEN=""), patch.object(P, "detect_provider_available", return_value=True):
+			cli = self.probe(data, force=True)
+			self.assertFalse(review_allowance._empty("copilot", cli))
+			order, quotas = PQ.cached_order(self.state, {}, settings, now=self.now)
+			self.assertEqual((order, quotas["copilot"]["remaining_pct"]), (["copilot"], None))
+		with patch.dict(os.environ, COPILOT_GITHUB_TOKEN="fixture", GH_TOKEN="other"):
+			Path(self.state, "provider-login-errors.json").write_text('{"copilot":"github-cli"}')
+			self.assertFalse(PQ.login_warning(self.state, "copilot"))
+			with PQ.cache_only_here():
+				self.assertIsNone(self.probe(data)["remaining_pct"])
+			empty = self.probe(data, now=self.now + 299)
+			self.assertEqual(self.runner.call_args.kwargs["env"]["GH_TOKEN"], "fixture")
+			self.assertIn("2027-01-01", self.provider.agent_quota_refusal(empty))
+			self.assertTrue(review_allowance._empty("copilot", empty))
+			Path(self.state, "provider-login-errors.json").write_text('{"copilot":"probe-cmd"}')
+			self.runner.return_value = subprocess.CompletedProcess([], 1, "", "HTTP 401")
+			self.assertFalse(PQ.retire_probe(self.state, {}, "copilot")[0])
+			self.runner.return_value = subprocess.CompletedProcess([], 0, '{"quota_snapshots":{"premium_interactions":{"remaining":80}}}', "")
+			self.assertTrue(PQ.retire_probe(self.state, {}, "copilot")[0])
+			self.assertFalse(PQ.login_warning(self.state, "copilot"))
+		with patch.dict(os.environ, COPILOT_GITHUB_TOKEN=""):
+			self.assertFalse(self.provider.agent_quota_refusal(empty))
+			self.assertEqual(self.provider.agent_plan_args(["copilot", "--model", "pinned"], q), ["copilot"])
+		self.assertEqual(self.runner.call_count, 5)
 
 	def test_free_snapshot(self):
 		"""An excluded premium allowance leaves routing based on the monthly chat allowance."""
@@ -377,6 +409,8 @@ class QuotaTests(unittest.TestCase):
 		}})
 		self.assertEqual((q["plan"], q["remaining_pct"], q["status"]), ("Free", 99.9, "ok"))
 		self.assertIn("Premium requests: Not included", q["detail"])
+		self.assertFalse(self.provider.agent_quota_refusal(q))
+		self.assertEqual(self.provider.agent_plan_args(["copilot", "--model", "pinned", "--reasoning-effort", "high"], q), ["copilot"])
 
 	def test_missing_fields_cli_and_sign_in(self):
 		"""Incomplete payloads, a missing executable, and an auth failure all keep quota unknown."""
@@ -385,7 +419,7 @@ class QuotaTests(unittest.TestCase):
 		self.runner.assert_not_called()
 		self.finder.return_value = "gh-fixture"
 		self.assertIsNone(self.probe({}, now=self.now + 301, returncode=1)["remaining_pct"])
-		self.assertIsNone(self.probe({}, now=self.now + 400, force=True)["remaining_pct"])
+		self.assertIsNone(self.probe({}, now=self.now + 400)["remaining_pct"])
 		self.assertEqual(self.runner.call_count, 1)
 		q = self.probe({"quota_snapshots": {"chat": {"remaining": 12}, "completions": False}}, now=self.now + 602)
 		self.assertIsNone(q["remaining_pct"])

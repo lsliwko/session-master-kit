@@ -82,6 +82,13 @@ def stop_hook():
 		P.emit_stop_reminder(proto, _stop_chain_text(data, active=True), block=True)
 		return
 	path = data.get("transcript_path")
+	if proto == "copilot":
+		answer = data.get("last_assistant_message") or (P.last_assistant_text(os.path.expanduser(path)) if path else "")
+		text = _stop_chain_text(data, active=False)
+		if asks_unnumbered_question(answer):
+			text = "\n".join(line for line in (home.msg("stop_hook"), text) if line)
+		P.emit_stop_reminder(proto, text, block=True)
+		return
 	if not path or not os.path.exists(os.path.expanduser(path)):
 		# no readable transcript (provider without transcript_path): the question check is skipped, the plugin text still blocks
 		P.emit_stop_reminder(proto, _stop_chain_text(data, active=False), block=True)
@@ -140,6 +147,14 @@ def _stop_nudge_text(data):
 	import types
 	ro = types.MappingProxyType(dict(data))
 	texts = common.question_reminders(data)
+	if data.get("_protocol") == "copilot" and common._holds_master(master_lock.read_lock() or {}, data):
+		from smk.hooks import main_context
+		notice = main_context.unread_inbox_notice(data.get("session_id"))
+		context = None if data.get("stop_hook_active") else main_context.notices("copilot", data, data)
+		if context:
+			texts.append(context)
+		if notice and notice not in (context or ""):
+			texts.append(notice)
 	if not master_lock.master_blocks(processes.session_pid()):
 		asked = listener.ask_once()	# once per missing listener, so a stop chain cannot loop on it
 		if asked:

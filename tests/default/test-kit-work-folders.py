@@ -277,18 +277,19 @@ ok(got.startswith("work dir kept") and got.split()[-4:] == ["True", "True", "Non
 
 # files that a brief names
 os.makedirs(os.path.join(P, "src"))
-for name in ("a.py", "b.py", "c.py", "d.py", "f.py", "../README.md", "changes.md", "edit-me.py"):
+for name in ("a.py", "b.py", "c.py", "d.py", "f.py", "../README.md", "../compare.py", "changes.md", "edit-me.py"):
 	open(os.path.join(P, "src", name), "w").write("")
 text = """Change src/a.py and `src/new.py`, do not touch src/b.py.
 Read-only: %s
 Read `docs/index.md` first. Read src/c.py and repair it.
 Read src/changes.md and src/edit-me.py. Read src/b.py and edit src/d.py. Edit README.md.
 Read/write src/f.py.
+Edit src/a.py and compare.py.
 Use either/or; write no-folder/x.py, ../up.py and %s/*.txt.
 Update README.md and read %s first. Nothing for missing.md.
 """ % (os.path.join(P, "docs", "tools.md"), P, os.path.join(P, "docs", "index.md"))
 got = json.loads(py("from smk.jobqueue import starts\nprint(json.dumps(starts.writable_files(%r, %r, %r, 'j')))" % (text, P, wd)))
-ok([os.path.relpath(f, P) for f in got] == ["src/a.py", "src/new.py", "src/c.py", "src/d.py", "README.md", "src/f.py"], "a brief grants the files it wants changed", got)
+ok([os.path.relpath(f, P) for f in got] == ["src/a.py", "src/new.py", "src/c.py", "src/d.py", "README.md", "src/f.py", "compare.py"], "a brief grants the files it wants changed", got)
 
 # the 14-day clean-up is gone
 old_file = os.path.join(P, ".smk", "tmp", "keep-me")

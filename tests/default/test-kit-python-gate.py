@@ -199,6 +199,8 @@ class Report(unittest.TestCase):
 		"""OK for a 3.12+ `python3`, WARN when it does not start, is old with nothing newer, or the record is gone."""
 		self.assertEqual(self.levels(self.report(("3.12.0", "/x/python3")), "is Python 3.12.0"), ["OK"])
 		self.assertEqual(self.levels(self.report(None), "does not start"), ["WARN"])
+		with patch.object(self.installer.PC, "is_windows", return_value=True), patch.object(subprocess, "run", side_effect=[FileNotFoundError(), subprocess.CompletedProcess([], 0, b"3.13.1 C:/Python/python.exe")]):
+			self.assertEqual(self.levels(self.installer.python_report(self.dest), "`python` of the hook commands is Python 3.13.1"), ["OK"])
 		self.assertEqual(self.levels(self.report(("3.11.9", "/x/python3")), "hooks are skipped with a warning"), ["WARN"])
 		self.assertEqual(self.levels(self.report(("3.11.9", "/x/python3"), found="/y/python3.13"), "start again with /y/python3.13"), ["INFO"])
 		tkit.write(os.path.join(self.folder, "interpreter.txt"), os.path.join(self.dest, "gone", "python") + "\n")

@@ -27,6 +27,25 @@ def canonical(path):
 	return os.path.normcase(real(os.path.expanduser(path)))
 
 
+def repository_path(home, entry):
+	"""Resolve one extra repository without registering it as a project."""
+	path = entry.get("path") if isinstance(entry, dict) else None
+	if not isinstance(path, str) or not path.strip() or "\0" in path:
+		raise KitError("each entry in repos needs a path")
+	if path.startswith("$"):
+		match = re.match(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=$|[/\\])", path)
+		if not match:
+			raise KitError("expected $NAME or $NAME/folder at the start of a repository path")
+		name = match[1] or match[2]
+		if not os.environ.get(name):
+			raise KitError("repository path: environment variable $%s is not set or empty" % name)
+		path = os.environ[name] + path[match.end():]
+	expanded = os.path.expanduser(path)
+	if path.startswith("~") and expanded == path:
+		raise KitError("cannot expand ~ in repository path")
+	return os.path.realpath(os.path.join(home, expanded))
+
+
 def inside(path, root):
 	"""Compare complete path components, including on different Windows volumes."""
 	return PC.common_root(path, root)
@@ -165,8 +184,8 @@ def _readme_name(project):
 	return None
 
 
-def _remote_name(project):
-	"""Read local Git metadata for origin or the first remote that yields a label."""
+def _git_config(project):
+	"""Read the local Git configuration, including a worktree's common directory."""
 	git_dir = project / ".git"
 	try:
 		if git_dir.is_file():
@@ -180,7 +199,28 @@ def _remote_name(project):
 		config = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",),
 		                                   allow_no_value=True, inline_comment_prefixes=("#", ";"))
 		config.read(git_dir / "config", encoding="utf-8")
+		return config
 	except (OSError, ValueError, configparser.Error):
+		return None
+
+
+def github_repository(folder):
+	"""GitHub owner/name from the push address of main's remote, defaulting to origin."""
+	config = _git_config(Path(folder))
+	if not config:
+		return None
+	remote = config.get('branch "main"', "remote", fallback=None) or "origin"
+	section = 'remote "%s"' % remote.strip('"')
+	url = config.get(section, "pushurl", fallback=None) or config.get(section, "url", fallback=None) or ""
+	match = re.fullmatch(r"(?:git@github\.com:|(?:https?://(?:[^/@?#\s]+@)?|(?:git|ssh)://(?:git@)?)github\.com(?::\d+)?/)"
+	                     r"([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+?)(?:\.git)?/?", url.strip('"'), re.I | re.ASCII)
+	return match[1] if match and match[1].split("/")[1] not in (".", "..") else None
+
+
+def _remote_name(project):
+	"""Read local Git metadata for origin or the first remote that yields a label."""
+	config = _git_config(project)
+	if not config:
 		return None
 	sections = sorted(config.sections(), key=lambda section: section.lower() != 'remote "origin"')
 	for section in sections:

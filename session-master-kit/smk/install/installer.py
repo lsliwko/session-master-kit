@@ -88,10 +88,9 @@ def platform_check():
 
 
 # ==== Python interpreter (the kit needs Python 3.12+; the version gate itself is in kit_loader.py) ====
-def _hook_python():
-	"""(version text, path) of the interpreter that hook commands start (`python3`, on Windows `py -3`), or None when it does not start."""
+def _hook_python(argv):
+	"""(version text, path) of the hook interpreter ARGV, or None when it does not start."""
 	import subprocess
-	argv = ["py", "-3"] if PC.is_windows() else ["python3"]
 	try:
 		out = subprocess.run(argv + ["-I", "-c", "import sys; print('%d.%d.%d' % sys.version_info[:3], sys.executable)"],
 		                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout.decode("utf-8", "replace")
@@ -123,7 +122,10 @@ def python_report(dest, record=False, dry=False):
 		recorded = ""
 	if recorded and not os.path.isfile(recorded) and not (record and dry):
 		rows.append(("WARN", "the recorded Python %s no longer exists: run the install again with Python 3.12+" % recorded))
-	name, hook = "py -3" if PC.is_windows() else "python3", _hook_python()
+	name = "py -3" if PC.is_windows() else "python3"
+	hook = _hook_python(name.split())
+	if PC.is_windows() and (not hook or tuple(map(int, hook[0].split(".")[:2])) < _KL.MIN_PYTHON):
+		name, hook = "python", _hook_python(["python"])	# same fallback as hook.cmd
 	if hook is None:
 		rows.append(("WARN", "`%s` does not start: hook commands call it, put Python 3.12+ on PATH under that name" % name))
 	elif tuple(int(n) for n in hook[0].split(".")[:2]) >= _KL.MIN_PYTHON:
@@ -595,7 +597,7 @@ def _hook_lines(settings, standalone=False):
 	for event, entries in events.items():
 		for entry in entries:
 			for hook in entry.get("hooks", [entry]):
-				command = hook.get("bash") or hook.get("command") or ""
+				command = _hook_command(hook)
 				out.append((event, _kit_hook_id(command) or command, command))
 	return out
 
@@ -1110,6 +1112,12 @@ def _install_files(target, dest, prune, self_test, marker, upgrade, project, hos
 		failed = for_master(install_check, M._submod).run(dest, kit_payload(dest)) if self_test else []
 		if self_test and not failed:
 			print("self-test: the installed kit works")
+		elif failed and all(reason == install_check.TIMED_OUT for _, reason in failed):
+			pending = "modules, commands and hooks" if failed[0][0] == "modules" else ", ".join(name for name, _ in failed)
+			print("Self-test timed out. Keeping the installed files. Checks unfinished: %s.\n"
+			      "From the project folder, run: %s -I session-master-kit/master.py kit-check --self-test"
+			      % (pending, PC.quote_arg(sys.executable)), file=sys.stderr)
+			failed = []
 		if not failed and upgrade:
 			upgrade.apply()
 		if not failed and first:
@@ -1454,7 +1462,7 @@ def install_kit(target, dry=False, prune=False, self_test=True, *, report_hooks=
 	_upgrade_notes(target, previous, dry)
 	if not report_hooks:
 		return 0
-	_sync_gemini_compaction_hooks(target, dry)
+	_sync_upgrade_hooks(target, dry)
 	_default_cache_lifetime(upgrade, dry)
 	complete = missing_hooks(target)
 	if complete is not None:
@@ -1756,6 +1764,35 @@ def _broader_matcher(current, expected):
 
 _ON_FAILURE = ("onFailure", "failClosed")	# hook keys that refuse the call when the hook fails (Claude Code, Cursor)
 _OLD_TIMEOUTS = (10, 5)	# hook timeouts of the templates before 15.0.0 (seconds)
+_CMD_HOOK = ["/d", "/c", r"session-master-kit\hook.cmd"]
+
+
+def _hook_command(hook):
+	"""Recognize the native Copilot launchers by the same command as the portable template."""
+	args = hook.get("args")
+	if isinstance(args, list) and all(isinstance(arg, str) for arg in args):
+		if hook.get("exec") == "cmd.exe" and args[:-1] == _CMD_HOOK:
+			return "sh session-master-kit/hook.sh " + args[-1]
+		if (hook.get("exec") == "python" and len(args) in (5, 6) and args[0] == "-I"
+		    and args[1].endswith("/smk/install/master_hooks.py") and args[2] == "--project"):
+			return 'python -I "%s" --project "%s" %s' % (args[1], args[3], " ".join(args[4:]))
+	return hook.get("bash") or hook.get("command") or ""
+
+
+def _copilot_launcher(hook, command):
+	"""Use native exec on Windows. The template also covers projects moved between systems."""
+	if not PC.is_windows():
+		hook.pop("exec", None)
+		hook.pop("args", None)
+		hook["bash"] = command
+		return
+	hook.pop("bash", None)
+	hook.pop("powershell", None)
+	hook.pop("command", None)
+	if command.startswith("sh session-master-kit/hook.sh "):
+		hook.update(exec="cmd.exe", args=_CMD_HOOK + [command.split()[-1]])
+	else:	# standalone kit bound by master_hooks._definitions
+		hook.update(exec="python", args=[word.strip('"') for word in PC.split_command(command)[1:]])
 
 
 def _merge_hooks(settings, template):
@@ -1780,17 +1817,32 @@ def _merge_hooks(settings, template):
 			validate(group)
 		for new in additions:
 			field = "bash" if "bash" in new else "command"
+			defaults = {k: new[k] for k in _ON_FAILURE if k in new}
 			olds = [old for group in items for old in group]
+			nid = _kit_hook_id(new[field])
+			if field == "bash" and nid:
+				command = new[field]
+				same = [old for old in olds if _kit_hook_id(_hook_command(old)) == nid]
+				if not same:
+					same = [new.copy()]
+					items[0].extend(same)
+				for old in same:
+					if PC.is_windows() and old.get("powershell"):
+						custom = {k: v for k, v in old.items() if k not in ("bash", "command", "exec", "args")}
+						items[0].insert(items[0].index(old) + 1, custom)
+					_copilot_launcher(old, command)
+				continue
 			exact = [old for old in olds if old.get(field) == new[field]]
 			if exact:
 				for old in exact:	# 15.5.0: the safety checks refuse on failure; a value that the user set stays
-					old.update({k: new[k] for k in _ON_FAILURE if k in new and k not in old})
+					for k, value in defaults.items():
+						old.setdefault(k, value)
 				continue
-			nid = _kit_hook_id(new[field])
 			same = [old for old in olds if nid and _kit_hook_id(old.get(field)) == nid]
 			if same:
 				same[0][field] = new[field]	# the kit's own hook with a changed command line is updated in place; hooks of the user are not touched
-				same[0].update({k: new[k] for k in _ON_FAILURE if k in new and k not in same[0]})
+				for k, value in defaults.items():
+					same[0].setdefault(k, value)
 				for key in ("timeout", "timeoutSec"):	# 15.0.0: with the launcher comes its hard timeout (8 s); a timeout of the user stays
 					if key in new and same[0].get(key, _OLD_TIMEOUTS[0]) in _OLD_TIMEOUTS:
 						same[0][key] = new[key]
@@ -1863,11 +1915,10 @@ def _default_cache_lifetime(project, dry=False):
 		print("cache lifetime: %s %s = %s (dashboard, Providers -> Limits, changes it)" % ("would set" if dry else "set", key, new))
 
 
-def _sync_gemini_compaction_hooks(target, dry=False):
-	"""Merge the session-start and compaction hooks into existing Antigravity settings during install/upgrade."""
-	from pathlib import Path
-	prov = _PM.provider("gemini")
-	for host, key, names in (("antigravity", "session-master", ("SessionStart", "PreInvocation", "Stop")),):
+def _sync_upgrade_hooks(target, dry=False):
+	"""Refresh existing Antigravity and Copilot hook files during install/upgrade."""
+	for host in ("antigravity", "copilot"):
+		prov = _PM.provider(_HOOK_HOSTS[host])
 		path = Path(target).resolve() / prov.hook_file(host)
 		if not path.exists():
 			continue
@@ -1875,12 +1926,16 @@ def _sync_gemini_compaction_hooks(target, dry=False):
 			if path.resolve() != path:
 				raise ValueError("refusing linked settings")
 			template = Path(M.KIT_DIR) / "templates" / ("hooks." + prov.hook_template(host) + ".example.json")
-			events = json.loads(template.read_text(encoding="utf-8"))[key]
-			definitions = {key: {event: events[event] for event in names}}
+			definitions = json.loads(template.read_text(encoding="utf-8"))
+			if host == "antigravity":
+				events = definitions["session-master"]
+				definitions = {"session-master": {event: events[event] for event in ("SessionStart", "PreInvocation", "Stop")}}
 			lock = nullcontext() if dry else side_files.lock(path)
 			with lock:
 				original = path.read_bytes()
 				settings = json.loads(original, object_pairs_hook=_unique_object)
+				if host == "copilot" and not any(isinstance(key, tuple) for _, key, _ in _hook_lines(settings)):
+					continue	# leave unrelated hook files alone
 				merged = _merge_hooks(settings, definitions)
 				if merged == json.loads(original):
 					continue
@@ -1888,7 +1943,7 @@ def _sync_gemini_compaction_hooks(target, dry=False):
 				print("would merge" if dry else "merge and back up", path)
 				if not dry:
 					_save_hooks(path, original, data)
-		except (OSError, ValueError, KeyError) as ex:
+		except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
 			print("hooks: %s not changed: %s" % (path, ex), file=sys.stderr)
 
 

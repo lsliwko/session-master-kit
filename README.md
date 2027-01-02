@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.18.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
+**Version 15.19.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -32,7 +32,7 @@ Zero-dependency orchestrator for multi-agent coding with Claude Code, Codex, Gem
 
 Ask your agent to install from [https://github.com/lsliwko/session-master-kit](https://github.com/lsliwko/session-master-kit)
 
-For a manual setup, use Python 3.12 or later on macOS, Linux or Windows. You need Git for the clone and a supported coding agent. The kit uses the Python standard library.
+To set up the kit yourself, use Python 3.12 or later on macOS, Linux or Windows and a supported coding agent. If you download the [source ZIP](https://github.com/lsliwko/session-master-kit/archive/refs/heads/main.zip), extract it and run the setup command below from the extracted folder. To set up [Copilot CLI on Windows](INSTRUCTIONS.md#copilot-cli-on-windows-without-admin-rights), run `py -3 -I session-master-kit/installer.py setup "PROJECT" --provider copilot` in Command Prompt. Replace `PROJECT` with the path to your project.
 
 Start outside your project. Replace `/path/to/project` with the path to an existing project you trust. Hooks can run its code.
 
@@ -43,6 +43,8 @@ python3 -I session-master-kit/installer.py setup /path/to/project
 ```
 
 On Windows, use `py -3` in place of `python3`. Setup lists the files and hook settings it would change. Review the preview before you approve. Pressing Enter cancels.
+
+When you first install the kit in a project with a `docs/` folder, [Docs first](INSTRUCTIONS.md#docs-first) requires agents you delegate to in Copilot to use `doc-search.py` or `code-search.py`, or read a guide from `docs/` in the shell, before their first code edit.
 
 Open the target project in your coding agent. Add your constraints to `docs/hard-rules.md` and copy the [project rules](INSTRUCTIONS.md#project-rules-to-paste) into `AGENTS.md` or `CLAUDE.md`. Ask the agent to follow the [session start steps](INSTRUCTIONS.md#session-start) and run `python3 -I session-master-kit/dashboard.py`. Open the local address it prints.
 
@@ -82,7 +84,8 @@ Use the [benchmark scripts](benchmark/README.md) to measure token use on your ow
 
 | Integration | Hosts |
 |---|---|
-| Project hook templates | Claude Code, OpenAI Codex, Antigravity, Cursor, Devin Local in Devin Desktop, Windsurf, GitHub Copilot CLI |
+| [Run agents and review changes through the kit](INSTRUCTIONS.md#foreground-agent-jobs) | Claude Code, OpenAI Codex, Antigravity, Kimi Code, GitHub Copilot CLI ([enable in Providers](INSTRUCTIONS.md#github-copilot-cli)) |
+| Project hooks | Claude Code, OpenAI Codex, Antigravity, Cursor, Devin Local in Devin Desktop, Windsurf, GitHub Copilot CLI ([Windows setup](INSTRUCTIONS.md#copilot-cli-on-windows-without-admin-rights)) |
 | Command line | Aider, Cline / Roo Code, Kimi Code, Kiro / Amazon Q, Ollama, OpenCode |
 
 [Adapters](session-master-kit/smk/providers/) read the session data each host provides. Available usage figures and [hook events](INSTRUCTIONS.md#hooks) vary by host.
@@ -91,7 +94,7 @@ Use the [benchmark scripts](benchmark/README.md) to measure token use on your ow
 
 The kit stores task history and briefs on disk. Delegation can send code and instructions to other providers. On an unconfigured first install, setup enables Claude Code, Codex and Ollama. It also enables Antigravity when it configures its hooks. Check [provider settings](INSTRUCTIONS.md#providers-and-quotas) before starting agents. Choose **Master provider only** to limit delegation to the current provider.
 
-The dashboard listens on loopback. It loads browser libraries from a CDN and checks GitHub for updates. Quota checks and the optional helper model may contact external services. Hooks cover selected actions. Plugins run with your permissions.
+The dashboard listens on loopback. It loads browser libraries from a CDN and checks GitHub for updates. If GitHub CLI (`gh`) is available, the kit uses it to check whether a repository on GitHub is archived when you view **Projects** or use `master.py git-commit`. Quota checks and the optional helper model may contact external services. Hooks cover selected actions. Plugins run with your permissions.
 
 ## Further reading
 

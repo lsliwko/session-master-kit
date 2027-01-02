@@ -259,6 +259,17 @@ class Guard(unittest.TestCase):
 			self.check("free", self.root / "LOCAL" / "docs" / "Agent-Status" / "T1-START.md", "echo a >> ../Local/docs/agent-status/t1-Start.md", self.root / "ONE" / "src" / "x.py", agent="id1")
 			self.check("protected", self.root / "ONE" / "docs" / "Open-Tasks.md", "echo a > DOCS/tasks/HISTORY/History-0001.jsonl", agent="id1")
 
+	def test_further_repository(self):
+		"""A separate repository permits reads but refuses a direct write even with commit enabled."""
+		os.environ["MORE"] = str(self.root / "work")
+		self.use(one={"repos": [{"path": "$MORE", "git": "commit"}]})
+		self.assertIn("git policy for one", self.answer("Bash", {"command": "git -C ../work add ."}, cwd="local"))
+		self.assertEqual(self.answer("Bash", {"command": "git status"}, cwd="work"), "")
+		self.assertIsNone(home.PROJECTS.on_disk(str(self.root / "work")))
+		self.use(projects=False, repos=[{"path": "$MORE", "git": "deny"}])
+		self.assertIn("git policy for home", self.answer("Bash", {"command": "git add ."}, cwd="work"))
+		self.assertEqual(self.answer("Bash", {"command": "git status"}, cwd="work"), "")
+
 	def test_git_at_the_home(self):
 		"""The home's files are not changed with git either by an agent of another project."""
 		for command, refused in (("git -C ../local checkout -- src/x.py", True), ("cd ../local && git stash", True), ("git -C ../local log", False), ("git -C ../local diff src/x.py", False), ("cd ../local; echo add | xargs git", True),

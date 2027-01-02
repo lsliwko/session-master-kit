@@ -841,6 +841,8 @@ class Provider(object):
 	# Foreground execution. Header providers stream launch metadata, response providers start at exec.
 	AGENT_STARTUP = None
 	AGENT_DEFAULT = False
+	AGENT_OPT_IN = False	# requires explicit inclusion in the delegation list
+	AGENT_RELATIVE_PATHS = False	# use project-relative paths in kit-generated coordination text
 	AGENT_SESSION_KEY = None
 	AGENT_OUTPUTS = ()
 	AGENT_LEAN_TOOLS = ()	# tools of a lean agent start; () = the host has no lean start
@@ -849,6 +851,10 @@ class Provider(object):
 	AGENT_FIXED_PROMPT = False	# the launcher gives this provider rules and project files as a fixed part
 	AGENT_KEEPS_LOGS = False	# the worker log of an earlier run is renamed, not overwritten, and its path checked for writing
 	QUOTA_ALWAYS_REFRESH = False	# probe the quota anew for every launch
+
+	def agent_writable_files(self, text, root, work, job, default):
+		"""Return the files granted by the assignment, using the launcher's parser by default."""
+		return default(text, root, work, job)
 
 	def agent_ground_rules(self):
 		"""Return the lines this host adds to the kit's default ground rules ("" = none)."""
@@ -863,9 +869,28 @@ class Provider(object):
 		"""Return {"start": options, "context_limit": tokens} that an earlier launcher left in WORK and the registry may lack."""
 		return {}
 
+	def agent_quota_advisory(self, source, *, saved=False):
+		"""Whether this source may describe another account than the worker's."""
+		return False
+
+	def worker_quota(self, quota):
+		"""Keep unrelated balances available for display only, outside worker selection and ranking."""
+		if self.agent_quota_advisory(quota.get("source")):
+			return dict(quota, status="unknown", remaining_pct=None, windows=[], plan="", window="",
+			            resets_at="", resets_epoch=None, detail=self.QUOTA_HINT)
+		return quota
+
 	def agent_quota_refusal(self, quota):
 		"""Return why QUOTA is too low to start a job, beyond the general weekly check ("" = no reason)."""
 		return ""
+
+	def agent_plan_args(self, args, quota):
+		"""Adapt a launch to the account plan just checked, without changing the saved model tiers."""
+		return args
+
+	def managed_usage(self, work, since):
+		"""Native usage events stored in the job folder instead of the user's account store."""
+		return ()
 
 	def hook_call_id(self, data):
 		"""The id of the tool call of the hook data DATA, "" without one."""

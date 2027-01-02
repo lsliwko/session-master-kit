@@ -353,7 +353,7 @@ class AgentRunClaude(unittest.TestCase):
 	def test_launch_mode_default(self):
 		"""Without a saved value each length has its own built-in mode."""
 		m = self.models()
-		for pid, short, long in (("claude", "process", "process"), ("gpt", "native_fresh", "process"), ("gemini", "auto", "auto")):
+		for pid, short, long in (("claude", "process", "process"), ("copilot", "process", "process"), ("gpt", "native_fresh", "process"), ("gemini", "auto", "auto")):
 			self.assertEqual(m.agent_launch_modes(pid, {}), {"short": short, "long": long}, pid)
 			self.assertEqual(m.agent_launch_mode(pid, {}), long, "unknown length is long")
 			self.assertEqual(m.agent_launch_mode(pid, {}, "short"), short)

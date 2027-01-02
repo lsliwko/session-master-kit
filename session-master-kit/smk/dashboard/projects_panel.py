@@ -5,22 +5,53 @@ import hashlib
 import os
 import stat
 import subprocess
+import sys
 import threading
 import time
 
 from smk.base import platform_compat as PC
+from smk.base.errors import KitError
 from smk.dashboard import api_core
 from smk.dashboard import shared
 from smk.project import config as config_mod
-from smk.project import names, settings
+from smk.project import names, registry, settings
 
 GIT_SECONDS = 10	# one read of the last commit
 FIRST_WAIT = 0.3	# a panel read waits this long for folders that were never read, then shows "reading"
 LOCK_WAIT = 5	# seconds a write waits for another one
 TTL = 60	# a date is read again after this many seconds; the old one is shown meanwhile
-_CACHE = {}	# folder -> (status, date, monotonic time of the read)
+_CACHE = {}	# folder -> (status, date, monotonic time of the read, commit, GitHub name)
 _READING = {}	# folder -> thread that reads it now
 _LOCK = threading.Lock()
+_SIZES = {}	# folder -> (commit, earliest next scan, bytes)
+_SCANNING = {}
+_SCAN = threading.Lock()
+
+
+def _measure(folder, commit):
+	"""One walk at a time, in a low-priority process so the server keeps its own priority."""
+	size = None
+	try:
+		script = os.path.join(os.path.dirname(__file__), "repository_size.py")
+		with _SCAN:
+			size = int(subprocess.check_output([sys.executable, "-I", "-B", script, os.path.realpath(folder)],
+			                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, **PC.low_priority_kwargs()))
+	except (OSError, subprocess.SubprocessError, ValueError):
+		pass
+	finally:
+		with _LOCK:
+			_SIZES[folder] = commit, time.monotonic() + 3600, size
+			del _SCANNING[folder]
+
+
+def _size(folder, commit):
+	"""Start a scan on first view or a changed commit, at most once per hour."""
+	with _LOCK:
+		last, until, size = _SIZES.get(folder, (None, 0, None))
+		if folder not in _SCANNING and time.monotonic() >= until and (size is None or last != commit):
+			worker = _SCANNING[folder] = threading.Thread(target=_measure, args=(folder, commit), daemon=True)
+			worker.start()
+		return size
 
 
 def read_repository(folder):
@@ -39,7 +70,7 @@ def read_repository(folder):
 	env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 	env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0")
 	try:
-		done = git_commit.git(("-c", "log.showSignature=false", "log", "-1", "--format=%cI"), folder, GIT_SECONDS, git, env=env, stdin=subprocess.DEVNULL,
+		done = git_commit.git(("-c", "log.showSignature=false", "log", "-1", "--format=%cI %H"), folder, GIT_SECONDS, git, env=env, stdin=subprocess.DEVNULL,
 		                      **PC.detach_kwargs())
 	except (OSError, subprocess.TimeoutExpired):
 		return "not readable", ""
@@ -55,12 +86,15 @@ def read_repository(folder):
 
 def _refresh(folder):
 	"""Read FOLDER into the cache."""
-	result = "not readable", ""
+	status, date, commit, name = "not readable", "", "", None
 	try:
-		result = read_repository(folder)
+		status, line = read_repository(folder)
+		date, _, commit = line.partition(" ")
+		if status != "no repository":
+			name = registry.github_repository(folder)
 	finally:
 		with _LOCK:
-			_CACHE[folder] = (*result, time.monotonic())
+			_CACHE[folder] = status, date, time.monotonic(), commit, name
 			del _READING[folder]
 
 
@@ -107,7 +141,7 @@ def _merged(files):
 
 def _target(files, key):
 	"""The settings file that decides the `git` value of project KEY: the last one with the field, else the last one; None without files."""
-	field = "git" if key == "home" else "projects"
+	field = "git" if key == "home" else "repos" if key.startswith("home/") else "projects"
 	return next((p for p in reversed(files) if field in files[p][1]), next(reversed(files), None))
 
 
@@ -122,7 +156,17 @@ def _entries(config):
 		folder = entry.get("folder")
 		folder = os.path.normpath(os.path.join(home, os.path.expanduser(folder))) if isinstance(folder, str) and folder else ""
 		rows.append((key, entry.get("name") or key, folder, entry))
-	return rows
+	# A slash cannot occur in a project key. Keep each row unique even for repeated folder names.
+	for key, name, folder, entry in rows:
+		yield key, name, folder, entry
+		repos = entry.get("repos")
+		if folder and isinstance(repos, list):
+			for i, repo in enumerate(repos):
+				try:
+					path = registry.repository_path(home, repo)
+					yield "%s/%d" % (key, i), "%s · %s" % (name, os.path.basename(path)), path, repo
+				except KitError as error:
+					yield "%s/%d" % (key, i), "%s · %s" % (name, error), "", {}
 
 
 def _policy(key, entry):
@@ -131,32 +175,42 @@ def _policy(key, entry):
 
 
 def panel(_snap, _args):
-	"""One row per configured project, the home first."""
+	"""One row per repository, the project's own first."""
+	from smk.session import git_commit
 	files = _files()
 	rows, deadline = [], time.monotonic() + FIRST_WAIT
 	for key, name, folder, entry in _entries(_merged(files)):
 		status, date = last_commit(folder, deadline) if folder else ("no repository", "")
+		known = _CACHE.get(folder)
+		archived = bool(known and git_commit.archived(known[4]))
+		size = _size(folder, known[3]) if known and status != "no repository" else None
 		path = _target(files, key)
 		rows.append({"key": key, "name": name, "path": folder, "status": status, "date": date, "git": _policy(key, entry),
+		             "archived": archived, "size": size,
 		             "stamp": hashlib.sha256(files[path][0]).hexdigest() if path else ""})
 	return {"rows": rows}
 
 
 def _span(text, key):
-	"""(start, end) of the value of the last field KEY of the JSON5 object TEXT."""
+	"""(start, end) of the last field KEY of a JSON5 object or item KEY of an array."""
 	offset = int(text.startswith("\ufeff"))
 	parser = config_mod._Json5Parser(text)
 	parser.ws()
-	parser.i += 1	# the opening brace of an object that was parsed before
+	array = parser.s[parser.i] == "["
+	parser.i += 1
+	index = 0
 	span = None
 	while True:
 		parser.ws()
-		if parser.s[parser.i] == "}":
+		if parser.s[parser.i] in "}]":
 			return span
-		found = parser.key()
-		parser.ws()
-		parser.i += 1	# the colon
-		parser.ws()
+		if array:
+			found, index = index, index + 1
+		else:
+			found = parser.key()
+			parser.ws()
+			parser.i += 1	# the colon
+			parser.ws()
 		start = parser.i
 		parser.value()
 		if found == key:
@@ -166,15 +220,20 @@ def _span(text, key):
 			parser.i += 1
 
 
+def _fields(key):
+	"""Path to a panel row in the settings file."""
+	project, _, index = key.partition("/")
+	fields = [] if project == "home" else ["projects", project]
+	return fields + (["repos", int(index)] if index else [])
+
+
 def with_git(text, key, value):
 	"""TEXT (a settings file) with the `git` setting of project KEY set to VALUE; every other character stays."""
-	if key == "home":
-		return names._set_field(text, "git", value)
-	start, end = _span(text, "projects")
-	projects = text[start:end]
-	first, last = _span(projects, key)
-	projects = projects[:first] + names._set_field(projects[first:last], "git", value) + projects[last:]
-	return text[:start] + projects + text[end:]
+	start, end = 0, len(text)
+	for field in _fields(key):
+		first, last = _span(text[start:end], field)
+		start, end = start + first, start + last
+	return text[:start] + names._set_field(text[start:end], "git", value) + text[end:]
 
 
 def _settings_lock():
@@ -206,7 +265,10 @@ def _save_config(path, raw, changed, expected):
 def _save(path, raw, data, key, value):
 	"""Write VALUE into the git setting of project KEY."""
 	expected = copy.deepcopy(data)
-	(expected if key == "home" else expected["projects"][key])["git"] = value
+	entry = expected
+	for field in _fields(key):
+		entry = entry[field]
+	entry["git"] = value
 	_save_config(path, raw, with_git(raw.decode("utf-8"), key, value), expected)
 
 
@@ -223,7 +285,7 @@ def post_git_setting(ctx, body, handler=None):
 	try:
 		with _settings_lock():
 			files = _files()
-			entry = next((e for k, _name, folder, e in _entries(_merged(files)) if k == key and folder), None)
+			folder, entry = next(((f, e) for k, _name, f, e in _entries(_merged(files)) if k == key and f), (None, None))
 			if entry is None:
 				raise api_core.ApiError(404, "not_found", "no project with a folder: " + key)
 			path = _target(files, key)
@@ -234,6 +296,9 @@ def post_git_setting(ctx, body, handler=None):
 				raise api_core.ApiError(409, "conflict", "The settings file changed. Reload and try again.")
 			if _policy(key, entry) == "deny":
 				raise api_core.ApiError(422, "unprocessable", 'The setting is "deny"; change it in the settings file.')
+			from smk.session import git_commit
+			if git_commit.archived(registry.github_repository(folder), wait=True):
+				raise api_core.ApiError(422, "unprocessable", "This repository is archived on GitHub.")
 			value = "commit" if body["commit"] else "read-only"
 			_save(path, raw, data, key, value)
 	except state_files.LockTimeout:

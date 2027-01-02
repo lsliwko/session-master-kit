@@ -278,13 +278,16 @@ class TestProviderDetection(unittest.TestCase):
 			"timestamp": 1704614600000,
 			"cwd": "/repo",
 			"sessionId": "cop-789",
+			"agentId": "child-a",
 			"toolName": "bash",
 			"toolArgs": json.dumps({"command": "git status"}),
 		})
 		self.assertEqual(proto, "copilot")
 		self.assertEqual(norm["tool_name"], "Bash")
 		self.assertEqual(norm["tool_input"]["command"], "git status")
-		self.assertEqual(norm["session_id"], "cop-789")
+		self.assertEqual((norm["session_id"], norm["agent_id"], P.hook_agent_id(norm)), ("cop-789", "child-a", "child-a"))
+		with mock.patch.dict(os.environ, {"COPILOT_AGENT_SESSION_ID": "cop-789", "SESSION_MASTER_SESSION_ID": ""}):
+			self.assertEqual(P.env_session_ids(os.getpid(), provider="copilot")["session_id"], "cop-789")
 		proto, norm = P.normalize_hook_payload({"timestamp": 1, "cwd": "/repo", "toolName": "edit",
 		                                        "toolArgs": json.dumps({"path": "docs/handover.md"}), "toolResult": {"resultType": "success"}})
 		self.assertEqual((proto, norm["tool_name"], norm["tool_input"]["file_path"]), ("copilot", "Edit", "docs/handover.md"))

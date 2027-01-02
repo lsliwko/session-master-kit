@@ -25,9 +25,10 @@ ALLOWED = {
 	**dict.fromkeys(("balooctl", "balooctl6", "tracker", "tracker3"), BASE + ": Linux, the file search of the desktop"),
 	**dict.fromkeys(("attrib", "taskkill"), BASE + ": Windows"),
 	**dict.fromkeys(("python", "python3", "py"), "the Python that runs the kit"),
-	**dict.fromkeys(("agy", "antigravity", "claude", "codex", "kimi"), "the command line of a supported provider"),
+	**dict.fromkeys(("agy", "antigravity", "claude", "codex", "copilot", "kimi"), "the command line of a supported provider"),
 }
 OPTIONAL = {	# program: the only files that may start it; each works without it
+	"gh": ("smk/session/git_commit.py",),	# reads whether a repository is archived, works without gh
 	"git": ("git_guard.py", "smk/session/git_commit.py", "smk/session/git_repos.py", "tools/plugins/project_checks.py"),	# the read-only guard, the commit command and the checks that the user switches on
 	"btrfs": ("smk/dashboard/compression_notice.py",),	# read a compression property and set it after Apply
 	**dict.fromkeys(("brew", "winget"), ("smk/dashboard/tool_notice.py",)),	# an install button, pressed by the user
@@ -150,12 +151,15 @@ def refused(found, file):
 	        if name not in ALLOWED and file not in OPTIONAL.get(name, ())]
 
 
-def script_programs(text):
+def script_programs(text, shell=True):
 	"""The commands of the shell script TEXT which are neither of its own functions nor in SHELL_WORDS."""
+	forbidden = {name.lower(): "?" for name in re.findall(r"(?i)\b(powershell|pwsh)\b", text)}
+	if not shell:
+		return forbidden
 	own = set(re.findall(r"(?m)^\s*(?:function\s+)?([\w-]+)\s*\(\)", text))
 	text = re.sub(r"\bcase\b[^\n]*?\bin\b[^)\n]*\)", "", text)	# the first pattern of a case is no command
 	names = {command.name for command in shell_commands.read(text, None) if command.name and NAME.fullmatch(command.name)}
-	return {name: "?" for name in names - own - SHELL_WORDS}
+	return forbidden | {name: "?" for name in names - own - SHELL_WORDS}
 
 
 class Programs(unittest.TestCase):
@@ -184,12 +188,18 @@ class Programs(unittest.TestCase):
 
 	def test_the_scripts_start_only_programs_of_the_list(self):
 		bad = []
+		for path in (p for root in (KIT, ROOT / "examples", ROOT / "tests", ROOT)
+		             for p in (root.iterdir() if root == ROOT else root.rglob("*")) if p.is_file()):
+			if path.suffix.lower() in (".bat", ".cmd", ".sh", ".js", ".mjs", ".ts", ".ps1") or (
+			    path.suffix.lower() == ".json" and {"templates", "examples"} & set(path.relative_to(ROOT).parts)):
+				bad += ["%s names %s" % (path.relative_to(ROOT), name) for name in script_programs(path.read_text(encoding="utf-8"), shell=False)]
 		for path in (KIT / "hook.sh", KIT / "smk-server.sh", ROOT / "smk-server.sh", ROOT / "tests" / "test-kit.sh"):
 			found = script_programs(path.read_text(encoding="utf-8"))
 			bad += ["%s starts %s" % (path.name, name) for name in found if name not in ALLOWED and path.name not in IN_SCRIPTS.get(name, ())]
 		self.assertEqual(bad, [])
 
 	def test_planted_programs_are_found(self):
+		self.assertEqual(set(script_programs('{"powershell":"run"}\n@PwSh.EXE -NoProfile')) & {"powershell", "pwsh"}, {"powershell", "pwsh"})
 		for source, name in (
 				("import subprocess\nsubprocess.run(['docker', 'ps'])", "docker"), ("import subprocess\nsubprocess.Popen('node x.js', shell=True)", "node"),
 				("import os\nos.system('curl http://x')", "curl"), ("import shutil\nshutil.which('jq')", "jq"),

@@ -216,11 +216,14 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	latest_row = {}
 	latest_timing = render._recorded_session_timing({})
 	owner_id = lock.get("thread_id") or lock.get("session_id")
-	agent_ids = set() if owner_id else {e.get("agent_id") for e in shared.M.read_procs() if e.get("kind") == "agent"}
+	copilot = lock.get("provider") == "copilot"
+	agent_ids = set() if owner_id or copilot else {e.get("agent_id") for e in shared.M.read_procs() if e.get("kind") == "agent"}
 	for r in stats_rows:
 		if r.get("kind") == "session":
 			# Concurrent sessions can update the stats file after the master.
 			sid = str(r.get("session") or "")
+			if copilot and (not owner_id or r.get("provider") != "copilot"):
+				continue
 			# with a known owner no other session is the master's; without one, none of a registered agent or job is
 			if not shared.P.is_session_key(sid, owner_id) and (owner_id or r.get("job") or sid in agent_ids):
 				continue
@@ -230,6 +233,17 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 			latest_prov = r.get("provider") or shared.P.DEFAULT_PROVIDER
 			latest_timing = render._recorded_session_timing(r)
 
+	if copilot and owner_id:
+		provider = shared.P.get_provider("copilot")
+		path = provider._session_path(owner_id)
+		ctx = shared.P._last_record(path, "ctx_from_record", 524288, None, True, fmt="copilot") if path else None
+		if ctx is not None:
+			latest_ctx = ctx
+			latest_model = shared.P.last_model(path, fmt="copilot") or latest_model
+		elif not latest_row:
+			event = max((e for e in provider.usage_events(0) if e[2] == owner_id), key=lambda e: e[1], default=None)
+			if event:
+				latest_ctx, latest_model = event[5] + event[6] + event[8], event[4] or ""
 	limits_settings = shared.P.saved_settings(shared.M.STATE, shared.M.CONFIG)
 	limits = shared.P.context_limits(lock.get("provider") or latest_prov or shared.P.DEFAULT_PROVIDER, shared.M.CONFIG, limits_settings,
 	                          model=latest_model or None, state=shared.M.STATE)	# the limit for the master's model, as the hook uses it
@@ -279,6 +293,17 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 	for name in active_agents:
 		r = agent_stats.get(name, {})
 		reg = active_agents[name]
+		worker = shared.P.get_provider(reg.get("provider")) if reg.get("provider") else None
+		work, sid = (reg.get("agent_run") or {}).get("work"), reg.get("agent_id")
+		if not quick and worker and work and sid:
+			events = sorted((e for e in worker.managed_usage(work, 0) if e[2] == sid), key=lambda e: e[1])
+			if events:
+				requests = [dict(kind="session_meta", session_id=sid, ts=timefmt.format_utc(events[0][1]))]
+				requests.extend(dict(kind="request", model=e[4], input=e[5], cache_creation=e[6], output=e[7], cache_read=e[8])
+				                for e in events)
+				rows = {}
+				metrics_usage_rows._agent_context(requests, rows, {}, {}, sid, worker.NAME)
+				r = {**r, **rows.get(sid, {})}
 		if shared.P.canonical_provider(reg.get("provider")) == "gpt" and "agent_path=" not in (reg.get("what") or ""):
 			r = {**r, **_live_codex_stats(reg)}
 		prov = r.get("provider") or reg.get("provider") or latest_prov or lock.get("provider") or shared.P.DEFAULT_PROVIDER
@@ -327,7 +352,7 @@ def _context_part(live, stats_rows, context_rows, quick=False):
 		**latest_timing,
 		"hard": int(limits["master_context"]),
 		"model": latest_model,
-		"provider": latest_prov,
+		"provider": "copilot" if copilot else latest_prov,
 		"self_compaction": _self_compaction(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER),
 		"fast_copies": (_FAST_COPIES_STATE["answer"] or {"state": "unknown", "reason": "checking."}) if quick else _fast_copies(),
 		"mcp_load": _mcp_load(lock.get("provider") or master_row.get("provider") or shared.P.DEFAULT_PROVIDER,

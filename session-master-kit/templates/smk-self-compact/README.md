@@ -10,5 +10,5 @@ One folder per provider which needs a file of the kit in the project. The instal
 | Claude Code | yes | the mod in `compact-on-request/`, installed as `.claude/skills/compact-on-request/` |
 | Codex | yes | no file in the project: the kit's stop hook asks the app server (`thread/compact/start`) |
 | OpenCode | yes | the plugin in `opencode/`, installed as `.opencode/plugins/smk-self-compact/` |
-| Copilot CLI | yes | the extension in `copilot/`, installed as `.github/extensions/smk-self-compact/` (needs the experimental features) |
+| Copilot CLI | yes | the extension in `copilot/`, installed as `.github/extensions/smk-self-compact/` (requires experimental features, enabled extensions, folder trust and launch approval) |
 | Antigravity (Gemini) | no | their agents offer no way for a program to start a compaction: impossible |

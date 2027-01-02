@@ -16,6 +16,7 @@ import time
 
 M = globals().get("M")	# the master module (set by master._submod)
 LIMIT = 120	# seconds for the whole self-test
+TIMED_OUT = "self-test time limit reached"
 WORKERS = 4	# checks that run at the same time
 COMMANDS = (["version"], ["status"], ["t-list"], ["platform-check"])	# master.py commands that must exit with 0
 # variables a child process needs from the system; every other one (project, state, session, host settings) stays out
@@ -213,7 +214,7 @@ def _judge_hook(script, out):
 def run(kit, rels, limit=None):
 	"""Check the kit files RELS of the installed folder KIT in a temporary project -> [(check, reason)], empty when everything works.
 
-	LIMIT: seconds for all checks together (default LIMIT); a check that does not end in time counts as failed."""
+	LIMIT: seconds for all checks together (default LIMIT). Incomplete checks return TIMED_OUT."""
 	from concurrent.futures import ThreadPoolExecutor
 	end = time.time() + (limit or LIMIT)
 	tmp = M.P.temp_folder(os.path.dirname(os.path.abspath(kit)), "install")
@@ -229,7 +230,7 @@ def run(kit, rels, limit=None):
 			"""Run `python -I ARGV` in the temporary project -> (standard output, reason of a failure or "")."""
 			left = end - time.time()
 			if left <= 0:
-				return "", "not started within the time limit"
+				return "", TIMED_OUT
 			proc = subprocess.Popen([sys.executable, "-I"] + argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 			                        cwd=project, env=env, **dict(M.PC.text_kwargs(), **M.PC.group_kwargs()))
 			try:
@@ -237,7 +238,7 @@ def run(kit, rels, limit=None):
 			except subprocess.TimeoutExpired:
 				M.PC.kill_tree(proc)
 				proc.communicate()
-				return "", "no answer within the time limit"
+				return "", TIMED_OUT
 			if proc.returncode or "Traceback (most recent call last)" in err:
 				lines = [x for x in (err.strip() or out.strip()).splitlines() if x.strip()]
 				return out, "exit code %d: %s" % (proc.returncode, lines[-1].strip()[:300] if lines else "no output")

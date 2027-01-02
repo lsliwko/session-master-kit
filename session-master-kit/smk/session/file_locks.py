@@ -133,7 +133,7 @@ def _lock_files_locked(owner, paths, me, sid):
 	print(f"locked {len(paths)} file(s) for {owner}")
 
 
-def _unlock_files_locked(owner, paths=None, quiet=False):
+def _unlock_files_locked(owner, paths=None, quiet=False, *, session_id=None, pid=None):
 	"""Remove the file locks of OWNER (all, or the given PATHS); runs in the claim transaction."""
 	locks = read_file_locks(prune=False)
 	if not locks:
@@ -145,7 +145,10 @@ def _unlock_files_locked(owner, paths=None, quiet=False):
 	for rp in list(locks.keys()):
 		if home.PROJECTS and home.PROJECTS.selected and not paths and locks[rp].get("project_id", "home") != home.PROJECTS.selected:
 			continue
-		if locks[rp].get("owner") == owner and (targets is None or rp in targets):
+		claim = locks[rp]
+		if session_id and (claim.get("session_id") != session_id or claim.get("pid") != pid):
+			continue
+		if claim.get("owner") == owner and (targets is None or rp in targets):
 			locks.pop(rp, None)
 			removed += 1
 	if removed:
@@ -200,6 +203,12 @@ def _refusal():
 def unlock_files(owner, paths=None, quiet=False):
 	"""Release the file locks of OWNER (all, or the given PATHS)."""
 	return _with_file_locks_lease(_unlock_files_locked, owner, paths, quiet)
+
+
+def unlock_agent_files(agent_id, session_id, pid):
+	"""Release only the claims of the native agent in the hook's session and process."""
+	if agent_id and session_id and pid:
+		_with_file_locks_lease(_unlock_files_locked, agent_id, quiet=True, session_id=session_id, pid=pid)
 
 
 def file_locks_list():
