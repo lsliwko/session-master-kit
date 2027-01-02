@@ -80,7 +80,7 @@ def add(args):
 	         "cpus": opt.get("cpus", 1), "mem_gb": opt.get("mem", 0), "minutes": minutes, "priority": opt.get("priority", 0),
 	         "after": [int(n) for n in opt.get("after", [])], "tree": tree, "cwd": os.getcwd(), "outs": opt.get("out", []),
 	         "out_to": tree or os.getcwd(), "retries": opt.get("retries", 0), "argv": argv, "project": home.PROJECTS.current() if home.PROJECTS else "home",
-	         "state_dir": home.STATE, "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0,
+	         "origin_v": 1, "origin_home": os.path.realpath(home.KIT_DIR + "/.."), "state_dir": home.STATE, "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0,
 	         "exit_code": None, "why": None, "added_ts": now, "waiting_since": now, "started_ts": None, "ended_ts": None, "cancel": False,
 	         "offset": 0, "waiter": waiters.me() if wait else None,
 	         "marks": agent_commands.marks() if agent_commands.started_agent() else {}}
@@ -124,6 +124,8 @@ def add(args):
 			return old["id"], "merged: the same job waits already"
 		entry["id"] = state["next"]
 		state["next"] += 1
+		if store.blocked(entry):
+			raise ValueError("noservices marker exists or queue origin unknown")
 		state["jobs"].append(entry)
 		if old and not old.get("merged") and old["id"] not in store.needed(state):	# the newer one takes its place
 			entry.update(rank=old.get("rank", old["id"]), waiting_since=old["waiting_since"])

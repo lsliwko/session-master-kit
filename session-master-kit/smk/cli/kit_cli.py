@@ -184,9 +184,20 @@ def _recorded_only(found, kit_dir, project, env):
 	return [r for r in live if r[0] == port], [p for p, _ in live if p != port]
 
 
+from smk.base import suspension
+
+
+def _require_start(project):
+	"""Report an operator stop as a normal command refusal."""
+	try:
+		suspension.require_start(project)
+	except OSError as ex:
+		sys.exit(str(ex))
+
+
 def cmd_dashboard(args):
 	"""Start the dashboard detached (or stop it with --stop, or run it in this terminal with --foreground) and print its URL."""
-	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--all", "--foreground", "--takeover", "--own"))
+	opts, rest = split_opts(args, ("--dir", "--port"), ("--stop", "--all", "--foreground", "--takeover", "--own", "--automatic"))
 	if rest:
 		sys.exit("usage: dashboard [--dir PROJECT] [--port N] [--stop [--all]] [--foreground]")
 	project = project_dir(opts.get("--dir"))
@@ -201,11 +212,17 @@ def cmd_dashboard(args):
 	if port is not None and not 1 <= port <= 65535:
 		sys.exit("--port must be between 1 and 65535")
 	argv = [sys.executable, "-I", dash] + (["--port", str(port)] if port is not None else [])
+	if not opts.get("--stop"):
+		_require_start(project)
+		if suspension.STAGE in os.environ:
+			env[suspension.STAGE] = os.environ[suspension.STAGE]
 	if opts.get("--foreground") and not opts.get("--stop"):
-		return subprocess.call(argv, env=env)
+		return subprocess.call(argv + (["--automatic"] if opts.get("--automatic") else []), env=env)
 	try:
 		with ownership.transition(kit) as state:
 			if opts.get("--stop"):
+				if not opts.get("--takeover"):
+					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
 				found = [r for r in ownership.records(*ownership.folders(kit)) if port in (None, r[0])] or ([(port, ownership.marker(state, port))] if port else [])
 				if not found:
 					if server_guard.alive(state):	# between a crash and the next start, when no server is recorded
@@ -225,6 +242,7 @@ def cmd_dashboard(args):
 				if not code and not opts.get("--takeover"):	# a stop by hand: the master services leave it stopped
 					PC.state_files().write_file(stopped_marker(state), time.strftime("%Y-%m-%d %H:%M:%S\n"))
 				return code
+			ownership.admit(state, opts.get("--automatic"), project)
 			running = ownership.find(kit, project, port, starting=True)
 			if not running and port is None and not opts.get("--own"):	# --own: the project's server, the one writer of its ledger
 				running = ownership.find_shared(project, _KL.providers(KIT_DIR))
@@ -234,10 +252,6 @@ def cmd_dashboard(args):
 					return 1
 				logpath = os.path.join(state, "dashboard-%s.log" % (port or "auto"))
 				rec, note = server_guard.launch(globals().get("_SCRIPT", os.path.join(_KIT, "kit_cli.py")), argv, state, project, port, env, logpath)
-				try:
-					os.remove(stopped_marker(state))
-				except OSError:
-					pass
 				print("dashboard started (pid %d): http://127.0.0.1:%d/v2/dashboard" % (rec["pid"], rec["port"]))
 				if note:
 					print(note)
@@ -356,6 +370,7 @@ def cmd_server(args):
 		return 1
 	if opts.get("--stop"):
 		return cmd_dashboard(["--dir", project, "--stop"] + (["--port", opts["--port"]] if opts.get("--port") else []) + (["--all"] if opts.get("--all") else []))
+	_require_start(project)
 	log, quiet = _StartLog(project, opts.get("--reason")), bool(opts.get("--quiet"))
 
 	def fail(what, todo):
@@ -407,6 +422,10 @@ def cmd_server(args):
 		return fail("only %d MB free in the state folder" % report["free_mb"], "free disk space")
 	if report.get("ledger_bad_line"):
 		return fail("damaged ledger line %s" % report["ledger_bad_line"].split(":", 1)[0], "restore the ledger file from git or fix that line")
+	if opts.get("--reason") and suspension.present(stopped_marker(_KL.kit_state(kit))):
+		if opts["--reason"].startswith("client "):
+			return fail("dashboard stopped on purpose", "check the ledger before restarting the dashboard")
+		sys.exit("dashboard stopped on purpose")
 	if str(report.get("database_check", "ok")) not in ("ok",):
 		log.add("damaged database: moved aside on the next write and rebuilt from the ledger")
 	running = ownership.find(kit, project)
@@ -432,7 +451,7 @@ def cmd_server(args):
 	buf = io.StringIO()
 	t = time.monotonic()
 	with contextlib.redirect_stdout(buf):
-		code = cmd_dashboard(["--dir", project, "--own"] + (["--port", port] if port else []))
+		code = cmd_dashboard(["--dir", project, "--own"] + (["--automatic"] if opts.get("--reason") else []) + (["--port", port] if port else []))
 	log.add("start: exit %d in %.0f ms: %s" % (code, (time.monotonic() - t) * 1000, buf.getvalue().strip()))
 
 	def may_run():

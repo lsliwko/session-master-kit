@@ -42,7 +42,7 @@ import uuid
 DEFAULT_DIR = "~/.cache/smk-queue/default"
 MAX_WAIT = 120	# minutes after which a waiting job goes first
 EXIT_BUSY = 75
-POLL = 2.0	# seconds between two looks of a waiting or holding process
+POLL = 0.5	# seconds between two looks of a waiting or holding process
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"]
 BOOT = ("import sys;b=sys.stdin.buffer;n=int(b.readline());s=b.read(n);g={'__name__':'shared_queue'};"
         "exec(compile(s,'shared-queue.py','exec'),g);sys.exit(g['main'](sys.argv[1:]))")
@@ -351,6 +351,14 @@ def _say(text):
 	print("shared-queue: " + text, file=sys.stderr, flush=True)
 
 
+def suspended():
+	"""On the remote machine the forwarding process signals the stop by closing stdin."""
+	if "__file__" not in globals():
+		return False
+	from smk.base import suspension
+	return suspension.active()
+
+
 def wait_turn(folder, a, ev):
 	"""Queue an entry for A.name, wait for its turn and return it as holder, or None when --wait ran out or EV is set."""
 	pid = os.getpid()
@@ -365,6 +373,8 @@ def wait_turn(folder, a, ev):
 	end = None if a.wait is None else me["since"] + a.wait
 	told = 0.0
 	while True:
+		if suspended():
+			ev.set()
 		now = time.time()
 		with Locked(folder):
 			st = load(folder)
@@ -438,7 +448,7 @@ def cmd_hold(folder, a):
 		release(folder, me["id"])
 		raise
 	try:
-		while not ev.wait(POLL):
+		while not ev.wait(POLL) and not suspended():
 			if not holding(folder, me["id"]) or (a.until_pid is not None and not alive(until)):
 				break
 	finally:
@@ -446,9 +456,28 @@ def cmd_hold(folder, a):
 	return 0
 
 
+def _end_command(child):
+	"""Keep the slot and leader until the final signal reaches the whole private group."""
+	if os.name == "nt":
+		subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], check=True,
+		               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	else:
+		try:
+			os.killpg(child.pid, signal.SIGTERM)
+			# Do not reap the leader before escalation. It pins the group number.
+			if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+				end = time.monotonic() + 30
+				while time.monotonic() < end and not os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+					time.sleep(.05)
+			os.killpg(child.pid, signal.SIGKILL)
+		except ProcessLookupError:
+			pass
+	child.wait()
+
+
 def cmd_run(folder, a):
 	"""run on the machine: hold while COMMAND runs; returns its exit code."""
-	ev = stop_event(watch_stdin=False)
+	ev = stop_event(watch_stdin="__file__" not in globals())
 	me = wait_turn(folder, a, ev)
 	if me is None:
 		return EXIT_BUSY
@@ -460,26 +489,17 @@ def cmd_run(folder, a):
 			if st["holder"] and st["holder"]["id"] == me["id"]:
 				st["holder"]["run"] = True	# `release` only marks it: the slot stays taken until the child has ended
 				save(folder, st)
-		if ev.is_set() or not holding(folder, me["id"]):
+		if ev.is_set() or suspended() or not holding(folder, me["id"]):
 			return EXIT_BUSY
-		child = subprocess.Popen(a.command, stdin=subprocess.DEVNULL)
+		child = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, start_new_session=os.name == "posix")
 		while child.poll() is None:
-			if ev.wait(0.5) or not holding(folder, me["id"]):
-				child.terminate()
-				try:
-					child.wait(30)
-				except subprocess.TimeoutExpired:
-					child.kill()
+			if ev.wait(0.5) or suspended() or not holding(folder, me["id"]):
+				_end_command(child)
 				break
 		return child.wait()
 	finally:
 		if child and child.poll() is None:	# a fault here: the slot is not freed under a running child
-			child.terminate()
-			try:
-				child.wait(30)
-			except subprocess.TimeoutExpired:
-				child.kill()
-				child.wait()
+			_end_command(child)
 		release(folder, me["id"], a.keep, a.let_in)
 
 
@@ -612,11 +632,11 @@ def _first_line(p, ev):
 		got = []
 		reader = threading.Thread(target=lambda: got.append(p.stdout.readline()), daemon=True)
 		reader.start()
-		while reader.is_alive() and not ev.is_set():
+		while reader.is_alive() and not ev.is_set() and not suspended():
 			reader.join(0.5)
 		return got[0] if got else b""
 	import select
-	while not ev.is_set():
+	while not ev.is_set() and not suspended():
 		ready = select.select([p.stdout] + ([] if p.stderr.closed else [p.stderr]), [], [], 0.5)[0]
 		if p.stdout in ready:
 			return p.stdout.readline()
@@ -655,6 +675,9 @@ def remote(a, argv):
 	                     stderr=subprocess.PIPE if until is not None else None)
 	p.stdin.write(b"%d\n" % len(src) + src)
 	p.stdin.flush()
+	if a.cmd == "run":
+		while p.poll() is None and not suspended():
+			time.sleep(POLL)
 	if not hold:
 		p.stdin.close()
 		return p.wait()
@@ -668,7 +691,7 @@ def remote(a, argv):
 		return 0
 	# the background half is not the parent of ssh (its parent has exited), so it checks the pid instead of p.poll()
 	running = (lambda: p.poll() is None) if until is None else (lambda: alive({"pid": p.pid}))
-	while not ev.is_set() and running():
+	while not ev.is_set() and running() and not suspended():
 		if until is None:
 			ev.wait(POLL)
 		elif not alive(until):
@@ -720,6 +743,8 @@ def main(argv=None):
 	"""Run the command here or on --host; return the exit code."""
 	argv = list(sys.argv[1:] if argv is None else argv)
 	a = parse(argv)
+	if a.cmd in ("hold", "run") and suspended():
+		return EXIT_BUSY
 	if a.host:
 		return remote(a, _without(argv, "--host"))
 	folder = os.path.expanduser(a.dir)

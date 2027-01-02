@@ -160,13 +160,26 @@ def main():
 			sys.exit("unknown project: " + str(key) + ("; known: " + ", ".join(lst.known()) if lst else ""))
 	if c is not None and not c.hook and (why := agent_commands.refusal(c.name, args[1:])):
 		sys.exit(why)
+	from smk.base import suspension
+	if suspension.active():
+		if (cmd in ("brief-launch", "finish", "agent-add", "agent-run", "after-demo", "after-demo-watch", "daily-check", "maintenance", "listen", "task-loop-check")
+		        or cmd == "batch" and args[1:2] == ["add"]
+		        or cmd == "queue" and args[1:2] in (["start"], ["add"], ["run-agent"], ["agent"], ["next"], ["resume"], ["release"], ["retry"])
+		        or cmd == "task-loop" and args[1:2] in (["start"], ["run"])):
+			if suspension.marker().parent.is_file():
+				sys.exit("Not a directory: %s" % suspension.marker().parent)
+			sys.exit(suspension.ERROR)
+		if cmd == "q-answer":
+			options_before_text = args[:args.index("--")] if "--" in args else args
+			if "--revision" not in options_before_text:
+				sys.exit("Use q-answer N --revision R -- ANSWER while stopped")
 	if c is not None and c.hook:
 		locking.LOCK_WAIT = PC.state_files().HOOK_WAIT	# a hook never waits long: it skips its write
 	if c is not None and not c.hook and server_client.enabled(cmd, args[1:]):	# a write: the server runs it (one writer)
 		sys.exit(server_client.forward(home, args))
 	if c is None and cmd in loader.PLUGIN_CMDS and loader.PLUGIN_CMDS[cmd].get("writes") and server_client.enabled(cmd, args[1:], True):
 		sys.exit(server_client.forward(home, args))
-	if cmd != "hook-status" and "--dry-run" not in args:
+	if cmd not in ("hook-status", "services", "emergency") and not suspension.active() and "--dry-run" not in args:
 		inbox.recover_archive()
 	if c is None:
 		loader.plugin_report()	# one line per failed/skipped plugin (stderr)

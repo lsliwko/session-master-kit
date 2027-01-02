@@ -693,7 +693,7 @@ class Installer(unittest.TestCase):
 		self.assertIn("\ncreate " + MOD + "\n", "\n" + self.install())
 		self.same()
 		self.assertNotIn(MOD, self.install())
-		self.assertEqual(sorted(os.listdir(os.path.join(self.target, ".claude", "skills"))), ["compact-on-request", "handover-session-master"])
+		self.assertEqual(sorted(os.listdir(os.path.join(self.target, ".claude", "skills"))), ["compact-on-request", "handover-session-master", "handover-session-master-emergency"])
 		self.assertFalse(os.path.exists(os.path.join(self.home, MOD)))
 
 	def test_not_without_claude(self):

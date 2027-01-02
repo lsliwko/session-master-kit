@@ -202,6 +202,10 @@ def _checked(state):
 		if "schema" in item:
 			versions.check(local_rows.known(item, "outbox item"), fields["outbox item"])
 	for row in state.get("jobs", []):
+		if isinstance(row, dict) and ("origin_home" in row or "origin_v" in row):
+			root = row.get("origin_home")
+			if type(row.get("origin_v")) is not int or row["origin_v"] != 1 or not isinstance(root, str) or not os.path.isabs(root) or os.path.realpath(root) != root:
+				raise ValueError("invalid or unsupported queue job origin")
 		if not isinstance(row, dict) or "schema" not in row:
 			continue
 		local_rows.check(row, "queue job")

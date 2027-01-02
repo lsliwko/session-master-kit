@@ -587,6 +587,16 @@ def _only_reads(cmd, cwd):
 	return write_places.plain_reads(cmd, cwd) or write_places.sure_reads(cmd)
 
 
+def _literal_output(cmd):
+	"""Discard inert data only for one literal redirection. Keep the destination for all path checks."""
+	target = r"""(?:[a-zA-Z0-9_./-]+|'[a-zA-Z0-9_./ -]+'|"[a-zA-Z0-9_./ -]+")"""
+	doc = re.fullmatch(r"[ \t]*cat[ \t]+(>>?[ \t]*" + target + r")[ \t]+<<'(\w+)'[ \t]*\n(.*)\n\2\n?", cmd, re.S)
+	if doc and doc[2] not in doc[3].split("\n"):
+		return "cat " + doc[1]
+	line = re.fullmatch(r"[ \t]*(?:echo|printf)[ \t]+'[^'\n]*'[ \t]*(>>?[ \t]*" + target + r")[ \t]*\n?", cmd)
+	return "echo " + line[1] if line else cmd
+
+
 def _writes_git_setting(data, cmd, commands, writes):
 	"""True when a sub-agent's tool call may change a `git` field of a settings file of the home: an edit that changes one or whose result
 	cannot be computed, or a shell command that names the file and is not sure to only read."""
@@ -596,7 +606,7 @@ def _writes_git_setting(data, cmd, commands, writes):
 	folded = {p.casefold() for p in files}	# some disks do not tell letter cases apart
 	if data.get("tool_name") == "Bash":
 		cwd = common._hook_cwd(data)
-		left = write_places.may_run(cmd, cwd)
+		left = write_places.may_run(_literal_output(cmd), cwd)
 		commands = commands if left == cmd else shell_commands.read(left, cwd, os.environ)
 		named = write_places.changed_pipelines(left, write_places.quiet_patterns)
 		return (write_places.writes_to(writes, files, home.REPO)

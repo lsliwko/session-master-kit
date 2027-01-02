@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import time
 
-from smk.base import platform_compat as PC
+from smk.base import platform_compat as PC, suspension
 from smk.base.errors import KitError
 from smk.search import log_config
 
@@ -57,6 +57,8 @@ class Write:
 		self.c, self.facts = c, facts
 
 	def __enter__(self):
+		if suspension.active():
+			raise Stop(suspension.ERROR)
 		self.c.execute("begin immediate")
 		if meta(self.c, "excluded") != log_config.current().stamp:
 			self.c.execute("rollback")
@@ -106,6 +108,8 @@ def _count(c):
 	n = collections.Counter()
 	for _, text in rows:
 		n.update(set(WORD.findall(text.lower())))
+	if suspension.active():
+		raise Stop(suspension.ERROR)
 	c.executemany("insert into word values(?,?) on conflict(w) do update set n=n+excluded.n", n.items())
 	if rows:
 		put_meta(c, "words_id", rows[-1][0])
@@ -237,10 +241,12 @@ def embed_missing(c, embed, deadline=0, check=True):
 		if deadline and time.time() >= deadline:
 			return done, False
 		if check and (paused() or (free is not None and free < 25)):
-			if done:
+			if done and not suspension.active():
 				embed(["stop"], last=True)  # stopped early: unload
 			return done, False
 		part = todo[i:i + EMB_BATCH]
+		if suspension.active():
+			raise Stop(suspension.ERROR)
 		vectors = embed(part, last=i + EMB_BATCH >= len(todo))
 		with Write(c):
 			c.executemany("insert or replace into vec values(?,?,?)", [(w, log_config.current().model, unit(v).tobytes()) for w, v in zip(part, vectors)])
@@ -298,10 +304,12 @@ def daily_embed(c, deadline):
 
 
 def refresh_lists(c, step, deadline=0):
+	if suspension.active():
+		return
 	count_words(c)
-	if time.time() - float(meta(c, "co_at", 0)) > DAY:
+	if time.time() - float(meta(c, "co_at", 0)) > DAY and not suspension.active():
 		build_counted(c)
-	if step:
+	if step and not suspension.active():
 		limit = time.time() + 30
 		daily_embed(c, min(limit, deadline) if deadline else limit)
 
@@ -371,6 +379,8 @@ def sync_keywords(c):
 	for i, g in enumerate(found):
 		words = allowed_words(g)
 		rows += [(i, group_project(g), str(g.get("source", "hand")), w, words[0]) for w in words]
+	if suspension.active():
+		raise Stop(suspension.ERROR)
 	with Write(c):
 		c.execute("delete from kw")
 		c.executemany("insert into kw values(?,?,?,?,?)", rows)

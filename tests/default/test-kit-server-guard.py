@@ -31,6 +31,9 @@ class Proc:
         Proc.pids += 1
         self.pid, self.code, self.on_wait, self.ended = Proc.pids, code, on_wait, 0
 
+    def poll(self):
+        return self.code
+
     def wait(self):
         """Run the callback and return the exit code."""
         self.on_wait()

@@ -106,6 +106,9 @@ def run_request(req, waiting=False):
 		if saved_in_ledger(rid):
 			res = {"rc": 0, "out": "", "err": "SMK server: request %s was saved earlier; not run again\n" % rid}
 			return 200, dict(res, ok=True, repeated=True)
+		from smk.base import suspension
+		if suspension.active():
+			return 503, {"ok": False, "error": suspension.ERROR}
 		env = _child_env(req.get("env"))
 		env[server_client.REQUEST_ENV] = rid
 		env["SMK_REQUEST_WAITING"] = "1" if waiting else ""	# smk.ledger.seen
@@ -138,6 +141,9 @@ def drain_waiting(repaired=False):
 
 def take_in_waiting(repaired=False):
 	"""Take in the waiting folder at the start, then once a minute commands and the SWEPT hooks that a running server did not answer."""
+	from smk.base import suspension
+	if not suspension.ready():
+		return
 	drain_waiting(repaired)
 	while not _STOP.wait(SWEEP_SECONDS):
 		try:
@@ -168,10 +174,13 @@ def _sweep_hooks(folder, commands=False, when="while the server was running"):
 
 def _take_in(folder, names, when="when the server started"):
 	"""Run the waiting requests NAMES of FOLDER; the failed ones are reported in one inbox post."""
+	from smk.base import suspension
 	failed = []
 	for name in names:
 		with open(folder + ".lock", "a+") as lock:	# one take-in at a time, also beside another server: no request runs twice
 			platform_compat.lock_ex(lock)
+			if suspension.active():
+				break
 			path, done = os.path.join(folder, name), os.path.join(folder, "done", name)
 			if not os.path.exists(path):
 				continue
@@ -290,7 +299,8 @@ def republish():
 
 def _keep_published():
 	"""Check the record and the hook config until the server stops."""
-	while not _STOP.wait(REPUBLISH_SECONDS):
+	from smk.base import suspension
+	while not _STOP.wait(REPUBLISH_SECONDS) and not suspension.active():
 		try:
 			republish()
 		except Exception as ex:	# the next round tries again

@@ -476,7 +476,7 @@ class Limits(unittest.TestCase):
 		        "from smk.dashboard import embedding_queue, server\n"
 		        "class Server:\n"
 		        "\tserver_port = 18999\n"
-		        "\tserve_forever = server_close = drain = lambda self: None\n"
+		        "\tserve_forever = server_close = drain = lambda self, timeout=5: None\n"
 		        "server._bind_server = lambda *a, **k: Server()\n"	# no listener: tests/integration/live_setting_limits_start.py has the real one
 		        "embedding_queue.running = contextlib.nullcontext\n"
 		        "server.serve(18999)\n") % F.KIT

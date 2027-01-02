@@ -86,10 +86,23 @@ def status(PC, record):
 def start(PC, record, seconds):
 	"""Start a detached run for SECONDS."""
 	argv = command(seconds)
+	from smk.base import state_files, suspension
+	def held():
+		status, rows, _ = state_files.load_json(os.path.join(os.path.dirname(record), "services.json"), dict)
+		rec = (rows or {}).get("keep-awake", {})
+		return status not in ("ok", "missing") or not isinstance(rec, dict) or rec.get("stop_v", 1) != 1 or rec.get("stopped")
+	if suspension.active() or held():
+		print(suspension.ERROR if suspension.active() else "keep-awake stopped on purpose", file=sys.stderr)
+		return 1
+	if argv and argv[-2:-1] == ["sleep"]:	# systemd-inhibit needs a child that observes the stop marker
+		argv = argv[:-2] + [sys.executable, "-I", "-c", "import time;time.sleep(%d)" % seconds]
+	argv = suspension.awake_command(seconds, argv)
 	if not argv:
 		print("SKIP: no caffeinate or systemd-inhibit on this system")
 		return 0
 	stop(PC, record)
+	if suspension.active() or held():
+		return 1
 	child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
 	try:
 		code = child.wait(timeout=0.5)
@@ -101,6 +114,9 @@ def start(PC, record, seconds):
 	os.makedirs(os.path.dirname(record), exist_ok=True)
 	with open(record, "w", encoding="utf-8") as f:
 		json.dump({"pid": child.pid, "start": PC.lock_process_start(child.pid), "until": time.time() + seconds}, f)
+	if suspension.active() or held():
+		stop(PC, record)
+		return 1
 	return status(PC, record)
 
 
@@ -124,6 +140,13 @@ def main():
 	if o.what == "stop":
 		print("keep-awake: stopped" if stop(PC, record) else "keep-awake: was not running")
 		return 0
+	from smk.base import suspension
+	from smk.base.errors import KitError
+	try:
+		suspension.manual_start(os.path.dirname(record), "keep-awake")
+	except KitError as ex:
+		print(ex, file=sys.stderr)
+		return 1
 	return start(PC, record, seconds)
 
 

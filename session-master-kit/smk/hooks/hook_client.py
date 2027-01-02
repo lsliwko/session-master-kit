@@ -79,7 +79,10 @@ def _wait_for_server(home, server_client, name):
 	else:
 		return None	# a start failed less than START_GAP ago
 	end = time.monotonic() + until
+	from smk.base import suspension
 	while time.monotonic() < end:
+		if suspension.dashboard(home.KIT_STATE):
+			return None
 		if server_client.ping(home.STATE, home.PROJECT, timeout=0.3) is not None:
 			return server_client.read_record(home.STATE)
 		time.sleep(0.1)
@@ -122,11 +125,21 @@ def main(argv):
 	body = served.join_body(stdin, os.environ)
 	from smk.session import home, server_client
 	state = home.STATE
+	from smk.base import suspension
+	if suspension.dashboard(home.KIT_STATE):
+		if suspension.active() and name not in served.GUARDS and name != "session-hook":
+			return 0
+		rc, out, err = _run_local(name, stdin)
+		sys.stdout.buffer.write(out)
+		sys.stderr.buffer.write(err)
+		return rc
 	rec = _wait_for_server(home, server_client, name)
 	key = server_client.read_key(state)
 	why = "no server" if not rec else "no key" if not key else ""
 	if rec and key:
 		for attempt in range(3):
+			if suspension.active():
+				break
 			if attempt:
 				time.sleep(min(server_client.BACKOFF[attempt - 1], max(0.0, left() - 0.3)))
 			if left() <= 0.2:
@@ -146,6 +159,8 @@ def main(argv):
 		sys.stdout.buffer.write(out)
 		sys.stderr.buffer.write(err)
 		return rc
+	if suspension.active() and name != "session-hook":
+		return 0
 	if os.environ.get("COPILOT_HOOK_DIR") and name in ("session-hook", "main-context", "stop-hook", "event-hook"):
 		# These Copilot hooks need an immediate response or observation even without the server.
 		rc, out, err = _run_local(name, stdin)
@@ -162,6 +177,8 @@ def main(argv):
 		else:
 			env = {k: v for k, v in os.environ.items() if k in server_client._SECRET_OK or not server_client._SECRET.search(k)}
 		env["SESSION_MASTER_PROJECT_DIR"] = home.PROJECT	# a server of another installation must not run it
+		if suspension.dashboard(home.KIT_STATE):
+			return 0
 		path = server_client.queue(state, {"id": rid, "hook": name, "stdin": stdin.decode("latin-1"), "env": env, "cwd": os.getcwd(),
 		                                   "caller": os.getppid(), "sent": time.time()})
 		log(state, "queued", "%s waits in %s (%s)" % (name, path, why))

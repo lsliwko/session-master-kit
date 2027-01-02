@@ -432,7 +432,10 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, d
 	aged = batching.window() > 0	# the window off: counted from first sight only
 	try:
 		expired, ends = False, None
+		from smk.base import suspension
 		while not expired:
+			if suspension.active():
+				return 4
 			expired = time.monotonic() >= end	# one last look: the limit may end inside a window
 			if not processes.alive(pid) and PC.pid_alive(pid) is False:	# an unreadable process table is no proof
 				print(f"session {pid} ended")
@@ -472,7 +475,7 @@ def wait_for_posts(pid, provider=None, hours=2.0, other_after=None, every=5.0, d
 						batching.count("inbox-wait")
 					return 0
 			if not expired:
-				time.sleep(min(every, max(0.05, ends - time.time())) if ends and ends > time.time() else every)
+				time.sleep(min(1, every, max(0.05, ends - time.time())) if ends and ends > time.time() else min(1, every))
 		print("nothing new; start inbox-wait again")
 		if (master_lock.read_lock() or {}).get("pid") == pid:
 			batching.count("inbox-wait", nothing=True)

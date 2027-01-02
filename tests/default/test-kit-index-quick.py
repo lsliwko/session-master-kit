@@ -20,7 +20,7 @@ import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
@@ -547,11 +547,13 @@ class Round(unittest.TestCase):
 		(self.rag("home") / "code.sqlite").write_bytes(b"not a database " * 100)
 		ran = []
 
-		def run(cmd, **kwargs):
+		def run(cmd, popen=subprocess.Popen, **kwargs):
 			"""Note the fallback commands."""
+			if cmd[3] == "batch":
+				return popen(cmd, **kwargs)
 			ran.append((os.path.basename(cmd[2]), *cmd[3:]))
-			return self.w.subprocess.CompletedProcess(cmd, 0, stderr="")
-		with patch.object(self.w.subprocess, "run", run):
+			return Mock(returncode=0, communicate=Mock(return_value=(None, "")))
+		with patch.object(self.w.subprocess, "Popen", run):
 			self.assertEqual(self.w.one_round([]), "")
 		self.assertEqual(ran, [("code-search.py", "index", "--quick", "--project", "home")])
 		self.assertEqual(self.paths("two"), {"two.py"})
@@ -604,13 +606,15 @@ class Round(unittest.TestCase):
 		(stub / "index-watch.py").write_text("print('noise'); print('done home code-search.py doc-search.py', flush=True); raise SystemExit(3)\n")
 		ran = []
 
-		def run(cmd, **kwargs):
+		def run(cmd, popen=subprocess.Popen, **kwargs):
 			"""Note the fallback commands."""
+			if cmd[3] == "batch":
+				return popen(cmd, **kwargs)
 			self.assertEqual(kwargs["cwd"], self.w.ROOT)
 			ran.append((os.path.basename(cmd[2]), *cmd[3:]))
-			return self.w.subprocess.CompletedProcess(cmd, 0, stderr="")
+			return Mock(returncode=0, communicate=Mock(return_value=(None, "")))
 		self.w.HERE = str(stub)
-		with patch.object(self.w, "_providers") as providers, patch.object(self.w.subprocess, "run", run):
+		with patch.object(self.w, "_providers") as providers, patch.object(self.w.subprocess, "Popen", run):
 			providers.return_value.project_registry.return_value.rows = dict.fromkeys(("home", "one"))
 			providers.return_value.project_registry.return_value.folder = lambda key: str(self.tmp / key)
 			self.assertEqual(self.w.one_round([]), "")

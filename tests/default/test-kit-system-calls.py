@@ -192,7 +192,7 @@ class Pauses(unittest.TestCase):
 		me, start = os.getpid(), processes.proc_start_time(os.getpid())
 		agent = dict(kind="agent", agent="a", pid=5, worker_pid=6, launcher_pid=7, owner="m", what="x")
 		plain = dict(kind="proc", pid=me, lstart=start, owner="m", what="x")
-		adopted = server_guard._Adopted({}, {"pid": me, "port": 1}, None)
+		adopted = server_guard._Adopted({"project": ROOT}, {"pid": me, "port": 1}, None)
 		with mock.patch.object(PC, "EndWatch", type("Watch", (), {"wait": wait}), create=True), registry([agent, plain]), \
 		     mock.patch.object(overview.registry, "agent_state", return_value="RUNNING"), mock.patch.object(PC.time, "sleep", side_effect=InterruptedError):
 			for call in (lambda: overview.proc_wait([]), adopted.wait, lambda: agent_commands.one_wait([me], None, None, 9, every=3)):

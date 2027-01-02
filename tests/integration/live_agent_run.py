@@ -108,6 +108,29 @@ sys.exit(3 if os.environ.get("EARLY") else 0)
 				prompt = (self.work / "prompt.md").read_bytes()
 				self.assertTrue(prompt.startswith(rules + separator + self.brief.read_bytes() + b"\n\n## Messages between you and the master\n"), prompt)
 
+	def test_empty_marker_ends_agent(self):
+		"""An empty installation marker interrupts the real launcher, with no command or session."""
+		self.fake("codex", "import sys,time\nif 'app-server' in sys.argv: sys.exit(1)\ntime.sleep(60)\n")
+		with subprocess.Popen(self.command("job", self.brief, "--provider", "gpt"), cwd=self.root,
+		                      env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launch:
+			end = time.monotonic() + 30
+			try:
+				while launch.poll() is None and time.monotonic() < end:
+					if self.registry() and self.registry()[-1].get("worker_pid"):
+						break
+					time.sleep(0.05)
+				else:
+					self.fail("worker did not start")
+				(self.root / ".smk" / "noservices").touch()
+				output = launch.communicate(timeout=10)
+				entry = self.registry()[-1]
+				self.assertEqual(entry.get("outcome"), "STOPPED", output)
+				self.assertIsNotNone(entry.get("worker_exit"))
+				self.assertTrue(base.PC.pid_alive(entry["worker_pid"]) is False or base.PC.pid_zombie(entry["worker_pid"]))
+			finally:
+				if launch.poll() is None:
+					launch.terminate()
+
 	def test_running_session(self):
 		"""Persist actual startup metadata before exit and refuse concurrent runs of the same job."""
 		command = self.command("job", self.brief)

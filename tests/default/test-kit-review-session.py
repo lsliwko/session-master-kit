@@ -110,7 +110,7 @@ class Queue(unittest.TestCase):
 				return False
 
 		with mock.patch.object(Q, "stop_event", return_value=Event()), mock.patch.object(Q.subprocess, "Popen", return_value=Child()), \
-		     contextlib.redirect_stderr(io.StringIO()):
+		     mock.patch.object(Q, "_end_command", Child.terminate), contextlib.redirect_stderr(io.StringIO()):
 			Q.cmd_run(folder, self.args(command=["x"], wait=5))
 		self.assertTrue(seen and seen[0], "the slot was free while the child still ran")
 		self.assertIsNone(Q.load(folder)["holder"])

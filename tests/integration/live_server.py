@@ -173,6 +173,11 @@ ok(r.returncode == 0 and [t for t in titles() if t[0] == "waits"], "after the re
 ok(len(logs) <= 20, "start logs kept: %d" % len(logs))
 # a state folder nothing has made yet: the first write makes it and runs, it does not wait
 server("--stop")
+local = ENV.copy()
+del local["MASTER_LEDGER_FILE"]
+rc, out, err = tkit.run_script(MASTER, "t-add", "--title", "local write", "details", env=local, cwd=PROJ)
+ok(rc == 0 and any(title == "local write" for title, _ in titles()) and os.path.isfile(os.path.join(tkit.kit_state(KIT, local), "dashboard.stopped")),
+   "write while stopped without MASTER_LEDGER_FILE: rc %d %s" % (rc, err[-300:]))
 FRESH = dict(ENV, SESSION_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"), CLAUDE_MASTER_DIR=os.path.join(TMP, "fresh-state", "p"))
 r = subprocess.run([sys.executable, "-I", MASTER, "t-add", "--title", "first write", "details"], env=FRESH, cwd=PROJ, capture_output=True,
                    text=True, timeout=900, stdin=subprocess.DEVNULL)

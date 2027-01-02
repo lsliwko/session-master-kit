@@ -25,7 +25,7 @@ import tempfile
 import time
 from smk.base.binding import for_master
 from smk.ledger import access
-from smk.base import signals, timefmt
+from smk.base import signals, suspension, timefmt
 from smk.base.errors import KitError
 from smk.project import folders
 
@@ -379,6 +379,8 @@ def run_parts(names, conf, dry, now):
 	"""Run the parts NAMES in the fixed order; return [(part, actions, warnings)]. A part that raises gives one warning."""
 	out = []
 	for name in PARTS:
+		if not dry and suspension.active():
+			break
 		if name not in names:
 			continue
 		try:
@@ -506,28 +508,41 @@ def loop_step(now=None):
 
 	Return one summary line, or None when nothing was done and no warning is new (an unchanged warning counts as new again after 7 days).
 	The state is written before the work, so a crash or a slow part is not repeated every round; OSError when it cannot be written."""
+	if suspension.active():
+		return []
 	from smk.upkeep import doc_consolidate
 	now = time.time() if now is None else now
 	signals.emit("loop_tick", now=now)
+	if suspension.active():
+		return []
 	doc_consolidate.loop_step(now)
+	if suspension.active():
+		return []
 	try:
 		from smk.session import services
 		services.loop_step(now)	# restart a dead service of the master (back-off, inbox post)
 	except Exception:
 		pass
-	_facts_step(now)
-	_keywords_step(now)
-	_tuning_step(now)
+	for step in (_facts_step, _keywords_step, _tuning_step):
+		if suspension.active():
+			return []
+		step(now)
+	if suspension.active():
+		return []
 	closed = _close_idle_step(now)
 	conf = settings()
-	if not conf["enabled"]:
+	if not conf["enabled"] or suspension.active():
 		return closed
 	_compression_step(now)
+	if suspension.active():
+		return closed
 	fence = M.current_fence_token()
 	state = M._read_state_json(_state_path(), dict)
 	if state.get("fence") == fence and 0 <= now - _num(state.get("last")) < conf["interval_hours"] * 3600:
 		return closed
 	warned = state.get("warned") if isinstance(state.get("warned"), dict) else {}
+	if suspension.active():
+		return closed
 	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": warned})
 	res = run_parts([p for p in PARTS if conf["parts"][p]], conf, False, now)
 	actions = [a for _, acts, _ in res for a in acts]
@@ -539,6 +554,8 @@ def loop_step(now=None):
 			keep[key] = now
 		else:
 			keep.setdefault(key, warned[key])
+	if suspension.active():
+		return closed
 	M._write_state_json(_state_path(), {"last": now, "fence": fence, "warned": keep})
 	if not actions and not fresh:
 		return closed

@@ -489,6 +489,9 @@ def _handle(handler, method, ctx):
 			if after:
 				ctx["restarting"].set()	# rejects further writes; shutting_down also suppresses the re-exec
 				if after == "shutdown":
+					from smk.base import platform_compat as PC
+					from smk.session import home
+					PC.state_files().write_file(os.path.join(home.KIT_STATE, "dashboard.stopped"), "stopped\n")
 					ctx["shutting_down"].set()
 		try:
 			_send_json(handler, status, {"ok": True, "data": data})

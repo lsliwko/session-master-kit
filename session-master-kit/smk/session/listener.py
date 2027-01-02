@@ -113,6 +113,10 @@ def _master():
 
 def missing():
 	"""True when a listener was used here and none runs for the present master."""
+	from smk.session import services
+	from smk.base import suspension
+	if suspension.active() or services.held("listener"):
+		return False
 	lock, _provider = _master()
 	data = _read() if lock else None
 	return data is not None and not (data.get("session") == lock.get("pid") and _runs(data))

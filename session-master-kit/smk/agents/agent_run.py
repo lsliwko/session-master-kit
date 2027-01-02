@@ -827,6 +827,12 @@ def _run_chain(opts):
 			path = M.status_abspath(entry)
 			done = status_files.status_final(path, decorated=True)
 			sweep = entry.get("job_kind") == "sweep" and not (path and os.path.exists(path))
+			from smk.base import suspension
+			if suspension.active() and not done:
+				if path:
+					with M.PC.protected_append(status_files.registered_status(path, entry)) as report:
+						report.write(b"\nSTATUS: STOPPED by user\n")
+				_record(opts.job, dict(final="STATUS: STOPPED by user", outcome="STOPPED"), expected_run=entry["run_id"])
 			signals.emit("worker_exited", agent=opts.job, tasks=entry.get("tasks", []), run_id=entry["run_id"])
 			if not entry.get("pending_history") and not entry.get("archived") and (done or (sweep and not entry.get("worker_rc"))):
 				results.finish_agent(opts.job, "status file" if done else "agent-done", decorated=True, expected=entry,
@@ -1036,7 +1042,13 @@ def _main(argv):
 		if opts.group:
 			batching.group_join(opts.group, opts.job)
 			joined = True
-		with M.PC.stop_requests() as opts.stop:
+		from smk.base import suspension
+		with M.PC.stop_requests() as requested:
+			def stop():
+				if suspension.active():
+					raise M.PC.StopRequested(2)
+				requested()
+			opts.stop = stop
 			if plan:
 				rc, ok, lines = _chain(opts, parser, plan)
 			else:

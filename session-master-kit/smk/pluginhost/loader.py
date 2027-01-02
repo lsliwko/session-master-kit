@@ -319,7 +319,9 @@ class PluginAPI:
 		"alive" | "dead" | "unknown" | "stopped" | "foreign", "pid": N, "owner": {...}, "detail": "..."}; START(env) starts it with the
 		environment ENV (per-session variables removed, the owner record added); STOP() stops it for a restart; USED() -> whether the
 		project uses it (default True). `claim` restarts a program of a former master, the task loop restarts a dead one; MANAGED=False
-		only shows and verifies it. NAME: lower-case letters, digits, '-'; a built-in service name is refused."""
+		only shows and verifies it. NAME: lower-case letters, digits, '-'; a built-in service name is refused.
+		A managed child publishes its PID, waits for smk.base.suspension.ready() and checks suspension.active() before each
+		dispatch and at least once per second. Its stop callback must verify the recorded generation before signalling."""
 		from smk.session import services
 		if not isinstance(name, str) or not _PLUGIN_CMD.match(name) or not callable(check) or name in services.KIT_NAMES:
 			self._rec["warnings"].append("service %r refused: invalid or taken name, or check is not callable" % (name,))
@@ -462,6 +464,9 @@ class PluginAPI:
 	def spawn(self, argv, what, log_path=None):
 		"""Start ARGV (list, no shell) DETACHED and register it like `proc-add` (owner: the live master's name, else plugin:<name>),
 		so procs / proc-wait / status-all see it. Output -> LOG_PATH (default state_path("spawn.log")). pid or None. Never for agents."""
+		from smk.base import suspension
+		if suspension.active():
+			return None
 		if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(x, str) for x in argv):
 			self.log("spawn FAILED: argv must be a non-empty list of strings")
 			return None
@@ -477,6 +482,8 @@ class PluginAPI:
 				        for p in allowed):
 					raise ValueError("unregistered spawn log")
 			with PC.protected_append(log) as stream:
+				if suspension.active():
+					return None
 				pid = processes.spawn_detached(list(argv), stream)
 			owner = (master_lock.live_lock() or {}).get("name") or "plugin:" + self.name
 			registry.proc_add(owner, pid, "%s (plugin %s)" % (what, self.name), log=log, detached=True)
@@ -768,6 +775,9 @@ def plugin_report():
 
 def plugin_lines(kind, *a, prefix=True):
 	"""Lines of every loaded plugin's KIND callbacks ("claim", "status", "pitfalls")."""
+	from smk.base import suspension
+	if suspension.active() and kind in ("claim", "session", "prompt", "status"):
+		return []
 	out = []
 	for rec in loaded_plugins():
 		for f in rec[kind]:
@@ -834,6 +844,9 @@ def _tick_due(rec, index, settings):
 def plugin_event(event, **payload):
 	"""Call every plugin's callbacks for EVENT with a read-only payload; never raises."""
 	try:
+		from smk.base import suspension
+		if suspension.active():
+			return
 		import types
 		recs = [r for r in loaded_plugins() if r["events"].get(event)]
 		if not recs:

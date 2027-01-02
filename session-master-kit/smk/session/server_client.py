@@ -187,7 +187,21 @@ def enabled(cmd, args, plugin_writes=False):
 		return False
 	if not (cmd in WRITES or plugin_writes):
 		return False
-	return not any(a in _DRY for a in args)
+	from smk.base import suspension
+	from smk.session import home
+	if suspension.active() or any(a in _DRY for a in args):
+		return False
+	if not suspension.dashboard(home.KIT_STATE):
+		return True
+	# During a manual stop, use the local writer's locked read and share its restore with the command.
+	from smk.base.flat import submod
+	from smk.ledger import access
+	try:
+		ledger = access.current(submod)
+		ledger._with_ledger_lock(ledger.ledger_events)
+	except Exception:
+		return True	# let startup diagnostics and the waiting queue handle a failed check
+	return False
 
 
 def _client_env(home):
@@ -272,6 +286,9 @@ def ping(state, project, timeout=2.0, attempts=1):
 def start_server(home, reason, wait=True):
 	"""Start the server through `kit_cli.py server --start` (it writes the start log); (ok, one line). WAIT false: start it in the
 	background and return at once (hooks poll ping within their budget)."""
+	from smk.base import suspension
+	if suspension.active() or not wait and suspension.dashboard(home.KIT_STATE):
+		return False, suspension.ERROR if suspension.active() else "dashboard stopped on purpose"
 	import subprocess
 	from smk.base import platform_compat as PC
 	cli = os.path.join(home.KIT_DIR, "kit_cli.py")
@@ -304,6 +321,10 @@ def forward(home, argv):
 	state = home.STATE
 	timeout = 600.0
 	for attempt in range(2):
+		from smk.base import suspension
+		if suspension.active():
+			sys.stderr.write("Check request %s before retrying. Emergency stop in progress.\n" % req["id"])
+			return 1
 		if attempt or ping(state, home.PROJECT) is None:
 			ok, line = start_server(home, "client " + argv[0])
 			if not ok and ping(state, home.PROJECT) is None:	# the start has already waited for a start by another process
@@ -322,6 +343,9 @@ def forward(home, argv):
 		if r is not None and r[0] != 200:
 			sys.stderr.write("SMK server refused the command: %s\n" % (r[1].get("error") if isinstance(r[1], dict) else r[0]))
 			return 2
+	if suspension.active():
+		sys.stderr.write("Check request %s before retrying. No replay queued.\n" % req["id"])
+		return 1
 	path = queue(state, req)
 	failed = last_failed_start(state)
 	sys.stderr.write("QUEUED: the SMK server is busy or unavailable; the write waits in %s for the next sweep or start. Start log: %s\n"

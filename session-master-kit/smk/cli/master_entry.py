@@ -124,6 +124,9 @@ def _from_subagent():
 
 def _run_hook(name):
 	"""Run the selected hook with the short lock deadline, without loading the command table."""
+	from smk.base import suspension
+	if suspension.active() and name not in ("hook", "session-hook"):
+		return 0
 	from importlib import import_module
 	project = os.environ.get("SESSION_MASTER_PROJECT_ID") if name == "hook" else None
 	try:

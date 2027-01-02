@@ -7,9 +7,7 @@ import time
 from contextvars import ContextVar
 from smk.base.errors import KitError
 from smk.base import platform_compat as PC
-from smk.ledger import host
-from smk.ledger import places
-from smk.ledger import store
+from smk.ledger import host, places, store
 
 _REQUEST = re.compile(r"[0-9a-f]{32}")
 _SAVED_HERE = set()	# server request ids this process has checked: its own later writes are parts of the same command
@@ -127,6 +125,9 @@ def _check_request(w):
 def _do_append(w, operation=None, condition=None):
 	"""Append the events with the lock held: assign the next id and batch id, stamp the metadata, rewrite the file atomically."""
 	_check_request(w)
+	from smk.base import suspension
+	if (w.recurring_owner is not None or os.getenv("SMK_SERVER_CHILD") == "1") and suspension.active():
+		raise KitError(suspension.ERROR)
 	_check_owner(w)
 	if condition:
 		condition()

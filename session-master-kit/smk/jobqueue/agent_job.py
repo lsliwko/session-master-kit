@@ -84,7 +84,7 @@ def _row(kind, title, task, start, priority=0, project=None):
 	now = time.time()
 	return {"title": " ".join(title.split())[:120], "task": task, "agent": start.get("job"), "kind": kind, "needs": [], "only": [starts.PLACE], "not": [],
 	        "cpus": 1, "mem_gb": 0, "minutes": float("inf"), "priority": priority, "after": [], "tree": None, "cwd": home.PROJECT, "outs": [],
-	        "out_to": home.PROJECT, "retries": 0, "argv": [], "project": project or (home.PROJECTS.current() if home.PROJECTS else "home"), "state_dir": home.STATE,
+	        "out_to": home.PROJECT, "retries": 0, "argv": [], "project": project or (home.PROJECTS.current() if home.PROJECTS else "home"), "origin_v": 1, "origin_home": os.path.realpath(home.KIT_DIR + "/.."), "state_dir": home.STATE,
 	        "state": "waiting", "machine": None, "run": None, "attempt": 1, "tries": 0, "lost": 0, "exit_code": None, "why": None, "added_ts": now,
 	        "waiting_since": now, "started_ts": None, "ended_ts": None, "cancel": False, "offset": 0, "waiter": None, "marks": {},
 	        "start": dict({"job": None, "brief": None, "sha": None, "providers": [], "options": {}, "follow_up": False, "fence": None, "base": None,
@@ -110,6 +110,8 @@ def _hand_in(row, base=None):
 		if base:
 			store.write(os.path.join("logs", "%d.base" % row["id"]), base)
 		state["next"] += 1
+		if store.blocked(row):
+			raise ValueError("noservices marker exists or queue origin unknown")
 		state["jobs"].append(row)
 		return row["id"]
 	return store.update(change)
@@ -407,13 +409,19 @@ def _approved_copy(number, start):
 	return path
 
 
+def mine_after_start(number, run):
+	"""The last check before replacing this process with the launcher."""
+	row = store.job(store.load(), number)
+	return bool(row and row.get("run") == run and not row["cancel"] and not store.blocked(row))
+
+
 def run_agent(number):
 	"""`queue run-agent N`, in the place of the job: check everything again, note the start, become the launcher."""
 	run = os.environ.get("SMK_QUEUE_RUN")
 
 	def mine(state):
 		row = store.job(state, number)
-		if row and run and "start" in row and row["kind"] == "agent" and row["run"] == run and row["state"] in store.ACTIVE and not row["cancel"] and not row["start"]["begun"]:
+		if row and run and not store.blocked(row) and "start" in row and row["kind"] == "agent" and row["run"] == run and row["state"] in store.ACTIVE and not row["cancel"] and not row["start"]["begun"]:
 			return row
 		return None
 
@@ -491,6 +499,8 @@ def run_agent(number):
 	if why:
 		return not_now(why)
 	sys.stdout.flush()
+	if not mine_after_start(number, run):
+		return NOT_NOW
 	os.execvpe(argv[0], argv, env)
 
 
@@ -558,12 +568,14 @@ def _outcome(row, code, finished=None):
 	return state, None if state == "done" else line
 
 
-def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False):
+def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False, advance=None):
 	"""The supervisor of the agent row NUMBER has ended (GONE: without a result; CANCELLED: it ended the launcher for a cancel). True when its run
 	can be removed."""
 	row = store.job(store.load(), number)
 	if not row or row["run"] != run or row["state"] not in store.ACTIVE:
 		return True
+	if store.stop_requested(row):
+		return False
 	begun = row["start"]["begun"]
 	what, why = _outcome(row, code, finished) if begun else ("again", None)
 	ended = ENDED % row["start"]["job"] if cancelled else None
@@ -579,7 +591,13 @@ def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False)
 		j = store.job(state, number)
 		if not j or j["run"] != run or j["state"] not in store.ACTIVE:
 			return
-		j.update(offset=offset, unsure=False)
+		if store.stop_requested(j) or store.needs_exit(j) != store.needs_exit(row):
+			return False
+		if advance:
+			advance(j)
+		else:
+			j["offset"] = offset
+		j["unsure"] = False
 		if begun:
 			j["start"]["begun"].pop("spared", None)
 			j["start"]["begun"].update({k: begun[k] for k in ("spared",) if k in begun})
@@ -587,7 +605,7 @@ def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False)
 			j["start"]["begun"].update(seen=begun["seen"], seen_start=begun.get("seen_start"), procs=begun.get("procs", []))
 		if what == "running":
 			j.update(state="running", why=why and ended or why or j["why"])
-		elif j["cancel"]:
+		elif j["cancel"] or j.get("why") == store.STOPPED and (what == "again" or lost):
 			store.finish(j, "cancelled", code, ended or (begun or {}).get("spared"))
 		elif what == "again":
 			if code != NOT_NOW:
@@ -611,8 +629,7 @@ def settle(number, run, gone, code, offset, cfg, finished=None, cancelled=False)
 			if what == "failed" and (not listens or why.startswith("start not confirmed")):	# else the listener reports it
 				tell(state, "queue job %d (agent %s) failed: %s. `queue retry %d` starts it again. Log: master.py queue log %d" % (
 					number, j["agent"], why, number, number), j)
-	store.update(change)
-	return what != "running"
+	return store.update(change) is not False and what != "running"
 
 
 # ---- posts to the master: saved with the change they report, delivered once by their key ----
@@ -697,7 +714,7 @@ class Starter:
 		"""Write the decision OUT into STATE; return the row that starts now, for the worker of the place, or None."""
 		def waiting(number):
 			row = store.job(state, number)
-			return row if row and row["state"] == "waiting" else None
+			return row if row and row["state"] == "waiting" and not store.blocked(row) else None
 
 		for number in out.get("read", ()):
 			row = store.job(state, number)

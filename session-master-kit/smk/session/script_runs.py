@@ -433,6 +433,9 @@ def _find(events, n, action_id):
 
 def start(events, n, action_id):
 	"""Start the button ACTION_ID of question N; returns the run id."""
+	from smk.base import suspension
+	if suspension.active():
+		raise KitError(suspension.ERROR)
 	if _incomplete():
 		raise KitError("Incomplete ledger history. Restore missing revisions before running scripts.")
 	action, key, active = _find(events, n, action_id)
@@ -550,6 +553,7 @@ def _spawn(rec, log):
 
 def run(run_id):
 	"""The supervisor of one run (its own detached process)."""
+	from smk.base import suspension
 	stop_file = os.path.join(_run_folder(run_id), "stop")
 	log = os.path.join(_run_folder(run_id), "output.log")
 	proc = None
@@ -559,7 +563,7 @@ def run(run_id):
 		if not rec or rec["status"] != "starting":
 			return
 		rec["runner"] = _identity(os.getpid())
-		if os.path.exists(stop_file):
+		if suspension.active() or os.path.exists(stop_file):
 			_finish(run_id, rec, None, "stopped")
 		else:
 			try:
@@ -573,12 +577,13 @@ def run(run_id):
 		_save(runs)
 	if proc:
 		with contextlib.suppress(OSError):	# recorded now: let the script run
-			proc.stdin.write(feed)
+			if not suspension.active():
+				proc.stdin.write(feed)
 			proc.stdin.close()
 		stopped = False
 		while proc.poll() is None:	# not reaped yet: the pid and its group are still this child's
 			# Stop ends the group (kill_tree); at a normal end what the script left in its group stays, on purpose
-			if os.path.exists(stop_file):
+			if suspension.active() or os.path.exists(stop_file):
 				PC.kill_tree(proc, grace=GRACE)
 				stopped = True
 				proc.wait()

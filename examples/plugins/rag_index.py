@@ -40,9 +40,12 @@ def ensure(every, state_file=None):
 	if _running(state_file):
 		return
 	try:
+		from smk.base import suspension
+		if suspension.active():
+			return
 		w = _watch()
 		if os.path.exists(w):
-			subprocess.run([sys.executable, "-I", os.path.abspath(w), "start", "--every", str(int(every))],
+			subprocess.run([sys.executable, "-I", os.path.abspath(w), "start", "--automatic", "--every", str(int(every))],
 			               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 	except Exception:
 		pass

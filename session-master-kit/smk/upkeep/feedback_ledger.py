@@ -339,6 +339,9 @@ def report_lines(led):
 
 def stop_hook():
 	"""Stop hook: block once per new unassigned item so it gets a fix job, otherwise print a one-line count of unresolved feedback."""
+	from smk.base import suspension
+	if suspension.active():
+		return 0
 	try:
 		data = json.load(sys.stdin)
 	except ValueError:

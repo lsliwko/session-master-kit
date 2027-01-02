@@ -293,6 +293,8 @@ def test_inprocess():
 			if [True] not in stops:
 				raise subprocess.TimeoutExpired("x", seconds)
 
+		poll = wait
+
 	stops, popen, stop, handlers = [], subprocess.Popen, M.PC.stop_tree, M.PC.on_stop_signals
 	real_start = M.proc_start_time
 	R.subprocess = type("S", (), {"Popen": Interrupted, "TimeoutExpired": subprocess.TimeoutExpired})

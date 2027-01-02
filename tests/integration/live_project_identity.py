@@ -35,7 +35,7 @@ class RecordedProcesses(base.RecordedProcesses):
 	"""Check ownership of recorded keep-awake processes."""
 	def test_caffeine(self):
 		"""`caffeine stop` ends the recorded process only; a process named by an old record without a start time is left alone: its number may belong to another one."""
-		tool = mock.patch.object(M, "keepawake_argv", return_value=["unused"])	# a system without a keep-awake tool does nothing
+		tool = mock.patch.object(M, "keepawake_argv", return_value=[sys.executable, "-c", "pass"])	# a system without a keep-awake tool does nothing
 		tool.start()
 		self.addCleanup(tool.stop)
 		other = child(B, M.KEEPAWAKE_MARKER)

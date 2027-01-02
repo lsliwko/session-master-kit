@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 
-from smk.base import platform_compat as PC
+from smk.base import platform_compat as PC, suspension
 from smk.base.errors import KitError
 from smk.search import log_config
 from smk.search.log_config import UNKNOWN, subjects
@@ -545,6 +545,8 @@ def index_file(c, env, path, kind, deadline, counter, wait_load=False):
 		read = None if kind == "report" else env.reader(f)
 		while True:
 			pause(wait_load)
+			if suspension.active():
+				raise Stop(suspension.ERROR)
 			if deadline and time.time() > deadline:
 				raise Stop("time budget used up")
 			done, size = True, 0
@@ -572,6 +574,8 @@ def index_file(c, env, path, kind, deadline, counter, wait_load=False):
 			tail, saved = digest.hexdigest(), f.saved()
 			if "cwd" in f.state and "cwd" not in saved:  # not to be stored: the next change reads the file from its start
 				tail = "!"
+			if suspension.active():
+				raise Stop(suspension.ERROR)
 			with Write(c, env.facts):
 				if fid is None:
 					fid = c.execute("insert into files(path, kind) values(?,?) returning id", (hidden, kind)).fetchone()[0]
@@ -621,6 +625,8 @@ def _learn(c, env, listed):
 				raise Stop("the ledger cannot be read")
 			env.recall(c)
 		try:
+			if suspension.active():
+				raise Stop(suspension.ERROR)
 			with Write(c, env.facts):
 				save_tasks(c, env)
 				withdraw(c, env, env.left_out(c, tails=False))
@@ -640,6 +646,8 @@ def _run(c, max_seconds, wait, days, wait_load):
 		listed = env.sources(days)
 		_learn(c, env, [path for path, kind in listed if kind == "ledger"])
 		for path, kind in listed:
+			if suspension.active():
+				raise Stop(suspension.ERROR)
 			try:
 				while True:
 					try:
@@ -652,11 +660,12 @@ def _run(c, max_seconds, wait, days, wait_load):
 			except (OSError, ValueError):
 				if kind == "ledger" and env.excludes():
 					raise Stop("the ledger cannot be read")
-		if not days:
+		if not days and not suspension.active():
 			put_meta(c, "last_index", time.time())
 			sync_keywords(c)
 			refresh_lists(c, step=not wait, deadline=deadline)
 	except Stop as e:
 		why = str(e)
-	sweep(c)
+	if not suspension.active():
+		sweep(c)
 	return changed, why

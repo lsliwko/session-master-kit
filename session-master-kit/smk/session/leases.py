@@ -96,7 +96,11 @@ def _wait_lease(path, ttl, holder, deadline, me, my_start, stack):
 	"""Publish contention until acquisition or timeout."""
 	n = denied = 0
 	began = time.monotonic()
+	from smk.base import suspension
 	while True:
+		if holder == "task-loop" and suspension.active():
+			from smk.base.errors import KitError
+			raise KitError(suspension.ERROR)
 		tok = {"pid": me, "lstart": my_start, "token": "%d-%d-%d-%s" % (me, int(time.time() * 1000), n, os.urandom(4).hex()),
 		       "heartbeat": time.time(), "ttl": ttl, "holder": holder}
 		fd = None

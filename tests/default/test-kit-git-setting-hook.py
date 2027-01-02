@@ -101,6 +101,17 @@ class Hook(unittest.TestCase):
 		                line("cp x.json session-master-kit/*", run="bash docs/probe.sh", file="docs/probe.sh")):
 			self.assertTrue(self.reason(command, agent_id="a1"), command)
 
+	def test_literal_setting_name_in_output(self):
+		"""Data in a literal write is harmless. A settings destination or an executable tail is still checked."""
+		name = "session-master-kit/session-master-config.json"
+		refused = ("BLOCKED (agent): only the user can change the git setting, in the dashboard. A sub-agent may only read a settings file of the "
+		           "kit from the shell, and edit it where the result can be checked: report your wish to the master.")
+		for op in (">", ">>"):
+			for template in ("cat %s %%s <<'END'\n%s\nEND" % (op, name), "echo '%s' %s %%s" % (name, op), "printf '%s' %s %%s" % (name, op)):
+				self.assertIsNone(self.reason(template % "docs/notes.md", agent_id="a1"))
+				self.assertEqual(self.reason(template % name, agent_id="a1"), refused)
+				self.assertEqual(self.reason(template % "docs/notes.md" + "\necho x > " + name, agent_id="a1"), refused)
+
 	def test_loop_over_words_which_only_reads(self):
 		"""A loop over plain words whose body only reads is a read; one which writes, or may change its variable, is not."""
 		names = "session-master-kit/session-master-config.json AGENTS.md"

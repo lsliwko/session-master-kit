@@ -37,7 +37,7 @@ STARTS = re.compile(r"(?:\w*subprocess\.(?:run|Popen|call|check_call|check_outpu
                     r"|shutil\.which|(?:\w+\.)*(?:run|which|output|ask|_run|run_capture|run_shell_capture))$")
 SYSTEM = re.compile(r"(?:\w*subprocess|os|shutil)\.")	# calls of the library, no functions of the kit
 NAME = re.compile(r"(?:[A-Za-z]:)?[\w./\\+][\w./\\+-]*")
-SUBCOMMANDS = {"exec", "index", "install", "post", "self-compact"}	# first words of lists that a program is put in front of
+SUBCOMMANDS = {"exec", "index", "install", "listen", "post", "self-compact"}	# first words of lists that a program is put in front of
 SHELL_WORDS = {	# what a script may use besides ALLOWED: builtins of the shell and base commands
 	*"[ [[ : . break pwd case cd command continue echo eval exec exit export local printf read return set shift source test trap true false type umask unset wait kill".split(),
 	*"awk basename cat chmod cmp cp cut date dirname env find grep head id ls mkdir mktemp mv rm rmdir sed sleep sort stat tail tee touch tr uname uniq wc xargs".split(),

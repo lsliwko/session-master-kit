@@ -22,6 +22,7 @@ from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.jobqueue import queue_text
 from smk.jobqueue import waiters
+from smk.jobqueue.plan import STOPPED, STOPPING
 from smk.session import home
 from smk.session.home import P
 
@@ -46,9 +47,64 @@ def _throwaway():
 	return state if any(P.path_inside(real, os.path.realpath(p)) for p in places if p) else None
 
 
+def origin(row):
+	"""Use the submitting installation even when another kit serves this machine."""
+	if "origin_home" in row or "origin_v" in row:
+		root = row.get("origin_home")
+		if row.get("origin_v") == 1 and isinstance(root, str) and os.path.isabs(root) and os.path.realpath(root) == root:
+			return root
+		return None
+	state = row.get("state_dir")
+	owner = P.state_owner(state) if isinstance(state, str) and state else None
+	if owner and os.path.isabs(owner) and os.path.isfile(os.path.join(owner, "session-master-kit", "master.py")):
+		return os.path.realpath(owner)
+	return None
+
+
+def stop_requested(row):
+	"""Ambiguous ownership blocks new starts but never authorizes cancelling a running program."""
+	from smk.base import suspension
+	root = origin(row)
+	return bool(root and os.path.isdir(root) and suspension.active(root))
+
+
+def blocked(row):
+	"""No dispatch on behalf of an unknown installation."""
+	from smk.base import suspension
+	root = origin(row)
+	return not root or not os.path.isdir(root) or suspension.active(root)
+
+
+def needs_exit(row):
+	return unconfirmed(row) or row["state"] in ACTIVE and row.get("why") != STOPPED
+
+
+def unconfirmed(row):
+	"""Giving up a silent machine is not an exit receipt."""
+	return row["state"] == "cancelled" and str(row.get("why")).startswith("given up: it may still run on ")
+
+
+def suspend(row):
+	"""Persist cancellation and manual holds using the queue's own fields."""
+	if row["state"] in ACTIVE and not row["cancel"] and needs_exit(row) and stop_requested(row):
+		row.update(cancel=True, why=STOPPING)
+	elif row["state"] == "waiting":
+		if "start" in row:
+			row["start"]["held"] = {"by": "hand", "why": "emergency stop"}
+		else:
+			if not row.get("hold") and stop_requested(row):
+				row["why"] = STOPPING
+			row["hold"] = True
+
+
+def location():
+	"""Resolve without creating or changing the permissions of the queue."""
+	return os.environ.get("SMK_QUEUE_DIR") or os.path.join(_throwaway() or P.state_root(), P.MACHINE_FOLDER, "queue")
+
+
 def folder():
 	"""The queue's folder, made when missing; OSError when another user owns it."""
-	path = os.environ.get("SMK_QUEUE_DIR") or os.path.join(_throwaway() or P.state_root(), P.MACHINE_FOLDER, "queue")
+	path = location()
 	logs = os.path.join(path, "logs")
 	if not os.path.isdir(logs):	# one look in place of makedirs on a folder that is there
 		os.makedirs(logs, mode=0o700, exist_ok=True)
@@ -146,8 +202,11 @@ def take_over(other):
 					named = dict(refs)
 					moved_start["start"] = dict(start, passed={}, when=["job %d" % numbers[named[r]] if r in named else r
 					                                         for r in start["when"] if r not in named or named[r] in numbers])
-				state["jobs"].append(dict(entry, **moved_start, id=number, taken_from=source, waiter=None,
-				                          after=[numbers[n] for n in entry["after"] if n in numbers]))
+				imported = dict(entry, **moved_start, id=number, taken_from=source, waiter=None,
+				                after=[numbers[n] for n in entry["after"] if n in numbers])
+				if blocked(imported):
+					suspend(imported)
+				state["jobs"].append(imported)
 				return number
 
 			numbers[entry["id"]] = update(add, legacy_transfer=id(entry) in legacy)
@@ -635,7 +694,7 @@ def tidy(state, cfg):
 	ended = sorted((j for j in state["jobs"] if j["state"] in FINAL), key=lambda j: j["ended_ts"] or 0, reverse=True)
 	wanted, now = needed(state), time.time()
 	gone = {j["id"] for i, j in enumerate(ended) if (i >= cfg["keep_jobs"] or (j["ended_ts"] or 0) < old) and j["id"] not in wanted
-	        and not left_works(j, now)}
+	        and not left_works(j, now) and not ((unconfirmed(j) or j.get("why") == STOPPED or j.get("end_works")) and stop_requested(j))}
 	if keep_record([j for j in state["jobs"] if j["id"] in gone], time.time()) is False:
 		return	# retain the expired jobs and logs until the history can accept them
 	state["jobs"] = [j for j in state["jobs"] if j["id"] not in gone]
@@ -710,7 +769,9 @@ def action(name, number=None, machine=None, where=None, other=None, code=None):
 				finish(entry, "cancelled")
 				return "job %d cancelled" % number
 			entry["cancel"] = True
-			if entry.get("away") and not entry.get("unsure") and bound(entry, settings()[1]):
+			if entry.get("away") and not entry.get("unsure") and not (entry.get("why") == STOPPED and entry.get("outs")) and bound(entry, settings()[1]):
+				if entry.get("why") == STOPPED:
+					entry["why"] = None	# this cancellation came after resume
 				return "job %d: %s does not answer; it is cancelled when that machine answers or its time limit is over (queue cancel %d --give-up does not wait)" % (
 					number, entry["machine"], number)
 			if entry.get("unsure"):
@@ -777,6 +838,8 @@ def action(name, number=None, machine=None, where=None, other=None, code=None):
 				if name == "release" and not entry.get("hold"):
 					raise ValueError("job %d is not held" % number)
 				entry["hold"] = name == "hold"
+				if not entry["hold"] and entry.get("why") == STOPPING:
+					entry["why"] = None
 				return "job %d %s" % (number, "held" if name == "hold" else "released")
 			if name == "release" and entry["state_dir"] != home.STATE:
 				raise ValueError("job %d belongs to another installation; release it there" % number)

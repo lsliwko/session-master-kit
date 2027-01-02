@@ -279,11 +279,11 @@ class Plugin(unittest.TestCase):
         self.assertEqual(self.pid(), pid)
 
     def test_prompt_hook_restarts_stopped_watcher(self):
-        """After a stop the next prompt hook starts the watcher again."""
+        """After a stop for restart the next prompt hook starts the watcher again."""
         self.config({"every": 3})
         self.hook("prompt-hook", {"prompt": "hello", "session_id": "s1"})
         pid = self.wait_pid(True)
-        subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop"], cwd=self.proj, env=self.env,
+        subprocess.run([sys.executable, "-I", os.path.join(self.proj, "session-master-kit", "index-watch.py"), "stop", "--restart"], cwd=self.proj, env=self.env,
                        capture_output=True, timeout=300)
         end = time.time() + 60
         while pid_alive(pid) and time.time() < end:

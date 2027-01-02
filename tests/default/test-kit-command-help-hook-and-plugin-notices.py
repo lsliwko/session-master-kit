@@ -144,7 +144,7 @@ def check_install_lines(proj):
 	ok("%s [has local edits" % examples[1].name in out, "plugin that differs from the previous example: local edits")
 	ok(before == {p.name: p.read_bytes() for p in plugins.glob("*.py")}, "plugins are never overwritten")
 	# takeover skill text
-	skills = [p for p in proj.rglob("SKILL.md") if "session-master" in str(p)]
+	skills = [p for p in proj.rglob("SKILL.md") if p.parent.name == "handover-session-master"]
 	texts = [p.read_text(encoding="utf-8") for p in skills]
 	ok(texts and all("`file-locks`" in t and "`lock-files`" not in t for t in texts), "takeover skills name file-locks (%d files)" % len(texts))
 

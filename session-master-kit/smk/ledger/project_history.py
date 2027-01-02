@@ -412,7 +412,7 @@ def refresh():
 	return added, state()
 
 
-def check():
+def check(guarded=False):
 	"""Read-only proof of the copies. Returns (lines, True when every copy is complete, all together are the ledger and each alone has
 	the same facts)."""
 	path = os.path.abspath(places.ledger_path())
@@ -425,7 +425,7 @@ def check():
 			bare = data and not missing and copy.unprotected()
 			found[key] = missing, entry["problem"] or (bare and "its .gitattributes is missing or cut off"), data
 		return ledger, found
-	ledger, found = store._with_ledger_lock(read)
+	ledger, found = read() if guarded else store._with_ledger_lock(read)
 	out, good, rows, home = [], True, {}, revisions.replay(ledger.lines)
 	for key, (missing, problem, data) in found.items():
 		rows[key] = _rows(data, out)

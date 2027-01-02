@@ -31,6 +31,9 @@ class _Recording(type(os.environ)):
 
 def run_here(kit, name, stdin_bytes, args=()):
 	"""Run hook NAME in this process with STDIN_BYTES as its input; return (exit code, stdout bytes, stderr bytes)."""
+	from smk.base import suspension
+	if suspension.active() and name not in GUARDS and name != "session-hook":
+		return 0, b"", b""
 	script, fixed = HOOKS[name]
 	out, err = io.BytesIO(), io.BytesIO()
 	saved = sys.stdin, sys.stdout, sys.stderr, sys.argv
@@ -116,11 +119,17 @@ def zygote(kit, fd):
 	projects = getattr(sys.modules.get("smk.session.home"), "PROJECTS", None)
 	_FOLDERS.update(projects.configured if projects else {})
 	ctrl = socket.socket(fileno=fd)
+	from smk.base import suspension
+	ctrl.settimeout(1)
 	signal.signal(signal.SIGCHLD, signal.SIG_IGN)	# children are reaped by the system
 	while True:
+		if suspension.active():
+			return 0
 		try:	# a stream socket: calls sent at once can arrive in one read, so take up to 64 sockets (one per byte "h")
 			data, fds, _, _ = socket.recv_fds(ctrl, 64, 64)
-		except InterruptedError:
+		except (InterruptedError, TimeoutError):
+			if suspension.active():
+				return 0
 			continue
 		except OSError:
 			return 0

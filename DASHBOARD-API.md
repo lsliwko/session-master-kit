@@ -54,7 +54,7 @@ master gauge visible. Without a registry, Tasks and Questions use local labels.
 | Error | `{"ok": false, "error": {"code": "<code>", "message": "<text>"}}`; file preview path refusals use plain text |
 | Conditional read | `If-None-Match: <etag>` -> `304` without a body when the data has not changed |
 | Write body | JSON object, at most 16384 bytes (`PATCH /task-loop/nudges`: what 200 full reminders take), `Content-Type: application/json`; an empty body counts as `{}` |
-| Connections | 16 concurrent requests, 10 s idle timeout and 20 s read budget. Excess connections close before dispatch. |
+| Connections | 16 concurrent ordinary requests and 11 reserved places, 10 s idle timeout and 20 s read budget. Excess connections close before dispatch. |
 | JSON responses | Up to 16 MiB after encoding. Ask for fewer panels or items if the response is too large. |
 | Query | At most 16384 characters and 100 fields. |
 | Host | `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (else `403`; DNS-rebinding guard) |

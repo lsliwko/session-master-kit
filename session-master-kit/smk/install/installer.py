@@ -155,7 +155,7 @@ ENTRY_FILES = frozenset((
 	"write-gate-hook.py", "statusline.py", "dashboard.py", "kit_cli.py", "installer.py", "code-search.py", "doc-search.py", "log-search.py",
 	"index-watch.py", "feedback-ledger.py", "todo-open.py", "build-stale.py", "quotes-check.py", "session-procs.py",
 	"session-stats.py", "provider_quota.py", "context_tuning.py", "helper_llm.py", "model_quality.py", "shared-queue.py",
-	"hook.sh", "hook.cmd", "hook_client.py"))
+	"hook.sh", "hook.cmd", "hook_client.py", "emergency.sh", "emergency.cmd"))
 
 
 def copy_rank(rel):
@@ -164,7 +164,7 @@ def copy_rank(rel):
 	rel = rel.replace(os.sep, "/")
 	if rel == "smk/ledger/topic_files.py":
 		return -2	# question_topics imports these helpers
-	if rel in ("smk/agents/brief_files.py", "smk/base/binding.py", "smk/base/trigger_words.py", "smk/cli/text_guard.py", "smk/ledger/access.py", "smk/ledger/question_topics.py"):
+	if rel in ("smk/agents/brief_files.py", "smk/base/binding.py", "smk/base/suspension.py", "smk/base/trigger_words.py", "smk/cli/text_guard.py", "smk/ledger/access.py", "smk/ledger/question_topics.py"):
 		return -1	# publish new import targets before their callers
 	if rel == "smk/providers/__init__.py":
 		return 1	# publish the registry interface only after its adapters and compatibility helpers
@@ -265,18 +265,30 @@ def _notes_plugin_installed(target):
 	return os.path.isfile(os.path.join(target, "session-master-kit", "plugins", "master_notes.py"))
 
 
-def _provider_handover_skill(provider, label, notes=False, tasks="docs/open-tasks.md"):
+def _provider_handover_skill(provider, label, notes=False, tasks="docs/open-tasks.md", emergency=False, questions="docs/open-questions.md"):
 	"""Return the generated takeover skill text; step 5 names q-requests/improvements only when NOTES (master_notes installed) is true."""
 	step5 = ("5. " + ("With master_notes enabled, review `q-requests`, promote or dismiss each, then run `improvements next` and `improvements queue` before choosing work. " if notes else "")
 	         + "Reuse a fresh `t-list` for immediate selection. Refresh after queue processing, new input, changes, completions or blockers, when capacity opens and before stopping.")
 	rel = PROVIDER_HANDOVER_SKILLS[provider][0]
 	name = os.path.basename(os.path.dirname(rel)) if rel.endswith("/SKILL.md") else os.path.splitext(os.path.basename(rel))[0]
+	if emergency:
+		return "\n".join((
+			"---", "name: " + name + "-emergency",
+			"description: Suspend this installation and take over without starting any work.", "---",
+			"%s %s; edits may be replaced on kit upgrade. -->" % (PROVIDER_SKILL_MARK, _kit_version(KIT_DIR)), "",
+			"# Emergency handover — " + label, "",
+			"1. Run `sh session-master-kit/emergency.sh stop` (Windows `session-master-kit/emergency.cmd stop`). Report any unconfirmed stops.",
+			"2. With .smk/noservices present, run `python3 -I session-master-kit/master.py claim <session-name>` once. On Windows, replace `python3` with `py -3`, or use `python` if `py` is unavailable. If the marker is missing, stop here.",
+			"3. Read `docs/hard-rules.md`, `docs/handover.md`, `%s` and `.smk/emergency/report.json`. Use task numbers only. Never repeat the triggering words." % questions,
+			"4. In chat, summarize what stopped, what is still running and what was half done. Name the affected jobs and files.",
+			"5. Wait for the user. Keep the marker and queue holds. Do not resume, launch services or agents, or start tasks.", ""))
 	return "\n".join((
 		"---", "name: " + name,
 		"description: Take over or hand off the session-master role safely in a multi-provider project.", "---",
 		"%s %s; edits may be replaced on kit upgrade. -->" % (PROVIDER_SKILL_MARK, _kit_version(KIT_DIR)), "",
 		"# Session-master handover — " + label, "",
 		"Use this when taking over a stalled master session, switching providers, or handing the master role to another session.", "",
+		"If .smk/noservices or .smk/noservices.resuming exists, stop here and wait for instructions. Use the emergency handover only when requested.", "",
 		"1. Read `docs/hard-rules.md` completely, then read `docs/handover.md` and `%s`." % tasks,
 		"2. Use the host session name and provider. Claim once with `python3 -I session-master-kit/master.py claim <session-name>`, then run the five reads in step 4.",
 		"   Use `python3 -I session-master-kit/master.py CMD` or define `m() { python3 -I session-master-kit/master.py \"$@\"; }` in the same shell call. A command string like `$M inbox` fails in zsh.",
@@ -345,7 +357,8 @@ def install_provider_handover_skills(target, dry=False):
 	config = _PM.load_config(target, os.path.join(target, "session-master-kit"))
 	tooling = config.get("tooling")
 	tasks = tooling.get("tasks_file") if isinstance(tooling, dict) else None
-	_install_skills(target, dry, notes, config.get("takeover_skills"), tasks=tasks or "docs/open-tasks.md")
+	questions = tooling.get("questions_file") if isinstance(tooling, dict) else None
+	_install_skills(target, dry, notes, config.get("takeover_skills"), tasks=tasks or "docs/open-tasks.md", questions=questions or "docs/open-questions.md")
 	home = os.path.expanduser("~")
 	if os.path.isabs(home) and os.path.realpath(home) != os.path.realpath(target):
 		_install_skills(home, dry, False, None, home=True)
@@ -379,13 +392,18 @@ def _install_self_compaction(target, provider, with_skill, dry=False):
 			print(("would " if dry else "") + ("update" if present else "create"), folder)
 
 
-def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tasks.md"):
+def _emergency_path(rel):
+	"""Use the same host directory and file convention as the regular handover."""
+	return rel.replace("handover-session-master", "handover-session-master-emergency")
+
+
+def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tasks.md", questions="docs/open-questions.md"):
 	"""Install, update or keep the generated handover skills of the providers in a project or home folder."""
 	present = _generated_skills(target, home)
 	skipped = []
 	for rel, hosts in _skill_groups(home).items():
 		old = [r for r in _old_skill_paths(rel) if r in present]
-		if home and not old:
+		if home and not old and rel not in present:
 			continue	# never introduce a home skill for a project install
 		path = os.path.join(target, rel)
 		display = path if home else rel
@@ -397,13 +415,18 @@ def _install_skills(target, dry, notes, wanted, home=False, tasks="docs/open-tas
 			print("kept    %s (user-authored file or link; generated skill not installed)" % display)
 		else:
 			label = ", ".join(PROVIDER_HANDOVER_SKILLS[p][1] for p in hosts)
-			data = _provider_handover_skill(hosts[0], label, notes, tasks)
-			action = "update" if rel in present else "create"
 			generated = True
-			if rel not in present or present[rel][0] != data:
-				print(("would " if dry else "") + action, display)
-				if not dry:
-					_atomic_write(path, data)
+			for skill in (rel, _emergency_path(rel)):
+				path = os.path.join(target, skill)
+				display = path if home else skill
+				if _linked_skill(target, skill) or (os.path.lexists(path) and skill not in present):
+					print("kept    %s (user-authored file or link; generated skill not installed)" % display)
+					continue
+				data = _provider_handover_skill(hosts[0], label, notes, tasks, skill != rel, questions)
+				if skill not in present or present[skill][0] != data:
+					print(("would " if dry else "") + ("update" if skill in present else "create"), display)
+					if not dry:
+						_atomic_write(path, data)
 		for p in hosts:
 			if not home:
 				_install_self_compaction(target, p, generated, dry)
@@ -512,6 +535,9 @@ def _target_states(target, dest):
 
 def _restart_watcher(target, dest, states, dry):
 	"""Replace a running index watcher of TARGET, which keeps the old code by itself; say so, with the way by hand, when that fails."""
+	from smk.base import suspension
+	if suspension.active(target):
+		return
 	def record(st):
 		"""The saved record of the watcher of the state folder ST."""
 		return state_files.read_json(os.path.join(st, "rag-index-watch.json"), {}, dict)
@@ -641,7 +667,7 @@ def _generated_skills(target, home=False):
 	"""{path: [text, modification time in ns]} of the generated takeover skill files in the project TARGET."""
 	found = {}
 	for name in _skill_groups(home):
-		for rel in (name, *_old_skill_paths(name)):
+		for rel in (name, _emergency_path(name), *_old_skill_paths(name)):
 			path = os.path.join(target, rel)
 			if not os.path.isfile(path) or _linked_skill(target, rel):
 				continue

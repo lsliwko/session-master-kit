@@ -39,6 +39,7 @@ import threading
 import time
 from pathlib import Path
 
+from smk.base import suspension
 from smk.base.errors import KitError
 from smk.project import folders
 from smk.session import identity
@@ -152,7 +153,7 @@ class _Batch:
 
     def __init__(self, keys, env):
         self.child, self.keys, self.over = None, set(keys), False
-        if keys and not env.get("SESSION_MASTER_SEARCH_COPY"):
+        if keys and not suspension.active() and not env.get("SESSION_MASTER_SEARCH_COPY"):
             with contextlib.suppress(OSError):
                 self.child = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "index-watch.py"), "batch", *keys], cwd=ROOT, env=env,
                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **PC.text_kwargs())
@@ -171,7 +172,7 @@ class _Batch:
             try:
                 words = self.lines.get(timeout=0.2).split()
             except queue.Empty:
-                if gone or time.monotonic() >= end:
+                if gone or suspension.active() or time.monotonic() >= end:
                     break
                 gone = self.child.poll() is not None  # one more wait for what it wrote before it ended
                 continue
@@ -192,7 +193,10 @@ class _Batch:
 def cmd_batch(a):
     """The child of _Batch: a fresh copy of each search module per project, since a module binds its project when it loads."""
     out = sys.stdout
+    suspension.require_start()
     for key in a.keys:
+        if suspension.active():
+            return
         os.environ["SESSION_MASTER_PROJECT_ID"] = key
         ok = []
         walked.begin()	# the code and the documentation index of a project see each folder once
@@ -319,7 +323,7 @@ def one_round(stop, done=None, reports=None):
     batch = _Batch([k for k in present if k not in quiet], env)
     try:
         for key in list(registry.rows) if registry else [None]:
-            if stop:
+            if stop or suspension.active():
                 break
             t0, mine = time.time(), []
             if key in quiet:
@@ -332,15 +336,22 @@ def one_round(stop, done=None, reports=None):
             else:
                 ready = batch.next(key) if key else []
                 for s in SCRIPTS:
-                    if stop:
+                    if stop or suspension.active():
                         break
                     if s in ready:
                         continue
                     try:
-                        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, s), "index", "--quick", *(["--project", key] if key else [])],
-                                           cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600, **PC.text_kwargs())
+                        r = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, s), "index", "--quick", *(["--project", key] if key else [])],
+                                             cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **PC.text_kwargs())
+                        with suspension.watch(r.terminate):
+                            try:
+                                _, err = r.communicate(timeout=600)
+                            except subprocess.TimeoutExpired:
+                                r.kill()
+                                r.communicate()
+                                raise
                         if r.returncode:
-                            mine.append("%s exit %d: %s" % (s, r.returncode, (r.stderr or "").strip()[-300:]))
+                            mine.append("%s exit %d: %s" % (s, r.returncode, (err or "").strip()[-300:]))
                     except Exception as e:
                         mine.append("%s: %s" % (s, PC.subprocess_error(e)))
             if not key:
@@ -370,11 +381,16 @@ def _record(pid, every, generation=None):
 
 def cmd_run(a):
     """A detached child may only consume the reservation its parent committed."""
+    if suspension.active() and not suspension.staging():
+        raise KitError(suspension.ERROR)
     PC.lower_priority()
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     with PC.state_files().locked(STATE):
         rec = read_state()
+        suspension.require_start()
+        if rec.get("stopped") and (a.generation or suspension.staging()):
+            raise KitError("index-watch: stopped by operator")
         if a.generation:
             if (rec.get("generation") != a.generation or rec.get("pid") != os.getpid()
                     or rec.get("stopping") or owner(rec) != "alive"):
@@ -392,6 +408,8 @@ def cmd_run(a):
 
     def publish(**changes):
         """Never wait behind a stop which is itself waiting for this process to exit."""
+        if not os.path.isfile(STATE):  # taking the lock would recreate a deleted state folder
+            return
         try:
             with PC.state_files().locked(STATE, wait=0):
                 if current():
@@ -409,8 +427,8 @@ def cmd_run(a):
         if not current():
             stop.append(1)
 
-    reports = _reports()
-    while not stop and current():
+    reports = _reports() if suspension.ready() else None
+    while not stop and not suspension.active() and current():
         t0 = time.time()
         projects.clear()
         err = one_round(stop, done, reports) if reports else one_round(stop, done)
@@ -421,17 +439,22 @@ def cmd_run(a):
             rec["projects"] = dict(projects)
         publish(last_round=time.time(), mono=time.monotonic(), last_ms=int((time.time() - t0) * 1000), last_error=err)
         end = t0 + a.every
-        while not stop and time.time() < end:
+        while not stop and not suspension.active() and time.time() < end:
             time.sleep(min(1.0, max(0.05, end - time.time())))
+            if not os.path.isdir(ROOT) or not os.path.isfile(STATE):
+                return
     publish(pid=None)
 
 
 def cmd_start(a):
     """Serialize starts, including replacement of the exact generation inspected by maintenance."""
+    if suspension.active() and not suspension.staging():
+        raise KitError(suspension.ERROR)
     with PC.state_files().locked(STATE):
         rec = read_state()
-        if (a.automatic or a.replace_generation) and rec.get("stopped"):  # also when it was stopped after the caller had looked
-            raise KitError("index-watch: stopped by operator")
+        suspension.require_start()
+        if rec.get("stopped") and (a.automatic or a.replace_generation or suspension.staging()):
+            raise KitError("index-watch: stopped by operator. Run master.py services start index-watch")
         pid = running(rec)
         replace = bool(pid and a.replace_generation and a.replace_generation == rec.get("generation"))
         if pid and not replace:
@@ -442,8 +465,11 @@ def cmd_start(a):
         if replace:
             _stop(rec, True)
         generation = os.urandom(16).hex()
+        env = dict(_providers().service_env(), SESSION_MASTER_PROJECT_DIR=ROOT)
+        if suspension.STAGE in os.environ:
+            env[suspension.STAGE] = os.environ[suspension.STAGE]
         p = subprocess.Popen([sys.executable, "-I", SCRIPT, "run", "--every", str(a.every), "--generation", generation],
-                             cwd=ROOT, env=dict(_providers().service_env(), SESSION_MASTER_PROJECT_DIR=ROOT),
+                             cwd=ROOT, env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
         rec = _record(p.pid, a.every, generation)
         end = time.monotonic() + 2.0
@@ -461,7 +487,7 @@ def _stop(rec, restart):
     state, pid = owner(rec), rec.get("pid")
     if state == "unknown":
         raise KitError("index-watch: ownership unconfirmed for pid %s" % pid)
-    rec.update(stopped=not restart)
+    rec.update(stopped=not restart or bool(rec.get("stopped")))
     if state == "alive":
         rec["stopping"] = True
         write_state(rec)
@@ -526,6 +552,7 @@ def main():
             p.add_argument("--generation", help=argparse.SUPPRESS)
         else:
             p.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
+            p.add_argument("--operator", action="store_true", help=argparse.SUPPRESS)
             p.add_argument("--replace-generation", help=argparse.SUPPRESS)
         p.set_defaults(f=f)
     p = sp.add_parser("stop")

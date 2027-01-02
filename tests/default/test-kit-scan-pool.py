@@ -10,6 +10,7 @@ from pathlib import Path  # noqa: E402
 
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[2]
 PC = tkit.load_path("kit_platform_compat_memo_t", tkit.kit_path("platform_compat", root=ROOT), register=True)
+sys.path.insert(0, tkit.kit_dir(root=ROOT))
 POOL = tkit.load_path("kit_scan_pool_t", tkit.kit_path("smk/search/scan_pool.py", root=ROOT), register=True)
 
 

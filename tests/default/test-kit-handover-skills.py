@@ -101,7 +101,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			buf = io.StringIO()
 			with contextlib.redirect_stdout(buf):
 				installer.install_provider_handover_skills(root, dry=True)
-			self.assertEqual(buf.getvalue().count("would create "), 10)	# 7 skills, the Claude mod and two self-compaction shims
+			self.assertEqual(buf.getvalue().count("would create "), 17)	# 7 skill pairs, the Claude mod and two self-compaction shims
 			self.assertEqual(os.listdir(root), [])
 
 			manual_rel = installer.PROVIDER_HANDOVER_SKILLS["claude"][0]
@@ -188,12 +188,17 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			extra.write_text("keep")
 			self.assertEqual(run(True).count("would remove "), len(old))
 			self.assertTrue(all(path.exists() for path in old))
-			self.assertEqual(run().count("create "), 17)	# 14 skills, the Claude mod and two self-compaction shims
+			self.assertEqual(run().count("create "), 31)	# 14 skill pairs and three companion files
 			self.assertFalse(any(path.exists() for path in old))
 			self.assertEqual(extra.read_text(), "keep")
 			for base in (project, self.home):
 				for p, rel in paths.items():
 					text = (base / rel).read_text(encoding="utf-8")
+					emergency = (base / rel.replace("handover-session-master", "handover-session-master-emergency")).read_text(encoding="utf-8")
+					self.assertIn("name: handover-session-master-emergency\n", emergency, p)
+					self.assertLess(emergency.index("emergency.sh stop"), emergency.index("master.py claim"))
+					self.assertIn("Wait for the user", emergency)
+					self.assertNotIn("t-list", emergency)
 					self.assertEqual(text.splitlines()[1], "name: handover-session-master", p)
 					self.assertNotIn("session-master-handover", text)
 					self.assertIn("/read .aider/handover-session-master.md", text)
@@ -213,7 +218,7 @@ class TestProviderHandoverSkills(unittest.TestCase):
 			manual.write_text("personal")
 			installer.install_provider_handover_skills(root)
 			self.assertFalse(old.parent.exists())
-			self.assertEqual(list(project.rglob("*.md")), [project / ".agents/skills/handover-session-master/SKILL.md"])
+			self.assertEqual(set(project.rglob("*.md")), {project / (".agents/skills/handover-session-master%s/SKILL.md" % suffix) for suffix in ("", "-emergency")})
 			self.assertEqual(manual.read_text(), "personal")
 			self.assertEqual(list(self.home.rglob("*.md")), [manual])
 

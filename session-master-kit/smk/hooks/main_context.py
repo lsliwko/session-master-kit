@@ -689,6 +689,9 @@ def main():
 	Sub-agents only receive the search notice. Disabled by MAIN_CONTEXT_OFF=1 or the `enabled` setting. The `--check TRANSCRIPT`
 	dry run is handled before main() is called.
 	"""
+	from smk.base import suspension
+	if suspension.active():
+		return 0
 	if os.environ.get("MAIN_CONTEXT_OFF") == "1" or CFG.get("enabled") is False:
 		return
 	try:

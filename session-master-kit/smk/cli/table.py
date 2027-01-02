@@ -56,6 +56,8 @@ COMMANDS = (
 	Command('scaffold', "smk.cli.kit_commands:cmd_scaffold", 'scaffold [--project KEY] [--dry-run]', ('scaffold',), report_plugins=False),
 	Command('kit-check', "smk.cli.kit_commands:cmd_kit_check", 'kit-check [--self-test]', ('kit-check',), report_plugins=False),
 	Command('kit-restore', "smk.cli.kit_commands:cmd_kit_restore", 'kit-restore PATH ... | --all [--dry-run]', ('kit-check',), report_plugins=False),
+	Command('emergency', "smk.cli.emergency:command", 'emergency stop|check|resume', ('emergency',), report_plugins=False),
+	Command('services', "smk.cli.emergency:command", 'services stop|start NAME', ('services',), report_plugins=False),
 	Command('claim', "smk.cli.session_commands:cmd_claim", 'claim NAME', ('claim',), check="smk.cli.checks:_check_claim", keep_awake=True),
 	Command('status', "smk.cli.session_commands:cmd_status", 'status', ('status', 'status-all')),
 	Command('who', "smk.cli.session_commands:cmd_who", 'who [--me NAME]', ('who',)),

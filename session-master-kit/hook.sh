@@ -46,7 +46,7 @@ else	# kit_loader.side_folder(): the real path of the kit folder with "+" for "/
 	fi
 fi
 Z=
-[ -r "$C" ] && read -r _ _ Z < "$C"	# first line: "# pid N" of the server (a killed server leaves this file behind)
+[ ! -e "$K/../.smk/noservices" ] && [ ! -e "$K/../.smk/noservices.resuming" ] && [ -r "$C" ] && read -r _ _ Z < "$C"	# first line: "# pid N" of the server (a killed server leaves this file behind)
 A=$$ W=
 if [ -r "/proc/$$/winpid" ]; then	# Git Bash, Cygwin: the server and the hooks see Windows pids
 	read -r A < "/proc/$$/winpid"

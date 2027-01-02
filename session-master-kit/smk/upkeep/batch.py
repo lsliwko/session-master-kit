@@ -165,6 +165,9 @@ def _start(batch, why, told=True):
 
 def start_due(told=True):
 	"""Start every waiting batch whose time has come; return their numbers. TOLD: the caller says so itself."""
+	from smk.base import suspension
+	if suspension.active():
+		return []
 	if not any(b["state"] == "waiting" for b in read()["batches"].values()):
 		return []
 	procs = running.read_procs()

@@ -167,6 +167,8 @@ def launch(cli, argv, state, project, port, env, log):
 
 	The caller holds the ownership transition lock. OSError when no server became ready: the folder of the answer is then removed,
 	and a guard that finds it gone ends its server and itself."""
+	from smk.base import suspension
+	suspension.require_start(project)
 	tmp = folders.temp_folder(project, "server-guard", dir=state)
 	try:
 		ready = os.path.join(tmp, "ready")
@@ -276,7 +278,7 @@ def _spawn(spec, port, ownership):
 	argv = list(spec["argv"])
 	if port:
 		argv = argv[:3] + ["--port", str(port)]
-	rec = ownership.launch(argv, spec["state"], spec["project"], port, timeout=15, env=dict(spec["env"]), stdin=subprocess.DEVNULL,
+	rec = ownership.launch(argv, spec["state"], spec["project"], port, automatic=True, timeout=15, env=dict(spec["env"]), stdin=subprocess.DEVNULL,
 	                       stdout=sys.stdout, stderr=sys.stderr, **PC.detach_kwargs_visible())
 	return rec, PC.LAST_REPLACEMENT
 
@@ -304,8 +306,11 @@ class _Adopted:
 
 	def wait(self):
 		"""Wait for its end; 0 when it recorded a normal end, else None."""
+		from smk.base import suspension
 		polls, ends = 0, PC.EndWatch()
 		while not _gone(self.pid):
+			if suspension.active(self._spec["project"]) and not suspension.staging(self._spec["project"]):
+				return None	# leave a still-draining writer to its own shutdown protocol
 			polls += 1
 			if not polls % 5 and self._ownership.state_of(self._rec, self.port, self._spec["project"], self._spec["argv"][2]) == "dead":
 				break	# another process has the pid now
@@ -345,6 +350,8 @@ def _first(spec, ownership):
 
 def _guard(spec, report, ownership):
 	"""Watch the server: end with it, watch its replacement, restart it after a crash, or give up."""
+	from smk.base import suspension
+	suspension.require_start(spec["project"])
 	state, project, argv = spec["state"], spec["project"], spec["argv"]
 	kit = os.path.dirname(argv[2])
 	try:
@@ -374,9 +381,19 @@ def _guard(spec, report, ownership):
 				print("server guard: %s" % ex, file=sys.stderr, flush=True)
 			if os.path.exists(_stop_path(state)):	# wanted while it started: a signal could not reach it yet
 				proc.terminate()
+		if proc and not isinstance(proc, _Adopted):
+			while proc.poll() is None:
+				if suspension.active(project) and not suspension.staging(project):
+					return 0	# no restart while the server finishes admitted writes
+				try:
+					proc.wait(timeout=.5)	# reap a crashed server promptly between emergency checks
+				except subprocess.TimeoutExpired:
+					pass
 		code = proc.wait() if proc else 1
 		# A stop writes its request before it ends the server. No lock here: a start that waits for this guard's lock holds it.
-		stopped = os.path.exists(_stop_path(state))
+		stopped = os.path.exists(_stop_path(state)) or suspension.active(project) and not suspension.staging(project)
+		if suspension.active(project) and not suspension.staging(project):
+			return 0
 		# The replacement is recorded before the old server ends.
 		rec = _live(spec, ownership, lambda pid: pid != (proc and proc.pid))
 		if stopped:
@@ -399,7 +416,7 @@ def _guard(spec, report, ownership):
 		child.clear()
 		try:
 			with ownership.transition(kit):
-				if os.path.exists(_stop_path(state)) or not os.path.isfile(argv[2]) or ownership.find(kit, project, starting=True):
+				if suspension.active(project) or suspension.present(os.path.join(state, "dashboard.stopped")) or os.path.exists(_stop_path(state)) or not os.path.isfile(argv[2]) or ownership.find(kit, project, starting=True):
 					return 0
 				rec, proc = _spawn(spec, port, ownership)
 				port, began = rec["port"], time.monotonic()

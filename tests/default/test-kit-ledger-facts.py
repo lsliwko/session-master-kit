@@ -734,7 +734,7 @@ import dashboard as d
 from smk.dashboard import embedding_queue, server
 class Server:
 	server_port = 18999
-	serve_forever = server_close = drain = lambda self: None
+	serve_forever = server_close = drain = lambda self, timeout=5: None
 server._bind_server = lambda *a, **k: Server()	# no listener: tests/integration/live_server_restart_row.py has the real one
 embedding_queue.running = contextlib.nullcontext
 server.serve(18999)

@@ -53,7 +53,7 @@ def record(**more):
 			json.dump([r for r in rows if r["agent"] != job] + [row], f)
 		os.replace(%(procs)r + ".part", %(procs)r)
 
-row = {"kind": "agent", "agent": job, "run_id": os.urandom(4).hex(), "work_dir": work, "status": os.path.join(work, "status.md"),
+row = {"kind": "agent", "agent": job, "run_id": os.environ["SMK_QUEUE_RUN_ID"], "work_dir": work, "status": os.path.join(work, "status.md"),
        "added": time.strftime("%%Y-%%m-%%d %%H:%%M:%%S"), "launcher_pid": os.getpid(), "launcher_lstart": start(os.getpid()),
        "worker_pid": agent.pid, "worker_lstart": start(agent.pid)}
 signal.signal(signal.SIGTERM, lambda *a: agent.terminate())
@@ -210,7 +210,7 @@ with fx.Env(Q) as env:
 		master("queue", "agent", "real", os.path.join(root, "real.md"), "--task", "1", "--provider", "gpt", "--kind", "code", "--when", "T2, Q1=a")
 		until(lambda: "waits for T2; waits for your answer to Q1" in master("queue", "status", "--agents"), "it waits for the task and the answer")
 		master("t-done", "2", "--note", "done")
-		master("q-answer", "1", "a")
+		master("q-answer", "1", "--prompt", get(1)["start"]["_pins"]["Q1=a"], "--chosen", "a", "--", "This.")
 		state(1, "done", "failed")
 		ok(get(1)["state"] == "done", "the kit's own launcher ran and ended well", str(get(1)) + store.log_text(1))
 		rows = json.load(open(os.path.join(real["SESSION_MASTER_DIR"], "procs.json")))

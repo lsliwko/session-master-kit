@@ -244,6 +244,8 @@ def serve(port=None, args=()):
 		if "--report" in args:	# the start log of kit_cli.py server: folders and the ledger check, one JSON line
 			print(json.dumps(server_v3.startup_report()), flush=True)
 		return
+	from smk.base import suspension
+	suspension.require_start()
 	v2_ctx = {"server_id": server_id, "kit_version": kit_version, "version_stamp": version_stamp, "command": command, "write_lock": write_lock,
 	          "restarting": restarting, "shutting_down": shutting_down}
 
@@ -254,7 +256,7 @@ def serve(port=None, args=()):
 			"""Limit work by route without blocking the listener on an incomplete request."""
 			if not super().parse_request():
 				return False
-			if self.server.admit(self.request, self.command, self.path):
+			if (not suspension.active() or self.path in ("/api/server-id", "/api/v2/meta")) and self.server.admit(self.request, self.command, self.path):
 				return True
 			self.close_connection = True
 			_busy(self.request)
@@ -403,6 +405,7 @@ def serve(port=None, args=()):
 		child = generation and not restoring
 		# A launched child's parent holds the lock until service_actions sends its receipt.
 		with contextlib.nullcontext() if child else ownership.transition(home.KIT_DIR):
+			ownership.admit(home.KIT_STATE, ready_file or restoring or "--automatic" in args)
 			if restoring and ownership.read(pidfile) != rec:
 				return
 			if not child and port is None and ownership.find(home.KIT_DIR, shared.M.PROJECT, starting=True):
@@ -432,31 +435,49 @@ def serve(port=None, args=()):
 				srv.server_close()
 				raise
 		srv.handle_error = lambda request, client_address: restart._handle_server_error(srv, request, client_address)
+		def stop_on_marker():
+			"""Close admission immediately, then let already admitted writers finish."""
+			shutting_down.set()
+			srv.shutdown()
 		server_v3.started(port, server_id)
 		facts.note(shared.M.STATE, facts.RESTARTS, {"what": "server", "pid": os.getpid(), "port": port, "kit": kit_version})
 		try:
 			print(f"session-master dashboard listening on http://127.0.0.1:{port}{api_v2.PAGE_PATH}  (REST API: /api/v2; Ctrl-C to stop)", flush=True)
 			ignored_values.show(shared.M.CONFIG, shared.M.STATE)
-			if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
-				threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
-			threading.Thread(target=lambda: script_runs.watch(shutting_down), daemon=True).start()
-			perf.LOG.start()
-			actions_questions._AHEAD["on"] = True
-			if shared.PQ is not None and hasattr(shared.PQ, "BACKGROUND"):
-				shared.PQ.BACKGROUND[0] = True	# a panel read shows the last provider limits and never waits for the next
-			with embedding_queue.running():
-				srv.serve_forever()
+			def background():
+				"""A staged server answers ownership probes only until commit."""
+				if not suspension.ready():
+					stop_on_marker()
+					return
+				if shared.M.CONFIG.get("dashboard_auto_restart", True) and os.environ.get("SESSION_MASTER_DASHBOARD_AUTO_RESTART") != "0":
+					threading.Thread(target=restart._watch_kit_files, args=(srv, v2_ctx, attempted), daemon=True).start()
+				threading.Thread(target=lambda: script_runs.watch(shutting_down), daemon=True).start()
+				perf.LOG.start()
+				actions_questions._AHEAD["on"] = True
+				if shared.PQ is not None and hasattr(shared.PQ, "BACKGROUND"):
+					shared.PQ.BACKGROUND[0] = True
+				with embedding_queue.running():
+					finished.wait()
+			finished = threading.Event()
+			helper = threading.Thread(target=background, daemon=True)
+			helper.start()
+			try:
+				with suspension.watch(stop_on_marker):
+					srv.serve_forever()
+			finally:
+				finished.set()
+				helper.join(2)
 		except KeyboardInterrupt:
 			shutting_down.set()
 		finally:
 			srv.server_close()
-			srv.drain()
+			srv.drain(60 if suspension.active() else 5)
 			perf.LOG.stop()
 			server_v3.stopped(server_id)
 			if not restarting.is_set() or shutting_down.is_set():
 				with ownership.transition(home.KIT_DIR):
 					ownership.clear(pidfile, rec)
-		if not restarting.is_set() or shutting_down.is_set():
+		if suspension.active() or not restarting.is_set() or shutting_down.is_set():
 			return
 		argv = command + args
 		if "--port" in args:

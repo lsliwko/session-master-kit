@@ -45,7 +45,8 @@ def _workers_see_worker_module():
 def scan(paths, limit):
 	"""Return {path: (state, stamp)} for PATHS, or {} when no pool is wanted or it failed (the caller then reads serially)."""
 	n = worker_count(len(paths))
-	if not n:
+	from smk.base import suspension
+	if not n or suspension.active():
 		return {}
 	try:
 		with _workers_see_worker_module():

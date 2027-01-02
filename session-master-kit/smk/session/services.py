@@ -19,6 +19,7 @@ import sys
 import time
 
 from smk.base import platform_compat as PC
+from smk.base import suspension
 from smk.base import signals
 from smk.session import home
 from smk.session import identity
@@ -64,6 +65,11 @@ class Service:
 
 	def start(self, env):
 		"""Start the program with the environment ENV."""
+		suspension.require_start()
+		if held(self.name):
+			raise OSError(self.name + " stopped on purpose")
+		if suspension.staging():
+			env[suspension.STAGE] = os.environ[suspension.STAGE]
 		self._start(env)
 
 	def stop(self):
@@ -85,6 +91,15 @@ def _record_path():
 def _read():
 	"""The service records {name: {...}}; {} when missing or unreadable."""
 	return PC.state_files().read_json(_record_path(), {}, dict)
+
+
+def held(name):
+	"""Named stops survive healing, claims and updates. Damaged records never authorize a start."""
+	status, rows, _ = PC.state_files().load_json(_record_path(), dict)
+	if status not in ("ok", "missing"):
+		return True
+	rec = (rows or {}).get(name, {})
+	return not isinstance(rec, dict) or rec.get("stop_v", 1) != 1 or bool(rec.get("stopped"))
 
 
 def _read_to_change():
@@ -186,10 +201,10 @@ def _watch_used():
 
 
 BUILTIN = (
-	Service("index-watch", _watch_check, lambda env: _watch_run(env, "start", "--every", str(_watch_every())),
+	Service("index-watch", _watch_check, lambda env: _watch_run(env, "start", "--automatic", "--every", str(_watch_every())),
 	        lambda: _watch_run(P.service_env(), "stop", "--restart"), _watch_used),
 )
-KIT_NAMES = ("dashboard", "index-watch", "queue")	# names of the kit's own services; a plugin cannot take them
+KIT_NAMES = ("dashboard", "index-watch", "queue", "listener", "keep-awake")	# names of the kit's own services; a plugin cannot take them
 
 
 def registered():
@@ -212,6 +227,8 @@ def registered():
 def take_over(mode="claim", lock=None):
 	"""One line per used service ("service NAME: ..."). MODE "claim": adopt the programs of a former master (another kit version:
 	restart); "verify": start only what is not running. Never raises."""
+	if suspension.active():
+		return [suspension.notice()]
 	if os.environ.get(OFF_ENV) == "1":
 		return []
 	try:
@@ -237,6 +254,8 @@ def take_over(mode="claim", lock=None):
 
 def _take_one(svc, me, mode):
 	"""Take the service SVC over for the owner ME; return its line, or None for a service the project does not use."""
+	if suspension.active() or held(svc.name):
+		return "stopped on purpose"
 	if not svc.enabled():
 		return "off (switched off in the configuration)"
 	if not svc.used():
@@ -296,6 +315,8 @@ def _save(recs, name, owner, pid, **extra):
 	rec = recs.get(name) if isinstance(recs.get(name), dict) else {}
 	if rec.get("owner") != owner or rec.get("pid") != pid:
 		rec.update(owner=owner, pid=pid, since=time.time())
+	if name not in KIT_NAMES and extra.get("adopted") is False:
+		rec.update(stop_v=1, lstart=PC.process_start(pid, fresh=True) if pid else None)
 	rec.update(extra)
 	recs[name] = rec
 	_write(recs)
@@ -307,6 +328,8 @@ def loop_step(now=None, post=None):
 	"""One task-loop round: start a managed service that died, for the current master, with back-off (BACKOFF_SECONDS within an
 	hour, then one report). Never after a stop on purpose, during an install or for a stale fence. POST(text) -> inbox; returns the
 	lines posted."""
+	if suspension.active():
+		return []
 	if os.environ.get(OFF_ENV) == "1":
 		return []
 	now = time.time() if now is None else now
@@ -344,6 +367,8 @@ def loop_step(now=None, post=None):
 
 def _heal(svc, recs, me, now):
 	"""Restart SVC when it died; return the line to post, or None."""
+	if suspension.active() or held(svc.name):
+		return None
 	if (master_lock.read_lock() or {}).get("fence_token") != me["fence"]:
 		return None
 	st = svc.check()
@@ -386,6 +411,8 @@ def _post(text, lock):
 
 def status_lines():
 	"""One line per used service with its state, pid and owner, for `procs` and `status-all`. Never raises."""
+	if suspension.active():
+		return []
 	if os.environ.get(OFF_ENV) == "1":
 		return []
 	try:
@@ -396,6 +423,9 @@ def status_lines():
 	lines = []
 	for svc in services:
 		try:
+			if held(svc.name):
+				lines.append("service %s: stopped on purpose" % svc.name)
+				continue
 			if not svc.enabled():
 				lines.append("service %s: off (configuration)" % svc.name)
 				continue

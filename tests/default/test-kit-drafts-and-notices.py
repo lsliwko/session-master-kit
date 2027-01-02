@@ -107,7 +107,7 @@ class BackgroundNotices(unittest.TestCase):
 			(root / "batches.json").write_text("{}", encoding="utf-8")	# something is on a batch list
 			upkeep_package = SimpleNamespace(batch=SimpleNamespace(loop_lines=lambda: [due]))
 			with patch.dict(sys.modules, {"__main__": master, "smk.upkeep": upkeep_package}), patch.object(plugin, "_loop_snapshot", return_value=(None, [diagnostic, action])), \
-			     patch.object(plugin.time, "sleep"):
+			     patch.object(sys, "path", [str(KIT), *sys.path]), patch.object(plugin.time, "sleep"):
 				self.assertEqual(cmd(["run"]), 0)
 			self.assertEqual([json.loads(line)["text"] for line in inbox.read_text(encoding="utf-8").splitlines()], [action, due])
 			self.assertEqual([args[0] for args, _ in api.log.call_args_list], [diagnostic, "task loop: " + upkeep])

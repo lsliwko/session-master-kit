@@ -123,6 +123,9 @@ def _start_watcher(owner):
 	"""Start the detached watcher of the queue and register it for OWNER; return its pid."""
 	# 9.3.0 (kit gap 4): DETACHED (new session, parent = init, own log), so it outlives the session that queued it; registered as
 	# detached -> `claim` adopts it like other detached processes
+	from smk.base import suspension
+	if suspension.active():
+		return None
 	spawned = processes.spawn_detached([sys.executable, "-I", os.path.join(home.KIT_DIR, "master.py"), "after-demo-watch"], AFTER_LOG, _environment())
 	deadline = time.monotonic() + 3
 	while time.monotonic() < deadline:
@@ -216,9 +219,14 @@ def _finish(e, q, rc, reason=None):
 
 def after_demo_watch():
 	"""Run each command at most once. A cleared head or stop request cancels an outstanding wait."""
-	poll = float(os.environ.get("AFTER_DEMO_POLL", "3"))
+	from smk.base import suspension
+	poll = min(1, float(os.environ.get("AFTER_DEMO_POLL", "3")))
 	timeout, successor = _command_timeout(), None
-	with open(AFTER_WATCH_LOCK, "a+") as wfd, PC.stop_requests() as stop:
+	with open(AFTER_WATCH_LOCK, "a+") as wfd, PC.stop_requests() as requested:
+		def stop():
+			requested()
+			if suspension.active():
+				raise PC.StopRequested(15)
 		try:
 			for _ in range(10):
 				stop()

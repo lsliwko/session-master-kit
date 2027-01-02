@@ -234,7 +234,11 @@ def cmd_caffeine(name, a):
 	if x == "status":
 		keepawake.caffeine_status()
 	else:
-		keepawake.caffeine(0 if x == "stop" else float(x))
+		minutes = 0 if x == "stop" else float(x)
+		if minutes > 0:
+			from smk.base import suspension
+			suspension.manual_start(home.STATE, "keep-awake")
+		keepawake.caffeine(minutes)
 
 
 def cmd_after_demo(name, a):

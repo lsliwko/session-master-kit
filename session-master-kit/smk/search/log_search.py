@@ -41,7 +41,7 @@ import subprocess
 import sys
 import time
 
-from smk.base import platform_compat as PC, timefmt
+from smk.base import platform_compat as PC, suspension, timefmt
 from smk.base.errors import KitError
 from smk.search import log_config, paths
 from smk.search.log_config import OUT
@@ -62,6 +62,8 @@ def database():
 # ---------------------------------------------------------------------------------------------- queries
 def kick():
 	"""Start `index --step` detached when the last start is older than FRESH. Never waits."""
+	if suspension.active():
+		return None
 	if os.environ.get("LOG_SEARCH_NO_KICK"):
 		return False
 	stamp = database() + ".step"
@@ -77,10 +79,12 @@ def kick():
 		os.umask(0o077)
 		os.makedirs(os.path.dirname(database()), mode=0o700, exist_ok=True)
 		with PC.state_files().locked(stamp, 0, ".lock", record=False):  # of several queries at once one starts it
-			if fresh():
+			if fresh() or suspension.active():
 				return False
 			os.close(os.open(stamp, os.O_WRONLY | os.O_CREAT, 0o600))
 			os.utime(stamp)
+		if suspension.active():
+			return False
 		subprocess.Popen([sys.executable, "-I", log_config.current().front, "index", "--step"], stdin=subprocess.DEVNULL,
 						 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **PC.detach_kwargs())
 	except OSError:
@@ -620,12 +624,31 @@ def cmd_show(a):
 
 
 def cmd_index(a):
+	if a.step:
+		if suspension.active():
+			return 1
+		try:
+			with PC.state_files().locked(database() + ".step", 0, record=False):
+				if suspension.active():
+					return 1
+				c = connect()
+				try:
+					with suspension.watch(c.interrupt):
+						if not suspension.active():
+							apply_exclusions(c)
+						if not suspension.active():
+							run_index(c, STEP_BUDGET, wait=False)
+				except sqlite3.OperationalError:
+					if not suspension.active():
+						raise
+				finally:
+					c.close()
+		except PC.state_files().LockTimeout:
+			pass
+		return 1
 	c = connect()
 	apply_exclusions(c)
 	t0 = time.time()
-	if a.step:  # the background step: short, and nothing when another run holds the lock
-		run_index(c, STEP_BUDGET, wait=False)
-		return 1
 	changed, why = run_index(c, a.max_seconds, days=a.days, wait_load=a.background)
 	if a.background and not why:  # after the large build: one compact full-text index and a compact file
 		c.execute("insert into fts(fts) values('optimize')")

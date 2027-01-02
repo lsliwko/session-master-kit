@@ -91,6 +91,8 @@ def resolve(entry, project, root=None, line=None, now=None, probe=None, locate=N
 			return result("UNKNOWN", "worker", "Cannot verify worker identity")
 		if not entry.get("done"):
 			drift.append("missing-exit")
+	if report == "STOPPED":
+		return result(report, "status", line)
 	if entry.get("worker_rc") and report not in ("FAILED", "PARTIAL", "CANCELLED", "BLOCKED", "HANDOFF"):
 		if report == "DONE":
 			drift.append("exit-conflict")

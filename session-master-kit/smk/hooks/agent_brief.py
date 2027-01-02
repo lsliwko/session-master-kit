@@ -211,6 +211,9 @@ def main():
 	proto, data = P.normalize_hook_payload(raw)
 	if data.get("tool_name") != "Agent":
 		return P.emit_pre_tool_result(proto)
+	from smk.base import suspension
+	if suspension.active():
+		return P.emit_pre_tool_result(proto, denied_reason=suspension.ERROR)
 	inp = data.get("tool_input") or {}
 	if not isinstance(inp.get("prompt"), str):
 		inp = dict(inp, prompt=str(inp.get("prompt") or ""))

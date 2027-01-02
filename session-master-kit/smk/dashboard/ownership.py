@@ -145,8 +145,20 @@ def find_shared(project, providers):
 			return found
 
 
-def launch(argv, state, project, port, version=None, timeout=10, previous=None, **kwargs):
+def admit(state, automatic, project=None):
+	"""Under the transition lock only a fresh hand start can release a dashboard stop."""
+	from smk.base import suspension
+	suspension.require_start(project)
+	hold = os.path.join(state, "dashboard.stopped")
+	if suspension.present(hold):
+		if automatic or suspension.staging(project):
+			raise OSError("dashboard stopped on purpose")
+		os.remove(hold)
+
+
+def launch(argv, state, project, port, version=None, timeout=10, previous=None, automatic=False, **kwargs):
 	"""The parent accepts one private readiness receipt, then commits ownership before releasing the lock."""
+	admit(state, automatic or previous is not None or version is not None, project)
 	generation = os.urandom(16).hex()
 
 	def accept(proc, data):

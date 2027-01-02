@@ -167,6 +167,9 @@ def drop_containers():
 	except (OSError, subprocess.SubprocessError):
 		pass
 
+if any(os.path.exists(os.path.join(run, name)) for name in ("cancel", "fence")):
+	done(130, "cancel")
+	sys.exit(0)
 killed = oom_kills() if background else None
 try:
 	proc = subprocess.Popen(spec["argv"], cwd=spec["cwd"], env=spec["env"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -197,6 +200,8 @@ while not ended():
 			write(("\n[%s: the job is ended]\n" % ("time limit" if reason == "timeout" else "cancelled")).encode())
 			since = time.monotonic()
 			stop(proc, False)
+			if reason == "cancel" and background:
+				drop_containers()
 	elif time.monotonic() - since > spec.get("grace", 5):
 		stop(proc, True)
 	time.sleep(0.2)
@@ -492,8 +497,10 @@ class Machine:
 		try:
 			with open(os.path.join(folder, "exit.json"), encoding="utf-8") as f:
 				return "done", json.load(f)
-		except (OSError, ValueError):
+		except (FileNotFoundError, ValueError):
 			return ("gone" if lock else "running"), None
+		except OSError:
+			return "starting", None	# retry without advancing the job or removing its files
 
 	def fence(self, run):
 		"""State of a RUN whose start got no answer, like state(). A start under way is "starting"; one that has not begun is
@@ -512,6 +519,18 @@ class Machine:
 				open(os.path.join(folder, "fence"), "w").close()
 				return "none", None
 		return self.state(run)
+
+	def clear_containers(self, program, run):
+		"""Only a successful listing proves that this run left no containers."""
+		def names():
+			rows = subprocess.run([program, "ps", "-a", "--format", "{{.Names}}"], capture_output=True,
+			                      text=True, check=True, timeout=20).stdout.split()
+			return [n for n in rows if n == run or n.startswith((run + "-", run + "_"))]
+		found = names()
+		if found:
+			subprocess.run([program, "rm", "-f"] + found, capture_output=True, check=True, timeout=20)
+			if names():
+				raise OSError("containers still present for " + run)
 
 	def op_poll(self, req):
 		answer = {}
@@ -579,17 +598,14 @@ class Machine:
 		"""Remove one run that has ended: its processes, its containers and its folder."""
 		run = req["run"]
 		folder = self.run_dir(run)
-		if self.state(run)[0] == "running":
+		if self.state(run)[0] in ("running", "starting"):
 			return {"running": True}
 		if os.path.exists(os.path.join(folder, "fence")):	# kept for good: it stops a start that arrives late
 			return {"left": False}
 		self.orphans(run)
 		program = req.get("containers")
 		if program:
-			names = [n for n in output([program, "ps", "-a", "--format", "{{.Names}}"]).split()
-			         if n == run or n.startswith((run + "-", run + "_"))]
-			if names:
-				output([program, "rm", "-f"] + names)
+			self.clear_containers(program, run)
 		shutil.rmtree(folder, ignore_errors=True)
 		return {"left": os.path.exists(folder)}
 

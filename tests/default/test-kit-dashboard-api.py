@@ -862,6 +862,10 @@ class Routes(unittest.TestCase):
 
 		def watch(target, args=(), daemon=None, **_):
 			"""Request one version restart without launching a watcher (the waiting-folder thread of API v3 is not started)."""
+			if target.__name__ == "background":
+				from smk.dashboard import embedding_queue
+				with patch.object(embedding_queue, "running", contextlib.nullcontext), patch.object(threading.Event, "wait"):
+					target()
 			if not args:
 				return Mock()
 			server, ctx, attempted = args

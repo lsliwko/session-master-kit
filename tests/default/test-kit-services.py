@@ -4,6 +4,7 @@ service by the task loop, the clean service environment and the watchdog report 
 
 A fixture plugin adds the service `fake` backed by a JSON file: its program is a detached sleeping Python process.
 Usage: python3 test-kit-services.py [KIT_PROJECT_ROOT]"""
+from pathlib import Path
 import json
 import os
 import re
@@ -78,7 +79,9 @@ def start(env):
 	rec = _read()
 	if rec.get("mode") == "fail":
 		raise OSError("fixture start failure")
-	p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=env, stdin=subprocess.DEVNULL,
+	code = ("import sys,time; sys.path.insert(0,sys.argv[1]); from smk.base import suspension as stop\n"
+	        "end=time.time()+120\nif stop.ready():\n while not stop.active() and time.time()<end: time.sleep(.1)")
+	p = subprocess.Popen([sys.executable, "-I", "-c", code, os.path.dirname(os.path.dirname(__file__))], env=env, stdin=subprocess.DEVNULL,
 	                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 	rec.update(pid=p.pid, owner=json.loads(env["SESSION_MASTER_SERVICE_OWNER"]), env=sorted(env))
 	rec["starts"] = rec.get("starts", 0) + 1
@@ -111,6 +114,22 @@ def register(api):
 		return 0
 
 	api.command("fake-loop", loop, min_args=1)
+	if os.environ.get("FAKE_RESUME"):
+		def fail(env):
+			raise OSError("second service failed")
+
+		def resume(args):
+			from smk.cli import emergency
+			from unittest.mock import patch
+			# The test copy is not installed and has no provider hooks.
+			def checking(*args):
+				if os.environ["FAKE_RESUME"] == "race":
+					emergency.evidence.latch()
+			with patch.object(emergency.evidence, "check_files", checking):
+				emergency.command("emergency", ["resume"])
+			return 0
+		api.service("second", lambda: {"state":"dead"}, fail, lambda: None)
+		api.command("fake-resume", resume)
 '''
 
 
@@ -278,6 +297,9 @@ class Services(unittest.TestCase):
 		self.assertIn("owned by this session", self.claim("M2"))
 		code, out = self.run_k("procs")
 		self.assertIn("= this master", out)
+		code, out = self.run_k("services", "stop", "fake")
+		self.assertEqual(code, 0, out)
+		self.assertFalse(self.alive(pid), "A11 the adopted service can still be stopped")
 
 	def test_other_version_restarted(self):
 		"""A program started by another kit version is restarted from the new master session."""
@@ -384,6 +406,271 @@ class Services(unittest.TestCase):
 		self.put_fake(mode="stopped")
 		code, out = self.run_k("fake-loop", str(now + 90000))
 		self.assertEqual(json.loads(out.strip().splitlines()[-1])["posted"], [])
+
+	@unittest.skipUnless(os.name == "posix", "plain shell fallback")
+	def test_shell_fallback(self):
+		"""No interpreter or kit modules are required for the first latch."""
+		dir_ = Path(self.P, ".smk")
+		dir_.mkdir(exist_ok=True)
+		script = Path(self.K, "emergency.sh")
+		for args, expected in (([], 0), (["stop"], 1)):
+			res = subprocess.run(["/bin/sh", script, *args], env=dict(self.env, PATH=str(dir_)),
+			                     cwd=self.T, capture_output=True, text=True, timeout=10)
+			self.assertEqual(res.returncode, expected, res)
+			if not args:
+				self.assertFalse((dir_ / "noservices").exists())
+			else:
+				self.assertEqual((dir_ / "noservices").read_bytes(), b"")
+				self.assertIn("stop not yet confirmed", res.stdout)
+
+	def test_resume_rollback(self):
+		"""A second service fails after the first is staged. A fresh stop permits a later successful recovery."""
+		self.claim()
+		marker = Path(self.P, ".smk", "noservices")
+		marker.parent.mkdir(exist_ok=True)
+		marker.write_bytes(b'{"v":1,"id":"1234')  # A03 interrupted automatic marker
+		report = marker.parent / "emergency" / "report.json"
+		for attempt in ("fail", "race", "ok"):
+			for cmd in (("emergency", "stop"), ("claim", "quiet"), ("q-add", "--title", attempt, "--", "Ready?")):
+				code, out = self.run_k(*cmd)
+				self.assertEqual(code, 0, out)
+			doc = json.loads(report.read_bytes())
+			if attempt == "fail":
+				# Rollback must still be exercised with a service in the original inventory.
+				doc["items"].append(dict(next(i for i in doc["items"] if i["name"] == "fake"), name="second"))
+				report.write_text(json.dumps(doc) + "\n")
+			elif attempt == "race":
+				self.assertTrue(any(i["state"] == "ended" and "half done" in i["detail"] for i in doc["items"]), "A02")
+			code, out = self.run_k("fake-resume", env=dict(self.env, FAKE_RESUME=attempt))
+			if attempt == "race":
+				self.assertNotEqual(code, 0, out)
+				self.assertIn("another stop won", out)
+				self.assertTrue(marker.exists(), "A17")
+				continue
+			self.assertIn("service fake: started pid", out)
+			if attempt == "fail":
+				self.assertNotEqual(code, 0, out)
+				self.assertIn("second service failed", out)
+				self.assertTrue(marker.exists())
+				self.assertFalse(self.alive(self.fake_rec()["pid"]))
+				doc = json.loads(report.read_bytes())
+				doc["items"] = [i for i in doc["items"] if i["name"] != "second"]
+				doc["items"].append(dict(kind="operation", name="stop", state="half-done", pid=None, run=None,
+				                         lstart=None, machine=None, detail="half done: look here first: dashboard"))
+				report.write_text(json.dumps(doc) + "\n")
+			else:
+				self.assertEqual(code, 0, out)  # A01 registered second service was absent from inventory
+				self.assertFalse(marker.exists() or marker.with_suffix(".resuming").exists())
+				self.assertTrue(self.alive(self.fake_rec()["pid"]))
+				self.assertIn("only by task number", Path(self.P, "docs", "handover.md").read_text())
+
+	def test_stop_and_offline(self):
+		"""Ordinary and emergency stops survive claim, prompt and the service healer."""
+		from concurrent.futures import ThreadPoolExecutor
+		self.claim()
+		first = self.fake_rec()["pid"]
+		code, out = self.run_k("services", "stop", "fake")
+		self.assertEqual(code, 0, out)
+		self.assertFalse(self.alive(first))
+		self.assertIn("stopped on purpose", self.claim())
+		code, out = self.run_k("services", "start", "fake")
+		self.assertEqual(code, 0, out)
+		pid = self.fake_rec()["pid"]
+		self.assertNotEqual(pid, first)
+		code, out = self.run_k("emergency", "stop")
+		self.assertEqual(code, 0, out)
+		self.assertFalse(self.alive(pid))
+		self.assertTrue(self.alive(self.old.pid))
+		self.assertTrue(self.alive(self.session.pid))
+		marker = Path(self.P, ".smk", "noservices")
+		self.assertTrue(marker.is_file())
+		for command in (("session-hook",), ("prompt-hook",), ("claim", "quiet"), ("fake-loop", "500"), ("status-all",)):
+			code, out = self.run_k(*command, stdin='{"source":"startup","prompt":"test"}')
+			self.assertEqual(code, 0, out)
+			if command[0] in ("session-hook", "status-all", "claim"):
+				self.assertIn("stopped on purpose", out)
+		self.assertEqual(self.fake_rec()["starts"], 2)
+		code, out = self.run_k("services", "start", "fake")
+		self.assertNotEqual(code, 0)
+		self.assertIn("noservices marker exists", out)
+		payload = dict(tool_name="Bash", agent_id="fixture", cwd=self.P,
+		               tool_input={"command": "echo x > session-master-kit/session-master-config.json"})
+		code, out = self.run_k("hook", stdin=json.dumps(payload))
+		self.assertIn("BLOCKED", out)
+		env = dict(self.env, SESSION_MASTER_SERVER="on")
+		def write(n):
+			return self.run_k("q-add", "--title", "Concurrent %s" % n, "--", "Question %s?" % n, env=env)
+		with ThreadPoolExecutor(2) as pool:
+			results = list(pool.map(write, (1, 2)))
+		self.assertEqual([r[0] for r in results], [0, 0], results)
+		self.assertFalse(Path(self.state, "server.json").exists())
+		ledger = Path(env.get("MASTER_LEDGER_FILE") or os.path.join(self.P, "docs", "ledger.jsonl"))
+		lines = [json.loads(line) for line in ledger.read_bytes().splitlines()]
+		self.assertEqual([r["n"] for r in lines], [1, 2])
+		self.assertEqual(sorted(k for r in lines for k in r["put"] if re.fullmatch("Q[0-9]+", k)), ["Q1", "Q2"])
+		code, out = self.run_k("q-answer", "1", "--revision", "1", "--", "Yes")
+		self.assertEqual(code, 0, out)
+		self.assertIn("Yes", ledger.read_text())
+		code, out = self.run_k("q-answer", "1", "--revision", "1", "--", "Twice")
+		self.assertNotEqual(code, 0, out)
+		self.assertNotIn("Twice", ledger.read_text())
+		Path(self.state, "services.json").write_text("{")
+		code, out = self.run_k("emergency", "check")
+		self.assertNotEqual(code, 0)
+		self.assertIn("services.json", out)
+		self.assertNotIn("installation check failed", out)
+		self.assertNotIn("ledger check failed", out)
+		self.assertTrue(marker.exists())
+
+	def test_stop_boundaries(self):
+		"""Exercise the installed modules on the fixture home, with no real service or worker."""
+		code = r'''
+import os, sys, signal, tempfile, runpy
+from pathlib import Path
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+import master
+from smk.base import platform_compat as pc, suspension
+from smk.cli import emergency as e, finish, service_control as ctl
+from smk.hooks import hook_client
+from smk.search import log_search, log_words as words
+from smk.session import leases, server_client, shared_queue as shared
+from smk.upkeep import maintenance, doc_consolidate
+ev, jobs = e.evidence, e.jobs
+ev.STATE.mkdir(exist_ok=True, parents=True)
+mark = ev.MARK
+mark.parent.mkdir(exist_ok=True)
+with patch.object(hook_client, "_wait_for_server", side_effect=lambda *a: mark.touch()), patch.object(server_client, "queue") as queued:
+	hook_client.main(["post-hook", "fixture", os.devnull])
+	assert not queued.called, "A14"
+with patch.object(log_search, "connect") as connect:
+	log_search.cmd_index(Mock(step=True))
+	assert not connect.called, "A10"
+try:
+	with leases.lease(str(ev.STATE / "fixture.lease"), 30, "task-loop", timeout=0):
+		raise AssertionError("A20")
+except finish.KitError as ex:
+	assert str(ex) == suspension.ERROR, "R11"
+with patch.object(words, "group_lines", return_value=[]), patch.object(words, "keywords_stamp", return_value="new"), patch.object(words, "meta", return_value=0), patch.object(words, "Write") as write:
+	try:
+		words.sync_keywords(Mock())
+	except words.Stop:
+		pass
+	assert not write.called, "R14 keyword write"
+	with patch.object(words, "build_counted") as build, patch.object(words, "daily_embed") as embed, patch.object(words, "count_words"):
+		words.refresh_lists(Mock(), True)
+		assert not build.called and not embed.called, "R14 lists"
+c, embed = Mock(), Mock()
+c.execute.return_value = []
+with patch.object(words, "eligible", return_value=["word"]), patch.object(words.log_config, "current"):
+	for step in (lambda: words.embed_missing(c, embed, check=False), lambda: words.count_words(c)):
+		try:
+			step()
+			raise AssertionError("C07 continued under marker")
+		except words.Stop:
+			pass
+	assert not embed.called and c.execute.call_count == 1, "C07 only the vector lookup ran"
+os.utime(mark, (1, 1))
+with patch.object(ev, "read_report", side_effect=lambda: ev.latch() or {"phase":"stopped"}), patch.object(ev, "save"), patch.object(ev, "check", return_value=False):
+	try:
+		e.resume()
+		raise AssertionError("R10 second stop ignored")
+	except OSError as ex:
+		assert "another stop won" in str(ex) and mark.exists()
+ev.STAGE.unlink()
+mark.unlink()
+with patch.object(maintenance.signals, "emit"), patch.object(doc_consolidate, "loop_step", side_effect=lambda now: mark.touch()), patch.object(maintenance, "_facts_step") as facts:
+	maintenance.loop_step()
+	assert not facts.called, "A19"
+mark.unlink()
+finished = dict(id=12, machine="lost", state="running", why=jobs.store.STOPPED, cancel=False, run="saved",
+                outs=["result"], argv=["true"], minutes=1, started_ts=1, lost=0, origin_v=1, origin_home=str(ev.ROOT))
+with patch.object(jobs.store, "log_file", return_value=os.devnull):
+	jobs.service._silent(finished, dict(lost_after=1, lost_max=0))
+assert finished["state"] == "running" and finished["run"] == "saved" and not finished["lost"], "D01 keep finished outputs offline"
+finished["cancel"] = True
+jobs.service._silent(finished, {})
+assert finished["state"] == "cancelled", "D01 cancel offline"
+ctl.named("keep-awake", True)
+helper = runpy.run_path(str(Path(sys.argv[1], "tools", "keep-awake.py")))
+with patch.dict(helper["start"].__globals__, command=lambda seconds: None):
+	assert helper["start"](pc, str(ev.STATE / "keep-awake.json"), 60) == 1, "A09 named hold"
+def drain(proc, deadline, check):
+	mark.touch()
+	check()
+	proc.returncode = 0
+	return 0
+with tempfile.TemporaryFile() as log, patch.object(pc, "owned_process"), patch.object(pc, "wait_worker", drain), patch.object(pc, "end_leftover_group"):
+	finish._run(log, "drain", [], ".", 120)
+mark.unlink()
+def cut(proc, deadline, check):
+	mark.touch()
+	proc.returncode = None
+	with patch.object(finish.time, "monotonic", side_effect=[0, 0, 61]):
+		check()
+		check()
+	raise AssertionError("A15 no drain limit")
+with tempfile.TemporaryFile() as log, patch.object(pc, "owned_process"), patch.object(pc, "wait_worker", cut):
+	try:
+		finish._run(log, "cut", [], ".", 120)
+	except finish.KitError as ex:
+		assert "half done" in str(ex)
+Path(finish.MARK).touch()
+row = dict(id=12, state="cancelled", machine="lost", run="run", origin_v=1, origin_home=str(ev.ROOT),
+           why="given up: it may still run on lost", end_works=[["remote", "box", 1, 2]])
+with patch.object(ev, "queue_rows", return_value=[row]), patch.object(e.master_lock, "repo_sessions", return_value=[]):
+	report = {"items": []}
+	with patch.object(e.services, "_watch_rec", return_value={"generation":"g", "pid":None}):
+		e._observe(report, {"index-watch":e.services.BUILTIN[0]})
+	assert any(i["name"] == "index-watch" for i in report["items"]), "R08"
+	assert any(i["kind"] == "job" and i["state"] == "pending" for i in report["items"]), "A21"
+	late = Path(server_client.waiting_dir(str(ev.STATE)), "late.json")
+	late.parent.mkdir(exist_ok=True)
+	late.write_text("{}")
+	errors = " ".join(ev.stationary(None))
+	assert str(late.parent) not in errors and late.exists(), "R07"
+	assert "finish.mark" in errors and "half done" in errors, "A15"
+	assert "lost" in errors and "remote" in errors, "A21 A22"
+row["why"] = None
+with patch.object(jobs.store, "load", return_value={"jobs": [row]}), patch.object(jobs.store, "settings", return_value=([{"name":"remote"}], {})), patch.object(jobs.service, "Worker") as worker:
+	jobs.stop_jobs([])
+	worker.return_value.end_left.assert_called_once_with([row])
+row.update(state="waiting", run=None, hold=True)
+with patch.object(ev, "queue_rows", return_value=[row]):
+	report = {"items":[ev.item("job", 12, "pending")]}
+	e._reconcile(report)
+	assert report["items"][0]["state"] == "pending", "R05"
+	row.pop("end_works")
+	e._reconcile(report)
+	assert report["items"][0]["state"] == "ended", "R05"
+with patch.object(jobs, "protected", return_value=set()), patch.object(jobs, "state", side_effect=lambda pid, start: "alive" if pid else "dead"):
+	rec = dict(pid=81, start="x")
+	with patch.object(ctl, "row", side_effect=lambda path: rec if path.name == "keep-awake.json" else {}), patch.object(jobs, "terminate", side_effect=lambda *a, **k: rec.clear()) as end:
+		ctl.stop("keep-awake", None)
+		assert end.called and end.call_args.args[:2] == (81, "x"), "A09"
+	with patch.object(pc, "PLATFORM", "win32"):
+		svc = Mock()
+		svc.check.side_effect = [dict(state="alive", pid=82)] * 2 + [dict(state="dead")]
+		with patch.object(ctl, "records", return_value={"fixture":dict(pid=82, lstart="x", stop_v=1)}), patch.object(ctl, "named"):
+			ctl.stop("fixture", svc, True)
+			svc.stop.assert_called_once()
+		agent = dict(agent="fixture", run_id="r", worker_pid=83, worker_lstart="x", launcher_pid=84, launcher_lstart="y")
+		with patch.object(jobs, "agents", return_value=[agent]), patch.object(jobs, "master_command", return_value=True), patch.object(jobs, "_mark"), patch.object(pc, "fresh_process_row", return_value={"ppid":84}), patch.object(pc, "stop_process_wait", return_value=True) as end:
+			jobs.stop_agents([])
+			assert [c.args[0] for c in end.call_args_list] == [83,84] and end.call_args_list[0].kwargs["group"], "A12"
+child = Mock(pid=85)
+with patch.object(shared, "os", Mock(name="posix")) as host:
+	host.name = "posix"
+	del host.waitid
+	shared._end_command(child)
+	assert [c.args[1] for c in host.killpg.call_args_list] == [signal.SIGTERM, signal.SIGKILL], "A08"
+	host.name = "nt"
+	with patch.object(shared.subprocess, "run") as run:
+		shared._end_command(child)
+		assert "/T" in run.call_args.args[0] and run.call_args.kwargs["check"], "A08 Windows"
+'''
+		r = subprocess.run([sys.executable, "-I", "-c", code, self.K], env=self.env, cwd=self.P, capture_output=True, text=True, timeout=30)
+		self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 	def test_no_services_env(self):
 		"""SESSION_MASTER_NO_SERVICES=1 turns every check off."""

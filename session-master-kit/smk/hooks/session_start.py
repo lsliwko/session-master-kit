@@ -126,6 +126,10 @@ def session_hook():
 	if raw is None:
 		return 0
 	proto, data = P.normalize_hook_payload(raw)
+	from smk.base import suspension
+	if suspension.active():
+		P.emit_context_injection(proto, "SessionStart", suspension.notice())
+		return 0
 	if os.environ.get("DEVIN_PROJECT_DIR") and data.get("session_id") and not _first_of_start(data):
 		return 0
 	source = data.get("source") if isinstance(data.get("source"), str) else ""

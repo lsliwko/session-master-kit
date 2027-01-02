@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from smk.agents import registry, status_files, workdirs
-from smk.base import platform_compat as PC
+from smk.base import platform_compat as PC, suspension
 from smk.base.errors import KitError
 from smk.cli import options
 from smk.copies import patches
@@ -64,12 +64,23 @@ def _state(job, patch):
 	return entry["run_id"], tasks, root, _steps(now.config, key)
 
 
+class _Interrupted(KitError):
+	"""An admitted command did not finish before the emergency deadline."""
+
+
 def _run(log, name, command, root, seconds):
 	"""Run COMMAND in ROOT with its output at the end of the open file LOG and report it. Its process group ends with it."""
+	suspension.require_start()
 	began, start, why = time.monotonic(), log.seek(0, 2), None
+	drain = None
 
 	def check():
 		"""Called while the command runs and after its end."""
+		nonlocal drain
+		if drain is None and suspension.active():
+			drain = time.monotonic() + 60
+		if drain is not None and time.monotonic() >= drain and proc.returncode is None:
+			raise KitError("half done: look here first: " + MARK)
 		if os.fstat(log.fileno()).st_size > LOG_MOST:
 			raise KitError("more than %d MB of output" % (LOG_MOST >> 20))
 	try:
@@ -85,7 +96,8 @@ def _run(log, name, command, root, seconds):
 	for line in PC.terminal_text(log.read(65536).decode("utf-8", "replace")).splitlines()[-15 if why else -3:]:
 		print("     | " + line)
 	if why:
-		raise KitError("%s: %s; log %s" % (name, why, log.name))
+		error = _Interrupted if drain is not None or suspension.active() else KitError
+		raise error("%s: %s; log %s" % (name, why, log.name))
 
 
 def _finish(job, patch, result, log):
@@ -100,6 +112,7 @@ def _finish(job, patch, result, log):
 		"""Compare with the start of the run, note the step in the mark, run it."""
 		if _state(job, patch) != first:
 			raise KitError("the run of %s, its tasks, its project folder or the steps in the settings changed" % job)
+		suspension.require_start()
 		with open(MARK, "w", encoding="utf-8") as mark:
 			mark.write("%s, last step: %s" % (job, name))
 			mark.flush()
@@ -140,6 +153,8 @@ def run(args):
 		log.unlink()
 	except KeyboardInterrupt:	# the mark stays
 		raise KitError("finish: interrupted", code=130) from None
+	except _Interrupted:
+		raise	# leave the last-step mark for recovery
 	except Exception as ex:
 		os.unlink(MARK)
 		raise KitError("finish: %s" % ex) from ex

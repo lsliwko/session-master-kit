@@ -165,6 +165,9 @@ def take_lock(name, session_id=None):
 			               "terminal does not permit `ps`. Run the claim in a terminal without restrictions (in an agent: approve running "
 			               "the command outside its sandbox).")
 		raise KitError("cannot find this session's agent process. Retry with host process access or a verified SESSION_MASTER_PID. Session IDs alone do not prove ownership.")
+	from smk.base import suspension
+	if session_id and suspension.active():
+		raise KitError(suspension.ERROR)
 	_claim_state()
 	main = P.main_checkout(home.PROJECT)
 	if main and os.path.isfile(os.path.join(main, "session-master-kit", "master.py")):
@@ -199,7 +202,7 @@ def take_lock(name, session_id=None):
 			raise KitError("cannot read or write the fence token (%s). Lock unchanged." % ex)
 		write_lock({"name": name, "pid": me, "lstart": start, "fence_token": fence, "since": timefmt.format_local(), "previous": prev, **ids})
 		stored_name = None
-		if not session_id and "project_name" not in home.CONFIG:
+		if not suspension.active() and not session_id and "project_name" not in home.CONFIG:
 			stored_name = project_config.save_project_name(home.PROJECT, home.KIT_DIR, create_only=True)
 	print(f"MASTER = {name} (pid {me}, fence #{fence}" + (f", provider {prov}" if prov else "") + ")")
 	if stored_name:
@@ -208,6 +211,8 @@ def take_lock(name, session_id=None):
 		if home.PROJECTS:
 			home.PROJECTS.rows["home"]["name"] = project_name
 		print(f"Stored project name {project_name!r}. Change project_name in {settings_path}.")
+	if suspension.active():
+		return me, start, prov, prev
 	signals.emit("master_claim", name=name, pid=me, fence_token=fence, previous_master=old.get("name") if old.get("pid") != me else None,
 	             older_sessions=[p.get("name") for p in prev], lock_path=LOCK, inbox_path=INBOX)	# 10.1.0
 	return me, start, prov, prev
@@ -260,6 +265,9 @@ def live_lock(locked=False, record=True):
 	lock = read_lock()
 	if lock and processes.owner_state(lock) != "dead":
 		return lock
+	from smk.base import suspension
+	if suspension.active():
+		return None
 	def _elect():
 		"""Elect the youngest repo session as master when the lock is missing or dead; returns the lock (runs under the guard)."""
 		lk = read_lock()

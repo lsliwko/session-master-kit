@@ -2568,8 +2568,15 @@ def register(api):
 		_write_json(path, wake)
 		api.log(_wake_summary(wake))
 
+	def _suspended():
+		"""Read the installation marker again even inside an existing loop."""
+		from smk.base import suspension
+		return suspension.active()
+
 	def _spawn_loop():
 		"""Start the loop as a detached process; the time is noted, so that `task-loop status` can say "starting" until the first heartbeat."""
+		if _suspended() or _loop_stopped(api.state_path(PAUSE_FILE)):
+			return
 		try:
 			_write_json(api.state_path("task-loop-spawned.json"), {"time": time.time()})
 		except OSError:
@@ -2674,6 +2681,8 @@ def register(api):
 		went away and came back (a changed state), is posted when its last post is older than inbox_gap_seconds. Warning and
 		error lines repeat at most every WARN_GAP_SECONDS. Inbox posts are recorded as pushed only after success.
 		-> (skip reason, lines, error or None, the new SINCE map)."""
+		if _suspended():
+			return "stopped", [], None, since
 		phase("snapshot")
 		stamps.clear()
 		_reload_config(M)
@@ -2903,6 +2912,8 @@ def register(api):
 		"""`task-loop run`: the background loop of the current master fence. It holds the loop lease (one loop at a time),
 		keeps a pid record with a heartbeat, and exits when the master dies or changes, the loop is stopped, or the lease is
 		lost. An unknown master state (a failed process check) only skips the round."""
+		if _suspended():
+			return 1
 		try:
 			lock = M.read_lock() or {}
 		except Exception:
@@ -2924,16 +2935,20 @@ def register(api):
 		try:
 			# A loop of an older fence may still hold the lease while it exits (a killed one: until its TTL runs out).
 			with M.lease(lease_path, 30, "task-loop", timeout=75) as tok:
-				if _loop_stopped(pause):
+				if _suspended() or _loop_stopped(pause):
 					return 0	# stopped while this loop waited for the lease
 				rec = {"pid": os.getpid(), "lstart": M.proc_start_time(os.getpid()), "fence_token": fence,
 				       "started": time.time(), "beat": time.time(), "error": None, "skip": None}
+				if _suspended():
+					return 0
 				_write_json(_pid_file(), rec)
 				since = None
 				marked = None
 
 				def phase(name):
 					"""Publish progress between phases. Only the end of a round advances beat."""
+					if _suspended():
+						raise SystemExit(0)
 					nonlocal marked
 					now = time.monotonic()
 					if marked is not None:
@@ -2995,10 +3010,10 @@ def register(api):
 					age = time.time() - (_num(saved.get("verified_at")) or 0) if isinstance(saved, dict) else 60
 					interval = min(interval, (60 - age) if 0 <= age < 60 else 60)
 					while interval > 0:
-						step = min(5, interval)
+						step = min(1, interval)
 						time.sleep(step)
 						interval -= step
-						if _owner_verdict(M, fence)[0] not in ("ok", "unknown") or _loop_stopped(pause) \
+						if _suspended() or _owner_verdict(M, fence)[0] not in ("ok", "unknown") or _loop_stopped(pause) \
 								or _lease_lost(lease_path, tok):
 							return 0
 		except TimeoutError:
@@ -3260,6 +3275,8 @@ def register(api):
 	def on_master_claim(payload):
 		"""Autostart after claim unless stopped, paused, disabled, unverified, already running or already
 		starting. An unreadable pause file is removed (it would otherwise keep the loop off without a reason)."""
+		if _suspended():
+			return
 		if os.environ.get("SESSION_MASTER_NO_TASK_LOOP"):
 			return
 		M = _main()

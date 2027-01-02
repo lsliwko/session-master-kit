@@ -68,7 +68,7 @@ class EndWatch(unittest.TestCase):
 		out = io.StringIO()
 		with contextlib.redirect_stdout(out):
 			self.assertEqual(self.quick(lambda: agent_commands.one_wait([self.ending()], None, None, 150, every=100)), 0)
-			adopted = server_guard._Adopted({"state": tempfile.gettempdir()}, {"pid": self.ending(), "port": 1}, None)
+			adopted = server_guard._Adopted({"state": tempfile.gettempdir(), "project": base.ROOT}, {"pid": self.ending(), "port": 1}, None)
 			with mock.patch.object(server_guard, "POLL", 100):
 				self.assertIsNone(self.quick(adopted.wait))
 			with registry([]):

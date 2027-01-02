@@ -473,6 +473,9 @@ def _failure(rec, entry, now, fence, ex):
 
 def run_due(now, only=None, force=False, owner=None):
 	"""Add the due tasks under the lease. Return (log lines, state changed). ONLY = entry id to run; FORCE ignores the schedule."""
+	from smk.base import suspension
+	if suspension.active():
+		return [], False
 	entries, warnings = settings()
 	st = _read_state()
 	shown = dict(st.get("warned") or {})

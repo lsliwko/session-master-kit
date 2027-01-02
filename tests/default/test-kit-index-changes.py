@@ -69,7 +69,7 @@ class Rounds(unittest.TestCase):
 		stack.enter_context(mock.patch.object(self.w, "_Batch", Batch))
 		stack.enter_context(mock.patch.object(self.w, "_providers", return_value=types.SimpleNamespace(project_registry=lambda _here: self.registry)))
 		stack.enter_context(mock.patch.object(self.w.paths, "indexes", side_effect=lambda _r, _c, _rag, _reg, key: {k: self.db(key, k) for k in ("code", "doc")}))
-		stack.enter_context(mock.patch.object(self.w.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="broken")))
+		stack.enter_context(mock.patch.object(self.w.subprocess, "Popen", return_value=mock.Mock(returncode=1, communicate=mock.Mock(return_value=(None, "broken")))))
 		self.clock = stack.enter_context(mock.patch.object(self.w.time, "monotonic", return_value=1000.0))
 
 	def db(self, key, kind):

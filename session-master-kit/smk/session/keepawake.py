@@ -19,7 +19,12 @@ CAFFEINE_ACTIONS = ("claim", "agent-add", "proc-add", "after-demo", "brief", "pr
 def caffeine(minutes=60, quiet=False):
 	"""(Re)start ONE detached keep-awake process owned by the master for MINUTES from now (0 = stop). each OS uses its own keep-awake tool (see platform_compat.py); no tool = no-op.
 	Never shortens a longer keep-awake the master already holds."""
-	argv = processes.keepawake_argv(max(1, int(minutes * 60)))
+	from smk.base import suspension
+	from smk.session import services
+	if minutes and (suspension.active() or services.held("keep-awake")):
+		return
+	seconds = max(1, int(minutes * 60))
+	argv = suspension.awake_command(seconds, processes.keepawake_argv(seconds))
 	if not argv:
 		return
 	os.makedirs(home.STATE_DIR, exist_ok=True)
@@ -51,6 +56,9 @@ def _caffeine_locked(argv, minutes, quiet):
 		return
 	if "-c" in argv:	# a Python child: the process list shows the project it belongs to
 		argv = argv + [home.PROJECT]
+	from smk.base import suspension
+	if suspension.active():
+		return
 	p = subprocess.Popen(argv, **processes.detach_kwargs(), env=home.P.service_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	locking.write_json(CAFFEINE, {"pid": p.pid, "lstart": processes.proc_start_time(p.pid), "until": want})
 	if not quiet:

@@ -295,6 +295,9 @@ def _ticket(kind, opt, what):
 def _acquire(ticket, wait, owner=None):
 	"""Take a slot for TICKET, waiting in the queue for at most WAIT seconds (None = without a limit, 0 = not at all). OWNER = fields that
 	replace those of the ticket in the slot. Return True (taken) or False (not free). Raises OSError when the shared file cannot be used."""
+	from smk.base import suspension
+	if suspension.active():
+		raise KitError(suspension.ERROR)
 	limit = settings()["max_heavy_runs"]
 	end = None if wait is None else time.monotonic() + wait
 	result = {}
@@ -327,7 +330,9 @@ def _acquire(ticket, wait, owner=None):
 		if left is not None and left <= 0:
 			return False
 		with observations.waiting("load:heavy slot", retry=_POLL):
-			time.sleep(_POLL if left is None else min(_POLL, left))
+			time.sleep(min(1, _POLL if left is None else min(_POLL, left)))
+		if suspension.active():
+			raise KitError(suspension.ERROR)
 		deep = time.monotonic() - checked >= _DEEP
 		if deep:
 			checked = time.monotonic()
@@ -365,6 +370,8 @@ def _change_slot(ident, fields=None):
 def _execute(command, ident=None):
 	"""Run COMMAND (a list), record its process in the slot IDENT and return its exit code. When this process is interrupted, the command
 	is stopped too and the exception goes on."""
+	from smk.base import suspension
+	suspension.require_start()
 	projects = M.PROJECTS
 	env = agent_env.clean(os.environ, agent_env.allowed(M.CONFIG, projects, projects.current() if projects else None))[0]
 	env.update({RUN_ENV: ident} if ident else {})
@@ -379,6 +386,9 @@ def _execute(command, ident=None):
 				_change_slot(ident, {"cmd_pid": proc.pid, "cmd_lstart": M.proc_start_time(proc.pid)})
 			except OSError:
 				pass
+		while proc.poll() is None:
+			suspension.require_start()
+			time.sleep(0.5)
 		return M.PC.exit_code(proc.wait())
 	except BaseException as ex:
 		_stop_command(proc, 10 if isinstance(ex, KeyboardInterrupt) else 0)	# Ctrl-C reaches the command as well: it may end by itself

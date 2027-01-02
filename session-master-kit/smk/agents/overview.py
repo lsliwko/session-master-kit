@@ -159,6 +159,9 @@ def procs_list(show_all=False):
 @facts_cache.on()
 def status_all(full=False):
 	"""Print agents that need attention, or the detailed agent and status-file list."""
+	from smk.base import suspension
+	if suspension.active():
+		print(suspension.notice())
 	unregistered.sync_status_done(decorated=True)
 	workflows.book()
 	procs = running.read_procs()

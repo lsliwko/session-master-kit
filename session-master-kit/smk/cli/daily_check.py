@@ -659,6 +659,9 @@ def ask(row, conf):
 
 def run(now=None, state=None):
 	"""Measure and ask today's suggestions; return their lines. STATE is given by a caller which holds the lock of the round."""
+	from smk.base import suspension
+	if suspension.active():
+		return []
 	now = time.time() if now is None else now
 	if state is None:
 		with _round(30):
@@ -688,6 +691,9 @@ def run(now=None, state=None):
 def loop_step(now=None, owner=None):
 	"""One round of the master's task loop; return one summary line or None. A failure never stops the round. OWNER: the lock the loop
 	has checked; the detached loop has no session above it, so its questions and tasks are written as that session (pid and fence)."""
+	from smk.base import suspension
+	if suspension.active():
+		return None
 	kept = {k: os.environ.get(k) for k in ("SESSION_MASTER_PID", "SESSION_MASTER_FENCE_TOKEN")}
 	try:
 		if owner:

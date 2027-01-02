@@ -1705,6 +1705,20 @@ service log name another queue folder that still holds waiting or running jobs. 
 service of an earlier version on the queue folder of the own state folder or of a folder below the default state folders; the starting
 service takes its waiting jobs over (not those of a paused queue, and not running jobs).
 
+**Emergency stop.** Run `sh session-master-kit/emergency.sh stop`, then `check` and `resume` with the same script (Windows uses `session-master-kit\emergency.cmd`). Waiting jobs stay held. The queue ends active programs and their declared work, then settles the jobs after resume. It keeps results and fetches outputs of jobs that finished on their own before cancellation. Containers left by those jobs are removed after resume. A hook request that arrives after server shutdown waits for the server to resume.
+The script accepts an absolute path from any directory. Without Python, `stop` sets the marker and leaves confirmation open. Creating the empty file `.smk/noservices` in the installation home also requests a stop. Run `stop` to confirm it. Keep the marker until recovery succeeds.
+Inspect `.smk/emergency/report.json` and resolve every red check. For a quiet takeover, use `/handover-session-master-emergency` in hosts that support skill slash commands. In Aider, use `/read .aider/handover-session-master-emergency.md`. For Ollama, have its host load `.agents/skills/handover-session-master-emergency/SKILL.md`.
+On Windows, use `py -3 -I session-master-kit/master.py` in place of `master.py` below. If `py` is unavailable, use `python` in place of `py -3`.
+In a terminal, use `master.py q-add --title "TITLE" "QUESTION"` or `master.py q-answer N --revision R -- ANSWER` and verify the saved ID. Chat alone leaves answers unsaved. After resume, claim the session. Review held jobs and release waiting jobs with `master.py queue release ID`. Use `master.py queue retry ID` only for a job that has ended. To continue an interrupted agent, prepare its successor with `master.py brief JOB --continue`, then use `master.py agent-run JOB BRIEF_FILE --provider P` with the generated brief and its provider.
+For one service use `master.py services stop NAME` and `master.py services start NAME`. Plugin services must keep their launch environment, publish their PID, provide a verified stop callback and call `smk.base.suspension.ready()` before work. Check `suspension.active()` before each dispatch and at least once per second. Hosts without tool hooks require manual control of external work. See [manual emergency cleanup](EMERGENCY.md).
+If you give up a silent job and retry it before stopping, check the first run on its machine yourself because the retry replaces its queue record.
+Keep the machine's `containers` setting until declared work ends or the stop can miss a running container.
+After resume, the queue restarts evicted jobs and failed jobs with retries left as usual.
+If only some outputs were installed, automatic retries skip those files unless the queue service restarts, in which case it may overwrite them.
+If restarting a machine empties its work folder, uncollected results are lost and the queue retries the job under its usual rules for lost runs.
+Wait for resume to finish before issuing another stop.
+Files the queue cannot delete stay in the run folder.
+
 **Set up.** List the machines under `machine.runners` in the project's configuration ([example](examples/queue-settings.json)):
 
 | Key | Meaning |

@@ -14,6 +14,8 @@ State dir: $SESSION_MASTER_DIR (provider-specific compatibility aliases are also
 Project config (optional): session-master-kit/session-master-config.json (older location .claude/session-master-config.json is read too; the
 kit-folder file wins per key), see INSTRUCTIONS.md.
 """,
+	"emergency": """  python3 -I session-master-kit/master.py emergency stop|check|resume   # suspend, inspect or restore this installation""",
+	"services": """  python3 -I session-master-kit/master.py services stop|start NAME   # change one persistent service stop""",
 	"claim": """  python3 -I session-master-kit/master.py claim NAME   # become master and show unhandled answers""",
 	"status": """  python3 -I session-master-kit/master.py status       # who is master, alive?, older sessions""",
 	"who": """  python3 -I session-master-kit/master.py who [--me NAME]  # live master name; no live master -> youngest repo session elected (--me: claim if it is me)""",

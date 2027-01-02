@@ -112,6 +112,11 @@ _, out = planned([job(8, state="running", machine="a"), job(1, after=[8])], two)
 ok(out["start"] == [], "--after waits")
 _, out = planned([job(8, state="failed"), job(1, after=[8])], two)
 ok(1 in out["cancel"] and not out["start"], "--after a failed job cancels")
+held = job(2, after=[8])
+with mock.patch.object(store, "stop_requested", return_value=True):
+	store.suspend(held)
+_, out = planned([job(8, state="cancelled"), job(1, after=[8], hold=True), held], two)
+ok(list(out["cancel"]) == [1] and not out["start"], "C11 only a stop hold protects the follower")
 _, out = planned([job(8, state="done"), job(1, after=[8])], two)
 ok(out["start"] == [(1, "a")], "--after a done job starts")
 
@@ -304,6 +309,12 @@ def old_service():
 			with open(os.path.join(other, "queue.json"), "w") as f:
 				json.dump({"id": "p", "next": 2, "paused": True, "jobs": [{"id": 1, "state": "waiting", "after": []}]}, f)
 			ok(store.take_over(other) == 0 and left() == ["waiting"], "a paused queue keeps its jobs")
+			from smk.cli import emergency_jobs
+			put({"state": "waiting", "state_dir": real})
+			store.update(lambda s: s.update(jobs=[]))
+			with mock.patch.object(store.P, "state_owner", return_value=os.path.dirname(Q.kit)):
+				emergency_jobs.suspend()
+				ok(store.take_over(other) == 1 and store.load()["jobs"][0].get("hold"), "A06 imported legacy job stays held")
 			os.environ["SESSION_MASTER_STATE_ROOT"] = store.P.state_root()
 			ok(store.old_folders() == [], "with a named state root no folder is of an earlier version", str(store.old_folders()))
 		finally:
@@ -529,6 +540,103 @@ with fx.Env(Q) as env:
 	shared = os.path.join(env.place, "shared")
 	writer = ("sh", "-c", "echo x >> %s; sleep 2" % shared)
 	try:
+		# The queue runs in another installation. Only the submitting home gets an empty marker.
+		origin = os.path.realpath(env.folder("submitting-home"))
+		os.mkdir(os.path.join(origin, ".smk"))
+		marker = os.path.join(origin, ".smk", "noservices")
+		test = dispatched("sh", "-c", "sleep 45")
+		store.update(lambda s: store.job(s, test["id"]).update(origin_v=1, origin_home=origin))
+		worker.start_job(one(test["id"]))
+		ok(one(test["id"])["state"] == "running", "real fixture payload started before stop")
+		with open(marker, "x"):
+			pass
+		end = time.monotonic() + 8
+		while store.needs_exit(one(test["id"])) and time.monotonic() < end:
+			worker.round()
+		now = one(test["id"])
+		ok(now["state"] == "running" and now["cancel"] and now["why"] == store.STOPPED, "foreign stop defers settlement")
+		ok(not store.blocked(dict(test, origin_v=1, origin_home=os.path.realpath(env.place))), "unrelated home still enabled")
+		with mock.patch.object(service.suspension, "active", return_value=True), mock.patch.object(worker.link, "call") as call, mock.patch.object(store, "read", return_value={}):
+			worker.profile([])
+			ok(not call.called, "A23 no bench during drain")
+		never = dispatched("true")
+		store.update(lambda s: store.job(s, never["id"]).update(origin_home=origin))
+		worker.follow(one(never["id"]))
+		ok(one(never["id"])["why"] == store.STOPPED and os.path.isfile(os.path.join(far["work"], "jobs", never["run"], "fence")), "R01 fenced nonstart")
+		os.remove(marker)
+		with mock.patch.object(worker.link, "call", side_effect=AssertionError("offline")):
+			worker.follow(now)
+			service.dispatch({"far": worker}, cfg)
+		ok(one(now["id"])["state"] == "cancelled", "C06 confirmed cancellation settles offline")
+		result = dispatched("sh", "-c", "echo logged; echo original > first; echo saved > result")
+		n, run = result["id"], result["run"]
+		dst = env.folder("output-" + str(n))
+		worker.start_job(result)
+		fx.wait_run(worker.link, run)
+		store.update(lambda s: store.job(s, n).update(outs=["first", "result"], out_to=dst, origin_home=origin))
+		def interrupted(*args, **kw):
+			open(marker, "x").close()
+			store.update(lambda s: store.suspend(store.job(s, n)))
+			with mock.patch.object(worker.link, "download", side_effect=AssertionError("download during stop")):
+				end = time.monotonic() + 8
+				while store.needs_exit(one(n)) and time.monotonic() < end:	# the supervisor can still hold the lock after writing exit.json
+					worker.follow(one(n))
+			os.remove(marker)
+			raise ValueError("old transfer failed")
+		with mock.patch.object(worker.link, "download", interrupted):
+			worker.follow(one(n))
+		ok(one(n)["why"] == store.STOPPED and one(n)["state"] == "running", "R09 stale transfer cannot settle")
+		ok(store.log_text(n).count("logged") == 1, "C03 only the poll advancing the offset writes the log")
+		path = os.path.join(dst, "result")
+		os.mkdir(path)
+		worker.follow(one(n))
+		_, order = planned([one(n), job(n + 1)], [runner("far", slots=1, cpus=1)])
+		text = store.log_text(n)
+		ok(order["start"] == [(n + 1, "far")] and path in text and "queue cancel %d" % n in text, "D02 blocked output explains cancel and frees the place")
+		os.rmdir(path)
+		def late(*args, **kw):
+			report = service.suspension.marker(origin).parent / "emergency" / "report.json"
+			report.parent.mkdir()
+			report.write_text('{"id":"second"}')
+			return kw["publish"](lambda: ok(False, "C01 stale publication"))
+		with mock.patch.object(worker.link, "download", late):
+			worker.follow(one(n))
+		ok(one(n)["state"] == "running" and real("poll", runs={run: 0})["runs"][run]["state"] == "done", "C01 resumed run kept")
+		replace = service.PC.replace_atomic
+		def locked(src, dest, *args, **kw):
+			if dest == path:
+				raise PermissionError("second file locked")
+			return replace(src, dest, *args, **kw)
+		with mock.patch.object(service.PC, "replace_atomic", locked):
+			worker.follow(one(n))
+		first = os.path.join(dst, "first")
+		with open(first, "r+") as f:
+			f.write("edited")
+		with mock.patch.object(store, "update", wraps=store.update) as updates:
+			worker.follow(one(n))
+			ok(updates.call_count == 1, "C10 publish and settle under one lock")
+		ok(open(first).read().startswith("edited"), "D03 retry preserves edits to the first output")
+		ok(one(n)["state"] == "done" and open(os.path.join(dst, "result")).read() == "saved\n", "A16 output after resume")
+		row = dict(result, state="running", origin_home=origin, started=[["other", "box", 1]])
+		reply = dict(state="done", data="", result=dict(reason="cancel", code=130), offset=0)
+		with mock.patch.object(worker.link, "call", return_value={"runs": {run: reply}}), mock.patch.object(store, "update", lambda fn: fn({"jobs":[row]})), mock.patch.object(store, "load", return_value={"jobs":[row]}):
+			open(marker, "x").close()
+			store.suspend(row)
+			with mock.patch.object(worker, "remove", return_value=False) as remove:
+				worker.follow(row)
+				ok(remove.called and store.needs_exit(row), "R02 wait for cleanup of a cancelled main job")
+			reply.update(state="none", result=None)
+			worker.follow(row)
+			ok(row["why"] == store.STOPPED and row["cancel"] and row["end_works"][0][0] == "other", "R02 lost remove reply and declared work")
+			row.update(start=dict(job="a", begun={"at":1}), cancel=False, why=None)
+			store.suspend(row)
+			reply.update(state="done", result=dict(reason=None, code=0))
+			with mock.patch.object(service.agent_job, "_outcome", return_value=("done", None)) as outcome:
+				worker.follow(row)
+				ok(not outcome.called and not row["cancel"], "R06 late stop of agent")
+				os.remove(marker)
+				worker.follow(row)
+				ok(row["state"] == "done", "R06 keep agent result")
 		job_ = dispatched(*writer)
 		lossy(True)
 		worker.start_job(job_)
@@ -656,10 +764,10 @@ with fx.Env(Q) as env:
 		now = silent(number)
 		ok(now["state"] == "running" and now.get("away"), "within the time limit plus lost_after a silent machine keeps its job", str(now))
 		end(number)
-		number = confirmed(age=200, minutes=1)
+		number = confirmed(age=200, minutes=1, why=store.STOPPED)
 		ok(silent(number)["state"] == "waiting", "after that it waits again", str(one(number)))
 		end(number)
-		number = confirmed(minutes=10)
+		number = confirmed(minutes=10, why=store.STOPPED)
 		silent(number)
 		said = store.action("cancel", number)
 		now = silent(number)
@@ -886,11 +994,11 @@ with fx.Env(Q) as env, mock.patch.dict(os.environ):
 		two.sweep()
 		folder = os.path.join(store.path("work"), "jobs", job_["run"])
 		ok(os.path.isdir(folder) and not os.path.exists(os.path.join(folder, "cancel")), "a machine leaves the job of the other one alone")
-		store.update(lambda s: store.finish(store.job(s, job_["id"]), "cancelled"))
+		store.update(lambda s: store.finish(store.job(s, job_["id"]), "cancelled", why="given up: it may still run on far"))
 		end = time.time() + 180
 		while time.time() < end and os.path.isdir(folder):
 			two.sweep()
-		ok(not os.path.isdir(folder), "a run that no job holds is still removed")
+		ok(not os.path.isdir(folder), "R04 an unconfirmed run is swept on reconnect")
 
 		data = b"x" * 100000
 		sha = hashlib.sha256(data).hexdigest()
@@ -921,6 +1029,25 @@ part_of_machine = {}
 exec(compile(source, "agent", "exec"), part_of_machine)
 with fx.Env(Q) as env:
 	machine = part_of_machine["Machine"](os.path.join(env.place, "work"))
+	run = "smk-q-fixture"
+	folder = machine.run_dir(run)
+	os.mkdir(folder)
+	for file, rec in (("spec", {"background": {"containers": "fixture"}}), ("exit", {"reason": "cancel", "code": 130})):
+		with open(os.path.join(folder, file + ".json"), "w") as f:
+			json.dump(rec, f)
+	with mock.patch.object(json, "load", side_effect=PermissionError()):
+		ok(machine.op_remove({"run": run}).get("running") and os.path.isdir(folder), "C12 unreadable receipt stays for the next poll")
+	for error in ([subprocess.TimeoutExpired("ps", 1)], [mock.Mock(stdout=run), subprocess.CalledProcessError(1, "rm")]):
+		with mock.patch.object(subprocess, "run", side_effect=error):
+			ok(machine.op_poll({"runs": {run: 0}})["runs"][run]["state"] == "done", "C05 ordinary poll needs no container program")
+			try:
+				machine.op_remove({"run": run, "containers": "fixture"})
+				ok(False, "A04 cleanup failure accepted as exit")
+			except subprocess.SubprocessError:
+				ok(os.path.isdir(folder), "A04 unresolved container cleanup keeps run")
+	worker = service.Worker(runner("far", containers="fixture"), CFG)
+	with mock.patch.object(worker.link, "call", side_effect=[Refused(), Refused(), {}]):
+		ok(not worker.remove(run, stopping=True) and worker.remove(run), "C05 cleanup failure delays only the stop of this run")
 	real_scan, real_remove = os.scandir, os.remove
 
 	def scanned_then_gone(path):

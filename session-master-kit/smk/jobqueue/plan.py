@@ -5,6 +5,8 @@ import time
 
 from smk.jobqueue import estimate
 
+STOPPING = "emergency stop requested"
+STOPPED = "stopped, settled after the resume"
 # why a waiting job does not start: the kinds the queue counts the time of, in plain words
 REASONS = {"place": "no free place", "cpus": "processors taken", "memory": "not enough memory", "load": "load or processor pressure",
            "disk": "disk space or disk pressure", "power": "machine on battery", "offline": "machine not reachable",
@@ -62,7 +64,8 @@ def machines(runners, state, seen, cfg, now=None):
 	rows = []
 	for r in runners:
 		look = seen.get(r["name"]) or {}
-		held = [j for j in state["jobs"] if j["state"] in ("copying", "running") and j["machine"] == r["name"]]
+		active = [j for j in state["jobs"] if j["state"] in ("copying", "running") and j["machine"] == r["name"]]
+		held = [j for j in active if not (j.get("why") == STOPPED and j.get("outs"))]
 		# background jobs hold no place and no processors, where the machine can weigh them down (cgroup v2)
 		background = [j for j in held if look.get("cgroup2") and j.get("class") == "background"]
 		main = [j for j in held if j not in background]
@@ -73,7 +76,7 @@ def machines(runners, state, seen, cfg, now=None):
 		       "mem_free_gb": _two(look.get("mem_free_gb")), "disk_free_gb": look.get("disk_free_gb"), "min_disk_gb": r.get("min_disk_gb", 5),
 		       "pressure": _two(look.get("psi_cpu")), "background": len(background),
 		       "slots": r.get("slots", 1), "slots_used": len(main), "last_resort": bool(r.get("last_resort")),
-		       "running": [j["id"] for j in held], "last_seen": look.get("last_seen"), "_runner": r, "_held": main, "_background": background,
+		       "running": [j["id"] for j in active], "last_seen": look.get("last_seen"), "_runner": r, "_held": main, "_background": background,
 		       "_look": look}
 		# the load average and the free memory lag behind a start
 		fresh = [j for j in held if now - (j.get("started_ts") or now) < cfg["fresh_seconds"]]
@@ -520,10 +523,10 @@ def plan(state, rows, cfg, now=None, history=None):
 		number = job["id"]
 		bad = [n for n in job["after"] if states.get(n) in ("failed", "cancelled")]
 		pending = [n for n in job["after"] if states.get(n, "done") != "done"]
-		if bad:
-			out["cancel"][number] = out["why"][number] = "job %d, which it follows, did not succeed" % bad[0]
-		elif job.get("hold"):	# not waiting for the plan: it keeps no room and holds no machine
+		if job.get("hold") and (not bad or job.get("why") == STOPPING):
 			out["why"][number], out["kind"][number] = "held by hand (`queue release %d`)" % number, "hand"
+		elif bad:
+			out["cancel"][number] = out["why"][number] = "job %d, which it follows, did not succeed" % bad[0]
 		elif pending:
 			out["why"][number], out["kind"][number] = "waits for job " + ", ".join(map(str, pending)), "after"
 		elif state.get("paused"):

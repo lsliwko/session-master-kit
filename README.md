@@ -8,7 +8,7 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.19.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
+**Version 15.20.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
@@ -42,7 +42,7 @@ cd session-master-kit
 python3 -I session-master-kit/installer.py setup /path/to/project
 ```
 
-On Windows, use `py -3` in place of `python3`. Setup lists the files and hook settings it would change. Review the preview before you approve. Pressing Enter cancels.
+On Windows, use `py -3` in place of `python3`. If `py` is unavailable, use `python` for either setup command. Setup lists the files and hook settings it would change. Review the preview before you approve. Pressing Enter cancels.
 
 When you first install the kit in a project with a `docs/` folder, [Docs first](INSTRUCTIONS.md#docs-first) requires agents you delegate to in Copilot to use `doc-search.py` or `code-search.py`, or read a guide from `docs/` in the shell, before their first code edit.
 
@@ -95,6 +95,28 @@ Use the [benchmark scripts](benchmark/README.md) to measure token use on your ow
 The kit stores task history and briefs on disk. Delegation can send code and instructions to other providers. On an unconfigured first install, setup enables Claude Code, Codex and Ollama. It also enables Antigravity when it configures its hooks. Check [provider settings](INSTRUCTIONS.md#providers-and-quotas) before starting agents. Choose **Master provider only** to limit delegation to the current provider.
 
 The dashboard listens on loopback. It loads browser libraries from a CDN and checks GitHub for updates. If GitHub CLI (`gh`) is available, the kit uses it to check whether a repository on GitHub is archived when you view **Projects** or use `master.py git-commit`. Quota checks and the optional helper model may contact external services. Hooks cover selected actions. Plugins run with your permissions.
+
+## Stop and recover
+
+Use this when you need to stop the kit and its jobs at once. From the folder where you installed the kit, run the three commands for your system one at a time.
+
+```text
+macOS or Linux
+sh session-master-kit/emergency.sh stop
+sh session-master-kit/emergency.sh check
+sh session-master-kit/emergency.sh resume
+
+Windows Command Prompt
+session-master-kit\emergency.cmd stop
+session-master-kit\emergency.cmd check
+session-master-kit\emergency.cmd resume
+```
+
+Waiting jobs stay on hold after `resume`. The kit tries to stop its running agents and jobs and reports any stops it cannot confirm. Review interrupted work before restarting it.
+
+If `check` shows red, fix the problems and check again before you run `resume`. For a quiet takeover while stopped, follow the [emergency handover instructions](INSTRUCTIONS.md#job-queue-for-several-machines).
+
+[Emergency cleanup](EMERGENCY.md) · [Job queue recovery](INSTRUCTIONS.md#job-queue-for-several-machines)
 
 ## Further reading
 

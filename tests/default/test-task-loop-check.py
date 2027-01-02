@@ -713,7 +713,7 @@ class Hardening(unittest.TestCase):
 	def test_loop4_unknown_owner_retries(self):
 		"""LOOP-4: an unknown master state (failed process check) skips the round; only a dead or changed master ends the loop."""
 		states = iter(["unknown", "unknown", "alive", "dead"])
-		self.master.CONFIG["task_loop"]["interval_seconds"] = 5
+		self.master.CONFIG["task_loop"]["interval_seconds"] = 1
 		self.master.owner_state = Mock(side_effect=lambda lock: next(states))
 		with patch.object(tp.time, "sleep"):
 			rc, _ = self.run_in(self.cmds["task-loop"], ["run"])

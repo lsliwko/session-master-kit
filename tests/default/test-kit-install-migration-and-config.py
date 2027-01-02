@@ -94,9 +94,9 @@ R = project("repo")
 settings_path = os.path.join(HOME, ".cache", "claude-master", "repo", "general-settings.json")
 rc, out, err = run(KM, "install", R, "--dry-run")
 ok("would enable claude, gpt, ollama" in out and not os.path.exists(settings_path), "preview shows provider choices without saving")
-ok(rc == 0 and "would copy session-master-kit/master.py" in out and len(re.findall(r"would create (?!docs/|tools/)", out)) == len(PROVIDER_SKILL_PATHS) + 3	# and the self-compaction files
+ok(rc == 0 and "would copy session-master-kit/master.py" in out and len(re.findall(r"would create (?!docs/|tools/)", out)) == 2 * len(PROVIDER_SKILL_PATHS) + 3	# and the self-compaction files
    and not os.path.exists(os.path.join(R, "session-master-kit")) and not any(os.path.exists(os.path.join(R, p)) for p in PROVIDER_SKILL_PATHS),
-   "install --dry-run lists 7 skill files for 12 providers and the self-compaction files, writes nothing")
+   "install --dry-run lists 14 skill files for 12 providers and the self-compaction files, writes nothing")
 rc, codex_hint, err = run(KM, "install", R, "--dry-run", env=dict(ENV, SESSION_MASTER_PROVIDER="gpt"))
 ok(rc == 0 and "templates/hooks.codex.example.json" in codex_hint and ".codex/hooks.json" in codex_hint and "/hooks" in codex_hint,
    "Codex install guidance points to its native hook file and trust review")

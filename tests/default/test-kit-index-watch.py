@@ -12,11 +12,31 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from contextlib import redirect_stdout, ExitStack
+from contextlib import contextmanager, redirect_stdout, ExitStack
 from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kit as tkit  # noqa: E402  (shared test helper)
 sys.path.pop(0)
+
+
+@contextmanager
+def index_commands(w, effect):
+	"""Drive fallback commands at communicate time, leaving the timeout and launch arguments visible together."""
+	run = Mock(side_effect=effect)
+
+	def spawn(args, **kwargs):
+		child = Mock()
+
+		def communicate(timeout=None):
+			if timeout is None and child.kill.called:
+				return None, ""
+			result = run(args, timeout=timeout, **kwargs)
+			child.returncode = result.returncode
+			return None, result.stderr
+		child.communicate = communicate
+		return child
+	with patch.object(w, "_Batch", return_value=w._Batch([], {})), patch.object(w.subprocess, "Popen", spawn):
+		yield run
 
 
 class Watcher(unittest.TestCase):
@@ -194,6 +214,8 @@ class Watcher(unittest.TestCase):
 			spawn.return_value.pid = 42
 			spawn.return_value.poll.return_value = None
 			self.assertIn("not running", self.command("status"))
+			self.assertIn("not running", self.command("stop", "--restart"))
+			self.assertFalse(w.read_state()["stopped"])
 			self.assertIn("started pid 42", self.command("start", "--every", "7"))
 			self.assertIn("running pid 42", self.command("start"))
 			spawn.assert_called_once()
@@ -202,8 +224,6 @@ class Watcher(unittest.TestCase):
 			stop.assert_called_once()
 			self.assertTrue(stop.call_args.kwargs["group"])
 			self.assertTrue(w.read_state()["stopped"])
-			self.assertIn("not running", self.command("stop", "--restart"))
-			self.assertFalse(w.read_state()["stopped"])
 
 	def test_start_waits_for_exec(self):
 		"""A child whose command line still reads empty (Linux, exec not finished) is retried; one that never matches is refused."""
@@ -251,7 +271,7 @@ class Watcher(unittest.TestCase):
 	def test_timeout_log(self):
 		"""Round subprocess timeout values before logging a failed round."""
 		w = self.w
-		with patch.object(w.subprocess, "run", side_effect=w.subprocess.TimeoutExpired("fixture", 59.99995787499938)):
+		with index_commands(w, w.subprocess.TimeoutExpired("fixture", 59.99995787499938)):
 			self.assertIn("timed out after 60.00 s", w.one_round([]))
 
 	def test_failure_and_signal(self):
@@ -259,7 +279,7 @@ class Watcher(unittest.TestCase):
 		w = self.w
 		fail = w.subprocess.CompletedProcess([], 2, stderr="bad index")
 		with patch.object(w.PC, "lower_priority") as lower, patch.object(w.signal, "signal") as register, \
-		     patch.object(w.subprocess, "run", side_effect=[fail, OSError("missing")]) as run, \
+		     index_commands(w, [fail, OSError("missing")]) as run, \
 		     patch.object(w.time, "time", return_value=100), patch.object(w.time, "sleep") as tick:
 			tick.side_effect = lambda _: register.call_args[0][1]()
 			self.command("run")
@@ -365,7 +385,7 @@ class Projects(unittest.TestCase):
 			"""The signal arrives while the first index command runs."""
 			stop.append(1)
 			return w.subprocess.CompletedProcess([], 0, stderr="")
-		with patch.object(w.subprocess, "run", side_effect=command) as ran, patch.object(w._Batch, "next", return_value=[]):
+		with index_commands(w, command) as ran:
 			self.assertEqual(w.one_round(stop, lambda *a: seen.append(a)), "")
 			shutil.rmtree(self.home / "docs")
 			self.assertEqual((ran.call_count, seen), (1, []))
@@ -486,7 +506,7 @@ class Projects(unittest.TestCase):
 			return subprocess.CompletedProcess(args, int(bad), stderr="HEAD" + "x" * 400 + "THE-END" if bad else "")
 		seen = {}
 		clock = SimpleNamespace(time=lambda: now[0])
-		with patch.object(self.w.subprocess, "run", side_effect=command), patch.object(self.w, "time", clock), patch.object(self.w._Batch, "next", return_value=[]):
+		with index_commands(self.w, command), patch.object(self.w, "time", clock):
 			err = self.w.one_round([], lambda key, error, ms: seen.update({key: (error, ms)}))
 		error = seen["one"][0]
 		for text in ("code-search.py exit 1", "doc-search.py exit 1", "THE-END"):
@@ -502,7 +522,7 @@ class Projects(unittest.TestCase):
 			if args[-1] == "one":
 				raise subprocess.TimeoutExpired(args, kwargs["timeout"])
 			return subprocess.CompletedProcess(args, 0, stderr="")
-		with patch.object(self.w.subprocess, "run", side_effect=command) as ran, patch.object(self.w._Batch, "next", return_value=[]):
+		with index_commands(self.w, command) as ran:
 			err, seen = self.round()
 		self.assertIn("code-search.py: ", seen["one"])
 		self.assertEqual((seen["home"], seen["two"], ran.call_count), ("", "", 6))

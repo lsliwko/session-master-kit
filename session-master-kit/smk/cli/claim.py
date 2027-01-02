@@ -24,6 +24,10 @@ def claim(name):
 	"""Make the calling session the master under `name` (take_lock) and print the start-up hints
 	(older sessions, unread inbox, adopted processes, statistics)."""
 	me, start, prov, prev = master_lock.take_lock(name)
+	from smk.base import suspension
+	if suspension.active():
+		print(suspension.notice())
+		return
 	facts.note(home.STATE, facts.RESTARTS, {"what": "master", "name": name, "pid": me, "fence": master_lock.current_fence_token()})
 	ignored_values.show(home.CONFIG, home.STATE)
 	held = []

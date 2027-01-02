@@ -1,5 +1,15 @@
 # Changelog
 
+## 15.20.0 - 2027-01-02
+
+- To stop the kit in an emergency, run `sh session-master-kit/emergency.sh stop` from the project folder. On Windows, use `session-master-kit\emergency.cmd stop` in Command Prompt.
+- The stop holds waiting jobs and attempts to stop active agents, queue jobs and services for this installation. Its report flags anything it could not confirm and lists open coding sessions to close by hand. On Windows, the list can miss some sessions.
+- Run the same script with `check` to verify the stop and check the task and question records and installation while services are down.
+- Run the script with `resume` after a successful check to bring services back in stages. Waiting jobs stay on hold so you can review them before releasing them.
+- Results from queue jobs that finished before cancellation are kept, and the queue collects their outputs after services return.
+- Ask your coding agent to use `handover-session-master-emergency` to take over during a stop. The handover reports what happened and waits for you before starting work.
+- From the project folder, stop an individual service with `python3 -I session-master-kit/master.py services stop NAME`. On Windows, replace `python3` with `py -3`, or use `python` if `py` is unavailable. The service stays off until you run the same command with `start` in place of `stop`.
+
 ## 15.19.0 - 2027-01-02
 
 - Run Copilot CLI agents now or put them in the queue. Enable Copilot in **Providers**, turn off **Master provider only**, and pass `--provider copilot` to `master.py agent-run` or `master.py queue agent`.
