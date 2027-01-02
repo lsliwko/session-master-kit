@@ -172,14 +172,14 @@ if estimate:
 		tree = env.folder("tree")
 		with open(os.path.join(tree, "f"), "w") as f:
 			f.write("x")
-		add = ["add", "--agent", "j", "--tree", tree, "--", "true"]
-		env.cli(*add)
-		code, text = env.cli(*add)
+		add = ["add", "--agent", "j", "--tree", tree, "--only", "a"]
+		env.cli(*add, "--why-only", "only a last-resort machine was named", "--", "true")
+		code, text = env.cli(*add, "--", "true")
 		ok("merged" in text and len(store.load()["jobs"]) == 1, "the same job of the same sender is merged")
 		env.cli("cancel", "1")
 		ok(store.load()["jobs"][0]["state"] == "waiting", "one cancel of a merged job leaves it for the other caller")
-		env.cli(*add)
-		env.cli("add", "--agent", "j", "--tree", tree, "--priority", "2", "--", "true")
+		env.cli(*add, "--", "true")
+		env.cli(*add, "--priority", "2", "--", "true")
 		rows = store.load()["jobs"]
 		ok([r["state"] for r in rows] == ["waiting", "waiting"], "a merged job is not superseded: %s" % [r["state"] for r in rows])
 		env.cli("add", "--agent", "k", "--tree", tree, "--", "true")
@@ -381,14 +381,13 @@ check("by default a job does not take the place of a pinned one", unpinned_first
 
 # ---- grooming: the least idle time of the machines ----
 BUSY_A = job(9, state="running", machine="a", started_ts=NOW - 100)
-check("--only without a reason gives way to a machine with the tags and the room",
-      lambda: (lambda o: o["start"] == [(1, "b")] and o["moved"][1].startswith("moved from a to b, a: all 1 places"))(
-	      planned([BUSY_A, job(1, only=["a"])], TWO)[1]))
+check("--only without a reason holds the job on the named machines",
+      lambda: not planned([BUSY_A, job(1, only=["a", "b"], **{"not": ["b"]})], TWO + [runner("c")])[1]["start"])
 check("--only with a reason stays", lambda: planned([BUSY_A, job(1, only=["a"], only_why="timing")], TWO)[1]["start"] == [])
 check("a preferred machine is taken when it is as good", lambda: (lambda o: o["start"] == [(1, "b")] and not o["moved"])(
 	planned([job(1, prefer=["b"])], TWO)[1]))
 check("a preference never adds a tag the machine lacks", lambda: planned(
-	[BUSY_A, job(1, only=["a"], needs=["docker"])], [runner("a", slots=1, tags=["docker"]), runner("b", slots=1)])[1]["start"] == [])
+	[BUSY_A, job(1, prefer=["a"], needs=["docker"])], [runner("a", slots=1, tags=["docker"]), runner("b", slots=1)])[1]["start"] == [])
 check("a job that needs a machine alone takes the processors of the one it gets",
       lambda: planned([job(1, alone=True)], [runner("a", cpus=8), runner("b", cpus=2)])[1]["start"] == [(1, "a")])
 check("--alone with --cpus N: a machine with N processors or more", lambda: planned(
@@ -456,10 +455,15 @@ def evicted_with_outs():
 		                                    download=lambda *a: os.makedirs(os.path.join(back, "dir")))
 		worker.follow(store.load()["jobs"][0])
 		now = store.load()["jobs"][0]
-		return now["state"] == "waiting" and now.get("evictions") == 1
+		if now["state"] != "waiting" or now.get("evictions") != 1:
+			return False
+		store.update(lambda s: s["jobs"][0].update(state="running", machine="a", run="r", quiet_only=True))
+		worker.follow(store.load()["jobs"][0])
+		now = store.load()["jobs"][0]
+		return now["state"] == "failed" and now["exit_code"] == 143 and "ran alone" in now["why"]
 
 
-check("a job ended for memory waits again, also when its --out files cannot come back", evicted_with_outs)
+check("an eviction retries without --out files, then fails if a run alone is evicted", evicted_with_outs)
 
 # ---- what a job is planned with, and who goes first ----
 def used(mem_gb):

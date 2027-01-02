@@ -75,7 +75,8 @@ def state_of(rec, port, project, script):
 def serving(port, project, rec, member=None):
 	"""Match the listener to this project and, for current records, to this server instance."""
 	try:
-		with urllib.request.urlopen("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as response:
+		opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+		with opener.open("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as response:
 			meta = json.loads(response.read().decode("utf-8"))["data"]
 		if not isinstance(meta, dict):
 			return False

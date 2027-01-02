@@ -3,7 +3,7 @@ from smk.ledger.archive import archived_question_events, archived_question_paths
 from smk.ledger.chat import chat_write, question_snapshot, set_question_bookmark, set_task_bookmark, task_bookmarks, set_question_read, set_question_title, TITLE_MAX
 from smk.ledger.entries import PROJECT_UNDECIDED, dashboard_task_project, editable_task_ids, project_names, q_field, q_title, t_num, task_ids, task_project
 from smk.ledger.field_cmds import ledger_category, only_provider_conflict
-from smk.ledger.format import T_CATEGORIES, _epoch as epoch, _num as num
+from smk.ledger.format import T_CATEGORIES, _epoch as epoch, _num as num, kind_category
 from smk.ledger.history import q_picture_entries
 from smk.ledger.host import progress_plugin
 from smk.ledger import progress

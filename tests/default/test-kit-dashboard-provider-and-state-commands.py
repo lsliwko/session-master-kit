@@ -109,7 +109,7 @@ class DashboardCommands(unittest.TestCase):
 		with patch.object(CLI, "_port_open", return_value=True), patch.object(CLI.PC, "pid_alive", return_value=True) as alive, \
 		     patch.object(CLI.PC, "command_line_of", return_value="dashboard.py") as command, \
 		     patch.object(CLI.PC, "terminate") as stop, patch.object(CLI.subprocess, "Popen") as spawn, \
-		     patch.object(CLI.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(json.dumps(meta).encode())):
+		     patch.object(CLI.urllib.request.OpenerDirector, "open", side_effect=lambda *a, **k: io.BytesIO(json.dumps(meta).encode())):
 			self.assertEqual(CLI.cmd_dashboard([]), 0)
 			self.assertIn("already running", self.out.getvalue())
 			self.assertEqual(CLI.cmd_dashboard(["--port", "8101"]), 0)
@@ -1285,7 +1285,7 @@ class StateCommands(unittest.TestCase):
 		cli = Mock()
 		cli._running_dashboard.return_value = (8080, 42)
 		with patch.object(mod, "_target_states", return_value=[str(STATE)]), patch.object(mod._KL, "load", return_value=cli), \
-		     patch.object(CLI.urllib.request, "urlopen", side_effect=[io.BytesIO(b'{"data":{"kit_version":"99.0.0"}}'), OSError()]):
+		     patch.object(CLI.urllib.request.OpenerDirector, "open", side_effect=[io.BytesIO(b'{"data":{"kit_version":"99.0.0"}}'), OSError()]):
 			for message in ("restarts itself", "keeps the old code"):
 				with contextlib.redirect_stdout(io.StringIO()) as out:
 					mod.running_processes(str(PROJECT))

@@ -7,10 +7,12 @@ def get_today(_ctx, _query):
 	loop = shared.M.CONFIG.get("task_loop")
 	if not (isinstance(loop, dict) and "recurring" in loop):
 		return {"today": []}
+	from smk.base import once, reuse
 	from smk.base.binding import for_master
 	from smk.upkeep import recurring_day, recurring_nudges
 	try:
-		return {"today": recurring_day.today(for_master(recurring_nudges, shared.submod))}
+		with once.reads(files=True), reuse.on():	# all entries share the task replay with the live panels
+			return {"today": recurring_day.today(for_master(recurring_nudges, shared.submod))}
 	except Exception:
 		return {"today": [], "error": "The plan of the day is unavailable"}	# fixed text: the exception detail is not exposed
 

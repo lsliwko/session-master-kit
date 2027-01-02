@@ -255,9 +255,30 @@ ok(got == [False, True, True], "an agent cannot pass --run behind --all", got)
 
 # the same title with another command is no repeat; a long wait counts inside the window only
 jobs = [job(1, "t", 3000, 3600, digest="d"), dict(job(2, "t", 2000, 3600, digest="d"), argv=["run", "other"]),
-        job(3, "w", 3000, 60, {"place": 240 * 3600})]
-got = check("D._queue_jobs = lambda now: %r\nout = [D.repeats(%r, {}), [r['cost'] for r in D.waits(%r, {})]]" % (jobs, NOW, NOW))
-ok(got[0] == [] and abs(got[1][0] - 7 * 24) < 1.5, "command identity and window", got)
+        job(3, "w", 3000, 60, {"place": 240 * 3600}), job(4, "suite part1", 4000, 60),
+        job(5, "suite B12", 3000, 60, {"after": 3600}, after=[4]),
+        dict(job(6, "setup", 4000, 60), agent="finished"),
+        dict(job(7, "teardown", 3000, 60, {"after": 3600}, after=[6]), agent="finished"),
+        job(8, "consumer", 2000, 60, {"after": 3600}, after=[4, 5, 6]),
+        dict(job(9, "cleanup", 1000, 60, {"after": 3600}, after=[5]), agent="suite"),
+        dict(job(10, "setup again", 3000, 60), agent="suite"),
+        job(11, "suite A01", 2000, 60, {"after": 3600}, after=[10]),
+        job(12, "suite", 2000, 60), job(13, "other consumer", 600, 60, {"after": 7200}, after=[5, 12])]
+got = check("from smk.jobqueue import store\nfrom smk.session import running\nstore.load = lambda: {'jobs': []}\nD._lines = lambda path: %r\n"
+            "running.read_procs = lambda: [dict(kind='agent', agent='finished', done=True)]\n"
+            "rows = D.waits(%r, {})\nblocked = [r for r in rows if r['kind'] == 'blocked']\n"
+            "def picked(state): return [[r['key'], r['numbers']] for r in D.pick(blocked, state, %r, {'hours': .1, 'max': 8})]\n"
+            "key = 'blocked:suite B12'\n"
+            "out = [D.repeats(%r, {}), [[r['key'], r['cost']] for r in rows], picked({}), "
+            "[picked(state) for state in ({'never': [key]}, {'later': {key: %r + 1}}, {'tasks': {'1': {'key': key}}})]]"
+            % (jobs, NOW, NOW, NOW, NOW))
+ok(got[0] == [] and abs(got[1][0][1] - 7 * 24) < 1.5, "command identity and window", got)
+ok(dict(got[1][1:]) == {"blocked:suite part1": 1 / 3, "blocked:suite B12": 4 / 3, "blocked:suite": 1},
+   "only external waits count, with each part's original name and cost", got)
+ok(got[2] == [["blocked:suite B12", "1.3 job-hours in 2 waiting jobs (1.7 job-hours across the chain)"],
+              ["blocked:suite", "1.0 job-hours in 1 waiting jobs"]],
+   "only the largest chain part is suggested and a standalone job stays separate", got)
+ok(got[3] == [[got[2][1]]] * 3, "existing decisions for the largest part still suppress the chain suggestion", got)
 
 # findings files: the path of both formats; a finding of the ledger is not counted again
 for i in range(3):

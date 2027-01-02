@@ -21,16 +21,20 @@ def session_key(sid):
 	return _FILE_PREFIX.sub("", str(sid or ""))
 
 
-def role_index(state, rows):
+def role_index(state, rows, observations=None):
 	"""Return {"agents": {session id: context limit reason or ""}, "masters": {session id}} from the state files in STATE and the ledger ROWS."""
 	sf = PC.state_files()
 	agents, masters = {}, set()
 	for name in RUN_FILES:
 		for r in sf.read_rows(os.path.join(state, name)):
+			if observations is not None:
+				observations.append((r, r.get("kind")))
 			if r.get("session"):
 				agents.setdefault(session_key(r["session"]), "")
 	for p in sf.read_json(os.path.join(state, "procs.json"), [], kind=list):
 		if isinstance(p, dict) and p.get("kind") == "agent":
+			if observations is not None:
+				observations.append((p, p.get("job_kind")))
 			limit = p.get("context_limit")
 			reason = str(limit.get("reason") or "") if isinstance(limit, dict) else ""
 			for key in ("agent_id", "session_id", "session"):
@@ -57,9 +61,9 @@ def run_role(sid, index):
 	return "master" if key in index["masters"] else "unknown"
 
 
-def usage_index(state, rows):
+def usage_index(state, rows, observations=None):
 	"""role_index() plus the sessions of the older masters that the master lock still lists."""
-	index = role_index(state, rows)
+	index = role_index(state, rows, observations)
 	lock = PC.state_files().read_json(os.path.join(state, "master.json"), {}, kind=dict)
 	previous = lock.get("previous")
 	for p in previous if isinstance(previous, list) else []:

@@ -14,6 +14,54 @@ from smk.providers.models import AGENT_LAUNCH_MODES, AGENT_LENGTHS, agent_launch
 from smk.search import embedding_model
 
 _UNSET = object()
+WARNING_SETTINGS = ("tool_hints", "hook_warnings")
+
+
+def warning_ignores():
+	"""The names that can be shown again in Context window options."""
+	out = {}
+	for field in WARNING_SETTINGS:
+		block = shared.M.CONFIG.get(field)
+		names = block.get("ignore") if isinstance(block, dict) else None
+		out[field] = {"ignore": list(dict.fromkeys(n for n in names if isinstance(n, str)))} if isinstance(names, list) else {"ignore": []}
+	return out
+
+
+def _save_warning_ignore(field, names, ignore):
+	"""Add or remove warning names in the existing project configuration, under the dashboard settings lock."""
+	from smk.dashboard import api_core, projects_panel
+	from smk.project.names import set_field
+
+	state_files = shared.PC.state_files()
+	try:
+		with projects_panel._settings_lock():
+			files = projects_panel._files()
+			path = next((p for p in reversed(files) if field in files[p][1]), next(reversed(files), None))
+			if path is None or os.path.islink(path):
+				raise api_core.ApiError(422, "unprocessable", "Not saved: there is no settings file of its own to change.")
+			raw, data = files[path]
+			block = data.get(field)
+			if block is False:
+				raise api_core.ApiError(409, "conflict", "These warnings are turned off in settings.")
+			block = block if isinstance(block, dict) else {}
+			old = block.get("ignore")
+			old = old if isinstance(old, list) else []
+			new = old + [n for n in names if n not in old] if ignore else [n for n in old if n not in names]
+			if new != old:
+				source = raw.decode("utf-8")
+				span = projects_panel._span(source, field) if isinstance(data.get(field), dict) else None
+				block = dict(block, ignore=new)
+				if span:
+					start, end = span
+					changed = source[:start] + set_field(source[start:end], "ignore", new) + source[end:]
+				else:
+					changed = set_field(source, field, block)
+				projects_panel._save_config(path, raw, changed, dict(data, **{field: block}))
+			shared.M.CONFIG[field] = block
+	except state_files.LockTimeout:
+		raise api_core.ApiError(503, "busy", "Not saved. The settings are busy. Try again shortly.") from None
+	except (OSError, ValueError) as ex:
+		raise api_core.ApiError(422, "unprocessable", "Could not save ignored warnings: %s" % ex) from ex
 
 
 def _read_general_settings(master_provider=None, usage_stats=None, native_providers=(), search_only=False):

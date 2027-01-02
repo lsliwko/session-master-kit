@@ -247,6 +247,12 @@ class IndexLifecycle(Base):
         self.index()
         for i in range(40):
             self.write("docs/g%d.md" % i, "# G%d\n\nnew%d marker\n" % (i, i))
+        connect = sqlite3.connect
+        writer = self.db()
+        self.addCleanup(writer.close)
+        with writer, mock.patch.object(sqlite3, "connect", lambda path, **kw: connect(path, **dict(kw, timeout=0))):
+            writer.execute("begin immediate")
+            self.assertEqual(self.run_ds("index", rc=0), ("another index is running\n", ""))
         results = []
 
         def query():

@@ -1686,6 +1686,53 @@ def _ca_context(ssl, path):
 
 # ---- files ----
 
+def ntfs_compressed(path):
+	"""True if compressed, False if uncompressed, None if unsupported or unreadable."""
+	import ctypes
+	from ctypes import wintypes
+
+	kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+	if path.startswith("\\\\"):	# UNC path
+		return None
+	volume = ctypes.create_unicode_buffer(32768)
+	if not kernel.GetVolumePathNameW(path, volume, len(volume)):
+		return None
+	if kernel.GetDriveTypeW(volume) not in (2, 3):	# removable or fixed, never mapped network drives
+		return None
+	fs_name, flags = ctypes.create_unicode_buffer(32), wintypes.DWORD()
+	if not kernel.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(flags), fs_name, len(fs_name)):
+		return None
+	if fs_name.value.upper() == "NTFS" and flags.value & 0x10:	# FILE_FILE_COMPRESSION
+		return bool(os.stat(path).st_file_attributes & 0x800)	# FILE_ATTRIBUTE_COMPRESSED
+	return None
+
+
+def btrfs_inode_flags(path):
+	"""Mount options and inode flags, or None when this is not Btrfs."""
+	import fcntl
+	import struct
+
+	fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+	try:
+		with open("/proc/self/fdinfo/%d" % fd, encoding="ascii") as info:
+			mount_id = next((line.split()[1] for line in info if line.startswith("mnt_id:")), None)
+		if mount_id is None:
+			return None
+		with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+			for line in mounts:
+				if line.split(" ", 1)[0] != mount_id:
+					continue
+				left, right = line.strip().split(" - ", 1)
+				fs, _device, super_opts = right.split(" ", 2)
+				if fs == "btrfs":
+					size = struct.calcsize("l")
+					flags = fcntl.ioctl(fd, 0x80006601 | (size << 16), bytes(size))	# FS_IOC_GETFLAGS
+					return set(left.split()[5].split(",")) | set(super_opts.split(",")), int.from_bytes(flags[:4], sys.byteorder)
+				return None
+	finally:
+		os.close(fd)
+
+
 def spelling(name):
 	"""NAME without what a file system may ignore: the letter case and the Unicode form of accents."""
 	return unicodedata.normalize("NFC", name).casefold()
@@ -2170,11 +2217,15 @@ def mac_files():
 		if lib.fremovexattr(fd, name, 0x20) and ctypes.get_errno() != 93:
 			check(-1)
 
-	def private(fd):
-		"""The bytes of the contents that no copy (APFS clone) shares."""
-		data = ctypes.create_string_buffer(32)
-		check(lib.fgetattrlist(fd, struct.pack("<HH5I", 5, 0, 0, 0, 0, 0, 0x8), data, size_t(32), ctypes.c_ulong(0x20)))
-		return struct.unpack_from("<IQ", data.raw)[1]
+	def may_share(fd):
+		"""True when APFS marks the file as possibly sharing blocks with another file."""
+		data = ctypes.create_string_buffer(32)  # length, returned attribute masks, extended flags
+		wanted = struct.pack("<HH5I", 5, 0, 0x80000000, 0, 0, 0, 0x200)  # ATTR_CMN_RETURNED_ATTRS, ATTR_CMNEXT_EXT_FLAGS
+		check(lib.fgetattrlist(fd, wanted, data, size_t(len(data)), ctypes.c_ulong(0x20)))  # FSOPT_ATTR_CMN_EXTENDED
+		length, *_, returned, flags = struct.unpack("<6IQ", data)
+		if length != len(data) or not returned & 0x200:
+			raise OSError(errno.ENOTSUP, "no APFS extended file flags")
+		return bool(flags & 0x1)  # EF_MAY_SHARE_BLOCKS
 
 	def apfs(fd):
 		"""True when the open file lies on a volume with APFS."""
@@ -2184,7 +2235,7 @@ def mac_files():
 
 	lib.setiopolicy_np(2, 0, 1)	# what this process reads keeps its time of the last read
 	import fcntl
-	return types.SimpleNamespace(times=times, finish=finish, read=read, store=store, remove=remove, private=private, apfs=apfs,
+	return types.SimpleNamespace(times=times, finish=finish, read=read, store=store, remove=remove, may_share=may_share, apfs=apfs,
 	                             sync=lambda fd: fcntl.fcntl(fd, 85))	# F_BARRIERFSYNC: nothing done later reaches the disk before this
 
 

@@ -478,7 +478,7 @@ def finish(entry, state, code=None, why=None):
 
 
 def requeue(entry, why):
-	"""Put the job back for another attempt."""
+	"""Put the job back for another attempt at its original queue age."""
 	if entry.get("machine") is None:
 		entry.pop("copied", None)
 	else:
@@ -492,7 +492,7 @@ def requeue(entry, why):
 	if "declared" in entry:	# it asks again for what was declared: the measured need is found anew at the next start
 		entry["cpus"], entry["mem_gb"] = entry.pop("declared")
 	entry.update(state="waiting", machine=None, run=None, unsure=False, exit_code=None, why=why, started_ts=None, ended_ts=None, cancel=False,
-	             attempt=entry["attempt"] + 1, waiting_since=time.time())
+	             attempt=entry["attempt"] + 1)
 
 
 def history():

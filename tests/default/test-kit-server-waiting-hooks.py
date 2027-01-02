@@ -95,6 +95,31 @@ class Sweep(unittest.TestCase):
 		self.assertEqual(self.ran, ["a.json", "b.json"])
 		self.assertEqual(list(self.waiting.glob("*.json")), [])
 
+	def test_minute_takes_commands_once_in_order(self):
+		"""A busy server queues the same command it retried. Even a reappearing file runs only once."""
+		import urllib.error
+		client, home = self.server.server_client, self.server.shared.M
+		stop, opener = Mock(), Mock()
+		opener.open.side_effect = [urllib.error.HTTPError("url", 503, "Busy", {"Retry-After": "1"}, None) for _ in range(3)]
+		def tick(seconds):
+			if stop.wait.call_count > 2:
+				return True
+			(self.waiting / "z.json").write_text(json.dumps({"id": "z", "argv": ["t-list"]}))
+			if stop.wait.call_count == 1:
+				self.assertEqual(client.forward(home, ["t-list"]), client.QUEUED_EXIT)
+			return False
+		stop.wait.side_effect = tick
+		with patch.object(self.server, "_STOP", stop), patch.object(self.server, "run_request", return_value=(200, {"rc": 0})) as run, \
+		     patch.object(client, "_client_env", return_value={}), patch.object(client, "ping", return_value={}), \
+		     patch.object(client, "read_record", return_value={"port": 1}), patch.object(client, "read_key", return_value="test"), \
+		     patch("urllib.request.build_opener", return_value=opener), patch("time.sleep") as wait, patch("sys.stderr"):
+			self.server.take_in_waiting()
+		self.assertEqual([c.args[0] for c in wait.call_args_list], [1, 1])
+		first = run.call_args_list[0].args[0]["id"]
+		self.assertEqual([json.loads(c.args[0].data)["id"] for c in opener.open.call_args_list], [first] * 3)
+		self.assertEqual([c.args[0]["id"] for c in run.call_args_list], [first, "z"])
+		self.assertFalse(list(self.waiting.glob("*.json")))
+
 	def test_only_the_recording_hooks_are_swept(self):
 		"""Hooks that give notices, other writes and unreadable files stay; a failure is told as one of a running server."""
 		for hook in ("prompt-hook", "post-hook", "session-hook"):

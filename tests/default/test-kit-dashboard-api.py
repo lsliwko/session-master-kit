@@ -891,7 +891,7 @@ class Routes(unittest.TestCase):
 		"""A remembered port is only a hint. A live PID must also serve this project."""
 		import dashboard as d
 		with patch.object(d.PC, "pid_alive", return_value=True), \
-		     patch.object(d.PC, "command_line_of", return_value="dashboard.py"), patch("urllib.request.urlopen") as get:
+		     patch.object(d.PC, "command_line_of", return_value="dashboard.py"), patch("urllib.request.OpenerDirector.open") as get:
 			state = Path(tkit.kit_state(F.KIT))
 			state.mkdir(parents=True, exist_ok=True)
 			marker = state / "dashboard-8012.pid"

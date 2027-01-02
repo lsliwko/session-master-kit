@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Token usage of the master sessions only (chart, totals, hour table, unknown runs) and the request of the SQLite panel to resolve
+"""Token usage by work (chart, totals, hour table, unknown runs) and the request of the SQLite panel to resolve
 leftover databases (sent once until the post is handled, no file touched).
 Usage: python3 test-kit-dashboard-master-and-leftovers.py [KIT_PROJECT_ROOT]"""
 import calendar
@@ -31,6 +31,7 @@ class Panels(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
 		"""Build and claim the private fixture project."""
+		F.CONFIG["kind_aliases"] = {"implementation": "code"}
 		F.build()
 		os.environ.update(F.ENV)
 		cls.client = Client(F.KIT)
@@ -52,9 +53,14 @@ class Panels(unittest.TestCase):
 		sessions = [{"provider": "claude", "sid": "M", "files": [("/t/M.jsonl", "session"), ("/t/M/subagents/agent-1.jsonl", "agent:1")]},
 		            {"provider": "claude", "sid": "A", "files": [("/t/A.jsonl", "session")]},
 		            {"provider": "claude", "sid": "U", "files": [("/t/U.jsonl", "session")]}]
-		roles = {"masters": {"M", "G"}, "agents": {"A": ""}}
+		F.write_jsonl(os.path.join(F.STATE, "agent-runs.jsonl"), [
+			{"session": "A", "kind": "implementation-pass"},
+			{"run_id": "review-run", "kind": "audit"}])
+		roles = dict(metrics_hourly._roles([]), masters={"M", "G"})
 		stats = [{"kind": "session", "session": "G", "provider": "gpt", "start": stamp(3600), "input": 1000, "file": "gone-G.jsonl"},
-		         {"kind": "agent:job", "session": "G", "provider": "gpt", "start": stamp(3600), "input": 5, "file": "gone-J.jsonl"},
+		         {"kind": "agent:job", "session": "G", "provider": "gpt", "start": stamp(3600), "input": 5, "file": "gone-J.jsonl", "run_id": "review-run"},
+		         {"kind": "agent:job", "job_kind": "research", "session": "M", "provider": "claude",
+		          "start": stamp(600), "input": 7, "file": "M/subagents/agent-1.jsonl"},
 		         {"kind": "session", "session": "W", "provider": "gpt", "start": stamp(3600), "input": 9, "file": "gone-W.jsonl"}]
 		unknown = {}
 		metrics_usage_rows._HOURLY_CACHE.clear()
@@ -78,20 +84,21 @@ class Panels(unittest.TestCase):
 		self.assertEqual(sorted(sid for _p, sid in unknown), ["U", "W"])
 
 	def test_usage_data_of_the_master_sessions(self):
-		"""`master` picks the master series for totals and hour table and counts the unknown runs of the range."""
+		"""Work groups partition the series and hour table for each provider."""
 		self.call("GET", "/meta")
 		hourly, by_provider, unknown = self.collect()
 		from smk.dashboard import api_panels
 		found = hourly._unknown_runs(unknown, [{"start": stamp(60), "provider": "gpt"}, {"start": stamp(3 * 86400), "provider": "gpt"}])
 		snap = {"token_usage_30d_by_provider": by_provider, "token_usage_unknown": found}
 		with patch.object(api_panels.time, "time", return_value=NOW):
-			both = api_panels._usage(snap, ["24h", "*", "master"])
+			both = api_panels._usage(snap, ["24h", "*"])
 			plain = api_panels._usage(snap, ["24h", "all"])
 		self.assertEqual([p for p in both["providers"] if ":" in p], [])
-		usage = both["by_provider"]["all"]
-		self.assertEqual((usage["totals"]["fresh"], usage["unknown_runs"]), (1100, 3))
-		self.assertEqual(sum(cell[2] for cell in usage["heatmap"]["cells"]), 1100)
-		self.assertEqual(both["by_provider"]["gpt"]["unknown_runs"], 2)
+		groups = both["by_work"]["all"]
+		self.assertEqual({k: v["totals"]["fresh"] for k, v in groups.items()},
+		                 {"master": 1100, "tasks": 20, "reviews": 5, "research": 7, "unknown": 12})
+		self.assertEqual(sum(cell[2] for group in groups.values() for cell in group["heatmap"]["cells"]), 1144)
+		self.assertEqual(set(both["by_work"]["gpt"]), {"master", "reviews", "unknown"})
 		self.assertEqual(plain["totals"]["fresh"], 1144)
 		self.assertNotIn("unknown_runs", plain)
 
@@ -105,10 +112,12 @@ class Panels(unittest.TestCase):
 		self.assertEqual(index["masters"], {"now", "before"})
 
 	def test_view_setting_is_remembered(self):
-		"""The switch is kept with the other options of the panel."""
+		"""The old saved switch migrates and the work choice is saved."""
 		saved = self.call("PATCH", "/view-settings", {"layout": {"opts": {"usage-recent": {"masterOnly": True}}}})
 		self.assertEqual(saved["dropped"], [])
-		self.assertTrue(self.call("GET", "/view-settings")["layout"]["opts"]["usage-recent"]["masterOnly"])
+		self.assertEqual(self.call("GET", "/view-settings")["layout"]["opts"]["usage-recent"]["work"], "master")
+		self.call("PATCH", "/view-settings", {"layout": {"opts": {"usage-recent": {"work": "research"}}}})
+		self.assertEqual(self.call("GET", "/view-settings")["layout"]["opts"]["usage-recent"]["work"], "research")
 
 	def test_leftovers_are_asked_once_until_handled(self):
 		"""The post names path and size; a second press is refused until the post is handled; the file stays."""

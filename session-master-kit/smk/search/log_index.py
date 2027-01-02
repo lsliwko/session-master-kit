@@ -655,7 +655,7 @@ def _run(c, max_seconds, wait, days, wait_load):
 		if not days:
 			put_meta(c, "last_index", time.time())
 			sync_keywords(c)
-			refresh_lists(c, step=not wait)
+			refresh_lists(c, step=not wait, deadline=deadline)
 	except Stop as e:
 		why = str(e)
 	sweep(c)

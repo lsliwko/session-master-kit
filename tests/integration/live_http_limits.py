@@ -62,6 +62,9 @@ class HttpLimits(unittest.TestCase):
 			a.settimeout.assert_called_once_with(server.SOCKET_TIMEOUT)
 			srv.process_request(b, None)
 			b.close.assert_called_once()
+			response = b.sendall.call_args.args[0] if b.sendall.called else b""
+			self.assertIn(b"503 Service Unavailable", response)
+			self.assertIn(b"Retry-After: 1\r\n", response)
 			self.assertEqual(start.call_count, 1)
 			with patch.object(server.time, "monotonic", return_value=float("inf")):
 				srv.service_actions()

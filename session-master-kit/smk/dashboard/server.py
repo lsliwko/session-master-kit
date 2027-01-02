@@ -34,8 +34,18 @@ from smk.session import script_runs
 
 DEFAULT_PORT = 8765
 PORT_SEARCH_COUNT = 100
-MAX_WORKERS = 16
+MAX_WORKERS = 27	# 16 places for ordinary requests and the 11 reserved ones of _DashboardServer
 SOCKET_TIMEOUT = 10
+_BUSY = (b"HTTP/1.0 503 Service Unavailable\r\nRetry-After: 1\r\n"
+         b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+
+
+def _busy(request):
+	"""Send a complete response even when there is no worker to parse the headers."""
+	with contextlib.suppress(OSError):
+		request.settimeout(0.1)
+		request.sendall(_BUSY)
+		request.shutdown(socket.SHUT_WR)
 
 
 class _DashboardServer(ThreadingHTTPServer):
@@ -46,6 +56,8 @@ class _DashboardServer(ThreadingHTTPServer):
 	def __init__(self, address, handler):
 		"""Track requests independently of the daemon threads so restart can drain them with a deadline."""
 		self._active = {}
+		self._reserved = {"hook": 7, "identity": 1, "page": 2, "command": 1}
+		self._slots = {}
 		self._request_done = threading.Condition()
 		self.ready = None
 		super().__init__(address, handler)
@@ -58,11 +70,14 @@ class _DashboardServer(ThreadingHTTPServer):
 	def process_request(self, request, address):
 		"""Register an accepted request before starting its worker."""
 		with self._request_done:
-			if len(self._active) >= MAX_WORKERS:
-				request.close()
-				return
-			request.settimeout(SOCKET_TIMEOUT)
-			self._active[request] = time.monotonic() + 2 * SOCKET_TIMEOUT
+			full = len(self._active) >= MAX_WORKERS
+			if not full:
+				request.settimeout(SOCKET_TIMEOUT)
+				self._active[request] = time.monotonic() + 2 * SOCKET_TIMEOUT
+		if full:
+			_busy(request)
+			request.close()
+			return
 		try:
 			super().process_request(request, address)
 		except BaseException:
@@ -76,9 +91,35 @@ class _DashboardServer(ThreadingHTTPServer):
 		finally:
 			self._finished(request)
 
+	def admit(self, request, method, path):
+		"""After header parsing, use the route's reserved place first, then the shared pool."""
+		route = path.partition("?")[0]
+		group = None
+		if method == "POST" and route == "/api/v3/hook":
+			group = "hook"
+		elif method == "POST" and route == "/api/v3/run":
+			group = "command"
+		elif route in ("/api/server-id", "/api/v2/meta", "/api/v3/ping", "/api/v3/record",
+		               "/api/v2/server/shutdown", "/api/v2/server/restart"):
+			group = "identity"
+		elif method == "GET" and (route in ("/", "/index.html", "/v2") or route.startswith(("/v2/", "/favicon."))):
+			group = "page"
+		with self._request_done:
+			if group and self._reserved[group]:
+				self._reserved[group] -= 1
+				self._slots[request] = group
+			elif len(self._slots) + sum(self._reserved.values()) < MAX_WORKERS:
+				self._slots[request] = None
+			else:
+				return False
+			return True
+
 	def _finished(self, request):
 		"""Wake a draining listener when a worker finishes."""
 		with self._request_done:
+			group = self._slots.pop(request, None)
+			if group:
+				self._reserved[group] += 1
 			self._active.pop(request, None)
 			self._request_done.notify_all()
 
@@ -139,7 +180,8 @@ def _port_holder(port):
 	"""Text " (held by the dashboard of project NAME)" when the answer on 127.0.0.1:PORT tells the project of a dashboard, else "". Waits at most 1 second."""
 	import urllib.request
 	try:
-		with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/meta", timeout=1) as r:
+		opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+		with opener.open(f"http://127.0.0.1:{port}/api/v2/meta", timeout=1) as r:
 			name = json.loads(r.read(65536).decode("utf-8"))["data"]["project"]
 		return f" (held by the dashboard of project {name})" if isinstance(name, str) and name else ""
 	except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -207,6 +249,16 @@ def serve(port=None, args=()):
 
 	class Handler(BaseHTTPRequestHandler):
 		"""Request handler of the dashboard: the page, the REST API and the favicon."""
+
+		def parse_request(self):
+			"""Limit work by route without blocking the listener on an incomplete request."""
+			if not super().parse_request():
+				return False
+			if self.server.admit(self.request, self.command, self.path):
+				return True
+			self.close_connection = True
+			_busy(self.request)
+			return False
 
 		def log_message(self, fmt, *args):
 			"""Silence the per-request access log."""

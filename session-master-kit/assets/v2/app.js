@@ -12,6 +12,8 @@ const drawn = new Map();	// panel id -> what its charts last showed: an unchange
 const narrowed = new WeakMap();	// loaded panel data -> filter choice -> what it shows
 // Loaded rows are never added, moved to another project or given another state in place: a refresh makes a new data object.
 const LIVE = ['context', 'tasks', 'questions', 'speed', 'ledger', 'projects'];	// matches LIVE_PANELS of the API
+const USAGE_WORK = { all: 'All', master: 'Master session', tasks: 'Tasks (coding)', reviews: 'Reviews',
+  research: 'Research', other: 'Other agents', unknown: 'Unknown' };
 const PROJECT_PANELS = ['tasks', 'questions', 'context', 'usage-recent', 'models', 'sqlite'];
 // Panels of older versions: a saved layout may still name them.
 const RETIRED_PANELS = ['task-groups', 'agents', 'efficiency', 'activities', 'refusals', 'test-timings', 'processes', 'locks', 'usage-history'];
@@ -390,6 +392,9 @@ function compactionRow(e) {
 }
 // The trigger of one history row in words; null when it is unknown.
 function compactionTrigger(e) { return { auto: 'Auto-compaction', manual: 'Manual', self: 'Self-compaction', 'safety-net': 'Safety-net' }[e.kind] || null; }
+const CHOICES_CHANGED = 'The choices changed. Choose again.';
+const QUESTION_CHANGED = 'New question above. Press Send again to send your text as your answer.';
+
 // The first message shown when a question opens: the start of the fifth exchange from the end. An exchange is the messages of the
 // user and the answers of the master to them; a script line belongs to the exchange it stands in.
 function firstShownMessage(messages) {
@@ -617,9 +622,9 @@ const IN_USE_MS = 60000, IDLE_SECONDS = 15;	// a page unused this long reads thi
 const STATS_TIMEOUT_MS = 90000;	// the statistics phase of a refresh can read every transcript on a cold start
 
 // A read and the timing log are sent once; every other request is a save.
-function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEOUT_MS, owner) {
+function api(method, path, body, keepalive = false, timeoutMs = READ_TIMEOUT_MS, owner, recover) {
   if (method === 'GET' || path === '/perf') return request(method, path, body, keepalive, timeoutMs, null, null, owner);
-  return save(method, path, body, keepalive);
+  return save(method, path, body, keepalive, recover);
 }
 
 // The request id of a save that got no answer, by request: sent again, the server writes it once.
@@ -629,7 +634,7 @@ let saveUi = null;	// the page's note and "Try again" message
 const passingFailure = (e) => e.code === 'network' || e.code === 'timeout' || [502, 504].includes(e.status) || (e.status === 503 && e.code !== 'unavailable');
 const backgroundSave = (path) => path === '/view-settings' || path.endsWith('/context-limits-seen');
 
-async function save(method, path, body, keepalive) {
+async function save(method, path, body, keepalive, recover) {
   const route = method + ' ' + path + ' ', key = route + JSON.stringify(body);
   for (const held of heldIds.keys()) if (held !== key && held.startsWith(route)) heldIds.delete(held);	// changed in between
   const held = heldIds.get(key);
@@ -649,7 +654,11 @@ async function save(method, path, body, keepalive) {
       try {
         const age = resend ? Math.max(1, Math.round(performance.now() - made)) : 0;
         resend = true;
-        const data = await request(method, path, body, keepalive, WRITE_TIMEOUT_MS, id, age);
+        const response = request(method, path, body, keepalive, WRITE_TIMEOUT_MS, id, age);
+        const data = await (recover ? response.catch(async (e) => {
+          if (!await recover(e)) throw e;
+          return {};
+        }) : response);
         heldIds.delete(key);
         // After another save, an older one that got no answer is a new wish when it is sent again.
         if (!backgroundSave(path)) for (const held of heldIds.keys()) if (!held.startsWith('PATCH /view-settings ')) heldIds.delete(held);
@@ -977,6 +986,11 @@ document.addEventListener('alpine:init', function () {
         const listed = (id) => !RETIRED_PANELS.includes(id);
         for (const key of ['order', 'hidden']) if (Array.isArray(this.layout[key])) this.layout[key] = this.layout[key].filter(listed);
         if (isViewObject(this.layout.opts)) this.layout.opts = Object.fromEntries(Object.entries(this.layout.opts).filter(([id]) => listed(id)));
+        const usage = this.layout.opts?.['usage-recent'];
+        if (isViewObject(usage) && typeof usage.masterOnly === 'boolean') {
+          const { masterOnly, ...savedUsage } = usage;
+          this.layout.opts['usage-recent'] = { work: masterOnly ? 'master' : 'all', ...savedUsage };
+        }
         if (!Array.isArray(this.layout.hidden)) this.layout.hidden = PANELS.filter(p => p.hidden).map(p => p.id);	// no saved list: the default one; a saved list, even empty, wins
         this.layoutSeen = JSON.parse(JSON.stringify(this.layout));
       },
@@ -1073,7 +1087,7 @@ document.addEventListener('alpine:init', function () {
         if (id === 'questions' && key === 'project') delete this.layout.opts[id].topic;	// another project has other topics
         this.saveLayout();
         this.$nextTick(() => this.drawCharts());
-        if ((key === 'range' || key === 'masterOnly') && !this.loaded(id)) this.refresh();	// data not loaded yet; every other filter works on the loaded data
+        if (key === 'range' && !this.loaded(id)) this.refresh();	// data not loaded yet; every other filter works on the loaded data
       },
       toggleTheme() {
         this.theme = this.theme === 'dark' ? 'light' : 'dark';
@@ -1239,7 +1253,7 @@ document.addEventListener('alpine:init', function () {
         }
       },
       spec(p) {
-        return p.data === 'usage' ? 'usage:' + this.opt(p.id, 'range', p.range) + ':*' + (this.opt(p.id, 'masterOnly', false) ? ':master' : '') : (p.data || p.id);	// '*': every provider
+        return p.data === 'usage' ? 'usage:' + this.opt(p.id, 'range', p.range) + ':*' : (p.data || p.id);	// '*': every provider
       },
       panelKey(p) { return this.spec(p); },	// one entry holds all projects
       refreshInterval() {
@@ -1483,12 +1497,13 @@ document.addEventListener('alpine:init', function () {
         const choice = label ? this.projectParam(id, false, true) && this.projectChoice(id) : this.projectKey(id);
         const provider = chart ? this.opt(id, 'provider', 'all') : '';
         if (!choice && !chart) return data;
-        const known = narrowed.get(data) || new Map(), key = choice + '|' + provider;
-        if (!known.has(key)) narrowed.set(data, known.set(key, this.narrow(id, data, choice, provider)));
+        const work = chart ? this.opt(id, 'work', 'all') : '';
+        const known = narrowed.get(data) || new Map(), key = choice + '|' + provider + '|' + work;
+        if (!known.has(key)) narrowed.set(data, known.set(key, this.narrow(id, data, choice, provider, work)));
         return known.get(key);
       },
       projectKey(id) { return decodeURIComponent(this.projectParam(id).slice('&project='.length)); },
-      narrow(id, data, key, provider) {
+      narrow(id, data, key, provider, work) {
         if (LABEL_PANELS.includes(id)) {
           const mine = rows => (rows || []).filter(x => this.inProject(x, id));
           if (id === 'questions') return { ...data, open: mine(data.open), other: mine(data.other) };
@@ -1507,8 +1522,31 @@ document.addEventListener('alpine:init', function () {
           data = { ...data, ...data.by_project[key] };
         }
         if (!provider || !data.by_provider) return data;
-        const usage = data.by_provider[provider] || data.by_provider.all, columns = Object.entries(usage.series);
-        return { ...usage, series: (usage.series.label || []).map((_, i) => Object.fromEntries(columns.map(([name, values]) => [name, values[i]]))) };
+        const all = data.by_provider[provider] || data.by_provider.all;
+        const groups = data.by_work?.[all.provider] || {};
+        if (work === 'unknown' && !groups.unknown) work = 'all';
+        const selected = work === 'all' ? all : groups[work];
+        const columns = Object.entries((selected || all).series);
+        const series = ((selected || all).series.label || []).map((_, i) => Object.fromEntries(
+          columns.map(([name, values]) => [name, selected || name === 'label' || name === 'epoch' ? values[i] : 0])));
+        const totals = selected ? selected.totals : Object.fromEntries(Object.keys(all.totals).map(name => [name, 0]));
+        return { ...all, series, totals, heatmap: selected ? selected.heatmap : { ...all.heatmap, cells: [] }, work, groups };
+      },
+      usageChoices(id) {
+        return Object.entries(USAGE_WORK).filter(([work]) => work !== 'unknown' || this.d(id)?.groups?.unknown);
+      },
+      usageWorkLabel(id) {
+        return USAGE_WORK[this.d(id)?.work || this.opt(id, 'work', 'all')];
+      },
+      usageShares(id) {
+        const data = this.d(id);
+        if (!data) return '';
+        const all = this.opt(id, 'mode', 'fresh') === 'all';
+        const counts = Object.entries(data.groups).map(([work, { totals }]) =>
+          [work, totals.fresh + (all ? totals.cache_read : 0)]).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+        const total = counts.reduce((sum, [, n]) => sum + n, 0);
+        return counts.map(([work, n]) => (work === 'tasks' ? 'Tasks' : USAGE_WORK[work]) + ' ' +
+          Math.round(n * 100 / total) + ' %').join(' · ') || 'No token usage';
       },
 
 
@@ -1688,6 +1726,29 @@ document.addEventListener('alpine:init', function () {
         catch (e) { return { error: e.message }; }
         finally { this.busy = false; }
       },
+      ignoredWarnings(field) { return this.loaded('context')?.context?.ignored_warnings?.[field]?.ignore || []; },
+      warningIgnored(field, names) {
+        const saved = this.ignoredWarnings(field);
+        return names?.length && names.every(n => saved.includes(n));
+      },
+      warningName(field, name) {
+        if (field === 'tool_hints') return ({ rg: 'ripgrep', 'smk-exclude': '.smk backup and indexing',
+          'smk-compress': 'Agent work file compression' })[name] || name;
+        const [host, hook] = name.includes(':') ? name.split(':', 2) : ['', name];
+        const label = host && this.providerLabel(host);
+        const hostLabel = label === host ? cap(host.replaceAll('-', ' ')) : shortProvider(label);
+        return (hostLabel ? hostLabel + ' · ' : '') + cap(hook.replaceAll('-', ' '));
+      },
+      async changeWarning(field, names, ignore) {
+        this.busy = true;
+        try {
+          const body = { server_id: this.meta.server_id, [field]: { ignore: names } };
+          const saved = ignore ? await api('POST', '/context/ignore', body) : await api('POST', '/context/show-again', body);
+          this.loaded('context').context.ignored_warnings = saved;
+          this.refresh();
+        } catch (e) { this.toast(e.message, 'danger'); }
+        finally { this.busy = false; }
+      },
       // The Apply button of a kit command: preview, then run; the preview reports the run until it has ended.
       async commandPreview(box, name) {
         box.error = '';
@@ -1704,10 +1765,14 @@ document.addEventListener('alpine:init', function () {
         box.r = { running: true };
         for (let wait = 200; box.r.running; wait = Math.min(wait * 2, 2000)) {
           await new Promise((resolve) => setTimeout(resolve, wait));
+          if (this.warningIgnored('tool_hints', [name])) return;
           try { box.r = (await api('POST', '/tools/preview', { server_id: this.meta.server_id, tool: name })).last || { running: false, exit_code: null }; }
           catch (e) { box.r = null; box.error = e.message; return; }
         }
-        this.toast(plan.command + ': exit code ' + (box.r.exit_code ?? 'none'), box.r.exit_code === 0 ? undefined : 'danger');
+        const success = box.r.exit_code === 0;
+        const result = success && name === 'smk-compress' ? 'Compression enabled for new agent work files.'
+          : plan.command + ': exit code ' + (box.r.exit_code ?? 'none');
+        this.toast(result, success ? undefined : 'danger');
         this.refresh();
       },
       // The same two requests of a hint for a missing developer tool.
@@ -1718,7 +1783,7 @@ document.addEventListener('alpine:init', function () {
         finally { this.busy = false; }
       },
 
-      async act(method, path, body, okText) {
+      async act(method, path, body, okText, submitted) {
         this.busy = true;
         const reply = method === 'POST' && path.match(/^\/questions\/(\d+)\/(?:answer|followup|review)$/);
         const id = reply && (body.owner || Number(reply[1]));
@@ -1730,17 +1795,29 @@ document.addEventListener('alpine:init', function () {
         const allowed = m.warnedSend === sent;
         if (!allowed && m.warnedSend) delete m.warnedSend;
         try {
-          const data = await api(method, path, allowed ? { ...body, allow_trigger: true } : body);
+          const recover = submitted && (async (e) => {
+            submitted.uncertain ||= passingFailure(e) || e.code === 'unavailable' || e.status === 200 || e.status === 409;
+            if (!submitted.seen && submitted.uncertain && this.modal === m) await this.refreshQuestion(true);
+            return submitted.seen;
+          });
+          const data = await api(method, path, allowed ? { ...body, allow_trigger: true } : body, false, undefined, undefined, recover);
           delete m.warnedSend;
           if (method === 'POST' && path === '/questions' && data.question_id && !this.questionRow(data.question_id)) {
             this.sendingQuestion({ id: data.question_id, revision: 0, starter: 'author', title: body.text.trim().split('\n')[0].slice(0, 90),
               project: body.project, topic: body.topic, bookmarked: !!body.bookmarked, exchange_count: 1 });
           }
-          this.toast(okText || (data && data.message) || 'Saved');
+          if (!submitted?.seen) this.toast(okText || (data && data.message) || 'Saved');
+          if (submitted) submitted.acknowledged = true;
           this.refresh();
           return data || {};
         } catch (e) {
           if (id) delete this.sendingQuestions[id];
+          if (submitted?.seen) return {};
+          if (submitted) {
+            submitted.error = e.message;
+            submitted.status = e.status;
+            if (!submitted.uncertain && m.pendingAnswer === submitted) m.pendingAnswer = null;
+          }
           if (e.code === 'trigger_words') m.warnedSend = sent;
           if (this.modal === m && m.kind) m.error = e.message; else this.toast(e.message, 'danger');
           return null;
@@ -1774,7 +1851,7 @@ document.addEventListener('alpine:init', function () {
         }
         const show = () => {
           bootstrap.Modal.getOrCreateInstance(el).show();
-          setTimeout(() => { this.pristine = this.inputsState(); nameDialog(el); if (open) focusField(el); }, 50);	// an open dialog that changes its content sends no "shown" event
+          setTimeout(() => { this.pristine ??= this.inputsState(); nameDialog(el); if (open) focusField(el); }, 50);	// an open dialog that changes its content sends no "shown" event
         };
         // A dialog still fading out (its "hidden" event comes later and resets the state): show the new one after it.
         if (this.hiding) el.addEventListener('hidden.bs.modal', () => { this.modal = mine; this.$nextTick(show); }, { once: true });
@@ -1801,8 +1878,8 @@ document.addEventListener('alpine:init', function () {
           if (m.kind === 'task') sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: 'task', id: m.task.id }));
           else if (m.kind === 'question' || m.kind === 'addQuestion') {
             sessionStorage.setItem(this.dialogKey(), JSON.stringify({ kind: m.kind, id: m.question?.id, answer: m.answer, project: m.project,
-              topic: m.topic, bookmarked: m.bookmarked, option: m.option, revision: m.draftRevision ?? m.question?.revision,
-              prompt: m.draftPrompt ?? m.question?.prompt, chosen: m.chosen, replies: m.replies,
+              topic: m.topic, bookmarked: m.bookmarked, option: m.option, revision: m.draft ? m.draft.revision : m.question?.revision,
+              prompt: m.draft ? m.draft.prompt : m.question?.prompt, chosen: m.chosen, replies: m.replies,
               showEarlier: m.showEarlier, from: m.from,
               scroll: document.querySelector('#dlg .modal-body')?.scrollTop || 0 }));
           }
@@ -1826,14 +1903,14 @@ document.addEventListener('alpine:init', function () {
           } else this.openModal('addQuestion', { answer: '', project: s.project ?? this.UNDECIDED, topic: '', bookmarked: false });
           setTimeout(() => {
             if (this.modal.kind !== s.kind || this.modal.question?.id !== s.id) return;
+            this.pristine ??= this.inputsState();
             this.modal.answer = s.answer;
             if (s.id && s.replies) this.modal.replies = s.replies;
-            if (s.id && s.answer) {
-              this.modal.draftRevision = s.revision;
-              this.modal.draftPrompt = s.prompt;
-              this.modal.chosen = s.chosen;
-              if (s.revision !== this.modal.question.revision || s.prompt !== this.modal.question.prompt)
-                this.modal.error = 'Question changed. Review your draft and edit it or select an answer again.';
+            if (s.id && s.answer?.trim()) {
+              const m = this.modal;
+              const q = m.question;
+              m.draft = { ...this.questionDraft(q), revision: s.revision, prompt: s.prompt, unseen: s.revision !== q.revision };
+              this.reviewQuestionDraft(m);
             }
             if (s.topic !== undefined && (!s.id || s.revision === this.modal.question.revision)) this.modal.topic = s.topic;
             if (s.option && s.revision === this.modal.question?.revision) this.modal.option = s.option;
@@ -2517,6 +2594,21 @@ document.addEventListener('alpine:init', function () {
           messages[messages.length - 1]?.scrollIntoView({ block: 'nearest' });
         });
       },
+      showQuestionPrompt(m) {
+        const q = m.question, messages = q.messages;
+        const own = msg => msg.side === 'master' && !msg.copied && !msg.notice && !msg.informs;
+        const ask = q.open ? messages.findLastIndex(msg => own(msg) && msg.asks) : -1;
+        const index = ask >= 0 ? ask : messages.findLastIndex(msg => own(msg) && (!q.open || msg.text === q.question));
+        if (index < 0) return;
+        m.stopFollowing?.();
+        m.tab = 0;
+        if (index < this.earlierMessages()) m.showEarlier = true;
+        this.$nextTick(() => {
+          if (this.modal !== m) return;
+          const log = document.querySelector('#dlg [role="log"][aria-label="Conversation"]');
+          log?.querySelectorAll('.question-message')[index - this.earlierMessages()]?.scrollIntoView({ block: 'nearest' });
+        });
+      },
       // Script buttons of the question dialog: their state is asked again every few seconds while the dialog is open.
       scriptHint(s) { return 'Runs ' + s.script + '. When it ends, the master gets a message with the result.'; },
       scriptStopNote: 'Stops the script. A program it opened in its own session, such as a game window, stays open.',
@@ -2619,6 +2711,53 @@ document.addEventListener('alpine:init', function () {
           if (item?.id === t.id) item.bookmarked = saved.bookmarked;
         }
       },
+      questionTurns(q) { return q.messages.filter(msg => msg.side !== 'script' && !msg.copied && !msg.notice); },
+      questionDraft(q) {
+        // A ledger token can belong to an ordinary reply. An open ask can also be identified on older ledgers without a new token.
+        const ask = q.open ? JSON.stringify([q.prompt, q.question, this.questionTurns(q).findLastIndex(msg => msg.asks && !msg.informs)]) : null;
+        const options = q.options || [];
+        const choices = options.length === 1 && options[0] === 'OK' ? [] : options;
+        return { revision: q.revision, prompt: q.prompt, ask, choices: JSON.stringify(choices) };
+      },
+      reviewQuestionDraft(m, acknowledge = false) {
+        const draft = m.draft;
+        if (!draft) return false;
+        const next = this.questionDraft(m.question), open = next.ask !== null;
+        const choicesChanged = (open || m.fromChoice || next.choices !== '[]') && draft.choices !== next.choices;
+        if (!draft.unseen && !(open && draft.ask !== next.ask) && !choicesChanged) return false;
+        if (m.fromChoice) {
+          this.resetQuestionDraft(m);
+          m.error = CHOICES_CHANGED;
+        } else {
+          m.error = QUESTION_CHANGED;
+          if (acknowledge) m.draft = next;
+          else draft.unseen = true;
+        }
+        if (acknowledge) this.showQuestionPrompt(m);
+        return true;
+      },
+      resetQuestionDraft(m) {
+        m.answer = '';
+        m.chosen = null;
+        m.fromChoice = false;
+        m.draft = null;
+      },
+      clearSentAnswer(m, sent) {
+        if (m.answer === sent.text && m.chosen === sent.chosen && m.fromChoice === sent.fromChoice) this.resetQuestionDraft(m);
+      },
+      seeSentAnswer(m, next) {
+        const sent = m.pendingAnswer;
+        if (!sent || next.revision <= sent.revision) return;
+        const message = this.questionTurns(next)[sent.turns];
+        if (message?.side !== 'author' || message.closure || message.text !== sent.text) return;
+        sent.seen = true;
+        m.pendingAnswer = null;
+        this.clearSentAnswer(m, sent);
+        if (m.error === sent.error) m.error = '';
+        if (!sent.acknowledged) this.toast('Q' + next.id + ' saved');
+        saveUi?.cancel('POST ' + sent.path + ' ');
+        this.showLastMessage(m);
+      },
       async refreshQuestion(force = false) {
         const m = this.modal;
         if (m.kind !== 'question' || this.hiding) return;
@@ -2630,20 +2769,23 @@ document.addEventListener('alpine:init', function () {
           q.decision_export = row.decision_export;
           return;
         }
-        if (!force && !row && !q.bookmarked) return;
+        if (!force && !row && !q.bookmarked && !m.pendingAnswer) return;
         try {
           const next = await api('GET', '/questions/' + q.id);
           if (this.modal !== m || next.revision < m.question.revision) return;
           const body = document.querySelector('#dlg .question-body'), top = body?.scrollTop;
           if (next.revision !== m.question.revision) m.stopFollowing?.();	// new messages: keep the place
           if (m.topic.trim() === m.question.topic) m.topic = next.topic;
+          this.$nextTick(() => { if (body) body.scrollTop = top; });
           if (next.revision !== m.question.revision || next.prompt !== m.question.prompt) {
             m.option = '';
-            if (m.answer) m.error = 'Question changed. Review your draft before sending.';
+            this.seeSentAnswer(m, next);
           }
           m.question = next;
-          this.$nextTick(() => { if (body) body.scrollTop = top; });
-        } catch (e) { m.error = e.message; }
+          if (!m.pendingAnswer?.active) this.reviewQuestionDraft(m);
+        } catch (e) {
+          if (this.modal === m && m.question === q && !m.pendingAnswer) m.error = e.message;
+        }
       },
       startTitleEdit() {
         const m = this.modal;
@@ -2712,24 +2854,20 @@ document.addEventListener('alpine:init', function () {
           this.refresh();
         }
       },
-      editAnswer() {
+      editAnswer(text) {
         const m = this.modal;
         m.chosen = null;
-        m.draftRevision = m.question.revision;
-        m.draftPrompt = m.question.prompt;
-        m.error = '';
+        m.fromChoice = false;
+        if (text.trim()) m.draft ??= this.questionDraft(m.question);
+        else m.draft = null;
+        if (!this.reviewQuestionDraft(m)) m.error = '';
       },
       chooseAnswer(index) {
         const m = this.modal, q = m.question;
-        this.editAnswer();
-        if (!q.proposed_answers?.length) {
-          m.answer = index < 0 ? 'OK' : q.options[index];
-          return;
-        }
-        const item = index < 0 ? q.proposed_answers[q.options.indexOf(q.default)] : q.proposed_answers[index];
-        if (!item) return;
-        m.answer = item.text;
-        m.chosen = q.open ? item.id : null;
+        const item = q.proposed_answers?.[index < 0 ? q.options.indexOf(q.default) : index];
+        const answer = q.proposed_answers?.length ? item?.text : index < 0 ? 'OK' : q.options[index];
+        if (!answer) return;
+        Object.assign(m, { answer, chosen: q.open ? item?.id ?? null : null, fromChoice: true, draft: this.questionDraft(q), error: '' });
       },
       // "Ask for progress?": the message "Progress?" of the author, sent as a follow-up. Never where a question waits for the
       // answer of the author: there a message is the answer. A list row has no messages: the question is read for them.
@@ -2769,9 +2907,9 @@ document.addEventListener('alpine:init', function () {
         finally { this.busy = false; }
         this.showLastMessage(dialog);
       },
-      async sendQuestion(close = false) {
+      async sendQuestion(close = false, allowRetry = true) {
         const m = this.modal, q = m.question, text = m.answer;
-        if (this.busy || this.hiding || (!close && !text.trim())) return;
+        if (this.busy || this.hiding || m.pendingAnswer?.active || (!close && !text.trim())) return;
         if (m.kind === 'addQuestion') {
           m.sending = true;
           const added = await this.act('POST', '/questions', { text, project: m.project || undefined, topic: m.topic || undefined, bookmarked: m.bookmarked || undefined });
@@ -2786,24 +2924,36 @@ document.addEventListener('alpine:init', function () {
           return;
         }
         if (!this.canWrite(q)) return;
-        if (!close && (text.length > 4000 || m.draftRevision !== q.revision || m.draftPrompt !== q.prompt)) {
-          m.error = text.length > 4000 ? 'Message exceeds 4000 characters.' : 'Question changed. Review and edit the draft or choose again.';
-          return;
-        }
+        if (!close && this.reviewQuestionDraft(m, true)) return;
+        if (!close && text.length > 4000) { m.error = 'Message exceeds 4000 characters.'; return; }
         const revision = q.revision;
         if (close && q.open) return this.openClose('question', q.id, q.title);
         if (close) return this.submitModal('POST', '/questions/' + q.id + '/close', { revision });
         m.error = '';
+        const path = '/questions/' + q.id + (q.open ? '/answer' : '/followup');
+        const body = q.open ? { answer: text, revision, prompt: q.prompt, chosen: q.prompt ? m.chosen ?? null : undefined } : { text, revision };
+        m.pendingAnswer = { path, revision, text, chosen: m.chosen, fromChoice: m.fromChoice, turns: this.questionTurns(q).length, active: true };
+        const sent = m.pendingAnswer;
         const saved = q.open
-          ? await this.act('POST', '/questions/' + q.id + '/answer', { answer: text, revision, prompt: q.prompt, chosen: q.prompt ? m.chosen ?? null : undefined })
-          : await this.act('POST', '/questions/' + q.id + '/followup', { text, revision });
-        if (!saved || this.modal !== m) return;
-        if (!q.chat && q.open) return this.closeModal();	// the first answer to a question of the master ends the dialog
-        if (m.answer === text) { m.answer = ''; m.chosen = null; }
+          ? await this.act('POST', '/questions/' + q.id + '/answer', body, undefined, sent)
+          : await this.act('POST', '/questions/' + q.id + '/followup', body, undefined, sent);
+        sent.active = false;
+        if (this.modal !== m) return;
+        if (!saved) {
+          const sameDraft = m.answer === text && m.chosen === sent.chosen && m.fromChoice === sent.fromChoice;
+          if (this.reviewQuestionDraft(m, sameDraft)) return;
+          if (allowRetry && sent.status === 409 && !sent.seen && sameDraft && !sent.fromChoice && m.question.revision > revision) {
+            return this.sendQuestion(false, false);
+          }
+          return;
+        }
+        if (!sent.seen) this.clearSentAnswer(m, sent);
+        if (!q.chat && q.open && !m.answer.trim()) return this.closeModal();	// the first answer to a question of the master ends the dialog
+        if (sent.seen) return;
         this.busy = true;
         try { await this.refreshQuestion(true); }
         finally { this.busy = false; }
-        this.showLastMessage(m);
+        if (!sent.seen) this.showLastMessage(m);
       },
       // ID: the question the picture or file belongs to, when it is not the one of the dialog (a merged question).
       questionPictureUrl(picture, id = this.modal.question.id) {
@@ -2902,7 +3052,7 @@ document.addEventListener('alpine:init', function () {
         const saved = await this.act('POST', '/questions/' + q.id + '/split', { text, title: m.split.title, revision: q.revision });
         if (!saved || this.modal !== m) return;
         m.split = null;
-        m.answer = '';
+        this.resetQuestionDraft(m);
         await this.refreshQuestion(true);
         if (this.modal === m) await this.openQuestion(saved.question_id);
       },
@@ -2973,11 +3123,13 @@ document.addEventListener('alpine:init', function () {
           // Handling leaves the revision as it is: the list row learns it from the fresh conversation.
           const row = this.questionRow(question.id);
           if (row && row.revision === question.revision && question.answer_handled === true) row.answer_handled = true;
-          this.openModal('question', { question, answer: '', draftRevision: question.revision, draftPrompt: question.prompt, chosen: null, topic: question.topic, option: '', titleEdit: false, titleDraft: '', merge: null, split: null, tab: 0, tabs: {}, replies: {}, showEarlier: false, from: firstShownMessage(question.messages) });
+          this.openModal('question', { question, answer: '', chosen: null, fromChoice: false, topic: question.topic, option: '', titleEdit: false, titleDraft: '', merge: null, split: null, tab: 0, tabs: {}, replies: {}, showEarlier: false, from: firstShownMessage(question.messages) });
           if (m.answer && typeof m.answer === 'object') {
-            if (m.answer.revision === question.revision && m.answer.prompt === question.prompt) this.chooseAnswer(m.answer.index);
-            else this.modal.error = 'Question changed. Select an answer again.';
-          } else if (m.answer && !question.prompt && question.options.includes(m.answer)) this.modal.answer = m.answer;
+            if (m.answer.prompt === question.prompt) this.chooseAnswer(m.answer.index);
+            else this.modal.error = CHOICES_CHANGED;
+          } else if (m.answer && !question.prompt && question.options.includes(m.answer)) {
+            this.chooseAnswer(question.options.indexOf(m.answer));
+          }
           if (waiting) this.followEnd(this.modal);
           this.markOpenedRead(question);
         } catch (e) { if (!waiting) this.toast(e.message, 'danger'); else if (this.modal === m) m.error = e.message; }

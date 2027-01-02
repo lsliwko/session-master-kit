@@ -175,7 +175,7 @@ def of(config, home):
 	return once.shared(("names", id(config), home), lambda: Names(config, home))	# a dashboard request asks for every row
 
 
-def _set_field(text, key, value):
+def set_field(text, key, value):
 	"""TEXT (a JSON5 object) with the top-level field KEY set to VALUE; everything outside that value stays as it is.
 	A field that stands there twice is changed at its last place, the one every reader takes."""
 	bom = "\ufeff" if text.startswith("\ufeff") else ""
@@ -207,6 +207,9 @@ def _set_field(text, key, value):
 		dumped = json.dumps(value, ensure_ascii=False, indent="\t" if "\t" in indent else 2).replace("\n", newline + indent)
 		return bom + body[:start] + dumped + body[end:]
 	return config_mod.insert_first_field(text, config_mod.json5_loads(body), key, value)
+
+
+_set_field = set_field
 
 
 def add(project, kit_dir, name, aliases=(), folder=None):

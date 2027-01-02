@@ -361,8 +361,11 @@ class Runs(unittest.TestCase):
 
 	def test_task_update_keeps_launch_mode(self):
 		running.write_procs([row("update", agent_run=dict(provider="claude"), detached=True, mail_run="abc", tasks=[1])])
+		running.read_procs()[0]["tasks"].append(99)
+		self.assertEqual(running.read_procs()[0]["tasks"], [1])
 		changed = self.add("update", tasks=[1, 2])
 		self.assertEqual((changed.get("detached"), changed.get("mail_run")), (True, "abc"))
+		self.assertEqual(running.read_procs()[-1]["tasks"], [1, 2])
 
 	def test_refused_continuation_keeps_claims(self):
 		first = self.add("another", tasks=[1])

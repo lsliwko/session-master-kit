@@ -578,6 +578,10 @@ def main():
             with closing(ready(a)) as c:
                 result_count = a.f(a, c)
         ok = True
+    except sqlite3.OperationalError as ex:
+        if a.cmd != "index" or (getattr(ex, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        print("another index is running")
     finally:
         _record_sqlite_metric(a.cmd, (time.perf_counter() - t0) * 1000.0, ok=ok,
                               result_count=result_count, index_metrics=getattr(a, "index_metrics", None))

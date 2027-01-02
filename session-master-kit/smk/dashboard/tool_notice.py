@@ -93,7 +93,7 @@ def hints():
 			if name not in ignore:
 				text, argv = _command(name, found["path"])
 				items.append(dict(tool=name, text=TOOLS[name][0], command=text, apply=bool(argv), url="" if argv else TOOLS[name][1]))
-		return {"items": items, "last": dict(_job) or None}
+		return {"items": items, "last": (dict(_job) or None) if _job.get("tool") not in ignore else None}
 	except Exception:	# a hint must never break the panel
 		return {"items": [], "last": None}
 
@@ -146,6 +146,8 @@ def _install(name, argv, path):
 	"""Run the install, search again and keep the result."""
 	try:
 		code, output = _run(argv, path)
+		if code != 0:
+			output = "\n".join(filter(None, (output, "Choose Ignore to hide this hint.")))
 		with _lock:
 			_found.clear()
 		_job.update(running=False, exit_code=code, output=output, found=name not in _search()["missing"])

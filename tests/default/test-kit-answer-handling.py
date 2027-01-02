@@ -29,6 +29,7 @@ class AnswerHandling(unittest.TestCase):
 		"""Load the dashboard client and ledger from a temporary kit copy."""
 		tkit.copy_kit(F.KIT, tkit.kit_dir(root=ROOT), skip=(".state", "__pycache__", "plugins", ))
 		Path(F.ENV["HOME"]).mkdir()
+		F.ENV["MASTER_LEDGER_FILE"] = str(Path(F.ENV["MASTER_QUESTIONS_FILE"]).with_name("ledger.jsonl"))
 		os.environ.update(F.ENV)
 		cls.client = Client(F.KIT)
 		cls.master = cls.client.api.D.M
@@ -283,7 +284,10 @@ class AnswerHandling(unittest.TestCase):
 		folder.mkdir(parents=True, exist_ok=True)
 		def said(n, text, words, at="2099-01-01T00:00:00Z"):
 			F.write_jsonl(str(folder / "s.jsonl"), [{"type": "user", "cwd": str(F.KIT), "timestamp": at, "message": {"content": text}}])
-			return F.cli("q-said", n, words)[1]
+			env = F.ENV.copy()
+			del env["MASTER_LEDGER_FILE"]  # use the installed command's default ledger lookup
+			_, out, err = tkit.run_script(F.MASTER, "q-said", n, words, cwd=F.PROJ, env=env)
+			return out + err
 		pictures = []
 		for name in ("one.gif", "two.gif"):
 			Path(F.PROJ, name).write_bytes(b"GIF89a\1\0\1\0" + name.encode())
@@ -296,6 +300,8 @@ class AnswerHandling(unittest.TestCase):
 			for text, words in ((f"Q{n}aQ{n + 50}b", f"aQ{n + 50}b"), (f"Q{n} --help", "-help"), (f"Q{n}:: a", ": a"), (f"Q{n}: -b", "-b"), (f"Q{n}: A  B.jpg", "A B.jpg"),
 			                    (f"Q{n}: Yes\nQ{review} must be resolved first or my answer is no.", "Yes")):
 				self.assertIn("with its number alone", said(n, text, words))
+			self.cli("q-edit", n, "--title", "Chat revised")
+			self.assertIn("since the question last changed", said(n, f"Q{n}b", "b", "2024-01-01T00:00:00Z"))
 			self.cli("q-edit", n, "--text", "Which one?\n(a) Keep it\n(b) Drop it")
 			self.cli("q-edit", review, *pictures[2:], *pictures[:2])
 			for number, words in ((n, "b"), (review, "A")):

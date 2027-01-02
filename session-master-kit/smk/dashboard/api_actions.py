@@ -14,9 +14,9 @@ from smk.dashboard import api_core
 from smk.dashboard import api_panels
 from smk.dashboard import api_reads
 from smk.dashboard import command_apply
-from smk.dashboard import hook_apply
+from smk.dashboard import hook_apply, hook_notice
 from smk.dashboard import tool_notice
-from smk.dashboard import backup_notice
+from smk.dashboard import backup_notice, compression_notice
 from smk.dashboard import kit_update
 from smk.dashboard import metrics_sqlite
 from smk.dashboard import provider_limits
@@ -480,7 +480,7 @@ def _tool_fix(ctx, body, handler, keys, run):
 
 def _fix_of(name):
 	"""The module whose fixed list holds NAME; a name in neither list is refused by the tool hints."""
-	if name == backup_notice.NAME:
+	if name in (backup_notice.NAME, compression_notice.NAME):
 		return backup_notice
 	return command_apply if name in command_apply.COMMANDS else tool_notice
 
@@ -493,6 +493,26 @@ def post_tools_preview(ctx, body, handler=None):
 def post_tools_apply(ctx, body, handler=None):
 	"""Start the previewed install."""
 	return _tool_fix(ctx, body, handler, {"server_id", "tool", "token"}, lambda: _fix_of(body["tool"]).apply(body["tool"], body["token"]))
+
+
+def post_warning_ignore(ctx, body, action, handler=None):
+	"""Update one of the two existing ignore lists by name, without running an Apply command."""
+	api_core._require_server(ctx, handler, body)
+	fields = set(body) - {"server_id"}
+	if len(fields) != 1 or not fields <= set(settings.WARNING_SETTINGS):
+		raise api_core.ApiError(400, "bad_request", "Expected one warning settings block.")
+	field = fields.pop()
+	block = body[field]
+	names = block.get("ignore") if isinstance(block, dict) and set(block) == {"ignore"} else None
+	if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
+		raise api_core.ApiError(400, "bad_request", "Expected a non-empty list of warning names.")
+	ignore = action == "ignore"
+	if ignore:
+		known = hook_notice.ignorable if field == "hook_warnings" else (set(tool_notice.TOOLS) | {backup_notice.NAME, compression_notice.NAME}).__contains__
+		if not all(map(known, names)):
+			raise api_core.ApiError(400, "bad_request", "Unknown warning name.")
+	settings._save_warning_ignore(field, list(dict.fromkeys(names)), ignore)
+	return 200, settings.warning_ignores()
 
 
 def post_search_setup(ctx, body, handler=None):

@@ -4,7 +4,6 @@ import re
 
 from smk.base import timefmt
 from smk.base.errors import KitError
-from smk.ledger import merge, places, revisions
 from smk.search.log_index import Env
 from smk.search.log_readers import File, new_state
 
@@ -40,14 +39,22 @@ def messages(since):
 			yield from (row[7] for row in f.rows if row[0] == "author" and (timefmt.parse_utc(row[1]) or 0) >= since)
 
 
-def changed_at(n):
-	"""Epoch from which words count for question N: the second after the last turn, edit, picture, merge or split of it or of a question
+def changed_at(ledger, n):
+	"""Epoch from which words count for question N: the second after the last turn, edit, title change, picture, merge or split of it or of a question
 	merged with it, by the ledger's history. Reading marks, notices and words recorded before by q-said change nothing."""
+	path = ledger.ledger_path()
+	history = ledger.host.lazy("revisions").history
 	times = [0]
-	for q in merge.component(n):
-		change = re.compile(rf"Q{q}/(?:\d+|(?:edit|picture|merge|unmerge|split)/.+)")
-		times += [timefmt.parse_utc(row["ts"]) for row in revisions.history(places.ledger_path(), holding=b'"Q%d/' % q)
-		          if any(change.fullmatch(key) and not (isinstance(turn, dict) and turn.get("source") == "chat") for key, turn in row["put"].items())]
+	for q in ledger.host.lazy("merge").component(n):
+		ref, previous_title = f"Q{q}", None
+		change = re.compile(rf"{ref}/(?:\d+|(?:edit|picture|merge|unmerge|split)/.+)")
+		for row in history(path, holding=f'"{ref}'.encode()):
+			puts = row["put"]
+			title = puts.get(ref, {}).get("title", previous_title)
+			if title != previous_title or any(change.fullmatch(key) and not (isinstance(turn, dict) and turn.get("source") == "chat")
+			                                  for key, turn in puts.items()):
+				times.append(timefmt.parse_utc(row["ts"]))
+			previous_title = title
 	return int(max(times)) + 1
 
 
@@ -91,7 +98,7 @@ def record(ledger, n, words):
 	if not thread or thread["turn"] == "closed":
 		raise KitError(f"Q{n} is not open.")
 	number, answer = _split(words) or (n, words)
-	if number != n or not any(_only(ledger, snapshot, n, answer, text) for text in messages(changed_at(n))):
+	if number != n or not any(_only(ledger, snapshot, n, answer, text) for text in messages(changed_at(ledger, n))):
 		raise KitError(f"Q{n} not answered: no message of the author since the question last changed is exactly this answer with its number alone "
 		               f"(\"Q{n}: ANSWER\", no other digits); ask the author and give it with q-answer, or let the author answer in the panel.")
 	letter = _LETTER.fullmatch(answer)

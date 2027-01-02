@@ -123,18 +123,18 @@ def finish(fd, times): os.utime(fd, ns=struct.unpack("<qq32x", times))
 mac = dict(store=store, read=lambda fd, name, at=0, length=4096: kept[name][at:at + length] if name in kept else None, remove=lambda fd, name: kept.pop(name, 0), sync=os.fsync,
            times=lambda fd: struct.pack("<qq32x", os.fstat(fd).st_atime_ns, os.fstat(fd).st_mtime_ns), finish=finish)
 mac, PC.mac_files = vars(PC.mac_files()) if PC.platform_name() == "darwin" else mac, lambda: types.SimpleNamespace(**mac)
-def attempt(own=1 << 30, free=lambda: True, tick=lambda: None, sync=None):
+def attempt(shared=False, free=lambda: True, tick=lambda: None, sync=None):
 	path.write_bytes(text)
 	os.utime(path, (10**9, 10**9))
 	turn, calls = compression.Round(), PC.mac_files()
-	turn.tick, turn.mac, calls.sync, calls.private = tick, calls, sync or calls.sync, lambda fd: own
+	turn.tick, turn.mac, calls.sync, calls.may_share = tick, calls, sync or calls.sync, lambda fd: shared
 	return turn.file(os.open(path.parent, os.O_RDONLY), path.name, path.stat(), free)
 def holds(now=text):
 	return path.read_bytes() == now and not kept and (path.stat().st_mtime == 10**9) == (now is text)
 def late(calls, at, mode):	# another program appends (ab) or writes over the start (r+b) at the call number AT
 	calls.append(1)
 	return len(calls) != at or path.open(mode).write(b"late")
-print("shared", attempt(own=0) == "shares_space" and holds())
+print("shared", attempt(shared=True) == "shares_space" and holds())
 print("written", attempt() == "compressed" and holds() and all(attempt(**{n: lambda *_, c=[]: late(c, at, mode)}) == "in_use"
       and holds(text + b"late" if mode == "ab" else b"late" + text[4:]) for n, at, mode in (("tick", 2, "ab"), ("free", 2, "ab"), ("sync", 1, "ab"), ("sync", 1, "r+b"), ("free", 3, "ab"))))
 def left(call="read"):

@@ -203,7 +203,10 @@ def _jetbrains(root, names):
 	modules = [os.path.join(root, n) for n in names if n.endswith(".iml")]
 	if not modules and ".idea" not in names:
 		return None
-	modules += [os.path.join(root, ".idea", n) for n in _listing(os.path.join(root, ".idea")) if n.endswith(".iml")]
+	idea = os.path.join(root, ".idea")
+	modules += [os.path.join(idea, n) for n in _listing(idea) if n.endswith(".iml")]
+	for folder, _, files in os.walk(os.path.join(idea, "modules")):
+		modules.extend(os.path.join(folder, n) for n in files if n.endswith(".iml"))
 	want = os.path.normcase(os.path.normpath(os.path.join(root, layout.TEMP)))
 	for path in modules:
 		try:
@@ -211,8 +214,10 @@ def _jetbrains(root, names):
 				urls = re.findall(r'<excludeFolder\s+url="([^"]*)"', f.read())
 		except OSError:
 			continue
-		for url in urls:	# both names stand for ROOT, also in a module file of .idea
-			place = re.sub(r"^/(?=[A-Za-z]:)", "", url.removeprefix("file://")).replace("$MODULE_DIR$", root).replace("$PROJECT_DIR$", root)
+		folder = os.path.dirname(path)
+		module_dir = root if folder == idea else folder
+		for url in urls:
+			place = re.sub(r"^/(?=[A-Za-z]:)", "", url.removeprefix("file://")).replace("$MODULE_DIR$", module_dir).replace("$PROJECT_DIR$", root)
 			if os.path.normcase(os.path.normpath(place)) == want:
 				return True
 	return False

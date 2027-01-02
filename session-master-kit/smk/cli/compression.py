@@ -184,7 +184,7 @@ class Round:
 		except PermissionError:
 			return "write-protected"
 		try:
-			if self.mac.private(fd) < old.st_size:
+			if self.mac.may_share(fd):
 				return "shares_space"	# compressed it would need space of its own
 			if not PC.lock_try(fd) or not free():
 				return "in_use"

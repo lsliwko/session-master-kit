@@ -87,6 +87,7 @@ class Server(unittest.TestCase):
             self.repair()
             self.assertEqual(self.pid_of(), os.getpid())
             self.assertIn("# pid %d\n" % os.getpid(), Path(self.conf).read_text())
+            self.assertIn('noproxy = "*"', Path(self.conf).read_text().splitlines())
 
     def test_the_running_server_checks_until_it_stops(self):
         stop = MagicMock()

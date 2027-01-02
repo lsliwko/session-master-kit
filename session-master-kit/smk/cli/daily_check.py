@@ -120,11 +120,11 @@ def _loss(kind, obj, unit, cost, share, what, numbers, change):
 
 # ---- the sources ------------------------------------------------------------------------------------------------------------
 
-def _queue_jobs(now):
+def _queue_jobs(now, current=None):
 	"""The queued commands (no agent starts) of the window, from the queue and the rows its tidying dropped."""
 	from smk.jobqueue import store
 	rows = {}
-	for job in list(_lines(store.path("ended.jsonl"))) + store.load()["jobs"]:
+	for job in list(_lines(store.path("ended.jsonl"))) + (store.load()["jobs"] if current is None else current):
 		rows[(job.get("run"), job.get("id"), job.get("added_ts"))] = job
 	return [j for j in rows.values() if "start" not in j and (j.get("added_ts") or 0) <= now and (j.get("ended_ts") or now) >= now - WINDOW]
 
@@ -138,22 +138,45 @@ def _waits_in_window(plan, job, now):
 	return {kind: seconds * inside / total for kind, seconds in found.items()} if total > inside else found
 
 
+def _chain(title):
+	"""The base name of a titled chain part."""
+	match = re.fullmatch(r"(.+) (?:part|[A-Z]{1,2})\d+", title)
+	return match[1] if match else None
+
+
 def waits(now, conf):
 	"""Job-hours the queued jobs waited, by reason and by the job they waited for."""
-	from smk.jobqueue import plan
-	jobs = _queue_jobs(now)
+	from smk.jobqueue import plan, store
+	from smk.session import running
+	current = store.load()["jobs"]
+	jobs = _queue_jobs(now, current)
 	by_kind, by_job, counts = {}, {}, {}
 	titles = {j.get("id"): _name(j.get("title")) for j in jobs}
+	parts = {ref: _chain(title) for ref, title in titles.items()}
+	# Older queue history has the title and dependencies, with no agent field.
+	owners = {j.get("id"): j.get("agent") or parts.get(j.get("id")) for j in jobs}
+	active = {j.get("agent") or _chain(_name(j.get("title"))) for j in current if j.get("state") in ("waiting", *store.ACTIVE)}
+	ended = {e.get("agent"): bool(e.get("done") or e.get("ended") or e.get("archived"))
+	         for e in running.read_procs() if e.get("kind") == "agent"}
 	for job in jobs:
+		job_id = job.get("id")
+		causes = set()
 		for kind, seconds in _waits_in_window(plan, job, now).items():
 			by_kind[kind] = by_kind.get(kind, 0) + seconds
 			counts[kind] = counts.get(kind, 0) + 1
-			if kind == "after":
-				for ref in job.get("after") or []:
+			if kind == "after" and seconds > 0:
+				refs = set(job.get("after") or ())
+				for ref in refs:
+					owner, chain = owners.get(ref), parts.get(ref)
+					if (owner and owner == owners.get(job_id)) or (chain and chain == parts.get(job_id)):
+						continue
+					if owner and ended.get(owner) and owner not in active:
+						continue
 					name = titles.get(ref) or "job %s" % ref
 					by_job.setdefault(name, [0, 0])
-					by_job[name][0] += seconds / max(len(job["after"]), 1)
-					by_job[name][1] += 1
+					by_job[name][0] += seconds / len(refs)
+					by_job[name][1] += name not in causes
+					causes.add(name)
 	out = []
 	for kind, seconds in by_kind.items():
 		if kind in WAITS:
@@ -450,13 +473,26 @@ def pick(rows, state, now, conf):
 	never, later, asked = state.get("never", []), state.get("later", {}), state.get("asked", {})
 	busy = {r.get("key") for r in state.get("tasks", {}).values() if not r.get("result")}	# the task is open or not measured yet
 	room = conf["max"] - sum(1 for at in state.get("recent", []) if 0 <= now - at < DAY)	# "max" is per day, however often asked
+	chains = {}
+	for row in rows:
+		if row["kind"] == "blocked" and (chain := _chain(row["object"])):
+			chains.setdefault(chain, []).append(row)
+	combined = {}
+	for parts in chains.values():
+		if len(parts) > 1:
+			lead = min(parts, key=lambda row: (-row["cost"], row["key"]))["key"]
+			total = sum(row["cost"] for row in parts)
+			combined.update((row["key"], (lead, total)) for row in parts)
 	out = []
 	for row in rows:
 		if len(out) >= room:
 			break
 		key = row["key"]
-		if row["cost"] < conf[row["unit"]] or key in never or later.get(key, 0) > now or key in asked or key in busy:
+		lead, total = combined.get(key, (key, 0))
+		if key != lead or row["cost"] < conf[row["unit"]] or key in never or later.get(key, 0) > now or key in asked or key in busy:
 			continue
+		if total:
+			row = dict(row, numbers="%s (%.1f job-hours across the chain)" % (row["numbers"], total))
 		out.append(row)
 	return out
 

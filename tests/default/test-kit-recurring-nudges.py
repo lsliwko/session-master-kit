@@ -391,13 +391,19 @@ with patch.object(m, "session_pid", return_value=None):
     lines, _ = r.run_due(now + 60, only="partial", owner=owner)
     assert lines[0].startswith("recovered recurring partial"), lines
     assert not next(e for e in r.describe(now + 60) if e["id"] == "partial")["error"]
+    attempt = r.time.time()
     with patch.object(led, "t_add", side_effect=commit_then_fail), r.contextlib.suppress(KeyboardInterrupt):	# stopped before the state is saved
-        r.run_due(now, only="stopped", owner=owner)
-    assert "recovered recurring stopped" in str(r.run_due(now + 1, only="stopped", owner=owner)[0])
+        r.run_due(attempt, only="stopped", owner=owner)
+    entry = next(e for e in r.settings()[0] if e["id"] == "stopped")
+    with patch.object(m, "session_pid", return_value=owner["pid"]):
+        led.t_done(r.open_task(entry), "Finished before restart")
+    assert "recovered recurring stopped" in str(r.run_due(attempt + 1, only="stopped", owner=owner)[0])
+    assert r._read_state()["entries"]["stopped"]["last"] == attempt
+    assert sum(e.get("source") == "recurring:stopped" for e in led.ledger_events() if e.get("event") == "add") == 1
 print("retry, fencing and replay passed")
 ''' % NOW)
 ok(rc == 0 and "retry, fencing and replay passed" in out, "denied recurring writes persist backoff, recover on new fence and retain ordinary write protection", out)
-ok(count("recurring:retry") == 1 and count("recurring:partial") == count("recurring:stopped") == 1, "recovery keeps exactly one open task per rule")
+ok(count("recurring:retry") == count("recurring:partial") == 1 and count("recurring:stopped") == 0, "recovery leaves the already closed task closed")
 
 # Hourly task review uses the loop's ledger/progress snapshot and persistent post receipt.
 tp = tkit.load_path("task_progress_review_test", os.path.join(P, "examples", "plugins", "task_progress.py"))

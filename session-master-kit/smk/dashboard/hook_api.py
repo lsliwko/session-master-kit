@@ -45,7 +45,7 @@ def publish(port):
 	"""Write the curl config of the launchers (owner-only): the server pid (a killed server leaves the file; the launcher checks the
 	pid first), the hook URL of PORT and the key header."""
 	key = server_client.ensure_key(shared.M.STATE)
-	text = '# pid %d\nurl = "http://127.0.0.1:%d/api/v3/hook"\nheader = "%s: %s"\n' % (os.getpid(), port, server_client.KEY_HEADER, key)
+	text = '# pid %d\nurl = "http://127.0.0.1:%d/api/v3/hook"\nnoproxy = "*"\nheader = "%s: %s"\n' % (os.getpid(), port, server_client.KEY_HEADER, key)
 	for path in conf_paths():
 		try:
 			PC.state_files().write_file(path, text, fsync=False, mode=0o600)	# its temp name is one that the maintenance removes

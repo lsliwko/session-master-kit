@@ -95,7 +95,12 @@ class QueueText(unittest.TestCase):
 			f.write(text.replace(b'"state": "done"', b'"state": "gone"', 1))
 		os.utime(self.file, ns=(before.st_atime_ns, before.st_mtime_ns))
 		self.assertEqual(os.stat(self.file).st_size, before.st_size)
-		self.assertEqual(store.load()["jobs"][0]["state"], "gone")
+		with patch.object(queue_text, "_checked", wraps=queue_text._checked) as checked:
+			for _ in range(2):
+				self.assertEqual(store.load()["jobs"][0]["state"], "gone")
+			self.assertEqual(checked.call_count, 1)
+			store.update(lambda state: state.update(paused=True))
+			self.assertEqual(checked.call_count, 3)
 
 	def test_two_jobs_made_of_one_list_stay_apart(self):
 		"""What comes back shares nothing, as after a parse."""

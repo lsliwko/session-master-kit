@@ -30,6 +30,7 @@ ALLOWED = {
 	"winget", "brew",	# the system's package manager, only when the user presses Install on a missing tool
 	"ssh",	# the shared queue on another machine of the user
 }
+OPTIONAL_STARTS = {("smk/dashboard/compression_notice.py", "btrfs")}	# the optional compression probe and Apply
 GIT_MODULES = {"git_guard.py", "smk/session/git_commit.py", "tools/plugins/project_checks.py"}
 HOOK_SCRIPTS = ("hook.sh", "hook.cmd")	# may start curl: optional, they fall back to hook_client.py without it
 SHELL_EXCEPTIONS = {(script, "curl") for script in HOOK_SCRIPTS}
@@ -176,7 +177,7 @@ def starts(root):
 def unlisted(root):
 	"""Every start of a program that is not listed; git is left to git_outside."""
 	return sorted({"%s:%d %s" % (rel, line, name) for rel, line, name in starts(root)
-	               if name != "git" and name not in ALLOWED})
+	               if name != "git" and name not in ALLOWED and (rel, name) not in OPTIONAL_STARTS})
 
 
 def git_outside(root):

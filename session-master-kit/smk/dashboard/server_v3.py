@@ -17,7 +17,7 @@ RUN_TIMEOUT = 600	# seconds one forwarded command may take
 _OUT_CAP = 4 << 20	# bytes of stdout/stderr kept per command
 _WRITER = threading.Lock()	# one forwarded command at a time: two masters never write at once
 _READY = threading.Event()	# set once the waiting folder is taken in: new requests run after the waiting ones
-SWEEP_SECONDS = 60	# how often a running server looks for hook calls in the waiting folder
+SWEEP_SECONDS = 60	# how often a running server looks for commands and hook calls in the waiting folder
 _STOP = threading.Event()	# set when the server stops
 # the hooks that only record; a replay of the others marks notices as given, so they wait for the next server start
 SWEPT = ("agent-hook", "event-hook")
@@ -119,7 +119,7 @@ def run_request(req, waiting=False):
 def drain_waiting(repaired=False):
 	"""Run the requests of the waiting folder in name order (written while the server was down); called before the writer
 	takes new requests. Each result goes to waiting/done/NAME.json; the waiting file is removed after that. REPAIRED: the
-	server runs and has repaired its record; as in a running server, only the SWEPT hooks are run."""
+	server runs and has repaired its record; as in a running server, commands and only the SWEPT hooks are run."""
 	ready = _READY	# a later start has its own: a late end of this intake does not open it
 	folder = server_client.waiting_dir(shared.M.STATE)
 	try:
@@ -128,7 +128,7 @@ def drain_waiting(repaired=False):
 		names = []
 	try:
 		if repaired:
-			_sweep_hooks(folder, commands=True)
+			_sweep_hooks(folder, commands=True, when="after the server record was repaired")
 		else:
 			_take_in(folder, names)
 	finally:
@@ -137,16 +137,16 @@ def drain_waiting(repaired=False):
 
 
 def take_in_waiting(repaired=False):
-	"""Take in the waiting folder at the start, then once a minute the SWEPT hooks that a running server did not answer."""
+	"""Take in the waiting folder at the start, then once a minute commands and the SWEPT hooks that a running server did not answer."""
 	drain_waiting(repaired)
 	while not _STOP.wait(SWEEP_SECONDS):
 		try:
-			_sweep_hooks(server_client.waiting_dir(shared.M.STATE))
+			_sweep_hooks(server_client.waiting_dir(shared.M.STATE), commands=True)
 		except Exception as ex:	# the next minute tries again
-			print("SMK server: waiting hooks not taken in: %s" % ex, file=sys.stderr)
+			print("SMK server: waiting requests not taken in: %s" % ex, file=sys.stderr)
 
 
-def _sweep_hooks(folder, commands=False):
+def _sweep_hooks(folder, commands=False, when="while the server was running"):
 	"""Run the waiting SWEPT calls of FOLDER one at a time; with COMMANDS also the waiting master.py commands."""
 	try:
 		names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
@@ -163,7 +163,7 @@ def _sweep_hooks(folder, commands=False):
 		except (OSError, ValueError):
 			continue
 		if isinstance(req, dict) and (req.get("hook") in SWEPT or commands and not req.get("hook")):
-			_take_in(folder, [name], "after the server record was repaired" if commands else "while the server was running")
+			_take_in(folder, [name], when)
 
 
 def _take_in(folder, names, when="when the server started"):

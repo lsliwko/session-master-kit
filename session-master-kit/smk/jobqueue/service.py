@@ -49,6 +49,9 @@ def _sha(path):
 		return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+QUIET_EVICTION = "the job ran alone and was stopped for lack of memory"
+
+
 class Refused(OSError):
 	"""The machine answered that it did not do what was asked."""
 
@@ -437,7 +440,7 @@ class Worker(threading.Thread):
 		code, reason = None, None
 		if row["state"] == "done":
 			code, reason = row["result"]["code"], row["result"]["reason"]
-			if job["outs"] and reason != "cancel" and not (reason or "").startswith("evicted"):	# it runs again: nothing to fetch
+			if job["outs"] and reason != "cancel" and not (reason or "").startswith("evicted"):	# an evicted run has no outputs to fetch
 				try:
 					def current(move):
 						def check(state):	# under the queue lock: a run given up meanwhile must not overwrite newer files
@@ -461,7 +464,7 @@ class Worker(threading.Thread):
 			if str(j["why"]).startswith(self.machine + " does not answer"):
 				j["why"] = None
 			if row["state"] == "done" and (reason or "").startswith("evicted") and not j["cancel"]:
-				_evicted(j, reason)
+				_evicted(j, reason, code)
 			elif row["state"] == "running":
 				j["state"] = "running"
 				if str(j["why"]).endswith(HELD):
@@ -501,10 +504,10 @@ class Worker(threading.Thread):
 		failed = store.update(change)
 		for done in ended:
 			store.remember_run(done, self.machine)
-		if row["state"] != "running":
-			self.remove(run)
 		if failed:
 			_tell(failed)
+		if row["state"] != "running":
+			self.remove(run)
 
 	def remove(self, run):
 		"""True when the run is removed; False while it still ends."""
@@ -605,11 +608,15 @@ def digest(files, links):
 	return hashlib.sha256(json.dumps([sorted(files), sorted(links)]).encode()).hexdigest()
 
 
-def _evicted(job, reason):
-	"""A background job that was ended to free memory waits again; after the third time, for a machine where nothing else runs."""
-	times = job.get("evictions", 0) + 1
-	store.requeue(job, reason)	# the log of the run names it already
-	job.update(evictions=times, quiet_only=times >= 3)
+def _evicted(job, reason, code=None):
+	"""Retry after eviction, alone after three evictions, and fail if that run is evicted too."""
+	job["evictions"] = times = job.get("evictions", 0) + 1
+	if job.get("quiet_only"):
+		store.leave_works(job)
+		store.finish(job, "failed", code, QUIET_EVICTION)
+	else:
+		store.requeue(job, reason)
+		job["quiet_only"] = times >= 3
 
 
 def _keep_place(state, job, machine, cfg):
@@ -708,8 +715,8 @@ def waiting_by_machine(state, rows, why):
 
 
 def _tell(job):
-	"""A failed job that nobody waits for is posted into the inbox of its project's master."""
-	if not job or job["state"] != "failed" or _waiter_alive(job):
+	"""Tell the master about a final eviction or a failed job nobody waits for."""
+	if not job or job["state"] != "failed" or (job["why"] != QUIET_EVICTION and _waiter_alive(job)):
 		return
 	project = job.get("project") or "home"
 	# Older submissions stored the checkout name. Only this master's registry can resolve its own jobs.

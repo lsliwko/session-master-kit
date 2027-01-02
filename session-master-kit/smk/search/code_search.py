@@ -1159,6 +1159,10 @@ def main(argv=None):
             with closing(ready(a)) as c:
                 result_count = a.f(a, c)
         ok = True
+    except sqlite3.OperationalError as ex:
+        if a.cmd != "index" or (getattr(ex, "sqlite_errorcode", 0) & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        print("another index is running")
     except data_module().SearchConfigError as ex:
         raise KitError(str(ex), code=2)
     finally:

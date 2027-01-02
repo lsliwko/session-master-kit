@@ -89,6 +89,12 @@ def missing_rows(root, kit, host, ignore):
 	        and not {_hook_name(r["hook"]), "%s:%s" % (host, _hook_name(r["hook"]))} & ignore]
 
 
+def ignorable(name):
+	"""A host-qualified hook name that a warning can offer to ignore."""
+	host, _, hook = name.partition(":")
+	return host in _HOSTS and hook in hook_calls.HOOKS
+
+
 def _codex_untrusted(path, rows, beat):
 	"""Hook names of the kit in the Codex hook file PATH that the user has not trusted (or has switched off); [] when that is unknown."""
 	home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
@@ -139,12 +145,13 @@ def _file_items(root, kit, master_host, beat, ignore):
 			items.append(dict(kind="missing", minor=True, title="%s hooks incomplete: %s" % (title, ", ".join(missing)),
 			                  text="", command=_command(root, kit, host)))
 		if items and items[-1]["kind"] == "missing" and "host" not in items[-1] and missing:
-			items[-1].update(host=host, apply=kit.parent == root)	# the button runs `setup`: not for an outside kit
+			items[-1].update(host=host, apply=kit.parent == root, ignore=[f"{host}:{name}" for name in missing])
 		if own and host == "codex" and path.is_file():
 			untrusted = [n for n in _codex_untrusted(path, rows, beat) if n not in ignore and "codex:" + n not in ignore]
 			if untrusted:
 				items.append(dict(kind="untrusted", minor=False, title="Codex does not trust %d hook(s)" % len(untrusted),
-				                  text="Not running: %s. Run /hooks in Codex and trust the entries." % ", ".join(untrusted), command="/hooks"))
+				                  text="Not running: %s. Run /hooks in Codex and trust the entries." % ", ".join(untrusted), command="/hooks",
+				                  ignore=[f"codex:{name}" for name in untrusted]))
 	return items
 
 
@@ -200,9 +207,11 @@ def warnings(master, now=None):
 		if _cache.get("files", (None,))[0] != stamp:
 			_cache["files"] = stamp, _file_items(root, kit, host, beat, ignore)
 		items = list(_cache["files"][1])
-		if _silent(provider, sid, time.time() if now is None else now):
+		names = [f"{host}:{hook}" for hook in ("prompt-hook", "post-hook")
+		         if host and hook not in ignore and f"{host}:{hook}" not in ignore]
+		if (names or host is None) and _silent(provider, sid, time.time() if now is None else now):
 			items.append(dict(kind="silent", minor=False, title="The hooks of the master session do not run",
-			                  text="The session works, but no hook has run. Restart the master session.", command=""))
+			                  text="The session works, but no hook has run. Restart the master session.", command="", ignore=names))
 		return items
 	except Exception:	# a warning must never break the panel
 		return []

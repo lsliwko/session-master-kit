@@ -99,7 +99,7 @@ If another operation holds the inbox lock, dashboard snapshots return `null` for
 | `GET /panels?ids=a,b&known=a=<v>,b=<v>` | aggregate read: `{generated_at, server_id, page_version, restart_error, panels: {spec: {version, data}}}`; a panel whose `known` version is current comes back as `{version, unchanged: true}` without data. The version of `tasks` leaves out what only the clock moves (elapsed and remaining texts of running tasks, heartbeat age, next recurring dates, time of the last verification): an unchanged `tasks` panel carries these under `clock` and the page puts them into the rows it holds. Default `ids`: every panel but `usage`. A request for live panels only (`context`, `tasks`, `questions`, `processes`, `locks`) answers without the session statistics: the context token figures are the last recorded ones. A full read within 2 s reuses the live part. The page asks for the live panels first, then for the rest plus `context` |
 | `GET /panels/{spec}` | one panel's data; `providers:strip` is the Providers data without usage statistics (for the strip at the top) |
 | `GET /panels/projects` | `{rows: [{key, name, path, status, date, git, stamp}]}`, the home first, from the settings file as it is now. `status` is `ok` (then `date` is the committer date of the last commit, ISO 8601), `no repository`, `no commits`, `not readable` or `reading`. The date is read in the background (10 s limit, repeated after 60 s); a first read waits at most 0.3 s. `git` is `read-only`, `commit` or `deny` |
-| `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}`; with `&master=1` only the sessions of the master (current and earlier ones; sub-agent files and other sessions are left out) and `unknown_runs`, the runs of the range that cannot be told apart and are counted as agent |
+| `GET /usage/tokens?range=24h\|7d\|14d\|30d&provider=all\|<id>` | token usage: `{range, provider, providers, bucket, series, totals, heatmap}` |
 | `GET /tasks` | `{open, recent_done, projects, in_review, ready_to_merge}` (list form, without `history`, `fields`, `task`, with `view`, see below; `in_review` counts open tasks in review, `ready_to_merge` counts review tasks with an empty `outstanding` list. The list appears on task rows and details and names open questions, registered workers, pauses and waits) |
 | `GET /tasks/{id}` | one task (`12` or `T12`) with `history`, `fields`, `open`, `cli` (progress command) and `trace` (the `t-trace` data: `timeline`, `agents`, `files`, `release`, `missing`; null when the task has no ledger events). For answered questions missing from the live list, `archived_question_projects` maps archived question numbers to their project names. |
 | `GET /tasks/{id}?view=current` | The dialog reads current fields, progress and actions without `history` or `trace`. The first recorded start and older notes become available on expansion. |
@@ -177,7 +177,7 @@ Question messages also carry ordered `parts` for display. Each part has plain `t
 Question rows and details include `display_question` when the panel text differs from `question`. Use `display_question` if present and `question` otherwise. Panel text and message parts use bullet characters for list markers and place labelled options on separate lines. Render both as plain text with whitespace preserved.
 
 Panel specs: `context`, `providers`, `models`, `tasks`, `questions`, `notes`,
-`sqlite`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`; `usage:<range>:<provider>:master` for the master sessions only). Versions are
+`sqlite`, `ledger`, and `usage:<range>:<provider>` (same data as `GET /usage/tokens`). Versions are
 content hashes, so a client that sends its known versions gets only the panels that changed.
 
 The `tasks` panel adds `incomplete: true` when a part of the task list could not be built; the dashboard log names the fault.
@@ -458,8 +458,11 @@ read); name the reason in the change. A new panel filter sends rows that carry w
 With a project registry the page reads `GET /panels?...&projects=all`. Rows of `context` sub-agents
 carry `project_id` and are filtered in the page. The panels that are sums (`usage`, `models`, `sqlite`) carry `by_project`: `{project: fields that differ from the answer of all projects}`, equal to the
 answer for `project=KEY`. `context` carries `by_project: {project: {inbox_unread}}`. These variants are computed again when their sources
-change, else once a minute. `usage:<range>:*` answers every provider at once: `{range, providers, by_provider}`, each entry as
+change, else once a minute. `usage:<range>:*` answers every provider at once: `{range, providers, by_provider, by_work}`, each entry as
 `GET /usage/tokens` with `series` by column (`{name: [values]}`).
+`by_work[provider][work]` contains `totals`, column-oriented `series` and a `heatmap` with the provider entry shapes.
+The work keys are `master`, `tasks`, `reviews`, `research`, `other` and `unknown`. Empty work entries may be omitted.
+The Token Usage panel saves its selection in `work`. `all` selects the combined provider entry.
 
 The `tasks` panel has `joint_review` (`{task: {batch, state, start}}`, state `waiting`, `running`, `repair` or `passed`) when the batch list of
 joint reviews has tasks. The page shows it as a tag and filters by it with **Joined review only**.

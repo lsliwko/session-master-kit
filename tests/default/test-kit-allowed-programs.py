@@ -29,6 +29,7 @@ ALLOWED = {
 }
 OPTIONAL = {	# program: the only files that may start it; each works without it
 	"git": ("git_guard.py", "smk/session/git_commit.py", "smk/session/git_repos.py", "tools/plugins/project_checks.py"),	# the read-only guard, the commit command and the checks that the user switches on
+	"btrfs": ("smk/dashboard/compression_notice.py",),	# read a compression property and set it after Apply
 	**dict.fromkeys(("brew", "winget"), ("smk/dashboard/tool_notice.py",)),	# an install button, pressed by the user
 }
 STARTS = re.compile(r"(?:\w*subprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput)|os\.(?:system|popen|exec\w+|spawn\w+|posix_spawnp?)"

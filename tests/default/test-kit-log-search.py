@@ -449,18 +449,35 @@ class Words(Base):
 		code = """
 import sys; sys.path.insert(0, sys.argv[1])
 import kit_loader; kit_loader.install()
-from smk.search import log_index, log_words
+from types import SimpleNamespace
+from smk.search import helper_llm, log_index, log_words
 sent = []
-def embed(texts, last=False):
+clock = [1000000]
+log_words.time = SimpleNamespace(time=lambda: clock[0])
+log_words.quiet = lambda: True
+log_words.free_memory = lambda: 90
+log_words.EMB_BATCH = 1
+def embed(cfg, texts, model, timeout):
+	assert 0 < timeout <= 30
+	if not sent:
+		clock[0] += 30
 	sent.extend(texts)
 	return [{"rogue": [1.0, 0.1], "scoundrel": [1.0, 0.12], "thief": [-1.0, 0.3]}.get(t, [-0.2, -1.0]) for t in texts]
-c = log_index.connect(); log_words.tables(c); log_words.build_embedded(c, embed, check=False)
-n = len(sent); log_words.build_embedded(c, embed, check=False); print(n == len(sent))
+helper_llm.embed = embed
+c = log_index.connect()
+log_words.daily_embed(c, clock[0] + 30)
+assert len(sent) == 1 and c.execute("select count(*) from vec").fetchone()[0] == 1
+log_words.daily_embed(c, clock[0] + 30)
+assert sorted(sent) == sorted(log_words.eligible(c))
+n = len(sent); log_words.daily_embed(c, clock[0] + 30); print(n == len(sent))
 """
 		r = subprocess.run([sys.executable, "-I", "-c", code, KIT], env=self.env(), cwd=PROJECT, capture_output=True, text=True, timeout=300)
 		self.assertEqual(r.stdout.strip(), "True", r.stderr)
+		count = self.rows("select count(*) from vec")[0][0]
+		self.assertIn(f"words with a vector: {count}", self.run_tool("stats").stdout)
 		self.assertIn("[found by: scoundrel]", self.said("rogue", "--since", at(5)))
 		self.settings(word_sources=["emb"])  # switched off: the saved list is not used
+		self.assertNotIn("words with a vector:", self.run_tool("stats").stdout)
 		self.assertNotIn("scoundrel", self.said("rogue", "--since", at(5)))
 
 

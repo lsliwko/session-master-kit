@@ -1,4 +1,5 @@
 """Dashboard REST API v2: the route table, request dispatch and page serving."""
+from concurrent.futures import Future
 import contextlib
 import html
 import json
@@ -26,6 +27,31 @@ from smk.upkeep import perf
 
 
 _INDEX_LOCK = threading.Lock()
+_REPORT_LOCK = threading.Lock()
+_REPORTS = {}
+
+
+def _report(key, read):
+	"""Share only overlapping calculations. Each caller checks its own ETag and writes its own response."""
+	with _REPORT_LOCK:
+		pending = _REPORTS.get(key)
+		if pending is None:
+			pending = _REPORTS[key] = Future()
+			leader = True
+		else:
+			leader = False
+	if not leader:
+		return pending.result()
+	try:
+		body = api_core.encode_json(read())
+		pending.set_result((body, api_core.version_tag(body)))
+	except BaseException as ex:
+		pending.set_exception(ex)
+		raise
+	finally:
+		with _REPORT_LOCK:
+			del _REPORTS[key]
+	return pending.result()
 
 
 @contextlib.contextmanager
@@ -173,6 +199,7 @@ ROUTES = (
 	("POST", r"/git-setting", projects_panel.post_git_setting),
 	("POST", r"/context/ask-master", api_actions.post_context_advice),
 	("POST", r"/context/skip-smk", api_actions.post_skip_smk),
+	("POST", r"/context/(ignore|show-again)", api_actions.post_warning_ignore),
 	("POST", r"/hooks/preview", api_actions.post_hooks_preview),
 	("POST", r"/hooks/apply", api_actions.post_hooks_apply),
 	("POST", r"/tools/preview", api_actions.post_tools_preview),
@@ -185,7 +212,7 @@ ROUTES = (
 _NEEDS_HANDLER = (api_actions.post_note_comment, api_actions.post_server_action, api_actions.post_kit_upgrade, api_actions.post_search_setup, api_actions.post_sqlite_leftovers,
                   api_actions.post_consolidation_check, api_actions.post_rebuild_embeddings, api_reads.post_question_open_path,
                   api_actions.patch_question_title, api_actions.post_context_advice, api_actions.post_skip_smk, api_actions.post_hooks_preview, api_actions.post_hooks_apply,
-                  api_actions.post_tools_preview, api_actions.post_tools_apply,
+                  api_actions.post_tools_preview, api_actions.post_tools_apply, api_actions.post_warning_ignore,
                   api_actions.post_question_script, post_ledger_snapshot,
                   projects_panel.post_git_setting, api_actions.post_perf)
 
@@ -390,13 +417,23 @@ def _handle(handler, method, ctx):
 			if fn is get_ledger_file:
 				return fn(handler, split.query, *args)
 			query = urllib.parse.parse_qs(split.query, keep_blank_values=fn in (api_reads.get_question_picture, api_reads.get_question_file, api_reads.get_question_search, get_log_search))
-			data = _project_read(fn, ctx, query, args) if "project" in query and fn not in (api_reads.get_question_search, get_log_search) else fn(ctx, query, *args)
-			if fn in (api_reads.get_question_picture, api_reads.get_question_file):
-				status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
-				_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
-				return
-			body = data.encode() if isinstance(data, api_core.Panels) else api_core.encode_json(data)	# once, for the tag and the answer
-			ver = api_core.version_tag(body)
+			def read():
+				"""Compute the resource after resolving its project."""
+				return _project_read(fn, ctx, query, args) if "project" in query and fn not in (api_reads.get_question_search, get_log_search) else fn(ctx, query, *args)
+			if fn in (api_reads.get_tasks, queue_api.get_queue):
+				with api_core._MEMO["lock"]:
+					if fn is api_reads.get_tasks:
+						api_core._check_ledger()
+					key = (id(ctx), handler.path, api_core._MEMO["writes"])
+				body, ver = _report(key, read)
+			else:
+				data = read()
+				if fn in (api_reads.get_question_picture, api_reads.get_question_file):
+					status, body, mime = (200, *data) if fn is api_reads.get_question_picture else data
+					_send(handler, status, body, mime, {"Cross-Origin-Resource-Policy": "same-origin"})
+					return
+				body = data.encode() if isinstance(data, api_core.Panels) else api_core.encode_json(data)	# once, for the tag and the answer
+				ver = api_core.version_tag(body)
 			if handler.headers.get("If-None-Match") == ver:
 				_send(handler, 304, b"", "application/json; charset=utf-8", {"ETag": ver})
 				return

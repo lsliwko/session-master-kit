@@ -241,6 +241,20 @@ def open_task(entry, rec=None, dry_run=False, *, inbox=None):
 	return None
 
 
+def _added_task(entry, rec):
+	"""Find an add saved during a failed attempt, even if the task has already closed."""
+	attempt = _num(rec.get("last_attempt"))
+	if attempt is None:
+		return None
+	led = access.current(M._submod)
+	prior = _num(rec.get("task")) or 0
+	for ev in reversed(led.ledger_events()):
+		if ev.get("kind") == "t" and ev.get("event") == "add" and ev.get("source") == source_of(entry) and ev["id"] > prior:
+			if (timefmt.parse_local(ev.get("ts")) or 0) >= int(attempt):  # ledger timestamps have second precision
+				return ev["id"]
+	return None
+
+
 def _last(entry, rec):
 	"""Time from which the next run of ENTRY counts: its last run, for a cron line without one the time the loop first saw it."""
 	return _num(rec.get("last")) if "cron" in entry or _ran(rec) else None
@@ -483,16 +497,18 @@ def run_due(now, only=None, force=False, owner=None):
 		key = "post" if e["mode"] == "questions" else "task"
 		try:
 			task = open_task(e, rec)
+			if task is None and rec.get("error") and key == "task":
+				task = _added_task(e, rec)
 			if task is not None:
 				if not rec.get("error"):
 					continue
-				# A write may have committed before a later step failed. Reuse the open task.
+				# A write may have committed before a later step failed. Reuse the saved task.
 				runs[e["id"]] = dict({"last": rec.get("last_attempt", now), "last_attempt": rec.get("last_attempt", now), key: task},
 				                     **({"sizes": rec["sizes"]} if rec.get("sizes") else {}))
 				lines.append("recovered recurring %s (existing %s %s)" % (e["id"], key, task))
 			else:
 				sizes = context_sizes() if e.get("measure_files") else None
-				# Saved first: after a stop before the result is saved, the next round takes up the open task instead of running again.
+				# Save the attempt first so the next round can recover a committed task.
 				runs[e["id"]] = dict(rec, last_attempt=now, error="stopped before the result was saved")
 				_write_state(st)
 				n = post_questions(e, now, owner) if e["mode"] == "questions" else add_now(e, now, owner, sizes, rec.get("sizes"))

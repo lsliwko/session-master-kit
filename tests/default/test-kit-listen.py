@@ -107,7 +107,7 @@ class Base(unittest.TestCase):
 		return p, status, work
 
 	def save(self):
-		Path(running.PROCS).write_text(json.dumps(self.rows))
+		running.locking._write_json_atomic(running.PROCS, self.rows)
 		agent_asks._procs[0] = None
 
 	def end(self, p):

@@ -323,58 +323,70 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         <div class="small text-break" x-text="reviewAllowanceText(c().review_allowance)"></div>
         <template x-for="p in c().review_allowance.providers" :key="p.id"><div class="small text-break" x-text="p.label + (p.resets_at ? ' · resets ' + fmtWhen(p.resets_at) : ' · reset time unknown')"></div></template>
       </div></template>
-      <template x-for="(w, i) in (c().hook_warnings || [])" :key="i + w.title">
+      <template x-for="(w, i) in (c().hook_warnings || []).filter(w => !warningIgnored('hook_warnings', w.ignore))" :key="i + w.title + (w.ignore || []).join(',')">
         <div :class="w.minor ? 'small text-warning mt-1' : 'alert alert-warning d-block mt-2 mb-0'" :role="w.minor ? 'note' : 'status'" data-hook-warning>
           <div class="text-break" :class="!w.minor && 'fw-semibold'" x-text="'⚠ ' + w.title"></div>
           <div class="small text-break" x-show="w.text" x-text="w.text"></div>
           <div class="small" x-show="w.command"><span x-text="w.command === '/hooks' ? 'Type: ' : 'Run: '"></span><code class="text-break user-select-all" x-text="w.command"></code></div>
-          <template x-if="w.apply && !machineKey && !opt('context','project','')"><div class="small mt-1" x-data="{ p: null, error: '' }">
-            <button type="button" class="btn btn-sm btn-outline-warning" x-show="!p" :disabled="busy || !meta.server_id" data-hook-preview
-              @click="error = ''; hookResult = ''; hookFix(false, { server_id: meta.server_id, host: w.host }).then(r => { p = r.data || null; error = r.error || '' })">Apply</button>
+          <template x-if="!machineKey && w.ignore?.length"><div class="small mt-1" x-data="{ p: null, error: '' }">
+            <template x-if="w.apply && !opt('context','project','')"><button type="button" class="btn btn-sm btn-outline-warning" x-show="!p" :disabled="busy || !meta.server_id" data-hook-preview
+              @click="error = ''; hookResult = ''; hookFix(false, { server_id: meta.server_id, host: w.host }).then(r => { p = r.data || null; error = r.error || '' })">Apply</button></template>
+            <button type="button" class="btn btn-sm btn-ghost-secondary" x-show="!p" :disabled="busy || !meta.server_id" data-warning-ignore
+              :aria-label="'Ignore ' + w.title" @click="changeWarning('hook_warnings', w.ignore, true)">Ignore</button>
             <template x-if="p"><div data-hook-plan>
               <div class="text-break" x-text="(p.new_file ? 'Creates ' : 'Adds to ') + p.file + ' (' + p.title + '):'"></div>
               <template x-for="row in p.add" :key="row.event"><div class="text-break ps-2" x-text="row.event + ': ' + row.hooks.join(', ')"></div></template>
               <div class="d-flex flex-wrap gap-2 mt-1">
                 <button type="button" class="btn btn-sm btn-warning" :disabled="busy" data-hook-apply
                   @click="hookFix(true, { server_id: meta.server_id, host: w.host, token: p.token }).then(r => { p = null; error = r.error || ''; if (r.data) { hookResult = r.data.message; refresh() } })">Apply</button>
+                <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" :aria-label="'Ignore ' + w.title" @click="changeWarning('hook_warnings', w.ignore, true)">Ignore</button>
                 <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" @click="p = null" data-hook-cancel>Cancel</button></div>
             </div></template>
             <div class="text-danger text-break mt-1" role="alert" x-show="error" x-text="error" data-hook-error></div>
           </div></template>
         </div>
       </template>
-      <template x-for="h in ((c().tool_hints || {}).items || [])" :key="h.tool">
+      <template x-for="h in ((c().tool_hints || {}).items || []).filter(h => h.tool !== 'smk-compress' && !warningIgnored('tool_hints', [h.tool]))" :key="h.tool">
         <div class="small text-secondary mt-2" role="note" data-tool-hint :data-tool="h.tool" x-data="{ p: null, error: '' }">
           <div class="text-break" x-text="'Hint: ' + h.tool + ' not found. ' + h.text"></div>
           <div x-show="h.command"><code class="text-break user-select-all" x-text="h.command"></code></div>
           <a class="text-break" x-show="h.url" :href="h.url" target="_blank" rel="noopener noreferrer" x-text="h.url"></a>
-          <template x-if="h.apply && !machineKey && !opt('context','project','')"><div>
-            <button type="button" class="btn btn-sm btn-outline-secondary mt-1" x-show="!p" :disabled="busy || !meta.server_id || !!((c().tool_hints.last || {}).running)" :aria-label="'Apply: install ' + h.tool" data-tool-preview
-              @click="error = ''; toolFix(false, { server_id: meta.server_id, tool: h.tool }).then(r => { p = r.data || null; error = r.error || '' })">Apply</button>
+          <template x-if="!machineKey"><div class="mt-1">
+            <template x-if="h.apply && !opt('context','project','')"><button type="button" class="btn btn-sm btn-outline-secondary" x-show="!p" :disabled="busy || !meta.server_id || !!((c().tool_hints.last || {}).running)" :aria-label="'Apply: install ' + h.tool" data-tool-preview
+              @click="error = ''; toolFix(false, { server_id: meta.server_id, tool: h.tool }).then(r => { p = r.data || null; error = r.error || '' })">Apply</button></template>
+            <button type="button" class="btn btn-sm btn-ghost-secondary" x-show="!p" :disabled="busy || !meta.server_id" data-warning-ignore
+              :aria-label="'Ignore ' + warningName('tool_hints', h.tool)" @click="changeWarning('tool_hints', [h.tool], true)">Ignore</button>
             <template x-if="p"><div data-tool-plan>
               <div class="text-break" x-text="'Runs: ' + p.command"></div>
               <div class="d-flex flex-wrap gap-2 mt-1">
                 <button type="button" class="btn btn-sm btn-secondary" :disabled="busy" data-tool-apply
                   @click="toolFix(true, { server_id: meta.server_id, tool: h.tool, token: p.token }).then(r => { p = null; error = r.error || ''; if (r.data) refresh() })">Apply</button>
+                <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" :aria-label="'Ignore ' + warningName('tool_hints', h.tool)" @click="changeWarning('tool_hints', [h.tool], true)">Ignore</button>
                 <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" @click="p = null" data-tool-cancel>Cancel</button></div>
             </div></template>
             <div class="text-danger text-break" role="alert" x-show="error" x-text="error" data-tool-error></div>
           </div></template>
         </div>
       </template>
-      <template x-for="w in (c().exclude_warning ? [c().exclude_warning] : [])" :key="w.tool">
-        <div class="small mt-2" role="note" data-exclude-warning x-data="{ p: null, r: null, error: '' }">
-          <div class="text-warning fw-semibold" x-show="w.lines.length">⚠ .smk folders are backed up or indexed</div>
-          <template x-for="line in w.lines" :key="line"><div class="text-break" x-text="line"></div></template>
-          <div class="text-secondary text-break" x-show="w.lines.length" x-text="w.text"></div>
+      <template x-for="w in [c().exclude_warning, ...((c().tool_hints || {}).items || []).filter(h => h.tool === 'smk-compress')].filter(w => w && !warningIgnored('tool_hints', [w.tool]))" :key="w.tool">
+        <div class="small mt-2" role="note" :data-exclude-warning="w.tool === 'smk-exclude' ? '' : null"
+          :data-compression-warning="w.tool === 'smk-compress' ? '' : null" x-data="{ p: null, r: null, error: '' }">
+          <div class="text-warning fw-semibold" x-show="!w.lines || w.lines.length"
+            x-text="w.lines ? '⚠ .smk folders are backed up or indexed' : '⚠ New-file compression is off for .smk/agents'"></div>
+          <template x-for="line in (w.lines || [])" :key="line"><div class="text-break" x-text="line"></div></template>
+          <div class="text-secondary text-break" style="white-space: pre-line" x-show="!w.lines || w.lines.length" x-text="w.text"></div>
           <div x-show="w.command"><code class="text-break user-select-all" x-text="w.command"></code></div>
-          <template x-if="w.apply && !machineKey && !opt('context','project','')"><div>
-            <button type="button" class="btn btn-sm btn-outline-warning mt-1" x-show="!p" :disabled="busy || !meta.server_id || !!(r && r.running)" aria-label="Apply: exclude the .smk folders" data-exclude-preview
-              @click="commandPreview($data, w.tool)">Apply</button>
+          <template x-if="!machineKey"><div class="mt-1">
+            <template x-if="w.apply && !opt('context','project','')"><button type="button" class="btn btn-sm btn-outline-warning" x-show="!p" :disabled="busy || !meta.server_id || !!(r && r.running)" :aria-label="w.lines ? 'Apply: exclude the .smk folders' : 'Apply: enable compression for new agent work files'" data-exclude-preview
+              @click="commandPreview($data, w.tool)">Apply</button></template>
+            <button type="button" class="btn btn-sm btn-ghost-secondary" x-show="!p" :disabled="busy || !meta.server_id" data-warning-ignore
+              :aria-label="'Ignore ' + warningName('tool_hints', w.tool)" @click="changeWarning('tool_hints', [w.tool], true)">Ignore</button>
             <template x-if="p"><div data-exclude-plan>
-              <div class="text-break" x-text="'Runs: ' + p.command"></div>
+              <div>Runs</div>
+              <code class="text-break user-select-all d-block" style="white-space: pre-wrap" x-text="p.command"></code>
               <div class="d-flex flex-wrap gap-2 mt-1">
                 <button type="button" class="btn btn-sm btn-warning" :disabled="busy" data-exclude-apply @click="commandApply($data, w.tool)">Apply</button>
+                <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" :aria-label="'Ignore ' + warningName('tool_hints', w.tool)" @click="changeWarning('tool_hints', [w.tool], true)">Ignore</button>
                 <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy" @click="p = null" data-exclude-cancel>Cancel</button></div>
             </div></template>
           </div></template>
@@ -390,7 +402,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
           </div></template>
         </div>
       </template>
-      <template x-for="r in ((c().tool_hints || {}).last ? [c().tool_hints.last] : [])" :key="r.tool">
+      <template x-for="r in ((c().tool_hints || {}).last ? [c().tool_hints.last] : []).filter(r => !warningIgnored('tool_hints', [r.tool]))" :key="r.tool">
         <div class="small mt-1" role="status" data-tool-result>
           <div class="text-break" x-text="r.running ? 'Installing: ' + r.command : r.command + ': exit code ' + (r.exit_code ?? 'none') + ', ' + r.tool + (r.found ? ' found' : ' not found')"></div>
           <pre class="small p-2 m-0 text-wrap text-break overflow-auto" style="max-height: 8rem" tabindex="0" x-show="r.output" x-text="r.output"></pre>
@@ -528,14 +540,20 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div class="btn-group btn-group-sm" role="group">
         <button class="btn" :class="opt(p.id,'mode','fresh') === 'fresh' && 'active'" @click="setOpt(p.id,'mode','fresh')">Fresh</button>
         <button class="btn" :class="opt(p.id,'mode','fresh') === 'all' && 'active'" @click="setOpt(p.id,'mode','all')">All</button></div>
-      <label class="form-check form-switch form-check-inline m-0 small" title="Count only the sessions of the master, no agents">
-        <input type="checkbox" class="form-check-input" data-master-only :checked="opt(p.id,'masterOnly',false)" @change="setOpt(p.id,'masterOnly',$event.target.checked)">
-        <span class="form-check-label">Master session only</span></label>
+      <div class="dropdown">
+        <button type="button" class="btn btn-sm dropdown-toggle" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' data-usage-work
+                x-text="'Work · ' + usageWorkLabel(p.id)"></button>
+        <div class="dropdown-menu dropdown-menu-end">
+          <template x-for="[value, label] in usageChoices(p.id)" :key="value">
+            <button type="button" class="dropdown-item" :class="usageWorkLabel(p.id) === label && 'active'" :aria-pressed="usageWorkLabel(p.id) === label"
+                    @click="setOpt(p.id,'work',value)" x-text="label"></button>
+          </template>
+        </div>
+      </div>
       <button class="btn btn-sm btn-ghost-secondary gear" @click="openModal('panel', { pid: p.id })" aria-label="Panel options" title="Panel options">⚙</button></div></div>
   <div class="card-body panel-body">
     <div class="small text-secondary" :class="!d(p.id) && 'd-none'" x-text="d(p.id) && ('Input ' + fmtK(d(p.id).totals.input) + ' · cache creation ' + fmtK(d(p.id).totals.cache_creation) + ' · output ' + fmtK(d(p.id).totals.output) + ' · cache read ' + fmtK(d(p.id).totals.cache_read) + ' · ' + d(p.id).totals.requests + ' requests · ' + d(p.id).bucket + ' buckets')"></div>
-    <div class="small text-secondary" role="status" data-unknown-runs x-show="opt(p.id,'masterOnly',false) && d(p.id) && d(p.id).unknown_runs"
-         x-text="d(p.id) && d(p.id).unknown_runs ? d(p.id).unknown_runs + (d(p.id).unknown_runs === 1 ? ' run' : ' runs') + ' cannot be told apart and counted as agent' : ''"></div>
+    <div class="small text-secondary" data-usage-shares x-text="usageShares(p.id)"></div>
     <div :id="'chart-' + p.id" class="chart" :class="!d(p.id) && 'invisible'" role="img" :aria-label="p.title + ': tokens over time'"></div>
     <div :id="'heat-' + p.id" class="chart-heat" :class="!d(p.id) && 'invisible'" role="img" :aria-label="p.title + ': tokens by day and hour'"></div>
   </div></div>
@@ -1139,6 +1157,15 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
         @change="setOpt('tasks','showRecent',$event.target.checked)"><span class="form-check-label">Show recently completed</span></label></div>
       <div class="col-12" x-show="modal.pid === 'context'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('context','showSubagents',true)"
         @change="setOpt('context','showSubagents',$event.target.checked)"><span class="form-check-label">Show sub-agents</span></label></div>
+      <template x-if="modal.pid === 'context' && !machineKey && (ignoredWarnings('tool_hints').length || ignoredWarnings('hook_warnings').length)">
+        <div class="col-12 d-flex flex-wrap align-items-center gap-2 small"><span class="fw-semibold">Ignored warnings</span>
+          <template x-for="field in ['tool_hints', 'hook_warnings']" :key="field"><span class="d-contents">
+            <template x-for="name in ignoredWarnings(field)" :key="name"><span class="d-inline-flex align-items-center gap-1"><span x-text="warningName(field, name)"></span>
+              <button type="button" class="btn btn-sm btn-ghost-secondary" :disabled="busy || !meta.server_id" :data-show-again="name"
+                :aria-label="'Show again: ' + warningName(field, name)" @click="changeWarning(field, [name], false)">Show again</button></span></template>
+          </span></template>
+        </div>
+      </template>
       <div class="col-12" x-show="modal.pid === 'providers'"><label class="form-check form-switch"><input type="checkbox" class="form-check-input" :checked="opt('providers','showUsage',true)"
         @change="setOpt('providers','showUsage',$event.target.checked)"><span class="form-check-label">Show usage by provider</span></label></div>
     </div>
@@ -1524,7 +1551,7 @@ const viewSettings = JSON.parse(document.getElementById('view-settings').textCon
       <div :class="!modal.question.approval && 'question-composer'">
       <textarea x-show="canWrite(modal.question) || (!modal.question.approval && modal.answer)" class="form-control" rows="2" maxlength="4000" aria-label="Message" aria-describedby="question-keys"
                 :placeholder="modal.question.open ? ((modal.question.options || []).length ? 'Answer, or pick an option above' : 'Your answer') : modal.question.turn === 'closed' ? 'Write to reopen this question' : 'Ask a follow-up'"
-                x-model="modal.answer" @input="editAnswer()" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
+                x-model="modal.answer" @input="editAnswer($event.target.value)" @keydown.ctrl.enter.prevent="sendQuestion()" @keydown.meta.enter.prevent="sendQuestion()"></textarea>
       <div id="question-keys" class="small text-secondary mt-1" x-show="canWrite(modal.question)">Enter for a new line · Ctrl+Enter or ⌘+Enter to send</div>
       </div>
       <template x-if="modal.split"><form class="d-flex flex-wrap align-items-center gap-2 mt-2" data-test="split-form" @submit.prevent="confirmSplit()" @keydown.escape.stop.prevent="cancelSplit()">

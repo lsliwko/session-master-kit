@@ -6,7 +6,7 @@ import time
 
 from smk.dashboard import api_core
 from smk.dashboard import api_panels
-from smk.dashboard import metrics_sqlite
+from smk.dashboard import metrics_hourly, metrics_sqlite
 from smk.dashboard import projects_panel
 from smk.dashboard import shared
 from smk.dashboard import snapshot
@@ -39,7 +39,7 @@ _VIEW_OPTIONS = {
 	"sortBy": ("provider", "est_usd", "fresh", "total_in", "sessions",
 	           "bytes", "avg_ms", "queries", "rows", "name"),
 }
-_USAGE_VIEW_OPTIONS = {"range": tuple(row[0] for row in api_core.USAGE_RANGES), "provider": "providers", "mode": ("fresh", "all"), "masterOnly": bool}
+_USAGE_VIEW_OPTIONS = {"range": tuple(row[0] for row in api_core.USAGE_RANGES), "provider": "providers", "mode": ("fresh", "all"), "work": ("all", *metrics_hourly.WORK)}
 _PANEL_VIEW_OPTIONS = {
 	"context": {"subagentsLimit": int, "inboxLimit": int, "showSubagents": bool},
 	"providers": {"showAll": bool, "settingsOpen": bool, "showUsage": bool},
@@ -105,6 +105,9 @@ def _clean_view(settings):
 		rules = {**_VIEW_OPTIONS, **_PANEL_VIEW_OPTIONS.get(panel, {})}
 		if panel in _PROJECT_PANELS:
 			rules["project"] = "digest"
+		if panel == "usage-recent" and isinstance(values, dict) and type(values.get("masterOnly")) is bool:
+			values = dict(values)
+			values.setdefault("work", "master" if values.pop("masterOnly") else "all")
 		return fields(values, path, lambda key, value, child: option(rules.get(key), value, child))
 
 	def panel_ids(value, path):

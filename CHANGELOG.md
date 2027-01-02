@@ -1,5 +1,32 @@
 # Changelog
 
+## 15.18.0 - 2027-01-01
+
+- Queue jobs obey `--only` even without `--why-only` and print a notice that points to `--prefer`.
+- After three memory evictions, a background job runs alone and fails with a master notification if evicted again.
+- Requeued jobs keep their original queue age.
+- Queue planning estimates time remaining for overruns from elapsed time and the job's time limit.
+- Code and document indexing report when another index run holds the database lock.
+- Recurring task recovery recognizes a task completed before the scheduler restarted.
+- Log search builds vectors in the background, resumes interrupted fills, and reports vector coverage.
+- `q-said` records or refuses chat answers using the configured ledger path.
+- `q-said` rejects chat answers sent before a title-only edit.
+- The JetBrains exclusion check resolves `$MODULE_DIR$` from each `.iml` file under `.idea/modules`.
+- Process registry reads reuse validated records while the registry file is unchanged on Unix.
+- Queue views reuse validated records while the queue contents are unchanged.
+- Gemini agents stop on quota exhaustion, report the reset time when available, and retain their work.
+- Use APFS file-sharing flags to allow compression of files held only by local snapshots.
+- Warn in Context when Windows NTFS or Linux Btrfs agent folders lack new-file compression, with a preview and Apply.
+- Group queue dependency suggestions for chain parts, retain per-part decision keys, and exclude planned and inactive-owner dependencies.
+- Check the README introduction against the public repository description in the integration pack.
+- The dashboard replies under load and sweeps waiting commands once a minute.
+- Reuse cached queue metrics and task replays for faster queue and daily plan reads.
+- Add Ignore for Context window warnings and Show again in the panel options.
+- Clear dashboard question drafts when a refresh confirms the answer was saved, even if the save reply arrives late or is lost.
+- Add work filters and token shares to the Token Usage panel.
+- Question replies retry one stale revision for unchanged prompts, confirm new prompts and clear outdated choices.
+- Keep local hook requests and dashboard probes off HTTP proxies.
+
 ## 15.17.0 - 2027-01-01
 
 - Recurring tasks accept a crontab line. The Task Loop panel explains it in words, shows the next three runs and lists the scheduled tasks of the day.

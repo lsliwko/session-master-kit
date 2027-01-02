@@ -10,11 +10,12 @@ from smk.base import timefmt
 from smk.base.errors import KitError
 from smk.dashboard import api_core
 from smk.dashboard import hook_notice
+from smk.dashboard import metrics_hourly
 from smk.dashboard import backup_notice, review_allowance, tool_notice
 from smk.dashboard import questions
 from smk.dashboard import question_search
 from smk.dashboard import render
-from smk.dashboard import shared
+from smk.dashboard import settings, shared
 from smk.dashboard import tasks as task_list
 
 
@@ -44,7 +45,11 @@ def _panel_context(snap, _args):
 	ctx["session_optimization"] = {"warning": advice["warning"], "fence_token": lock["fence_token"]} if advice else None
 	ctx["hook_warnings"] = hook_notice.warnings(master)
 	ctx["tool_hints"] = tool_notice.hints()
+	compress = backup_notice.compression_hint()
+	if compress:
+		ctx["tool_hints"]["items"].append(compress)
 	ctx["exclude_warning"] = backup_notice.warning()
+	ctx["ignored_warnings"] = settings.warning_ignores()
 	ctx["review_allowance"] = review_allowance.warning()
 	return {"master": master, "context": ctx}
 
@@ -455,54 +460,94 @@ def _usage(snap, args):
 	days = {key: d for key, _label, d in api_core.USAGE_RANGES}.get(rng)
 	if days is None:
 		raise api_core.ApiError(400, "bad_request", "range must be one of " + ", ".join(k for k, _l, _d in api_core.USAGE_RANGES))
-	hourly_all = snap.get("token_usage_30d_by_provider") or {}
+	if len(args) > 2:
+		raise api_core.ApiError(400, "bad_request", "usage takes a range and a provider")
+	hourly = snap.get("token_usage_30d_by_provider") or {}
+	quarter = (snap.get("token_usage_24h_15min_by_provider") or {}) if days == 1 else {}
+	weekly = (snap.get("token_usage_7d_by_provider") or {}) if days == 7 else {}
 	order = ["all"] + api_core.registered_providers()
-	available = [p for p in order if p in hourly_all] + sorted(p for p in hourly_all if p not in order and not p.startswith("master:"))
+	providers = {key for key in (hourly.keys() | quarter.keys() | weekly.keys()) if ":" not in key}
+	available = [p for p in order if p in providers] + sorted(providers - set(order))
 	provider = args[1] if len(args) > 1 else "all"
-	master = args[2:3] == ["master"]	# the master sessions only
-	if provider == "*":	# every provider at once: the page switches between them without a request
-		found = {p: _usage(snap, [rng, p] + args[2:3]) for p in available}
-		for usage in found.values():	# by column: the names of the values are not repeated in every bucket
-			usage["series"] = {k: [row[k] for row in usage["series"]] for k in (usage["series"] or [{}])[0]}
-		return {"range": rng, "providers": available, "by_provider": found}
-	if provider not in hourly_all:
+	keys = metrics_hourly.COUNTS
+	axis = _heatmap_axis(hourly.get("all", ()), days)
+	since = time.time() - days * 86400
+	dates = {}
+
+	def shape(key, p):
+		"""The requested range, sharing the clock and the range boundaries across all its work groups."""
+		source = quarter or weekly or hourly
+		rows = source.get(key)
+		empty = rows is None
+		if empty:
+			rows = source.get(p, source.get("all", ()))
+		buckets = rows if quarter else render._rollup_token_buckets(rows, days, exact=bool(weekly), dates=dates)
+		series = {k: [0] * len(buckets) if empty else [b.get(k, 0) for b in buckets] for k in keys}
+		totals = {k: sum(series[k]) for k in keys}
+		series["label"] = [b.get("hour") or "" for b in buckets]
+		series["epoch"] = [b.get("epoch") for b in buckets]
+		heatmap = _heatmap(hourly.get(key, ()), days, axis)
+		return {"totals": totals, "series": series, "heatmap": heatmap}
+
+	def usage(p):
+		"""The provider chart and its public metadata."""
+		return dict(shape(p, p), range=rng, provider=p, providers=available,
+		            bucket="15m" if quarter else ("1h" if days == 1 else "1d"))
+
+	if provider == "*":
+		found = {p: usage(p) for p in available}
+		by_work = {}
+		observed = snap.get("token_usage_unknown") or {}
+		for p in available:
+			groups = by_work[p] = {}
+			for work in metrics_hourly.WORK:
+				key = work + ":" + p
+				unknown = work == "unknown" and any(t >= since for t in observed.get(p, ()))
+				if not unknown and key not in hourly and key not in quarter and key not in weekly:
+					continue
+				part = shape(key, p)
+				if unknown or any(part["totals"].values()) or part["heatmap"]["cells"]:
+					groups[work] = part
+		return {"range": rng, "providers": available, "by_provider": found, "by_work": by_work}
+	if provider not in providers:
 		raise api_core.ApiError(404, "not_found", "no token usage for provider " + provider)
-	key = ("master:" if master else "") + provider
-	hourly = hourly_all.get(key) or []
-	quarter = (snap.get("token_usage_24h_15min_by_provider") or {}).get(key)
-	weekly = (snap.get("token_usage_7d_by_provider") or {}).get(key) if days == 7 else None
-	buckets = quarter if days == 1 and quarter else render._rollup_token_buckets(weekly or hourly, days, exact=bool(weekly))
-	keys = ("input", "cache_creation", "output", "cache_read", "fresh", "requests")
-	series = [dict({k: int(b.get(k) or 0) for k in keys}, label=b.get("hour") or "", epoch=b.get("epoch")) for b in buckets]
-	totals = {k: sum(row[k] for row in series) for k in keys}
-	result = {"range": rng, "provider": provider, "providers": available,
-	          "bucket": "15m" if days == 1 and quarter else ("1h" if days == 1 else "1d"),
-	          "series": series, "totals": totals, "heatmap": _heatmap(hourly, days)}
-	if master:
-		since = time.time() - days * 86400
-		result["unknown_runs"] = sum(stamp >= since for stamp in (snap.get("token_usage_unknown") or {}).get(provider) or ())
+	result = usage(provider)
+	names = tuple(result["series"])
+	result["series"] = [dict(zip(names, values)) for values in zip(*result["series"].values())]
 	return result
 
 
-def _heatmap(hourly, days):
-	"""Hour-of-day table: rows = days (newest first; "last 24 h" for one day), cells [hour, row, fresh, all, requests]."""
-	rows = [b for b in hourly if b.get("epoch") is not None]
+def _heatmap_axis(hourly, days):
+	"""Map bucket offsets to the displayed day and hour once for the whole answer."""
+	groups = {}
 	if days == 1:
-		groups = [("last 24 h", rows[-24:])]
+		groups["last 24 h"] = [(i, time.localtime(row["epoch"]).tm_hour)
+		                       for i, row in enumerate(hourly) if row.get("epoch") is not None][-24:]
 	else:
-		by_day = {}
-		for b in rows:
-			by_day.setdefault(timefmt.format_local(b["epoch"], "%Y-%m-%d"), []).append(b)
-		groups = [(time.strftime("%Y-%m-%d", time.localtime(by_day[k][0]["epoch"])), by_day[k]) for k in sorted(by_day)[-int(days):][::-1]]
+		for i, row in enumerate(hourly):
+			if row.get("epoch") is not None:
+				local = time.localtime(row["epoch"])
+				groups.setdefault(time.strftime("%Y-%m-%d", local), []).append((i, local.tm_hour))
+	return [(label, groups[label]) for label in sorted(groups)[-int(days):][::-1]]
+
+
+def _heatmap(hourly, days, axis=None):
+	"""Hour-of-day table: rows are days and cells are [hour, row, fresh, all, requests]."""
+	axis = _heatmap_axis(hourly, days) if axis is None else axis
 	labels, cells = [], []
-	for row_index, (label, group) in enumerate(groups):
+	for row_index, (label, group) in enumerate(axis):
 		labels.append(label)
+		if not hourly:
+			continue
 		per_hour = {}
-		for b in group:
-			cell = per_hour.setdefault(time.localtime(b["epoch"]).tm_hour, [0, 0, 0])
-			fresh = int(b.get("input") or 0) + int(b.get("cache_creation") or 0) + int(b.get("output") or 0)
-			cell[0] += fresh
-			cell[1] += fresh + int(b.get("cache_read") or 0)
-			cell[2] += int(b.get("requests") or 0)
+		for offset, hour in group:
+			b = hourly[offset]
+			fresh = (b.get("input") or 0) + (b.get("cache_creation") or 0) + (b.get("output") or 0)
+			all_tokens = fresh + (b.get("cache_read") or 0)
+			if all_tokens or b.get("requests"):
+				cell = per_hour.setdefault(hour, [0, 0, 0])
+				cell[0] += fresh
+				cell[1] += all_tokens
+				cell[2] += b.get("requests") or 0
 		cells.extend([hour, row_index] + per_hour[hour] for hour in sorted(per_hour) if per_hour[hour][1] > 0)
 	return {"rows": labels, "cells": cells}

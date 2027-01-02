@@ -319,6 +319,18 @@ class UsageProbe(Env):
 		self.rc = 0
 		self.raises = None
 
+	def test_a_quota_stop_is_not_unfinished(self):
+		"""An `agy` run which ends on the quota is reported as a quota stop with its reset, without a continuation."""
+		reply = {"conversation_id": "c1", "status": "ERROR", "response": "part", "error": "Individual quota reached. Resets in 1h 30m 5s."}
+		args = [sys.executable, "-c", "import sys; print(%r); sys.exit(3)" % json.dumps(reply)]
+		work = Path(tempfile.mkdtemp(dir=TMP))
+		err = io.StringIO()
+		with contextlib.redirect_stderr(err):
+			rc, _, stats = G.run_agent(args, work, dict(os.environ), work / "prompt.md", work / "report.md", work / "agy.log",
+					str(work / "status.md"), "code", None, lambda **k: None, time.monotonic() + 30, lambda _: None, lambda: None)
+		self.assertEqual((rc, stats["status"], stats["continued"]), (3, "QUOTA", 0))
+		self.assertIn("quota stop, not a crash (resets in 1h 30m 5s)", err.getvalue())
+
 	def run_probe(self, now=NOW, **kw):
 		"""Call the probe with subprocess.run faked."""
 		def fake_run(argv, **k):

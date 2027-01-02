@@ -185,9 +185,10 @@ def get_panel(_ctx, _query, spec):
 
 
 def get_usage(_ctx, query):
-	"""Token usage of ?range=24h|7d|14d|30d&provider=all|<provider id>[&master=1: the master sessions only]."""
-	return api_panels._usage(_scope(api_core._snapshot({"usage"}), query, {"usage"}), [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]]
-	                         + (["master"] if query.get("master", [""])[0] == "1" else []))
+	if "master" in query:
+		raise api_core.ApiError(400, "bad_request", "usage takes a range and a provider")
+	return api_panels._usage(_scope(api_core._snapshot({"usage"}), query, {"usage"}),
+	                         [query.get("range", ["24h"])[0], query.get("provider", ["all"])[0]])
 
 
 def _find_task(snap, tid):

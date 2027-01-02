@@ -8,11 +8,11 @@
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-64748b)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-4f46e5)](LICENSE)
 
-**Version 15.17.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
+**Version 15.18.0** · [Technical Report (arXiv)](https://arxiv.org/abs/2612.39690) · [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results) · [Manual](INSTRUCTIONS.md)
 
 </div>
 
-Session Master Kit coordinates AI coding agents across repositories. One session assigns work and reviews changes, while a shared task history preserves open questions and decisions when you switch sessions or providers.
+Zero-dependency orchestrator for multi-agent coding with Claude Code, Codex, Gemini, Cursor, Copilot and Ollama. Runs your local CLIs on subscription allowances, not paid API calls. Master-session lock, agent registry, task/question ledger, local code/doc search, token/cost dashboard, project rules via hooks. macOS, Linux, Windows. Python 3.12+
 
 <img src="docs/dashboard-overview.png" alt="Dashboard: open questions, open tasks, context window with sub-agents, and token usage" width="100%">
 
@@ -20,6 +20,7 @@ Session Master Kit coordinates AI coding agents across repositories. One session
 
 ## Features
 
+- **Subscription allowances first.** Agents run through your installed command-line tools, such as Claude Code or Codex, and use your subscription allowance instead of paid API calls. For heavy use this is the main cost saver.
 - **Workload orchestration.** Give each agent a written brief, project rules and a separate working copy.
 - **Joint reviews.** Combine changes in a shared copy and test how they work together.
 - **Decision tracking.** Link a task to a question and hold it until you answer, on the dashboard or in chat.
@@ -72,6 +73,8 @@ Suppose you want to add CSV export to a report.
 | 20 lookups in the code, `grep` and `code-search.py` | 18k | 7k | 61 % |
 
 Measured on one large project, with 537 agents before version 9.1.0 and 342 after, cache reads included. Document search found 19 of 20 rules, code search 20 of 20 places ([full table](https://github.com/lsliwko/session-master-kit/blob/v10.2.0/README.md#measured-token-savings)).
+
+In one measured week the master session used about 13 % of the new tokens, or 21 % with cache reads. Sub-agents used the rest.
 
 Use the [benchmark scripts](benchmark/README.md) to measure token use on your own workload.
 

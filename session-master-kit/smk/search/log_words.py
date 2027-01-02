@@ -205,7 +205,7 @@ def quiet():
 	return load_now() < log_config.current().max_load / 2 and free is not None and free >= 25 and not paused()
 
 
-def embedder():
+def embedder(deadline=0):
 	"""embed(texts, last) through the kit's helper, on a local address only; keep_alive 0 unloads at the end."""
 	from smk.search import helper_llm
 	s = log_config.current()
@@ -213,7 +213,10 @@ def embedder():
 	log_config.check_local(helper_llm.base_url(cfg))
 
 	def embed(texts, last=False):
-		return helper_llm.embed(dict(cfg, keep_alive=0 if last else "30s"), texts, s.model, timeout=300)
+		left = min(300, deadline - time.time()) if deadline else 300
+		if left <= 0:
+			raise Stop("embedding time limit reached")
+		return helper_llm.embed(dict(cfg, keep_alive=0 if last else "30s"), texts, s.model, timeout=left)
 
 	return embed
 
@@ -225,24 +228,27 @@ def unit(v):
 
 
 def embed_missing(c, embed, deadline=0, check=True):
-	"""Embed eligible words which have no vector; returns how many were added."""
+	"""Embed eligible words which have no vector; return (number added, whether the fill finished)."""
 	have = {w for w, in c.execute("select w from vec where model=?", (log_config.current().model,))}
 	todo = [w for w in eligible(c) if w not in have]
 	done = 0
 	for i in range(0, len(todo), EMB_BATCH):
 		free = free_memory() if check else None
-		if (deadline and time.time() > deadline) or (check and (paused() or (free is not None and free < 25))):
-			embed(["stop"], last=True)  # stopped early: unload
-			break
+		if deadline and time.time() >= deadline:
+			return done, False
+		if check and (paused() or (free is not None and free < 25)):
+			if done:
+				embed(["stop"], last=True)  # stopped early: unload
+			return done, False
 		part = todo[i:i + EMB_BATCH]
 		vectors = embed(part, last=i + EMB_BATCH >= len(todo))
 		with Write(c):
 			c.executemany("insert or replace into vec values(?,?,?)", [(w, log_config.current().model, unit(v).tobytes()) for w, v in zip(part, vectors)])
 		done += len(part)
-	return done
+	return done, True
 
 
-def neighbours(c):
+def neighbours(c, deadline=0):
 	"""The nearest words by cosine for every word with a vector. Sign bits preselect, the full vectors rank."""
 	words, vecs = [], []
 	for w, v in c.execute("select w, v from vec where model=?", (log_config.current().model,)):
@@ -253,6 +259,8 @@ def neighbours(c):
 	count = getattr(int, "bit_count", lambda n: bin(n).count("1"))
 	lists = {}
 	for a, w in enumerate(words):
+		if deadline and time.time() >= deadline:
+			raise Stop("embedding time limit reached")
 		far = [count(bits[a] ^ y) for y in bits]
 		near = sorted(range(len(words)), key=far.__getitem__)[:200]
 		best = sorted(((dot(vecs[a], vecs[b]), words[b]) for b in near if b != a and not same(w, words[b])), reverse=True)[:KEEP]
@@ -260,39 +268,42 @@ def neighbours(c):
 	return lists
 
 
-def build_embedded(c, embed=None, deadline=0, check=True):
+def build_embedded(c, embed=None, deadline=0, check=True, daily=False):
 	"""New vectors and the lists they change; (words embedded, seconds for the lists)."""
 	model = log_config.current().model
 	had = meta(c, "emb_model") == model and c.execute("select 1 from related where src='emb' limit 1").fetchone()
-	done = embed_missing(c, embed or embedder(), deadline, check)
+	done, complete = embed_missing(c, embed or embedder(deadline), deadline, check)
+	if daily and not complete:
+		return done, 0
 	t = time.time()
-	if done or not had:
-		save_lists(c, "emb", neighbours(c))
+	if daily or done or not had:
+		lists = neighbours(c, deadline if daily else 0)
+		save_lists(c, "emb", lists)
 		with Write(c):
 			put_meta(c, "emb_model", model)
+			if daily and lists:
+				put_meta(c, "emb_at", time.time())
 	return done, time.time() - t
 
 
 def daily_embed(c, deadline):
-	"""In the background step: only the missing words, at most once a day, on a quiet Mac, after a first full `lists` run."""
-	if "emb" not in sources() or time.time() - float(meta(c, "emb_at", 0)) < DAY:
+	"""On a quiet machine, fill missing vectors; wait a day after a completed fill."""
+	if ("emb" not in sources() or deadline <= time.time() or
+	    (meta(c, "emb_model") == log_config.current().model and time.time() - float(meta(c, "emb_at", 0)) < DAY) or not quiet()):
 		return
-	if not c.execute("select 1 from vec limit 1").fetchone() or not quiet():
-		return
-	with Write(c):
-		put_meta(c, "emb_at", time.time())
 	try:
-		build_embedded(c, deadline=deadline)
+		build_embedded(c, deadline=deadline, daily=True)
 	except Exception:  # Ollama off: the words stay without a list
 		pass
 
 
-def refresh_lists(c, step):
+def refresh_lists(c, step, deadline=0):
 	count_words(c)
 	if time.time() - float(meta(c, "co_at", 0)) > DAY:
 		build_counted(c)
 	if step:
-		daily_embed(c, time.time() + 30)
+		limit = time.time() + 30
+		daily_embed(c, min(limit, deadline) if deadline else limit)
 
 
 # ---- the word groups: the file log_search.groups_file is the source, the table kw is its copy

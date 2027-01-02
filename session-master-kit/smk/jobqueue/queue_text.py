@@ -11,6 +11,7 @@ from smk.base import platform_compat as PC, versions
 
 _ON = [False]
 _READ = [None]	# (digest of the file's bytes, the parsed queue as marshal bytes)
+_READY = [None]	# (path, exact bytes, prepared queue as marshal bytes)
 _JOBS = {}	# job id -> (digest of the job, its JSON text)
 FINAL = ("done", "reported", "failed", "cancelled")
 _PLAIN = (str, int, float, bool, type(None))
@@ -28,6 +29,7 @@ def kept():
 def drop():
 	"""Forget all that was kept."""
 	_ON[0], _READ[0] = False, None
+	_READY[0] = None
 	_JOBS.clear()
 
 
@@ -81,9 +83,27 @@ def _plain(value):
 
 
 def load(name, prepared):
-	"""PREPARED(the queue of the file NAME), None without one. The bytes are read each time and parsed only when they changed."""
-	status, state, _ = PC.state_files().load_json(name, dict, decode)
-	return prepared(state) if status == "ok" and isinstance(state.get("jobs"), list) else None
+	"""Prepare the service's read-only view once per exact file content. Writes still validate both sides."""
+	raw, reused = None, False
+
+	def read(content):
+		nonlocal raw, reused
+		raw = content
+		last = _READY[0]
+		if last and last[:2] == (name, raw):
+			reused = True
+			return marshal.loads(last[2])
+		return decode(raw)
+
+	status, state, _ = PC.state_files().load_json(name, dict, read if _ON[0] else decode)
+	if status != "ok" or not isinstance(state.get("jobs"), list):
+		return None
+	if reused:
+		return state
+	state = prepared(state)
+	if raw is not None:
+		_READY[0] = name, raw, marshal.dumps(state, 2)
+	return state
 
 
 def written(name, state, text):

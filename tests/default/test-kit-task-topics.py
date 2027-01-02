@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -91,9 +92,9 @@ class TaskTopics(unittest.TestCase):
 	def test_dates_and_special_conditions(self):
 		"""The heat map labels days year-month-day; the dynamic notices are marked as special conditions."""
 		root = Path(F.SRC) / "session-master-kit"
-		source = (root / "smk/dashboard/api_panels.py").read_text(encoding="utf-8")
-		heatmap = source[source.index("def _heatmap("):]
-		self.assertEqual(re.findall(r'strftime\("([^"]+)", time\.localtime', heatmap), ["%Y-%m-%d"])
+		panels = importlib.import_module("smk.dashboard.api_panels")
+		noon = datetime(2026, 12, 14, 12).timestamp()
+		self.assertEqual(panels._heatmap([{"epoch": noon}], 7)["rows"], ["2026-12-14"])
 		page = (root / "assets/v2/index.html").read_text(encoding="utf-8")
 		start = page.index('data-nudges="special"')
 		self.assertIn("special conditions", page[start:page.index("</section>", start)].lower())

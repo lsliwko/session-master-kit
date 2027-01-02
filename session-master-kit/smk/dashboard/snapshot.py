@@ -102,11 +102,12 @@ def project_snapshot(snapshot, key, panels=None, name=None):
 		request_windows, rolling, unknown = {}, {}, {}
 		if wants("usage"):
 			# the masters are found in the rows of every project: an agent of this project may have a parent that is not in it
+			roles = metrics_hourly._roles(snapshot.get("_stats_rows", ()))
 			_, hourly = metrics_hourly._collect_hourly_tokens_24h(stats, window_days=30, usage_events=native, project_id=key, owners=owners,
 			                                      request_windows=request_windows, rolling_series=rolling, unknown=unknown,
-			                                      roles=metrics_hourly._roles(snapshot.get("_stats_rows", ())))
-			report = metrics_hourly._project_windows(parts, pricing, key, request_windows, now=rolling.get("now"))
-		if wants("usage"):
+			                                      roles=roles)
+			report = metrics_hourly._project_windows(parts, pricing, key, request_windows, now=rolling.get("now"),
+			                                      work_for=lambda row: metrics_hourly._ledger_work(roles, row))
 			for field, series in (
 				("token_usage_30d_by_provider", hourly),
 				("token_usage_24h_15min_by_provider", metrics_hourly._chart_with_ledger(rolling, "24h", report["ledger_fallback"])),
@@ -114,8 +115,9 @@ def project_snapshot(snapshot, key, panels=None, name=None):
 			):
 				view[field] = dict(series)
 				# A provider picked in All can have no requests in this project.
-				for provider in (snapshot.get(field, {}).keys() - view[field].keys()) if "all" in series else ():
-					view[field][provider] = [{k: v if k in ("epoch", "hour", "iso") else 0 for k, v in b.items()} for b in series["all"]]
+				missing = {p for p in snapshot.get(field, {}).keys() - view[field].keys() if ":" not in p}
+				empty = [{k: v if k in ("epoch", "hour", "iso") else 0 for k, v in b.items()} for b in series.get("all", ())]
+				view[field].update(dict.fromkeys(missing, empty))
 			view["token_usage_unknown"] = metrics_hourly._unknown_runs(unknown, report["ledger_fallback"])
 	return view
 
@@ -206,9 +208,10 @@ def _collect_snapshot(live=None, parts=None):
 			shared.P.mark_unpriced(bp, shared.P.unpriced(r, pricing))
 		result["by_provider"] = by_provider
 	context_rows, request_windows, rolling, unknown = [], {}, {}, {}
+	roles = metrics_hourly._roles(stats_rows) if "hourly" in work else None
 	token_usage_30d_all, token_usage_30d_by_prov = metrics_hourly._collect_hourly_tokens_24h(
 		stats_rows, window_days=30, agent_rows=context_rows, usage_events=usage_events, request_windows=request_windows,
-		rolling_series=rolling, unknown=unknown) if "hourly" in work else ([], {})
+		rolling_series=rolling, unknown=unknown, roles=roles) if "hourly" in work else ([], {})
 	as_of = rolling.get("now")
 	# Without the full gauges the quick ones of the live part stand in, so that every snapshot holds the live part.
 	known = list((metrics_usage_rows._HOURLY_CACHE.get(30) or {}).get("agents") or [])
@@ -218,11 +221,12 @@ def _collect_snapshot(live=None, parts=None):
 
 	def window_breakdowns():
 		"""Use the same project links when deduplicating in the combined and filtered views."""
+		work_for = lambda row: metrics_hourly._ledger_work(roles, row)
 		if shared.M.PROJECTS:
 			links, _, _ = metrics_hourly._project_usage(stats_rows, usage_events)
-			return metrics_hourly._project_windows(links, pricing, request_windows=request_windows, now=as_of)
+			return metrics_hourly._project_windows(links, pricing, request_windows=request_windows, now=as_of, work_for=work_for)
 		return metrics_windows._collect_window_breakdowns(metrics_windows._with_request_windows(stats_rows, request_windows, as_of)
-		                                  + metrics_hourly._native_runs(usage_events, pricing, now=as_of), now=as_of)
+		                                  + metrics_hourly._native_runs(usage_events, pricing, now=as_of), now=as_of, work_for=work_for)
 
 	usage_reports = {}
 	if "windows" in work:
@@ -230,14 +234,14 @@ def _collect_snapshot(live=None, parts=None):
 		usage_reports = snapshot_cache._cached_part("window_breakdowns", (
 			snapshot_cache._file_sig(os.path.join(shared.M.STATE_DIR, "session-stats.jsonl"), shared.M.LEDGER, shared.ledger.ledger_path(), shared.M.PROCS, shared.M.LOCK,
 			          os.path.join(shared.M.STATE, "agent-runs.jsonl"), os.path.join(shared.M.STATE, "codex-runs.jsonl")), hash(usage_events), int(time.time() // 60),
-			repr(request_windows), as_of,
+			repr(request_windows), as_of, roles.get("kind_settings"),
 			json.dumps([shared.M.CONFIG.get("pricing"), shared.M.CONFIG.get("task_category_hints")], sort_keys=True, default=str)),
 			window_breakdowns)
 		result.update({
 			"usage_windows": {key: dict(value) for key, value in usage_reports["windows"].items()},
 			"hourly_tokens_24h": token_usage_30d_all[-24:],
 			"hourly_tokens_24h_by_provider": {prov: buckets[-24:] for prov, buckets in token_usage_30d_by_prov.items()
-			                                  if not prov.startswith(metrics_hourly.MASTER)},
+			                                  if ":" not in prov},
 			"token_usage_30d_by_provider": token_usage_30d_by_prov,
 			"token_usage_24h_15min_by_provider": metrics_hourly._chart_with_ledger(rolling, "24h", usage_reports["ledger_fallback"]),
 			"token_usage_7d_by_provider": metrics_hourly._chart_with_ledger(rolling, "7d", usage_reports["ledger_fallback"]),

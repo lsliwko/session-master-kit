@@ -567,7 +567,8 @@ def running_processes(target, dry=True):
 			print("WARNING: Stop the dashboard and all older writers before saving any version 3 data. Restart them with the updated kit.", file=sys.stderr)
 			try:
 				import urllib.request
-				with urllib.request.urlopen("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as r:
+				opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+				with opener.open("http://127.0.0.1:%d/api/v2/meta" % port, timeout=3) as r:
 					ver = _version_tuple(json.loads(r.read().decode("utf-8"))["data"].get("kit_version"))
 			except Exception:
 				ver = None

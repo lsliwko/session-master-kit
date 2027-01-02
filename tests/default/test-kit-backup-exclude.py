@@ -330,6 +330,35 @@ for label, setup in (("all hints off", False), ("ignored", {"ignore": ["smk-excl
 	fresh("darwin", "tmutil", "mdfind")
 	config["tool_hints"] = setup
 	ok(settled() is None and send(preview)[0] == 409 and log.read_text() == "" and posts == [], label)
+# Compression: one Apply flow with simulated NTFS and Btrfs answers.
+from unittest.mock import patch
+from smk.dashboard import compression_notice
+
+agents = smk / "agents"
+agents.mkdir()
+with patch.object(compression_notice, "_btrfs_flags", return_value=({"compress-force=zstd"}, 0x400)):
+	ok(compression_notice._linux(str(agents), "btrfs") == ("", []), "Btrfs forced compression offers no Apply")
+for platform, command in (("win32", ["compact", "/c", str(agents)]),
+                          ("linux", ["btrfs", "property", "set", str(agents), "compression", "zstd"])):
+	fresh(platform)
+	calls = []
+	with patch.object(compression_notice, "PLATFORM", platform), \
+	        patch.object(compression_notice, "_ntfs", lambda path: bool(calls)), \
+	        patch.object(compression_notice, "_compact", lambda: "compact"), \
+	        patch.object(compression_notice, "_btrfs_flags", lambda path: (set(), 0)), \
+	        patch.object(compression_notice.shutil, "which", lambda name, **kw: name), \
+	        patch.object(backup_index, "output", lambda argv: (0, "compression=zstd" if calls else "")), \
+	        patch.object(tool_notice, "_run", lambda argv, path: (calls.append(argv) or 0, "")):
+		backup_notice.compression_hint()
+		backup_notice.wait(150)
+		hint = backup_notice.compression_hint()
+		status, plan = send(preview, tool="smk-compress")
+		ok(hint and hint["apply"] and status == 200 and plan["command"] == " ".join(command) and not calls, platform + ": preview only", plan)
+		ok(send(apply, tool="smk-compress", token=plan["token"])[0] == 200, platform + ": Apply")
+		backup_notice.wait(150)
+		last = send(preview, tool="smk-compress")[1]["last"]
+		ok(calls == [command] and last["exit_code"] == 0 and not backup_notice.compression_hint(), platform + ": exact command and checked again", last)
+
 fresh("darwin", "tmutil", "mdfind")
 os.environ["SMK_NO_TOOL_HINTS"] = "1"
 ok(settled() is None and log.read_text() == "", "off in tests and headless runs")

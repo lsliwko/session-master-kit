@@ -119,14 +119,9 @@ def machines(runners, state, seen, cfg, now=None):
 	return rows
 
 
-def hard(job):
-	"""True when --only binds: it gives a reason, or it names a place no machine can stand in for (agent jobs)."""
-	return bool(job.get("only_why")) or any(n.startswith("@") for n in job["only"])
-
-
 def soft(job):
-	"""The machines the job would like: --prefer, and --only that gives no reason."""
-	return job.get("prefer") or ([] if hard(job) else job["only"])
+	"""The machines the job would like: --prefer."""
+	return job.get("prefer") or []
 
 
 def on(job, m):
@@ -170,7 +165,7 @@ def _fit(job, m, disk_heavy):
 def why_never(job, m, pins=True):
 	"""Why the machine M may never run JOB, or None. PINS False: --only and --not are left aside."""
 	r = m["_runner"]
-	if pins and job["only"] and hard(job) and m["name"] not in job["only"]:
+	if pins and job["only"] and m["name"] not in job["only"]:
 		return "not named by --only"
 	if pins and m["name"] in job["not"]:
 		return "excluded by --not"
@@ -208,6 +203,8 @@ def _no_room(job, m, cfg):
 	r = m["_runner"]
 	if job.get("full") and job["full"].get(m["name"], 0) > time.time():
 		return "disk", "its folder did not fit there, asked again after %d minutes" % (FULL_SECONDS / 60)
+	if any(j.get("quiet_only") for j in m["_held"] + m["_background"]):
+		return "quiet", "a background job runs alone"
 	if job.get("quiet_only") and (m["_held"] or m["_background"]):
 		return "memory", "ended for memory %d times: waits until nothing else runs there" % job.get("evictions", 0)
 	if job.get("disk") == "heavy":
@@ -251,6 +248,15 @@ def _kept(state, job, m, now, seconds):
 	return "keeps a place for the next test of %s" % row["agent"] if full else None
 
 
+def _busy_end(job, seconds, now):
+	"""Estimated end of a running job. An overrun gets a quarter of its elapsed time, up to its time limit."""
+	start = job.get("started_ts") or now
+	end = start + seconds
+	if end > now:
+		return max(now + 60, end)
+	return min(now + max(60, (now - start) / 4), max(now, start + (job.get("minutes") or 60) * 60))
+
+
 def _empties(m, history, speeds, now):
 	"""When all running jobs of M have ended; None when that hangs on a held place, whose work runs outside and has no known end."""
 	when = now
@@ -259,7 +265,7 @@ def _empties(m, history, speeds, now):
 		end = (j.get("started_ts") or now) + seconds
 		if j.get("argv", [])[:2] == ["env", "QUEUE_HOLD=1"] and not (real and end > now):
 			return None
-		when = max(when, end, now + 60)
+		when = max(when, _busy_end(j, seconds, now))
 	return when
 
 
@@ -449,7 +455,7 @@ def _ordered(waiting, rows, history, speeds, disks, cfg, now, state):
 		table[job["id"]] = pairs
 	busy = {}
 	for m in rows:
-		busy[m["name"]] = [(now, max(now + 60, (j.get("started_ts") or now) + estimate.estimate(history, j, m["name"], speeds)[0]), j["cpus"])
+		busy[m["name"]] = [(now, _busy_end(j, estimate.estimate(history, j, m["name"], speeds)[0], now), j["cpus"])
 		                   for j in m["_held"]]
 	main.sort(key=_group)	# stable: the waiting order within a group
 	sequence, narrowed = search(main, table, busy, now, cfg)

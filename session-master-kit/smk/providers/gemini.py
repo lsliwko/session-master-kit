@@ -282,6 +282,8 @@ class GeminiProvider(Provider):
 					try:
 						check_quota(self.NAME)
 					except ValueError as exc:
+						if type(exc).__name__ == "QuotaRefused":
+							stats["status"] = "QUOTA"
 						print(exc, file=sys.stderr)
 						return 3, observed, stats
 					self.P.write_atomic(str(self.agent_prompt(prompt.parent)), message.encode("utf-8"))
@@ -340,6 +342,13 @@ class GeminiProvider(Provider):
 					                   ("tokens_thinking", "thinking_tokens")):
 						if type(usage.get(field)) is int and usage[field] >= 0:
 							stats[key] = (stats.get(key) or 0) + usage[field]
+				error = str(doc.get("error") or "")
+				if str(doc.get("status")).upper() != "SUCCESS" and re.search(r"(?i)quota (reached|exceeded)|RESOURCE_EXHAUSTED|rate limit", error):
+					stats["status"] = "QUOTA"
+					reset = self._RESET_IN_RE.search(error)
+					duration = reset[0][len("Resets in"):].strip() if reset and any(reset.groups()) else ""
+					print("agy: quota stop, not a crash" + (f" (resets in {duration})" if duration else "") + ", work retained: " + error, file=sys.stderr)
+					return 3, observed, stats
 				if proc.returncode not in (0, 3):
 					stats["status"] = "FAILED"
 					return proc.returncode, observed, stats

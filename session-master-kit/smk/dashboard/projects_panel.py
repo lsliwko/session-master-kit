@@ -177,12 +177,13 @@ def with_git(text, key, value):
 	return text[:start] + projects + text[end:]
 
 
-def _save(path, raw, data, key, value):
-	"""Write VALUE into the settings file PATH, which held RAW = DATA; refuse when anything else would change or the file did."""
-	text = raw.decode("utf-8")
-	changed = with_git(text, key, value)
-	expected = copy.deepcopy(data)
-	(expected if key == "home" else expected["projects"][key])["git"] = value
+def _settings_lock():
+	"""Serialize dashboard edits to project configuration files."""
+	return shared.PC.state_files().locked(os.path.join(shared.M.STATE, "git-setting"), LOCK_WAIT)
+
+
+def _save_config(path, raw, changed, expected):
+	"""Replace a project settings file atomically after checking the edit and the old file."""
 	if config_mod.json5_loads(changed.lstrip("\ufeff")) != expected:
 		raise api_core.ApiError(422, "unprocessable", "Not saved: this value cannot be changed alone. Edit %s by hand." % path)
 	if not os.stat(path).st_mode & stat.S_IWUSR:	# the rename would replace it all the same
@@ -191,6 +192,8 @@ def _save(path, raw, data, key, value):
 
 	def replace(tmp, dest):
 		"""Replace the file only while it is what was read; keep its permission bits."""
+		if os.path.islink(dest):
+			raise api_core.ApiError(409, "conflict", "The settings file became a link. Reload and try again.")
 		with open(dest, "rb") as stream:
 			if stream.read() != raw:
 				raise api_core.ApiError(409, "conflict", "The settings file changed. Reload and try again.")
@@ -198,6 +201,13 @@ def _save(path, raw, data, key, value):
 		PC.replace_atomic(tmp, dest)
 
 	shared.PC.state_files().write_file(path, changed, replace=replace)
+
+
+def _save(path, raw, data, key, value):
+	"""Write VALUE into the git setting of project KEY."""
+	expected = copy.deepcopy(data)
+	(expected if key == "home" else expected["projects"][key])["git"] = value
+	_save_config(path, raw, with_git(raw.decode("utf-8"), key, value), expected)
 
 
 def post_git_setting(ctx, body, handler=None):
@@ -211,7 +221,7 @@ def post_git_setting(ctx, body, handler=None):
 	key = body["project"]
 	state_files = shared.PC.state_files()
 	try:
-		with state_files.locked(os.path.join(shared.M.STATE, "git-setting"), LOCK_WAIT):
+		with _settings_lock():
 			files = _files()
 			entry = next((e for k, _name, folder, e in _entries(_merged(files)) if k == key and folder), None)
 			if entry is None:

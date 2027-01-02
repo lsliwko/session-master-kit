@@ -15,7 +15,7 @@ from smk.jobqueue import waiters
 from smk.session import agent_commands
 from smk.session import home
 
-USAGE = """usage: master.py queue add [--title T] [--task N] [--agent JOB] [--kind K] [--needs TAG,..] [--prefer M,..] [--only M,.. --why-only TEXT] [--not M,..] [--cpus N|--alone] [--mem GB]
+USAGE = """usage: master.py queue add [--title T] [--task N] [--agent JOB] [--kind K] [--needs TAG,..] [--prefer M,..] [--only M,..] [--why-only TEXT] [--not M,..] [--cpus N|--alone] [--mem GB]
                              [--minutes N] [--priority N] [--after ID,..] [--tree DIR] [--out PATH,..] [--retries N] [--wait]
                              [--background | --why-main TEXT] [--disk light|heavy] [--repeatable] [--key NAME] -- COMMAND...
        master.py queue status [--json] | show ID | log ID | wait ID | cancel ID [--give-up] | finish ID CODE | retry ID | first ID
@@ -74,9 +74,6 @@ def add(args):
 		raise ValueError("--cpus and --minutes are above 0, --mem and --retries not below 0")
 	if not (math.isfinite(minutes * 60) and math.isfinite(opt.get("mem", 0))):
 		raise ValueError("--minutes or --mem is too large")
-	# nobody names a last-resort machine as a mere wish: without a reason --only would be moved away from it
-	if opt.get("only") and not opt.get("why-only") and all(r.get("last_resort") for r in runners if r["name"] in opt["only"]):
-		opt["why-only"] = "only a last-resort machine was named"
 	now = time.time()
 	entry = {"title": " ".join((opt.get("title") or " ".join(argv)).split())[:120], "task": opt.get("task"), "agent": opt.get("agent"),
 	         "kind": opt.get("kind"), "needs": opt.get("needs", []), "only": opt.get("only", []), "not": opt.get("not", []),
@@ -135,6 +132,9 @@ def add(args):
 
 	number, note = store.update(change)
 	print("queue job %d added" % number, flush=True)
+	if opt.get("only") and not opt.get("why-only", "").strip():
+		print("--only: this job waits for these machines alone (%s). Use --prefer for a preference."
+		      % ", ".join(opt["only"]), file=sys.stderr)
 	if note:
 		print("queue job %d %s" % (number, note), file=sys.stderr)
 	if not store.service_alive():
@@ -155,7 +155,7 @@ def _why_main(entry, why, kinds):
 
 
 _OPTIONS = ("title", "task", "kind", "needs", "only", "not", "cpus", "mem_gb", "minutes", "priority", "after", "outs", "retries",
-            "class", "disk", "repeatable", "key", "prefer", "only_why", "alone", "why_main")
+            "class", "disk", "repeatable", "key", "prefer", "alone", "why_main")
 
 
 def _same(a, b):
@@ -166,14 +166,13 @@ def _same(a, b):
 
 def _place(job):
 	"""Where JOB may run and, without a tree, the folder it runs in: jobs that differ here do not replace each other."""
-	return (sorted(job["only"]), job.get("only_why"), sorted(job.get("prefer") or ()), sorted(job["not"]), sorted(job["needs"]),
+	return (sorted(job["only"]), sorted(job.get("prefer") or ()), sorted(job["not"]), sorted(job["needs"]),
 	        None if job.get("tree") else job.get("cwd"))
 
 
 def _stands(green, entry, rows, state):
 	"""True when the pass of GREEN answers ENTRY: ENTRY may run on its machine, and what ENTRY follows had succeeded before it started."""
-	if (entry["only"] and green["machine"] not in entry["only"]
-	    or not any(m["name"] == green["machine"] and not plan.why_never(entry, m) for m in rows)):
+	if not any(m["name"] == green["machine"] and not plan.why_never(entry, m) for m in rows):
 		return False
 	for number in entry["after"]:
 		other = store.job(state, number)

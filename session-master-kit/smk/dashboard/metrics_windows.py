@@ -41,7 +41,7 @@ def _with_request_windows(stats_rows, request_windows, now=None):
 	return result
 
 
-def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, now=None):
+def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, now=None, work_for=None):
 	"""Build the daily (24h) and weekly (7d) usage windows, the usage per provider and the ledger rows the charts add."""
 	now = time.time() if now is None else now
 	day_lo, week_lo, hi = now - 86400, now - 7 * 86400, now + 60
@@ -105,7 +105,7 @@ def _collect_window_breakdowns(stats_rows, project_id=None, ledger_rows=None, no
 		if tokens and week_lo <= ts <= now:
 			ledger_fallback.append(dict(start=datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
 			                            model=model, provider=provider or "unknown", input=tokens, requests=0,
-			                            project_id=row.get("project_id", "home")))
+			                            project_id=row.get("project_id", "home"), work=work_for(row) if work_for else "unknown"))
 		for lo, totals, window in ((day_lo, ov_day, "24h"), (week_lo, ov_week, "7d")):
 			if lo <= ts <= now:
 				totals["fresh"] += tokens

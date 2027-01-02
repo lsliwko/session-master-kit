@@ -60,7 +60,7 @@ ok(why(kind="test") == [], "a job of the right kind may run on both")
 ok(why(needs=["docker"], kind="test") == ["b"], "a missing tag refuses the machine")
 ok(why(needs=["linux"], kind="test") == [], "the system is a tag")
 ok(why(only=["b"], only_why="image", kind="test") == ["a"], "--only with a reason")
-ok(why(only=["b"], kind="test") == [], "--only without a reason refuses no machine")
+ok(why(only=["b"], kind="test") == ["a"], "--only also binds without a reason")
 ok(why(**{"not": ["a"]}) == ["a"], "--not")
 ok(why(kind="bench") == ["a", "b"], "only_kinds and never_kinds")
 ok(why(kind="test", cpus=3) == ["b"], "more processors than the machine has")
@@ -345,8 +345,10 @@ with fx.Env(Q) as env:
 			ok(False, "%s %s must be refused" % (name, args))
 		except ValueError:
 			ok(True, "%s %s is refused" % (name, args))
+	age = store.job(store.load(), 1)["waiting_since"]
 	store.action("retry", 1)
-	ok(store.job(store.load(), 1)["state"] == "waiting" and store.job(store.load(), 1)["attempt"] == 2, "retry")
+	retried = store.job(store.load(), 1)
+	ok(retried["state"] == "waiting" and retried["attempt"] == 2 and retried["waiting_since"] == age, "retry keeps queue age")
 
 	# old finished jobs go, with their logs
 	def age(state):

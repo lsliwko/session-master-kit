@@ -11,15 +11,20 @@ from smk.dashboard import shared
 REPOSITORY_URL = "https://github.com/lsliwko/session-master-kit"
 
 
-def _rollup_token_buckets(buckets, days, exact=False):
+def _rollup_token_buckets(buckets, days, exact=False, dates=None):
 	"""Aggregate the trailing hourly buckets into daily bars for longer chart ranges."""
 	window = list(buckets or [])[-int(days) * 24:]
 	if days == 1:
 		return window
 	by_day = {}
-	for b in list(buckets or []):
-		if b.get("epoch") is not None:
-			by_day.setdefault(timefmt.format_local(b["epoch"], "%Y-%m-%d"), []).append(b)
+	dates = {} if dates is None else dates
+	for b in buckets or ():
+		epoch = b.get("epoch")
+		if epoch is not None:
+			date = dates.get(epoch)
+			if date is None:
+				dates[epoch] = date = timefmt.format_local(epoch, "%Y-%m-%d")
+			by_day.setdefault(date, []).append(b)
 	rolled = []
 	for key in (sorted(by_day) if exact else sorted(by_day)[-int(days):]):
 		group = by_day[key]

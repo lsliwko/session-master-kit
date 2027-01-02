@@ -57,7 +57,7 @@ def _plan(master, host):
 		template = json.loads((kit / "templates" / ("hooks.%s.example.json" % provider.hook_template(host))).read_text(encoding="utf-8"))
 		original, data = installer._hook_change(path, _missing(template, rows))
 	except (OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
-		raise Refused("cannot merge %s: %s" % (path, ex)) from ex
+		raise Refused("cannot merge %s: %s. Choose Ignore to hide this warning." % (path, ex)) from ex
 	if data is None:
 		raise Refused("Nothing to add to %s." % path)
 	return root, path, original, data, not any(k in template for k in ("hooks", "session-master"))
@@ -103,7 +103,7 @@ def apply(master, host, token):
 			root, path, original, data, _ = checked()
 			backup = installer._save_hooks(path, original, data)
 	except (OSError, ValueError) as ex:
-		raise Refused(str(ex)) from ex
+		raise Refused("%s. Choose Ignore to hide this warning." % ex) from ex
 	backup = backup and Path(backup)
 	if backup and backup.is_relative_to(root):
 		backup = backup.relative_to(root)

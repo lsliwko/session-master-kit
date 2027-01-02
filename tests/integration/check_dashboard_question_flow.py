@@ -5,6 +5,7 @@ Headless Chrome is driven by a small Node script that evaluates the JavaScript s
 Skips without Node, Chrome or the CDN libraries of the page."""
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -38,7 +39,7 @@ const pending = new Map();
 const send = (method, params = {}) => new Promise(r => { pending.set(++seq, r); ws.send(JSON.stringify({ id: seq, method, params })); });
 try {
   let target;
-  for (const end = Date.now() + 90000; !target && chrome.exitCode === null && Date.now() < end;) {
+  for (const end = Date.now() + 30000; !target && chrome.exitCode === null && Date.now() < end;) {
     await sleep(200);
     try {
       const port = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
@@ -86,11 +87,24 @@ HANDLED = ["Handled", "btn-outline-secondary", False]
 class Page:
 	def __init__(self, process):
 		self.process = process
+		self.output = bytearray()
 
-	def js(self, expression):
+	def read(self, what, seconds=30):
+		fd = self.process.stdout.fileno()
+		end = time.monotonic() + seconds
+		while b"\n" not in self.output:
+			left = end - time.monotonic()
+			assert left > 0 and select.select([fd], [], [], left)[0], f"browser timed out while {what}"
+			data = os.read(fd, 65536)
+			assert data, f"browser driver closed while {what}"
+			self.output.extend(data)
+		line, _, self.output = self.output.partition(b"\n")
+		return line
+
+	def js(self, expression, what=None, seconds=30):
 		self.process.stdin.write((json.dumps(expression) + "\n").encode())
 		self.process.stdin.flush()
-		answer = json.loads(self.process.stdout.readline())
+		answer = json.loads(self.read(what or f"evaluating {str(expression)[:120]}", seconds))
 		assert "error" not in answer, answer["error"]
 		return answer["value"]
 
@@ -98,19 +112,20 @@ class Page:
 		"""Show the page on a screen of this size."""
 		self.js({"method": "Emulation.setDeviceMetricsOverride", "params": {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}})
 
-	def wait(self, what, expression, expected, seconds=150):
+	def wait(self, what, expression, expected, seconds=30):
 		"""Poll EXPRESSION until it gives EXPECTED."""
-		end = time.time() + seconds
+		end = time.monotonic() + seconds
 		while True:
-			value = self.js(expression)
+			value = self.js(expression, what, max(0, end - time.monotonic()))
 			if value == expected:
 				return
-			assert time.time() < end, "%s: expected %s, got %s" % (what, expected, value)
-			time.sleep(0.2)
+			left = end - time.monotonic()
+			assert left > 0, f"{what}: expected {expected}, got {value}"
+			time.sleep(min(0.2, left))
 
 
 def _walk(page, f):
-	page.wait("page ready", f"!!window.Alpine && !!{VIEW}.panels && !!{PANEL}", True, 150)
+	page.wait("page ready", f"!!window.Alpine && !!{VIEW}.panels && !!{PANEL}", True)
 
 	def ask(text):
 		return int(f.ask(text, "home")[1].splitlines()[-1].split()[0].lstrip("Q"))
@@ -309,11 +324,114 @@ def _master_question(page, f):
 	page.wait("closed by the master", row(n), [])
 	_open(page, n)
 	page.wait("write box of a closed master question", "!!document.querySelector('#dlg.show textarea[aria-label=Message]')?.offsetParent", True)
-	_send(page, "Why that?")
-	page.wait("dialog stays with the follow-up", SHOWN + ".slice(-1)[0]", "Why")
+	# Intercept the response after the real write commits.
+	results = []
+	for fault, theme, message in (("delay", "light", "Why that?"), ("network", "dark", "What else?"), ("503", "dark", "Any details?")):
+		page.js(f"{VIEW}.toasts.filter(t => t.text === 'Q{n} saved').forEach(t => {VIEW}.dismissToast(t.id))")
+		page.js(f"""(() => {{ const fetch = window.fetch, fault = '{fault}';
+			const held = new Promise(r => window.releaseQuestionReply = r);
+			document.documentElement.dataset.bsTheme = '{theme}';
+			window.questionCommitted = false;
+			window.fetch = async (url, init) => {{
+				const reply = await fetch(url, init);
+				if (init?.method !== 'POST' || !url.endsWith('/questions/{n}/followup')) return reply;
+				window.fetch = fetch;
+				window.questionCommitted = reply.ok;
+				if (fault === 'network') {{
+					window.fetch = (url, init) => {{
+						if (init?.method !== 'GET' || !url.endsWith('/questions/{n}')) return fetch(url, init);
+						window.fetch = fetch;
+						return Promise.reject(new TypeError('Connection closed'));
+					}};
+					throw new TypeError('Connection closed');
+				}}
+				if (fault === '503') return new Response(JSON.stringify({{error: {{code: 'unavailable'}}}}), {{status: 503}});
+				await held;
+				return reply;
+			}}; }})()""")
+		_send(page, message)
+		page.wait("follow-up committed", "window.questionCommitted", True, 20)
+		if fault != "delay":
+			page.wait("failed reply settled", f"!{VIEW}.busy", True, 20)
+		page.js(f"{VIEW}.refreshQuestion(true)")
+		results.append(page.js(f"""(() => {{ const v = {VIEW}; return [v.modal.answer, v.modal.error,
+			v.modal.question.messages.filter(m => m.side === 'author' && m.text === {json.dumps(message)}).length,
+			v.toasts.some(t => t.kind === 'success' && t.text === 'Q{n} saved')]; }})()"""))
+		page.js(f"{VIEW}.sendQuestion()")  # A repeated send cannot add another copy.
+		page.js("window.releaseQuestionReply()")
+		page.wait("send settled", f"!{VIEW}.busy", True, 20)
+		page.wait("one saved copy", f"{VIEW}.modal.question.messages.filter(m => m.text === {json.dumps(message)}).length", 1, 10)
+	page.js(f"document.documentElement.dataset.bsTheme = {VIEW}.theme")
+	assert results == [["", "", 1, True]] * 3, f"delayed and lost reply: {results}"
 	page.wait("waiting after the follow-up", STATE, ["Waiting for master", True, False])
-	_close(page)
+	edit = "(t => { t.value = %s; t.dispatchEvent(new Event('input')); })(document.querySelector('#dlg.show textarea[aria-label=Message]'))"
+	page.js(edit % json.dumps("My next draft"))
 	cli("q-reply", str(n), "Because it is shorter.")
+	page.js(f"{VIEW}.refreshQuestion(true)")
+	page.wait("master reply keeps the draft", f"{VIEW}.modal.answer", "My next draft", 10)
+	hold_followup = f"""(() => {{ const fetch = window.fetch;
+		window.questionSends = [];
+		window.releaseStaleSend = null;
+		window.fetch = async (url, init) => {{
+			if (init?.method !== 'POST' || !url.endsWith('/questions/{n}/followup')) return fetch(url, init);
+			if (!window.questionSends.length) await new Promise(r => window.releaseStaleSend = r);
+			const reply = await fetch(url, init);
+			window.questionSends.push(reply.ok ? 'saved' : reply.status);
+			if (reply.ok) window.fetch = fetch;
+			return reply;
+		}}; }})()"""
+	page.js(hold_followup)
+	page.js("(document.querySelector('#dlg.show .modal-footer .btn-primary').click(), true)")
+	page.wait("draft sends without being edited", "!!window.releaseStaleSend", True, 10)
+	cli("q-write", str(n), "--no-answer-needed", "The details changed while you were typing.")
+	page.js("window.releaseStaleSend()")
+	page.wait("one retry after a stale revision", "window.questionSends", [409, "saved"], 20)
+	page.wait("the original draft is saved once", f"[{VIEW}.modal.answer, {VIEW}.modal.question.messages.filter(m => m.text === 'My next draft').length]", ["", 1], 20)
+	note = "New question above. Press Send again to send your text as your answer."
+	offer = "Draft before offered choices"
+	page.js(edit % json.dumps(offer))
+	page.js(hold_followup)
+	page.js("(document.querySelector('#dlg.show .modal-footer .btn-primary').click(), true)")
+	page.wait("follow-up reaches the wire before the offer", "!!window.releaseStaleSend", True, 10)
+	cli("q-reply", str(n), "Choose a format:\n(a) Brief\n(b) Detailed")
+	page.js("window.releaseStaleSend()")
+	page.wait("offered choices block an automatic retry",
+	          f"[{VIEW}.modal.question.open, {VIEW}.modal.error, {VIEW}.modal.answer, window.questionSends]",
+	          [False, note, offer, [409]], 20)
+	page.js(f"{VIEW}.sendQuestion()")
+	page.wait("confirmation sends the original follow-up", "window.questionSends", [409, "saved"], 20)
+	page.wait("confirmed follow-up clears the draft", f"{VIEW}.modal.answer", "", 20)
+	page.js(edit % json.dumps("A draft for the prior question"))
+	cli("q-reply", str(n), "--ask", "Which detail? (a) one (b) two")
+	cli("q-write", str(n), "--note", "A trailing notice.")
+	page.js(f"{VIEW}.refreshQuestion(true)")
+	page.wait("new prompt displayed", f"{VIEW}.modal.question.open", True, 10)
+	edited = "A draft for the prior question, revised"
+	page.js(edit % json.dumps(edited))
+	page.wait("typing preserves the new prompt warning", f"{VIEW}.modal.error", note, 10)
+	page.js(f"({VIEW}.saveDialog(), {VIEW}.closeModal())")
+	page.wait("dialog closed before restore", f"!{VIEW}.modal.kind", True, 10)
+	page.js(f"{VIEW}.restoreDialog()")
+	draft = f"[{VIEW}.modal.error, {VIEW}.modal.answer, {VIEW}.modal.question?.messages.filter(m => m.text === {json.dumps(edited)}).length]"
+	page.wait("restored draft still needs review", draft, [note, edited, 0], 10)
+	page.js(f"""(() => {{ const m = {VIEW}.modal, scroll = Element.prototype.scrollIntoView;
+		m.from = m.question.messages.length - 1;
+		m.showEarlier = false;
+		Element.prototype.scrollIntoView = function (...args) {{
+			if (this.matches('#dlg [role=log] .question-message')) window.reviewedQuestion = this.textContent;
+			return scroll.apply(this, args);
+		}};
+		window.restoreQuestionScroll = () => Element.prototype.scrollIntoView = scroll;
+	}})()""")
+	page.js(f"{VIEW}.sendQuestion()")
+	page.wait("first send reviews the new prompt", draft, [note, edited, 0], 10)
+	page.wait("the folded ask is shown instead of the trailing notice",
+	          f"Boolean({VIEW}.modal.showEarlier && window.reviewedQuestion?.includes('Which detail?'))", True, 10)
+	page.js("window.restoreQuestionScroll()")
+	page.js(f"{VIEW}.sendQuestion()")
+	page.wait("second send saves without editing", draft, ["", "", 1], 20)
+	cli("q-reply", str(n), "That answers the follow-up.")
+	_close(page)
 	refresh()
 	page.wait("replied", row(n), [GREEN[:2]])
 	page.js(f"{VIEW}.openQuestion({n}).then(() => true)")
@@ -506,11 +624,11 @@ def check_question_flow():
 		process = itlib.spawn([node, path, D.server() + "/"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 		timer = threading.Timer(1200, itlib.kill, (process,))
 		timer.start()
-		line = process.stdout.readline().decode("utf-8", "replace").split()
+		page = Page(process)
+		line = page.read("starting Chromium").decode("utf-8", "replace").split()
 		if line[:1] == ["NOCHROME"]:
 			return "SKIP", "Chrome not installed"
 		pid, profile = int(line[1]), line[2]
-		page = Page(process)
 		loaded = "new Promise(r => { const end = Date.now() + 20000; const look = () => window.Alpine ? r(true) : Date.now() > end ? r(false) : setTimeout(look, 200); look(); })"
 		time.sleep(1)
 		if not page.js(loaded):
@@ -521,7 +639,10 @@ def check_question_flow():
 		_long_question(page, f)
 		_buttons_question(page, f)
 		process.stdin.close()
-		process.wait(75)
+		try:
+			process.wait(30)
+		except subprocess.TimeoutExpired as ex:
+			raise AssertionError("browser driver did not exit after the test") from ex
 		return "PASS", "every step, search order, last search order, bookmarks only, a followed-up master question, a long conversation, script buttons closed and opened again"
 	except (AssertionError, ValueError) as ex:
 		return "FAIL", str(ex)[:600]

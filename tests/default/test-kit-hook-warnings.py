@@ -153,6 +153,10 @@ from smk.dashboard import api_panels
 api_panels._session_optimization = lambda *a: (None, None)
 ok(api_panels._panel_context(dict(master=dict(alive=True, provider="claude")), None)["context"]["hook_warnings"][0]["kind"] == "silent",
    "the Context window panel carries the warnings")
+ignore = rows[0].get("ignore", [])
+config["hook_warnings"] = {"ignore": ignore}
+ok(ignore == ["claude:prompt-hook", "claude:post-hook"] and panel(now=1e10 + 100) == [], "silent hooks can be ignored", rows)
+del config["hook_warnings"]
 # The Apply button: preview, then apply; only a host name and the preview token come from the page.
 from smk.dashboard import api_actions, api_core
 

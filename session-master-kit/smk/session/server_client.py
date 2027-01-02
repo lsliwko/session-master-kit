@@ -1,6 +1,6 @@
 """Client of the SMK server: master.py write commands go to `POST /api/v3/run` of the project's one server, which runs them one
 at a time. Server down: start it, wait up to 5 s, retry once with the same request id; still down, or the start failed: the
-request waits in the waiting folder for the next start. Also the shared files of client and server: key, record, results, start logs."""
+request waits for the next sweep or start. Also the shared files of client and server: key, record, results, start logs."""
 import contextlib
 import hmac
 import json
@@ -209,10 +209,17 @@ def call(state, method, path, payload=None, timeout=5.0, attempts=3):
 	5xx answers are tried again (ATTEMPTS in all, BACKOFF between them) with the same payload, so the same request id; 4xx never.
 	A timeout longer than BUDGET (a long command) is not tried again: the server keeps running it."""
 	r = None
+	deadline = time.monotonic() + BUDGET
+	retry_after = []
 	for attempt in range(max(1, attempts)):
 		if attempt:
-			time.sleep(BACKOFF[min(attempt - 1, len(BACKOFF) - 1)])
-		r, timed_out = _call_once(state, method, path, payload, timeout)
+			delay = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
+			if retry_after:
+				delay = max(delay, retry_after.pop())
+				if time.monotonic() + delay > deadline:
+					break
+			time.sleep(delay)
+		r, timed_out = _call_once(state, method, path, payload, timeout, retry_after=retry_after)
 		if r is not None and r[0] < 500 or timed_out and timeout > BUDGET:
 			return r
 	return r
@@ -223,7 +230,7 @@ def republish(state, port):
 	return _call_once(state, "POST", "/api/v3/record", {}, BUDGET, port)[0]
 
 
-def _call_once(state, method, path, payload, timeout, port=None):
+def _call_once(state, method, path, payload, timeout, port=None, retry_after=None):
 	"""(answer or None, True when it timed out) of one try of call()."""
 	rec, key = {"port": port} if port else read_record(state), read_key(state)
 	if not rec or not key:
@@ -238,6 +245,10 @@ def _call_once(state, method, path, payload, timeout, port=None):
 		with opener.open(req, timeout=timeout) as r:
 			return (r.status, json.loads(r.read().decode("utf-8"))), False
 	except urllib.error.HTTPError as ex:
+		if ex.code == 503 and retry_after is not None:
+			delay = (ex.headers or {}).get("Retry-After", "").strip()
+			if delay.isascii() and delay.isdigit():
+				retry_after.append(int(delay[:9]))
 		try:
 			return (ex.code, json.loads(ex.read().decode("utf-8"))), False
 		except ValueError:
@@ -306,11 +317,13 @@ def forward(home, argv):
 			sys.stderr.write(r[1].get("err", ""))
 			sys.stdout.flush()
 			return int(r[1].get("rc") or 0)
+		if r is not None and r[0] == 503:
+			break	# busy after retries: queue this same id, without a second start
 		if r is not None and r[0] != 200:
 			sys.stderr.write("SMK server refused the command: %s\n" % (r[1].get("error") if isinstance(r[1], dict) else r[0]))
 			return 2
 	path = queue(state, req)
 	failed = last_failed_start(state)
-	sys.stderr.write("QUEUED: the SMK server is not running; the write waits in %s and runs when the server starts. Start log: %s\n"
+	sys.stderr.write("QUEUED: the SMK server is busy or unavailable; the write waits in %s for the next sweep or start. Start log: %s\n"
 	                 % (path, failed["log"] if failed else start_log_dir(state)))
 	return QUEUED_EXIT

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""The disk of a queue machine: a folder that does not fit is not sent, a short disk is cleaned and told once, and --only naming a
-last-resort machine binds."""
+"""The disk of a queue machine: a folder that does not fit is not sent, a short disk is cleaned and told once, and --only binds on all machines."""
 import json
 import os
 import sys
@@ -141,14 +140,18 @@ class QueueDisk(unittest.TestCase):
 			self.assertEqual(len(told), 1, told)
 			self.assertIn("short", told[0])
 
-	def test_only_a_last_resort_machine_binds(self):
+	def test_only_binds_on_all_machines(self):
 		with F.Env(Q) as env:
 			env.machines([env.local("big"), env.local("own", last_resort=True)])
-			self.assertEqual(env.cli("add", "--only", "own", "--background", "--", "true")[0], 0)
+			code, output = env.cli("add", "--only", "own", "--background", "--", "true")
+			self.assertEqual(code, 0, output)
+			self.assertIn("this job waits for these machines alone (own). Use --prefer for a preference.", output)
 			self.assertEqual(env.cli("add", "--only", "big", "--background", "--", "false")[0], 0)
 			first, second = Q.store.load()["jobs"]
-			self.assertTrue(Q.plan.hard(first))
-			self.assertFalse(Q.plan.hard(second))
+			runners, cfg = Q.store.settings()
+			rows = Q.plan.machines(runners, Q.store.load(), {}, cfg)
+			self.assertEqual(Q.plan.refused(first, rows), {"big": "not named by --only"})
+			self.assertEqual(Q.plan.refused(second, rows), {"own": "not named by --only"})
 
 
 if __name__ == "__main__":

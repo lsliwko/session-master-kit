@@ -155,7 +155,7 @@ class MachineProjects(unittest.TestCase):
 		ownership.publish(str(marker), dict(pid=42, port=8111, generation="live", server_id="current"))
 		meta = {"project_key": self.m.PC.folder_key(str(self.project)), "server_id": "current"}
 		with patch.object(ownership, "state_of", return_value="alive") as state_of, patch.object(server, "serve") as serve, \
-		     patch("urllib.request.urlopen") as get, contextlib.redirect_stdout(io.StringIO()) as out:
+		     patch("urllib.request.OpenerDirector.open") as get, contextlib.redirect_stdout(io.StringIO()) as out:
 			reply = get.return_value.__enter__.return_value
 			reply.read.return_value = b'{"data": null}'
 			self.assertIsNone(ownership.find_shared(str(self.home), self.m.P))

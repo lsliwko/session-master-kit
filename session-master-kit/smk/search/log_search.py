@@ -642,6 +642,11 @@ def cmd_stats(a):
 	print(database(), os.path.getsize(database()) // 1048576, "MB,", c.execute("select count(*) from files").fetchone()[0], "files")
 	for r in c.execute("select who, count(*), min(ts), max(ts) from entry group by who"):
 		print(f"  {r[0]}: {r[1]}  {r[2][:10]} .. {r[3][:10]}")
+	s = log_config.current()
+	if s.embed:
+		have = c.execute("select 1 from sqlite_master where name='vec'").fetchone()
+		n = c.execute("select count(*) from vec where model=?", (s.model,)).fetchone()[0] if have else 0
+		print(f"  words with a vector: {n}")
 	return 1
 
 
